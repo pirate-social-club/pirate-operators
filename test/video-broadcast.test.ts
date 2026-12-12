@@ -846,6 +846,172 @@ async function withdrawnCreate(t: TestContext) {
   return { ...f, id, create, rpc, fee, pendingErasure, restarted };
 }
 
+test("a reverted hide settles only its proven fee and retries revision two once at a fresh nonce", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("reverted_hide");
+  const { client } = f.posts;
+  const send = client.sendRawTransaction;
+  client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    return send(input);
+  };
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  await f.service.withdraw(id, actor);
+  const journal = (await f.repository.get(id)).videoPost!;
+  const hide = journal.hide!;
+  const raw = f.sent[1]!;
+  const hash = keccak256(raw);
+  assert.equal(JSON.parse(hide.prepared_json).replay.signedTransaction, raw);
+
+  // Mine the signed hide to consume its nonce. The fixture assumes success,
+  // so remove only this transaction's event and state change from RPC reads.
+  f.posts.mine();
+  const {
+    getTransactionReceipt,
+    getTransaction,
+    getBlock,
+    getLogs,
+    readContract,
+  } = client;
+  const mined = await getTransactionReceipt({ hash });
+  const { blockNumber, blockHash } = mined;
+  const tx = {
+    ...(await getTransaction({ hash })),
+    ...parseTransaction(raw),
+    blockNumber,
+    blockHash,
+    transactionIndex: 0,
+    value: 0n,
+    type: "legacy",
+  };
+  const receipt: TransactionReceipt = {
+    ...mined,
+    status: "reverted",
+    type: "legacy",
+    from: tx.from,
+    to: tx.to!,
+    transactionIndex: 0,
+    contractAddress: null,
+    gasUsed: 42001n,
+    cumulativeGasUsed: 42001n,
+    logsBloom: `0x${"00".repeat(256)}`,
+    logs: [],
+  };
+  const block = {
+    ...(await getBlock({ blockNumber })),
+    number: blockNumber,
+    transactions: [hash],
+  };
+  client.getTransactionReceipt = (input) =>
+    input.hash === hash
+      ? Promise.resolve(receipt)
+      : getTransactionReceipt(input);
+  client.getTransaction = (async (input: { hash: Hex }) =>
+    input.hash === hash ? tx : getTransaction(input)) as typeof getTransaction;
+  client.getBlock = (async (input: { blockNumber: bigint }) =>
+    input.blockNumber === blockNumber
+      ? block
+      : getBlock(input)) as typeof getBlock;
+  client.getLogs = async (input) =>
+    (await getLogs(input)).filter((log) => log.transactionHash !== hash);
+  client.readContract = ((input: Parameters<typeof readContract>[0]) =>
+    readContract(
+      input.functionName === "getPost" &&
+        input.blockNumber !== undefined &&
+        input.blockNumber >= blockNumber
+        ? { ...input, blockNumber: blockNumber - 1n }
+        : input,
+    )) as typeof readContract;
+
+  const fee = () =>
+    f.posting.db
+      .prepare(
+        "SELECT status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'",
+      )
+      .bind(hide.operation_id + ":fee")
+      .first();
+  const restarted = new CommunityMedia(f.service.ports);
+  f.setNow(f.now() + 3_600_000);
+  async function held() {
+    await restarted.recover();
+    const row = await f.repository.get(id);
+    assert.equal(row.erasePending, true);
+    assert.ok(!row.videoPost?.removed);
+    assert.deepEqual(row.videoPost?.hide, hide);
+    assert.deepEqual(await fee(), { status: "reserved", actual: null });
+    assert.equal(f.sent.length, 2);
+  }
+  receipt.gasUsed = 360001n;
+  await held();
+  receipt.gasUsed = 42001n;
+  tx.nonce = 3;
+  await held();
+  tx.nonce = 4;
+  block.transactions = [journal.transactionHash!];
+  await held();
+  block.transactions = [hash];
+
+  // A lagging publisher count cannot authorize reuse of the consumed nonce.
+  const counts = client.getTransactionCount;
+  client.getTransactionCount = async () => 4;
+  await restarted.recover();
+  assert.deepEqual(await fee(), { status: "settled", actual: "42001000000" });
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(
+    (await f.logs()).map((event) => event.args.revision),
+    [1n],
+  );
+  client.getTransactionCount = counts;
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  await f.service.recover();
+  assert.equal((await f.repository.get(id)).erasePending, true);
+  assert.deepEqual(
+    f.sent.map((bytes) => parseTransaction(bytes).nonce),
+    [3, 4, 5],
+  );
+  assert.equal(parseTransaction(f.sent[2]!).data, parseTransaction(raw).data);
+
+  f.posts.mine();
+  client.readContract = readContract;
+  await restarted.recover();
+  await f.service.recover();
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, false);
+  assert.equal(row.videoPost?.removed, true);
+  assert.equal(row.videoPost.transactionHash, journal.transactionHash);
+  assert.notEqual(row.videoPost.hide!.operation_id, hide.operation_id);
+  assert.ok("hideHistory" in row.videoPost);
+  const history = row.videoPost.hideHistory;
+  assert.ok(Array.isArray(history));
+  assert.equal(history.length, 1);
+  assert.equal(history[0]!.reason, "reverted");
+  assert.deepEqual(history[0]!.operation, hide);
+  assert.equal(f.sent.length, 3);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [
+      e.args.postId,
+      e.args.revision,
+      e.transactionHash,
+    ]),
+    [
+      [journal.postId, 1n, keccak256(f.sent[0]!)],
+      [journal.postId, 2n, keccak256(f.sent[2]!)],
+    ],
+  );
+  assert.deepEqual(
+    await f.posting.db
+      .prepare(
+        "SELECT reserved,spent FROM spending_budgets WHERE asset='post_fee_wei'",
+      )
+      .first(),
+    // Both successful publications cost 250000 gas, the revert only 42001.
+    { reserved: "0", spent: String((250000n * 2n + 42001n) * 1000000n) },
+  );
+});
+
 test("a confirmed reverted create spends its exact fee once and releases only media capacity", async (t) => {
   const f = await withdrawnCreate(t);
   f.ports.quota.perAccount = 1;
