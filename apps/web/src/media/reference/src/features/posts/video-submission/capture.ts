@@ -26,6 +26,12 @@ import {
   PORTRAIT_HEIGHT,
   PORTRAIT_WIDTH,
 } from "./portrait-crop.ts";
+import {
+  VIDEO_CAPTURE_START_TIMEOUT_MS,
+  VIDEO_CAPTURE_START_TIMEOUT_NOTICE,
+  VideoPreparationDeadlineError,
+  withVideoPreparationDeadline,
+} from "./video-preparation-deadline.ts";
 export { VideoCaptureError } from "./capture-failure.ts";
 export interface VideoCaptureSession {
   readonly stream: MediaStream;
@@ -175,6 +181,8 @@ export interface OriginalVideoCaptureInput {
   /** A live camera stream already shown as the preview. The recording takes
    * ownership of it and stops its tracks when the take ends. */
   readonly stream?: MediaStream;
+  /** Cancels pending startup before a capture session is returned. */
+  readonly signal?: AbortSignal;
   /** Start the file with video before admitting microphone samples. Both
    * retain synced-zero time; the microphone is never shifted to video zero. */
   readonly videoFirst?: boolean;
@@ -248,6 +256,39 @@ export async function openCameraPreview(): Promise<MediaStream> {
   return openCameraStream();
 }
 
+const captureAborted = () =>
+  new DOMException("The operation was cancelled", "AbortError");
+
+async function playDetachedCameraView(
+  cameraView: HTMLVideoElement,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  // Keep play() in the original activation context, even on mobile.
+  const playing = cameraView.play();
+  try {
+    await withVideoPreparationDeadline(
+      async (startup) => {
+        await playing;
+        if (startup.aborted) {
+          cameraView.pause();
+          cameraView.srcObject = null;
+        }
+      },
+      VIDEO_CAPTURE_START_TIMEOUT_MS,
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof VideoPreparationDeadlineError) {
+      throw new VideoCaptureError(
+        "startup_timeout",
+        VIDEO_CAPTURE_START_TIMEOUT_NOTICE,
+      );
+    }
+    throw error;
+  }
+}
+
 /** Android may return landscape camera frames even for exact portrait media
  * constraints. Encode the same centered cover shown in the 9:16 viewfinder;
  * never silently upload the underlying landscape track. */
@@ -255,12 +296,14 @@ async function portraitEncodingTrack(
   stream: MediaStream,
   camera: MediaStreamVideoTrack,
   onFrameFailure: () => void,
+  signal?: AbortSignal,
 ): Promise<{
   readonly track: MediaStreamVideoTrack;
   readonly width: number;
   readonly height: number;
   readonly close: () => void;
 }> {
+  if (signal?.aborted) throw captureAborted();
   const settings = camera.getSettings();
   if (isPortraitFrame(settings.width ?? 0, settings.height ?? 0)) {
     return {
@@ -296,7 +339,8 @@ async function portraitEncodingTrack(
     cameraView.srcObject = null;
   };
   try {
-    await cameraView.play();
+    await playDetachedCameraView(cameraView, signal);
+    if (closed || signal?.aborted) throw captureAborted();
     if (!cameraView.videoWidth || !cameraView.videoHeight) {
       throw new VideoCaptureError(
         "capability_unavailable",
@@ -356,8 +400,20 @@ async function portraitEncodingTrack(
 export async function startOriginalVideoCapture(
   input: OriginalVideoCaptureInput,
 ): Promise<VideoCaptureSession> {
+  if (input.signal?.aborted) {
+    for (const track of input.stream?.getTracks() ?? []) track.stop();
+    throw captureAborted();
+  }
   await assertRecordingCapability();
+  if (input.signal?.aborted) {
+    for (const track of input.stream?.getTracks() ?? []) track.stop();
+    throw captureAborted();
+  }
   const stream = input.stream ?? (await openCameraStream());
+  if (input.signal?.aborted) {
+    for (const track of stream.getTracks()) track.stop();
+    throw captureAborted();
+  }
   const target = new BufferTarget();
   const output = new Output({
     target,
@@ -453,10 +509,16 @@ export async function startOriginalVideoCapture(
       );
     const settings = video.getSettings();
     const sound = audio.getSettings();
-    portraitTrack = await portraitEncodingTrack(stream, video, () => {
-      frameFailed = true;
-      boundary.fail("encoder_failed", "Recording stopped. Try again.");
-    });
+    portraitTrack = await portraitEncodingTrack(
+      stream,
+      video,
+      () => {
+        frameFailed = true;
+        boundary.fail("encoder_failed", "Recording stopped. Try again.");
+      },
+      input.signal,
+    );
+    if (input.signal?.aborted) throw captureAborted();
     const { width, height } = portraitTrack;
     const pixels = width * height;
     const profile =
@@ -486,6 +548,7 @@ export async function startOriginalVideoCapture(
         "This browser can’t record with this phone’s camera and microphone.",
       );
     }
+    if (input.signal?.aborted) throw captureAborted();
     const videoConfig: VideoEncodingConfig = {
       codec: "avc",
       quality: videoQuality,
@@ -543,6 +606,7 @@ export async function startOriginalVideoCapture(
     for (const track of tracks)
       track.addEventListener("ended", trackEnded, { once: true });
     await output.start();
+    if (input.signal?.aborted) throw captureAborted();
     if (ended)
       throw new VideoCaptureError(
         "encoder_failed",

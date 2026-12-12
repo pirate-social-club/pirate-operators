@@ -149,8 +149,12 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       };
     return { ...response, interval_policy: policy };
   };
-  const [preview, setPreview] = createSignal<string>();
-  const [originalPreview, setOriginalPreview] = createSignal<string>();
+  const [preview, setPreview] = createSignal<string | undefined>(undefined, {
+    ownedWrite: true,
+  });
+  const [originalPreview, setOriginalPreview] = createSignal<
+    string | undefined
+  >(undefined, { ownedWrite: true });
   const [stream, setStream] = createSignal<MediaStream | null>(null, {
     ownedWrite: true,
   });
@@ -466,10 +470,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !record() &&
     !file() &&
     model().issue === null;
+  // An idle retry needs a fresh preview after the old stream was stopped.
+  // Ignore repeated machine snapshots while waiting for that stream.
+  let waitingForPreview = false;
   createEffect(
-    () => previewWanted(),
-    (wanted) => {
-      if (wanted === previewEligibility) return;
+    () => [previewWanted(), inCapture("idle") && stream() === null] as const,
+    ([wanted, idleWithoutStream]) => {
+      const waiting = wanted && idleWithoutStream;
+      const retry = waiting && !waitingForPreview;
+      waitingForPreview = waiting;
+      if (wanted === previewEligibility && !retry) return;
       previewEligibility = wanted;
       send({ type: "PREVIEW_CHECK" });
     },

@@ -1,4 +1,7 @@
 /** Local media preparation only; upload/provider commands have their own lifecycle. */
+export const VIDEO_CAPTURE_START_TIMEOUT_MS = 5_000;
+export const VIDEO_CAPTURE_START_TIMEOUT_NOTICE =
+  "The camera did not start in time. Try again.";
 export const VIDEO_DURATION_TIMEOUT_MS = 10_000;
 export const VIDEO_FINALIZATION_TIMEOUT_MS = 30_000;
 export const VIDEO_PREPARATION_TIMEOUT_NOTICE =

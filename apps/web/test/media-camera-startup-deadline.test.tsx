@@ -1,0 +1,620 @@
+// Behavioral integration coverage for camera startup at detached crop play.
+// Mounts the real VideoComposerSurface, useCommunityVideoFlow, XState composer
+// machine, VideoComposerMedia, and startOriginalVideoCapture with landscape
+// 2560x1440 tracks. Only browser media/WebCodecs primitives missing in jsdom
+// are provided.
+import { render } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { mediaClient } from "../src/media/client.ts";
+import {
+  useCommunityVideoFlow,
+  type VideoComposerPorts,
+} from "../src/media/video-flow.ts";
+import { VideoComposerSurface } from "../src/media/reference/src/features/posts/video-submission/video-composer-surface.tsx";
+import type { GuideAudio } from "../src/media/reference/src/features/posts/video-submission/video-composer-media.ts";
+
+const STARTUP_DEADLINE_MS = 5_000;
+const SONG_POST_ID = "0x" + "1".repeat(64);
+const COMMUNITY_ID = "0x" + "2".repeat(64);
+const ACCOUNT_ID = "account-camera-startup";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+class FakeMediaStreamTrack extends EventTarget {
+  readonly kind: "video" | "audio";
+  readyState: "live" | "ended" = "live";
+  stopCalls = 0;
+  private readonly settings: MediaTrackSettings;
+
+  constructor(kind: "video" | "audio", settings: MediaTrackSettings) {
+    super();
+    this.kind = kind;
+    this.settings = settings;
+  }
+
+  getSettings(): MediaTrackSettings {
+    return this.settings;
+  }
+
+  stop() {
+    this.stopCalls += 1;
+    this.readyState = "ended";
+  }
+}
+
+function createFakeTrack(
+  kind: "video" | "audio",
+  settings: MediaTrackSettings,
+): FakeMediaStreamTrack {
+  return new FakeMediaStreamTrack(kind, settings);
+}
+
+function createLandscapeStream() {
+  const video = createFakeTrack("video", { width: 2560, height: 1440 });
+  const audio = createFakeTrack("audio", {
+    channelCount: 1,
+    sampleRate: 48_000,
+  });
+  const stream = {
+    getTracks: () => [video, audio],
+    getVideoTracks: () => [video],
+    getAudioTracks: () => [audio],
+  } as unknown as MediaStream;
+  return { stream, video, audio };
+}
+
+class FakeEncoder {
+  state: "unconfigured" | "configured" | "closed" = "unconfigured";
+  encodeQueueSize = 0;
+  static async isConfigSupported(config: unknown) {
+    return { supported: true, config };
+  }
+  configure() {
+    this.state = "configured";
+  }
+  encode() {}
+  async flush() {}
+  close() {
+    this.state = "closed";
+  }
+}
+
+class FakeMediaStreamTrackProcessor {
+  readonly readable: ReadableStream<never>;
+  constructor() {
+    this.readable = new ReadableStream<never>({
+      start() {},
+      cancel() {},
+    });
+  }
+}
+
+class FakeWorker extends EventTarget {
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  postMessage() {}
+  terminate() {}
+}
+
+interface DetachedAttempt {
+  readonly element: HTMLVideoElement;
+  readonly playDeferred: ReturnType<typeof deferred<void>>;
+  pauseCalls: number;
+}
+
+interface HarnessOptions {
+  readonly onDetachedPlay: (attempt: DetachedAttempt, index: number) => void;
+}
+
+async function settleAsync(cycles = 6) {
+  for (let index = 0; index < cycles; index += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    flush();
+  }
+}
+
+async function waitUntil(condition: () => boolean, label: string) {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if (condition()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    flush();
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+function findButton(host: HTMLElement, label: string) {
+  return [...host.querySelectorAll("button")].find(
+    (node) =>
+      node.getAttribute("aria-label") === label ||
+      node.textContent?.trim() === label,
+  );
+}
+
+function isInert(node: Element | null) {
+  if (!node) return true;
+  let current: Element | null = node;
+  while (current) {
+    if (
+      current.hasAttribute("inert") ||
+      (current as HTMLElement).inert === true
+    )
+      return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+const disposers: (() => void)[] = [];
+let visibility: DocumentVisibilityState = "visible";
+
+beforeEach(() => {
+  visibility = "visible";
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+    ],
+  });
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(
+    () => visibility,
+  );
+  vi.stubGlobal(
+    "matchMedia",
+    (query: string) =>
+      ({
+        matches: query.includes("pointer: coarse"),
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        onchange: null,
+        dispatchEvent: () => false,
+      }) as MediaQueryList,
+  );
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("MediaStreamTrack", FakeMediaStreamTrack);
+  vi.stubGlobal("VideoEncoder", FakeEncoder);
+  vi.stubGlobal("AudioEncoder", FakeEncoder);
+  vi.stubGlobal("MediaStreamTrackProcessor", FakeMediaStreamTrackProcessor);
+  vi.stubGlobal("Worker", FakeWorker);
+});
+
+afterEach(() => {
+  for (const dispose of disposers.splice(0)) dispose();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
+});
+
+async function mountCaptureHarness(options: HarnessOptions) {
+  const streams: ReturnType<typeof createLandscapeStream>[] = [];
+  const detachedAttempts: DetachedAttempt[] = [];
+  const portraitTracks: FakeMediaStreamTrack[] = [];
+  const drawImage = vi.fn();
+  const captureStream = vi.fn(() => {
+    const track = createFakeTrack("video", { width: 720, height: 1280 });
+    portraitTracks.push(track);
+    return {
+      getTracks: () => [track],
+      getVideoTracks: () => [track],
+      getAudioTracks: () => [],
+    } as unknown as MediaStream;
+  });
+
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    () => ({ drawImage }) as unknown as CanvasRenderingContext2D,
+  );
+  Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", {
+    configurable: true,
+    value: captureStream,
+  });
+  disposers.push(() => {
+    delete (HTMLCanvasElement.prototype as { captureStream?: unknown })
+      .captureStream;
+  });
+
+  const getUserMedia = vi.fn(async () => {
+    const created = createLandscapeStream();
+    streams.push(created);
+    return created.stream;
+  });
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia },
+  });
+  disposers.push(() => {
+    delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+  });
+
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    const attempt = detachedAttempts.find((entry) => entry.element === this);
+    if (attempt) attempt.pauseCalls += 1;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    if (this instanceof HTMLVideoElement && !this.isConnected) {
+      const attempt: DetachedAttempt = {
+        element: this,
+        playDeferred: deferred<void>(),
+        pauseCalls: 0,
+      };
+      const index = detachedAttempts.push(attempt) - 1;
+      options.onDetachedPlay(attempt, index);
+      return attempt.playDeferred.promise;
+    }
+    return Promise.resolve();
+  });
+
+  let guideReleases = 0;
+  let guidePauses = 0;
+  let guidePlays = 0;
+  const createGuideAudio = (): GuideAudio => {
+    const listeners = new Map<string, Set<() => void>>();
+    return {
+      currentTime: 0,
+      readyState: 4,
+      play: async () => {
+        guidePlays += 1;
+        for (const listener of listeners.get("playing") ?? []) listener();
+      },
+      pause: () => {
+        guidePauses += 1;
+      },
+      addEventListener: (type, listener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type, listener) => {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+  };
+
+  let exits = 0;
+  const ports: VideoComposerPorts = {
+    storage: {
+      exclusive: (work) => work(),
+      load: async () => null,
+      save: async () => {},
+      remove: async () => {},
+    },
+    songReader: async (request) => {
+      if (request.kind !== "post") throw new Error("Post request required");
+      return {
+        postId: request.postId,
+        title: "Fixture Song",
+        audioUrl: "blob:fixture-song",
+      };
+    },
+    songPicker: async () => ({
+      nextCursor: null,
+      songs: [
+        {
+          postId: SONG_POST_ID,
+          title: "Fixture Song",
+          artist: "",
+          artworkSrc: null,
+        },
+      ],
+    }),
+    songPreflight: async (request) => ({
+      state: "ready",
+      song_post_id: request.body.song_post_id,
+      audio_revision: 1,
+      canonical_duration_samples: 30 * 48_000,
+      interval_policy: {
+        min_clip_duration_samples: 3 * 48_000,
+        max_clip_duration_samples: 15 * 48_000,
+        sample_rate_hz: 48_000,
+      },
+      interval: request.body.interval ? { accepted: true } : null,
+    }),
+    prepareGuideSource: async () => ({
+      url: "blob:prepared-guide",
+      blob: new Blob(["guide"]),
+      release: () => {
+        guideReleases += 1;
+      },
+    }),
+    resolveSong: async () => {
+      throw new Error("Publishing is outside camera startup coverage");
+    },
+    device: {
+      createGuideAudio,
+    },
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const client = mediaClient(
+    () => "csrf-fixture",
+    async () => {
+      throw new Error("No network calls expected");
+    },
+  );
+
+  function Harness() {
+    const flow = useCommunityVideoFlow({
+      accountId: ACCOUNT_ID,
+      communityId: COMMUNITY_ID,
+      client,
+      ports,
+      onExit: () => {
+        exits += 1;
+      },
+    });
+    return (
+      <VideoComposerSurface
+        flow={flow}
+        communityId={COMMUNITY_ID}
+        songReader={ports.songReader}
+        songPicker={ports.songPicker}
+        initialSong={{ postId: SONG_POST_ID, communityId: COMMUNITY_ID }}
+        createGuideAudio={createGuideAudio}
+        onExit={() => {
+          exits += 1;
+        }}
+      />
+    );
+  }
+
+  const dispose = render(() => <Harness />, host);
+  disposers.push(dispose);
+
+  await settleAsync();
+  const previewAudio = host.querySelector("audio");
+  expect(previewAudio, "Song excerpt audio element").not.toBeNull();
+  Object.defineProperty(previewAudio!, "duration", {
+    configurable: true,
+    value: 30,
+  });
+  previewAudio!.dispatchEvent(new Event("loadedmetadata"));
+  await settleAsync();
+  await vi.advanceTimersByTimeAsync(1_000);
+  await waitUntil(() => {
+    const button = findButton(host, "Next");
+    return Boolean(button && !button.disabled);
+  }, "enabled Next button");
+
+  const nextButton = findButton(host, "Next");
+  expect(nextButton, "Next button on song sheet").toBeDefined();
+  expect(nextButton!.disabled).toBe(false);
+  nextButton!.click();
+  await waitUntil(
+    () => Boolean(findButton(host, "Start recording")) && streams.length === 1,
+    "capture screen and preview stream",
+  );
+
+  const startButton = findButton(host, "Start recording");
+  expect(startButton, "Start recording button on capture screen").toBeDefined();
+  expect(isInert(startButton!)).toBe(false);
+  expect(streams).toHaveLength(1);
+
+  return {
+    host,
+    dispose,
+    streams,
+    detachedAttempts,
+    portraitTracks,
+    drawImage,
+    captureStream,
+    getUserMedia,
+    guideReleases: () => guideReleases,
+    guidePauses: () => guidePauses,
+    guidePlays: () => guidePlays,
+    exits: () => exits,
+  };
+}
+
+function setVideoDimensions(
+  element: HTMLVideoElement,
+  width: number,
+  height: number,
+) {
+  Object.defineProperty(element, "videoWidth", {
+    configurable: true,
+    value: width,
+  });
+  Object.defineProperty(element, "videoHeight", {
+    configurable: true,
+    value: height,
+  });
+}
+
+test("hung detached crop play times out, cleans timers, blocks late revival, restores usable controls, and retries cleanly", async () => {
+  const harness = await mountCaptureHarness({
+    onDetachedPlay(attempt, index) {
+      if (index === 1) {
+        setVideoDimensions(attempt.element, 2560, 1440);
+        attempt.playDeferred.resolve();
+      }
+    },
+  });
+
+  // First attempt: detached crop play hangs indefinitely.
+  findButton(harness.host, "Start recording")!.click();
+  await waitUntil(
+    () => harness.detachedAttempts.length === 1,
+    "first detached crop play attempt",
+  );
+
+  expect(harness.detachedAttempts).toHaveLength(1);
+  const firstAttempt = harness.detachedAttempts[0]!;
+  expect(firstAttempt.element.srcObject).toBe(harness.streams[0]!.stream);
+  expect(isInert(findButton(harness.host, "Start recording")!)).toBe(true);
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+  // Advance to the startup deadline.
+  await vi.advanceTimersByTimeAsync(STARTUP_DEADLINE_MS);
+  await settleAsync();
+
+  // Detached element, tracks, guide, and startup timer are cleaned up.
+  expect(firstAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
+  expect(firstAttempt.element.srcObject).toBeNull();
+  expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.guideReleases()).toBe(1);
+  expect(harness.guidePauses()).toBeGreaterThanOrEqual(1);
+  expect(vi.getTimerCount()).toBe(0);
+
+  // Controls are restored and usable with a clear timeout notice.
+  expect(harness.host.textContent).toContain("did not start in time");
+  const retryStart = findButton(harness.host, "Start recording");
+  const uploadButton = findButton(harness.host, "Upload");
+  const closeButton = findButton(harness.host, "Close video capture");
+  expect(retryStart).toBeDefined();
+  expect(uploadButton).toBeDefined();
+  expect(closeButton).toBeDefined();
+  expect(isInert(retryStart!)).toBe(false);
+  expect(isInert(uploadButton!)).toBe(false);
+  expect(isInert(closeButton!)).toBe(false);
+
+  // Late completion of the abandoned first play() must not draw, capture, or revive.
+  setVideoDimensions(firstAttempt.element, 2560, 1440);
+  firstAttempt.playDeferred.resolve();
+  await settleAsync();
+
+  expect(harness.drawImage).not.toHaveBeenCalled();
+  expect(harness.captureStream).not.toHaveBeenCalled();
+  expect(firstAttempt.element.srcObject).toBeNull();
+  expect(findButton(harness.host, "Stop recording")).toBeUndefined();
+  expect(harness.guidePlays()).toBe(1); // Only checkPlayback ran; guide playback never started.
+
+  // Clean retry succeeds and enters active recording with usable Stop recording control.
+  retryStart!.click();
+  await waitUntil(
+    () => Boolean(findButton(harness.host, "Stop recording")),
+    "Stop recording button after clean retry",
+  );
+
+  expect(harness.detachedAttempts).toHaveLength(2);
+  expect(harness.drawImage).toHaveBeenCalled();
+  expect(harness.captureStream).toHaveBeenCalledTimes(1);
+  const stopButton = findButton(harness.host, "Stop recording");
+  expect(stopButton, "Stop recording button after clean retry").toBeDefined();
+  expect(isInert(stopButton!)).toBe(false);
+
+  // Teardown cleans the active retry session and leaves zero timers.
+  harness.dispose();
+  await settleAsync();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("hiding the page during hung detached crop play cancels immediately, clears timers, ignores late play, and keeps exit usable", async () => {
+  const harness = await mountCaptureHarness({
+    onDetachedPlay() {
+      // Never resolves on its own.
+    },
+  });
+
+  findButton(harness.host, "Start recording")!.click();
+  await waitUntil(
+    () => harness.detachedAttempts.length === 1,
+    "hung detached crop play attempt",
+  );
+
+  expect(harness.detachedAttempts).toHaveLength(1);
+  const hungAttempt = harness.detachedAttempts[0]!;
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+  // Cancel before the startup deadline via visibility change.
+  await vi.advanceTimersByTimeAsync(1_000);
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settleAsync();
+
+  expect(vi.getTimerCount()).toBe(0);
+  expect(hungAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
+  expect(hungAttempt.element.srcObject).toBeNull();
+  expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.guideReleases()).toBe(1);
+
+  // Late play resolution must not revive the cancelled startup.
+  setVideoDimensions(hungAttempt.element, 2560, 1440);
+  hungAttempt.playDeferred.resolve();
+  await settleAsync();
+
+  expect(harness.drawImage).not.toHaveBeenCalled();
+  expect(harness.captureStream).not.toHaveBeenCalled();
+  expect(hungAttempt.element.srcObject).toBeNull();
+  expect(findButton(harness.host, "Stop recording")).toBeUndefined();
+
+  // Returning to visible restores usable capture controls, including Close.
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settleAsync();
+
+  const closeButton = findButton(harness.host, "Close video capture");
+  expect(closeButton).toBeDefined();
+  expect(isInert(closeButton!)).toBe(false);
+  closeButton!.click();
+  expect(harness.exits()).toBe(1);
+});
+
+test("unmounting during hung detached crop play clears timers and suppresses late rejection or revival", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  disposers.push(() => {
+    process.off("unhandledRejection", onUnhandled);
+  });
+
+  const harness = await mountCaptureHarness({
+    onDetachedPlay() {
+      // Never resolves on its own.
+    },
+  });
+
+  findButton(harness.host, "Start recording")!.click();
+  await waitUntil(
+    () => harness.detachedAttempts.length === 1,
+    "hung detached crop play before unmount",
+  );
+
+  expect(harness.detachedAttempts).toHaveLength(1);
+  const hungAttempt = harness.detachedAttempts[0]!;
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+  // Dispose composer before timeout expires.
+  harness.dispose();
+  await settleAsync();
+
+  expect(vi.getTimerCount()).toBe(0);
+  expect(hungAttempt.pauseCalls).toBeGreaterThanOrEqual(1);
+  expect(hungAttempt.element.srcObject).toBeNull();
+  expect(harness.streams[0]!.video.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.streams[0]!.audio.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(harness.guideReleases()).toBe(1);
+
+  // Late rejection after unmount must not surface as unhandled or revive anything.
+  hungAttempt.playDeferred.reject(new DOMException("Late play error", "AbortError"));
+  await settleAsync();
+
+  expect(unhandled).toHaveLength(0);
+  expect(harness.drawImage).not.toHaveBeenCalled();
+  expect(harness.captureStream).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});

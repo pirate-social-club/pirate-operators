@@ -117,6 +117,8 @@ export class VideoComposerMedia {
   private guidePlaying = false;
   private guideWaitTimer: ReturnType<typeof setTimeout> | undefined;
   private guideReleases = new WeakMap<GuideAudio, () => void>();
+  private startupGeneration = 0;
+  private abortActiveStartup: (() => void) | null = null;
   private disposed = false;
 
   private readonly options: ComposerMediaOptions;
@@ -356,10 +358,26 @@ export class VideoComposerMedia {
       this.options.startCapture ??
       (async (input: OriginalVideoCaptureInput) =>
         (await import("./capture.ts")).startOriginalVideoCapture(input));
+    const startupId = ++this.startupGeneration;
+    const startupController = new AbortController();
+    const abortStartup = () => startupController.abort();
+    signal.addEventListener("abort", abortStartup, { once: true });
+    this.abortActiveStartup = abortStartup;
+    let releasedPrepared = false;
+    const releasePreparedOnce = () => {
+      if (releasedPrepared) return;
+      releasedPrepared = true;
+      this.releasePrepared(prepared.audio);
+    };
+    const isStale = () =>
+      startupId !== this.startupGeneration ||
+      signal.aborted ||
+      startupController.signal.aborted ||
+      this.disposed;
     let session: VideoCaptureSession;
     let reported = false;
     const reportFailure = (failure: VideoCaptureError) => {
-      if (reported || signal.aborted || this.disposed) return;
+      if (reported || isStale()) return;
       reported = true;
       this.session = null;
       this.stopGuide();
@@ -369,7 +387,8 @@ export class VideoComposerMedia {
           failure.message,
           failure.reason === "orientation_lost"
             ? "orientation_lost"
-            : failure.reason === "interrupted"
+            : failure.reason === "interrupted" ||
+                failure.reason === "startup_timeout"
               ? null
               : failure.reason === "camera_denied"
                 ? "camera_denied"
@@ -382,27 +401,46 @@ export class VideoComposerMedia {
       const input: OriginalVideoCaptureInput = {
         onFailure: reportFailure,
         onLimit: () => {
-          if (!reported && !signal.aborted && !this.disposed)
-            this.options.onLimit();
+          if (!reported && !isStale()) this.options.onLimit();
         },
         limitMs: captureStopAfterMs(prepared.guide.bounds),
         stream: handed ?? undefined,
+        signal: startupController.signal,
       };
       session = await start(input);
     } catch (failure) {
       stopTracks(handed);
-      this.releasePrepared(prepared.audio);
-      if (!signal.aborted && failure instanceof VideoCaptureError)
+      releasePreparedOnce();
+      if (!isStale() && failure instanceof VideoCaptureError) {
         reportFailure(failure);
+      } else if (
+        handed &&
+        !this.disposed &&
+        this.session === null &&
+        this.previewStream === null
+      ) {
+        this.options.onStream(null);
+      }
       throw failure;
+    } finally {
+      signal.removeEventListener("abort", abortStartup);
+      if (this.abortActiveStartup === abortStartup)
+        this.abortActiveStartup = null;
     }
     if (
-      signal.aborted ||
-      this.disposed ||
+      isStale() ||
       (!isServer && document.visibilityState === "hidden")
     ) {
       await session.cancel();
-      this.releasePrepared(prepared.audio);
+      releasePreparedOnce();
+      if (
+        handed &&
+        !this.disposed &&
+        this.session === null &&
+        this.previewStream === null
+      ) {
+        this.options.onStream(null);
+      }
       throw aborted();
     }
     this.session = session;
@@ -561,6 +599,8 @@ export class VideoComposerMedia {
   }
 
   async cancelCapture() {
+    this.abortActiveStartup?.();
+    this.abortActiveStartup = null;
     const current = this.session;
     this.session = null;
     this.stopGuide();
@@ -570,6 +610,8 @@ export class VideoComposerMedia {
 
   dispose() {
     this.disposed = true;
+    this.abortActiveStartup?.();
+    this.abortActiveStartup = null;
     this.discardPrepared();
     this.closePreview();
     void this.cancelCapture();
