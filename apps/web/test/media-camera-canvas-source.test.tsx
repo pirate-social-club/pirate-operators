@@ -582,6 +582,39 @@ test("landscape capture reuses already-mounted preview and encodes portrait fram
   expect(vi.getTimerCount()).toBe(0);
 });
 
+test("a synchronous canvas frame error releases both tracks immediately", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+  );
+  const { stream, video, audio } = createCameraStream(2560, 1440);
+  const preview = document.createElement("video");
+  setVideoReady(preview, 1920, 1080, 3, false);
+  document.body.append(preview);
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const failures: VideoCaptureError[] = [];
+  await startOriginalVideoCapture({
+    stream,
+    previewElement: preview,
+    onFailure: (error) => failures.push(error),
+    onLimit: () => {},
+  });
+  await settleAsync();
+  expect(preview.srcObject).toBe(stream);
+  vi.stubGlobal("VideoFrame", class extends FakeVideoFrame {
+    constructor(...args: ConstructorParameters<typeof FakeVideoFrame>) {
+      super(...args);
+      throw new DOMException("No pixels", "InvalidStateError");
+    }
+  });
+  await vi.advanceTimersByTimeAsync(90);
+  await settleAsync();
+  expect(failures.map((e) => e.reason)).toEqual(["encoder_failed"]);
+  expect(video.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(audio.stopCalls).toBeGreaterThanOrEqual(1);
+  expect(preview.srcObject).toBeNull();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 test("a blocked video encoder stops live capture even before the user taps Stop", async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
     () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,

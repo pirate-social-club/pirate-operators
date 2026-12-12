@@ -420,6 +420,8 @@ async function preparePortraitVideoSource(
     if (ownElement) {
       cameraView.remove();
       cameraView.pause();
+    }
+    if (!alreadyBound && cameraView.srcObject === stream) {
       cameraView.srcObject = null;
     }
   };
@@ -791,8 +793,16 @@ export async function startOriginalVideoCapture(
         // A full WebCodecs queue may never emit dequeue after an async
         // encoder error. Fail the live take even if Stop is never pressed.
         if (!allowDuringStop) stalled = setTimeout(recordEncodeFailure, VIDEO_FRAME_DRAIN_TIMEOUT_MS);
-        const pending = activeSource
-          .add(timestampSec, PORTRAIT_FRAME_INTERVAL_SECONDS)
+        // CanvasSource constructs the VideoFrame before it returns a promise.
+        let frame: Promise<void>;
+        try {
+          frame = activeSource.add(timestampSec, PORTRAIT_FRAME_INTERVAL_SECONDS);
+        } catch {
+          clearTimeout(stalled);
+          recordEncodeFailure();
+          return null;
+        }
+        const pending = frame
           .catch(() => {
             recordEncodeFailure();
           })
