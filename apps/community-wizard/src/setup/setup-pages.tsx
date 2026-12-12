@@ -174,13 +174,18 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
 
 export function RecordRow(props: { label: string; value: string; copy?: boolean; last?: boolean }) {
   return (
-    <div class={cn("flex min-h-[42px] flex-wrap items-center gap-x-3 py-1", !props.last && "border-b border-border-soft")}>
-      <span class="w-14 shrink-0 text-sm leading-5 text-muted-foreground">{props.label}</span>
-      <span class="min-w-0 flex-1 select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
+    <div
+      class={cn(
+        "grid min-h-[42px] grid-cols-[3.5rem_minmax(0,1fr)_auto] items-center gap-x-3 py-1",
+        !props.last && "border-b border-border-soft",
+      )}
+    >
+      <span class="text-sm leading-5 text-muted-foreground">{props.label}</span>
+      <span class="select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
         {props.value}
       </span>
       <Show when={props.copy}>
-        <CopyButton label={props.label.toLowerCase()} value={props.value} />
+        <CopyButton class="contents" label={props.label.toLowerCase()} value={props.value} />
       </Show>
     </div>
   );

@@ -17,7 +17,10 @@ export const Shell: Story = {
   render: () => <SetupShell step="name"><h1>Name your community</h1></SetupShell>,
 };
 export const StepNavigation: Story = { render: () => <SetupRail step="storage" /> };
-export const CopyRecord: Story = { render: () => <CopyButton label="value" value={records[0].value} /> };
+export const CopyRecord: StoryObj<typeof CopyButton> = {
+  args: { label: "value", value: records[0].value },
+  render: (args) => <CopyButton label={args.label} value={args.value} />,
+};
 export const DnsRecord: Story = {
   render: () => <RecordRow copy label="Name" value={records[0].name} />,
 };

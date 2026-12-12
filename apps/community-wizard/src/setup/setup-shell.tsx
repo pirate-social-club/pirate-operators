@@ -3,7 +3,7 @@
 // sheet "Proposed · Simple setup". Components take plain props and own no
 // server state, so Storybook and the installed Wizard render the same markup.
 import type { JSX } from "@solidjs/web";
-import { createContext, createSignal, For, onCleanup, Show, useContext, type ParentProps } from "solid-js";
+import { createContext, createEffect, createSignal, For, Show, useContext, type ParentProps } from "solid-js";
 import {
   Button,
   IconArrowLeft,
@@ -409,28 +409,38 @@ export function SetupField(props: SetupFieldProps) {
   );
 }
 
-export function CopyButton(props: { value: string; label: string }) {
+/** Standalone feedback stacks under the button. A grid row can use
+ * class="contents" to span the feedback across all of its columns. */
+export function CopyButton(props: { value: string; label: string; class?: string }) {
   const [status, setStatus] = createSignal<"idle" | "pending" | "copied" | "failed">("idle");
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let disposed = false;
-  onCleanup(() => {
-    disposed = true;
-    clearTimeout(timer);
-  });
+  let generation = 0;
+  createEffect(
+    () => props.value,
+    () => {
+      setStatus("idle");
+      return () => {
+        // A pending clipboard write can finish after replacement or unmount.
+        generation++;
+        clearTimeout(timer);
+      };
+    },
+  );
   const copy = async () => {
+    const current = generation;
     clearTimeout(timer);
     setStatus("pending");
     try {
       await navigator.clipboard.writeText(props.value);
-      if (disposed) return;
+      if (current !== generation) return;
       setStatus("copied");
       timer = setTimeout(() => setStatus("idle"), 2000);
     } catch {
-      if (!disposed) setStatus("failed");
+      if (current === generation) setStatus("failed");
     }
   };
   return (
-    <>
+    <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
       <Button
         aria-label={status() === "copied" ? `${props.label} copied` : `Copy ${props.label}`}
         class="size-9 text-muted-foreground"
@@ -444,10 +454,10 @@ export function CopyButton(props: { value: string; label: string }) {
         </Show>
       </Button>
       <Show when={status() === "failed"}>
-        <span class="w-full text-sm text-destructive-text" role="alert">
+        <span class="col-span-full block text-sm text-destructive-text" role="alert">
           Couldn’t copy. Copy the {props.label} manually.
         </span>
       </Show>
-    </>
+    </span>
   );
 }
