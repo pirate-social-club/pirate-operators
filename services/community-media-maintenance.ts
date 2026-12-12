@@ -7,6 +7,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
+  MediaError,
   PUBLIC_RETENTION_MS,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -75,6 +76,25 @@ export async function eraseCommunityMedia(
   }
 }
 
+// A concurrent writer owns the newer revision. Leave it for the next sweep.
+async function saveRecovery(
+  service: CommunityMedia,
+  record: MediaRecord,
+  changes: Partial<MediaRecord>,
+) {
+  try {
+    return await service.ports.repository.save(record, changes);
+  } catch (error) {
+    if (
+      error instanceof MediaError &&
+      error.status === 409 &&
+      error.code === "media_state_changed"
+    )
+      return null;
+    throw error;
+  }
+}
+
 export async function recoverCommunityMedia(
   service: CommunityMedia,
   after = "",
@@ -89,10 +109,12 @@ export async function recoverCommunityMedia(
         (["uploading", "receiving"].includes(record.state) &&
           service.ports.now() >= record.uploadExpiresAt))
     ) {
-      record = await service.ports.repository.save(record, {
+      const saved = await saveRecovery(service, record, {
         state: "expired",
         erasePending: true,
       });
+      if (!saved) continue;
+      record = saved;
     }
     if (terminal(record)) {
       await service.erase(record);
@@ -120,7 +142,7 @@ export async function recoverCommunityMedia(
       ["receiving", "processing"].includes(record.state) &&
       (record.leaseUntil ?? 0) <= service.ports.now()
     ) {
-      record = await service.ports.repository.save(record, {
+      const saved = await saveRecovery(service, record, {
         state:
           record.state === "receiving"
             ? "uploading"
@@ -131,6 +153,8 @@ export async function recoverCommunityMedia(
         leaseUntil: undefined,
         error: "media_worker_interrupted",
       });
+      if (!saved) continue;
+      record = saved;
     }
     if (
       record.state === "queued" ||
