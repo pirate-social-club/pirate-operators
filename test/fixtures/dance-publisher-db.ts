@@ -16,4 +16,10 @@ export async function installDanceJournal(db: D1Database) {
     assert.ok(ddl);
     await db.prepare(ddl).run();
   }
+
+  const triggers = sql
+    .split(/\n/)
+    .filter((line) => /^CREATE TRIGGER dance_(attempt|outbox)_/.test(line));
+  assert.equal(triggers.length, 4);
+  for (const ddl of triggers) await db.prepare(ddl).run();
 }

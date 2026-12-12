@@ -41,7 +41,10 @@ async function fixture(t: TestContext) {
       cacheTime: 0,
       transport: http(node.url, { retryCount: 0 }),
     });
-  function submit(fault?: "before" | "after", quote?: bigint) {
+  function submit(
+    fault?: "before" | "after" | "oracleOffline",
+    quote?: bigint,
+  ) {
     const rpc = client();
     const send: PublicClient["sendRawTransaction"] = async (p) => {
       sent.push(p.serializedTransaction);
@@ -55,6 +58,13 @@ async function fixture(t: TestContext) {
       client: {
         ...rpc,
         sendRawTransaction: send,
+        ...(fault === "oracleOffline"
+          ? {
+              estimateGas: async () => {
+                throw Error("estimation unavailable");
+              },
+            }
+          : {}),
         ...(quote ? { getGasPrice: async () => quote } : {}),
       },
     });
@@ -128,6 +138,7 @@ test("unproven consumption or a corrupt attempt cannot cause a fresh Dance send"
   await f.node.rpc("anvil_setNonce", [f.publisher.address, "0x1"]);
   await assert.rejects(() => f.submit());
   assert.equal(f.sent.length, 1);
+  await f.db.prepare("DROP TRIGGER dance_attempt_no_update").run();
   await f.db
     .prepare("UPDATE dance_transaction_attempts SET raw_transaction='0x01'")
     .run();
@@ -150,4 +161,34 @@ test("mined reverted Dance command is held after a lost acknowledgement", async 
   );
   await assert.rejects(() => f.submit(), /dance_canonical_tx_reverted/);
   assert.equal(f.sent.length, 1);
+});
+
+test("a mined Dance command with a dropped send reply returns its receipt in the same call", async (t) => {
+  const f = await fixture(t);
+  const receipt = await f.submit("after");
+  assert.equal(receipt.transactionHash, keccak256(f.sent[0]!));
+  assert.equal(f.sent.length, 1);
+  assert.equal(await f.count("dance_transaction_attempts"), 1);
+});
+
+test("a Dance quote above the publisher ceiling cannot consume a nonce", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(
+    () => f.submit(undefined, 10_000_000_000n),
+    /dance_publisher_fee_exceeds_cap/,
+  );
+  assert.equal(await f.count("transaction_guards"), 0);
+  assert.equal(f.sent.length, 0);
+  assert.equal((await f.submit()).status, "success");
+});
+
+test("recovering a pre-signed Dance command does not need a second gas estimate", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(() => f.submit("before"));
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    (await f.submit("oracleOffline")).transactionHash,
+    keccak256(f.sent[0]!),
+  );
+  assert.equal(f.sent.length, 2);
 });

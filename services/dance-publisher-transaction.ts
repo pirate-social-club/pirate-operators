@@ -11,8 +11,19 @@ import {
   type TransactionSerializedLegacy,
 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
-import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import {
+  canonical,
+  CommunityError,
+  hashJson,
+  insist,
+} from "../packages/community/common.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
+
+// Per wire command on chain 6343. These bounds also admit the local
+// chain's default fee schedule. Dance does not debit a Song grant.
+const maximumGas = 2_000_000n;
+const maximumGasPrice = 2_000_000_000n;
+const maximumFee = 2_000_000_000_000_000n;
 
 interface DanceCommand {
   db: D1Database;
@@ -23,13 +34,11 @@ interface DanceCommand {
   data: Hex;
 }
 
-async function nextNonce(client: PublicClient, address: Address) {
-  const [latest, pending] = await Promise.all([
+async function counts(client: PublicClient, address: Address) {
+  return Promise.all([
     client.getTransactionCount({ address, blockTag: "latest" }),
     client.getTransactionCount({ address, blockTag: "pending" }),
   ]);
-  insist(latest === pending, "publication_operator_not_quiescent", 409);
-  return latest;
 }
 
 type Attempt = {
@@ -94,7 +103,9 @@ export async function sendDanceCommand(
     );
     nonce = tx.nonce;
   } else {
-    nonce = await nextNonce(client, address);
+    const [latest, pending] = await counts(client, address);
+    insist(latest === pending, "publication_operator_not_quiescent", 409);
+    nonce = latest;
     const guard = publisherNonce(db, address, nonce);
     insist(!(await guard.owner()), "publication_nonce_conflict", 409);
     const [gasPrice, estimate, balance] = await Promise.all([
@@ -104,10 +115,15 @@ export async function sendDanceCommand(
     ]);
     const gas = (estimate * 120n + 99n) / 100n;
     insist(
-      gas > 0n && gasPrice > 0n && balance >= gas * gasPrice,
-      "dance_publisher_funding_required",
-      503,
+      gas > 0n &&
+        gas <= maximumGas &&
+        gasPrice > 0n &&
+        gasPrice <= maximumGasPrice &&
+        gas * gasPrice <= maximumFee,
+      "dance_publisher_fee_exceeds_cap",
+      409,
     );
+    insist(balance >= gas * gasPrice, "dance_publisher_funding_required", 503);
     raw = await publisher.signTransaction({
       type: "legacy",
       chainId: 6343,
@@ -140,6 +156,8 @@ export async function sendDanceCommand(
       // Even if only the acknowledgement was lost, defer to a fresh read.
       const winner = await guard.owner();
       insist(!winner || winner === hash, "publication_nonce_conflict", 409);
+      if (winner === hash)
+        throw new CommunityError("dance_canonical_tx_pending", 503);
       throw error;
     }
   }
@@ -158,7 +176,7 @@ export async function sendDanceCommand(
       throw error;
     }
     insist(
-      receipt.transactionHash === hash &&
+      receipt.transactionHash.toLowerCase() === hash &&
         receipt.from.toLowerCase() === payload.publisher &&
         receipt.to?.toLowerCase() === payload.verifier,
       "dance_canonical_receipt_invalid",
@@ -183,22 +201,32 @@ export async function sendDanceCommand(
     } catch (error) {
       if (!(error instanceof TransactionNotFoundError)) throw error;
     }
-    await client.estimateGas(call);
+  }
+  const [latest, pending] = await counts(client, address);
+  if (latest !== nonce || pending !== nonce) {
+    const receipt = await observe();
+    if (receipt) return receipt;
+    throw new CommunityError("dance_canonical_tx_pending", 503);
+  }
+  let submitted: Hex;
+  try {
+    submitted = await client.sendRawTransaction({ serializedTransaction: raw });
+  } catch {
+    // The node may have mined the journaled bytes before losing its reply.
+    const receipt = await observe();
+    if (receipt) return receipt;
+    throw new CommunityError("dance_canonical_tx_pending", 503);
   }
   insist(
-    (await nextNonce(client, address)) === nonce,
-    "dance_canonical_tx_pending",
+    submitted.toLowerCase() === hash,
+    "dance_canonical_tx_hash_mismatch",
     503,
   );
-  const submitted = await client.sendRawTransaction({
-    serializedTransaction: raw,
-  });
-  insist(submitted === hash, "dance_canonical_tx_hash_mismatch", 503);
   // Only the journaled hash is admissible. Do not follow fee replacements.
-  for (let i = 0; i < 8; i++) {
-    if (i) await new Promise((resolve) => setTimeout(resolve, 250));
+  for (const delay of [0, 100, 200, 400, 800, 1000, 1000, 1000, 1000]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const receipt = await observe();
     if (receipt) return receipt;
   }
-  insist(false, "dance_canonical_tx_pending", 503);
+  throw new CommunityError("dance_canonical_tx_pending", 503);
 }
