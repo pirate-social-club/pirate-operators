@@ -50,6 +50,8 @@ export interface CommunityAccountProps {
     termsUrl: string;
     privacyUrl: string;
   };
+  /** Called after an owner profile mutation commits cleanly. */
+  onProfileSaved?: () => void;
   services?: ProfileSettingsServices;
 }
 const publicHref = (id: string) => `/#profile-${encodeURIComponent(id)}`;

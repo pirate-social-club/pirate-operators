@@ -1995,6 +1995,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}
           learningPolicy={capabilities()?.learningPolicy}
+          onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
           services={{
             privateHistory: savedKaraokeHistory.available()
               ? savedKaraokeHistory.download
