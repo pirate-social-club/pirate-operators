@@ -37,6 +37,7 @@ import {
   type DanceReviewView,
 } from "./dance-review-controller.ts";
 import {
+  dancePublicationPending,
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
@@ -219,7 +220,8 @@ export function DanceReviewPage(props: {
     stopObservation();
     if (
       !active ||
-      !danceReviewPending(view.result) ||
+      (!danceReviewPending(view.result) &&
+        !dancePublicationPending(view.result)) ||
       journey.getSnapshot().matches({ review: "error" }) ||
       document.visibilityState === "hidden"
     )
