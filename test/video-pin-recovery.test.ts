@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import {
+  encodeDeployData, erc6492SignatureValidatorAbi,
+  erc6492SignatureValidatorByteCode, hashTypedData,
+} from "viem";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -233,6 +237,18 @@ test("an unseen uncertain add stays pending until visible, then survives a lost 
   assert.equal(f.provider.removals, 1);
 });
 
+test("a lost removal reply can be reconciled against a nonempty bucket after restart", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  await f.restart();
+  const other = (await preparePin(new Uint8Array([7]), "video/mp4")).uri.slice(7);
+  f.provider.list = () => Response.json({ Keys: { [other]: { Type: "direct" } } });
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 1);
+});
+
 test("only a specific missing root can complete withdrawal after a lost reply", async (t) => {
   const f = await setup(t);
   await f.run();
@@ -332,7 +348,7 @@ test("expiry during the final authority check prevents dispatch", async (t) => {
 });
 
 test("the service checks closing configuration even for a signed no-cost removal", async (t) => {
-  const { pins, grant } = await setup(t);
+  const { pins, grant, provider } = await setup(t);
   const {
     communityId,
     controller,
@@ -393,17 +409,40 @@ test("the service checks closing configuration even for a signed no-cost removal
     custodyBindingDigest: hashText("fixture-custody"),
   };
   let revision = 0;
+  let purchase = false;
+  const expected = encodeDeployData({
+    abi: erc6492SignatureValidatorAbi,
+    bytecode: erc6492SignatureValidatorByteCode,
+    args: [config.controller, hashTypedData(ownerAuthorizationTypedData(authorization, config)), body.authorization.signature],
+  });
+  const client = {
+    getChainId: async () => 6343,
+    getBlock: async () => ({
+      hash: hashText("safe"), number: 1n, timestamp: BigInt(Math.floor(Date.now() / 1000)),
+    }),
+    call: async ({ data }: {data: string}) => ({ data: data === expected ? "0x01" : "0x00" }),
+  };
   const service = communityReleaseService({
     installationId,
     pins,
     deployment: deployment as never,
     currentAttachment: async () => ({ ...body, digest: hashJson(body) }),
-    currentConfiguration: async () => ({
-      ...config,
-      configurationRevision: ++revision,
-    }),
-    managedGrant: { reconcile: async () => assert.fail("unexpected purchase") },
-    source: { signer: publisher, chain: {} as never },
+    currentConfiguration: async () => {
+      revision++;
+      return { ...config, configurationRevision: purchase && !provider.adds ? 1 : revision };
+    },
+    managedGrant: { reconcile: async () => {
+      assert(purchase);
+      return {
+        selectionDigest: body.selection.selectionDigest,
+        grantDigest: grant.sha256,
+        admissionReference: selection.admissionReference,
+        state: "attached" as const,
+      };
+    } },
+    source: { signer: publisher, chain: {
+      ownerVerification: { client, now: () => Math.floor(Date.now() / 1000), maxSafeBlockAgeSeconds: 180n },
+    } as never },
   });
   const response = await service(await request(post, true));
   assert.deepEqual(await response.json(), {
@@ -414,6 +453,19 @@ test("the service checks closing configuration even for a signed no-cost removal
     pins.video(await request(post), config, grant, async () => {}),
     /video_pin_withdrawn/,
   );
+
+  // Opening and both purchase checks see one configuration. A later change
+  // must not mask a paid result. A no-cost replay still checks on return.
+  purchase = true;
+  revision = 0;
+  const paid = await service(await request(second));
+  assert.equal(paid.status, 200, JSON.stringify(await paid.json()));
+  assert.equal(provider.adds, 1);
+  purchase = false;
+  revision = 0;
+  const replay = await service(await request(second));
+  assert.equal(replay.status, 403);
+  assert.deepEqual(await replay.json(), { error: "community_authority_changed" });
 });
 
 test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {

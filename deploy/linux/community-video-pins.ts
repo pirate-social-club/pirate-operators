@@ -58,7 +58,7 @@ async function removeRoot(
         },
       ),
     );
-    const raw = await readBounded(response, 65536, false);
+    const raw = await readBounded(response, verb === "ls" ? 1024 * 1024 : 65536, false);
     const body = object(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
     );
@@ -83,7 +83,11 @@ async function removeRoot(
     );
     return body;
   };
-  const retained = async (acknowledged = false) => {
+  const attempted = await db
+    .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
+    .bind(id)
+    .first();
+  const retained = async (afterAttempt: boolean) => {
     const result = await rpc("ls");
     if (!result) return false;
     const keys = object(result.Keys);
@@ -91,26 +95,25 @@ async function removeRoot(
       // A filtered lookup returning only unrelated roots is ambiguous on
       // its own. Some providers return a bucket listing even with arg set.
       const others = Object.entries(keys);
-      insist(!others.length || acknowledged, "video_unpin_pending", 503);
+      insist(!others.length || afterAttempt, "video_unpin_pending", 503);
       for (const [other, pin] of others) {
         ipfsUri("ipfs://" + other);
-        insist(object(pin).Type === "recursive", "video_unpin_pending", 503);
+        const type = object(pin).Type;
+        insist(
+          type === "recursive" || type === "direct" || type === "indirect",
+          "video_unpin_pending",
+          503,
+        );
       }
       return false;
     }
     insist(object(keys[cid]).Type === "recursive", "video_unpin_pending", 503);
     return true;
   };
-  if (!(await retained())) {
+  if (!(await retained(!!attempted))) {
     // An unobserved add can still land after a negative lookup.
     insist(
-      confirmed ||
-        (await db
-          .prepare(
-            "SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?",
-          )
-          .bind(id)
-          .first()),
+      confirmed || attempted,
       "video_pin_outcome_unknown",
       503,
     );
@@ -133,7 +136,7 @@ async function removeRoot(
     "video_unpin_pending",
     503,
   );
-  insist(!(await retained(result !== null)), "video_unpin_pending", 503);
+  insist(!(await retained(true)), "video_unpin_pending", 503);
 }
 
 /** The local executor serializes video pin and removal requests under its

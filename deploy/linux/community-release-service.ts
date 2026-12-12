@@ -228,7 +228,10 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           grant,
           beforePurchase,
         );
-        await checkClosingConfiguration();
+        // Match Song pins. A confirmed, freshly authorized purchase has
+        // already committed. Never conceal its receipt behind a later drift.
+        if (response.status !== 200 || !beforePurchaseCompleted)
+          await checkClosingConfiguration();
         return response;
       }
       const baseTransport = input.source.transport;
