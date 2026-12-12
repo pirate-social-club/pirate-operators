@@ -1204,3 +1204,307 @@ test("withdrawal erases local bytes even when publisher authority is unavailable
     [1n, 2n],
   );
 });
+
+type VideoOperation =
+  import("../packages/community-media/contracts.ts").VideoOperation;
+type HideHistoryEntry = {
+  operation: VideoOperation;
+  reason: "unsent" | "reverted";
+};
+
+async function feeRows(posting: PostingPorts, reservationId: string) {
+  return (
+    await posting.db
+      .prepare(
+        "SELECT period,status,actual FROM spending_reservations WHERE reservation_id=? AND asset='post_fee_wei'",
+      )
+      .bind(reservationId)
+      .all<{ period: string; status: string; actual: string | null }>()
+  ).results;
+}
+
+function countHiddenPins(f: Awaited<ReturnType<typeof setup>>) {
+  const original = f.service.ports.video!.pin;
+  let count = 0;
+  f.service.ports.video!.pin = async (req) => {
+    const body = await req.clone().arrayBuffer();
+    const offset = 4 + new DataView(body).getUint32(0);
+    const {
+      message: { action, scope },
+    } = JSON.parse(new TextDecoder().decode(body.slice(4, offset)));
+    if (action === "pin" && scope.role === "hidden") count++;
+    return original(req);
+  };
+  return () => count;
+}
+
+async function assertRecoveredHide(
+  f: Awaited<ReturnType<typeof setup>>,
+  opts: {
+    id: string;
+    oldHide: VideoOperation;
+    oldHideRaw: Hex;
+    staleNonce: number;
+    hiddenPins: () => number;
+    period: string;
+    expectedOldFeeRows: Array<{
+      period: string;
+      status: string;
+      actual: string | null;
+    }>;
+    priorSpentWei: bigint;
+    quotaRequestId: string;
+  },
+) {
+  const {
+    id,
+    oldHide,
+    oldHideRaw,
+    staleNonce,
+    hiddenPins,
+    period,
+    expectedOldFeeRows,
+    priorSpentWei,
+    quotaRequestId,
+  } = opts;
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  f.posts.mine();
+  await restarted.recover();
+
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, false);
+  assert.equal(row.videoPost?.removed, true);
+
+  const newHide = row.videoPost?.hide;
+  assert.ok(newHide);
+  assert.notEqual(newHide.operation_id, oldHide.operation_id);
+  const newHideRaw = JSON.parse(newHide.prepared_json).replay
+    .signedTransaction as Hex;
+  assert.equal(parseTransaction(newHideRaw).nonce, staleNonce + 1);
+
+  const oldPub = JSON.parse(oldHide.request_json).publication;
+  const newPub = JSON.parse(newHide.request_json).publication;
+  assert.equal(newPub.manifestURI, oldPub.manifestURI);
+  assert.equal(newPub.manifestSha256, oldPub.manifestSha256);
+
+  const hideEvents = (await f.logs()).filter(
+    (e) => e.args.postId === row.videoPost!.postId && e.args.revision === 2n,
+  );
+  assert.equal(hideEvents.length, 1);
+  const hideEvent = hideEvents[0]!;
+  assert.equal(hideEvent.args.kind, 1);
+  assert.equal(hideEvent.args.revision, 2n);
+  assert.equal(hideEvent.args.manifestURI, oldPub.manifestURI);
+  assert.equal(hideEvent.args.manifestSha256, oldPub.manifestSha256);
+  assert.equal(hideEvent.transactionHash, keccak256(newHideRaw));
+  const hideTx = await f.posts.client.getTransaction({
+    hash: hideEvent.transactionHash,
+  });
+  assert.equal(hideTx.nonce, staleNonce + 1);
+  assert.equal(
+    JSON.parse(new TextDecoder().decode(f.pins.get(hideEvent.args.manifestURI)))
+      .visibility,
+    "hidden",
+  );
+
+  assert.equal(hiddenPins(), 1);
+  assert.equal(f.pins.size, 1);
+  assert.equal(f.posts.broadcasts(), 3);
+  const hideReceipt = await f.posts.client.getTransactionReceipt({
+    hash: hideEvent.transactionHash,
+  });
+  const hideCost = hideReceipt.gasUsed * hideReceipt.effectiveGasPrice;
+  assert.deepEqual(
+    await feeRows(f.posting, oldHide.operation_id + ":fee"),
+    expectedOldFeeRows,
+  );
+  assert.deepEqual(await feeRows(f.posting, newHide.operation_id + ":fee"), [
+    { period, status: "settled", actual: String(hideCost) },
+  ]);
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.deepEqual(
+    await f.posting.db
+      .prepare(
+        "SELECT reserved,spent FROM spending_budgets WHERE period=? AND asset='post_fee_wei'",
+      )
+      .bind(period)
+      .first(),
+    { reserved: "0", spent: String(priorSpentWei + hideCost) },
+  );
+
+  const hideHistory = (
+    row.videoPost as typeof row.videoPost & { hideHistory?: HideHistoryEntry[] }
+  )?.hideHistory;
+  assert.equal(hideHistory?.length, 1);
+  const entry = hideHistory![0]!;
+  assert.equal(entry.reason, "unsent");
+  assert.equal(entry.operation.operation_id, oldHide.operation_id);
+  assert.equal(entry.operation.job_id, oldHide.job_id);
+  assert.equal(entry.operation.request_json, oldHide.request_json);
+  assert.equal(entry.operation.request_hash, oldHide.request_hash);
+  assert.equal(entry.operation.prepared_json, oldHide.prepared_json);
+  assert.equal(
+    JSON.parse(entry.operation.prepared_json).replay.signedTransaction,
+    oldHideRaw,
+  );
+
+  await f.queue(quotaRequestId);
+}
+
+test("hide held before transport via fee refusal recovers at a fresh nonce after Song consumes nonce N and grant renews", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("hide_refusal_recovery");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.equal(f.posts.broadcasts(), 1);
+
+  const hiddenPins = countHiddenPins(f);
+  f.ports.quota.perAccount = 1;
+
+  // Hold the initial hide before transport by refusing its owner fee reservation.
+  let refuseHideFee = true;
+  f.posting.ownerReservationCondition = async () =>
+    refuseHideFee
+      ? { clause: "0", binds: [], code: "funding_cap_exhausted" }
+      : { clause: "1", binds: [], code: "funding_cap_exhausted" };
+
+  await f.service.withdraw(id, actor);
+  refuseHideFee = false;
+  delete f.posting.ownerReservationCondition;
+
+  const held = await f.repository.get(id);
+  assert.equal(held.erasePending, true);
+  assert.ok(!held.videoPost?.removed);
+  const oldHide = held.videoPost?.hide;
+  assert.ok(oldHide);
+  const oldHideRaw = JSON.parse(oldHide.prepared_json).replay
+    .signedTransaction as Hex;
+  const staleNonce = parseTransaction(oldHideRaw).nonce!;
+  assert.equal(f.posts.broadcasts(), 1);
+  assert.deepEqual(await feeRows(f.posting, oldHide.operation_id + ":fee"), []);
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(hiddenPins(), 1);
+  await assert.rejects(f.queue("quota_blocked_refusal"), /media_capacity_full/);
+
+  // Another Web2 Song wins and consumes nonce N while the hide is held.
+  const song = await prepareSong(f);
+  const songRaw = JSON.parse(song.prepared_json!).replay
+    .signedTransaction as Hex;
+  assert.equal(parseTransaction(songRaw).nonce, staleNonce);
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 2);
+  f.posts.mine();
+  await executePosting(song, f.posting);
+  assert.deepEqual(await heldFees(f.posting), []);
+
+  // Renew the owner grant into the next window, then recover via restart and two ticks.
+  const prior = f.owner.grant;
+  const next = {
+    ...prior,
+    validFrom: prior.expiresAt + 60,
+    expiresAt: prior.expiresAt + 3600,
+  };
+  next.sha256 = ownerGrantDigest(next);
+  const nextPeriod = `${next.validFrom}-${next.expiresAt}`;
+  f.posting.ownerGrant = validateOwnerGrant(next);
+  f.posting.bounds = { ...f.posting.bounds, expiresAt: next.expiresAt };
+  t.mock.timers.enable({ apis: ["Date"], now: next.validFrom * 1000 });
+  f.setNow(next.validFrom * 1000);
+  await claimOwnerWindow(f.posting.db, next);
+
+  await assertRecoveredHide(f, {
+    id,
+    oldHide,
+    oldHideRaw,
+    staleNonce,
+    hiddenPins,
+    period: nextPeriod,
+    expectedOldFeeRows: [],
+    priorSpentWei: 0n,
+    quotaRequestId: "quota_released_refusal",
+  });
+});
+
+test("hide paused before final claim settles old fee to zero after competing Song wins and recovers at a fresh nonce", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("hide_preflight_loss_recovery");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.equal(f.posts.broadcasts(), 1);
+
+  const [createEvent] = await f.logs();
+  const createReceipt = await f.posts.client.getTransactionReceipt({
+    hash: createEvent!.transactionHash,
+  });
+  const createCost = createReceipt.gasUsed * createReceipt.effectiveGasPrice;
+
+  const hiddenPins = countHiddenPins(f);
+  f.ports.quota.perAccount = 1;
+
+  // Prepare a competing Song at the same nonce N before the hide reaches final claim.
+  const songPorts: PostingPorts = { ...f.posting };
+  const song = await prepareSong(f, songPorts);
+  const songRaw = JSON.parse(song.prepared_json!).replay
+    .signedTransaction as Hex;
+  const staleNonce = parseTransaction(songRaw).nonce!;
+
+  let raced = false;
+  f.posting.beforeBroadcast = async () => {
+    if (raced) return;
+    raced = true;
+    await assert.rejects(executePosting(song, songPorts), /publication_pending/);
+  };
+
+  await f.service.withdraw(id, actor);
+  delete f.posting.beforeBroadcast;
+  assert.equal(raced, true);
+
+  const stalled = await f.repository.get(id);
+  assert.equal(stalled.erasePending, true);
+  assert.ok(!stalled.videoPost?.removed);
+  const oldHide = stalled.videoPost?.hide;
+  assert.ok(oldHide);
+  const oldHideRaw = JSON.parse(oldHide.prepared_json).replay
+    .signedTransaction as Hex;
+  assert.equal(parseTransaction(oldHideRaw).nonce, staleNonce);
+  assert.equal(f.posts.broadcasts(), 2);
+  assert.equal(hiddenPins(), 1);
+
+  // Prove the old hide's fee reservation settled to zero immediately upon losing the claim.
+  const priorPeriod = `${f.owner.grant.validFrom}-${f.owner.grant.expiresAt}`;
+  const zeroFeeRow = [{ period: priorPeriod, status: "settled", actual: "0" }];
+  assert.deepEqual(
+    await feeRows(f.posting, oldHide.operation_id + ":fee"),
+    zeroFeeRow,
+  );
+  await assert.rejects(
+    f.queue("quota_blocked_preflight"),
+    /media_capacity_full/,
+  );
+
+  // Mine and confirm the winning Song so nonce N is consumed on chain.
+  f.posts.mine();
+  await executePosting(song, songPorts);
+  const songReceipt = await f.posts.client.getTransactionReceipt({
+    hash: keccak256(songRaw),
+  });
+  const songCost = songReceipt.gasUsed * songReceipt.effectiveGasPrice;
+  assert.deepEqual(await heldFees(f.posting), []);
+
+  await assertRecoveredHide(f, {
+    id,
+    oldHide,
+    oldHideRaw,
+    staleNonce,
+    hiddenPins,
+    period: priorPeriod,
+    expectedOldFeeRows: zeroFeeRow,
+    priorSpentWei: createCost + songCost,
+    quotaRequestId: "quota_released_preflight",
+  });
+});
