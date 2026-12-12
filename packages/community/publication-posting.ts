@@ -788,12 +788,10 @@ export async function reconcilePosting(
   const [latest, pending] = await publisherCounts(ports);
   if (sharesPublisher(ports)) {
     if (latest !== tx.nonce || pending !== tx.nonce) return { kind: "unknown" };
-    // Guarded hides claim only at dispatch. A sweep after a lost media
+    // Guarded videos claim only at dispatch. A sweep after a lost media
     // write reply must not create a claim for an attempt that never sent.
-    // Preserve the conservative fence for creates and older video journals.
-    const claim =
-      ports.videoRevision === 1 ||
-      (ports.videoRevision === 2 && prepared.payload.nonceGuard !== true);
+    // Older video journals may have sent without first claiming the nonce.
+    const claim = ports.videoRevision && prepared.payload.nonceGuard !== true;
     const owner = await nonceOwner(ports, tx.nonce, claim ? tx.hash : undefined);
     if (owner && owner !== tx.hash) return { kind: "unknown" };
   } else if (latest > tx.nonce || pending > tx.nonce) return { kind: "unknown" };

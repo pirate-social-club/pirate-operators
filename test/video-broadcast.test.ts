@@ -1910,3 +1910,47 @@ test("nine competing Songs cannot exhaust hide history during a funding hold", a
     { period: next.validFrom + "-" + next.expiresAt, status: "settled", actual: "250000000000" },
   ]);
 });
+
+test("withdrawal after a pre-claim create crash leaves the nonce available to a Song", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("withdraw_preclaim_create");
+  const save = f.repository.save.bind(f.repository);
+  let interrupted = false;
+  f.repository.save = async (record, changes) => {
+    const saved = await save(record, changes);
+    const operation = changes.videoPost?.operation;
+    if (operation && "retryAt" in operation && typeof operation.retryAt === "number") {
+      interrupted = true;
+      f.repository.save = save;
+      throw Error("create marker committed before nonce claim");
+    }
+    return saved;
+  };
+  await f.service.process(id);
+  assert.equal(interrupted, true);
+  await f.service.withdraw(id, actor);
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  await restarted.recover();
+  const held = await f.repository.get(id);
+  const create = held.videoPost!.operation!;
+  assert.equal(held.erasePending, true);
+  assert.equal(f.posts.broadcasts(), 0);
+  assert.deepEqual(await heldFees(f.posting), [create.operation_id + ":fee"]);
+
+  const song = await prepareSong(f);
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  f.posts.mine();
+  assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
+  await restarted.recover();
+  await restarted.recover();
+  const closed = await f.repository.get(id);
+  assert.equal(closed.erasePending, false);
+  assert.equal(closed.videoPost!.removed, true);
+  assert.equal(closed.videoPost!.operation?.prepared_json, create.prepared_json);
+  assert.equal(closed.videoPost!.hide, undefined);
+  assert.equal((await feeRows(f.posting, create.operation_id + ":fee"))[0]?.actual, "0");
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(f.posts.broadcasts(), 1);
+  assert.deepEqual((await f.logs()).map((event) => event.args.kind), [0]);
+});
