@@ -62,6 +62,25 @@ test("axe violations and non-a11y reporter failure fail", () => {
   other.events[0].payload.reporters.push({ type: "interaction", status: "failed" });
   assert.equal(check(other).passed, false);
 });
+test("avatar label violations cannot be waived by old review evidence", () => {
+  const state = evidence();
+  const finish = state.events[0].payload;
+  finish.status = "error";
+  const axe = finish.reporters[0];
+  axe.status = "failed";
+  const rule = "label-content-name-mismatch";
+  const target = ".p-0";
+  const name = "Open profile";
+  axe.result.violations.push({
+    id: rule,
+    nodes: [{ target: [target], html: '<button aria-label="Open profile">' }],
+  });
+  const result = classify("screen--ready", state, size, [], [{ rule, target, name }]);
+  assert.equal(result.passed, false);
+  assert.ok(result.failures.includes("a11y_failure"));
+  assert.ok(result.failures.includes("unsuccessful_story_status"));
+  assert.equal(result.axe.violations, 1);
+});
 test("wrong initial size, wrong height and a second run all fail", () => {
   for (const phases of [
     [phase("rendering", 1440, 1000), phase("playing"), phase("completed")],
