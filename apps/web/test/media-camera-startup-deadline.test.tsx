@@ -150,6 +150,7 @@ interface PlayAttempt {
 }
 
 interface HarnessOptions {
+  readonly rejectRemote?: boolean;
   readonly lateDuration?: boolean;
   readonly onVideoPlay: (attempt: PlayAttempt, index: number) => void;
 }
@@ -308,13 +309,15 @@ async function mountCaptureHarness(options: HarnessOptions) {
   let guideReleases = 0;
   let guidePauses = 0;
   let guidePlays = 0;
-  const createGuideAudio = (): GuideAudio => {
+  const createGuideAudio = (url: string): GuideAudio => {
     const listeners = new Map<string, Set<() => void>>();
     return {
       currentTime: 0,
       readyState: 4,
       play: async () => {
         guidePlays += 1;
+        if (options.rejectRemote && url.startsWith("https:"))
+          throw new DOMException("Unsupported stream", "NotSupportedError");
         for (const listener of listeners.get("playing") ?? []) listener();
       },
       pause: () => {
@@ -344,7 +347,9 @@ async function mountCaptureHarness(options: HarnessOptions) {
       return {
         postId: request.postId,
         title: "Fixture Song",
-        audioUrl: "blob:fixture-song",
+        audioUrl: options.rejectRemote
+          ? "https://community.example/song.mp3"
+          : "blob:fixture-song",
       };
     },
     songPicker: async () => ({
@@ -674,4 +679,16 @@ test("song duration arriving on loadeddata without durationchange unlocks captur
       attempt.playDeferred.resolve();
     },
   });
+});
+
+test("a rejected remote stream must play from the verified guide before capture", async () => {
+  const harness = await mountCaptureHarness({
+    rejectRemote: true,
+    onVideoPlay(attempt) {
+      attempt.playDeferred.resolve();
+    },
+  });
+  expect(harness.guidePlays()).toBe(2);
+  expect(harness.guidePauses()).toBe(2);
+  expect(harness.guideReleases()).toBe(1);
 });

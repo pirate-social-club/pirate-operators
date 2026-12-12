@@ -239,32 +239,52 @@ export class VideoComposerMedia {
   }
 
   async checkPlayback(selection: SoundtrackSelection, signal: AbortSignal) {
-    const audio = this.createGuide(selection.audioUrl);
-    audio.currentTime = selection.bounds.startMs / 1_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const probe = async (url: string) => {
+      signal.throwIfAborted();
+      if (this.disposed) throw aborted();
+      const audio = this.createGuide(url);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancel: () => void = () => {};
+      try {
+        audio.currentTime = selection.bounds.startMs / 1_000;
+        const stopped = new Promise<false>((resolve) => {
+          cancel = () => resolve(false);
+          signal.addEventListener("abort", cancel, { once: true });
+          timer = setTimeout(cancel, GUIDE_BUFFER_TIMEOUT_MS);
+        });
+        const played = await Promise.race([audio.play().then(() => true), stopped]);
+        if (!played || signal.aborted || this.disposed) throw aborted();
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+        audio.pause();
+      }
+    };
+
     try {
-      const played = await Promise.race([
-        audio.play().then(() => true),
-        new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), GUIDE_BUFFER_TIMEOUT_MS);
-        }),
-        new Promise<false>((resolve) => {
-          signal.addEventListener("abort", () => resolve(false), {
-            once: true,
-          });
-        }),
-      ]);
-      if (!played || signal.aborted)
-        throw new Error(
-          "This song won’t play. Try again or choose another song.",
-        );
+      try {
+        await probe(selection.audioUrl);
+      } catch (error) {
+        // Some WebKit streams fail even when the complete song decodes.
+        // Retry playback once with the same verified bytes used for recording.
+        if (
+          !(error instanceof DOMException && error.name === "NotSupportedError") ||
+          !selection.audioUrl.startsWith("https:") ||
+          signal.aborted ||
+          this.disposed
+        )
+          throw error;
+        const source = await this.options.prepareGuideSource(selection.songPostId, signal);
+        try {
+          await probe(source.url);
+        } finally {
+          source.release();
+        }
+      }
     } catch {
       throw new Error(
         "This song won’t play. Try again or choose another song.",
       );
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      audio.pause();
     }
   }
 
