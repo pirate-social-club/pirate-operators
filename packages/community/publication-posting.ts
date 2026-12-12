@@ -10,6 +10,7 @@ import {
   type Hex,
   type TransactionSerializedLegacy,
 } from "viem";
+import { publisherNonce } from "./publisher-nonce.ts";
 import { catalogOwner } from "./owner-policy.ts";
 import type { PrivateKeyAccount } from "viem/accounts";
 import {
@@ -110,38 +111,14 @@ function sharesPublisher(ports: PostingPorts) {
   );
 }
 
-// A durable, namespaced guard binds the nonce to the signed hash. The
-// conditional insert is one SQLite write, even across different workers.
-// Unlike fee reservations these guards have no amount, window or settlement.
-// Continue respecting earlier budget-based claims without creating new ones.
 async function nonceOwner(ports: PostingPorts, nonce: number, claim?: Hex) {
-  insist(
-    Number.isSafeInteger(nonce) && nonce >= 0,
-    "invalid_publication_nonce",
-    503,
+  const guard = publisherNonce(
+    ports.db.withSession("first-primary"),
+    ports.config.publisher,
+    nonce,
   );
-  const db = ports.db.withSession("first-primary");
-  const id = `publisher:6343:${ports.config.publisher}:nonce:${nonce}`;
-  const pattern = id + ":*";
-  const owners = `SELECT request_hash FROM spending_reservations
-      WHERE reservation_id=? AND asset='publication_nonce'
-    UNION SELECT substr(guard_id, -66) AS request_hash FROM transaction_guards
-      WHERE guard_id GLOB ?`;
-  if (claim) {
-    await db
-      .prepare(
-        `INSERT INTO transaction_guards(guard_id,valid)
-         SELECT ?,1 WHERE NOT EXISTS (${owners})`,
-      )
-      .bind(id + ":" + claim, id, pattern)
-      .run();
-  }
-  const { results } = await db
-    .prepare(owners)
-    .bind(id, pattern)
-    .all<{ request_hash: string }>();
-  insist(results.length <= 1, "publication_nonce_conflict", 409);
-  return results.length ? bytes32(results[0]!.request_hash) : undefined;
+  if (claim) await guard.claim(claim, "observe").run();
+  return guard.owner();
 }
 
 function publisherCounts(ports: PostingPorts) {

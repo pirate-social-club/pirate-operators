@@ -490,9 +490,8 @@ function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
 }
 function resolveWeb2PrivateDanceV2Inputs(
   env: CommunityEnv,
-  deployment: CommunityDeploymentProfile,
+  config: CommunityConfig,
   publicReads: PublicReadPorts,
-  communityId: string,
 ): DancePrivatePracticeRuntimeInputs | null {
   if (env.DANCE_PRIVATE_V2_INPUTS) return env.DANCE_PRIVATE_V2_INPUTS;
   if (
@@ -517,10 +516,10 @@ function resolveWeb2PrivateDanceV2Inputs(
   const verdictPublisher = createCanonicalChainVerdictPublisherFromEnv({
     sourceJson: env.DANCE_PRIVATE_V2_SOURCE_JSON,
     publisherPrivateKey: publisherKey as Hex,
-    rpcUrl: deployment.rpcUrl,
+    publisher: config.publisher,
     client: publicReads.client,
     db: env.DB,
-    communityId,
+    communityId: config.communityId,
   });
   return {
     policy,
@@ -539,9 +538,8 @@ function web2PrivateDanceV2Factory(
   return async (config: CommunityConfig) => {
     const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
       env,
-      deployment,
+      config,
       publicReads,
-      config.communityId,
     );
     const currentProfile = communityPrivatePractice(env, deployment);
     insist(

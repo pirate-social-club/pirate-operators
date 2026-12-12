@@ -2191,3 +2191,86 @@ test("withdrawal after a pre-claim create crash leaves the nonce available to a 
   assert.equal(f.posts.broadcasts(), 1);
   assert.deepEqual((await f.logs()).map((event) => event.args.kind), [0]);
 });
+
+async function raceWithDance(t: TestContext) {
+  const f = await setup(t);
+  const { installDanceJournal } = await import(
+    "./fixtures/dance-publisher-db.ts"
+  );
+  await installDanceJournal(f.posting.db);
+  const { sendDanceCommand } = await import(
+    "../services/dance-publisher-transaction.ts"
+  );
+  const attempts: Hex[] = [];
+  const dance = () =>
+    sendDanceCommand({
+      db: f.posting.db,
+      client: {
+        ...f.posts.client,
+        async sendRawTransaction({ serializedTransaction }) {
+          attempts.push(serializedTransaction);
+          throw Error("offline before submission");
+        },
+      },
+      publisher: f.posting.publisher,
+      verifier: "0x000000000000000000000000000000000000d202",
+      communityId: f.posting.config.communityId,
+      data: hashJson("dance"),
+    });
+  return { f, dance, attempts };
+}
+
+test("an unseen Dance send beats a Song after fee reservation and blocks a second post", async (t) => {
+  const { f, dance, attempts } = await raceWithDance(t);
+  const song = await prepareSong(f);
+  await assert.rejects(
+    executePosting(song, {
+      ...f.posting,
+      async beforeBroadcast() {
+        await assert.rejects(dance);
+        assert.equal(attempts.length, 1);
+      },
+    }),
+    /publication_nonce_conflict/,
+  );
+  assert.equal(f.posts.broadcasts(), 0);
+  assert.deepEqual(await heldFees(f.posting), []);
+  await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
+  await assert.rejects(dance);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0] === attempts[1]);
+});
+
+test("a Song winning while Dance signs prevents its send before either transaction is visible", async (t) => {
+  const { f, dance, attempts } = await raceWithDance(t);
+  const song = await prepareSong(f);
+  const send = f.posts.client.sendRawTransaction;
+  f.posts.client.sendRawTransaction = async () => {
+    throw Error("offline before submission");
+  };
+  const sign = f.posting.publisher.signTransaction;
+  f.posting.publisher.signTransaction = async (...args) => {
+    await assert.rejects(
+      executePosting(song, f.posting),
+      /publication_pending/,
+    );
+    return sign(...args);
+  };
+  await assert.rejects(dance);
+  f.posting.publisher.signTransaction = sign;
+  assert.equal(attempts.length, 0);
+  assert.equal(
+    await f.posting.db
+      .prepare("SELECT count(*) AS n FROM dance_transaction_attempts")
+      .first("n"),
+    0,
+  );
+  await assert.rejects(dance, /publication_nonce_conflict/);
+  f.posts.client.sendRawTransaction = send;
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  f.posts.mine();
+  assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
+  await assert.rejects(dance);
+  assert.equal(attempts.length, 1);
+  assert.equal(parseTransaction(attempts[0]!).nonce, 4);
+});

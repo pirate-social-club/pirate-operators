@@ -1,24 +1,21 @@
 /** Real canonical-chain DanceVerdictsV2 verdict publisher ("canonical-chain/1").
  *
  * Publishes private-v2 Dance verdicts directly to a deployed DanceVerdictsV2
- * contract via Viem PublicClient + WalletClient (local anvil or MegaETH),
+ * contract via a journaled local signer (local anvil or MegaETH),
  * verifies the committed VerdictCommittedV2 event against a canonical block at
  * or below the safe head using verifyCanonicalDanceVerdictV2Log, refuses policy
  * hash mismatches, preserves the exact seal-anchored review deadline and
  * recorded reviewer decision timestamp across retries, and returns
  * DanceCanonicalEvidence verified by the canonical V2 reader. */
 import {
-  createWalletClient,
   decodeEventLog,
-  http,
   zeroHash,
-  type Account,
   type Address,
   type Hex,
   type PublicClient,
-  type WalletClient,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { sendDanceCommand } from "./dance-publisher-transaction.ts";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import {
   bytes32,
   hashJson,
@@ -75,8 +72,8 @@ export interface CanonicalChainVerdictPublisherInputs {
   source: DancePublicationSourceV2;
   sourcePin: DanceSourcePin;
   client: PublicClient;
-  walletClient: WalletClient;
-  publisherAccount: Account;
+  db?: D1Database;
+  publisherAccount: PrivateKeyAccount;
   songPostIdForKey(songKey: string): Promise<Hex | null> | Hex | null;
 }
 
@@ -166,11 +163,11 @@ export function parseCanonicalDanceSourceV2(rawJson: string): {
 }
 
 /** Creates a canonical-chain verdict publisher from Worker bindings (D1,
- * PublicClient, RPC URL, publisher private key, and serialized source JSON). */
+ * PublicClient, publisher private key, and serialized source JSON). */
 export function createCanonicalChainVerdictPublisherFromEnv(input: {
   sourceJson: string;
   publisherPrivateKey: Hex;
-  rpcUrl: string;
+  publisher: Address;
   client: PublicClient;
   db: D1Database;
   communityId: string;
@@ -182,15 +179,17 @@ export function createCanonicalChainVerdictPublisherFromEnv(input: {
     503,
   );
   const publisherAccount = privateKeyToAccount(input.publisherPrivateKey);
-  const walletClient = createWalletClient({
-    account: publisherAccount,
-    transport: http(input.rpcUrl, { retryCount: 0 }),
-  });
+  insist(
+    source.domain.chainId === 6343n &&
+      same(publisherAccount.address, input.publisher),
+    "dance_canonical_source_invalid",
+    503,
+  );
   return createCanonicalChainVerdictPublisher({
     source,
     sourcePin,
     client: input.client,
-    walletClient,
+    db: input.db,
     publisherAccount,
     songPostIdForKey: async (songKey) => {
       const row = await input.db
@@ -361,7 +360,7 @@ export function createCanonicalChainVerdictPublisher(
     source,
     sourcePin,
     client,
-    walletClient,
+    db,
     publisherAccount,
     songPostIdForKey,
   } = input;
@@ -369,18 +368,15 @@ export function createCanonicalChainVerdictPublisher(
   const verifier = domain.verifier;
 
   async function sendCommand(data: Hex) {
-    const txHash = await walletClient.sendTransaction({
-      account: publisherAccount,
-      chain: walletClient.chain ?? null,
-      to: verifier,
+    insist(db && domain.chainId === 6343n, "dance_canonical_source_invalid", 503);
+    return sendDanceCommand({
+      db,
+      client,
+      publisher: publisherAccount,
+      verifier,
+      communityId: domain.communityId,
       data,
     });
-    const receipt = await client.waitForTransactionReceipt({
-      hash: txHash,
-      pollingInterval: 50,
-    });
-    insist(receipt.status === "success", "dance_canonical_tx_reverted", 503);
-    return receipt;
   }
 
   async function ensureIdentityBound(

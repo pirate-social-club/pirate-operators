@@ -4600,7 +4600,6 @@ if (cmd[0] === "info") {
       },
       sourcePin: chain.danceSourcePin,
       client: anvil.client,
-      walletClient: chain.publisherWallet,
       publisherAccount,
       songPostIdForKey: (key) => (key === chain.songKey ? chain.songPostId : null),
     });
@@ -4658,7 +4657,6 @@ if (cmd[0] === "info") {
       source: chain.publicationSource,
       sourcePin: chain.danceSourcePin,
       client: anvil.client,
-      walletClient: chain.publisherWallet,
       publisherAccount,
       songPostIdForKey: (key) => (key === chain.songKey ? chain.songPostId : null),
     });
