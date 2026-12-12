@@ -1,5 +1,8 @@
 import type { Hex } from "viem";
-import { MAX_AUDIO_BYTES } from "../packages/community/common.ts";
+import { hashJson, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
+import type { IndexedPost } from "../packages/community/post-index.ts";
+import { validatePost } from "../packages/community/post-manifest.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import type {
   MediaRecord,
@@ -13,6 +16,8 @@ import {
   MediaError,
   readMediaBody,
   requireMedia,
+  SONG_CLIP_POLICY,
+  validateIntent,
 } from "../packages/community-media/validation.ts";
 import { publicIpfsCache } from "./public-ipfs-cache.ts";
 
@@ -39,6 +44,61 @@ export interface DancePrivateRendererEnv {
 
 interface SongManifestRow {
   manifest_json: string;
+}
+
+/** The application checks chain authority before and after processing. Rebind
+ * its measured song to the current indexed manifest without a Dance selection. */
+async function ordinarySong(db: D1Database, record: Readonly<MediaRecord>) {
+  const binding = record.publicSong;
+  requireMedia(binding, "media_song_not_found", 404);
+  // The primary key is (community_id, post_id, revision). Take the head
+  // before checking quarantine so a revoked successor cannot expose old audio.
+  const row = await db.prepare(
+    `SELECT * FROM public_post_revisions WHERE community_id=? AND post_id=?
+     ORDER BY revision DESC LIMIT 1`,
+  ).bind(record.communityId, binding.postId).first<IndexedPost>();
+  requireMedia(row, "media_song_not_found", 404);
+  requireMedia(
+    row.revision === record.songRevision && row.quarantined === 0 &&
+      row.manifest_sha256 === binding.manifestSha256 &&
+      record.mediaPolicyVersion === SONG_CLIP_POLICY.version,
+    "media_song_revision_changed",
+    409,
+  );
+  let post: ReturnType<typeof validatePost>;
+  try {
+    // Validates the single audio role, digest and canonical IPFS URI together.
+    post = validatePost(JSON.parse(row.manifest_json));
+  } catch {
+    throw new MediaError("media_song_revision_changed", 409);
+  }
+  const audio = post.media.find(item => item.role === "audio")!;
+  requireMedia(
+    post.chainId === 6343 &&
+      post.communityId === record.communityId &&
+      post.postId === binding.postId &&
+      post.revision === record.songRevision &&
+      post.authorId === row.author_id &&
+      post.configurationRevision === row.configuration_revision &&
+      hashJson(post) === binding.manifestSha256 &&
+      songKeyOf({
+        chainId: post.chainId, posts: post.postsContract,
+        communityId: post.communityId, postId: post.postId,
+      }) === record.songKey &&
+      audio.sha256 === `0x${record.audioSha256}`,
+    "media_song_revision_changed",
+    409,
+  );
+  const song: PublishedMediaSong = {
+    communityId: post.communityId,
+    songKey: record.songKey,
+    songRevision: post.revision,
+    audioSha256: audio.sha256.slice(2),
+    durationSamples: binding.durationSamples,
+    title: post.title,
+  };
+  validateIntent({ ...record, bytes: record.sourceBytes }, song, SONG_CLIP_POLICY);
+  return { song, audioUri: audio.uri };
 }
 
 function concatFrames(parts: Uint8Array[]): Uint8Array {
@@ -238,12 +298,17 @@ export default {
           );
           return mediaRepo.get(id);
         },
-        song: async (requestedCommunityId, key, revision) => {
+        song: async (requestedCommunityId, key, revision, record) => {
           requireMedia(
             requestedCommunityId === communityId,
             "media_community_mismatch",
             403,
           );
+          if (record.purpose === "public-feed" && (record.danceIntent ?? "none") === "none") {
+            const { song, audioUri } = await ordinarySong(env.DB, record);
+            audioUris.set(audioKey(key, revision, song.audioSha256), audioUri);
+            return song;
+          }
           const mapping = await env.DB.prepare(
             "SELECT post_id FROM dance_host_song_keys WHERE community_id=? AND song_key=?",
           )

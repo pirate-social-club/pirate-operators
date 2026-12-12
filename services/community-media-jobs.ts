@@ -3,6 +3,7 @@ import {
   digest,
   isRetryableMediaRenderError,
   MediaError,
+  publicSongBinding,
   requireMedia,
   sha256,
 } from "../packages/community-media/validation.ts";
@@ -37,6 +38,35 @@ export async function processCommunityMedia(
         "media_public_posting_not_permitted",
         403,
       );
+    }
+    // A queued upload can predate publication locators. Use the current
+    // verified song before this attempt reaches the renderer. The revision
+    // check protects the claim if the job was reclaimed or withdrawn.
+    if (!record.publicSong) {
+      const binding = publicSongBinding(record, song);
+      if (binding.publicSong) {
+        requireMedia(
+          service.ports.now() < record.leaseUntil!,
+          "media_processing_lease_expired",
+          409,
+        );
+        try {
+          record = await service.ports.repository.save(record, binding);
+        } catch (error) {
+          // D1 can commit and lose the reply. MediaRepository stores the
+          // exact JSON body. Only resume our own complete next revision.
+          const current = await service.ports.repository.get(id);
+          const expected = { ...record, ...binding, revision: record.revision + 1 };
+          if (JSON.stringify(current) !== JSON.stringify(expected)) throw error;
+          record = current;
+        }
+        const now = service.ports.now();
+        requireMedia(
+          now < record.leaseUntil! && now < record.expiresAt,
+          "media_processing_lease_expired",
+          409,
+        );
+      }
     }
     requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     requireMedia(record.sourceKey, "media_source_missing", 422);
