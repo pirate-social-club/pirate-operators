@@ -1,25 +1,41 @@
 import { Effect } from "effect";
+import { parseTransaction } from "viem";
 import {
   firstSongDriver,
   resumeFirstSongAdmission,
   type FirstSongDriverPorts,
 } from "./first-song-driver.ts";
-import { publicationStep } from "../packages/community/publication.ts";
+import {
+  preparedOperation,
+  publicationStep,
+  type PublicationDriver,
+} from "../packages/community/publication.ts";
 import {
   loadJob,
   jobSteps,
   isPublicationStep,
   type PublicationJob,
-  type PublicationStep,
+  type ExternalOperation,
 } from "../packages/community/publication-store.ts";
-import { insist, object } from "../packages/community/common.ts";
+import {
+  CommunityError,
+  canonical,
+  hashJson,
+  insist,
+  object,
+} from "../packages/community/common.ts";
 
-const CATALOG_PENDING_WAKE_DELAY_SECONDS = 15;
-// Cron recovery grace window for catalog_pending uncertain jobs. Longer than the
-// 15s self-wake interval so maintenance cron does not spawn duplicate chains while
-// the single 15s chain is alive, yet short enough to recover a dropped wake on
-// the next 60s cron tick.
+// Each catalog poll also rechecks Directory authority. Limit the faster
+// cadence to two wakes across the job, including after a restart.
+const EARLY_CATALOG_SECONDS = [5, 10];
+const CATALOG_POLL_SECONDS = 15;
+const RECEIPT_CHECK_SECONDS = 2;
+// During propagation, a different node may still report a free nonce.
+// Keep every entry point observation-only for one maintenance interval.
+const POSTING_PROPAGATION_MS = 60_000;
+// Leave room for queue delivery before maintenance recovers a dropped wake.
 const CATALOG_PENDING_RECOVERY_GRACE_MS = 45_000;
+const RECEIPT_RECOVERY_GRACE_MS = 5_000;
 
 export interface PublicationWakeMessage {
   jobId: string;
@@ -33,31 +49,57 @@ export interface PublicationWakeQueue {
   ): Promise<unknown>;
 }
 
-/**
- * Determine the follow-up queue wake delay (in seconds) after one job step:
- * - A wake that did not acquire a lease terminates immediately (`null`) so
- *   competing chains cannot multiply.
- * - Advancing to a new publication step hands off immediately (0s) instead of
- *   idling 15s between consecutive completed phases.
- * - Waiting on expected async catalog progress (`uncertain` + `catalog_pending`)
- *   re-polls on a bounded 15s interval so jobs do not stall for the 60s
- *   maintenance cron.
- * - Non-catalog uncertain failures and terminal phases return null.
- */
+/** A committed advance hands off immediately. Generic uncertainty stays on cron. */
 export function nextJobWakeDelay(
   previousPhase: string,
   nextPhase: string,
   errorCode: string | null,
   leased = true,
+  priorParks = 0,
 ): number | null {
   if (!leased) return null;
   if (isPublicationStep(nextPhase)) {
-    return nextPhase !== previousPhase ? 0 : CATALOG_PENDING_WAKE_DELAY_SECONDS;
+    return nextPhase !== previousPhase ? 0 : CATALOG_POLL_SECONDS;
   }
-  if (nextPhase === "uncertain" && errorCode === "catalog_pending") {
-    return CATALOG_PENDING_WAKE_DELAY_SECONDS;
+  if (
+    nextPhase === "uncertain" &&
+    errorCode === "catalog_pending" &&
+    (previousPhase === "catalog_reserve" || previousPhase === "catalog_confirm")
+  ) {
+    return EARLY_CATALOG_SECONDS[priorParks] ?? CATALOG_POLL_SECONDS;
   }
   return null;
+}
+
+function operationBinding(operation: ExternalOperation) {
+  return hashJson({
+    id: operation.operation_id,
+    request: operation.request_hash,
+    prepared: operation.prepared_json,
+  });
+}
+
+// A fee reservation or a catalog binding exists before broadcast. Neither
+// proves submission. Require the node to return the original signed posting.
+async function submittedPosting(
+  ports: FirstSongDriverPorts,
+  operation: ExternalOperation,
+) {
+  const { replay } = preparedOperation(operation);
+  if (replay.kind !== "same_signed_transaction") return null;
+  const tx = await ports.posting.client.getTransaction({
+    hash: replay.transactionHash,
+  });
+  if (
+    tx.hash !== replay.transactionHash ||
+    tx.chainId !== 6343 ||
+    tx.from.toLowerCase() !== ports.posting.config.publisher ||
+    tx.to?.toLowerCase() !== ports.posting.profile.address ||
+    tx.value !== 0n ||
+    tx.input !== parseTransaction(replay.signedTransaction).data
+  )
+    return null;
+  return operationBinding(operation);
 }
 
 /**
@@ -213,11 +255,93 @@ export async function runCommunityJob(
   const baseDriver = firstSongDriver(ports);
   let leasedJob: PublicationJob | null = null;
   let committedTransition = false;
-  const trackedDriver = {
+  let submitted: string | null = null;
+  let receiptBinding: string | undefined;
+  let receiptOnly = false;
+  function requireOriginal(operation: ExternalOperation) {
+    insist(
+      receiptBinding === undefined ||
+        operationBinding(operation) === receiptBinding,
+      "receipt_operation_changed",
+      409,
+    );
+  }
+  const trackedDriver: PublicationDriver = {
     ...baseDriver,
-    request(job: PublicationJob, step: PublicationStep) {
+    request(job, step) {
       leasedJob = job;
+      // Use the leased row, including when another delivery already resumed
+      // the phase. A queue message cannot supply the operation binding.
+      if (step === "publication") {
+        const { receiptCheck } = object(JSON.parse(job.progress_json));
+        if (receiptCheck !== undefined) {
+          const check = object(receiptCheck);
+          insist(
+            typeof check.binding === "string" &&
+              Number.isSafeInteger(check.revision) &&
+              typeof check.until === "number" &&
+              Number.isSafeInteger(check.until),
+            "invalid_receipt_check",
+            409,
+          );
+          receiptBinding = check.binding;
+          // Even a very late first delivery cannot send. Earlier manual or
+          // cron deliveries may park more than once before propagation ends.
+          receiptOnly = job.revision === check.revision || now < check.until;
+        }
+      }
       return baseDriver.request(job, step);
+    },
+    prepare(operation, job) {
+      insist(receiptBinding === undefined, "receipt_operation_changed", 409);
+      return baseDriver.prepare(operation, job);
+    },
+    async execute(operation, job) {
+      requireOriginal(operation);
+      insist(!receiptOnly, "receipt_check_cannot_send", 409);
+      try {
+        return await baseDriver.execute(operation, job);
+      } catch (error) {
+        if (
+          operation.step === "publication" &&
+          job?.phase === "publication" &&
+          receiptBinding === undefined &&
+          error instanceof CommunityError &&
+          error.code === "publication_pending"
+        ) {
+          submitted = await submittedPosting(ports, operation).catch(
+            () => null,
+          );
+          if (submitted !== null) {
+            // parkJob serializes this leased job's progress in the same UPDATE
+            // that advances its revision and releases the lease. A crash before
+            // queue scheduling must leave the fence visible to every resumer.
+            job.progress_json = canonical({
+              ...object(JSON.parse(job.progress_json)),
+              receiptCheck: {
+                binding: submitted,
+                revision: job.revision + 1,
+                until:
+                  (ports.clock?.now() ?? Date.now()) + POSTING_PROPAGATION_MS,
+              },
+            });
+          }
+        }
+        throw error;
+      }
+    },
+    async reconcile(operation, job) {
+      requireOriginal(operation);
+      const result = await baseDriver.reconcile(operation, job);
+      // Only normal recovery may act on a proof of absence. The fast check
+      // can accept an independently validated receipt or leave it unknown.
+      return receiptOnly && result.kind === "absent"
+        ? { kind: "unknown" }
+        : result;
+    },
+    validate(operation, result, job) {
+      requireOriginal(operation);
+      return baseDriver.validate(operation, result, job);
     },
   };
   const stepDb = wrapPublicationStepDb(ports.db, fencedRevision, () => {
@@ -244,56 +368,67 @@ export async function runCommunityJob(
     return phase;
   }
   const errorCode = phase === "uncertain" ? (after.error_code ?? null) : null;
-  const delaySeconds = nextJobWakeDelay(
-    activeJob.phase,
-    phase,
-    errorCode,
-    true,
-  );
-  if (delaySeconds !== null) {
-    if (phase === "uncertain" && errorCode === "catalog_pending") {
-      const stepNow = ports.clock?.now() ?? Date.now();
-      const claimed = await ports.db
-        .prepare(
-          `UPDATE publication_jobs SET due_at=?
-           WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=? AND due_at<=?`,
-        )
-        .bind(
-          stepNow + CATALOG_PENDING_RECOVERY_GRACE_MS,
-          id,
-          writtenRevision,
-          stepNow,
-        )
-        .run();
-      if (claimed.meta.changes !== 1) {
-        return phase;
-      }
-      try {
-        await jobs.send(
-          { jobId: id, revision: writtenRevision },
-          { delaySeconds },
-        );
-      } catch (error) {
-        // Release the grace window if enqueueing failed so maintenance cron recovers promptly.
-        await ports.db
-          .prepare(
-            `UPDATE publication_jobs SET due_at=?
-             WHERE job_id=? AND phase='uncertain' AND error_code='catalog_pending' AND revision=?`,
-          )
-          .bind(stepNow, id, writtenRevision)
-          .run()
-          .catch(() => {});
-        throw error;
-      }
-      return phase;
-    }
-    await jobs.send(
-      { jobId: id, revision: writtenRevision },
-      delaySeconds > 0 ? { delaySeconds } : undefined,
-    );
+  const receiptCheck =
+    phase === "uncertain" &&
+    errorCode === "external_result_uncertain" &&
+    activeJob.phase === "publication" &&
+    submitted !== null;
+  // Each advance and each park adds one revision. Subtract completed steps
+  // to bound quick checks across both catalog phases, including after restart.
+  const priorParks =
+    activeJob.revision -
+    jobSteps(activeJob).findIndex((step) => step === activeJob.phase);
+  const delaySeconds = receiptCheck
+    ? RECEIPT_CHECK_SECONDS
+    : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks);
+  if (delaySeconds === null) return phase;
+  const wake = { jobId: id, revision: writtenRevision };
+  if (phase !== "uncertain") {
+    await jobs.send(wake, delaySeconds > 0 ? { delaySeconds } : undefined);
+    return phase;
+  }
+
+  const stepNow = ports.clock?.now() ?? Date.now();
+  const grace = receiptCheck
+    ? RECEIPT_RECOVERY_GRACE_MS
+    : CATALOG_PENDING_RECOVERY_GRACE_MS;
+  // Never queue the extra observation unless the primary retained its
+  // original-operation binding with the parked revision.
+  const claimed = await ports.db
+    .prepare(
+      `UPDATE publication_jobs SET due_at=?
+       WHERE job_id=? AND phase='uncertain' AND error_code=? AND revision=? AND due_at<=?
+         AND (? IS NULL OR (json_extract(progress_json,'$.receiptCheck.revision')=revision
+           AND json_extract(progress_json,'$.receiptCheck.binding')=?))`,
+    )
+    .bind(
+      stepNow + grace,
+      id,
+      errorCode,
+      writtenRevision,
+      stepNow,
+      submitted,
+      submitted,
+    )
+    .run();
+  if (claimed.meta.changes !== 1) return phase;
+  try {
+    await jobs.send(wake, { delaySeconds });
+  } catch (error) {
+    // Keep the read-only fence even if a send succeeded but its reply was lost.
+    await ports.db
+      .prepare(
+        `UPDATE publication_jobs SET due_at=?
+         WHERE job_id=? AND phase='uncertain' AND error_code=? AND revision=?`,
+      )
+      .bind(stepNow, id, errorCode, writtenRevision)
+      .run()
+      .catch(() => {});
+    throw error;
   }
   return phase;
 }
+
 export async function recoverCommunityJobs(
   db: D1Database,
   jobs: PublicationWakeQueue,
