@@ -411,6 +411,10 @@ test(
     );
     const sqlFiles = await Promise.all([
       readFile(
+        new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url),
+        "utf8",
+      ),
+      readFile(
         new URL("../packages/community/catalog-obligation.sql", import.meta.url),
         "utf8",
       ),
@@ -1926,5 +1930,72 @@ test(
     // catalogue while direct requests for the old target still fail closed.
     await markDurable();
     await expectRoutineOmitted();
+
+    // Project ready siblings, then retire the newest page before listing.
+    const live: string[] = [];
+    const readyAt = Date.now();
+    for (let i = 0; i < 41; i++) {
+      const id = crypto.randomUUID();
+      const record = { ...routineRecord, id, requestId: `catalogue_sibling_${i}`, readyAt: readyAt - i };
+      await runtime.db.prepare(
+        `INSERT INTO community_media
+         (id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+         VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      ).bind(id, config.communityId, m1.accountId, record.requestId, record.revision,
+        record.state, record.purpose, record.expiresAt, record.readyAt, canonical(record)).run();
+      const sibling = await projectReadyMediaRoutineSelection({
+        db: runtime.db, config, reads: publicReads, currentConfiguration: async () => config, mediaId: id,
+      });
+      if (i >= 20) {
+        live.push(sibling.referenceId);
+        continue;
+      }
+      const state = ["withdrawn", "revoked", "expired", "ready"][i % 4]!;
+      const expiresAt = state === "ready" ? readyAt - 1 : record.expiresAt;
+      await runtime.db.prepare(
+        `UPDATE community_media SET state=?, expires_at=?,
+         body=json_set(body,'$.state',?,'$.expiresAt',?,'$.publicationConsent',?) WHERE id=?`,
+      ).bind(state, expiresAt, state, expiresAt, VIDEO_CONSENT, id).run();
+    }
+
+    const page = async (cursor = "") => {
+      const query = new URLSearchParams({ songKey: allowedSong.songKey });
+      if (cursor) query.set("cursor", cursor);
+      const response = await call(`/api/dance/catalogue?${query}`, { headers: m2.headers });
+      assert.equal(response.status, 200);
+      return await response.json() as typeof catBody & { cursor: string | null };
+    };
+    const expectLivePages = async () => {
+      const first = await page();
+      assert.equal(first.choices.length, 20);
+      assert.ok(first.cursor);
+      const last = await page(first.cursor);
+      assert.equal(last.cursor, null);
+      const choices = [...first.choices, ...last.choices];
+      assert.deepEqual(choices.map((item) => item.reference?.id), live);
+      assert.ok(choices.every((item) => item.playback === "ready"));
+      assert.equal(
+        (await call(`/api/dance/reference?target=${targetParam}`, { headers: m2.headers })).status,
+        410,
+      );
+    };
+    await expectLivePages();
+
+    // An open offer would put the withdrawn original ahead of every sibling.
+    await runtime.db.batch([
+      runtime.db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES('program','fixture')"),
+      runtime.db.prepare(
+        `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,opens_at,cutoff_at,
+          purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+         VALUES('program','offer','drawing',?,0,?,'fixture','[]','fixture','{}','open')`,
+      ).bind(allowedSong.songKey, readyAt + 120_000),
+      runtime.db.prepare(
+        `INSERT INTO dance_host_selections
+         SELECT community_id,song_key,reference_id,'offer',revision,
+           json_set(body_json,'$.offerProgramId','program','$.offer',json_object('offerId','offer'))
+         FROM dance_host_selections WHERE reference_id=? AND offer_id=''`,
+      ).bind(projected1.referenceId),
+    ]);
+    await expectLivePages();
   },
 );
