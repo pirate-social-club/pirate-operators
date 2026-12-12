@@ -1,3 +1,4 @@
+import { practiceReadSignal } from "../live/practice-read.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
   STUDY_LESSON_SCHEMA,
@@ -130,6 +131,7 @@ export function createStudyClient(
     assertOwner();
     const response = await fetch("/api/study/lessons" + path, {
       ...init,
+      signal: (init.method ?? "GET") === "GET" ? practiceReadSignal(init.signal) : init.signal,
       credentials: "same-origin",
       headers: {
         ...init.headers,
