@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { AddDomainPage } from "../setup/setup-pages.tsx";
-import { SetupField, SetupAlert } from "../setup/setup-shell.tsx";
+import { createClipboardCopy, SetupField, SetupAlert } from "../setup/setup-shell.tsx";
 import { Actions, Hint, Step, SummaryLine, TextAction } from "./preview-parts.tsx";
 import {
   ConnectRecords,
@@ -33,7 +33,8 @@ const added: Address[] = [
 function initialAddresses(screen: Screen): Address[] {
   if (screen === "usernames-need-handshake") return [added[1]];
   if (screen === "domains-added") return added;
-  if (screen === "name" || screen === "name-empty" || screen.startsWith("code") || isDomain(screen)) return [];
+  if (screen === "name" || screen === "name-empty" || screen.startsWith("code") || isDomain(screen))
+    return [];
   return added.map((address) => ({ ...address, confirmed: true }));
 }
 
@@ -61,7 +62,6 @@ export function DomainPreview(props: {
   const [invalid, setInvalid] = createSignal(
     screen === "add-domain-invalid" || screen === "eth-not-registered",
   );
-  const [copy, setCopy] = createSignal<"idle" | "copied" | "failed">("idle");
   const state = checks[screen];
   const fqdn = () => d.host() + "." + d.tld();
   const tld = "." + d.tld();
@@ -74,18 +74,13 @@ export function DomainPreview(props: {
     ["GLUE4", "ns2" + tld + ".   192.0.2.2"],
     ["DS", "41712  13  2  5d21ba37…b41fdcc8"],
   ].map(([type, value]) => ({ type, value }));
-  const copyAll = async () => {
-    try {
-      await navigator.clipboard.writeText(rows.map((row) => row.type + " " + row.value).join("\n"));
-      setCopy("copied");
-    } catch {
-      setCopy("failed");
-    }
-  };
+  const { status, copy: copyAll } = createClipboardCopy(() =>
+    rows.map((row) => row.type + " " + row.value).join("\n"),
+  );
   const view = () => go("handshake-records");
-  const copyLabel = () => (copy() === "copied" ? "Copied" : "Copy");
+  const copyLabel = () => (status() === "copied" ? "Copied" : "Copy");
   const feedback = () =>
-    copy() === "failed" && <SetupAlert>Couldn’t copy. Copy the records manually.</SetupAlert>;
+    status() === "failed" && <SetupAlert>Couldn’t copy. Copy the records manually.</SetupAlert>;
   switch (screen) {
     case "domains":
     case "domains-added":
@@ -136,7 +131,9 @@ export function DomainPreview(props: {
           <SummaryLine value={tld}>
             <div class="flex gap-4">
               <TextAction onClick={view}>View records</TextAction>
-              <TextAction onClick={copyAll}>{copyLabel()}</TextAction>
+              <TextAction disabled={status() === "pending"} onClick={copyAll}>
+                {copyLabel()}
+              </TextAction>
             </div>
           </SummaryLine>
           {feedback()}
@@ -161,7 +158,7 @@ export function DomainPreview(props: {
                 ]
               : rows
           }
-          copyState={copy()}
+          copyState={status()}
           next={mismatch ? () => go("confirm-home") : copyAll}
         />
       );

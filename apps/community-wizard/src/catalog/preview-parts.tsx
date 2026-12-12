@@ -18,11 +18,12 @@ export function Step(
   );
 }
 
-export function TextAction(props: ParentProps<{ onClick: () => void; label?: string }>) {
+export function TextAction(props: ParentProps<{ onClick: () => void; label?: string; disabled?: boolean }>) {
   return (
     <button
       type="button"
       class="shrink-0 cursor-pointer text-sm font-medium text-primary-text hover:underline"
+      disabled={props.disabled}
       aria-label={props.label}
       onClick={props.onClick}
     >

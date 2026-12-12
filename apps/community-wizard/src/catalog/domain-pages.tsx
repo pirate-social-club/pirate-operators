@@ -2,6 +2,7 @@ import { For, Show, createSignal } from "solid-js";
 import { Button, IconGlobe, IconLink, TokenETH, cn } from "../design-system.ts";
 import {
   CopyButton,
+  type CopyStatus,
   SetupAction,
   SetupAlert,
   SetupField,
@@ -208,7 +209,7 @@ export function HandshakeRecords(props: {
   tld: string;
   rows: { type: string; value: string; status?: string }[];
   mismatch: boolean;
-  copyState: "idle" | "copied" | "failed";
+  copyState: CopyStatus;
   back: () => void;
   next: () => void;
   view: () => void;
@@ -249,6 +250,7 @@ export function HandshakeRecords(props: {
         <SetupAlert>Couldn’t copy. Copy the records manually.</SetupAlert>
       </Show>
       <Actions
+        disabled={props.copyState === "pending"}
         label={props.mismatch ? "Check again" : props.copyState === "copied" ? "Copied" : "Copy all records"}
         next={props.next}
       >

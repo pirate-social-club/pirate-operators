@@ -426,14 +426,14 @@ export function SetupField(props: SetupFieldProps) {
   );
 }
 
-/** Standalone feedback stacks under the button. A grid row can use
- * class="contents" to span the feedback across all of its columns. */
-export function CopyButton(props: { value: string; label: string; class?: string }) {
-  const [status, setStatus] = createSignal<"idle" | "pending" | "copied" | "failed">("idle");
+export type CopyStatus = "idle" | "pending" | "copied" | "failed";
+
+export function createClipboardCopy(value: () => string) {
+  const [status, setStatus] = createSignal<CopyStatus>("idle");
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
   createEffect(
-    () => props.value,
+    value,
     () => {
       setStatus("idle");
       return () => {
@@ -444,11 +444,12 @@ export function CopyButton(props: { value: string; label: string; class?: string
     },
   );
   const copy = async () => {
+    if (status() === "pending") return;
     const current = generation;
     clearTimeout(timer);
     setStatus("pending");
     try {
-      await navigator.clipboard.writeText(props.value);
+      await navigator.clipboard.writeText(value());
       if (current !== generation) return;
       setStatus("copied");
       timer = setTimeout(() => setStatus("idle"), 2000);
@@ -456,6 +457,13 @@ export function CopyButton(props: { value: string; label: string; class?: string
       if (current === generation) setStatus("failed");
     }
   };
+  return { status, copy };
+}
+
+/** Standalone feedback stacks under the button. A grid row can use
+ * class="contents" to span the feedback across all of its columns. */
+export function CopyButton(props: { value: string; label: string; class?: string }) {
+  const { status, copy } = createClipboardCopy(() => props.value);
   return (
     <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
       <Button

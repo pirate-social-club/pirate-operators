@@ -194,6 +194,14 @@ export function ReviewPrices(props: {
   save: () => void;
 }) {
   const i = props.bands.findIndex((b) => b.offer === "Fixed price");
+  if (i < 0) {
+    return (
+      <Step step="usernames" title="Review paid usernames" back={props.edit}>
+        <Hint>There are no paid usernames in these ranges.</Hint>
+        <Actions label="Edit prices" next={props.edit} />
+      </Step>
+    );
+  }
   const min = start(props.bands, i);
   const sample = min <= 4 && Number(props.bands[i].end) >= 4 ? "wave" : "wave".padEnd(min, "s").slice(0, min);
   const [change, setChange] = createSignal(false);

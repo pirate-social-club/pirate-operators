@@ -172,7 +172,12 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   );
 }
 
-export function RecordRow(props: { label: string; value: string; copy?: boolean; status?: string; last?: boolean }) {
+type RecordRowProps = { label: string; value: string; last?: boolean } & (
+  | { copy?: boolean; status?: never }
+  | { copy?: never; status?: string }
+);
+
+export function RecordRow(props: RecordRowProps) {
   return (
     <div
       class={cn(
