@@ -36,6 +36,7 @@ import {
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
+import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
@@ -94,7 +95,10 @@ async function changePin(
 // Only an explicit null proves a new journal never crossed the send boundary.
 // Missing on older operations means dispatch is possible. A deadline throttles
 // identical retries, but its expiry never proves absence for a withdrawal.
-type DispatchOperation = VideoOperation & { retryAt?: number | null };
+type DispatchOperation = VideoOperation & {
+  retryAt?: number | null;
+  revertedHash?: string;
+};
 const SEND_RETRY_MS = 120_000;
 
 async function prepare(
@@ -352,7 +356,8 @@ export async function removeVideo(
   if (!journal) return record;
   const create: DispatchOperation | undefined = journal.operation;
   const mayHaveSent = create && create.retryAt !== null;
-  if (journal.removed && (!mayHaveSent || journal.hide)) return record;
+  if (journal.removed && (!mayHaveSent || journal.hide || create.revertedHash))
+    return record;
   requireMedia(video && terminal(record), "media_publication_unavailable", 503);
   // Older sweeps could close erasure on a temporarily absent signed create.
   if (journal.removed) {
@@ -373,9 +378,20 @@ export async function removeVideo(
       const unsent: DispatchOperation = { ...create, retryAt: null };
       journal = { ...journal, operation: unsent };
     } else {
-      const prior = await reconcilePosting(op, createPorts);
-      insist(prior.kind === "confirmed", "video_transaction_pending", 503);
-      journal = { ...journal, transactionHash: bytes32(prior.providerId) };
+      const result = await reconcileWithdrawnVideoCreate(
+        record,
+        op,
+        createPorts,
+      );
+      if (result.revertedHash) {
+        const failed: DispatchOperation = {
+          ...create,
+          revertedHash: result.revertedHash,
+        };
+        journal = { ...journal, operation: failed };
+      } else {
+        journal = { ...journal, transactionHash: result.transactionHash };
+      }
     }
   }
   if (journal.transactionHash) {
