@@ -150,6 +150,7 @@ interface PlayAttempt {
 }
 
 interface HarnessOptions {
+  readonly lateDuration?: boolean;
   readonly onVideoPlay: (attempt: PlayAttempt, index: number) => void;
 }
 
@@ -426,9 +427,16 @@ async function mountCaptureHarness(options: HarnessOptions) {
   expect(previewAudio, "Song excerpt audio element").not.toBeNull();
   Object.defineProperty(previewAudio!, "duration", {
     configurable: true,
-    value: 30,
+    value: options.lateDuration ? 0 : 30,
   });
   previewAudio!.dispatchEvent(new Event("loadedmetadata"));
+  if (options.lateDuration) {
+    await settleAsync();
+    expect(host.textContent).toContain("This song’s length couldn’t load.");
+    expect(findButton(host, "Next")?.disabled ?? true).toBe(true);
+    Object.defineProperty(previewAudio!, "duration", { value: 30 });
+    previewAudio!.dispatchEvent(new Event("loadeddata"));
+  }
   await settleAsync();
   await vi.advanceTimersByTimeAsync(1_000);
   await waitUntil(() => {
@@ -657,4 +665,13 @@ test("unmounting during hung startup clears timers and suppresses late rejection
   expect(harness.drawImage).not.toHaveBeenCalled();
   expect(harness.captureStream).not.toHaveBeenCalled();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+test("song duration arriving on loadeddata without durationchange unlocks capture", async () => {
+  await mountCaptureHarness({
+    lateDuration: true,
+    onVideoPlay(attempt) {
+      attempt.playDeferred.resolve();
+    },
+  });
 });

@@ -697,6 +697,12 @@ export function SongExcerptComposer(props: {
               }
               onEnded={() => stopPlayback()}
               onError={() => noteAudioFailure()}
+              onLoadedData={(event) => {
+                // WebKit can report zero at metadata and never fire durationchange again.
+                const element = event.currentTarget;
+                if (element === audio && !element.error && !durationMs())
+                  noteDuration(element.duration, false);
+              }}
               onLoadedMetadata={(event) =>
                 noteDuration(event.currentTarget.duration, true)
               }
