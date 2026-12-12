@@ -2,7 +2,7 @@
 // on the finish page that replaces it. The server checks a key with
 // ElevenLabs before it keeps it, so a key is either saved and accepted or not
 // saved. Only a lost reply leaves that unknown.
-import { IconMicrophone } from "@/components/media/icons";
+import { IconMicrophone } from "../design-system.ts";
 import { SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import { speechErrorText, type SpeechPageError } from "./speech-step.ts";
 

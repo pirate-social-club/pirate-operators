@@ -52,6 +52,19 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await expect(txtCard).toContainText(first.value);
     await expect(aCard).toContainText("203.0.113.10");
 
+    // Denied clipboard access must leave the full record available for manual copy.
+    await context.grantPermissions([], { origin: f.origin });
+    const copyValue = txtCard.getByRole("button", { name: "Copy value", exact: true });
+    await copyValue.click();
+    await expect(txtCard.getByRole("alert")).toContainText("Copy the value manually");
+    await expect(copyValue).toBeEnabled();
+    await expect(txtCard).toContainText(first.value);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: f.origin });
+    await copyValue.click();
+    await expect(txtCard.getByRole("button", { name: "value copied" })).toBeVisible();
+    await expect(txtCard.getByRole("alert")).toHaveCount(0);
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(first.value);
+
     // A wrong TXT value at the right name reports a mismatch on that record,
     // never a verification.
     f.dnsAnswers.txt.set(first.txtName, ["pirate-verify=previous-code"]);

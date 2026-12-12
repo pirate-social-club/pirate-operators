@@ -3,12 +3,17 @@
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
 import { For, Show } from "solid-js";
+import {
+  Button,
+  IconCheck,
+  IconCheckCircle,
+  IconWarningCircle,
+  Spinner,
+  Type,
+  buttonVariants,
+  cn,
+} from "../design-system.ts";
 import type { JSX } from "@solidjs/web";
-import { Button, buttonVariants } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
-import { Spinner } from "@/components/feedback/spinner/spinner";
-import { IconCheck, IconCheckCircle, IconWarningCircle } from "@/components/media/icons";
-import { cn } from "@/lib/cn";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import type { WaitKind, WaitProgress } from "./setup-progress.ts";
 import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";

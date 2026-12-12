@@ -6,7 +6,7 @@ import { TelegramRow } from "./telegram-pages.tsx";
 
 // Replacing the ElevenLabs key once the community is live.
 const meta = {
-  title: "Wizard/Speech",
+  title: "Wizard/Screens/Speech",
   tags: ["screen"],
 } satisfies Meta;
 

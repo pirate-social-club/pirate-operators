@@ -92,7 +92,8 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
       - run: npm run check
-      - run: npm run build-storybook
+      # Build once and exercise setup screens and journeys at all six widths.
+      - run: npm run test:stories
       - run: npm run test:browser
       - name: Install production dependencies only
         working-directory: .

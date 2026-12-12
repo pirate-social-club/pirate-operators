@@ -4,9 +4,7 @@
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show } from "solid-js";
-import { Button, buttonVariants } from "@/components/actions/button/button";
-import { IconTelegramLogo } from "@/components/media/icons";
-import { cn } from "@/lib/cn";
+import { Button, IconTelegramLogo, buttonVariants, cn } from "../design-system.ts";
 import { SetupAlert, SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
 

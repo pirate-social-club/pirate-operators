@@ -4,10 +4,10 @@ import { WaitPage } from "./setup-states.tsx";
 
 // Waits with the steps the runner can substantiate (proposal C12), drawn by
 // the same mapping the installed Wizard uses, from these recorded facts.
-// Waits with no placing fact are the plain waits in the flow stories, and
+// Waits with no placing fact are the plain waits in the setup screens, and
 // publishing activation is always a plain wait.
 const meta = {
-  title: "Wizard/Setup/Waits · server progress (C12)",
+  title: "Wizard/Screens/Server progress",
   tags: ["screen"],
 } satisfies Meta;
 

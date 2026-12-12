@@ -1,4 +1,4 @@
-// Checks every Wizard setup story in a built Storybook with the shared layout
+// Checks every Wizard screen and interactive journey in a built Storybook with the shared layout
 // probe at phone width (390x844), at tablet widths (768, 820), on both
 // sides of the lg breakpoint (1023 and 1024) and at desktop width (1440).
 // Usage: node test/setup-layout-stories.ts <storybook-static-dir>
@@ -13,6 +13,30 @@ import { setupLayoutProblems } from "./setup-layout.ts";
 
 const root = process.argv[2];
 if (!root) throw new Error("Pass the built Storybook directory.");
+type Entry = { type: string; id: string; title: string; name: string; tags?: string[] };
+const index = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
+const tiers = ["screen", "flow", "part"];
+const stories = (Object.values(index.entries) as Entry[]).filter((story) => {
+  if (story.type !== "story") return false;
+  const tags = tiers.filter((tier) => story.tags?.includes(tier));
+  if (tags.length !== 1) throw new Error(`${story.id}: expected exactly one of screen, flow or part`);
+  return tags[0] !== "part";
+});
+if (!stories.length) throw new Error("No wizard screens or flows in the built catalog.");
+
+// Use the same browser observer as the web catalog. The first DOM paint can
+// precede a failing play function, so wait for Storybook's final result.
+const channelUrl = new URL("../../web/scripts/storybook/audit-channel.mjs", import.meta.url);
+const { installAuditChannel } = await import(channelUrl.href);
+declare global {
+  interface Window {
+    __PIRATE_STORY_AUDIT__: {
+      events: { name: string; storyId: string; payload?: { status?: string; message?: string } }[];
+      phases: { storyId: string; phase: string }[];
+    };
+  }
+}
+
 const types: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png" };
 const server = createServer(async (request, response) => {
   const path = normalize(decodeURIComponent(new URL(request.url!, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
@@ -25,11 +49,6 @@ const server = createServer(async (request, response) => {
 });
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-const index = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
-type Entry = { type: string; id: string; title: string; name: string };
-const stories = (Object.values(index.entries) as Entry[]).filter(
-  (e) => e.type === "story" && /^wizard-(setup|speech|telegram)/.test(e.id),
-);
 const browser = await chromium.launch();
 const failures: string[] = [];
 try {
@@ -43,14 +62,36 @@ try {
   ] as const;
   for (const [label, viewport, rail] of sizes) {
     const page = await browser.newPage({ viewport, colorScheme: "dark" });
+    await page.addInitScript(installAuditChannel);
+    page.on("pageerror", (error) => failures.push(`${label} ${page.url()}: ${error.message}`));
     for (const story of stories) {
       await page.goto(`${origin}/iframe.html?id=${story.id}&viewMode=story`);
-      await page.waitForSelector("#storybook-root > *", { timeout: 15000 });
+      const finish = await page.waitForFunction((id) => {
+        const { events, phases } = window.__PIRATE_STORY_AUDIT__;
+        const event = events.find((e) => e.storyId === id);
+        if (!event) return false;
+        return {
+          name: event.name,
+          status: event.payload?.status,
+          message: event.payload?.message,
+          played: phases.some((p) => p.storyId === id && p.phase === "playing"),
+        };
+      }, story.id, { timeout: 15000 });
+      const result = await finish.jsonValue();
+      if (!result) throw new Error(`Missing Storybook result for ${story.id}`);
+      if (result.name !== "storyFinished" || result.status !== "success") {
+        failures.push(`${label} ${story.id}: ${result.name} ${result.message ?? result.status}`);
+        continue;
+      }
+      if (story.tags?.includes("flow") && !result.played)
+        failures.push(`${label} ${story.id}: flow did not run a play function`);
+      await page.waitForSelector("#storybook-root main", { timeout: 15000 });
       await page.evaluate(() => document.fonts.ready);
       for (const problem of await page.evaluate(setupLayoutProblems, { rail }))
         failures.push(`${label} ${story.title} / ${story.name}: ${problem}`);
     }
     await page.close();
+    console.log(`${label}px checked, ${failures.length} cumulative failures`);
   }
 } finally {
   await browser.close();

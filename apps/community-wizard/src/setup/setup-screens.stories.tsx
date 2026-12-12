@@ -3,7 +3,6 @@ import {
   AddDomainPage,
   AddressesPage,
   ApprovalPage,
-  CodePage,
   ConnectDomainPage,
   ConnectWalletPage,
   NamePage,
@@ -13,9 +12,9 @@ import { SpeechPage } from "./speech-pages.tsx";
 import { StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
-// One story per page of Paper's flow row, in order.
+// Setup with activity activation enabled. All four approvals belong to the same installation.
 const meta = {
-  title: "Wizard/Setup/Flow",
+  title: "Wizard/Screens/Setup",
   tags: ["screen"],
 } satisfies Meta;
 
@@ -23,7 +22,6 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
 
-export const Code: Story = { name: "code", render: () => <CodePage value="8492 3104" /> };
 export const Name: Story = { name: "name", render: () => <NamePage value="Harbor Lights" /> };
 export const Addresses: Story = { name: "addresses", render: () => <AddressesPage /> };
 export const AddDomain: Story = {
@@ -56,7 +54,7 @@ export const WalletWindow: Story = {
 };
 export const Register: Story = {
   name: "register",
-  render: () => <ApprovalPage kind="register" rows={registerRows} />,
+  render: () => <ApprovalPage total={4} kind="register" rows={registerRows} />,
 };
 export const InstallPreparing: Story = {
   name: "install-preparing",
@@ -64,7 +62,7 @@ export const InstallPreparing: Story = {
 };
 export const InstallApprove: Story = {
   name: "install-approve",
-  render: () => <ApprovalPage kind="install" rows={installRows} />,
+  render: () => <ApprovalPage total={4} kind="install" rows={installRows} />,
 };
 export const Installing: Story = {
   name: "installing",
@@ -76,20 +74,11 @@ export const Registering: Story = {
 };
 export const PublishApprove: Story = {
   name: "publish-approve",
-  render: () => <ApprovalPage kind="publish" rows={publishRows} />,
+  render: () => <ApprovalPage total={4} kind="publish" rows={publishRows} />,
 };
 export const ActivateApprove: Story = {
   name: "activate-approve",
-  render: () => (
-    <ApprovalPage
-      kind="activate"
-      rows={[
-        { label: "Community", value: "Neighborhood songs" },
-        { label: "Address", value: domain },
-      ]}
-      total={4}
-    />
-  ),
+  render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} />,
 };
 export const Activating: Story = {
   name: "activating",

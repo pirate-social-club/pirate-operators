@@ -5,7 +5,7 @@ import { ConnectTelegramPage, TelegramBotPage, TelegramRow } from "./telegram-pa
 
 // One story per page of Paper's "Proposed · Connect Telegram" sheet, in order.
 const meta = {
-  title: "Wizard/Telegram",
+  title: "Wizard/Screens/Telegram",
   tags: ["screen"],
 } satisfies Meta;
 

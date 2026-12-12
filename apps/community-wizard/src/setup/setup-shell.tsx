@@ -4,17 +4,20 @@
 // server state, so Storybook and the installed Wizard render the same markup.
 import type { JSX } from "@solidjs/web";
 import { createContext, createSignal, For, onCleanup, Show, useContext, type ParentProps } from "solid-js";
-import { Button } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
 import {
+  Button,
+  IconArrowLeft,
+  IconCheck,
+  IconCheckCircle,
+  IconCopy,
+  PirateBrandMark,
   TextField,
   TextFieldErrorMessage,
   TextFieldInput,
   TextFieldLabel,
-} from "@/components/forms/text-field/text-field";
-import { IconArrowLeft, IconCheck, IconCheckCircle, IconCopy } from "@/components/media/icons";
-import { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
-import { cn } from "@/lib/cn";
+  Type,
+  cn,
+} from "../design-system.ts";
 
 export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
@@ -29,14 +32,10 @@ const LABELS: Record<SetupStep, string> = {
 /** The proposed steps (Paper). */
 const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
-/** Lets the installed Wizard reopen a finished step from the step list.
- * Stories provide nothing, so the list stays plain text there. */
+/** Only finished steps allowed by the current journey can be reopened. */
 export const SetupNav = createContext<{
   open?: (step: SetupStep) => void;
   canOpen?: (step: SetupStep) => boolean;
-  /** The steps this Wizard really has, when fewer than the proposed ones.
-   * The installed Wizard leaves out Speech until its verified step is wired,
-   * so the list never shows Speech done before a key is verified. */
   steps?: SetupStep[];
 }>({});
 
@@ -81,7 +80,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
   );
 }
 
-function SetupRail(props: { step: SetupStep }) {
+export function SetupRail(props: { step: SetupStep }) {
   const nav = useContext(SetupNav);
   const steps = () => nav.steps ?? STEPS;
   const current = () => steps().indexOf(props.step);
@@ -411,26 +410,44 @@ export function SetupField(props: SetupFieldProps) {
 }
 
 export function CopyButton(props: { value: string; label: string }) {
-  const [copied, setCopied] = createSignal(false);
+  const [status, setStatus] = createSignal<"idle" | "pending" | "copied" | "failed">("idle");
   let timer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(timer));
-  const copy = () => {
-    void navigator.clipboard?.writeText(props.value);
-    setCopied(true);
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
     clearTimeout(timer);
-    timer = setTimeout(() => setCopied(false), 2000);
+  });
+  const copy = async () => {
+    clearTimeout(timer);
+    setStatus("pending");
+    try {
+      await navigator.clipboard.writeText(props.value);
+      if (disposed) return;
+      setStatus("copied");
+      timer = setTimeout(() => setStatus("idle"), 2000);
+    } catch {
+      if (!disposed) setStatus("failed");
+    }
   };
   return (
-    <Button
-      aria-label={copied() ? `${props.label} copied` : `Copy ${props.label}`}
-      class="size-9 text-muted-foreground"
-      onClick={copy}
-      size="icon"
-      variant="ghost"
-    >
-      <Show when={copied()} fallback={<IconCopy class="size-[18px]" />}>
-        <IconCheck class="size-[18px] text-success" />
+    <>
+      <Button
+        aria-label={status() === "copied" ? `${props.label} copied` : `Copy ${props.label}`}
+        class="size-9 text-muted-foreground"
+        disabled={status() === "pending"}
+        onClick={copy}
+        size="icon"
+        variant="ghost"
+      >
+        <Show when={status() === "copied"} fallback={<IconCopy class="size-[18px]" />}>
+          <IconCheck class="size-[18px] text-success" />
+        </Show>
+      </Button>
+      <Show when={status() === "failed"}>
+        <span class="w-full text-sm text-destructive-text" role="alert">
+          Couldn’t copy. Copy the {props.label} manually.
+        </span>
       </Show>
-    </Button>
+    </>
   );
 }

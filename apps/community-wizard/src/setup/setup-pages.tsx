@@ -2,8 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show } from "solid-js";
-import { IconGlobe } from "@/components/media/icons";
-import { cn } from "@/lib/cn";
+import { IconGlobe, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
@@ -173,18 +172,16 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   );
 }
 
-function RecordRow(props: { label: string; value: string; copy?: boolean; last?: boolean }) {
+export function RecordRow(props: { label: string; value: string; copy?: boolean; last?: boolean }) {
   return (
-    <div class={cn("flex min-h-[42px] items-center gap-3 py-1", !props.last && "border-b border-border-soft")}>
+    <div class={cn("flex min-h-[42px] flex-wrap items-center gap-x-3 py-1", !props.last && "border-b border-border-soft")}>
       <span class="w-14 shrink-0 text-sm leading-5 text-muted-foreground">{props.label}</span>
-      <span class="min-w-0 flex-1 truncate font-mono text-[15px] leading-[22px]" title={props.value}>
+      <span class="min-w-0 flex-1 select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
         {props.value}
       </span>
-      <span class="flex w-12 shrink-0 justify-end">
-        <Show when={props.copy}>
-          <CopyButton label={props.label.toLowerCase()} value={props.value} />
-        </Show>
-      </span>
+      <Show when={props.copy}>
+        <CopyButton label={props.label.toLowerCase()} value={props.value} />
+      </Show>
     </div>
   );
 }
@@ -275,17 +272,23 @@ export function ApprovalPage(props: ApprovalPageProps) {
         title={approval().title}
       />
       <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
-      <dl class="flex flex-col gap-0 text-base">
-        <For each={props.rows}>
-          {(row) => (
-            <div class="flex flex-col border-b border-border-soft py-3">
-              <dt class="text-sm font-normal leading-5 text-muted-foreground">{row.label}</dt>
-              <dd class="m-0 text-base leading-6 text-foreground [overflow-wrap:anywhere]">{row.value}</dd>
-            </div>
-          )}
-        </For>
-      </dl>
+      <ApprovalSummary rows={props.rows} />
       <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
     </SetupShell>
+  );
+}
+
+export function ApprovalSummary(props: Pick<ApprovalPageProps, "rows">) {
+  return (
+    <dl class="flex flex-col gap-0 text-base">
+      <For each={props.rows}>
+        {(row) => (
+          <div class="flex flex-col border-b border-border-soft py-3">
+            <dt class="text-sm font-normal leading-5 text-muted-foreground">{row.label}</dt>
+            <dd class="m-0 text-base leading-6 text-foreground [overflow-wrap:anywhere]">{row.value}</dd>
+          </div>
+        )}
+      </For>
+    </dl>
   );
 }
