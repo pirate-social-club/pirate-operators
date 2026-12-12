@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  ownerGrantDigest,
+  validateOwnerGrant,
+} from "../packages/release/owner-grant.ts";
 import { join } from "node:path";
 import {
   decodeEventLog,
@@ -790,5 +794,60 @@ test(
       1,
     );
     assert.deepEqual(await rebuild(edited, cutoff), [0, 0, 0, 2]);
+
+    // Expiry wins the final authorization check for the released performance.
+    // Local access and both public pins must close while the hide is pending.
+    const performance = await f.repository.get(id);
+    const journal = performance.videoPost!;
+    const purchases = adds;
+    const broadcasts = posts.broadcasts();
+    let checks = 0;
+    f.service.ports.video.pin = (req) =>
+      pins.video(req, config, owner.grant, async () => {
+        if (++checks === 2)
+          throw new CommunityError("community_pin_grant_inactive", 403);
+      });
+    await f.service.withdraw(id, actor);
+    assert.equal(checks, 2);
+    assert.equal((await f.repository.get(id)).erasePending, true);
+    assert.equal(
+      (await f.http("/api/media/" + id + "/playback", null))?.status,
+      410,
+    );
+    assert.equal(objects.has(journal.video.uri.slice(7)), false);
+    assert.equal(objects.has(journal.manifest.uri.slice(7)), false);
+    const start = owner.grant.expiresAt;
+    t.mock.timers.enable({ apis: ["Date"], now: start * 1000 });
+    await f.service.recover();
+    assert.equal(adds, purchases);
+    assert.equal(posts.broadcasts(), broadcasts);
+    const next = { ...owner.grant, validFrom: start, expiresAt: start + 3600 };
+    next.sha256 = ownerGrantDigest(next);
+    const renewed = validateOwnerGrant(next);
+    f.service.ports.video.pin = (req) =>
+      pins.video(req, config, renewed, async () => {});
+    f.service.ports.video.posting = () => ({
+      ...posting,
+      bounds: { ...posting.bounds, expiresAt: renewed.expiresAt },
+      ownerGrant: renewed,
+    });
+    await f.service.recover();
+    assert.equal(adds, purchases + 1);
+    assert.equal(posts.broadcasts(), broadcasts + 1);
+    posts.mine();
+    await f.service.recover();
+    await f.service.recover();
+    assert.equal((await f.repository.get(id)).erasePending, false);
+    assert.equal(adds, purchases + 1);
+    assert.equal(posts.broadcasts(), broadcasts + 1);
+    const finalEvent = (await logs()).at(-1)!.args;
+    assert.equal(finalEvent.postId, journal.postId);
+    assert.equal(finalEvent.revision, 2n);
+    assert.equal(
+      JSON.parse(
+        new TextDecoder().decode(objects.get(finalEvent.manifestURI.slice(7))),
+      ).visibility,
+      "hidden",
+    );
   },
 );
