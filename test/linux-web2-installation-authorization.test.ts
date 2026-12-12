@@ -122,6 +122,23 @@ test(
       ),
       /install_enrollment_authorization_expired/,
     );
+    // Once a host has accepted it, only its deadline at that moment counts.
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const lapsed = await draftFor(document({ expiresAt: Number(now) - 10 }));
+    await authenticateWeb2InstallationAuthorization(f.authority, lapsed, now - 60n);
+    for (const acceptedAt of [now - 10n, now + 3600n])
+      await assert.rejects(
+        authenticateWeb2InstallationAuthorization(f.authority, lapsed, acceptedAt),
+        /install_enrollment_authorization_expired/,
+      );
+    await assert.rejects(
+      authenticateWeb2InstallationAuthorization(
+        f.authority,
+        await draftFor(document({ expiresAt: Number(now) - 10 }), web2Owner),
+        now - 60n,
+      ),
+      /controller_proof_invalid/,
+    );
     // Without authorization evidence a registration-less draft is refused with
     // the original error contract.
     const bare = structuredClone(genuine) as Record<string, unknown>;

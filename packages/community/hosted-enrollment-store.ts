@@ -252,6 +252,33 @@ function guard(db: D1Database, e: Enrollment, now: number, id: string) {
     )
     .bind(id, ...c.binds);
 }
+/** Give an expired approval a new deadline under the same enrollment. Only the
+ * deadline changes, so a registration already stored for it keeps its nonce and
+ * signed transaction. Matching the whole old body lets one of several renewals
+ * win, and every caller reads back the winner. */
+export async function renewPreparation(
+  db: D1Database,
+  expired: Enrollment,
+  expiresAt: number,
+  now: number,
+) {
+  insist(expired.expiresAt <= now, "enrollment_still_active", 409);
+  const renewed = { ...expired, expiresAt },
+    c = activeCondition(renewed, now);
+  await db
+    .prepare(
+      `UPDATE hosted_preparations SET body=? WHERE id=? AND body=? AND NOT EXISTS(SELECT 1 FROM hosted_operations WHERE enrollment_id=? AND kind='registration' AND state IN('consumed','reverted')) AND ${c.clause}`,
+    )
+    .bind(
+      canonical(enrollmentDocument(renewed)),
+      expired.id,
+      canonical(enrollmentDocument(expired)),
+      expired.id,
+      ...c.binds,
+    )
+    .run();
+  return loadEnrollment(db, expired.id);
+}
 export async function requireActive(
   db: D1Database,
   e: Enrollment,

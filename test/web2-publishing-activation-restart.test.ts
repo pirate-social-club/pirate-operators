@@ -24,6 +24,12 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
+import {
+  enrollmentDocument,
+  enrollmentTypedData,
+  parseEnrollment,
+  planDocument,
+} from "../packages/community/hosted-enrollment.ts";
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
 import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
@@ -118,7 +124,8 @@ async function restoreWritable(root: string) {
     )) {
       const target = join(directory, entry.name);
       if (entry.isDirectory()) await walk(target);
-      else await chmod(target, 0o600).catch(() => {});
+      // chmod follows links, and some lead out of the test directory.
+      else if (!entry.isSymbolicLink()) await chmod(target, 0o600).catch(() => {});
     }
   }
   await walk(root);
@@ -724,9 +731,36 @@ async function releaseSafeTempRoot(preferred: string) {
 /** Full real createWeb2Installation harness (real chain authority, real signed
  * release + host admission, real createLocalController + Docker stub, real
  * startPublicIngress HTTPS reverse proxy + HTTPS upstream). */
-async function createInstallationHarness(t: TestContext) {
+async function createInstallationHarness(
+  t: TestContext,
+  options: { approvalExpiresAt?: number } = {},
+) {
   const auth = await installationAuthorityFixture();
   t.after(auth.close);
+  if (options.approvalExpiresAt !== undefined) {
+    // The same community before its registration reached the chain.
+    const enrollment = parseEnrollment({
+      schema: "pirate.hosted-enrollment/1",
+      id: auth.draft.enrollment.enrollmentId,
+      inviteId: null,
+      allowanceId: null,
+      expiresAt: options.approvalExpiresAt,
+      policyHash: hashText("fixture policy"),
+      noticeSha256: hashText("fixture notice"),
+      plan: planDocument(auth.chain.original.plan),
+    });
+    auth.draft.enrollment.operations = [];
+    auth.draft.authorization = {
+      enrollment: enrollmentDocument(enrollment),
+      controllerSignature: await web2Controller.signTypedData(
+        enrollmentTypedData(enrollment),
+      ),
+    };
+    auth.authority.client = {
+      ...auth.authority.client,
+      getLogs: async () => [],
+    } as unknown as typeof auth.authority.client;
+  }
 
   const baseTmp = await releaseSafeTempRoot(
     await realpath(process.env.TMPDIR ?? tmpdir()),
@@ -1365,8 +1399,34 @@ async function createInstallationHarness(t: TestContext) {
       capabilitiesPayload = payload;
     },
     getNow: () => currentNowMs,
+    draft: auth.draft,
+    setChainNow: auth.setNow,
   };
 }
+
+test(
+  "createWeb2Installation finishes an install it planned before the approval expired",
+  { timeout: 120_000 },
+  async (t) => {
+    const now = Math.floor(Date.now() / 1000);
+    const h = await createInstallationHarness(t, { approvalExpiresAt: now + 60 });
+    t.after(() => h.firstService.shutdownService().catch(() => {}));
+    h.setChainNow(BigInt(now + 120));
+    const { service } = await h.openService();
+    t.after(() => service.shutdownService().catch(() => {}));
+    const again = await service.prepare(h.draft);
+    assert.deepEqual(
+      { planId: again.planId, planDigest: again.planDigest },
+      h.selection,
+    );
+    // Without the signed plan, the same approval is refused.
+    await rm(join(h.planDir, "web2-original.json"));
+    await assert.rejects(
+      service.prepare(h.draft),
+      /install_enrollment_authorization_expired/,
+    );
+  },
+);
 
 test(
   "createWeb2Installation enforces mutation-boundary buffer, exact activation reconciliation, single-flight, warmup, and real foreground beforeListen/resumeOriginal recovery",

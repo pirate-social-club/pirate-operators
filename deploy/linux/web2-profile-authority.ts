@@ -393,6 +393,8 @@ export async function authenticateWeb2Enrollment(
 export async function authenticateWeb2InstallationAuthorization(
   input: Web2ChainAuthority,
   value: unknown,
+  /** When this host accepted the approval, in seconds. Omit before then. */
+  acceptedAt?: bigint,
 ): Promise<Web2InstallationAuthorizationEvidence> {
   const authority = ownWeb2ChainAuthority(input),
     draft = linuxWeb2DraftFrom(value);
@@ -449,7 +451,8 @@ export async function authenticateWeb2InstallationAuthorization(
     503,
   );
   insist(
-    BigInt(enrollment.expiresAt) > now,
+    BigInt(enrollment.expiresAt) >
+      (acceptedAt !== undefined && acceptedAt < now ? acceptedAt : now),
     "install_enrollment_authorization_expired",
     503,
   );
@@ -544,6 +547,7 @@ export async function authenticateWeb2InstallEnrollment(
   input: Web2ChainAuthority,
   value: unknown,
   onRegistration?: (raw: Hex) => void,
+  acceptedAt?: bigint,
 ): Promise<Web2InstallEnrollment> {
   const draft = linuxWeb2DraftFrom(value);
   const original = draft.enrollment.operations.find(
@@ -599,7 +603,17 @@ export async function authenticateWeb2InstallEnrollment(
       return authenticateWeb2Enrollment(input, recovered, onRegistration);
     }
   }
-  return authenticateWeb2InstallationAuthorization(input, draft);
+  return authenticateWeb2InstallationAuthorization(input, draft, acceptedAt);
+}
+
+/** An approval has to be valid when the host signs an install plan for it.
+ * The host can then finish or restart that install after the approval expires;
+ * the registrar still requires a current approval before it registers. */
+export function approvalAcceptedAt(plan: Web2InstallPlan): bigint | undefined {
+  return plan.enrollment.schema ===
+    "pirate.linux-web2-installation-authorization/1"
+    ? BigInt(plan.enrollment.observedAt)
+    : undefined;
 }
 
 export async function readWeb2HostAdmission(input: {

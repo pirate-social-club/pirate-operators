@@ -303,6 +303,7 @@ function codedAssertionError(error: unknown): string | null {
 }
 
 const web2Corrections: Record<string,string> = {
+  web2_approval_expired:"This approval expired.",
   web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
   web2_activation_safe_block_pending:"The activation transaction is waiting for safe block confirmation on chain. Wait and reconcile before retrying.",
   web2_activation_transaction_reverted:"The activation transaction reverted on chain. Inspect the transaction before retrying.",
