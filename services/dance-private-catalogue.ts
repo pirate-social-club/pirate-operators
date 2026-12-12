@@ -6,6 +6,7 @@ import { danceOfferId } from "../packages/dance-chain/v2/wire.ts";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashText,
   insist,
@@ -764,7 +765,15 @@ export function createDancePrivateCatalogue(input: {
           : null,
         offerId: s.offer?.offerId ?? null,
       };
-      const selected = await select(actor, target);
+      let selected;
+      try {
+        selected = await select(actor, target);
+      } catch (error) {
+        // A stale routine cannot remove other choices or grant a playback lease.
+        if (target.reference && error instanceof CommunityError &&
+            error.code === "dance_public_reference_unavailable") continue;
+        throw error;
+      }
       fences.push(...selected.fences);
       choices.push({
         ...target,

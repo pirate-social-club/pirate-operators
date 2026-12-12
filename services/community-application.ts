@@ -592,6 +592,7 @@ function web2PrivateDanceV2Factory(
         db: env.DB,
         origin: captured.app.origin,
         song,
+        publicVideo: { reads: publicReads, currentConfiguration: freshConfig },
       }),
       renderer: selectedInputs.renderer,
       video: {

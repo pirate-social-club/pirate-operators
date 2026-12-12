@@ -55,7 +55,7 @@ import {
   communityMediaPostingDecisionTypedData,
 } from "../packages/community-media/posting-decision.ts";
 import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
-import { MEDIA_VERSION } from "../packages/community-media/contracts.ts";
+import { MEDIA_VERSION, VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import type { MediaFeedPage, MediaRecord, MediaStatus, PublishedMediaSong } from "../packages/community-media/contracts.ts";
 import rendererWorker from "../services/dance-private-renderer-worker.ts";
 import { MAX_MEDIA_BYTES, sha256 } from "../packages/community-media/validation.ts";
@@ -863,6 +863,7 @@ test(
       db: runtime.db,
       origin,
       song: songProjection,
+      publicVideo: { reads: publicReads, currentConfiguration: async () => config },
     });
 
     const songAudioByKey = new Map<string, Uint8Array>([
@@ -1697,6 +1698,30 @@ test(
         offerId: choice.offerId,
       }),
     );
+    // A durable routine must be verifiable before it can grant a lease.
+    // Simulate a missing publication journal on a locally ready row.
+    const markDurable = async () => {
+      await runtime.db.prepare(
+        "UPDATE community_media SET body=json_set(body,'$.publicationConsent',?) WHERE id=?",
+      ).bind(VIDEO_CONSENT, routine6sId).run();
+    };
+    const expectRoutineOmitted = async () => {
+      const response = await call(`/api/dance/catalogue?songKey=${allowedSong.songKey}`, {
+        headers: m2.headers,
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual(((await response.json()) as typeof catBody).choices, []);
+      assert.equal(
+        (await call(`/api/dance/reference?target=${targetParam}`, { headers: m2.headers })).status,
+        410,
+      );
+    };
+    await markDurable();
+    await expectRoutineOmitted();
+    await runtime.db.prepare(
+      "UPDATE community_media SET body=json_remove(body,'$.publicationConsent') WHERE id=?",
+    ).bind(routine6sId).run();
+
     const refRes = await call(`/api/dance/reference?target=${targetParam}`, {
       headers: m2.headers,
     });
@@ -1897,5 +1922,9 @@ test(
       (await call(`/api/dance/catalogue?songKey=${allowedSong.songKey}`, { headers: m2.headers })).status,
       410,
     );
+    // Unlike the legacy fixture, a withdrawn public post is omitted from the
+    // catalogue while direct requests for the old target still fail closed.
+    await markDurable();
+    await expectRoutineOmitted();
   },
 );
