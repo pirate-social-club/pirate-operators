@@ -54,7 +54,10 @@ import {
   COMMUNITY_PUBLIC_VIDEO_PURPOSE,
   communityMediaPostingDecisionTypedData,
 } from "../packages/community-media/posting-decision.ts";
-import { communityMediaRender } from "../packages/community-media/processor-transport.ts";
+import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
+import { MEDIA_VERSION } from "../packages/community-media/contracts.ts";
+import type { MediaFeedPage, MediaRecord, MediaStatus, PublishedMediaSong } from "../packages/community-media/contracts.ts";
+import rendererWorker from "../services/dance-private-renderer-worker.ts";
 import { MAX_MEDIA_BYTES, sha256 } from "../packages/community-media/validation.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
 import type { PrivateCaptureV2 } from "../packages/dance/capture-v2.ts";
@@ -1034,6 +1037,259 @@ test(
           .prepare(`SELECT count(*) AS n FROM ${table}`)
           .first<{ n: number }>())?.n ?? 0,
       );
+    await t.test("ordinary clips render through the installed Worker before any Dance selection", async (suite) => {
+      const { db } = runtime;
+      const delivered: { song: PublishedMediaSong; audioUri: string }[] = [];
+      const worker = {
+        async fetch(input: RequestInfo | URL, init?: RequestInit) {
+          const request = new Request(input, {
+            ...init,
+            body: await new Response(init?.body).arrayBuffer(),
+          });
+          return rendererWorker.fetch(request, {
+            DB: db,
+            COMMUNITY_ID: config.communityId,
+            COMMUNITY_DANCE_RENDERER_SERVICE: {
+              async fetch(_url, hostInit) {
+                const frame = await new Response(hostInit?.body).arrayBuffer();
+                const size = new DataView(frame).getUint32(0);
+                const envelope = JSON.parse(new TextDecoder().decode(
+                  new Uint8Array(frame, 4, size),
+                )) as { media: MediaRecord; song: PublishedMediaSong; audioUri: string };
+                delivered.push(envelope);
+                const output = await ffmpegProcessor.render(
+                  new Uint8Array(frame, 4 + size), envelope.media, envelope.song,
+                );
+                return new Response(new Uint8Array(output.bytes), {
+                  headers: { "x-media-facts": JSON.stringify(output.facts) },
+                });
+              },
+            },
+          });
+        },
+      };
+      let previousProducer = false;
+      let holdQueue = false;
+      const ordinary = createPrivatePracticeDance({
+        db, bucket: runtime.media, config, reads: publicReads, policy,
+        renderer: worker,
+        song: async (key, revision) => {
+          const song = await songProjection(key, revision);
+          if (!previousProducer) return song;
+          const { publication, ...old } = song;
+          return old;
+        },
+        songByPostId: songFactsByPostId,
+        enqueue: async job => { if (!holdQueue) await env.JOBS.send(job); },
+      });
+      const original = ports;
+      const repo = ordinary.media.ports.repository;
+      const intent = {
+        songKey: blockedSong.songKey, songRevision: 1,
+        recordingSha256: clip4sSha, bytes: clip4sBytes.byteLength,
+        startSample: 0, durationSamples: 4 * 48_000,
+        purpose: "public-feed" as const, publicConsent: true,
+      };
+      const measured = await probeDanceSongAudio(blockedSong.audioBytes);
+      ports = { ...basePorts, privateDance: async () => ordinary };
+      try {
+        const preflight = await post(`/api/media/songs/${blockedSong.post.postId}/preflight`, {
+          song_post_id: blockedSong.post.postId,
+          interval: { clip_start_samples: 0, clip_duration_samples: intent.durationSamples },
+        }, m1.headers);
+        assert.equal(preflight.status, 200);
+        const timing = await preflight.json() as { canonical_duration_samples: number };
+        assert.equal(timing.canonical_duration_samples, measured.samples);
+        const ids: string[] = [];
+        for (const [index, member] of [m1, m2].entries()) {
+          const recording = index ? clip6sBytes : clip4sBytes;
+          const response = await post("/api/media", {
+            ...intent, requestId: `before_selection_${index}`,
+            bytes: recording.byteLength,
+            recordingSha256: index ? clip6sSha : clip4sSha,
+            durationSamples: (index ? 6 : 4) * 48_000,
+            ...(index ? { danceIntent: "none" } : {}),
+            publicSong: { postId: allowedSong.post.postId, durationSamples: 1 },
+          }, member.headers);
+          assert.equal(response.status, 201);
+          const { id } = await response.json() as { id: string };
+          const upload = await call(`/api/media/${id}/upload`, {
+            method: "PUT", headers: { origin, ...member.headers }, body: recording,
+          });
+          assert.equal(upload.status, 200);
+          await processingPromise;
+          const ready = await repo.get(id);
+          assert.equal(ready.state, "ready", ready.error);
+          assert.equal(delivered[index]!.audioUri, blockedSong.audioPin.uri);
+          assert.equal(delivered[index]!.song.durationSamples, measured.samples);
+          assert.equal(delivered[index]!.song.songKey, blockedSong.songKey);
+          assert.equal(delivered[index]!.song.audioSha256, blockedSong.audioPin.sha256.slice(2));
+          assert.equal(ready.attempts, 1);
+          ids.push(id);
+          const statusResponse = await call(`/api/media/${id}`, { headers: member.headers });
+          assert.equal(statusResponse.status, 200);
+          const status = await statusResponse.json() as MediaStatus;
+          assert.equal(status.state, "ready");
+          assert.equal(JSON.stringify(status).includes("publicSong"), false);
+          const receipt = status.ready!;
+          assert.equal(receipt.id, id);
+          assert.equal(receipt.recordingSha256, index ? clip6sSha : clip4sSha);
+          assert.equal(receipt.songKey, blockedSong.songKey);
+          assert.equal(receipt.songRevision, 1);
+          assert.equal(receipt.rendition.sha256, ready.rendition!.sha256);
+          const feedResponse = await call("/api/media/feed");
+          assert.equal(feedResponse.status, 200);
+          const feed = await feedResponse.json() as MediaFeedPage;
+          assert.equal(feed.version, MEDIA_VERSION);
+          assert.deepEqual(feed.items.map(item => item.id).sort(), ids.slice().sort());
+          assert.deepEqual(feed.items.filter(item => item.id === id), [{
+            id, songKey: receipt.songKey, songRevision: receipt.songRevision,
+            title: blockedSong.post.title, readyAt: receipt.readyAt,
+            durationMs: receipt.rendition.durationMs,
+            playbackUrl: `/api/media/${id}/playback`,
+          }]);
+        }
+        assert.equal(new Set(ids).size, 2);
+        for (const [index, id] of ids.entries()) {
+          const member = [m1, m2][index]!;
+          const ready = await repo.get(id);
+          const playback = await call(`/api/media/${id}/playback`);
+          assert.equal(playback.status, 200);
+          assert.equal(await sha256(new Uint8Array(await playback.arrayBuffer())), ready.rendition!.sha256);
+          await ordinary.media.withdraw(id, member);
+        }
+        await suite.test("a retained unbound failure retries with fresh verified facts", async () => {
+          previousProducer = true;
+          const { id } = await ordinary.media.reserve(m1, { ...intent, requestId: "before_selection_retry" });
+          assert.equal((await repo.get(id)).publicSong, undefined);
+          await ordinary.media.upload(id, m1, clip4sBytes);
+          await processingPromise;
+          previousProducer = false;
+          const failed = await repo.get(id);
+          assert.equal(failed.state, "failed");
+          assert.equal(failed.error, "media_song_not_found");
+          const retry = await post(`/api/media/${id}/retry`, {}, m1.headers);
+          assert.equal(retry.status, 200);
+          await processingPromise;
+          const recovered = await repo.get(id);
+          assert.equal(recovered.state, "ready", recovered.error);
+          assert.equal(recovered.attempts, 2);
+          assert.equal(recovered.sourceKey, failed.sourceKey);
+          await ordinary.media.withdraw(id, m1);
+        });
+        for (const table of ["dance_host_song_keys", "dance_host_audio_probes", "dance_host_selections"])
+          assert.equal(await countDanceRows(table), 0);
+
+        assert.equal(delivered.length, 3);
+        await suite.test("an older interrupted clip can still use its final attempt", async () => {
+          previousProducer = true;
+          holdQueue = true;
+          const { id } = await ordinary.media.reserve(m1, { ...intent, requestId: "before_selection_interrupted" });
+          await ordinary.media.upload(id, m1, clip4sBytes);
+          holdQueue = false;
+          previousProducer = false;
+          const queued = await repo.get(id);
+          assert.equal(queued.state, "queued");
+          assert.equal(queued.publicSong, undefined);
+          await repo.save(queued, {
+            state: "processing", claim: crypto.randomUUID(),
+            attempts: 2, leaseUntil: Date.now() - 1,
+          });
+          await ordinary.media.recover();
+          await processingPromise;
+          const recovered = await repo.get(id);
+          assert.equal(recovered.state, "ready", recovered.error);
+          assert.equal(recovered.attempts, 3);
+          assert.equal(recovered.sourceKey, queued.sourceKey);
+          assert.equal(recovered.publicSong?.postId, blockedSong.post.postId);
+          assert.equal(delivered.length, 4);
+          await ordinary.media.withdraw(id, m1);
+        });
+        await suite.test("retry refuses to replace a conflicting saved publication", async () => {
+          holdQueue = true;
+          const { id } = await ordinary.media.reserve(m1, { ...intent, requestId: "before_selection_conflict" });
+          await ordinary.media.upload(id, m1, clip4sBytes);
+          holdQueue = false;
+          const queued = await repo.get(id);
+          assert.ok(queued.publicSong);
+          const conflict = await repo.save(queued, {
+            state: "failed", attempts: 1, error: "media_song_not_found",
+            publicSong: { ...queued.publicSong, manifestSha256: hashJson(allowedSong.post) },
+          });
+          const retry = await post(`/api/media/${id}/retry`, {}, m1.headers);
+          assert.equal(retry.status, 409);
+          assert.equal((await retry.json() as { error: string }).error, "media_song_revision_changed");
+          assert.deepEqual(await repo.get(id), JSON.parse(JSON.stringify(conflict)));
+          await ordinary.media.withdraw(id, m1);
+        });
+        await suite.test("the renderer rejects stale, swapped and private claims before host dispatch", async () => {
+          const countBefore = delivered.length;
+          const { id } = await ordinary.media.reserve(m1, { ...intent, requestId: "before_selection_guard" });
+          const bound = await repo.save(await repo.get(id), {
+            state: "processing", claim: crypto.randomUUID(), leaseUntil: Date.now() + 60_000,
+          });
+          const transport = new BoundMediaProcessor(worker);
+          const song = await songProjection(intent.songKey, 1);
+          const render = (record: MediaRecord) => transport.render(clip4sBytes, record, song);
+          assert.ok(bound.publicSong);
+          await assert.rejects(render({ ...bound, claim: "stale" }), /media_state_changed/);
+          await assert.rejects(render({ ...bound, communityId: hex(999) }), /media_community_mismatch/);
+          const change = async (changes: Partial<MediaRecord>) =>
+            repo.save(await repo.get(id), { ...bound, danceIntent: undefined, ...changes });
+          for (const changes of [
+            { songKey: allowedSong.songKey },
+            { audioSha256: allowedSong.audioPin.sha256.slice(2) },
+            { songRevision: 2 },
+            { publicSong: { ...bound.publicSong, postId: allowedSong.post.postId } },
+            { startSample: measured.samples },
+            { mediaPolicyVersion: DANCE_PRIVATE_MEDIA_POLICY.version },
+            { publicConsent: false },
+          ]) {
+            await assert.rejects(render(await change(changes)), /media_song_|media_public_consent_required/);
+          }
+          const missing = await change({ publicSong: undefined });
+          await assert.rejects(render({ ...missing, publicSong: bound.publicSong }), /media_song_not_found/);
+          const privateClaim = await change({ purpose: "private-review", publicConsent: false });
+          await assert.rejects(render(privateClaim), /media_song_not_found/);
+          await assert.rejects(render({ ...privateClaim, purpose: "public-feed", publicConsent: true }), /media_state_changed/);
+          await assert.rejects(render(await change({ danceIntent: "new_choreography" })), /media_song_not_found/);
+          const current = await change({});
+          const published = blockedSong.post;
+          const replace = async (value: unknown, quarantined = 0, digest = hashJson(published)) =>
+            db.prepare(`UPDATE public_post_revisions SET manifest_json=?,manifest_sha256=?,quarantined=?
+              WHERE community_id=? AND post_id=? AND revision=1`)
+              .bind(canonical(value), digest, quarantined, config.communityId, published.postId).run();
+          const audio = published.media[0]!;
+          try {
+            for (const media of [[audio, audio], [{ ...audio, uri: allowedSong.audioPin.uri }]]) {
+              await replace({ ...published, media });
+              await assert.rejects(render(current), /media_song_revision_changed/);
+            }
+            const swapped = { ...published, media: [{ ...audio, uri: allowedSong.audioPin.uri }] };
+            await replace(swapped, 0, hashJson(swapped));
+            await assert.rejects(render(current), /media_song_revision_changed/);
+            await replace(published, 1);
+            await assert.rejects(render(current), /media_song_revision_changed/);
+            await replace(published);
+            await db.prepare(`INSERT INTO public_post_revisions
+              SELECT community_id,post_id,2,author_id,configuration_revision,manifest_uri,
+                manifest_sha256,'null',block_number,block_hash,transaction_hash,log_index,1
+              FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=1`)
+              .bind(config.communityId, published.postId).run();
+            await assert.rejects(render(current), /media_song_revision_changed/);
+          } finally {
+            await db.prepare("DELETE FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=2")
+              .bind(config.communityId, published.postId).run();
+            await replace(published);
+          }
+          assert.equal(delivered.length, countBefore);
+          await ordinary.media.withdraw(id, m1);
+        });
+      } finally {
+        ports = original;
+      }
+    });
+
     const ctrl1 = await signIn(controller);
     const ctrlReq1 = new Request(`${origin}/api/dance/songs/${allowedSong.post.postId}`, {
       method: "POST",

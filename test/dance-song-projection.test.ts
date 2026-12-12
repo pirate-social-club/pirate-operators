@@ -355,6 +355,10 @@ test("server-owned song projection proves verified post terms and refuses revisi
       communityId: allowed.config.communityId,
       songKey: allowedKey,
       songRevision: 1,
+      publication: {
+        postId: allowed.post.postId,
+        manifestSha256: hashJson(allowed.post),
+      },
       audioSha256: allowed.audio.sha256.slice(2),
       durationSamples: 250 * 1152,
       title: "Permitted reference song",

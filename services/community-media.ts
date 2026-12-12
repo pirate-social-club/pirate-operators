@@ -30,6 +30,7 @@ import {
   sha256,
   SONG_CLIP_POLICY,
   terminal,
+  publicSongBinding,
   validateIntent,
 } from "../packages/community-media/validation.ts";
 
@@ -40,6 +41,7 @@ import {
   processCommunityMedia,
 } from "./community-media-jobs.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
   constructor(ports: CommunityMediaPorts) {
@@ -204,6 +206,7 @@ export class CommunityMedia {
         songKey: song.songKey,
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
+        ...publicSongBinding(intent, song),
         recordingSha256: intent.recordingSha256,
         sourceBytes: intent.bytes,
         startSample: intent.startSample,
@@ -251,7 +254,18 @@ export class CommunityMedia {
       410,
     );
     await this.actor({ accountId: record.accountId });
-    return this.song(record);
+    const song = await this.song(record);
+    if (record.publicSong) {
+      requireMedia(
+        song.publication &&
+          song.publication.postId === record.publicSong.postId &&
+          song.publication.manifestSha256 === record.publicSong.manifestSha256 &&
+          song.durationSamples === record.publicSong.durationSamples,
+        "media_song_revision_changed",
+        409,
+      );
+    }
+    return song;
   }
   prefix(id: string) {
     return `community-media/${encodeURIComponent(this.communityId)}/${id}/`;
@@ -334,6 +348,8 @@ export class CommunityMedia {
     );
     const queued = await this.ports.repository.save(record, {
       state: "queued",
+      // A previously failed upload can acquire its first verified binding on retry.
+      ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       error: undefined,
     });
     await this.ports.enqueue(id).catch(() => {});

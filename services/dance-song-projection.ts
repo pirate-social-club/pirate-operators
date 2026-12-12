@@ -4,7 +4,7 @@
  * the song facts. The first supported audio shape is an exact 48 kHz MP3
  * frame stream. */
 import { sha256, type Hex } from "viem";
-import { canonical, bytes32, insist } from "../packages/community/common.ts";
+import { canonical, bytes32, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
@@ -174,7 +174,10 @@ export function createDancePublishedSongProjection(
     insist(matches.length === 1, "dance_song_not_found", 404);
     const post = matches[0]!.post;
     insist(post.revision === songRevision, "dance_song_revision_changed", 409);
-    return measurePost(post);
+    return {
+      ...await measurePost(post),
+      publication: { postId: post.postId, manifestSha256: hashJson(post) },
+    };
   };
 }
 

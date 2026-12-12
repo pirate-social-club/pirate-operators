@@ -15,6 +15,10 @@ export type MediaState =
 export interface MediaActor {
   accountId: string;
 }
+interface SongPublication {
+  postId: string;
+  manifestSha256: string;
+}
 export interface PublishedMediaSong {
   communityId: string;
   songKey: string;
@@ -23,6 +27,8 @@ export interface PublishedMediaSong {
   /** Server-probed canonical sample count at 48 kHz. */
   durationSamples: number;
   title: string;
+  /** Server-owned locator from the verified Posts reader. */
+  publication?: SongPublication;
   /** Catalog derivative-use permission; false blocks derivative video posts. */
   allowsDerivatives?: boolean;
 }
@@ -105,6 +111,8 @@ export interface MediaRecord extends MediaBinding {
   state: MediaState;
   purpose: MediaPurpose;
   publicConsent: boolean;
+  /** Ordinary public clip only. Kept in D1, outside intent and ready facts. */
+  publicSong?: SongPublication & { durationSamples: number };
   sourceBytes: number;
   createdAt: number;
   uploadExpiresAt: number;
