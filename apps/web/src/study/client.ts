@@ -189,9 +189,36 @@ export function createStudyClient(
       throw new Error("This lesson is unavailable.");
     return lesson;
   }
-  function remember(lesson: StudyLesson) {
+  let firstPrivateOpen = !!selectedPublication && !!account && !initialLessonId;
+  async function remember(lesson: StudyLesson) {
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner(); validate(lesson);
+    if (firstPrivateOpen && account) {
+      // The first private result updates its own URL without remounting.
+      // Recheck the live account and session before exposing it or its ID.
+      const response = await fetch("/api/session", {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: practiceReadSignal(),
+        headers: { accept: "application/json" },
+      });
+      if (response.status === 401 || response.status === 403)
+        throw new StudyAuthorityLostError(response, "/api/session", "GET");
+      if (!response.ok) throw new Error("Couldn’t check your account. Try again.");
+      const session = await response.json().catch(() => {
+        throw new Error("Couldn’t check your account. Try again.");
+      });
+      if (active?.() === false) throw new Error("Study was closed.");
+      assertOwner();
+      if (
+        session?.authenticated !== true ||
+        typeof session.mossAddress !== "string" ||
+        session.mossAddress.toLowerCase() !== account.toLowerCase() ||
+        typeof session.csrf !== "string" || !session.csrf ||
+        session.csrf !== csrf()
+      ) throw new StudyAccountChangedError();
+    }
+    firstPrivateOpen = false;
     lessonId = lesson.lessonId;
     onOpened?.(lessonId);
     return lesson;
@@ -256,7 +283,7 @@ export function createStudyClient(
     const work = pending.inFlight;
     try {
       const accepted = pending.accepted ?? await work!;
-      const remembered = remember(accepted);
+      const remembered = await remember(accepted);
       if (handoff.pending === pending) handoff.pending = null;
       return remembered;
     } finally {

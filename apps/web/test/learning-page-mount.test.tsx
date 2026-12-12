@@ -414,3 +414,61 @@ test.each(["closed", "account", "community", "generation"] as const)(
     );
   },
 );
+
+test("private Study resumes its acknowledged completed lesson after an owner remount", async () => {
+  const current = lesson("first", "post-a");
+  const [generation, replaceOwner] = createSignal(0);
+  let linked = 0, starts = 0, latest = 0, urlLesson: string | undefined;
+  let completed = false;
+  let publicationChecks = 0, receipts = 0;
+  const route: LearningPageRoute = { kind: "study", postId: "post-a", title: "Song A" };
+  const actions = createLearningActionOwner(() => {});
+  const host = document.createElement("div");
+  document.body.append(host);
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
+    const path = new URL(String(input), "https://community.example").pathname;
+    if (path === "/api/session")
+      return Response.json({ authenticated: true, mossAddress: "account-a", csrf: "csrf-a" });
+    if (path === "/api/study/song") return Response.json(current.song);
+    if (path === "/api/study/lessons/first" && completed) {
+      // The completed screen checks the same lesson again before asking for
+      // a publication receipt. Count that separate no-store read independently.
+      if (init?.cache === "no-store") publicationChecks++;
+      else linked++;
+      return Response.json({ ...current, status: "completed", current: null,
+        completedAt: 2, completionReason: "all_resolved",
+        progress: { ...current.progress, resolved: 4, mastered: 4, firstPassGraded: 4, firstPassCorrect: 3 } });
+    }
+    if (path === "/api/study/lessons/first/publication" && completed && init?.method === "POST") {
+      receipts++;
+      return Response.json({ state: "private" });
+    }
+    if (path === "/api/study/lessons") {
+      if (init?.method === "POST") {
+        starts++;
+        return Response.json(lesson(starts === 1 ? "first" : "second", "post-a"));
+      }
+      latest++;
+      return Response.json(null);
+    }
+    throw new Error("Unexpected request " + path);
+  }));
+  const opened = vi.fn((id: string, runtime?: "private-v5") => { urlLesson = id; });
+  disposers.push(render(() => (
+    <LearningPageMount
+      route={route} communityId={fixtureCommunityId} account="account-a" csrf="csrf-a"
+      historyGeneration={generation()} studyRuntime="private-v5" signInPermission={true}
+      actions={actions} wallet={{ signConsent: async () => { throw new Error("Unexpected signature"); } }}
+      onExit={() => {}} onConnect={() => {}} onLessonOpened={opened}
+      studyLessonAtMount={post => post === route.postId ? urlLesson : undefined}
+    />
+  ), host));
+  await vi.waitFor(() => expect(urlLesson).toBe("first"));
+  completed = true;
+  replaceOwner(1);
+  await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(2));
+  expect({ linked, starts, latest, urlLesson }).toEqual({ linked: 1, starts: 1, latest: 1, urlLesson: "first" });
+  await vi.waitFor(() => expect(receipts).toBe(1));
+  expect(publicationChecks).toBe(1);
+  expect(opened.mock.calls[0]).toEqual(["first", "private-v5"]);
+});

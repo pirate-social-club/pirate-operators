@@ -1885,12 +1885,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }}
             onExit={closeStudy}
             onConnect={() => void startFreshSignIn()}
-            onLessonOpened={(lessonId) => {
+            studyLessonAtMount={(postId) => {
+              const route = activityRoute(new URL(location.href));
+              return route.kind === "study" && route.postId === postId ? route.lessonId : undefined;
+            }}
+            onLessonOpened={(lessonId, runtime) => {
               const current = studying();
-              if (!current) return;
+              const previous = activityRoute(new URL(location.href));
+              if (!current || previous.kind !== "study" || previous.postId !== current.postId) return;
               savedKaraokeHistory.clear();
               savedStudyHistory.remember(lessonId, current.postId);
-              if (studyLesson() === lessonId) return;
+              if (previous.lessonId === lessonId) return;
               const url = activityUrl(
                 new URL(location.href),
                 "study",
@@ -1900,6 +1905,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               if (activityRoute(url).kind !== "study") return;
               history.replaceState(null, "", url);
               lastLocation = location.href;
+              // An unlinked private page already owns this validated result.
+              // Its next owner will read the URL. Navigation still goes through openStudy.
+              if (!previous.lessonId && !studyLesson() && runtime === "private-v5") return;
               setStudyLesson(lessonId);
             }}
           />
