@@ -337,6 +337,50 @@ test("a late fee reservation cannot reopen a superseded hide", async (t) => {
   );
 });
 
+test("retiring a hide resumes after losing the archive write reply", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("hide_archive_restart");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  const song = await prepareSong(f);
+  f.posting.beforeBroadcast = async () => {
+    throw Error("stopped before claiming the nonce");
+  };
+  await f.service.withdraw(id, actor);
+  delete f.posting.beforeBroadcast;
+  const prior = (await f.repository.get(id)).videoPost!.hide!;
+  const fee = prior.operation_id + ":fee";
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  f.posts.mine();
+  assert.equal((await reconcilePosting(song, f.posting)).kind, "confirmed");
+  assert.deepEqual(await heldFees(f.posting), [fee]);
+
+  const save = f.repository.save.bind(f.repository);
+  f.repository.save = async (record, changes) => {
+    const result = await save(record, changes);
+    if (changes.videoPost?.hideHistory?.length) {
+      f.repository.save = save;
+      throw Error("lost reply after saving the new attempt");
+    }
+    return result;
+  };
+  await f.service.recover();
+  const journal = (await f.repository.get(id)).videoPost!;
+  assert.equal(journal.hideHistory?.[0]?.operation.operation_id, prior.operation_id);
+  assert.deepEqual(await heldFees(f.posting), [fee]);
+  assert.equal(f.posts.broadcasts(), 2);
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  assert.deepEqual(await heldFees(f.posting), [journal.hide!.operation_id + ":fee"]);
+  assert.equal((await feeRows(f.posting, fee))[0]?.actual, "0");
+  f.posts.mine();
+  await restarted.recover();
+  assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.equal(f.posts.broadcasts(), 3);
+});
+
 test("a claimed hide stays held when its hash disappears and counts advance", async (t) => {
   const f = await setup(t);
   const id = await f.queue("uncertain_hide");
@@ -1207,11 +1251,6 @@ test("withdrawal erases local bytes even when publisher authority is unavailable
 
 type VideoOperation =
   import("../packages/community-media/contracts.ts").VideoOperation;
-type HideHistoryEntry = {
-  operation: VideoOperation;
-  reason: "unsent" | "reverted";
-};
-
 async function feeRows(posting: PostingPorts, reservationId: string) {
   return (
     await posting.db
@@ -1333,9 +1372,7 @@ async function assertRecoveredHide(
     { reserved: "0", spent: String(priorSpentWei + hideCost) },
   );
 
-  const hideHistory = (
-    row.videoPost as typeof row.videoPost & { hideHistory?: HideHistoryEntry[] }
-  )?.hideHistory;
+  const hideHistory = row.videoPost.hideHistory;
   assert.equal(hideHistory?.length, 1);
   const entry = hideHistory![0]!;
   assert.equal(entry.reason, "unsent");

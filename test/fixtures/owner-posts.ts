@@ -168,6 +168,7 @@ export function ownerPostsFixture(
         from: signer.address,
         to: config.postsContract,
         value: 0n,
+        nonce: parseTransaction(t.raw).nonce,
         input: parseTransaction(t.raw).data,
         blockHash: t.mined ? blockHash(t.block) : null,
       };
