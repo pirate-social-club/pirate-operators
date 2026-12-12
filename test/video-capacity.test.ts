@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
-import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
@@ -244,4 +244,63 @@ test("a routine keeps its verified rendition, withdrawal retries cache erasure b
     (await f.reserve({ ...upload, requestId: "free_slot" })).state,
     "uploading",
   );
+});
+
+for (const race of ["expiry", "lease"]) {
+  test(`a stale ${race} save leaves the winner intact and sweeps a later withdrawal`, async (t) => {
+    const f = await fixture(t);
+    for (const requestId of ["race_first", "race_second"]) {
+      const item = await f.reserve({ requestId });
+      await f.service.upload(item.id, actor, f.source);
+    }
+    const [first, later] = await f.repository.records();
+    const stale = await f.repository.save(first, {
+      state: "processing",
+      claim: "initial",
+      expiresAt: race === "expiry" ? f.now() : first.expiresAt,
+      leaseUntil: race === "lease" ? f.now() : f.now() + 1000,
+    });
+    await f.service.withdraw(later.id, actor);
+    // A delayed write after a successful withdrawal needs another sweep.
+    await f.media.put(later.sourceKey!, f.source);
+    assert.ok(await f.media.head(later.sourceKey!));
+
+    const records = f.repository.records.bind(f.repository);
+    f.repository.records = async (limit, after) => {
+      const page = await records(limit, after);
+      // Commit a competing revision after the page read, before recovery saves.
+      await f.repository.save(stale, {
+        claim: "renewed",
+        expiresAt: first.expiresAt,
+        leaseUntil: f.now() + 2000,
+      });
+      return page;
+    };
+    const sends = f.sends();
+    assert.equal(await f.service.recover(), null);
+    const winner = await f.repository.get(first.id);
+    assert.equal(winner.revision, stale.revision + 1);
+    assert.equal(winner.claim, "renewed");
+    assert.ok(await f.media.head(first.sourceKey!));
+    assert.equal(f.sends(), sends);
+    assert.equal(await f.media.head(later.sourceKey!), null);
+    assert.equal((await f.repository.get(later.id)).erasePending, false);
+  });
+}
+
+test("recovery propagates unrelated save failures", async (t) => {
+  const f = await fixture(t);
+  await f.reserve();
+  const [item] = await f.repository.records();
+  f.setNow(item.uploadExpiresAt);
+  for (const failure of [
+    new MediaError("media_upload_busy", 409),
+    new MediaError("media_state_changed", 503),
+    new Error("media_state_changed"),
+  ]) {
+    f.repository.save = async () => {
+      throw failure;
+    };
+    await assert.rejects(f.service.recover(), (error) => error === failure);
+  }
 });
