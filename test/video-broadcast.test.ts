@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { keccak256, parseTransaction, type Hex } from "viem";
+import { capturePublishedState } from "../harness/published-state.ts";
+import {
+  assertRetainedRows,
+  deriveSideBaseline,
+  type Rows,
+} from "../harness/retained-state-rules.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 import { CommunityMedia } from "../services/community-media.ts";
@@ -10,6 +16,7 @@ import { canonical, hashJson } from "../packages/community/common.ts";
 import {
   executePosting,
   preparePosting,
+  reconcilePosting,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
@@ -19,7 +26,20 @@ async function setup(t: TestContext) {
   const owner = await ownerSongFixture();
   t.after(owner.dispose);
   const { configuration: config, posts } = owner;
-  const posting: PostingPorts = { ...owner.ports.posting };
+  // Exercise the shared Web2 publisher while leaving the historical Song
+  // fixture and its original configuration available for replay checks.
+  const web2 = {
+    ...config,
+    schema: "pirate.community-config/4" as const,
+    chainId: 6343 as const,
+    communityKey: hashJson("community"),
+    installationId: hashJson("installation"),
+  };
+  const posting: PostingPorts = {
+    ...owner.ports.posting,
+    config: web2,
+    currentConfiguration: async () => web2,
+  };
   const f = await fixture(t, {
     communityId: config.communityId,
     songKey: songKeyOf({
@@ -222,7 +242,10 @@ test("competing deliveries wait for the publisher and resume with distinct nonce
   assert.equal((await f.repository.get(second)).state, "ready");
 });
 
-async function prepareSong(f: Awaited<ReturnType<typeof setup>>) {
+async function prepareSong(
+  f: Awaited<ReturnType<typeof setup>>,
+  posting = f.posting,
+) {
   const manifest = await preparePin(
     new TextEncoder().encode("{}"),
     "application/json",
@@ -248,9 +271,190 @@ async function prepareSong(f: Awaited<ReturnType<typeof setup>>) {
     provider_id: null,
     result_json: null,
   };
-  song.prepared_json = canonical(await preparePosting(song, f.posting));
+  song.prepared_json = canonical(await preparePosting(song, posting));
   return song;
 }
+
+test("an owner Song passes application retained-state validation after publication", async (t) => {
+  const f = await ownerSongFixture();
+  t.after(f.dispose);
+  const db = f.community.db;
+  await db
+    .prepare("INSERT INTO credential_bindings VALUES(?,?,?,?,?,?)")
+    .bind(
+      "owner-binding",
+      f.session.account_id,
+      "moss",
+      6343,
+      f.session.wallet.toLowerCase(),
+      Date.now(),
+    )
+    .run();
+  const rows = async () =>
+    (await capturePublishedState(db, "application")).rows as Rows;
+  const baseline = deriveSideBaseline("application", await rows());
+  const start = Date.now();
+  const { sealed } = await f.addSong("Retained song", "broadcast-song-0001");
+  assert.equal((await f.drive(sealed.jobId)).phase, "published");
+  const growth = assertRetainedRows(
+    "application",
+    await rows(),
+    baseline,
+    f.grant,
+    Math.floor(Date.now() / 1000),
+    start,
+  );
+  assert.equal(growth.spending_reservations, 1);
+});
+
+for (const ownerGrant of [false, true]) {
+  test(`historical Song preserves replay with lagging counts (owner grant ${ownerGrant})`, async (t) => {
+    const f = await setup(t);
+    const posting: PostingPorts = { ...f.owner.ports.posting };
+    if (!ownerGrant) delete posting.ownerGrant;
+    const song = await prepareSong(f, posting);
+    f.posts.client.getTransactionCount = async () => 2;
+    assert.equal((await reconcilePosting(song, posting)).kind, "absent");
+    await assert.rejects(executePosting(song, posting), /publication_pending/);
+    assert.equal(f.posts.broadcasts(), 1);
+  });
+}
+
+async function heldFees(posting: PostingPorts) {
+  const rows = await posting.db
+    .prepare(
+      "SELECT reservation_id FROM spending_reservations WHERE asset='post_fee_wei' AND status='reserved'",
+    )
+    .all<{ reservation_id: string }>();
+  return rows.results.map((r) => r.reservation_id);
+}
+
+test("withdrawal winning the last media write leaves the publisher available", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("withdraw_at_dispatch");
+  const save = f.repository.save.bind(f.repository);
+  let withdrew = false;
+  f.repository.save = async (record, changes) => {
+    if (
+      !withdrew &&
+      record.state === "publishing" &&
+      record.videoPost?.operation &&
+      changes.videoPost?.operation
+    ) {
+      withdrew = true;
+      await f.service.withdraw(id, actor);
+    }
+    return save(record, changes);
+  };
+  await f.service.process(id);
+  await f.service.recover();
+  assert.ok(withdrew);
+  assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.equal(f.posts.broadcasts(), 0);
+  assert.deepEqual(await heldFees(f.posting), []);
+  const song = await prepareSong(f);
+  await assert.rejects(executePosting(song, f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 1);
+});
+
+test("a video losing the nonce after preflight can withdraw without a fee hold", async (t) => {
+  const f = await setup(t);
+  const song = await prepareSong(f);
+  const songPorts = { ...f.posting };
+  const id = await f.queue("losing_video");
+  f.posts.client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    throw Error("offline lost Song reply");
+  };
+  f.posting.beforeBroadcast = async () => {
+    await assert.rejects(
+      executePosting(song, songPorts),
+      /publication_pending/,
+    );
+  };
+  await f.service.process(id);
+  const prepared = (await f.repository.get(id)).videoPost!.operation!;
+  assert.ok(prepared);
+  assert.deepEqual(f.sent, [
+    JSON.parse(song.prepared_json!).replay.signedTransaction,
+  ]);
+  await f.service.withdraw(id, actor);
+  await f.service.recover();
+  const row = await f.repository.get(id);
+  assert.deepEqual(
+    [row.erasePending, row.videoPost?.removed, await heldFees(f.posting)],
+    [false, true, [song.operation_id + ":fee"]],
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    await f.posting.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM spending_budgets WHERE asset='publication_nonce'",
+      )
+      .first("n"),
+    0,
+  );
+  f.ports.quota.perAccount = 1;
+  await f.queue("after_lost_claim");
+});
+
+test("a dropped withdrawn create still needs operator recovery and blocks its nonce", async (t) => {
+  const f = await setup(t);
+  const song = await prepareSong(f);
+  const id = await f.queue("dropped_video");
+  f.posts.client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    throw Error("offline dropped transaction");
+  };
+  await f.service.process(id);
+  const create = (await f.repository.get(id)).videoPost!.operation!;
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.withdraw(id, actor);
+  f.setNow(f.now() + 3_600_000);
+  await restarted.recover();
+  await restarted.process(id);
+  await restarted.recover();
+  const row = await f.repository.get(id);
+  assert.equal(row.erasePending, true);
+  assert.ok(!row.videoPost?.removed && !row.videoPost?.hide);
+  assert.deepEqual(row.videoPost?.operation, create);
+  assert.equal(f.pins.size, 0);
+  await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
+  await assert.rejects(
+    executePosting(song, f.posting),
+    /publication_nonce_conflict/,
+  );
+  assert.deepEqual(await heldFees(f.posting), [create.operation_id + ":fee"]);
+  assert.deepEqual(f.sent, [
+    JSON.parse(create.prepared_json).replay.signedTransaction,
+  ]);
+});
+
+test("a claim from the earlier budget fence still blocks a Web2 Song", async (t) => {
+  const f = await setup(t);
+  const song = await prepareSong(f);
+  const db = f.posting.db;
+  const scope = "publisher:6343:" + f.posting.config.publisher;
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO spending_budgets(scope,period,asset,ceiling,reserved) VALUES(?,'3','publication_nonce','1','1')",
+      )
+      .bind(scope),
+    db
+      .prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,status) VALUES(?,?,'3','publication_nonce',?,'1','reserved')",
+      )
+      .bind(scope + ":nonce:3", scope, hashJson("previous send")),
+  ]);
+  await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
+  await assert.rejects(
+    executePosting(song, f.posting),
+    /publication_nonce_conflict/,
+  );
+  assert.equal(f.posts.broadcasts(), 0);
+  assert.deepEqual(await heldFees(f.posting), []);
+});
 
 test("a Song already signed at the same nonce cannot replace an invisible video", async (t) => {
   const f = await setup(t);
@@ -307,6 +511,7 @@ test("a competing Song that passed nonce preflight cannot replace an in-flight h
   f.posts.mine();
   await f.service.recover();
   assert.equal((await f.repository.get(id)).erasePending, false);
+  assert.deepEqual(await heldFees(f.posting), []);
   assert.deepEqual(
     (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
     [
