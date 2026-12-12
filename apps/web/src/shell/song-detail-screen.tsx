@@ -376,9 +376,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           fallback={
             <Card>
               <CardContent class="p-6">
-                <Type aria-live="polite" role="status" variant="body">
-                  Loading song…
-                </Type>
+                <div role="status">
+                  <Type as="h1" variant="body">Loading song…</Type>
+                </div>
               </CardContent>
             </Card>
           }

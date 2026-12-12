@@ -19,6 +19,12 @@ const checks = [
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
+  ["community-screens-song-detail--loading", 1440],
+  ["community-flows-song-composer--cover-from-audio-file", 390],
+  ["community-flows-song-composer--own-cover", 1440],
+  ["live-flows-broadcast--desktop-preview", 1280],
+  ["live-flows-broadcast--desktop-live", 1280],
+  ["live-flows-broadcast--desktop-ended", 1280],
 ];
 for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
 

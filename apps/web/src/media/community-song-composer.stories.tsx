@@ -169,6 +169,11 @@ export const SongStepReady: Story = {
 // Paper shows the song's card with its cover; the cover has its own row so the
 // author can add, replace or remove it before Next.
 export const CoverFromAudioFile: Story = {
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByRole("button", {
+      name: "From the audio file Replace cover art",
+    })).toBeVisible();
+  },
   render: () => <ComposerPreview initialStep={1} prefilled cover="embedded" />,
 };
 
@@ -187,6 +192,11 @@ export const CoverRemoved: Story = {
 };
 
 export const OwnCover: Story = {
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByRole("button", {
+      name: `${cover.name} Replace cover art`,
+    })).toBeVisible();
+  },
   render: () => <ComposerPreview initialStep={1} prefilled cover="upload" />,
 };
 

@@ -229,6 +229,10 @@ export const AnonymousSongOnlyLongTitle: Story = {
 };
 
 export const Loading: Story = {
+  play: async ({ canvasElement }) => {
+    const status = within(canvasElement).getByRole("status");
+    await expect(within(status).getByRole("heading", { level: 1, name: "Loading song…" })).toBeVisible();
+  },
   args: {
     loading: true,
     post: undefined,
