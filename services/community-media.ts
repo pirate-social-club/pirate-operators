@@ -15,6 +15,7 @@ import type {
   MediaIntervalPreflightResult,
   MediaRecord,
   MediaStatus,
+  OwnerVideoPage,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
 import { verifiedVideo, type VideoHead } from "../packages/community-media/video-post.ts";
@@ -490,27 +491,61 @@ export class CommunityMedia {
   readyForSubmission(id: string, binding: MediaBinding, uploader: MediaActor) {
     return readyForMediaSubmission(this, id, binding, uploader);
   }
-  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+  async ownerVideos(
+    actor: MediaActor,
+    limit = 20,
+    cursor?: string,
+  ): Promise<OwnerVideoPage> {
+    await this.actor(actor);
+    const position = mediaPosition(limit, cursor);
     requireMedia(
-      Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,
-      "invalid_media_limit",
+      cursor !== "" && (!position || position.readyAt >= 0),
+      "invalid_media_cursor",
     );
-    let position: { readyAt: number; id: string } | undefined;
-    if (cursor) {
-      requireMedia(cursor.length < 256, "invalid_media_cursor");
-      try {
-        position = JSON.parse(atob(cursor));
-      } catch {
-        requireMedia(false, "invalid_media_cursor");
+    const rows = await this.ports.repository.ownerVideos(
+      actor.accountId,
+      limit,
+      position,
+    );
+    const titles = new Map<string, string | null>();
+    const items: OwnerVideoPage["items"] = [];
+    for (const row of rows) {
+      const state = this.statusOf(row).state;
+      if (state === "expired") continue;
+      // A removed or changed song must never block managing its recording.
+      const key = JSON.stringify([
+        row.songKey,
+        row.songRevision,
+        row.audioSha256,
+      ]);
+      if (!titles.has(key)) {
+        const title = await this.song(row).then(
+          (song) => song.title,
+          () => null,
+        );
+        titles.set(key, title);
       }
-      requireMedia(
-        position &&
-          Number.isSafeInteger(position.readyAt) &&
-          typeof position.id === "string",
-        "invalid_media_cursor",
-      );
-      mediaText(position.id, 80);
+      items.push({
+        id: row.id,
+        title: titles.get(key) ?? null,
+        state,
+        createdAt: row.createdAt,
+        readyAt: row.readyAt ?? null,
+        durationMs: row.rendition?.durationMs ?? null,
+      });
     }
+    const last = rows.at(-1);
+    return {
+      version: MEDIA_VERSION,
+      items,
+      cursor:
+        rows.length === limit && last
+          ? btoa(JSON.stringify({ readyAt: last.readyAt ?? 0, id: last.id }))
+          : null,
+    };
+  }
+  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+    const position = mediaPosition(limit, cursor);
     const rows = await this.ports.repository.feed(limit, position),
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {
@@ -559,4 +594,28 @@ export class CommunityMedia {
           : null,
     };
   }
+}
+
+function mediaPosition(limit: number, cursor?: string) {
+  requireMedia(
+    Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,
+    "invalid_media_limit",
+  );
+  let position: { readyAt: number; id: string } | undefined;
+  if (cursor) {
+    requireMedia(cursor.length < 256, "invalid_media_cursor");
+    try {
+      position = JSON.parse(atob(cursor));
+    } catch {
+      requireMedia(false, "invalid_media_cursor");
+    }
+    requireMedia(
+      position &&
+        Number.isSafeInteger(position.readyAt) &&
+        typeof position.id === "string",
+      "invalid_media_cursor",
+    );
+    mediaText(position.id, 80);
+  }
+  return position;
 }

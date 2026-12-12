@@ -48,6 +48,30 @@ export async function communityMediaApi(
         { headers },
       );
     const actor = await auth.actor(request, write);
+    if (url.pathname === "/api/media" && request.method === "GET") {
+      requireMedia(actor, "media_authentication_required", 401);
+      const expected = request.headers.get("x-media-account");
+      requireMedia(
+        expected === null || expected === actor.accountId,
+        "media_account_changed",
+        409,
+      );
+      const query = url.searchParams;
+      requireMedia(
+        [...query.keys()].every((key) => key === "limit" || key === "cursor") &&
+          query.getAll("limit").length <= 1 &&
+          query.getAll("cursor").length <= 1,
+        "invalid_media_query",
+      );
+      return Response.json(
+        await service.ownerVideos(
+          actor,
+          Number(query.get("limit") ?? 20),
+          query.get("cursor") ?? undefined,
+        ),
+        { headers },
+      );
+    }
     const songMatch =
       /^\/api\/media\/songs\/(0x[0-9a-f]{64})(?:\/(preflight))?$/.exec(
         url.pathname,

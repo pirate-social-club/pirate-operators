@@ -1,6 +1,7 @@
 import type {
   MediaCapability,
   MediaFeedPage,
+  OwnerVideoPage,
   MediaIntent,
   MediaStatus,
 } from "../../../../packages/community-media/contracts.ts";
@@ -22,7 +23,7 @@ export interface MediaClient {
   upload(id: string, file: File, signal?: AbortSignal): Promise<MediaStatus>;
   status(id: string): Promise<MediaStatus>;
   retry(id: string): Promise<MediaStatus>;
-  withdraw(id: string): Promise<MediaStatus>;
+  withdraw(id: string, signal?: AbortSignal): Promise<MediaStatus>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
 export class MediaHttpError extends Error {
@@ -78,7 +79,9 @@ export function mediaErrorText(code: string) {
 export function mediaClient(
   csrf: () => string,
   transport: typeof fetch = fetch,
-): MediaClient {
+): MediaClient & {
+  videos(accountId: string, cursor?: string, signal?: AbortSignal): Promise<OwnerVideoPage>;
+} {
   async function call<T>(
     path: string,
     init: RequestInit = {},
@@ -131,6 +134,11 @@ export function mediaClient(
     return body as T;
   }
   return {
+    videos: (accountId, cursor, signal) =>
+      call<OwnerVideoPage>(
+        `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+        { cache: "no-store", signal, headers: { "x-media-account": accountId } },
+      ),
     feed: (cursor) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
@@ -153,6 +161,6 @@ export function mediaClient(
       call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal }),
     status: (id) => call(`/api/media/${id}`),
     retry: (id) => call(`/api/media/${id}/retry`, { method: "POST" }),
-    withdraw: (id) => call(`/api/media/${id}`, { method: "DELETE" }),
+    withdraw: (id, signal) => call(`/api/media/${id}`, { method: "DELETE", signal }),
   };
 }

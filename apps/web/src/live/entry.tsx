@@ -55,6 +55,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
@@ -1714,6 +1715,38 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
   let lastVideo: string | undefined;
+  const showOwnerVideos = createMemo(() => Boolean(
+    (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
+    profileIntegration.ownerAccountId(),
+  ));
+  const ownerVideos = () => (
+    <OwnerVideos
+      authorityKey={`${boot()?.communityId}:${profileIntegration.authorityKey()}`}
+      accountId={profileIntegration.ownerAccountId() ?? ""}
+      csrf={() => session()?.csrf ?? ""}
+      onWithdrawn={(id) => {
+        if (lastVideo === id) lastVideo = undefined;
+        setVideoFeedVersion((value) => value + 1);
+      }}
+    />
+  );
+  const settingsServices = {
+    get privateHistory() {
+      return savedKaraokeHistory.available()
+        ? savedKaraokeHistory.download
+        : savedStudyHistory.available()
+          ? savedStudyHistory.download
+          : undefined;
+    },
+    get publicResults() {
+      return props.integrations?.accountSettings
+        ? () => props.integrations!.accountSettings!(featureContext())
+        : undefined;
+    },
+    get recordings() {
+      return showOwnerVideos() ? ownerVideos : undefined;
+    },
+  };
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
     return [
@@ -1996,17 +2029,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           getHandle={() => void handleStep.open("profile")}
           learningPolicy={capabilities()?.learningPolicy}
           onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
-          services={{
-            privateHistory: savedKaraokeHistory.available()
-              ? savedKaraokeHistory.download
-              : savedStudyHistory.available()
-                ? savedStudyHistory.download
-                : undefined,
-            publicResults: props.integrations?.accountSettings
-              ? () => props.integrations!.accountSettings!(featureContext())
-              : undefined,
-            // No default recording deletion or Telegram management port.
-          }}
+          services={settingsServices}
           privateDance={() =>
             session() && !settling()
               ? props.integrations?.privateDance?.(featureContext())

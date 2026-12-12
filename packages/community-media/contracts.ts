@@ -231,6 +231,18 @@ export interface MediaFeedItem {
   playbackUrl: string;
   durationMs: number;
 }
+export interface OwnerVideoPage {
+  version: typeof MEDIA_VERSION;
+  items: Array<{
+    id: string;
+    title: string | null;
+    state: MediaState;
+    createdAt: number;
+    readyAt: number | null;
+    durationMs: number | null;
+  }>;
+  cursor: string | null;
+}
 export interface MediaFeedPage {
   version: typeof MEDIA_VERSION;
   items: MediaFeedItem[];

@@ -182,6 +182,29 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  async ownerVideos(
+    accountId: string,
+    limit: number,
+    cursor?: { readyAt: number; id: string },
+  ): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND account_id=? AND purpose='public-feed'
+           AND state NOT IN ('withdrawn','revoked','expired')
+           AND (ready_at, id) < (?, ?)
+         ORDER BY ready_at DESC, id DESC LIMIT ?`,
+      )
+      .bind(
+        this.communityId,
+        accountId,
+        cursor?.readyAt ?? Number.MAX_SAFE_INTEGER,
+        cursor?.id ?? "~",
+        limit,
+      )
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
   async feed(
     limit: number,
     cursor?: { readyAt: number; id: string },
