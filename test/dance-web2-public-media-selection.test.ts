@@ -1046,6 +1046,9 @@ test(
     }
 
     const c = f.config;
+    // Both senders use the fifth local account in hostedFixture.
+    const publisherKey = `0x${"5".padStart(64, "0")}` as const;
+    assert.equal(privateKeyToAccount(publisherKey).address.toLowerCase(), c.publisher);
     const d: Web2CommunityDeploymentProfile = {
       schema: "pirate.community-deployment/2",
       origin: c.app.origin,
@@ -1168,8 +1171,8 @@ test(
         COMMUNITY_NAME: c.app.label,
         PLAN_ID: d.planId,
         APPLICATION_PROFILE_HASH: hex(44),
-        COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
-        DANCE_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: publisherKey,
+        DANCE_PUBLISHER_PRIVATE_KEY: publisherKey,
         COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(d),
         COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: bindingMap.get(
           "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
