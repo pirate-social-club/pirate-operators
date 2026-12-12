@@ -316,12 +316,28 @@ function CommunityVideoSession(
     onExit: props.onExit,
     onMediaReady: props.onMediaReady,
   });
+  // The picker and the selected excerpt own separate lifetimes. Use the
+  // verified song for mobile previews, including playback on the review page.
+  const ports = props.video;
+  const readSong: VideoComposerPorts["songReader"] = async (request, signal) => {
+    const song = await ports.songReader(request, signal);
+    if (!flow.mobile || !signal || !song.audioUrl.startsWith("https:"))
+      return song;
+    signal.throwIfAborted();
+    const source = await ports.prepareGuideSource(song.postId, signal);
+    if (signal.aborted) {
+      source.release();
+      signal.throwIfAborted();
+    }
+    signal.addEventListener("abort", source.release, { once: true });
+    return { ...song, audioUrl: source.url };
+  };
   return (
     <VideoComposerSurface
       flow={flow}
       communityId={props.community.id}
       onExit={props.onExit}
-      songReader={props.video.songReader}
+      songReader={readSong}
       songPicker={props.video.songPicker}
       initialSong={props.initialVideo?.song}
       createGuideAudio={props.video.device?.createGuideAudio}

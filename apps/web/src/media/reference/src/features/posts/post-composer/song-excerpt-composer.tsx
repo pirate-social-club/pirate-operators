@@ -406,6 +406,10 @@ export function SongExcerptComposer(props: {
   );
 
   const resetSong = () => {
+    ++generation;
+    pending?.abort();
+    pending = undefined;
+    pendingRestore = undefined;
     stopPlayback();
     stopChecking();
     if (retainTimer !== undefined) clearTimeout(retainTimer);
