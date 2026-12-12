@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { join } from "node:path";
-import { sha256 } from "viem";
+import {
+  decodeEventLog,
+  encodeFunctionData,
+  sha256,
+  type Hex,
+  type PublicClient,
+} from "viem";
+import {
+  canonical,
+  CommunityError,
+  hashText,
+} from "../packages/community/common.ts";
+import { createCommunityMediaReferenceAccess } from "../services/dance-protected-host.ts";
+import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { actor, fixture } from "./community-media-fixture.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
@@ -10,17 +23,19 @@ import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstr
 import { preparePin, fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { danceReferenceIdForMedia } from "../services/dance-reference-selection.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
-import { validatePostForEvent } from "../packages/community/post-manifest.ts";
+import {
+  quarantined,
+  validatePostForEvent,
+} from "../packages/community/post-manifest.ts";
 import { probeDanceSongAudio } from "../services/dance-song-projection.ts";
 import {
   postsAbi,
   publicationEvent,
-  observePublication,
 } from "../packages/community/post-chain.ts";
 
 test(
   "signed video pins, observed Post, verified range, expiry, hide revision and unpin",
-  { timeout: 60000 },
+  { timeout: 90000 },
   async (t) => {
     const owner = await ownerSongFixture();
     t.after(owner.dispose);
@@ -48,25 +63,99 @@ test(
       });
     const logs = async () =>
       (await events()).filter((log) => log.args.kind === 1);
+    const sourceId = (await events())[0]!.args.postId;
+    const secondSong = await owner.addSong(
+      "Second song",
+      "different-song-public-2",
+    );
+    assert.equal(
+      (await owner.drive(secondSong.sealed.jobId)).phase,
+      "published",
+    );
     const songSends = posts.broadcasts();
-    const readSong = async () => {
-      const log = (await events()).find((log) => log.args.kind === 0)!;
-      const event = publicationEvent(log.args, posts.profile);
-      assert.ok(
-        await observePublication(
-          posts.client,
-          posts.profile,
-          config,
-          log.transactionHash,
-          config.publisher,
-          event,
-        ),
+    const snapshot = async (blockNumber = 0n): Promise<VideoHead> => {
+      if (!blockNumber)
+        blockNumber = (await posts.client.getBlockNumber()) - 1n;
+      return {
+        blockNumber,
+        blockHash: (await posts.client.getBlock({ blockNumber })).hash!,
+      };
+    };
+    const songKey = (postId: Hex) =>
+      songKeyOf({
+        chainId: config.chainId,
+        communityId: config.communityId,
+        posts: config.postsContract,
+        postId,
+      });
+    const revisions = new Map<string, Uint8Array>();
+    // Independent consumer. Only confirmed event locations, verified content and
+    // contract state at the caller's snapshot are available to this resolver.
+    const readSong = async (key: string, head: VideoHead, policy = config) => {
+      const candidates = (await events()).filter(
+        (row) =>
+          row.args.kind === 0 &&
+          row.blockNumber <= head.blockNumber &&
+          songKey(row.args.postId) === key,
       );
+      const log = candidates.sort((a, b) =>
+        Number(b.args.revision - a.args.revision),
+      )[0]!;
+      assert.ok(log);
+      const receipt = await posts.client.getTransactionReceipt({
+        hash: log.transactionHash,
+      });
+      assert.equal(receipt.status, "success");
+      assert.equal(receipt.transactionHash, log.transactionHash);
+      assert.equal(receipt.blockNumber, log.blockNumber);
+      assert.equal(
+        receipt.blockHash,
+        (await posts.client.getBlock({ blockNumber: log.blockNumber })).hash,
+      );
+      const matches = receipt.logs.filter(
+        (x) =>
+          x.logIndex === log.logIndex &&
+          x.address.toLowerCase() === config.postsContract,
+      );
+      assert.equal(matches.length, 1);
+      const source = matches[0]!;
+      const event = publicationEvent(
+        decodeEventLog({
+          abi: postsAbi,
+          eventName: "PostRevisionPublished",
+          topics: source.topics,
+          data: source.data,
+        }).args,
+        posts.profile,
+      );
+      assert.equal(event.communityId, config.communityId);
+      assert.equal(songKey(event.postId), key);
+      const current = await posts.client.readContract({
+        abi: postsAbi,
+        address: config.postsContract,
+        functionName: "getPost",
+        args: [config.communityId, event.postId],
+        blockNumber: head.blockNumber,
+      });
+      assert.deepEqual(
+        publicationEvent(
+          { ...current, communityId: config.communityId, postId: event.postId },
+          posts.profile,
+        ),
+        event,
+      );
+      if (quarantined(event, receipt.blockNumber, [config], policy))
+        throw new CommunityError("dance_song_not_found", 404);
       const { bytes } = await fetchPublicIpfs(
         event.manifestURI,
         event.manifestSha256,
         1 << 20,
-        owner.ports.release.ipfs,
+        async (request) => {
+          const saved = revisions.get(new URL(request.url).pathname.slice(6));
+          return saved
+            ? new Response(Uint8Array.from(saved))
+            : owner.ports.release.ipfs(request);
+        },
       );
       const post = validatePostForEvent(
         JSON.parse(new TextDecoder().decode(bytes)),
@@ -80,26 +169,44 @@ test(
         audio.byteLength,
         owner.ports.release.ipfs,
       );
+      assert.equal(
+        (await posts.client.getBlock({ blockNumber: head.blockNumber })).hash,
+        head.blockHash,
+      );
       return {
-        communityId: post.communityId,
-        songRevision: post.revision,
-        title: post.title,
-        songKey: songKeyOf({
-          chainId: 6343,
+        post,
+        facts: {
           communityId: post.communityId,
-          posts: post.postsContract,
-          postId: post.postId,
-        }),
-        audioSha256: audio.sha256.slice(2),
-        durationSamples: (await probeDanceSongAudio(file.bytes)).samples,
-        allowsDerivatives: post.terms?.allowsDerivatives,
-        publication: {
-          postId: post.postId,
-          manifestSha256: event.manifestSha256,
+          songRevision: post.revision,
+          title: post.title,
+          songKey: songKeyOf({
+            chainId: 6343,
+            communityId: post.communityId,
+            posts: post.postsContract,
+            postId: post.postId,
+          }),
+          audioSha256: audio.sha256.slice(2),
+          durationSamples: (await probeDanceSongAudio(file.bytes)).samples,
+          allowsDerivatives: post.terms?.allowsDerivatives,
+          publication: {
+            postId: post.postId,
+            manifestSha256: event.manifestSha256,
+          },
         },
       };
     };
-    const sourceSong = await readSong();
+    const initial = await snapshot();
+    const { post: original, facts: sourceSong } = await readSong(
+      songKey(sourceId),
+      initial,
+    );
+    const otherId = (await events()).find(
+      (row) => row.args.kind === 0 && row.args.postId !== sourceId,
+    )!.args.postId;
+    assert.equal(
+      (await readSong(songKey(otherId), initial)).facts.title,
+      "Second song",
+    );
     const songPost = sourceSong.publication.postId;
     const f = await fixture(t, sourceSong);
     await f.db
@@ -232,9 +339,8 @@ test(
     await f.service.process(record.id);
     assert.equal(posts.broadcasts() - songSends, 1);
 
-    const { goldskyVideo, readVideoRevisions, matchVideoRoutine } = await import(
-      "../packages/community-media/video-post.ts"
-    );
+    const { goldskyVideo, readVideoRevisions, matchVideoRoutine } =
+      await import("../packages/community-media/video-post.ts");
     const log = (await logs())[0]!;
     const event = log.args;
     const indexed = await goldskyVideo(
@@ -254,8 +360,9 @@ test(
       })),
       /video_song_changed/,
     );
-    const revoked = {
+    const revoked: typeof config = {
       ...config,
+      configurationRevision: config.configurationRevision + 1,
       publisherRevocations: [
         {
           publisher: config.publisher,
@@ -268,7 +375,10 @@ test(
       await goldskyVideo(
         log,
         revoked,
-        f.service.ports.video.reads,
+        {
+          ...f.service.ports.video.reads,
+          configurationHistory: async () => [config, revoked],
+        },
         f.service.ports.song,
       ),
       null,
@@ -441,30 +551,62 @@ test(
     posts.mine();
     await f.service.process(id);
     assert.equal((await f.repository.get(id)).state, "ready");
-    const rebuild = async () => {
-      const song = await readSong();
+    const rebuild = async (pin: VideoHead, policy = config) => {
       const reads = {
         profile: posts.profile,
         client: posts.client,
         transport: send,
+        configurationHistory: async () =>
+          policy === config ? [config] : [config, policy],
       };
-      const { head, results } = await readVideoRevisions(
-        await events(), config, reads, async () => song,
+      const stream = (await events()).filter(
+        (row) => row.blockNumber <= pin.blockNumber,
       );
-      assert.ok(head);
-      assert.equal(results[0]?.kind, "ignore"); // Mixed Song event.
-      assert.ok(results.every((row) =>
-        row.kind === "ignore" || row.kind === "upsert" || row.kind === "hidden" ||
-        (row.kind === "suppressed" && row.reason === "superseded"),
-      ));
-      const rows = results.flatMap((row) => row.kind === "upsert" ? [row.video] : []);
+      const { head, results } = await readVideoRevisions(
+        stream,
+        policy,
+        reads,
+        async (key, _revision, claimed) => {
+          assert.deepEqual(claimed, pin);
+          return (await readSong(key, claimed, policy)).facts;
+        },
+        pin,
+      );
+      assert.deepEqual(head, pin);
+      assert.equal(
+        results.filter((row) => row.kind === "ignore").length,
+        stream.filter((log) => log.args.kind === 0).length,
+      );
+      assert.ok(
+        results.every(
+          (row) =>
+            row.kind === "ignore" ||
+            row.kind === "upsert" ||
+            row.kind === "hidden" ||
+            (row.kind === "suppressed" &&
+              ["superseded", "video_song_changed", "quarantined"].includes(
+                row.reason,
+              )),
+        ),
+      );
+      const rows = results.flatMap((row) =>
+        row.kind === "upsert" ? [row.video] : [],
+      );
       const routines = rows.filter((row) => row.clip === "routine");
       const performances = rows.filter((row) => row.clip === "performance");
-      const matches = performances.filter((row) => matchVideoRoutine(row, rows));
+      const matches = performances.filter((row) =>
+        matchVideoRoutine(row, rows),
+      );
       const hides = results.filter((row) => row.kind === "hidden");
-      return [routines.length, performances.length, matches.length, hides.length];
+      return [
+        routines.length,
+        performances.length,
+        matches.length,
+        hides.length,
+      ];
     };
-    assert.deepEqual(await rebuild(), [1, 1, 1, 1]);
+    const beforeHide = await snapshot((await logs())[3]!.blockNumber);
+    assert.deepEqual(await rebuild(beforeHide), [1, 1, 1, 1]);
     const body = new TextDecoder().decode(
       objects.get((await logs())[3]!.args.manifestURI.slice(7)),
     );
@@ -478,16 +620,167 @@ test(
       "verdict",
     ])
       assert.ok(!body.includes(forbidden));
+    // A second local catalogue still considers this routine ready. Its
+    // playback authority must come from the public revision on every lease.
+    const replica = await fixture(t, sourceSong);
+    await replica.repository.reserve(await f.repository.get(routine.id));
+    const reference = { id: indexedRoutine!.referenceId!, revision: 1 };
+    const lease = (client: PublicClient = posts.client, policy = config) =>
+      createCommunityMediaReferenceAccess({
+        db: replica.db,
+        origin: config.app.origin,
+        song: async (key, _revision, head) => {
+          assert.ok(head);
+          return (await readSong(key, head, policy)).facts;
+        },
+        publicVideo: {
+          reads: {
+            client,
+            profile: posts.profile,
+            transport: send,
+            configurationHistory: async () =>
+              policy === config ? [config] : [config, policy],
+          },
+          currentConfiguration: async () => policy,
+        },
+      })({
+        communityId: config.communityId,
+        accountId: actor.accountId,
+        resourceId: routine.id,
+        target: {
+          communityId: config.communityId,
+          songKey: sourceSong.songKey,
+          songRevision: 1,
+          audioSha256: `0x${sourceSong.audioSha256}`,
+          reference,
+          offerId: null,
+        },
+        interval: {
+          startSample: routine.startSample,
+          durationSamples: routine.durationSamples,
+        },
+        reference: {
+          ...reference,
+          epoch: 1,
+          segmentId: hashText("segment"),
+          segmentLayoutSha256: hashText("layout"),
+        },
+        mediaEpoch: 1,
+      });
+    const unavailable = (error: unknown) =>
+      error instanceof CommunityError &&
+      error.status === 410 &&
+      error.code === "dance_public_reference_unavailable";
+    const temporary = (error: unknown) =>
+      error instanceof CommunityError && error.status === 503;
+    assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
+    const lagging = {
+      ...posts.client,
+      getBlockNumber: async () => beforeHide.blockNumber - 1n,
+    } as PublicClient;
+    await assert.rejects(lease(lagging), temporary);
+    const reorganizing = {
+      ...posts.client,
+      getBlock: async ({ blockNumber }: { blockNumber: bigint }) => {
+        const block = await posts.client.getBlock({ blockNumber });
+        return blockNumber === beforeHide.blockNumber + 1n && ++observations > 1
+          ? { ...block, hash: hashText("changed-head") }
+          : block;
+      },
+    } as PublicClient;
+    let observations = 0;
+    await assert.rejects(lease(reorganizing), temporary);
+    await assert.rejects(lease(posts.client, revoked), unavailable);
+    assert.ok((await lease()).expiresAt > Date.now());
     denyUnpin = true;
     await f.service.withdraw(routine.id, actor);
     assert.equal(await f.media.head(routine.renditionKey!), null);
     posts.mine();
-    assert.deepEqual(await rebuild(), [0, 1, 0, 2]);
+    assert.deepEqual(await rebuild(await snapshot()), [0, 1, 0, 2]);
     assert.equal((await f.repository.get(routine.id)).erasePending, true);
+    assert.equal((await replica.repository.get(routine.id)).state, "ready");
+    await assert.rejects(lease(), unavailable);
+    // Replay the historical view while the public content is still present.
+    assert.deepEqual(await rebuild(beforeHide), [1, 1, 1, 1]);
     denyUnpin = false;
     await f.service.recover();
     assert.equal((await f.repository.get(routine.id)).erasePending, false);
-    assert.deepEqual(await rebuild(), [0, 1, 0, 2]);
+    assert.deepEqual(await rebuild(await snapshot()), [0, 1, 0, 2]);
     assert.equal(objects.has(manifest.video.uri.slice(7)), true);
+
+    // The offline fixture mines a later revision. The old snapshot and the
+    // unrelated Song must remain stable. No live RPC or wallet participates.
+    const beforeEdit = await snapshot((await logs()).at(-1)!.blockNumber);
+    const update = new TextEncoder().encode(
+      canonical({ ...original, revision: 2, title: "Updated source" }),
+    );
+    const updated = await preparePin(update, "application/json");
+    revisions.set(updated.uri.slice(7), update);
+    const raw = await posting.publisher.signTransaction({
+      type: "legacy",
+      chainId: 6343,
+      nonce: await posts.client.getTransactionCount({
+        address: posting.publisher.address,
+        blockTag: "latest",
+      }),
+      gas: 300000n,
+      gasPrice: 1000000n,
+      to: config.postsContract,
+      value: 0n,
+      data: encodeFunctionData({
+        abi: postsAbi,
+        functionName: "publishRevision",
+        args: [
+          config.communityId,
+          original.postId,
+          1n,
+          BigInt(config.configurationRevision),
+          original.authorId,
+          0,
+          updated.sha256,
+          updated.uri,
+        ],
+      }),
+    });
+    await posts.client.sendRawTransaction({ serializedTransaction: raw });
+    posts.mine();
+    const edited = await snapshot();
+    assert.equal(
+      (await readSong(sourceSong.songKey, edited)).facts.songRevision,
+      2,
+    );
+    assert.equal(
+      (await readSong(songKey(otherId), edited)).facts.songRevision,
+      1,
+    );
+    assert.deepEqual(await rebuild(edited), [0, 0, 0, 2]);
+    assert.deepEqual(await rebuild(beforeEdit), [0, 1, 0, 2]);
+    await assert.rejects(
+      readSong(sourceSong.songKey, edited, revoked),
+      /dance_song_not_found/,
+    );
+    assert.deepEqual(await rebuild(edited, revoked), [0, 0, 0, 0]);
+
+    // A later Directory rule affects just the edited Song. Both older hide
+    // events must still authenticate and the unrelated Song stays visible.
+    const cutoff: typeof config = {
+      ...revoked,
+      publisherRevocations: [
+        {
+          publisher: config.publisher,
+          postsContract: config.postsContract,
+          fromBlock: (await events()).at(-1)!.blockNumber.toString(),
+        },
+      ],
+    };
+    await assert.rejects(
+      readSong(sourceSong.songKey, edited, cutoff),
+      /dance_song_not_found/,
+    );
+    assert.equal(
+      (await readSong(songKey(otherId), edited, cutoff)).facts.songRevision,
+      1,
+    );
+    assert.deepEqual(await rebuild(edited, cutoff), [0, 0, 0, 2]);
   },
 );
