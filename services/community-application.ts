@@ -961,29 +961,7 @@ async function communityFetchBusiness(
   const hasProvidedDance = callerProvidedDance ?? !!ports?.privateDance;
   ports ??= dependencies(env, timing);
   let publicCors = false;
-  if (
-    !ports.privateDance &&
-    web2 &&
-    !env.DANCE_PRODUCTION_INPUTS &&
-    privatePractice?.activities.dance &&
-    hasWeb2PrivateDanceV2Bindings(env)
-  ) {
-    const resolvedReads = ports.publicReads ?? {
-      client: megaethReadClient(undefined, deployment.rpcUrl),
-      profile: publicPostsProfile(deployment),
-    };
-    ports = {
-      ...ports,
-      privateDance: web2PrivateDanceV2Factory(
-        env,
-        deployment,
-        privatePractice,
-        resolvedReads,
-        freshAuthority(ports, deployment),
-        ports.now,
-      ),
-    };
-  }
+  ports = withWeb2Dance(env, deployment, privatePractice, ports);
   const url = new URL(request.url),
     security = headers(env),
     reply = (value: unknown, status = 200) => {
@@ -2524,13 +2502,12 @@ async function recoverLivePublications(env: CommunityEnv) {
     transport.close();
   }
 }
-/** Study recovery, Study Rewards and Dance upkeep of a Web2 community. */
-async function maintainWeb2Practice(
+/** Study recovery and Study Rewards of a Web2 community. */
+async function maintainWeb2Study(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
   ports: CommunityDependencies,
   config: CommunityConfig,
-  provided?: CommunityDependencies,
 ) {
   const privatePractice=communityPrivatePractice(env,deployment);
   if(privatePractice?.activities.study) {
@@ -2596,7 +2573,18 @@ async function maintainWeb2Practice(
       }
     }
   }
+}
+
+async function maintainWeb2Media(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided?: CommunityDependencies,
+) {
+  const privatePractice = communityPrivatePractice(env, deployment);
   if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
+    ports = withWeb2Dance(env, deployment, privatePractice, ports);
     insist(ports.privateDance,"dance_private_v2_runtime_required",503);
     const runtime = await ports.privateDance(config);
     insist(
@@ -2647,15 +2635,25 @@ export async function communityScheduled(
     const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
-    await recoverLivePublications(env);
-    await deleteExpiredStudyHistory(env.DB,config.communityId,ports.now);
-    // Side by side, so neither can hold up or cut short the other.
-    const [practice]=await Promise.allSettled([
-      maintainWeb2Practice(env,deployment,ports,config,provided),
-      alignWeb2Karaoke(env,deployment,ports,config),
+    // A stalled publication or Study repair must not starve withdrawals.
+    // Start media only after checking fresh community authority. Await both
+    // sides before reporting failures to the persistent scheduler.
+    const results = await Promise.allSettled([
+      maintainWeb2Media(env, deployment, ports, config, provided),
+      (async () => {
+        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
+        await recoverLivePublications(env);
+        await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
+        const [study] = await Promise.allSettled([
+          maintainWeb2Study(env, deployment, ports, config),
+          alignWeb2Karaoke(env, deployment, ports, config),
+        ]);
+        if (study.status === "rejected") throw study.reason;
+      })(),
     ]);
-    if(practice.status==="rejected") throw practice.reason;
+    const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
+    if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
+    if (errors.length) throw errors[0];
     return;
   }
   const failures: unknown[] = [];
@@ -2778,6 +2776,38 @@ export async function communityScheduled(
     throw new AggregateError(failures, "community_scheduled_failed");
 }
 
+function withWeb2Dance(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  practice: ReturnType<typeof communityPrivatePractice>,
+  ports: CommunityDependencies,
+): CommunityDependencies {
+  if (
+    !ports.privateDance &&
+    isWeb2Deployment(deployment) &&
+    !env.DANCE_PRODUCTION_INPUTS &&
+    practice?.activities.dance &&
+    hasWeb2PrivateDanceV2Bindings(env)
+  ) {
+    const resolvedReads = ports.publicReads ?? {
+      client: megaethReadClient(undefined, deployment.rpcUrl),
+      profile: publicPostsProfile(deployment),
+    };
+    return {
+      ...ports,
+      privateDance: web2PrivateDanceV2Factory(
+        env,
+        deployment,
+        practice,
+        resolvedReads,
+        freshAuthority(ports, deployment),
+        ports.now,
+      ),
+    };
+  }
+  return ports;
+}
+
 /** Keep existing song envelopes intact and dispatch private media explicitly. */
 export async function communityQueue(
   batch: Pick<MessageBatch<CommunityQueueJob>, "messages">,
@@ -2788,29 +2818,7 @@ export async function communityQueue(
   let ports = provided ?? dependencies(env);
   const web2 = isWeb2Deployment(deployment);
   const queuePractice = communityPrivatePractice(env, deployment);
-  if (
-    !ports.privateDance &&
-    web2 &&
-    !env.DANCE_PRODUCTION_INPUTS &&
-    queuePractice?.activities.dance &&
-    hasWeb2PrivateDanceV2Bindings(env)
-  ) {
-    const resolvedReads = ports.publicReads ?? {
-      client: megaethReadClient(undefined, deployment.rpcUrl),
-      profile: publicPostsProfile(deployment),
-    };
-    ports = {
-      ...ports,
-      privateDance: web2PrivateDanceV2Factory(
-        env,
-        deployment,
-        queuePractice,
-        resolvedReads,
-        freshAuthority(ports, deployment),
-        ports.now,
-      ),
-    };
-  }
+  ports = withWeb2Dance(env, deployment, queuePractice, ports);
   let config: CommunityConfig | undefined;
   if (!web2) {
     config = await ports.configuration();

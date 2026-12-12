@@ -35,6 +35,7 @@ import { MediaError, sha256 } from "../packages/community-media/validation.ts";
 import {
   communityFetch,
   communityQueue,
+  communityScheduled,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
@@ -1286,5 +1287,31 @@ test(
         error.code === "media_account_inactive" &&
         error.status === 403,
     );
+    // Even on a failed tick the installed media cursor must make progress.
+    // A failed authority check must prevent the whole tick from starting.
+    const cursor = () => runtime.db.prepare(
+      "SELECT revision FROM community_media_recovery WHERE community_id=?",
+    ).bind(c.communityId).first<number>("revision");
+    assert.equal(await cursor(), null);
+    await assert.rejects(communityScheduled(makeEnv(), {
+      ...installedPorts,
+      freshConfiguration: async () => { throw Error("no authority"); },
+    }), /no authority/);
+    assert.equal(await cursor(), null);
+    const brokenStudy = makeEnv();
+    const profile = JSON.parse(brokenStudy.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON!);
+    profile.activities.study = { kind: "private-v5", profileHash: hex(99) };
+    brokenStudy.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON = JSON.stringify(profile);
+    await assert.rejects(
+      communityScheduled(brokenStudy, installedPorts),
+      /study_private_v5_runtime_required/,
+    );
+    assert.equal(await cursor(), 0);
+    await communityScheduled(makeEnv(), installedPorts);
+    assert.equal(await cursor(), 1);
+    // Simulate an unavailable publication queue in the disposable database.
+    await runtime.db.prepare("ALTER TABLE publication_jobs RENAME TO offline_jobs").run();
+    await assert.rejects(communityScheduled(makeEnv(), installedPorts), /publication_jobs/);
+    assert.equal(await cursor(), 2);
   },
 );
