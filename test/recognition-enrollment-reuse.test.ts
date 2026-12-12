@@ -18,6 +18,7 @@ import { ownerAuthorizationTypedData } from "../packages/community/owner-authori
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import { requireOwnerGrantScope } from "../packages/release/owner-release.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
+import { canonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { ENROLLMENT_CLAIM_LEASE_MS } from "../packages/recognition/worker.ts";
 import type {
@@ -274,6 +275,11 @@ async function httpHarness(): Promise<HttpHarness> {
       ipfs: app.f.managed.service.pinTransport,
     },
   });
+
+  // Configured Workers pass a remote client. A db property would silently
+  // select the application's local adapter and its nonce journal.
+  assert.equal("db" in client, false);
+  assert.equal(canonicalCommunity(client), client);
 
   // Submit song and finish original identification so the recording is pending.
   const song = await submit(f);
