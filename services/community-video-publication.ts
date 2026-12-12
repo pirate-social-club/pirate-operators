@@ -6,6 +6,7 @@ import {
 } from "../packages/community/common.ts";
 import {
   fetchPublicIpfs,
+  readBounded,
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
@@ -412,7 +413,16 @@ export async function publicVideoBytes(
     intent.sha256,
     intent.byteLength,
     video.reads.transport,
-    video.reads.contentCache,
+    // The rendition is a read-only cache for this MP4 only. Manifest reads
+    // keep their own cache. A late playback cannot recreate withdrawn bytes.
+    {
+      async read(_uri, _digest, maximum) {
+        const object = await service.ports.bucket.get(record.renditionKey);
+        if (!object) return;
+        return readBounded(new Response(object.body), maximum);
+      },
+      async write() {},
+    },
   );
   requireMedia(
     bytes.length === intent.byteLength,

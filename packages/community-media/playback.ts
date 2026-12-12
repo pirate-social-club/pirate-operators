@@ -1,7 +1,6 @@
 import { publicVideoBytes } from "../../services/community-video-publication.ts";
 import type { MediaActor } from "./contracts.ts";
-import { readBounded } from "../community/ipfs.ts";
-import { CommunityMedia } from "../../services/community-media.ts";
+import type { CommunityMedia } from "../../services/community-media.ts";
 import { requireMedia } from "./validation.ts";
 
 export async function mediaPlayback(
@@ -73,30 +72,7 @@ export async function mediaPlayback(
     );
   };
   if (record.publicationConsent) {
-    const { video, bucket } = service.ports;
-    requireMedia(video, "media_publication_unavailable", 503);
-    const key = record.renditionKey;
-    // Scope the cache to this read. The verified IPFS reader checks the
-    // full digest and CID on a hit and falls back to the gateway on a miss.
-    // Never repopulate a retired or withdrawn object from a racing read.
-    const playback = new CommunityMedia({
-      ...service.ports,
-      video: {
-        ...video,
-        reads: {
-          ...video.reads,
-          contentCache: {
-            async read(_uri, _digest, maximum) {
-              const object = await bucket.get(key);
-              if (!object) return;
-              return readBounded(new Response(object.body), maximum);
-            },
-            async write() {},
-          },
-        },
-      },
-    });
-    const bytes = await publicVideoBytes(playback, record);
+    const bytes = await publicVideoBytes(service, record);
     await revalidate();
     return new Response(
       request.method === "HEAD" ? null : bytes.slice(start, end + 1),
