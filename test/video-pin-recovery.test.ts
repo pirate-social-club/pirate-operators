@@ -1,0 +1,461 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { hashJson, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import {
+  CATALOG_OWNER_POLICY_HASH,
+  CATALOG_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
+import {
+  videoPinRequest,
+  videoPinScope,
+} from "../packages/community-media/video-pin.ts";
+import {
+  ownerGrantDigest,
+  type OwnerBudgetGrant,
+} from "../packages/release/owner-grant.ts";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
+import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import {
+  configuration,
+  publisher,
+  evaluator,
+} from "./fixtures/release-admission.ts";
+
+const policy = {
+  version: CATALOG_OWNER_POLICY_VERSION,
+  sha256: CATALOG_OWNER_POLICY_HASH,
+};
+const config = {
+  ...configuration,
+  schema: "pirate.community-config/4" as const,
+  chainId: 6343 as const,
+  installationId: hashText("video-install"),
+  communityKey: hashText("video-key"),
+  policies: { ...configuration.policies, admission: policy },
+};
+const installationId = "fixture-video-pin-recovery";
+const post = hashText("post");
+const second = hashText("other-post");
+const bytes = new TextEncoder().encode("processed fixture");
+const intent = await preparePin(bytes, "video/mp4");
+const cid = intent.uri.slice(7);
+const ownerWallet = evaluator.address.toLowerCase() as `0x${string}`;
+function windowGrant(validFrom: number, expiresAt: number): OwnerBudgetGrant {
+  const grant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom,
+    expiresAt,
+    limits: {
+      songs: 2,
+      pinAdds: 6,
+      pinBytes: "2000",
+      recognitionRequests: 2,
+      postFeeWei: "1",
+    },
+  };
+  grant.sha256 = ownerGrantDigest(grant);
+  return grant;
+}
+const request = (id: string, remove = false) =>
+  videoPinRequest(
+    config,
+    publisher,
+    id,
+    "video",
+    intent,
+    remove ? undefined : bytes,
+  );
+const missing = (key = cid) =>
+  Response.json(
+    {
+      Message: `path '/ipfs/${key}' is not pinned`,
+      Type: "error",
+      Code: 0,
+    },
+    { status: 500 },
+  );
+
+// Only the storage provider and gateways are simulated. Reopen the same
+// SQLite journal and encrypted fixture vault across interrupted calls.
+async function setup(t: TestContext) {
+  const host = await communityStorageHost(installationId);
+  const now = Math.floor(Date.now() / 1000);
+  const grant = windowGrant(now - 60, now + 60);
+  const provider = {
+    retained: false,
+    adds: 0,
+    removals: 0,
+    offline: false,
+    loseAdd: false,
+    loseRemove: false,
+    list: undefined as undefined | (() => Response),
+    remove: undefined as undefined | (() => Response),
+  };
+  const send = async (req: Request) => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/add") {
+      provider.adds++;
+      provider.retained = true;
+      if (provider.loseAdd) throw Error("lost add");
+      return Response.json({ Hash: cid });
+    }
+    if (url.pathname === "/api/v0/pin/ls") {
+      if (provider.offline) return new Response(null, { status: 503 });
+      if (url.searchParams.has("arg") && provider.list) return provider.list();
+      return Response.json({
+        Keys: provider.retained ? { [cid]: { Type: "recursive" } } : {},
+      });
+    }
+    if (url.pathname === "/api/v0/pin/rm") {
+      assert.equal(url.searchParams.get("arg"), cid);
+      provider.removals++;
+      if (provider.remove) return provider.remove();
+      provider.retained = false;
+      if (provider.loseRemove) throw Error("lost remove");
+      return Response.json({ Pins: [cid] });
+    }
+    assert.equal(url.pathname, "/ipfs/" + cid);
+    return new Response(bytes);
+  };
+  const { lease, channel } = host;
+  const vault = await openCommunityMediaVault({
+    stateRoot: join(host.root, "vault"),
+    lease,
+    channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  await vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "offline-fixture",
+    baseGeneration: null,
+  });
+  const stateRoot = join(host.root, "pins");
+  const open = () =>
+    openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  let pins = await open();
+  t.after(async () => {
+    await pins.close();
+    await host.close();
+  });
+  return {
+    grant,
+    provider,
+    get pins() {
+      return pins;
+    },
+    async restart() {
+      await pins.close();
+      pins = await open();
+    },
+    async run(
+      id = post,
+      remove = false,
+      budget = grant,
+      authorize = async () => {},
+    ) {
+      return pins.video(await request(id, remove), config, budget, authorize);
+    },
+    async state(id = post) {
+      return (await pins.journal(hashJson(videoPinScope(config, id, "video"))))
+        ?.state;
+    },
+    reservations() {
+      const db = new DatabaseSync(
+        join(stateRoot, "community-pin-journal", "pin-journal.sqlite"),
+        { readOnly: true },
+      );
+      try {
+        return db
+          .prepare(
+            "SELECT period,asset,status,amount,actual FROM spending_reservations ORDER BY asset",
+          )
+          .all();
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  f.provider.offline = true;
+  await assert.rejects(f.run(second), /community_storage_access_unconfirmed/);
+  assert.equal(await f.state(second), "prepared");
+  f.provider.offline = false;
+  const requests = await Promise.all([
+    request(post, true),
+    request(second, true),
+  ]);
+  await Promise.all(
+    requests.map((req) => f.pins.video(req, config, f.grant, async () => {})),
+  );
+  assert.equal(f.provider.removals, 1);
+  assert.equal(f.provider.retained, false);
+  await assert.rejects(f.run(second), /video_pin_withdrawn/);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("an unseen uncertain add stays pending until visible, then survives a lost rm and restart", async (t) => {
+  const f = await setup(t);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await assert.rejects(f.run(), /video_pin_withdrawn/);
+  f.provider.retained = true;
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  assert.equal(f.provider.retained, false);
+  await f.restart();
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("only a specific missing root can complete withdrawal after a lost reply", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  for (const response of [
+    () => Response.json({ Keys: {} }, { status: 500 }),
+    () =>
+      Response.json(
+        { Type: "error", Code: 0, Message: "backend unavailable" },
+        { status: 500 },
+      ),
+    () => missing(cid + "x"),
+    () => Response.json({ Keys: {}, error: "lookup failed" }),
+    () => Response.json({ Keys: { other: { Type: "recursive" } } }),
+    () => Response.json({ Keys: {} }, { status: 202 }),
+    () => Response.json({ Keys: { [cid]: { Type: "indirect" } } }),
+    () => new Response("x".repeat(65537)),
+  ]) {
+    f.provider.list = response;
+    await assert.rejects(f.run(post, true));
+  }
+  f.provider.list = missing;
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("wrong removal acknowledgment and continued retention both keep cleanup retryable", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.remove = () => Response.json({ Pins: [cid] });
+  await assert.rejects(f.run(post, true));
+  f.provider.remove = () => {
+    f.provider.retained = false;
+    return Response.json({ Pins: ["wrong"] });
+  };
+  await assert.rejects(f.run(post, true));
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 2);
+});
+
+test("lost add reconciles after rollover using only the original budget and no new purchase", async (t) => {
+  const f = await setup(t);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.restart();
+  const { validFrom, expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  const noBuy = async () => {
+    assert.fail("unexpected purchase authorization");
+  };
+  f.provider.retained = false;
+  assert.equal((await f.run(post, false, next, noBuy)).status, 202);
+  f.provider.retained = true;
+  assert.equal((await f.run(post, false, next, noBuy)).status, 200);
+  assert.equal((await f.run(post, false, f.grant, noBuy)).status, 200);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(await f.state(), "confirmed");
+  const rows = f.reservations();
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.period, `${validFrom}-${expiresAt}`);
+    assert.equal(row.status, "settled");
+    assert.equal(row.actual, row.amount);
+  }
+});
+
+test("prepared retries require a live original window even after reservations exist", async (t) => {
+  const f = await setup(t);
+  f.provider.offline = true;
+  await assert.rejects(f.run(), /community_storage_access_unconfirmed/);
+  f.provider.offline = false;
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  await assert.rejects(f.run(), /owner_grant_outside_window/);
+  await assert.rejects(
+    f.run(post, false, windowGrant(expiresAt, expiresAt + 3600)),
+  );
+  assert.equal(f.reservations().length, 3);
+  assert.equal(f.provider.adds, 0);
+});
+
+test("expiry during the final authority check prevents dispatch", async (t) => {
+  const f = await setup(t);
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 - 500 });
+  let checks = 0;
+  await assert.rejects(
+    f.run(post, false, f.grant, async () => {
+      if (++checks === 2) t.mock.timers.tick(500);
+    }),
+    /owner_grant_outside_window/,
+  );
+  assert.equal(f.provider.adds, 0);
+  assert.equal(await f.state(), "prepared");
+});
+
+test("the service checks closing configuration even for a signed no-cost removal", async (t) => {
+  const { pins, grant } = await setup(t);
+  const {
+    communityId,
+    controller,
+    chainId,
+    postsContract,
+    publisher: address,
+    communityKey,
+    directory,
+  } = config;
+  const origin = config.app.origin;
+  const deployment = {
+    origin,
+    directoryProfile: {
+      communityId,
+      installationId: config.installationId,
+      communityKey,
+      directory,
+    },
+  };
+  const scope = {
+    schema: "pirate.web2-owner-grant-scope/1" as const,
+    enrollmentId: hashText("enrollment"),
+    installationId: config.installationId,
+    hostInstallationId: installationId,
+    deploymentDigest: hashJson(deployment),
+    communityId,
+    origin,
+    controller,
+    ownerWallet,
+    policy,
+    chainId,
+    postsContract,
+    publisher: address,
+  };
+  const selection = {
+    schema: "pirate.web2-configured-owner-grant/1" as const,
+    scope,
+    grant,
+    admissionReference: "fixture",
+  };
+  const authorization = {
+    schema: "pirate.owner-publishing-authorization/2" as const,
+    communityId,
+    ownerWallet,
+    policy,
+    validFrom: grant.validFrom,
+    expiresAt: grant.expiresAt,
+  };
+  const body = {
+    schema: "pirate.web2-publishing-attachment/1" as const,
+    selection: { ...selection, selectionDigest: hashJson(selection) },
+    authorization: {
+      authorization,
+      signature: await evaluator.signTypedData(
+        ownerAuthorizationTypedData(authorization, config),
+      ),
+    },
+    custodyBindingDigest: hashText("fixture-custody"),
+  };
+  let revision = 0;
+  const service = communityReleaseService({
+    installationId,
+    pins,
+    deployment: deployment as never,
+    currentAttachment: async () => ({ ...body, digest: hashJson(body) }),
+    currentConfiguration: async () => ({
+      ...config,
+      configurationRevision: ++revision,
+    }),
+    managedGrant: { reconcile: async () => assert.fail("unexpected purchase") },
+    source: { signer: publisher, chain: {} as never },
+  });
+  const response = await service(await request(post, true));
+  assert.deepEqual(await response.json(), {
+    error: "community_authority_changed",
+  });
+  assert.equal(response.status, 403);
+  await assert.rejects(
+    pins.video(await request(post), config, grant, async () => {}),
+    /video_pin_withdrawn/,
+  );
+});
+
+test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseAdd = true;
+  assert.equal((await f.run(second)).status, 202);
+  const other = { ...f.grant, ownerWallet: config.controller };
+  other.sha256 = ownerGrantDigest(other);
+  await assert.rejects(f.run(second, false, other));
+  assert.equal(f.reservations().length, 6);
+  await f.run(post, true);
+  assert.equal(f.provider.removals, 0);
+  await f.run(second, true);
+  assert.equal(f.provider.removals, 1);
+  assert.equal(f.provider.adds, 2);
+});
+
+test("no dispatch without both reservations and current authorization", async (t) => {
+  const f = await setup(t);
+  await assert.rejects(
+    f.run(post, false, f.grant, async () => {
+      throw Error("inactive");
+    }),
+    /inactive/,
+  );
+  assert.equal(f.reservations().length, 0);
+  f.grant.limits.pinBytes = "1";
+  f.grant.sha256 = ownerGrantDigest(f.grant);
+  await assert.rejects(f.run(), /funding_cap_exhausted/);
+  assert.equal(f.provider.adds, 0);
+});
+
+test("a missing rm reply needs an independent negative lookup", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.remove = () => missing();
+  await assert.rejects(f.run(post, true));
+  f.provider.remove = () => {
+    f.provider.retained = false;
+    return missing();
+  };
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 2);
+});
