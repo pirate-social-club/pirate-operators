@@ -402,6 +402,8 @@ export async function publicVideoBytes(
 ) {
   const video = service.ports.video;
   requireMedia(video, "media_publication_unavailable", 503);
+  const key = record.renditionKey;
+  requireMedia(key, "media_not_ready", 409);
   const intent = await verifiedVideo(
     record,
     await video.currentConfiguration(),
@@ -417,7 +419,7 @@ export async function publicVideoBytes(
     // keep their own cache. A late playback cannot recreate withdrawn bytes.
     {
       async read(_uri, _digest, maximum) {
-        const object = await service.ports.bucket.get(record.renditionKey);
+        const object = await service.ports.bucket.get(key);
         if (!object) return;
         return readBounded(new Response(object.body), maximum);
       },
