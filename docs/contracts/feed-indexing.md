@@ -14,7 +14,9 @@ status absent with reason deferred_for_launch and carries no asset or
 transaction fields. Readers accept /1, /2 and /3; /1 and /2 keep strict
 confirmed-receipt validation. Recovery and the old/new reader order are in
 [owner-only MegaETH song publication](../megaeth-song-publication.md).
-General-user hide and removal belong to a later release.
+Video posts support withdrawal through a hidden revision 2. General hide
+and restore for other post kinds remain deferred. Withdrawal leaves public
+chain history and any retained IPFS copies intact.
 
 Yes: directory and post events can drive a community feed and a Pirate
 aggregate feed. Goldsky is the proposed event-indexing service. The feed is
@@ -31,14 +33,19 @@ Posts address, block number and hash, transaction hash and log index. Use
 the raw log key below for deduplication and rollback. Treat event arguments
 from the stream as hints only.
 
-The reader samples the chain tip once and pins the preceding block and its
-hash. It checks chain 6343, the Posts deployment, runtime and Directory,
+Pass a `VideoHead` as the optional fifth argument to reuse the same block
+number and hash across readers. By default the reader pins the block before
+the sampled tip. The height must be a bigint at or after deployment and
+strictly below the tip. Unconfirmed pins return `retry` with no head. A hash
+mismatch before deployment reads or after hydration returns `reorg` for the
+entire batch with no head.
+
+The reader checks chain 6343, the Posts deployment, runtime and Directory,
 then checks each confirmed location against its canonical block and successful
 receipt. Exactly one receipt log must have that index and agree on provenance.
 The decoded Video event must agree with `getPost` at the pinned height. This
 works for batched calls through a publisher contract. The outer transaction
-sender and calldata play no role. Rechecking the head hash after hydration
-guards the whole batch against a branch change.
+sender and calldata play no role.
 
 Supply authenticated configuration history and current eligibility for the
 same snapshot. Reconstruct each eligible source song from its verified post
@@ -46,11 +53,15 @@ and audio bytes, measuring sample count at 48 kHz. The resolver receives
 the song key, revision and pinned head. It must reject stale or ineligible
 songs. The reader checks the returned identity, manifest and audio digests,
 derivative permission and sample bounds. Ordinary clips allow 3–15 seconds,
-routines 6–15 and performances 6–30. Verify the MP4 digest and byte length
-separately before playback. Manifest cache hits still require CID, size and
-digest verification. If no gateway or cache yields verified bytes, the IPFS
-reader reports unavailability even for mismatched bytes. Retry retrieval.
-A verified body that violates the schema is invalid.
+routines 6–15 and performances 6–30. Routine and performance durations must
+be multiples of 48 samples (one millisecond). Changed or unsupported song
+audio suppresses the video. Verify the MP4 digest and byte length separately
+before playback. Manifest cache hits still require CID, size and digest
+verification. If no gateway or cache yields verified bytes, the IPFS reader
+reports unavailability even for mismatched bytes. Retry retrieval.
+When the receipt and current post agree but verified bytes violate the schema,
+withhold older public content and links for that post. Record the event and
+`video_manifest_invalid` without recording a hide.
 
 | Result | Projection action |
 | --- | --- |
@@ -60,8 +71,8 @@ A verified body that violates the schema is invalid.
 | `retry` | Keep the location pending. A recently mined log needs another block. Missing receipts, policy or content need a fresh read. |
 | `removed` | The canonical block hash differs. Invalidate evidence for that orphaned location and replay affected history. A removal hint alone cannot delete a post. |
 | `reorg` | Discard the batch and restart from a verified canonical checkpoint. |
-| `invalid` | Isolate the bad input or manifest. Never turn it into a hide or a public row. |
-| `suppressed` | Withhold a quarantined, superseded, unsupported or song-ineligible revision. Retain its reason and re-evaluate when authority changes. |
+| `invalid` | Isolate a bad location, event, provenance or post mismatch. Leave visibility unchanged. |
+| `suppressed` | Withhold a quarantined, superseded, unsupported, malformed or song-ineligible revision. Retain its reason and re-evaluate when authority changes. |
 
 A missing head cannot advance a checkpoint. Persist or retry pending work
 before advancing past it. Withhold stale content while a current revision
@@ -69,16 +80,23 @@ is unresolved. Never delete a newer trusted row just because an older
 revision was redelivered. Re-evaluate eligibility, revocations and song
 changes even without new Video logs. See the [video recovery limits](community-posts.md#video-revisions-and-recovery).
 
-Pass a performance and the current deduplicated public rows to
+Pass a performance and the current verified public rows to
 `matchVideoRoutine`. A unique routine must share its non-null reference,
 chain, Posts address, community, song post, revision, manifest and audio
-digests, sample rate, start and duration. Ambiguous matches produce no
-link. Hiding a routine leaves an independently eligible performance visible.
+digests, sample rate, start and duration. Identical deliveries count once.
+Conflicting matches produce no link, even if they share a post ID.
+Hiding a routine leaves an independently eligible performance visible.
 The association is publisher-declared. It proves no private Dance verdict.
 
 `goldskyVideo` remains the single-location public-row interface. Use the typed
-results for incremental replay. The offline scenarios in
-`test/video-replay.test.ts` use simulated chain reads and local content.
+results for incremental replay. Journal verification uses one receipt for
+selection and validation. Confirmation lag (`posts_not_confirmed`), chain
+changes (`video_chain_reorganized`) and transient read failures return
+distinct 503 errors. Reserve `video_post_unavailable` for definitive failures
+such as supersession or a mismatch with the retained rendition.
+
+The offline scenarios in `test/video-replay.test.ts` use simulated chain
+reads and local content.
 The publication example in `test/community-video-publication.test.ts` starts
 the performance at the released-copy queue boundary. Hosted ingestion,
 durable checkpoints, rollback, eligibility refresh and link invalidation
@@ -156,8 +174,9 @@ cannot restore the listing bit. Record and test index/cache suppression delay
 against the [security budget](namespace-verifier-authority.md#evidence-age-as-a-security-bound).
 Stale chain/index state must not be presented as current discoverability, and
 cached discovery responses must respect expiry as well as delisting. These
-rules do not disable the community's independent publication/feed path. Explicit future hide/restore events need corresponding
-projection rules when their authorization model is added.
+rules do not disable the community's independent publication/feed path.
+Apply Video withdrawals as described above. Future withdrawal or restoration
+for other kinds will need corresponding projection rules.
 
 ## Publisher-recovery projection
 

@@ -6,7 +6,9 @@ status absent with reason deferred_for_launch and carries no asset or
 transaction fields. Readers accept /1, /2 and /3; /1 and /2 keep strict
 confirmed-receipt validation. Recovery and the old/new reader order are in
 [owner-only MegaETH song publication](../megaeth-song-publication.md).
-General-user hide and removal belong to a later release.
+Video posts support withdrawal through a hidden revision 2. General hide
+and restore for other post kinds remain deferred. Withdrawal leaves public
+chain history and any retained IPFS copies intact.
 
 [CommunityPostsV1](../../contracts/community/CommunityPostsV1.sol) implements
 [ICommunityPostsV1](../../contracts/interfaces/community/ICommunityPostsV1.sol)
@@ -130,9 +132,9 @@ of blindly substituting its revision. Unknown receipts remain pending.
 
 The ABI deliberately has no comments, grade storage, deletion, moderator roles
 or reward enrollment method. Comments' chain representation is still open.
-Later hide/restore actions should be explicit revisioned community decisions
-that indexers can replay; they cannot erase public chain history or IPFS copies.
-Those actions and their UI are not prerequisites for the first admitted song.
+Future withdrawal and restoration for songs should use explicit revisions
+that indexers can replay. Those actions and their UI are outside the first
+admitted song flow.
 
 ## Video revisions and recovery
 
@@ -146,9 +148,12 @@ the outer transaction. See [incremental replay](feed-indexing.md#public-video-re
 A hide requires a trusted revision 2 and the exact canonical manifest with
 schema `pirate.community-video/1`, chainId, postsContract, communityId, postId,
 authorId, configurationRevision, kind 1, revision 2 and visibility `hidden`.
-It contains no song, media or reference fields. A missing body leaves the
-post unavailable pending verification. An invalid body cannot authenticate a
-hide. Neither case authorizes showing an older public copy.
+It contains no song, media or reference fields. Once the trusted event and
+current post agree, missing or unverifiable bytes require a retry. If the
+verified bytes violate the schema, the reader returns `suppressed` with
+reason `video_manifest_invalid` and the current event. Withhold earlier
+public content in both cases. Only the exact hide body authenticates a
+withdrawal. A malformed location alone cannot change visibility.
 
 The inclusive publisher cutoff below applies before fetching either video
 manifest. Preserve quarantined evidence and never project a quarantined hide

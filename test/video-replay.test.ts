@@ -7,7 +7,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { canonical } from "../packages/community/common.ts";
+import { canonical, CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
@@ -145,6 +145,7 @@ async function fixture() {
     blocks: [] as bigint[],
     fetches: 0,
     missing: false,
+    receipts: 0,
   };
   const client = {
     getChainId: async () => 6343,
@@ -162,6 +163,7 @@ async function fixture() {
         blockNumber === location.blockNumber ? chain.sourceHash : chain.hash,
     }),
     getTransactionReceipt: async () => {
+      chain.receipts++;
       if (chain.missing) throw Error("unavailable");
       return receipt;
     },
@@ -245,7 +247,15 @@ test("one pinned snapshot isolates bad items and matches only an unambiguous rou
   );
   assert.deepEqual(
     results.map((r) => r.kind),
-    ["ignore", "invalid", "upsert", "upsert", "ignore"],
+    ["ignore", "suppressed", "upsert", "upsert", "ignore"],
+  );
+  const malformed = results[1];
+  assert.ok(malformed?.kind === "suppressed");
+  assert.equal(malformed.reason, "video_manifest_invalid");
+  assert.equal(malformed.event.postId, id("25"));
+  await assert.rejects(
+    replay.goldskyVideo(bad, config, f.reads, async () => facts),
+    /video_manifest_invalid/,
   );
   const [routine, clip] = results.flatMap((r) =>
     r.kind === "upsert" ? [r.video] : [],
@@ -253,6 +263,17 @@ test("one pinned snapshot isolates bad items and matches only an unambiguous rou
   assert.ok(routine && clip);
   assert.deepEqual(routine, f.routine);
   assert.equal(replay.matchVideoRoutine(clip, [routine]), routine);
+  assert.equal(
+    replay.matchVideoRoutine(clip, [routine, structuredClone(routine)]),
+    routine,
+  );
+  assert.equal(
+    replay.matchVideoRoutine(clip, [
+      routine,
+      { ...routine, video: { ...routine.video, sha256: id("47") } },
+    ]),
+    null,
+  );
   assert.equal(
     replay.matchVideoRoutine({ ...clip, referenceId: null }, [routine]),
     null,
@@ -337,7 +358,20 @@ test("only a canonical, current and exact revision two authenticates a hide", as
   const malformed = { ...hidden, video: f.routine.video };
   const extra = await f.add(malformed, 9);
   f.receipt.logs.push(extra);
-  assert.equal((await f.read([extra])).results[0]?.kind, "invalid");
+  const [withheld, forged] = (await f.read([extra, { ...extra, logIndex: 99 }]))
+    .results;
+  assert.ok(withheld?.kind === "suppressed");
+  assert.equal(withheld.reason, "video_manifest_invalid");
+  assert.equal(withheld.event.postId, identity.postId);
+  assert.equal(withheld.event.revision, 2);
+  assert.deepEqual(forged, {
+    kind: "invalid",
+    reason: "video_provenance_invalid",
+  });
+  assert.equal(
+    await replay.goldskyVideo(extra, config, f.reads, async () => facts),
+    null,
+  );
   f.objects.clear();
   assert.equal((await f.read([extra])).results[0]?.kind, "retry");
 });
@@ -492,7 +526,7 @@ test("invalid input, unsupported revisions and unconfirmed removals cannot mask 
   assert.equal(f.chain.fetches, 1);
 });
 
-test("journal playback selects the published video after unrelated logs and verifies cached manifest bytes", async () => {
+async function journalFixture() {
   const f = await fixture();
   const clip = {
     ...f.routine,
@@ -533,6 +567,12 @@ test("journal playback selects the published video after unrelated logs and veri
       manifest: await preparePin(bytes, "application/json"),
     },
   } as MediaRecord;
+  return { ...f, record, clip, bytes };
+}
+
+test("journal playback selects the published video after unrelated logs and verifies cached manifest bytes", async () => {
+  const f = await journalFixture();
+  const { record, clip, bytes } = f;
   f.objects.clear();
   const verify = (cached: Uint8Array<ArrayBuffer>) =>
     replay.verifiedVideo(
@@ -545,9 +585,166 @@ test("journal playback selects the published video after unrelated logs and veri
       async () => facts,
     );
   assert.deepEqual(await verify(bytes), clip.video);
+  assert.equal(f.chain.receipts, 1);
   assert.equal(f.chain.fetches, 0);
   await assert.rejects(
     verify(new Uint8Array(bytes.length)),
     /public_ipfs_unavailable/,
   );
+});
+
+test("a supplied confirmed head binds every read even after the tip advances", async () => {
+  const f = await fixture();
+  f.chain.tip = 30n;
+  const batch = await replay.readVideoRevisions(
+    [location, { ...location, blockNumber: 23n }],
+    config,
+    f.reads,
+    async (_key, _revision, snapshot) => {
+      assert.deepEqual(snapshot, head);
+      return facts;
+    },
+    head,
+  );
+  assert.deepEqual(batch.head, head);
+  assert.equal(batch.results[0]?.kind, "upsert");
+  assert.equal(batch.results[1]?.kind, "retry");
+  assert.deepEqual(f.chain.blocks, [22n, 22n, 22n]);
+  assert.equal(f.chain.receipts, 1);
+});
+
+test("unconfirmed, future, predeployment and malformed pins never hydrate", async () => {
+  const f = await fixture();
+  for (const blockNumber of [23n, 24n, 1n, 1, null]) {
+    const batch = await replay.readVideoRevisions(
+      [location],
+      config,
+      f.reads,
+      async () => facts,
+      { ...head, blockNumber: blockNumber as bigint },
+    );
+    assert.equal(batch.head, null);
+    const [result] = batch.results;
+    assert.ok(result?.kind === "retry");
+    if (typeof blockNumber === "bigint")
+      assert.equal(result.reason, "posts_not_confirmed");
+  }
+  assert.deepEqual(f.chain.blocks, []);
+  assert.equal(f.chain.receipts, 0);
+});
+
+test("a supplied pin detects a reorg before deployment reads and after hydration", async () => {
+  const f = await fixture();
+  const read = () =>
+    replay.readVideoRevisions(
+      [location],
+      config,
+      f.reads,
+      async () => {
+        f.chain.hash = id("48");
+        return facts;
+      },
+      head,
+    );
+  const discarded = { head: null, results: [{ kind: "reorg" }] };
+  f.chain.hash = id("49");
+  assert.deepEqual(await read(), discarded);
+  assert.deepEqual(f.chain.blocks, []);
+  assert.equal(f.chain.receipts, 0);
+  f.chain.hash = head.blockHash;
+  assert.deepEqual(await read(), discarded);
+  assert.equal(f.chain.fetches, 1);
+});
+
+test("malformed low heights cannot pass as predeployment logs", async () => {
+  const f = await fixture();
+  const { results } = await f.read(
+    [1, "1", null, 1n].map((blockNumber) => ({
+      ...location,
+      blockNumber: blockNumber as bigint,
+    })),
+  );
+  assert.deepEqual(
+    results.map((result) => result.kind),
+    ["invalid", "invalid", "invalid", "ignore"],
+  );
+  assert.equal(f.chain.receipts, 0);
+});
+
+test("performance duration must be a whole number of milliseconds", async () => {
+  const f = await fixture();
+  const performance = { ...f.routine, clip: "performance", referenceId: null };
+  const bad = await f.add(
+    {
+      ...performance,
+      postId: id("50"),
+      song: { ...song, durationSamples: 288001 },
+    },
+    8,
+  );
+  const good = await f.add({ ...performance, postId: id("51") }, 9);
+  f.receipt.logs.push(bad, good);
+  const [withheld, publicClip] = (await f.read([bad, good])).results;
+  assert.ok(withheld?.kind === "suppressed");
+  assert.equal(withheld.reason, "video_manifest_invalid");
+  assert.equal(publicClip?.kind, "upsert");
+});
+
+test("deterministic audio rejection suppresses the post, transient song failures retry", async () => {
+  const f = await fixture();
+  for (const code of [
+    "dance_song_audio_changed",
+    "dance_song_audio_unsupported",
+    "dance_song_configuration_changed",
+  ]) {
+    const { results } = await replay.readVideoRevisions(
+      [location],
+      config,
+      f.reads,
+      async () => {
+        throw new CommunityError(code, 503);
+      },
+    );
+    const result = results[0];
+    if (code === "dance_song_configuration_changed") {
+      assert.ok(result?.kind === "retry");
+      assert.equal(result.reason, code);
+    } else {
+      assert.ok(result?.kind === "suppressed");
+      assert.equal(result.reason, "video_song_changed");
+    }
+  }
+});
+
+test("journal retry, confirmation lag and reorg remain distinct from supersession", async () => {
+  const f = await journalFixture();
+  const verify = (resolve = async () => facts) =>
+    replay.verifiedVideo(f.record, config, f.reads, resolve);
+  const unavailable = (code: string) => ({ code, status: 503 });
+  f.chain.missing = true;
+  await assert.rejects(verify(), unavailable("video_read_unavailable"));
+  f.chain.missing = false;
+  f.chain.tip = location.blockNumber;
+  await assert.rejects(verify(), unavailable("posts_not_confirmed"));
+  f.chain.tip = 23n;
+  f.chain.sourceHash = id("52");
+  await assert.rejects(verify(), unavailable("video_chain_reorganized"));
+  f.chain.sourceHash = location.blockHash;
+  await assert.rejects(
+    verify(async () => {
+      f.chain.hash = id("53");
+      return facts;
+    }),
+    unavailable("video_chain_reorganized"),
+  );
+  f.chain.hash = head.blockHash;
+  await assert.rejects(
+    verify(async () => {
+      throw new CommunityError("dance_song_configuration_changed", 503);
+    }),
+    unavailable("dance_song_configuration_changed"),
+  );
+  assert.deepEqual(await verify(), f.clip.video);
+  f.receipt.logs.push(await f.add({ ...hidden, postId: f.clip.postId }, 12));
+  await assert.rejects(verify(), unavailable("video_post_unavailable"));
 });
