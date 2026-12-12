@@ -124,6 +124,8 @@ export interface VideoJournal {
   operation?: VideoOperation;
   transactionHash?: `0x${string}`;
   hide?: VideoOperation;
+  /** Superseded private operations retained for fee and dispatch recovery. */
+  hideHistory?: { operation: VideoOperation; reason: "unsent" | "reverted" }[];
   removed?: boolean;
   routinePending?: boolean;
 }

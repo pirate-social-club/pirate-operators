@@ -286,6 +286,81 @@ async function prepareSong(
   return song;
 }
 
+test("a late fee reservation cannot reopen a superseded hide", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("late_hide_budget");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  const song = await prepareSong(f);
+  const songPorts = { ...f.posting };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.posting.ownerReservationCondition = async () => {
+    delete f.posting.ownerReservationCondition;
+    entered.resolve();
+    await release.promise;
+    return { clause: "1", binds: [], code: "unexpected_refusal" };
+  };
+  const withdrawing = f.service.withdraw(id, actor);
+  let first: string;
+  try {
+    await Promise.race([
+      entered.promise,
+      withdrawing.then(() => assert.fail("hide never requested its fee")),
+    ]);
+    first = (await f.repository.get(id)).videoPost!.hide!.operation_id;
+    await assert.rejects(
+      executePosting(song, songPorts),
+      /publication_pending/,
+    );
+    f.posts.mine();
+    assert.equal((await reconcilePosting(song, songPorts)).kind, "confirmed");
+    await new CommunityMedia(f.service.ports).recover();
+  } finally {
+    release.resolve();
+    await withdrawing;
+  }
+  f.posts.mine();
+  await f.service.recover();
+  const final = await f.repository.get(id);
+  assert.equal(final.erasePending, false);
+  assert.notEqual(final.videoPost!.hide!.operation_id, first);
+  assert.deepEqual(await heldFees(f.posting), []);
+  assert.deepEqual(
+    (await f.logs()).map((e) => [e.args.kind, e.args.revision]),
+    [
+      [1, 1n],
+      [0, 1n],
+      [1, 2n],
+    ],
+  );
+});
+
+test("a claimed hide stays held when its hash disappears and counts advance", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("uncertain_hide");
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  f.posts.client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    throw Error("lost hide response");
+  };
+  await f.service.withdraw(id, actor);
+  const prior = (await f.repository.get(id)).videoPost!.hide!;
+  f.posts.client.getTransactionCount = async () => 5;
+  f.setNow(f.now() + 3_600_000);
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.recover();
+  await restarted.recover();
+  const current = await f.repository.get(id);
+  assert.equal(current.erasePending, true);
+  assert.deepEqual(current.videoPost!.hide, prior);
+  assert.deepEqual(await heldFees(f.posting), [prior.operation_id + ":fee"]);
+  assert.equal(f.sent.length, 1);
+});
+
 test("an owner Song passes application retained-state validation after publication", async (t) => {
   const f = await ownerSongFixture();
   t.after(f.dispose);

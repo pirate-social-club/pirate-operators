@@ -36,6 +36,10 @@ import {
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
+import {
+  finishHideRetirement,
+  replaceFailedHide,
+} from "./community-video-hide.ts";
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 
@@ -203,6 +207,7 @@ function videoPosting(
   return {
     ...base,
     videoRevision: revision,
+    hideSource: revision === 2 ? record().videoPost : undefined,
     // The canonical backing song has already passed the catalogue. Every
     // video send revalidates that exact song, active member and media CAS.
     catalogBeforeBroadcast: async () => {
@@ -395,6 +400,7 @@ export async function removeVideo(
     }
   }
   if (journal.transactionHash) {
+    const hadHide = !!journal.hide;
     if (!journal.hide) {
       const bytes = encode(
         videoManifest(record, posting.config, journal, true),
@@ -407,7 +413,23 @@ export async function removeVideo(
       };
       record = await repository.save(record, { videoPost: journal });
     }
-    record = (await dispatch(service, record, posting)).record;
+    await finishHideRetirement(record, posting);
+    try {
+      record = (await dispatch(service, record, posting)).record;
+    } catch (error) {
+      // Never replace a just-issued attempt from a stale pre-dispatch view.
+      // A later sweep must obtain its own media revision and inspect the journal.
+      if (!record.videoPost?.hide || !create || !hadHide) throw error;
+      record = await replaceFailedHide(
+        service,
+        record,
+        operation(record.videoPost.hide),
+        posting,
+        error,
+      );
+      await finishHideRetirement(record, posting);
+      record = (await dispatch(service, record, posting)).record;
+    }
     journal = record.videoPost!;
   }
   insist(

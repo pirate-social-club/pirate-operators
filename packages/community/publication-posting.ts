@@ -56,6 +56,7 @@ export interface PostingBounds {
 export interface PostingPorts {
   /** Only the video queue selects this. Song requests cannot select a kind. */
   videoRevision?: 1 | 2;
+  hideSource?: { configurationRevision: number; manifest: { uri: string; sha256: string } };
   db: D1Database;
   client: PublicClient;
   publisher: PrivateKeyAccount;
@@ -169,6 +170,17 @@ export async function preparePosting(
       blockNumber: head,
     });
     exists = ports.videoRevision !== 2;
+    if (ports.videoRevision === 2) {
+      const source = ports.hideSource;
+      insist(
+        source &&
+          row.configurationRevision === BigInt(source.configurationRevision) &&
+          row.manifestURI === source.manifest.uri &&
+          row.manifestSha256 === source.manifest.sha256,
+        "video_hide_source_changed",
+        409,
+      );
+    }
     insist(
       row.kind === (ports.videoRevision ? 1 : 0) &&
       row.revision === 1n &&
@@ -312,7 +324,11 @@ export async function signedVideoPosting(
   operation: ExternalOperation,
   ports: PostingPorts,
 ) {
-  insist(ports.videoRevision === 1 && ports.ownerGrant, "video_publisher_unavailable", 503);
+  insist(
+    ports.videoRevision && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
   const tx = await signed(operation, ports);
   insist(
     (await nonceOwner(ports, tx.nonce)) === tx.hash,
@@ -419,9 +435,20 @@ async function reserveVideoFee(
       );
       const distinct = `NOT EXISTS(SELECT 1 FROM spending_reservations
         WHERE reservation_id=? AND asset='post_fee_wei' AND (scope<>? OR period<>?))`;
+      const live =
+        ports.videoRevision === 2
+          ? distinct +
+            " AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)"
+          : distinct;
       return {
-        clause: extra ? `(${extra.clause}) AND ${distinct}` : distinct,
-        binds: [...(extra?.binds ?? []), id, key.scope, key.period],
+        clause: extra ? `(${extra.clause}) AND ${live}` : live,
+        binds: [
+          ...(extra?.binds ?? []),
+          id,
+          key.scope,
+          key.period,
+          ...(ports.videoRevision === 2 ? [retiredHideId(operation)] : []),
+        ],
         code: extra?.code ?? "video_fee_reservation_conflict",
       };
     },
@@ -530,6 +557,83 @@ async function settleUnsentFee(
     );
 }
 
+async function requireUnseenHash(ports: PostingPorts, hash: Hex) {
+  // A competing claim proves a lost send only in the absence of
+  // contradictory inclusion evidence for the original signed hash.
+  try {
+    await ports.client.getTransactionReceipt({ hash: hash });
+    throw new CommunityError("publication_nonce_conflict", 409);
+  } catch (error) {
+    if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
+  }
+  // A receipt can be absent while the original transaction is pending.
+  // Any sighting contradicts the local claim, even on a mixed-version host.
+  try {
+    await ports.client.getTransaction({ hash: hash });
+    throw new CommunityError("publication_nonce_conflict", 409);
+  } catch (error) {
+    if (!(error instanceof TransactionNotFoundError)) throw error;
+  }
+}
+
+// Retry only a hide known to have lost the send race. Counts and absence
+// alone cannot establish this. For a claimed attempt, the permanent owner
+// must be a different hash. A null marker means the media CAS never won.
+export async function unsentHideNonce(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  retryAt: number | null | undefined,
+) {
+  insist(
+    ports.videoRevision === 2 &&
+      ports.ownerGrant &&
+      preparedOperation(operation).payload.nonceGuard === true,
+    "video_hide_unproven",
+    503,
+  );
+  const tx = await signed(operation, ports);
+  const winner = await nonceOwner(ports, tx.nonce);
+  insist(
+    winner !== tx.hash &&
+      (retryAt === null || (winner && Number.isSafeInteger(retryAt))),
+    "video_hide_unproven",
+    503,
+  );
+  const [latest, pending] = await publisherCounts(ports);
+  insist(
+    latest === pending && latest > tx.nonce,
+    "video_transaction_pending",
+    503,
+  );
+  await requireUnseenHash(ports, tx.hash);
+  return tx.nonce;
+}
+
+const retiredHideId = (operation: ExternalOperation) =>
+  "retired-video-hide:" + bytes32(operation.operation_id);
+
+// Only after the media CAS archives the unsent operation. Fence a worker
+// paused inside fee admission before reading and zero-settling its hold.
+// On restart both writes can be repeated without releasing a nonce guard.
+export async function retireUnsentHideFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  insist(
+    ports.videoRevision === 2 && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  await ports.db
+    .withSession("first-primary")
+    .prepare(
+      "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING",
+    )
+    .bind(retiredHideId(operation))
+    .run();
+  await settleUnsentFee(operation, ports);
+}
+
 // Called only after withdrawal has fenced the media revision. An explicit
 // null means the send CAS never won. Otherwise only a different permanent
 // holder can prove a newly guarded create lost, even if its worker crashed
@@ -549,22 +653,7 @@ export async function closeUnsentVideoCreate(
     const tx = await signed(operation, ports);
     const winner = await nonceOwner(ports, tx.nonce);
     if (!winner || winner === tx.hash) return false;
-    // A competing claim proves a lost send only in the absence of
-    // contradictory inclusion evidence for the original signed hash.
-    try {
-      await ports.client.getTransactionReceipt({ hash: tx.hash });
-      throw new CommunityError("publication_nonce_conflict", 409);
-    } catch (error) {
-      if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
-    }
-    // A receipt can be absent while the original transaction is pending.
-    // Any sighting contradicts the local claim, even on a mixed-version host.
-    try {
-      await ports.client.getTransaction({ hash: tx.hash });
-      throw new CommunityError("publication_nonce_conflict", 409);
-    } catch (error) {
-      if (!(error instanceof TransactionNotFoundError)) throw error;
-    }
+    await requireUnseenHash(ports, tx.hash);
   }
   await settleUnsentFee(operation, ports);
   return true;
