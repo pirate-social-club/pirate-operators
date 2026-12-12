@@ -10,6 +10,7 @@ import {
   type PinIntent,
 } from "../packages/community/ipfs.ts";
 import {
+  closeUnsentVideoCreate,
   executePosting,
   preparePosting,
   reconcilePosting,
@@ -363,13 +364,18 @@ export async function removeVideo(
     changePin(service, posting, journal, "video", journal.video),
     changePin(service, posting, journal, "manifest", journal.manifest),
   ]);
-  if (!journal.transactionHash && mayHaveSent) {
-    const prior = await reconcilePosting(operation(create), {
-      ...posting,
-      videoRevision: 1,
-    });
-    insist(prior.kind === "confirmed", "video_transaction_pending", 503);
-    journal = { ...journal, transactionHash: bytes32(prior.providerId) };
+  if (!journal.transactionHash && create) {
+    const op = operation(create);
+    const createPorts = { ...posting, videoRevision: 1 as const };
+    if (await closeUnsentVideoCreate(op, createPorts, create.retryAt)) {
+      // Keep the original signed identity. Only the dispatch evidence changes.
+      const unsent: DispatchOperation = { ...create, retryAt: null };
+      journal = { ...journal, operation: unsent };
+    } else {
+      const prior = await reconcilePosting(op, createPorts);
+      insist(prior.kind === "confirmed", "video_transaction_pending", 503);
+      journal = { ...journal, transactionHash: bytes32(prior.providerId) };
+    }
   }
   if (journal.transactionHash) {
     if (!journal.hide) {

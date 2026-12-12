@@ -96,32 +96,47 @@ async function authorize(ports: PostingPorts) {
     409,
   );
 }
-// One signed identity per publisher nonce across Song, video and hide. This
-// non-monetary bucket is independent of communities and grant windows. Its
-// reservation survives lost replies and never expires or permits replacement.
-function nonceSlot(ports: PostingPorts, nonce: number) {
+// Only Web2 owner Songs share a publisher with video. Historical and
+// registration-backed Songs keep their original preparation and replay rules.
+function sharesPublisher(ports: PostingPorts) {
+  return (
+    !!ports.videoRevision ||
+    (!!ports.ownerGrant && ports.config.schema === "pirate.community-config/4")
+  );
+}
+
+// A durable, namespaced guard binds the nonce to the signed hash. The
+// conditional insert is one SQLite write, even across different workers.
+// Unlike fee reservations these guards have no amount, window or settlement.
+// Continue respecting earlier budget-based claims without creating new ones.
+async function nonceOwner(ports: PostingPorts, nonce: number, claim?: Hex) {
   insist(
     Number.isSafeInteger(nonce) && nonce >= 0,
     "invalid_publication_nonce",
     503,
   );
-  const scope = `publisher:6343:${ports.config.publisher}`;
-  return {
-    id: `${scope}:nonce:${nonce}`,
-    key: { scope, period: String(nonce), asset: "publication_nonce" },
-  };
-}
-
-async function nonceOwner(ports: PostingPorts, nonce: number) {
-  const { id, key } = nonceSlot(ports, nonce);
-  return ports.db
-    .withSession("first-primary")
-    .prepare(
-      `SELECT request_hash FROM spending_reservations
-       WHERE reservation_id=? AND scope=? AND period=? AND asset=?`,
-    )
-    .bind(id, key.scope, key.period, key.asset)
-    .first<string>("request_hash");
+  const db = ports.db.withSession("first-primary");
+  const id = `publisher:6343:${ports.config.publisher}:nonce:${nonce}`;
+  const pattern = id + ":*";
+  const owners = `SELECT request_hash FROM spending_reservations
+      WHERE reservation_id=? AND asset='publication_nonce'
+    UNION SELECT substr(guard_id, -66) AS request_hash FROM transaction_guards
+      WHERE guard_id GLOB ?`;
+  if (claim) {
+    await db
+      .prepare(
+        `INSERT INTO transaction_guards(guard_id,valid)
+         SELECT ?,1 WHERE NOT EXISTS (${owners})`,
+      )
+      .bind(id + ":" + claim, id, pattern)
+      .run();
+  }
+  const { results } = await db
+    .prepare(owners)
+    .bind(id, pattern)
+    .all<{ request_hash: string }>();
+  insist(results.length <= 1, "publication_nonce_conflict", 409);
+  return results.length ? bytes32(results[0]!.request_hash) : undefined;
 }
 
 function publisherCounts(ports: PostingPorts) {
@@ -210,7 +225,8 @@ export async function preparePosting(
     ]);
   insist(nonce === pending, "publication_operator_not_quiescent", 409);
   // Avoid journaling a loser while an accepted send is invisible to RPC.
-  insist(!(await nonceOwner(ports, nonce)), "publication_nonce_conflict", 409);
+  if (sharesPublisher(ports))
+    insist(!(await nonceOwner(ports, nonce)), "publication_nonce_conflict", 409);
   const data = publicationData(publication),
     estimate = await ports.client.estimateGas({
       account: address,
@@ -246,7 +262,10 @@ export async function preparePosting(
       signedTransaction: raw,
       transactionHash: keccak256(raw),
     },
-    payload: { maximumFee: maximumFee.toString() },
+    payload: {
+      maximumFee: maximumFee.toString(),
+      ...(sharesPublisher(ports) ? { nonceGuard: true } : {}),
+    },
   };
 }
 async function signed(operation: ExternalOperation, ports: PostingPorts) {
@@ -371,6 +390,45 @@ async function feeReserved(operation: ExternalOperation, ports: PostingPorts) {
       .first(),
   );
 }
+
+async function settleUnsentFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  if (ports.ownerGrant && (await feeReserved(operation, ports)))
+    await settleOwnerBudget(
+      ports.db,
+      ports.ownerGrant,
+      "post_fee_wei",
+      operation.operation_id + ":fee",
+      "0",
+    );
+}
+
+// Called only after withdrawal has fenced the media revision. An explicit
+// null means the send CAS never won. Otherwise only a different permanent
+// holder can prove a newly guarded create lost, even if its worker crashed
+// before settling the fee. Older signed journals remain ambiguous.
+export async function closeUnsentVideoCreate(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  retryAt: number | null | undefined,
+) {
+  insist(
+    ports.videoRevision === 1 && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  if (retryAt !== null) {
+    if (preparedOperation(operation).payload.nonceGuard !== true) return false;
+    const tx = await signed(operation, ports);
+    const winner = await nonceOwner(ports, tx.nonce);
+    if (!winner || winner === tx.hash) return false;
+  }
+  await settleUnsentFee(operation, ports);
+  return true;
+}
+
 export async function executePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -382,8 +440,11 @@ export async function executePosting(
     return result;
   }
   const tx = await signed(operation, ports);
-  const owner = await nonceOwner(ports, tx.nonce);
-  insist(!owner || owner === tx.hash, "publication_nonce_conflict", 409);
+  const guarded = sharesPublisher(ports);
+  if (guarded) {
+    const owner = await nonceOwner(ports, tx.nonce);
+    insist(!owner || owner === tx.hash, "publication_nonce_conflict", 409);
+  }
   if (ports.ownerGrant) {
     // A replayed reservation returns before any grant check, so an operation
     // that may have broadcast keeps its reconciliation path. A refusal means
@@ -437,24 +498,31 @@ export async function executePosting(
   }
   const already = await observed(operation, ports);
   if (already) return already;
-  const [latest, pending] = await publisherCounts(ports);
-  insist(
-    latest === tx.nonce && pending === tx.nonce,
-    "publication_operator_not_quiescent",
-    409,
-  );
-  const slot = nonceSlot(ports, tx.nonce);
-  await configureBudget(ports.db, slot.key, "1");
+  if (guarded) {
+    const [latest, pending] = await publisherCounts(ports);
+    insist(
+      latest === tx.nonce && pending === tx.nonce,
+      "publication_operator_not_quiescent",
+      409,
+    );
+  }
   await authorize(ports);
   if (catalogOwner(ports.config.policies.admission)) {
     insist(ports.catalogBeforeBroadcast,"catalog_pending",503);
     await ports.catalogBeforeBroadcast();
   }
   await ports.beforeBroadcast?.(operation);
-  // The preflight reads can race. Only this atomic reservation selects a
-  // winner. A concurrent loser stays signed and needs reconciliation, never
-  // automatic re-signing at a new nonce.
-  await reserveBudget(ports.db, slot.id, tx.hash, [slot.key], "1");
+  if (guarded) {
+    const winner = await nonceOwner(ports, tx.nonce, tx.hash);
+    insist(winner, "publication_nonce_unavailable", 503);
+    if (winner !== tx.hash) {
+      // A different permanent winner proves a newly guarded operation
+      // never sent. Neither RPC absence nor a failed write proves this.
+      if (prepared.payload.nonceGuard === true)
+        await settleUnsentFee(operation, ports);
+      throw new CommunityError("publication_nonce_conflict", 409);
+    }
+  }
   try {
     const hash = await ports.client.sendRawTransaction({
       serializedTransaction: tx.raw,
@@ -484,13 +552,17 @@ export async function reconcilePosting(
     if (!(error instanceof TransactionNotFoundError)) throw error;
   }
   const [latest, pending] = await publisherCounts(ports);
-  const owner = await nonceOwner(ports, tx.nonce);
-  if (
-    latest !== tx.nonce ||
-    pending !== tx.nonce ||
-    (owner && owner !== tx.hash)
-  )
-    return { kind: "unknown" };
+  if (sharesPublisher(ports)) {
+    if (latest !== tx.nonce || pending !== tx.nonce) return { kind: "unknown" };
+    // An older video journal may predate both nonce fences. Even when the
+    // node sees nothing, preserve its original identity during withdrawal.
+    const owner = await nonceOwner(
+      ports,
+      tx.nonce,
+      ports.videoRevision ? tx.hash : undefined,
+    );
+    if (owner && owner !== tx.hash) return { kind: "unknown" };
+  } else if (latest > tx.nonce || pending > tx.nonce) return { kind: "unknown" };
   return {
     kind: "absent",
     proof: canonical({
