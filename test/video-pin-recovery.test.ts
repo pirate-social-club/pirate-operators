@@ -97,7 +97,10 @@ const missing = (key = cid) =>
 
 // Only the storage provider and gateways are simulated. Reopen the same
 // SQLite journal and encrypted fixture vault across interrupted calls.
-async function setup(t: TestContext) {
+async function setup(t: TestContext, content = bytes) {
+  const cid = (
+    content === bytes ? intent : await preparePin(content, "application/json")
+  ).uri.slice(7);
   const host = await communityStorageHost(installationId);
   const now = Math.floor(Date.now() / 1000);
   const grant = windowGrant(now - 60, now + 60);
@@ -135,7 +138,7 @@ async function setup(t: TestContext) {
       return Response.json({ Pins: [cid] });
     }
     assert.equal(url.pathname, "/ipfs/" + cid);
-    return new Response(bytes);
+    return new Response(content);
   };
   const { lease, channel } = host;
   const vault = await openCommunityMediaVault({
@@ -153,6 +156,11 @@ async function setup(t: TestContext) {
     baseGeneration: null,
   });
   const stateRoot = join(host.root, "pins");
+  const journalPath = join(
+    stateRoot,
+    "community-pin-journal",
+    "pin-journal.sqlite",
+  );
   const open = () =>
     openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
   let pins = await open();
@@ -178,19 +186,31 @@ async function setup(t: TestContext) {
     ) {
       return pins.video(await request(id, remove), config, budget, authorize);
     },
+    async hidden(budget = grant, authorize = async () => {}, body = content) {
+      const expected = await preparePin(body, "application/json");
+      const req = await videoPinRequest(
+        config,
+        publisher,
+        post,
+        "hidden",
+        expected,
+        body,
+      );
+      return pins.video(req, config, budget, authorize);
+    },
     async state(id = post) {
       return (await pins.journal(hashJson(videoPinScope(config, id, "video"))))
         ?.state;
     },
-    reservations() {
-      const db = new DatabaseSync(
-        join(stateRoot, "community-pin-journal", "pin-journal.sqlite"),
-        { readOnly: true },
-      );
+    journalPath,
+    reservations(budgets = false) {
+      const db = new DatabaseSync(journalPath, { readOnly: true });
       try {
         return db
           .prepare(
-            "SELECT period,asset,status,amount,actual FROM spending_reservations ORDER BY asset",
+            budgets
+              ? "SELECT period,asset,reserved,spent FROM spending_budgets WHERE asset IN ('pin_adds','pin_bytes','ipfs_add_attempts') ORDER BY period,asset"
+              : "SELECT period,asset,status,amount,actual FROM spending_reservations ORDER BY asset",
           )
           .all();
       } finally {
@@ -329,6 +349,167 @@ test("prepared retries require a live original window even after reservations ex
     f.run(post, false, windowGrant(expiresAt, expiresAt + 3600)),
   );
   assert.equal(f.reservations().length, 3);
+  assert.equal(f.provider.adds, 0);
+});
+
+const hidden = new TextEncoder().encode('{"revision":2,"visibility":"hidden"}');
+const hiddenId = hashJson(videoPinScope(config, post, "hidden"));
+
+function checkPurchase(
+  f: Awaited<ReturnType<typeof setup>>,
+  grant: OwnerBudgetGrant,
+) {
+  const period = `${grant.validFrom}-${grant.expiresAt}`;
+  const costs = ["1", "1", String(hidden.length)];
+  const rows = f.reservations();
+  assert.deepEqual(
+    rows.filter((r) => r.period === period).map((r) => r.actual),
+    costs,
+  );
+  for (const row of rows) {
+    assert.equal(row.status, "settled");
+    assert.equal(row.actual, row.period === period ? row.amount : "0");
+  }
+  const budgets = f.reservations(true);
+  assert.deepEqual(
+    budgets.filter((r) => r.period === period).map((r) => r.spent),
+    costs,
+  );
+  for (const row of budgets) {
+    assert.equal(row.reserved, "0");
+    if (row.period !== period) assert.equal(row.spent, "0");
+  }
+  assert.equal(f.provider.adds, 1);
+}
+
+test("an unclaimed hidden manifest resumes once under an authorized successor", async (t) => {
+  const f = await setup(t, hidden);
+  f.provider.offline = true;
+  await assert.rejects(f.hidden(), /community_storage_access_unconfirmed/);
+  const original = await f.pins.journal(hiddenId);
+  assert.equal(original?.state, "prepared");
+  await f.restart();
+  f.provider.offline = false;
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  await assert.rejects(f.hidden(), /owner_grant_outside_window/);
+  await assert.rejects(
+    f.hidden(next, async () => {
+      throw Error("inactive");
+    }),
+    /inactive/,
+  );
+  await assert.rejects(f.hidden(next, undefined, hidden.slice(1)));
+  assert.deepEqual(await f.pins.journal(hiddenId), original);
+  assert.equal(f.provider.adds, 0);
+  assert.equal(f.reservations().length, 3);
+
+  const limited = windowGrant(expiresAt, expiresAt + 60);
+  limited.limits.pinBytes = "1";
+  limited.sha256 = ownerGrantDigest(limited);
+  await assert.rejects(f.hidden(limited), /funding_cap_exhausted/);
+  assert.deepEqual(await f.pins.journal(hiddenId), original);
+  assert.equal(f.provider.adds, 0);
+  await f.restart();
+  t.mock.timers.tick(60000);
+  const successor = windowGrant(limited.expiresAt, limited.expiresAt + 3600);
+  let checks = 0;
+  const buy = () =>
+    f.hidden(successor, async () => {
+      checks++;
+    });
+  const replies = await Promise.all([buy(), buy()]);
+  assert.deepEqual(
+    replies.map((r) => r.status),
+    [200, 200],
+  );
+  assert.equal(checks, 2);
+  const confirmed = await f.pins.journal(hiddenId);
+  assert.equal(confirmed?.state, "confirmed");
+  assert.deepEqual(confirmed?.intent, original?.intent);
+  assert.equal(confirmed?.grantHash, original?.grantHash);
+  await f.restart();
+  assert.equal((await f.hidden(successor)).status, 200);
+  checkPurchase(f, successor);
+});
+
+test("a partial reservation binds the hidden bytes and owner across expired budgets", async (t) => {
+  const f = await setup(t, hidden);
+  f.grant.limits.pinBytes = "1";
+  f.grant.sha256 = ownerGrantDigest(f.grant);
+  await assert.rejects(f.hidden(), /funding_cap_exhausted/);
+  assert.equal(await f.pins.journal(hiddenId), null);
+  assert.deepEqual(
+    f.reservations().map((r) => r.asset),
+    ["pin_adds"],
+  );
+  await f.restart();
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  const other = { ...next, ownerWallet: config.controller };
+  other.sha256 = ownerGrantDigest(other);
+  await assert.rejects(f.hidden(other));
+  await assert.rejects(f.hidden(next, undefined, hidden.slice().reverse()));
+  assert.equal(f.reservations().length, 1);
+  assert.equal(f.provider.adds, 0);
+  f.provider.loseAdd = true;
+  assert.equal((await f.hidden(next)).status, 202);
+  const pending = f.reservations();
+  await f.restart();
+  t.mock.timers.tick(3600 * 1000);
+  const later = windowGrant(next.expiresAt, next.expiresAt + 3600);
+  const noBuy = async () => assert.fail("unexpected purchase authorization");
+  f.provider.retained = false;
+  assert.equal((await f.hidden(later, noBuy)).status, 202);
+  assert.deepEqual(f.reservations(), pending);
+  f.provider.retained = true;
+  assert.equal((await f.hidden(later, noBuy)).status, 200);
+  checkPurchase(f, next);
+});
+
+test("expiry after claiming a hidden add leaves an unsent purchase retryable after restart", async (t) => {
+  const f = await setup(t, hidden);
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 - 500 });
+  let checks = 0;
+  await assert.rejects(
+    f.hidden(f.grant, async () => {
+      if (++checks === 2) t.mock.timers.tick(500);
+    }),
+    /owner_grant_outside_window/,
+  );
+  assert.equal(checks, 2);
+  assert.equal(f.provider.adds, 0);
+  assert.equal((await f.pins.journal(hiddenId))?.state, "prepared");
+  await f.restart();
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  assert.equal((await f.hidden(next)).status, 200);
+  checkPurchase(f, next);
+});
+
+test("a hidden preparation with a recorded claim cannot move to a new window", async (t) => {
+  const f = await setup(t, hidden);
+  f.provider.offline = true;
+  await assert.rejects(f.hidden(), /community_storage_access_unconfirmed/);
+  f.provider.offline = false;
+  assert.equal((await f.pins.journal(hiddenId))?.state, "prepared");
+  // A legacy journal can retain a claim without proof of a transport refusal.
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.prepare(
+      "INSERT INTO pin_credentials(operation_id,generation) VALUES(?,1)",
+    ).run(hiddenId);
+  } finally {
+    db.close();
+  }
+  const prior = f.reservations();
+  await f.restart();
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  await assert.rejects(f.hidden(windowGrant(expiresAt, expiresAt + 3600)));
+  assert.deepEqual(f.reservations(), prior);
   assert.equal(f.provider.adds, 0);
 });
 

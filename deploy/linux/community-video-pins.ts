@@ -6,7 +6,11 @@ import {
   insist,
   object,
 } from "../../packages/community/common.ts";
-import { settleBudget } from "../../packages/community/budgets.ts";
+import {
+  configureBudget,
+  reserveBudget,
+  settleBudget,
+} from "../../packages/community/budgets.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import {
   preparePin,
@@ -18,6 +22,7 @@ import {
   VIDEO_PIN_LIMIT,
   VIDEO_PIN_PATH,
   videoPinScope,
+  type VideoRole,
 } from "../../packages/community-media/video-pin.ts";
 import {
   ownerBudgetKey,
@@ -145,7 +150,7 @@ export function videoPins(
   db: D1Database,
   input: CommunityPinExecutorInputs,
   send: IpfsTransport,
-  pin: CommunityPinExecutor["pin"],
+  pinFor: (role: VideoRole) => CommunityPinExecutor["pin"],
 ) {
   let tail = Promise.resolve();
   async function run(
@@ -203,7 +208,9 @@ export function videoPins(
         .first<{ completed: number }>();
     const row = await db
       .prepare(
-        `SELECT f.intent_json,f.state,f.request_hash,c.generation FROM funded_pins f
+        `SELECT f.intent_json,f.state,f.request_hash,f.grant_hash,c.generation,
+        f.provider_receipt_json IS NULL AND f.result_json IS NULL AS no_receipt_or_result
+        FROM funded_pins f
         LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
       )
       .bind(id)
@@ -211,6 +218,8 @@ export function videoPins(
         intent_json: string;
         state: string;
         request_hash: string;
+        grant_hash: string;
+        no_receipt_or_result: number;
         generation: number | null;
       }>();
     if (message.action === "remove") {
@@ -288,48 +297,93 @@ export function videoPins(
       { asset: "pin_bytes", key: id + ":bytes", amount: String(bytes.length) },
     ] as const;
     const reconcile = row !== null && row.state !== "prepared";
-    if (row) {
-      // The funded request hash binds the original period. Never create
-      // replacement reservations under today's grant during reconciliation.
-      const period = await db
-        .prepare(
-          `SELECT period FROM spending_reservations WHERE reservation_id=? AND
-          scope=? AND asset='ipfs_add_attempts' AND request_hash=? AND amount='1'`,
-        )
-        .bind(id, "release:pins:" + pinGrant.sha256, row.request_hash)
-        .first<string>("period");
-      insist(
-        period && (reconcile || period === owner.period),
-        "video_pin_period_changed",
-        409,
+    const attempt = {
+      scope: "release:pins:" + pinGrant.sha256,
+      asset: "ipfs_add_attempts",
+      period: owner.period,
+    };
+    const requestHash = (period: string) =>
+      hashJson({ grant: { ...pinGrant, period }, intent: expected });
+
+    // A crash can precede the funded row, even between the two owner holds.
+    // Look up by operation across windows so neither bytes nor payer can drift.
+    const { results: saved } = await db
+      .prepare(
+        `SELECT * FROM spending_reservations WHERE reservation_id IN (?,?,?)`,
+      )
+      .bind(id, charges[0].key, charges[1].key)
+      .all<{
+        reservation_id: string;
+        scope: string;
+        asset: string;
+        period: string;
+        request_hash: string;
+        amount: string;
+        status: string;
+        actual: string | null;
+      }>();
+    const original =
+      row &&
+      saved.find(
+        (r) => r.reservation_id === id && r.request_hash === row.request_hash,
       );
-      pinGrant.period = period;
+    if (row) {
+      insist(original, "video_pin_period_changed", 409);
       insist(
-        row.request_hash === hashJson({ grant: pinGrant, intent: expected }),
+        row.grant_hash === pinGrant.sha256 &&
+          row.intent_json === canonical(expected) &&
+          row.request_hash === requestHash(original.period),
         "funded_pin_intent_changed",
         409,
       );
-      for (const charge of charges) {
-        const saved = await db
-          .prepare(
-            `SELECT status FROM spending_reservations WHERE reservation_id=? AND
-          scope=? AND period=? AND asset=? AND request_hash=? AND amount=?`,
-          )
-          .bind(
-            charge.key,
-            owner.scope,
-            period,
-            charge.asset,
-            reservation,
-            charge.amount,
-          )
-          .first<string>("status");
+      insist(
+        saved.filter((r) => r.period === original.period).length === 3,
+        "video_pin_budget_changed",
+        409,
+      );
+      if (reconcile) pinGrant.period = original.period;
+      else
         insist(
-          saved === "reserved" || (reconcile && saved === "settled"),
-          "video_pin_budget_changed",
+          role === "hidden"
+            ? row.generation === null && row.no_receipt_or_result
+            : original.period === owner.period,
+          "video_pin_period_changed",
           409,
         );
-      }
+    }
+    for (const r of saved) {
+      if (reconcile && r.period !== pinGrant.period) continue;
+      const charge = charges.find((c) => c.key === r.reservation_id);
+      insist(
+        charge
+          ? r.scope === owner.scope &&
+              r.asset === charge.asset &&
+              r.request_hash === reservation &&
+              r.amount === charge.amount
+          : r.scope === attempt.scope &&
+              r.asset === attempt.asset &&
+              r.request_hash === requestHash(r.period) &&
+              r.amount === "1",
+        "video_pin_budget_changed",
+        409,
+      );
+      const expired = !reconcile && r.period !== owner.period;
+      if (expired)
+        insist(
+          /^[0-9]+-[0-9]+$/.test(r.period) &&
+            Number(r.period.split("-")[1]) <= grant.validFrom,
+          "video_pin_period_changed",
+          409,
+        );
+      const released =
+        expired && r.period !== original?.period && r.actual === "0";
+      insist(
+        (r.status === "reserved" && r.actual === null) ||
+          (r.status === "settled" &&
+            (reconcile ? r.actual === r.amount : released)),
+        "video_pin_budget_changed",
+        409,
+      );
     }
     if (!reconcile) {
       requireOwnerGrantTime(grant);
@@ -343,8 +397,34 @@ export function videoPins(
           reservation,
           charge.amount,
         );
+
+      if (row && original && original.period !== owner.period) {
+        // Keep the prepared journal intact until all successor holds exist.
+        // A retry on either side of the update sees a complete bound period.
+        const window = ownerWindowCondition(grant);
+        const hash = requestHash(owner.period);
+        await configureBudget(db, attempt, String(pinGrant.maximumAdds));
+        requireOwnerGrantTime(grant);
+        await reserveBudget(db, id, hash, [attempt], "1", window);
+        const rebound = await db
+          .prepare(
+            `UPDATE funded_pins SET request_hash=?
+           WHERE operation_id=? AND request_hash=? AND state='prepared'
+           AND provider_receipt_json IS NULL AND result_json IS NULL
+           AND NOT EXISTS(SELECT 1 FROM pin_credentials WHERE operation_id=?)
+           AND ${window.clause} RETURNING operation_id`,
+          )
+          .bind(hash, id, row.request_hash, id, ...window.binds)
+          .first();
+        insist(rebound, "video_pin_period_changed", 409);
+      }
+      // No add can be claimed before this finishes. Retain zero settlements
+      // so a restart during cleanup can resume without losing request identity.
+      for (const r of saved)
+        if (r.period !== owner.period && r.status === "reserved")
+          await settleBudget(db, r.reservation_id, [r], "0");
     }
-    const result = await pin(
+    const result = await pinFor(role)(
       id,
       pinGrant,
       expected,
