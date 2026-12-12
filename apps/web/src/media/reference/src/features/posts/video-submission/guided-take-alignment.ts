@@ -63,8 +63,8 @@ const refused = (file: File, requestedMs: number): GuidedTakeAlignment => ({
  * part of the published mix. */
 const AUDIO_FRAME_MS = (1024 / 48_000) * 1_000;
 
-const mp4 = () =>
-  new Mp4OutputFormat({ fastStart: "fragmented", minimumFragmentDuration: 1 });
+// Preserve variable frame durations through both the trim and final remux.
+const mp4 = () => new Mp4OutputFormat({ fastStart: false });
 
 export async function alignGuidedTake(
   file: File,

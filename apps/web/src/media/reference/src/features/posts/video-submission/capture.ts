@@ -502,10 +502,9 @@ export async function startOriginalVideoCapture(
   const target = new BufferTarget();
   const output = new Output({
     target,
-    format: new Mp4OutputFormat({
-      fastStart: "fragmented",
-      minimumFragmentDuration: 1,
-    }),
+    // This is a local file. Finalize one sample table so frame durations
+    // reflect the actual spacing even when the camera cadence varies.
+    format: new Mp4OutputFormat({ fastStart: false }),
   });
   let ended = false;
   let cancelled = false;
