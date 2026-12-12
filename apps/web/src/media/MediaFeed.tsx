@@ -13,10 +13,8 @@ import type { JSX } from "@solidjs/web";
 import {
   VerticalFeed,
   type VerticalFeedPlaceholderContext,
-} from "@/patterns/engagement/vertical-feed/vertical-feed";
-import { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
-import { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
-import {
+  VideoPlayer,
+  MediaMore,
   Button,
   IconChatCircleDots,
   IconMicrophoneStage,
@@ -25,7 +23,7 @@ import {
   IconVideoCamera,
   Spinner,
   createMediaQuery,
-} from "./reference-ui.ts";
+} from "../design-system.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 
 export interface FeedActivity {

@@ -15,7 +15,7 @@ import {
   IconX,
   Spinner,
   Type,
-} from "../ui.ts";
+} from "../../design-system.ts";
 import { ActivityProgressHeader } from "../../ui/activity-progress-header.tsx";
 import { ActivityResults, clampResultPercent, resultHeadline } from "../../karaoke/activity-results.tsx";
 import { ActivityFooter } from "../../ui/activity-footer.tsx";

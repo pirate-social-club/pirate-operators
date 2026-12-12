@@ -21,7 +21,7 @@ import { createDancePlaybackPort } from "./source/playback-adapter.ts";
 import { createDanceSourceServices } from "./source/services.ts";
 import { createBrowserDanceRecordingStorage } from "./source/dance-recording-storage.ts";
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
-import { Button } from "./design-system.ts";
+import { Button } from "../design-system.ts";
 
 /** Construct per Root owner generation; dispose on route-owner teardown. This
  * composes the existing machine/controllers/IDB original and command stores.

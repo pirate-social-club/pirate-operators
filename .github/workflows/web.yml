@@ -32,6 +32,10 @@ jobs:
       - run: npm run check:ui:tokens
       - run: npm run test:ui:stories
       - run: npm run check:ui:stories
+      - run: npm run test:storybook:imports
+      - run: npm run check:storybook:imports
+      - run: npm run test:storybook:audit
+      - run: npm run build-storybook -- --output-dir "$RUNNER_TEMP/web-storybook"
       - run: npm run build
       - run: npm run build:live
       - name: Resolve Playwright dependency cache keys
@@ -80,6 +84,7 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
+      - run: npm run check:storybook:interactions -- "$RUNNER_TEMP/web-storybook"
       - run: npm run test:e2e
       - run: npm run test:e2e:live
       - name: Wallet identity and Send recovery browser regressions

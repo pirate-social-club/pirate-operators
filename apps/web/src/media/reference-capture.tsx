@@ -19,7 +19,7 @@ import {
   IconX,
   Type,
   cn,
-} from "./reference-ui.ts";
+} from "../design-system.ts";
 
 export type OriginalVideoCaptureStatus =
   | "idle"

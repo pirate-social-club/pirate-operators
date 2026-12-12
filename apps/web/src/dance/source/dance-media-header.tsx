@@ -1,4 +1,4 @@
-import { IconArrowLeft, IconMusicNote, IconX } from "../design-system.ts";
+import { IconArrowLeft, IconMusicNote, IconX } from "../../design-system.ts";
 
 /** Paper phone view/review header:56px,44px back,36px song pill.
  * The label comes from the frozen selected catalogue item, never an account

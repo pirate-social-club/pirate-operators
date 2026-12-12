@@ -13,16 +13,14 @@ import {
 } from "solid-js";
 import {
   Button,
-  ErrorState,
   Modal,
   ModalContent,
   ModalHeader,
   ModalTitle,
-  StatusGlyph,
-  type StatusGlyphKind,
   Type,
   IconPlay,
-} from "../design-system.ts";
+} from "../../design-system.ts";
+import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { privateAccessLost } from "../client.ts";

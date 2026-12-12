@@ -1,7 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import type { StudyLesson } from "../../../../packages/study/lesson.ts";
-import { Type } from "./ui.ts";
+import { Type } from "../design-system.ts";
 import type { StudyClient } from "./client.ts";
 import { createOperatorStudyingClient } from "./operator-studying-adapter.ts";
 import { createStudyingBrowserRecorder } from "./studying-browser-recorder.ts";

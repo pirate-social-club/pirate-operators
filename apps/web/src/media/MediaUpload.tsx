@@ -20,7 +20,7 @@ import {
   Button,
   MobilePageHeader,
   Spinner,
-} from "./reference-ui.ts";
+} from "../design-system.ts";
 
 export interface MediaUploadProps {
   client: MediaClient;

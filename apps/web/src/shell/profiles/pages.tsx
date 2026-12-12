@@ -12,13 +12,8 @@ import {
 } from "solid-js";
 import { isServer, type JSX } from "@solidjs/web";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
-import {
-  Button,
-  ErrorState,
-  toast,
-  Type,
-  buttonVariants,
-} from "../../design-system.ts";
+import { Button, toast, Type, buttonVariants } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
 import { shareCommunityLink } from "../reference/community-more-menu.tsx";
 import {
   ProfileLayout,

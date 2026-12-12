@@ -1,8 +1,12 @@
 import { Show, createUniqueId } from "solid-js";
 import {
-  Modal, ModalContent, ModalHeader, ModalTitle,
-} from "@/patterns/overlays/modal/modal";
-import { Button, Input } from "../design-system.ts";
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
+  Button,
+  Input,
+} from "../design-system.ts";
 import { canCloseHandle, type HandleStepState } from "./handle-step.ts";
 
 export interface ChooseHandleProps {

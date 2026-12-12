@@ -193,3 +193,35 @@ test("still refuses malformed TypeScript and identifies its source location", ()
     /Cannot audit syntactically invalid source invalid\.ts:\d+:\d+:/u,
   );
 });
+
+test("web product code and stories both use the kit through the design system", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pirate-storybook-kit-"));
+  const write = (file, text) => {
+    const target = path.join(root, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, text);
+  };
+  try {
+    write("tsconfig.json", JSON.stringify({
+      compilerOptions: {
+        jsx: "preserve", module: "esnext", moduleResolution: "bundler",
+        paths: { "@/*": ["./kit/*"] },
+      },
+      include: ["src"],
+    }));
+    write("kit/button.tsx", "export const Button = () => <button />;");
+    write("src/design-system.ts", 'export { Button } from "@/button";');
+    write("src/client/entry.tsx", 'import "../screen";');
+    write("src/live/entry.tsx", 'import "../screen";');
+    write("src/screen.tsx", 'import "./design-system";');
+    write("src/screen.stories.tsx", 'import "./screen";');
+    assert.deepEqual(checkApp(root).violations, []);
+    write("src/screen.stories.tsx", 'import "./screen"; import "@/button";');
+    assert.match(checkApp(root).violations.join("\n"), /screen.stories.tsx.*design-system/);
+    write("src/screen.stories.tsx", 'import "./screen";');
+    write("src/screen.tsx", 'import "@/button";');
+    assert.match(checkApp(root).violations.join("\n"), /screen.tsx.*design-system/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

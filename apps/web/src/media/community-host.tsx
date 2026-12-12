@@ -5,7 +5,8 @@ import {
 } from "./community-post-composer.tsx";
 import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
 import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
-import { Button, ErrorState } from "../design-system.ts";
+import { Button } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
   acceptsCover,

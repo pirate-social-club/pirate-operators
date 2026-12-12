@@ -15,7 +15,8 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { Button, ErrorState, toast } from "../design-system.ts";
+import { Button, toast } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {

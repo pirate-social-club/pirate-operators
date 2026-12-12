@@ -1,4 +1,4 @@
-import { IconPlay } from "../../design-system.ts";
+import { IconPlay } from "../../../design-system.ts";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { attachPlayback } from "./playback-engine.ts";
 import type { PlaybackGrant } from "./playback-engine.ts";

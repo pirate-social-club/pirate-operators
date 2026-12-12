@@ -2,7 +2,7 @@
 /** @jsxImportSource @solidjs/web */
 import { For, Show } from "solid-js";
 
-import { Type, cn } from "./ui.ts";
+import { Type, cn } from "../design-system.ts";
 
 export type ActivityResultTone = "success" | "primary" | "warning";
 

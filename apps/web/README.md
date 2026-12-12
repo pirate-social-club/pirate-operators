@@ -111,6 +111,26 @@ canonical origin with any leading slashes or backslashes collapsed, so a
 cookie sessions belong to the community service, which this slice does not
 change.
 
+## Components and Storybook
+
+Import kit components and their types from `src/design-system.ts`. It selects
+individual modules to keep unused assets out of initial JavaScript. Import
+app-owned compositions directly from `src/ui` so the kit adapter never imports
+its own consumers.
+
+Run `npm run storybook` for the catalog. Product stories belong under the
+feature's Screens, Flows or Parts group. Shared components and patterns come
+from the vendored kit. Use a real route component in each story and keep
+fixtures in the explicit support list in
+`scripts/storybook/check-production-imports.mjs`. The check traverses the
+fixture imports as well as the story.
+
+Run `npm run check:storybook:imports`, then `npm run build-storybook` and
+`npm run check:storybook:interactions`. The last command checks a focused
+set of browser interactions and axe reports from the built catalog. It accepts
+a custom output directory after `--`. The full catalog audit has its own
+source and browser evidence requirements.
+
 ## Design-system packaging
 
 The UI source is vendored from pirate-web-solid at c7cb8783. The consumer

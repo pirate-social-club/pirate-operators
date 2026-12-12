@@ -21,6 +21,7 @@
     "storybook": "storybook dev -p 6176 --disable-telemetry",
     "build-storybook": "storybook build --disable-telemetry",
     "check:storybook:imports": "node scripts/storybook/check-production-imports.mjs",
+    "check:storybook:interactions": "node scripts/storybook/check-interactions.mjs",
     "test:storybook:imports": "node --test scripts/storybook/check-production-imports.test.mjs",
     "audit:storybook": "node scripts/storybook/audit.mjs",
     "test:storybook:audit": "node --test scripts/storybook/audit-results.test.mjs scripts/storybook/audit-channel.test.mjs",

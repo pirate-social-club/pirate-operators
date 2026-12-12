@@ -6,7 +6,6 @@ import {
   Card,
   CardContent,
   CommunityAvatar,
-  ErrorState,
   IconArrowDown,
   IconArrowLeft,
   IconArrowUp,
@@ -29,6 +28,7 @@ import {
   buttonVariants,
   cn,
 } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,

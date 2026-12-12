@@ -1,0 +1,109 @@
+// Fast release regressions for shared primitives and the private-review fixture.
+// The complete catalog audit and its signed-off review matrix remain separate.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { chromium, expect } from "@playwright/test";
+import { preview } from "vite";
+import { installAuditChannel } from "./audit-channel.mjs";
+
+const root = resolve(process.argv[2] ?? "storybook-static");
+const { entries } = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
+const checks = [
+  ["components-overlays-dialog--default", 1440, "Open dialog"],
+  ["components-overlays-sheet--default", 390, "Open (right)"],
+  ["patterns-overlays-actionmenu--open", 1440, "Song actions"],
+  ["patterns-overlays-actionmenu--open-accessibility", 1440],
+  ["patterns-navigation-sidebar--default", 390],
+  ["components-forms-select--interaction", 1440],
+  ["components-media-scrubber--default", 1440],
+  ["dance-flows-private-review--review-with-sharing-choice", 390],
+];
+for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
+
+async function verifyOverlay(page, name) {
+  const trigger = page.getByRole("button", { name, exact: true });
+  const surface = page.getByRole(name === "Song actions" ? "menu" : "dialog");
+  const element = await trigger.elementHandle();
+  const isInert = () => element.evaluate((el) => Boolean(el.closest("[inert]")));
+  await trigger.click();
+  await expect(surface).toBeVisible();
+  await expect.poll(isInert).toBe(true);
+  await expect.poll(() => surface.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(surface).toHaveCount(0);
+  await expect.poll(isInert).toBe(false);
+  await expect(trigger).toBeFocused();
+
+  // The scrim covers the top-left corner outside this centered dialog.
+  if (name !== "Open dialog") return;
+  await trigger.click();
+  await expect(surface).toBeVisible();
+  await expect(surface.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.mouse.move(4, 4);
+  await page.mouse.click(4, 4);
+  await expect(surface, "outside click").toHaveCount(0);
+  await expect.poll(isInert).toBe(false);
+
+  // Open from another focus target, then unmount the library trigger as a
+  // responsive layout can do. The focus scope must restore the previous stop.
+  await element.evaluate((el) => {
+    const previous = document.createElement("button");
+    previous.textContent = "Previous focus";
+    el.before(previous);
+    previous.focus();
+    el.click();
+  });
+  await expect(surface).toBeVisible();
+  await expect.poll(() => surface.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await element.evaluate((el) => el.remove());
+  await page.keyboard.press("Escape");
+  await expect(surface, "Escape after trigger removal").toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
+}
+
+const server = await preview({
+  configFile: false,
+  build: { outDir: root },
+  preview: { host: "127.0.0.1", port: 0, open: false },
+});
+const failures = [];
+let browser;
+try {
+  const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+  browser = await chromium.launch();
+  for (const [id, width, trigger] of checks) {
+    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+    page.on("pageerror", (error) => failures.push(id + ": " + error.message));
+    await page.addInitScript(installAuditChannel);
+    await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    try {
+      await page.goto(origin + "/iframe.html?viewMode=story&id=" + id);
+      const done = await page.waitForFunction((storyId) => {
+        const { events, phases } = window.__PIRATE_STORY_AUDIT__;
+        const event = events.find((e) => e.storyId === storyId);
+        if (!event) return false;
+        const axe = event.payload?.reporters?.find((report) => report.type === "a11y");
+        return {
+          played: phases.some((step) => step.storyId === storyId && step.phase === "playing"),
+          success: event.name === "storyFinished" && event.payload?.status === "success",
+          accessible: axe?.status === "passed" && Boolean(axe.result?.passes?.length),
+          message: event.payload?.message || axe?.result?.violations?.map((v) => v.id).join(", "),
+        };
+      }, id, { timeout: 20000 });
+      const result = await done.jsonValue();
+      assert(result.played && result.success && result.accessible, JSON.stringify(result));
+      if (trigger) await verifyOverlay(page, trigger);
+      console.log("Passed", id);
+    } catch (error) {
+      failures.push(id + ": " + error.message);
+    } finally {
+      await page.close();
+    }
+  }
+} finally {
+  await browser?.close();
+  await server.close();
+}
+if (failures.length) throw new Error(failures.join("\n"));

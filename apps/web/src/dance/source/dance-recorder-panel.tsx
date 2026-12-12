@@ -9,7 +9,7 @@ import {
   untrack,
 } from "solid-js";
 import type { SnapshotFrom } from "xstate";
-import { Button, MobilePageHeader, Spinner } from "../design-system.ts";
+import { Button, MobilePageHeader, Spinner } from "../../design-system.ts";
 import {
   assertCurrent,
   danceScopeKey,

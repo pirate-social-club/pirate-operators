@@ -17,7 +17,7 @@ import {
   IconButton,
   IconCaretRight,
   Type,
-} from "../design-system.ts";
+} from "../../design-system.ts";
 import { privateAccessLost } from "../client.ts";
 import type { AnyDanceReview } from "../capture.ts";
 import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";

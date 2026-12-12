@@ -70,6 +70,7 @@ export {
   IconPlay,
   IconPlaylist,
   IconPlus,
+  IconShareNetwork,
   IconStop,
   IconTrash,
   IconUploadSimple,
@@ -81,6 +82,7 @@ export {
 export { MediaControlButton } from "@/components/media/media-control-button/media-control-button";
 export { Scrubber } from "@/components/media/scrubber/scrubber";
 export {
+  type Web3IconProps,
   NetworkBase,
   NetworkBitcoin,
   NetworkEthereum,
@@ -121,6 +123,12 @@ export {
 export { Toaster, toast } from "@/components/overlays/toast/toast";
 
 export { ActionFooterShell } from "@/patterns/layout/action-footer-shell/action-footer-shell";
+export { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
+export { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
+export {
+  VerticalFeed,
+  type VerticalFeedPlaceholderContext,
+} from "@/patterns/engagement/vertical-feed/vertical-feed";
 export { AppHeader } from "@/patterns/navigation/app-header/app-header";
 export { CommunityAvatar } from "@/patterns/engagement/community-avatar/community-avatar";
 export {
@@ -136,8 +144,3 @@ export { MobilePageHeader } from "@/patterns/navigation/mobile-page-header/mobil
 
 export { cn } from "@/lib/cn";
 export { createMediaQuery } from "@/lib/media-query";
-export { ErrorState, StatusGlyph } from "./ui/error-state.tsx";
-export { ActivityStatusShell } from "./ui/activity-status-shell.tsx";
-export { ActivityFooter } from "./ui/activity-footer.tsx";
-export { ActivityProgressHeader } from "./ui/activity-progress-header.tsx";
-export { LearningActivityFrame } from "./ui/learning-activity-frame.tsx";
