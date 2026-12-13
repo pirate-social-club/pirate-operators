@@ -627,12 +627,32 @@ export async function communityLiveApi(
     insist(captureId && typeof body.revision === "number" && Number.isSafeInteger(body.revision), "invalid_request", 400);
     insist(capture && broadcastOwnerAuthority?.admissionState === "live" && !captureExpired(capture, Date.now()),
       "live_capture_expired", 409);
-    if (capture.id === captureId && capture.continuation?.revision === body.revision && !capture.failedAtMs)
-      return reply({ broadcast: hostView(stored) });
+    const sameResume = (current: HostCapture) => current.id === captureId &&
+      current.continuation?.revision === body.revision && current.failedAtMs === undefined;
+    if (sameResume(capture)) return reply({ broadcast: hostView(stored) });
     const transport = broadcastTransport(stored, configuredTransport);
     insist(transport?.resume && capture.id !== captureId && broadcastOwnerAuthority.revision === body.revision &&
       Date.now() >= interruptionAt(capture), "live_capture_changed", 409);
-    await transport.resume(stored, body.revision, captureId);
+    try {
+      await transport.resume(stored, body.revision, captureId);
+    } catch (error) {
+      if (!(error instanceof CommunityError) || error.status !== 409) throw error;
+      // A competing Resume or grace recovery can win during playlist verification
+      // as well as at the final conditional write. Read the winner and its clock together.
+      const row = await env.DB.prepare(
+        `SELECT admission_state,broadcast_json,revision,CAST(unixepoch('subsec') * 1000 AS INTEGER) AS now_ms
+         FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+      ).bind(context.communityId, id).first<Record<string, unknown>>();
+      const current = authorityFromRow(row);
+      const latest = current?.broadcast.hostCapture;
+      if (!row || !current || !latest) throw error;
+      insist(latest.id === capture.id || latest.id === captureId, "live_capture_changed", 409);
+      insist(current.broadcast.endReason !== "grace_expired" &&
+        !captureExpired(latest, Math.max(Date.now(), Number(row.now_ms))), "live_capture_expired", 409);
+      if (current.admissionState === "live" && sameResume(latest))
+        return reply({ broadcast: hostView(current.broadcast) });
+      throw error;
+    }
     return reply({ broadcast: { ...hostView(stored), interrupted: false } });
   }
   if (!read && capture) insist(capture.id === captureId, "live_capture_changed", 409);
@@ -642,6 +662,7 @@ export async function communityLiveApi(
     const body = object(await jsonBody(request));
     exact(body, ["failed"]);
     insist(typeof body.failed === "boolean", "invalid_request", 400);
+    insist(stored.endReason !== "grace_expired", "live_capture_expired", 409);
     insist(stored.state === "live", "live_broadcast_ended", 409);
     insist(capture && broadcastOwnerAuthority, "live_capture_changed", 409);
     const at = Date.now();
@@ -661,14 +682,15 @@ export async function communityLiveApi(
     ).bind(at, at, context.communityId, id, capture.id,
       at - LIVE_SILENCE_MS - LIVE_GRACE_MS, ...(body.failed ? [] : [at])).run();
     if (result.meta.changes !== 1) {
-      // A clock rollback or reordered request is harmless only while the
-      // same healthy capture still owns the broadcast.
+      // A repeat failure must preserve the original deadline. A stale
+      // healthy pulse is harmless only if the capture is still healthy.
       const current = await broadcastAuthority(env.DB, context.communityId, id);
       const latest = current?.broadcast.hostCapture;
       insist(current && latest?.id === capture.id, "live_capture_changed", 409);
+      insist(current.broadcast.endReason !== "grace_expired", "live_capture_expired", 409);
       insist(current.admissionState === "preparing" || current.admissionState === "live", "live_broadcast_ended", 409);
-      insist(!captureExpired(latest, at), "live_capture_expired", 409);
-      insist(!body.failed && latest.failedAtMs === undefined && latest.lastAtMs >= at,
+      insist(!captureExpired(latest, Date.now()), "live_capture_expired", 409);
+      insist(body.failed ? latest.failedAtMs !== undefined : latest.failedAtMs === undefined && latest.lastAtMs >= at,
         "live_capture_changed", 409);
     }
     return reply({ received: true });

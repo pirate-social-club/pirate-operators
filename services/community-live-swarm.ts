@@ -1092,11 +1092,15 @@ export function createSwarmLiveTransport(
     };
     // Check both allocation and insertion. A delayed version write can insert
     // an already allocated sequence without changing the sequence counter.
+    // Recheck grace at execution time, even if the service clock is behind.
+    const dbNow = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
     const changed = await db.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture',json(?)),
          updated_at_ms=?,revision=revision+1
        WHERE community_id=? AND broadcast_id=? AND admission_state='live' AND revision=?
          AND json_extract(broadcast_json,'$.hostCapture.id')=?
+         AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') + ${LIVE_SILENCE_MS + LIVE_GRACE_MS} > ${dbNow}
+         AND COALESCE(json_extract(broadcast_json,'$.hostCapture.failedAtMs'), ${dbNow}) + ${LIVE_GRACE_MS} > ${dbNow}
          AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=?
            AND p.next_sequence=? AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)
          AND (SELECT COUNT(*) FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=?)=?`,

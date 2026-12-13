@@ -2782,13 +2782,18 @@ for (const failed of [false, true]) {
       assert.equal(after!.revision, before!.revision + Number(failed));
       assert.equal(after!.updated_at_ms, last);
       if (failed) {
+        now += 1_000;
+        const duplicate = await pulse(true);
+        assert.equal(duplicate?.status, 200);
+        assert.deepEqual(await duplicate!.json(), { received: true });
+        assert.deepEqual(await row(), after);
         assert.equal((await pulse(false))?.status, 409);
       } else {
         now = last;
         assert.equal((await pulse(false))?.status, 200);
         assert.deepEqual(await row(), before);
       }
-      now = failed ? now + 30_000 : last + 40_000;
+      now = failed ? capture.failedAtMs + 30_000 : last + 40_000;
       for (const suffix of ["/heartbeat", "/end"]) {
         const expired = await h.call(host + suffix, "POST", suffix === "/end" ? "{}" : '{"failed":false}', headers);
         assert.equal(expired?.status, 409);
@@ -2831,41 +2836,113 @@ test("Live failed pulse uses the latest committed heartbeat to bound interruptio
   }
 });
 
+function pauseLivePlaylist() {
+  const pause = {
+    next: undefined as (() => Promise<void>) | undefined,
+    async afterStorage(operation: "get" | "put", key: string) {
+      if (operation !== "get" || !key.endsWith("/live.m3u8") || !pause.next) return;
+      const compete = pause.next;
+      pause.next = undefined;
+      await compete();
+    },
+  };
+  return pause;
+}
+
+async function interruptedLive(h: Awaited<ReturnType<typeof swarmServiceHarness>>) {
+  const setup = await h.createSetup("fixture-end-resume");
+  const old = crypto.randomUUID(), fresh = crypto.randomUUID();
+  const headers = (id: string) => ({ ...h.ownerHeaders, "x-live-capture": id, "content-type": "application/json" });
+  const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers(old));
+  const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
+  const host = "/api/live/broadcast/" + b.id;
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
+  const publish = async (id: string, content: string) => {
+    for (const [file, bytes] of [["init.m4s", "init"], ["segment-1.m4s", content], ["live.m3u8", playlist]]) {
+      const response = await h.call(host + "/file/" + file, "PUT", bytes, {
+        ...headers(id), "content-type": "application/octet-stream", "content-length": String(bytes.length),
+      });
+      assert.equal(response?.status, 201);
+    }
+  };
+  await publish(old, "first");
+  await waitFor(async () => (await h.call("/api/public/live/" + b.postId))?.status === 200, "not admitted");
+  const db = h.community.db;
+  await waitFor(async () => !!await db.prepare(
+    "SELECT 1 FROM live_swarm_publications WHERE broadcast_id=? AND lease_owner IS NULL",
+  ).bind(b.id).first(), "publisher did not settle");
+  assert.equal((await h.call(host + "/heartbeat", "POST", '{"failed":true}', headers(old)))?.status, 200);
+  const active = await h.call("/api/live/active", "GET", undefined, headers(fresh));
+  const { active: { revision } } = await active!.json() as { active: { revision: number } };
+  const expire = () => db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.failedAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 31_000, b.id).run();
+  const recover = async () => {
+    await expire();
+    const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
+    try { await recovery.recover(); } finally { recovery.close(); }
+  };
+  return { host, old, fresh, headers, publish, db, b, revision, expire, recover };
+}
+
+for (const race of ["duplicate", "competitor", "grace recovery", "database expiry"] as const) {
+  test(`Live Resume race with ${race} preserves the winning authority`, { timeout: 35_000 }, async (t) => {
+    const fixture = await startSwarmFixture();
+    const pause = pauseLivePlaylist();
+    const h = await swarmServiceHarness(fixture, pause.afterStorage);
+    try {
+      const { host, old, fresh, headers, db, b, revision, expire, recover } = await interruptedLive(h);
+      const resume = (id: string) => h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(id));
+      const authority = () => db.prepare(
+        "SELECT broadcast_json,revision,admission_state FROM live_broadcasts WHERE broadcast_id=?",
+      ).bind(b.id).first<{ broadcast_json: string; revision: number; admission_state: string }>();
+      const winner = race === "competitor" ? crypto.randomUUID() : fresh;
+      if (race === "database expiry") {
+        // The service clock still sees grace. The database is already past the deadline.
+        const behind = Date.now() - 2_000;
+        await expire();
+        t.mock.method(Date, "now", () => behind);
+      } else if (race === "grace recovery") {
+        pause.next = recover;
+      } else {
+        pause.next = async () => { assert.equal((await resume(winner))?.status, 200); };
+      }
+      const result = await resume(fresh);
+      assert.equal(pause.next, undefined);
+      const row = await authority();
+      const saved = JSON.parse(row!.broadcast_json);
+      if (race === "duplicate" || race === "competitor") {
+        assert.equal(row!.revision, revision + 1);
+        assert.equal(saved.hostCapture.id, winner);
+        assert.equal(saved.hostCapture.continuation.revision, revision);
+        if (race === "duplicate") {
+          assert.equal(result?.status, 200);
+          assert.deepEqual(await result!.json(), await (await resume(fresh))!.json());
+        } else {
+          assert.equal(result?.status, 409);
+          assert.deepEqual(await result!.json(), { error: "live_capture_changed" });
+        }
+      } else {
+        assert.equal(result?.status, 409);
+        assert.deepEqual(await result!.json(), { error: "live_capture_expired" });
+        assert.equal(saved.hostCapture.id, old);
+        assert.equal(row!.admission_state, race === "grace recovery" ? "ended" : "live");
+      }
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
 for (const winner of ["Resume", "grace expiry", "replacement failure"] as const) {
   test(`End racing ${winner} respects the winning capture`, { timeout: 25_000 }, async () => {
     const fixture = await startSwarmFixture();
-    let duringRead: (() => Promise<void>) | undefined;
-    const h = await swarmServiceHarness(fixture, async (operation, key) => {
-      if (operation !== "get" || !key.endsWith("/live.m3u8") || !duringRead) return;
-      const compete = duringRead;
-      duringRead = undefined;
-      await compete();
-    });
+    const pause = pauseLivePlaylist();
+    const h = await swarmServiceHarness(fixture, pause.afterStorage);
     try {
-      const setup = await h.createSetup("fixture-end-resume");
-      const old = crypto.randomUUID(), fresh = crypto.randomUUID();
-      const headers = (id: string) => ({ ...h.ownerHeaders, "x-live-capture": id, "content-type": "application/json" });
-      const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers(old));
-      const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
-      const host = "/api/live/broadcast/" + b.id;
-      const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
-      const publish = async (id: string, content: string) => {
-        for (const [file, bytes] of [["init.m4s", "init"], ["segment-1.m4s", content], ["live.m3u8", playlist]]) {
-          const response = await h.call(host + "/file/" + file, "PUT", bytes, {
-            ...headers(id), "content-type": "application/octet-stream", "content-length": String(bytes.length),
-          });
-          assert.equal(response?.status, 201);
-        }
-      };
-      await publish(old, "first");
-      await waitFor(async () => (await h.call("/api/public/live/" + b.postId))?.status === 200, "not admitted");
-      const db = h.community.db;
-      await waitFor(async () => !!await db.prepare(
-        "SELECT 1 FROM live_swarm_publications WHERE broadcast_id=? AND lease_owner IS NULL",
-      ).bind(b.id).first(), "publisher did not settle");
-      assert.equal((await h.call(host + "/heartbeat", "POST", '{"failed":true}', headers(old)))?.status, 200);
-      const active = await h.call("/api/live/active", "GET", undefined, headers(fresh));
-      const { active: { revision } } = await active!.json() as { active: { revision: number } };
+      const { host, old, fresh, headers, publish, db, b, revision, recover } = await interruptedLive(h);
       const resume = async () => {
         const resumed = await h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(fresh));
         assert.equal(resumed?.status, 200);
@@ -2882,17 +2959,12 @@ for (const winner of ["Resume", "grace expiry", "replacement failure"] as const)
           ).bind(b.id).first(), "replacement playlist did not fail");
         });
       } else if (winner === "Resume") {
-        duringRead = resume;
+        pause.next = resume;
       } else {
-        duringRead = async () => {
-          await db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.failedAtMs',?) WHERE broadcast_id=?")
-            .bind(Date.now() - 31_000, b.id).run();
-          const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
-          try { await recovery.recover(); } finally { recovery.close(); }
-        };
+        pause.next = recover;
       }
       const ended = await h.call(host + "/end", "POST", body, headers(old));
-      assert.equal(duringRead, undefined);
+      assert.equal(pause.next, undefined);
       if (winner === "grace expiry") {
         assert.equal(ended?.status, 200);
         const { broadcast } = await ended!.json() as { broadcast: { state: string; endReason: string } };
@@ -2901,6 +2973,9 @@ for (const winner of ["Resume", "grace expiry", "replacement failure"] as const)
         const retry = await h.call(host + "/end", "POST", "{}", headers(old));
         assert.equal(retry?.status, 200);
         assert.deepEqual(await retry!.json(), { broadcast });
+        const expired = await h.call(host + "/heartbeat", "POST", '{"failed":true}', headers(old));
+        assert.equal(expired?.status, 409);
+        assert.deepEqual(await expired!.json(), { error: "live_capture_expired" });
       } else {
         assert.equal(ended?.status, 409);
         assert.deepEqual(await ended!.json(), { error: "live_capture_changed" });
@@ -2995,7 +3070,9 @@ test("a reported Live capture failure interrupts immediately and a stale heartbe
     const read = await harness.call(path, "GET", undefined, headers);
     assert.equal((await read!.json() as { broadcast: { interrupted: boolean } }).broadcast.interrupted, true);
     assert.equal((await harness.call(path + "/end", "POST", "{}", headers))?.status, 200);
-    assert.equal((await beat(true))?.status, 409);
+    const ended = await beat(true);
+    assert.equal(ended?.status, 409);
+    assert.deepEqual(await ended!.json(), { error: "live_broadcast_ended" });
     assert.equal((await beat(false))?.status, 409);
     await harness.startBroadcast("fixture-live-after-failure");
   } finally {
