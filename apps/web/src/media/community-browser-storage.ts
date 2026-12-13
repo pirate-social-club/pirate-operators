@@ -25,6 +25,7 @@ export function browserStoragePlatform(): BrowserStoragePlatform {
     );
   return { indexedDB: globalThis.indexedDB, locks: globalThis.navigator.locks };
 }
+class UnsupportedFileWrite extends Error {}
 const DATABASE = "pirate-community-composer-v1";
 interface Cell<T> {
   revision: number;
@@ -129,27 +130,46 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           }),
           store = tx.objectStore("records"),
           request = store.get(key);
-        let conflict = false;
+        let conflict = false,
+          fileWriteFailed = false;
         request.onsuccess = () => {
           if ((request.result?.revision ?? 0) !== expected) {
             conflict = true;
             tx.abort();
             return;
           }
-          store.put({ revision: next, value } satisfies Cell<T>, key);
+          try {
+            const put = store.put(
+              { revision: next, value } satisfies Cell<T>,
+              key,
+            );
+            put.onerror = () => {
+              fileWriteFailed =
+                options.kind === "media" &&
+                value !== null &&
+                "file" in value &&
+                value.file instanceof File &&
+                put.error?.name === "UnknownError";
+              // Let IndexedDB abort the transaction before trying bytes.
+            };
+          } catch {
+            tx.abort();
+          }
         };
         tx.oncomplete = () => {
           revision = next;
           resolve();
         };
-        tx.onabort = tx.onerror = () =>
+        tx.onabort = () => {
+          const message = "Release could not be saved.";
           reject(
-            new Error(
-              conflict
-                ? "Saved release changed in another context."
-                : "Release could not be saved.",
-            ),
+            conflict
+              ? new Error("Saved release changed in another context.")
+              : fileWriteFailed
+                ? new UnsupportedFileWrite(message)
+                : new Error(message),
           );
+        };
       });
     } finally {
       db.close();
@@ -180,22 +200,94 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
     remove: () => write(null),
   };
 }
+// Some ephemeral WebKit stores reject File values with UnknownError but
+// support ArrayBuffer. Keep the same scoped record and revision in both cases.
+// Match the upload limit before materializing a copy of the video.
+const boundedVideoSize = (bytes: number) =>
+  Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 32 * 1024 * 1024;
+
+type StoredVideo = {
+  encoding: "bytes/1";
+  bytes: ArrayBuffer;
+  name: string;
+  type: string;
+  lastModified: number;
+};
+type StoredAttempt = Omit<MediaAttempt, "file"> & { file: File | StoredVideo };
+
 export function createBrowserMediaStorage(
   options: Omit<
     Parameters<typeof createScopedBrowserStorage<MediaAttempt>>[0],
     "kind" | "validate"
   >,
 ): MediaAttemptStorage {
-  return createScopedBrowserStorage<MediaAttempt>({
+  let useBytes = false;
+  const store = createScopedBrowserStorage<StoredAttempt>({
     ...options,
     kind: "media",
     validate: (value) => {
+      const file = value.file;
+      const valid =
+        file instanceof File
+          ? file.size === value.intent.bytes
+          : file?.encoding === "bytes/1" &&
+            file.bytes instanceof ArrayBuffer &&
+            file.bytes.byteLength === value.intent.bytes &&
+            typeof file.name === "string" &&
+            typeof file.type === "string" &&
+            Number.isSafeInteger(file.lastModified);
       if (
         value.version !== "pirate.media-attempt/1" ||
-        !(value.file instanceof File) ||
-        value.file.size !== value.intent.bytes
+        !boundedVideoSize(value.intent.bytes) ||
+        !valid
       )
         throw new Error("Saved video File or version is unavailable.");
     },
   });
+  return {
+    exclusive: store.exclusive,
+    remove: store.remove,
+    async load() {
+      const value = await store.load();
+      if (!value) return null;
+      const file = value.file;
+      if (file instanceof File) return { ...value, file };
+      useBytes = true;
+      return {
+        ...value,
+        file: new File([file.bytes], file.name, {
+          type: file.type,
+          lastModified: file.lastModified,
+        }),
+      };
+    },
+    async save(value) {
+      if (
+        !boundedVideoSize(value.intent.bytes) ||
+        !(value.file instanceof File) ||
+        value.file.size !== value.intent.bytes
+      )
+        throw new Error("Saved video File or version is unavailable.");
+      if (!useBytes) {
+        try {
+          await store.save(value);
+          return;
+        } catch (error) {
+          if (!(error instanceof UnsupportedFileWrite)) throw error;
+        }
+      }
+      const { file } = value;
+      await store.save({
+        ...value,
+        file: {
+          encoding: "bytes/1",
+          bytes: await file.arrayBuffer(),
+          name: file.name,
+          type: file.type,
+          lastModified: file.lastModified,
+        },
+      });
+      useBytes = true;
+    },
+  };
 }
