@@ -220,6 +220,7 @@ import {
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
 import { rewardProfile } from "../packages/rewards/validation.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import {
@@ -1235,49 +1236,9 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
-      if (web2 && profile.mode === "simulated") {
-        insist(
-          env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
-          "web2_simulated_rewards_megapot_rpc_refused",
-          503,
-        );
-      }
-      const web2LiveMegapotRpcUrl =
-        web2 && profile.mode === "live-testnet"
-          ? (() => {
-              insist(
-                profile.rehearsal === undefined &&
-                  profile.rehearsalHistory === undefined,
-                "web2_live_rewards_rehearsal_refused",
-                503,
-              );
-              insist(
-                env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
-                  env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
-                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
-                "web2_live_rewards_simulated_input_refused",
-                503,
-              );
-              insist(
-                env.REWARDS_RESULT_SOURCE_JSON === undefined,
-                "web2_live_rewards_result_source_refused",
-                503,
-              );
-              assertPublicHttpsRewardsUrl(
-                profile.rpcUrl,
-                "web2_live_rewards_rpc_invalid",
-                503,
-              );
-              const rpcUrl =
-                env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
-              assertPublicHttpsRewardsUrl(
-                rpcUrl,
-                "web2_live_rewards_megapot_rpc_invalid",
-                503,
-              );
-              return rpcUrl;
-            })()
-          : undefined;
+      const web2LiveMegapotRpcUrl = web2
+        ? validateWeb2RewardsPolicy(env, profile)
+        : undefined;
       const web2RewardsMode =
         web2 &&
         (profile.mode === "simulated" || profile.mode === "live-testnet");
@@ -2664,6 +2625,73 @@ async function alignWeb2Karaoke(
     );
   }
 }
+/** Shared Web2 rewards policy validation enforced by both request and scheduled paths. */
+function validateWeb2RewardsPolicy(
+  env: CommunityEnv,
+  profile: RewardsProfile,
+): string | undefined {
+  if (profile.mode === "simulated") {
+    insist(
+      env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
+      "web2_simulated_rewards_megapot_rpc_refused",
+      503,
+    );
+    return undefined;
+  }
+  if (profile.mode === "live-testnet") {
+    insist(
+      profile.rehearsal === undefined &&
+        profile.rehearsalHistory === undefined,
+      "web2_live_rewards_rehearsal_refused",
+      503,
+    );
+    insist(
+      env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
+        env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
+        env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
+      "web2_live_rewards_simulated_input_refused",
+      503,
+    );
+    insist(
+      env.REWARDS_RESULT_SOURCE_JSON === undefined,
+      "web2_live_rewards_result_source_refused",
+      503,
+    );
+    assertPublicHttpsRewardsUrl(
+      profile.rpcUrl,
+      "web2_live_rewards_rpc_invalid",
+      503,
+    );
+    const rpcUrl =
+      env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
+    assertPublicHttpsRewardsUrl(
+      rpcUrl,
+      "web2_live_rewards_megapot_rpc_invalid",
+      503,
+    );
+    return rpcUrl;
+  }
+  return undefined;
+}
+/** Read-only reward claim expiry, payment reconciliation, and treasury audit
+ * for an eligible Web2 community with Rewards enabled by policy. Never
+ * submits or retries a payment. */
+async function maintainWeb2Rewards(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+) {
+  const privatePractice = communityPrivatePractice(env, deployment);
+  if (!privatePractice?.activities.rewards) return;
+  const profile = requirePrivateRewards(env, privatePractice);
+  validateWeb2RewardsPolicy(env, profile);
+  await reconcileRewardPayments(
+    env.DB,
+    profile,
+    ports.rewards?.chain,
+    ports.now,
+  );
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -2690,6 +2718,15 @@ export async function communityScheduled(
       })(),
     ]);
     const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
+    // Read-only payment reconciliation, claim expiry, and treasury audit run
+    // last so a slow or failing reward RPC cannot hold media, job recovery,
+    // Study retention, or Study/Karaoke maintenance. Failures remain isolated
+    // and visible to the scheduler. It never submits or retries a payment.
+    try {
+      await maintainWeb2Rewards(env, deployment, ports);
+    } catch (error) {
+      errors.push(error);
+    }
     if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
     if (errors.length) throw errors[0];
     return;
