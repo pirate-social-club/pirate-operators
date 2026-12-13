@@ -1310,3 +1310,66 @@ for (const policy of ["same-origin", "strict-origin"]) {
     ).toHaveCount(0);
   });
 }
+
+for (const width of [390, 1280]) {
+  test(`Close live setup asks before ending at width ${width}`, async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.setViewportSize({ width, height: 844 });
+    const liveStore = createLiveFixtureStore();
+    await serve(page, true, false, true, "strict-origin", { membership: false, joined: false, liveStore });
+    let ends = 0;
+    page.on("request", request => {
+      if (request.method() === "POST" && /^\/api\/live\/broadcast\/[^/]+\/end$/.test(new URL(request.url()).pathname)) ends++;
+    });
+    await page.goto(origin + "/#/join");
+    await page.getByRole("button", { name: "Post", exact: true }).click();
+    await page.getByRole("button", { name: "Live", exact: true }).click();
+    const close = page.getByRole("button", { name: "Close live setup" });
+    await expect(close).toBeEnabled();
+    await page.getByLabel("Live title").fill("Community session");
+    const preview = page.locator("[data-live-broadcast] video");
+    await expect.poll(() => preview.evaluate((v: HTMLVideoElement) =>
+      (v.srcObject as MediaStream | null)?.getTracks().filter(track => track.readyState === "live").length,
+    )).toBe(2);
+    if (width === 390) {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      await page.route(origin + "/api/live/setup/*/go-live", async route => {
+        await gate;
+        await route.fallback();
+      });
+      const starting = page.waitForRequest(request => request.url().endsWith("/go-live"));
+      await page.getByRole("button", { name: "Go live", exact: true }).click();
+      await starting;
+      try {
+        await expect(close).toBeDisabled();
+      } finally {
+        release();
+      }
+    } else {
+      await page.getByRole("button", { name: "Go live", exact: true }).click();
+    }
+    const broadcasting = page.locator("[data-live-broadcasting]");
+    await expect(broadcasting).toBeVisible({ timeout: 15_000 });
+    const broadcast = [...liveStore.broadcasts.values()][0]!;
+    await close.click();
+    const dialog = page.getByRole("dialog", { name: "End live?" });
+    await expect(dialog).toBeVisible();
+    const keep = dialog.getByRole("button", { name: "Keep going" });
+    await expect(keep).toBeInViewport();
+    if (width === 390) await keep.click();
+    else await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(broadcasting).toBeVisible();
+    const files = broadcast.files.size;
+    await expect.poll(() => broadcast.files.size, { timeout: 15_000 }).toBeGreaterThan(files);
+    expect(broadcast.state).toBe("live");
+    expect(ends).toBe(0);
+    await close.click();
+    await dialog.getByRole("button", { name: "End live", exact: true }).click();
+    await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
+    expect(ends).toBe(1);
+    expect(broadcast.state).toBe("ended");
+    expect(broadcast.files.get("live.m3u8")?.toString()).toContain("#EXT-X-ENDLIST");
+  });
+}

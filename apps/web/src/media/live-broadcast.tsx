@@ -7,6 +7,11 @@ import {
   IconPlus,
   IconX,
   Input,
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalHeader,
+  ModalTitle,
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
@@ -60,6 +65,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
+  const [confirmEnd, setConfirmEnd] = createSignal(false);
+  let closeTrigger: HTMLButtonElement | undefined;
   const [busy, setBusy] = createSignal(false);
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -102,9 +109,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     return "preview" as const;
   };
   const postHref = (current: LiveBroadcastView) => current.postPath;
-  const close = () => {
+  const close = (trigger: HTMLButtonElement) => {
+    if (busy()) return;
     if (broadcast()?.state === "live") {
-      void endLive();
+      closeTrigger = trigger;
+      setConfirmEnd(true);
       return;
     }
     props.onClose();
@@ -196,7 +205,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Close live setup"
       class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
-      onClick={close}
+      disabled={busy()}
+      onClick={(event) => close(event.currentTarget)}
       type="button"
       variant="ghost"
     >
@@ -395,8 +405,39 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
 
   return (
-    <Show when={phone()} fallback={desktopSurface()}>
-      {mobileSurface()}
-    </Show>
+    <>
+      <Show when={phone()} fallback={desktopSurface()}>
+        {mobileSurface()}
+      </Show>
+      <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
+        <ModalContent
+          aria-label="End live?"
+          hideCloseButton
+          class="grid gap-5 rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+          onCloseAutoFocus={(event) => {
+            if (closeTrigger?.isConnected && !closeTrigger.disabled) {
+              event.preventDefault();
+              closeTrigger.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <ModalHeader>
+            <ModalTitle>End live?</ModalTitle>
+            <ModalDescription>This will stop broadcasting to everyone watching.</ModalDescription>
+          </ModalHeader>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <Button type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
+              Keep going
+            </Button>
+            <Button type="button" disabled={busy()} onClick={() => {
+              setConfirmEnd(false);
+              void endLive();
+            }}>
+              End live
+            </Button>
+          </div>
+        </ModalContent>
+      </Modal>
+    </>
   );
 }
