@@ -103,6 +103,7 @@ export async function pairedNamedOrigin(
   return {
     ingress,
     origin,
+    scope,
     forInstallation(id: string) {
       assert.equal(id, hostInstallationId);
       return { ...ports, expectedOrigin: origin };
