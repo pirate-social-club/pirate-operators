@@ -16,7 +16,18 @@ export interface OwnerProfile {
   profile: PublicProfile;
   capabilities: { metadata: true; publicMedia: boolean; handles: false };
 }
+/** Straight RGBA8 from canvas ImageData, in row order, standard padded base64.
+ * Avatar up to 512 × 512, cover up to 1440 × 720. Both fit one 7 MiB PUT.
+ * Set the uploaded slot's ref to null. Without an upload, null removes and
+ * the current ref retains. Each upload requires explicit publication consent. */
+export interface ProfileImageUpload {
+  publicConsent: true;
+  width: number;
+  height: number;
+  rgbaBase64: string;
+}
 export interface ProfileMutation {
+  uploads?: { avatar?: ProfileImageUpload; cover?: ProfileImageUpload };
   mutationId: string;
   expectedRevision: number;
   displayName: string | null;

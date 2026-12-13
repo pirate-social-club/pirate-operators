@@ -1627,7 +1627,7 @@ async function communityFetchBusiness(
         };
       },
       now: ports.now,
-      // No publicMediaExists default: no admitted public profile-media service.
+      media: env.MEDIA,
     });
     if (profileResponse) {
       for (const [name, value] of security)

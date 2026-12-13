@@ -26,6 +26,7 @@ import {
 const origin = "https://community.example";
 const communityId = "0x" + "2".repeat(64);
 const authorId = "0x" + "1".repeat(64);
+const savedAvatar = `/api/public/authors/${authorId}/media/avatar/${"a".repeat(64)}.png`;
 const postId = "0x" + "9".repeat(64);
 
 const flush = () => new Promise<void>((done) => setImmediate(done));
@@ -67,11 +68,11 @@ function createProfileServer(initial: Partial<PublicProfile> = {}) {
         failNextPutStatus = null;
         return Response.json({ error: "fixture_put_failed" }, { status });
       }
-      const parsed = await profileMutation(
+      const { fields: parsed, images } = profileMutation(
         JSON.parse(String(init.body)),
         origin,
-        async () => true,
       );
+      assert.deepEqual(images, {});
       writes.push(parsed);
       const existing = receipts.get(parsed.mutationId);
       if (existing) return Response.json(existing);
@@ -166,7 +167,7 @@ function projectOwnerPost(authors: PublicProfile[]) {
 test("consumed .pirate claim writes empty profile displayName once, preserves bio/media, and shows handle on feed card", async () => {
   const server = createProfileServer({
     bio: "Owner bio",
-    avatarRef: "/api/public/avatar.png",
+    avatarRef: savedAvatar,
   });
   const client = createProfileClient(communityId, server.fetcher);
   const identity: ProfileIdentity = {
@@ -231,7 +232,7 @@ test("consumed .pirate claim writes empty profile displayName once, preserves bi
     assert.equal(server.writes.length, 1);
     assert.equal(server.writes[0]?.displayName, "quiet-harbor-4821.pirate");
     assert.equal(server.writes[0]?.bio, "Owner bio");
-    assert.equal(server.writes[0]?.avatarRef, "/api/public/avatar.png");
+    assert.equal(server.writes[0]?.avatarRef, savedAvatar);
     assert.equal(server.writes[0]?.expectedRevision, 0);
 
     // After sync, /api/public/authors returns the handle and feed card renders it.
