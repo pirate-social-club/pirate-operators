@@ -17,12 +17,12 @@ import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-pr
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
-import { ownHostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
+import { ownHostedOriginPorts, requireHostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import type { Web2SetupInputs } from "../../apps/community-wizard/server/web2-setup.ts";
-import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { assertIndependentTrustAnchors, canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
@@ -47,7 +47,7 @@ import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
-import type { Web2BootstrapInputs } from "./web2-service.ts";
+import type { Web2BootstrapInputs, SelectWeb2HostedOrigin } from "./web2-service.ts";
 
 type KeyClient = Awaited<ReturnType<typeof createManagedKeyClient>>;
 interface Configuration {
@@ -81,7 +81,6 @@ export interface Web2ProductionProofSeam {
   speechTransport?: SpeechProbeTransport;
   telegramTransport?: typeof fetch;
   dnsResolver?: DnsResolver;
-  hostedOrigin?: Web2SetupInputs["hostedOrigin"];
 }
 
 /** Verified public configuration bytes for this warm host process only;
@@ -116,7 +115,10 @@ function exactKeys(value: Record<string, unknown>, keys: string[]) {
   assert.deepEqual(Object.keys(value).sort(), [...keys].sort(), "production_web2_configuration_keys_changed");
 }
 
-export async function validateProductionWeb2BootstrapConfiguration(raw: unknown) {
+export async function validateProductionWeb2BootstrapConfiguration(
+  raw: unknown,
+  selectHostedOrigin?: SelectWeb2HostedOrigin,
+) {
   assert(
     raw !== null && typeof raw === "object" && !Array.isArray(raw),
     "production_web2_configuration_keys_changed",
@@ -234,22 +236,33 @@ export async function validateProductionWeb2BootstrapConfiguration(raw: unknown)
   }
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
-  return { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled };
+  let hostedOrigin: Web2SetupInputs["hostedOrigin"];
+  if (selectHostedOrigin !== undefined) {
+    hostedOrigin = ownHostedOriginPorts(selectHostedOrigin(cfg.installationId));
+    assert(hostedOrigin, "web2_hosted_origin_required");
+    assert(hostedOrigin.expectedOrigin === bindingPolicy.origin &&
+      publicIngressFrom(bindingPolicy.ingress).origin === bindingPolicy.origin,
+      "web2_binding_origin_changed");
+    const { issuer, verifier } = hostedOrigin;
+    assert(Array.isArray(verifier.kinds) && verifier.kinds.length, "web2_hosted_origin_required");
+    for (const kind of verifier.kinds) {
+      assert(kind === "ens" || kind === "hns", "web2_hosted_origin_required");
+      requireHostedOriginPorts(hostedOrigin, kind);
+    }
+    assertIndependentTrustAnchors(issuer.trust, verifier.trust);
+  }
+  return { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin };
 }
 
 export async function createProductionWeb2BootstrapInputs(
   configurationFile: string,
   proofSeam: Web2ProductionProofSeam = {},
+  selectHostedOrigin?: SelectWeb2HostedOrigin,
 ): Promise<Web2BootstrapInputs> {
-  const named = ownHostedOriginPorts(proofSeam.hostedOrigin);
-  if (proofSeam.hostedOrigin) assert(named && !proofSeam.dnsResolver, "web2_address_mode_conflict");
+  assert(selectHostedOrigin === undefined || !proofSeam.dnsResolver, "web2_address_mode_conflict");
   const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
-  const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled } =
-    await validateProductionWeb2BootstrapConfiguration(raw);
-  if (named) {
-    assert(typeof bindingPolicy.origin === "string" && bindingPolicy.origin, "web2_binding_origin_required");
-    named.expectedOrigin = bindingPolicy.origin;
-  }
+  const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin: named } =
+    await validateProductionWeb2BootstrapConfiguration(raw, selectHostedOrigin);
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined, authentication: Buffer | undefined;
   let key: KeyClient | undefined, closed = false, closing: Promise<void> | undefined;
@@ -851,7 +864,11 @@ export async function createProductionWeb2BootstrapInputs(
   }
 }
 
-export async function createWeb2BootstrapInputs(): Promise<Web2BootstrapInputs> {
-  assert(process.argv[2]?.startsWith("/"), "installed_web2_service_configuration_required");
-  return createProductionWeb2BootstrapInputs(join(dirname(process.argv[2]!), "service-secrets/backend.json"));
+export async function createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs> {
+  return createProductionWeb2BootstrapInputs(backendFile);
+}
+
+export async function createHostedWeb2BootstrapInputs(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs> {
+  assert(typeof select === "function", "web2_hosted_origin_required");
+  return createProductionWeb2BootstrapInputs(backendFile, {}, select);
 }
