@@ -39,12 +39,15 @@ import {
   createWalletClient,
   http,
   keccak256,
+  parseTransaction,
   stringToHex,
   type Abi,
   type Address,
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { openInstalledCommunityStorage } from "../../deploy/linux/community-release-bootstrap.ts";
+import { attachDancePublishing, provisionDanceStorage } from "./linux-web2-dance-publishing.ts";
 import { elevenLabsAccepts } from "./elevenlabs.ts";
 import { buildCompleteLinuxArtifacts } from "../../harness/linux-full-target/build-complete-artifacts.ts";
 import { communityMigrations } from "../../harness/package-migrations.ts";
@@ -74,6 +77,7 @@ import {
   createWeb2RuntimeBinder,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
+  type Web2RuntimeBindingInputs,
 } from "../../deploy/linux/web2-runtime-binding.ts";
 import type { Web2BootstrapRelease } from "../../deploy/linux/installed-release.ts";
 import type { Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
@@ -259,6 +263,8 @@ export interface PackagedDanceCommunity {
   /** Names of the installed release's application bindings, so a proof can show
    * the release bakes no per-member public-video grant. */
   applicationBindingNames: readonly string[];
+  postsContract: Address;
+  pinnedBytes(uri: string): Uint8Array | undefined;
   danceContract: Address;
   dancePolicy: DancePrivatePolicyV2;
   publicationSource: DancePublicationSourceV2;
@@ -356,6 +362,11 @@ async function startLocalAnvil() {
       String(WALKTHROUGH_CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
+      "--block-base-fee-per-gas",
+      "1000000",
+      "--gas-price",
+      "1000000",
+      "--disable-min-priority-fee",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -1023,6 +1034,8 @@ async function renderUploadedMp4WithProductionProcessor(
 async function startLocalExternalFixtures(options: {
   peer: string;
   rpcUpstreamUrl: string;
+  postsContract: Address;
+  mineConfirmation(): Promise<unknown>;
   ipfsDocs: Map<string, Uint8Array>;
   rewardsExternal: SimulatedRewardExternals;
   canonicalSong: {
@@ -1048,15 +1061,26 @@ async function startLocalExternalFixtures(options: {
         const subPath = reqUrl.pathname.slice("/fixture/rpc".length) || "/";
         let forwardBody: Buffer | undefined =
           req.method === "GET" || req.method === "HEAD" ? undefined : body;
+        const postRequestIds = new Set<unknown>();
         if (forwardBody && forwardBody.byteLength > 0) {
           try {
             const parsed = JSON.parse(forwardBody.toString("utf8")) as
               | { method?: string; params?: unknown[] }
               | Array<{ method?: string; params?: unknown[] }>;
             const rewriteOne = async (call: {
+              id?: unknown;
               method?: string;
               params?: unknown[];
             }) => {
+              // Dance verdicts rely on a bounded number of blocks after clock sync.
+              // Only the posts contract needs the extra confirmation.
+              if (
+                call.method === "eth_sendRawTransaction" &&
+                typeof call.params?.[0] === "string" &&
+                parseTransaction(call.params[0] as Hex).to?.toLowerCase() === options.postsContract
+              ) {
+                postRequestIds.add(call.id);
+              }
               if (
                 call.method === "eth_getBlockByNumber" &&
                 Array.isArray(call.params) &&
@@ -1101,6 +1125,16 @@ async function startLocalExternalFixtures(options: {
           },
         );
         const replyBytes = Buffer.from(await upstream.arrayBuffer());
+        if (postRequestIds.size && upstream.ok) {
+          const reply = JSON.parse(replyBytes.toString("utf8"));
+          const accepted = (Array.isArray(reply) ? reply : [reply]).some(
+            (item) =>
+              postRequestIds.has(item.id) &&
+              !item.error &&
+              /^0x[0-9a-f]{64}$/i.test(item.result),
+          );
+          if (accepted) await options.mineConfirmation();
+        }
         res.writeHead(upstream.status, {
           "content-type":
             upstream.headers.get("content-type") ?? "application/json",
@@ -1399,6 +1433,7 @@ async function deployWeb2ContractsOnAnvil(
     args: readonly unknown[],
   ) {
     const hash = await wallet.deployContract({
+      maxPriorityFeePerGas: 1n,
       abi: art.abi,
       bytecode: art.bytecode.object,
       args,
@@ -1429,6 +1464,7 @@ async function deployWeb2ContractsOnAnvil(
 
   const blockNow = (await client.getBlock({ blockTag: "latest" })).timestamp;
   const configRegHash = await adminWallet.writeContract({
+    maxPriorityFeePerGas: 1n,
     address: directory.address,
     abi: dirArt.abi,
     functionName: "configureRegistrar",
@@ -1514,6 +1550,7 @@ async function deployWeb2ContractsOnAnvil(
     1n,
   );
   const regTx = await registrarWallet.sendTransaction({
+    maxPriorityFeePerGas: 1n,
     to: regPlan.profile.directory,
     data: regPlan.data,
     type: "eip1559",
@@ -1522,6 +1559,7 @@ async function deployWeb2ContractsOnAnvil(
   assert.equal(regReceipt.status, "success");
 
   const rev2Tx = await controllerWallet.writeContract({
+    maxPriorityFeePerGas: 1n,
     address: directory.address,
     abi: dirArt.abi,
     functionName: "configureHostedCommunity",
@@ -1599,6 +1637,7 @@ async function deployWeb2ContractsOnAnvil(
     (
       await client.waitForTransactionReceipt({
         hash: await controllerWallet.sendTransaction({
+          maxPriorityFeePerGas: 1n,
           to: dance.address,
           data: cfgOwnerCmd.data,
         }),
@@ -1624,6 +1663,7 @@ async function deployWeb2ContractsOnAnvil(
     (
       await client.waitForTransactionReceipt({
         hash: await controllerWallet.sendTransaction({
+          maxPriorityFeePerGas: 1n,
           to: dance.address,
           data: grantReviewerCmd.data,
         }),
@@ -1762,6 +1802,7 @@ async function deployWeb2ContractsOnAnvil(
     (
       await client.waitForTransactionReceipt({
         hash: await publisherWallet.writeContract({
+          maxPriorityFeePerGas: 1n,
           address: posts.address,
           abi: postsArt.abi,
           functionName: "publishRevision",
@@ -1973,6 +2014,8 @@ export async function startPackagedDanceCommunity(options: {
     const externalFixtures = await startLocalExternalFixtures({
       peer: fixturePeer,
       rpcUpstreamUrl: anvil.rpcUrl,
+      postsContract: chain.deployment.posts.address,
+      mineConfirmation: () => anvil.rpc("evm_mine", []),
       ipfsDocs: chain.ipfsDocs,
       rewardsExternal,
       canonicalSong: {
@@ -2022,6 +2065,14 @@ export async function startPackagedDanceCommunity(options: {
     await writeFile(join(workDir, "speech-keys", "master"), randomBytes(32), {
       mode: 0o600,
     });
+    await writeFile(join(workDir, "speech-keys", "media-master"), randomBytes(32), {
+      mode: 0o600,
+    });
+    await writeFile(
+      join(workDir, "speech-keys", "publisher-raw"),
+      Buffer.from(publisherKey.slice(2), "hex"),
+      { mode: 0o600 },
+    );
     const speechAuthKey = randomBytes(32);
     const keyAgent = await startManagedKeyAgent({
       socket: join(workDir, "speech-agent", "key.sock"),
@@ -2034,6 +2085,18 @@ export async function startPackagedDanceCommunity(options: {
           ref: "speech-master-key",
           generation: 1,
           path: join(workDir, "speech-keys", "master"),
+          bytes: 32,
+        },
+        {
+          ref: "community-media",
+          generation: 1,
+          path: join(workDir, "speech-keys", "media-master"),
+          bytes: 32,
+        },
+        {
+          ref: "community-publisher",
+          generation: 1,
+          path: join(workDir, "speech-keys", "publisher-raw"),
           bytes: 32,
         },
       ],
@@ -2081,6 +2144,10 @@ export async function startPackagedDanceCommunity(options: {
     } finally {
       speechVault.dispose();
     }
+
+    const { storageInputs, pinnedBytes } = await provisionDanceStorage(
+      wizardStateDir, lease, keyClient, chain.ipfsDocs,
+    );
 
     const nativeSandbox = join(workDir, "n");
     const runParent =
@@ -2426,7 +2493,12 @@ if (cmd[0] === "info") {
           readiness: join(stateBase, "readiness"),
         },
         socket: join(privateRuntimeDirectory, "control.sock"),
-        applicationBindings: [],
+        applicationBindings: [
+          {
+            name: "RECOGNITION_PROFILE_JSON",
+            text: JSON.stringify(chain.config.policies.recognition),
+          },
+        ],
         actors: [],
         requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
         queueConfiguration: {
@@ -2550,29 +2622,26 @@ if (cmd[0] === "info") {
       transport: http(chain.deployment.rpcUrl, { retryCount: 0, fetchFn: fixtureFetch }),
       cacheTime: 0,
     });
-    const binder = await createWeb2RuntimeBinder(
-      {
-        bootstrap: signedBootstrap,
-        trust: releaseTrust,
-        policy: signedBindingPolicy,
-        lease,
-        chain: {
-          client: binderChainClient,
-          send: communityIpfsTransport(chain.deployment, fixtureFetch),
-          now: () => BigInt(Math.floor(Date.now() / 1000)),
-          maxSafeBlockAgeSeconds: 3600n,
-          deployment: directoryDeployment,
-          registrar: registrarAccount.address.toLowerCase() as Address,
-          registrarRevision: 1n,
-        },
-        now: () => Date.now(),
-        signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
-        signApplicationRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
-        signAdmission: async (body) => signRecord(body, releaseTrust, releasePkcs8),
-        signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+    const binderInputs: Web2RuntimeBindingInputs = {
+      bootstrap: signedBootstrap,
+      trust: releaseTrust,
+      policy: signedBindingPolicy,
+      lease,
+      chain: {
+        client: binderChainClient,
+        send: communityIpfsTransport(chain.deployment, fixtureFetch),
+        now: () => BigInt(Math.floor(Date.now() / 1000)),
+        maxSafeBlockAgeSeconds: 3600n,
+        deployment: directoryDeployment,
+        registrar: registrarAccount.address.toLowerCase() as Address,
+        registrarRevision: 1n,
       },
-      wizardStateDir,
-    );
+      now: () => Date.now(),
+      signRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+      signApplicationRelease: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+      signAdmission: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+      signProfile: async (body) => signRecord(body, releaseTrust, releasePkcs8),
+    };
 
     const enrollmentId = hashText("web2-dance-walkthrough-enrollment-1");
     const boundDraft = linuxWeb2DraftFrom({
@@ -2601,6 +2670,17 @@ if (cmd[0] === "info") {
       },
       configuration: chain.configRev1,
     });
+    const { publishing, attachmentDigest } = await attachDancePublishing({
+      directory: wizardStateDir,
+      installationId: chain.installationId,
+      chain: binderInputs.chain,
+      policy: privatePracticePolicy,
+      draft: boundDraft,
+      controller: controllerAccount,
+      storage: storageInputs,
+    });
+    binderInputs.publishing = publishing;
+    const binder = await createWeb2RuntimeBinder(binderInputs, wizardStateDir);
     const boundHost = await binder.bind(boundDraft);
     const boundGraph = boundHost.release.body.graph;
     const databaseRoot = boundGraph.stateRoots.database!;
@@ -2615,6 +2695,7 @@ if (cmd[0] === "info") {
       draft: boundDraft,
       releaseArtifactDigest: boundHost.release.body.artifactDigest,
       releaseSourceDigest: boundHost.release.body.sourceDigest,
+      publishingAttachmentDigest: attachmentDigest,
       targetDigest: web2TargetDigest(
         bindingPolicyBody.target,
         bindingPolicyBody.ingress,
@@ -2671,6 +2752,16 @@ if (cmd[0] === "info") {
         { policy: policyRecord, trust: releaseTrust, lease },
         { channel: keyClient, keyRef: "speech-master-key", keyGeneration: 1, send: fakeElevenLabsHttp },
       );
+      let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>>;
+      try {
+        storage = await openInstalledCommunityStorage(
+          wizardStateDir, { ...binderInputs, policy: policyRecord }, storageInputs,
+        );
+      } catch (error) {
+        await speech.close();
+        speech.vault.dispose();
+        throw error;
+      }
       const launchChild = spawn(
         process.execPath,
         [join(releaseRoot, "full-launch.mjs"), configPath],
@@ -2706,8 +2797,12 @@ if (cmd[0] === "info") {
             }
           }
         } finally {
-          await speech.close();
-          speech.vault.dispose();
+          try {
+            await storage.close();
+          } finally {
+            await speech.close();
+            speech.vault.dispose();
+          }
         }
       };
 
@@ -2715,8 +2810,7 @@ if (cmd[0] === "info") {
       let ready = false;
       while (Date.now() < readyDeadline) {
         if (launchChild.exitCode !== null) {
-          await speech.close();
-          speech.vault.dispose();
+          await closeRuntime();
           throw new Error(
             `full-launch.mjs exited prematurely (${launchChild.exitCode}):\n${launchLogs}`,
           );
@@ -3048,6 +3142,8 @@ if (cmd[0] === "info") {
       rewardCutoffAt,
       memberSeededBalanceAtomic,
       anvilClient: anvil.client,
+      postsContract: chain.deployment.posts.address,
+      pinnedBytes,
       call: (path, init) => rt.call(path, init),
       readSqliteRow,
       signInDisposableMember: async (acct = secondMemberAccount) => {
