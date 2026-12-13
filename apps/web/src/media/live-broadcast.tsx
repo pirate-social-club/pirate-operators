@@ -20,7 +20,7 @@ import type {
   LiveGoLiveResponse,
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
-import type { LiveCaptureSession } from "./live-capture.ts";
+import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
@@ -32,10 +32,10 @@ export interface LiveBroadcastPorts {
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
-  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
-    upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+    upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
   readonly copyAddress?: (address: string) => Promise<boolean>;
 }

@@ -1,7 +1,7 @@
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
 // media uploads use bounded parallelism while feed writes remain ordered.
-import { captureExpired, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
+import { captureExpired, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
@@ -1010,16 +1010,31 @@ export function createSwarmLiveTransport(
     if (!segments.length || segments.some((name, i) => name !== `segment-${i + 1}.m4s`) ||
         !playlistMediaPaths(original).includes("init.m4s")) return;
     const media = rows.filter(row => row.kind === "media" && row.status === "confirmed");
-    // Never silently discard a confirmed tail or resolve an old path to a
-    // replacement uploaded after the playlist.
-    const included = new Set(segments);
-    if (media.some(row => row.sequence > prior.sequence || (row.path !== "init.m4s" && !included.has(row.path)))) return;
-    const rewritten = rewritePlaylist(original, path =>
-      media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference, state.gatewayUrl);
+    const included = new Set(["init.m4s", ...segments]);
+    if (media.some(row => row.sequence < prior.sequence && !included.has(row.path))) return;
+    const referenceFor = (path: string) =>
+      media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference;
+    const rewritten = rewritePlaylist(original, referenceFor, state.gatewayUrl);
     const alreadyClosed = original.split(/\r?\n/).some(line => line.trim() === "#EXT-X-ENDLIST");
-    const close = (text: string) => alreadyClosed ? text : text.trimEnd() + "\n#EXT-X-ENDLIST\n";
-    const body = new TextEncoder().encode(close(original));
-    const expected = close(rewritten);
+    // Only append an unbroken suffix. A replacement init, duplicate path,
+    // missing timing or sequence gap must leave the replay unavailable.
+    let suffix = "";
+    const tail = media.filter(row => row.sequence > prior.sequence);
+    // HLS forbids changing the target duration of an existing playlist.
+    const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
+    if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
+    for (const [offset, row] of tail.entries()) {
+      if (row.path !== `segment-${segments.length + offset + 1}.m4s` || !row.reference) return;
+      const meta = await bucket.head(versionKey(broadcast.communityId, broadcast.id, row));
+      const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
+      if (!timing || Math.round(Number(timing.duration)) > target) return;
+      suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
+    }
+    const close = (text: string, extra: string) =>
+      alreadyClosed ? text : text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n";
+    const gatewaySuffix = rewritePlaylist(suffix, path => tail.find(row => row.path === path)?.reference, state.gatewayUrl);
+    const body = new TextEncoder().encode(close(original, suffix));
+    const expected = close(rewritten, gatewaySuffix);
     const writer = writerFor(state);
     const sequence = alreadyClosed ? prior.sequence : boundary.closing;
     const digest = await sha256Hex(body);
@@ -1216,6 +1231,7 @@ export function createSwarmLiveTransport(
         httpMetadata: { contentType: input.contentType },
         customMetadata: {
           ingestsha256: ingestSha256,
+          ...(input.segmentTiming ? { segmenttiming: input.segmentTiming } : {}),
           ...(input.captureCompletedAtMs ? { capturecompletedatms: String(input.captureCompletedAtMs) } : {}),
         },
       });

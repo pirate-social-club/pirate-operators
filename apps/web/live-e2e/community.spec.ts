@@ -134,6 +134,11 @@ test("a designated host who is not the publisher gets a Live-only post form with
 test("owner broadcasts, signed-out viewer watches live, and the same post becomes the replay", async ({ page, browser }) => {
   test.setTimeout(60_000);
   await page.setViewportSize({ width: 1280, height: 900 });
+  const timings = new Map<string, string | undefined>();
+  page.on("request", (request) => {
+    const segment = /\/file\/(segment-\d+\.m4s)$/.exec(new URL(request.url()).pathname);
+    if (segment) timings.set(segment[1]!, request.headers()["x-live-segment-timing"]);
+  });
   const liveStore = createLiveFixtureStore();
   await serve(page, true, false, true, "strict-origin", {
     membership: false,
@@ -231,6 +236,10 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
   expect(broadcast.state).toBe("ended");
   const finalPlaylist = broadcast.files.get("live.m3u8")?.toString("utf8") ?? "";
+  const entries = [...finalPlaylist.matchAll(/#EXTINF:([0-9.]+),\n#EXT-X-PROGRAM-DATE-TIME:([^\n]+)\n(segment-\d+\.m4s)/g)];
+  expect(entries.length).toBeGreaterThan(0);
+  expect(timings.size).toBe(entries.length);
+  for (const entry of entries) expect(timings.get(entry[3]!)).toBe(entry[1] + "," + entry[2]);
   expect(finalPlaylist).toContain("#EXT-X-ENDLIST");
 
   await expect(viewer.locator("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended", { timeout: 5_000 });

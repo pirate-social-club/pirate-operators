@@ -21,9 +21,14 @@ export interface LiveCaptureSession {
   readonly encoderStoppedAtMs: () => number | undefined;
   readonly cancel: () => Promise<void>;
 }
+export interface LiveUploadMetadata {
+  captureCompletedAtMs: number;
+  /** Exact EXTINF and program date of this segment from the muxer. */
+  segmentTiming?: string;
+}
 export interface LiveCaptureOptions {
   readonly stream: MediaStream;
-  readonly upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+  readonly upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   readonly videoBitrate?: number;
   readonly audioBitrate?: number;
   readonly targetDurationSeconds?: number;
@@ -79,11 +84,12 @@ export async function startLiveCapture(
   });
   let uploadChain = Promise.resolve();
   let pendingSequence = 0;
-  const pending = new Map<number, { path: string; body: ArrayBuffer; captureCompletedAtMs: number }>();
-  const uploadFile = async (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
+  type Part = { path: string; body: ArrayBuffer; metadata: LiveUploadMetadata };
+  const pending = new Map<number, Part>();
+  const uploadFile = async ({ path, body, metadata }: Part) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        await options.upload(path, body, { captureCompletedAtMs });
+        await options.upload(path, body, metadata);
         return;
       } catch (error) {
         if (attempt === 2) throw error;
@@ -96,14 +102,14 @@ export async function startLiveCapture(
     uploaded.push(path);
     bytes += byteLength;
   };
-  const enqueueUpload = (path: string, body: ArrayBuffer, captureCompletedAtMs: number) => {
+  const enqueueUpload = (part: Part) => {
     const id = ++pendingSequence;
-    pending.set(id, { path, body, captureCompletedAtMs });
+    pending.set(id, part);
     uploadChain = uploadChain.then(async () => {
       if (failed) throw failed;
       const file = pending.get(id);
       if (!file) return;
-      await uploadFile(file.path, file.body, file.captureCompletedAtMs);
+      await uploadFile(file);
       acknowledge(id, file.path, file.body.byteLength);
     }).catch((error) => {
       failed = error instanceof Error ? error : new Error(String(error));
@@ -114,15 +120,41 @@ export async function startLiveCapture(
   };
   const flushPending = async () => {
     for (const [id, file] of [...pending.entries()]) {
-      await uploadFile(file.path, file.body, file.captureCompletedAtMs);
+      await uploadFile(file);
       acknowledge(id, file.path, file.body.byteLength);
     }
+  };
+  // The playlist immediately following a segment carries its exact timing.
+  // Let the muxer finish that playlist before starting the segment request.
+  // A tab can disappear after the segment is confirmed but before the next PUT.
+  let held: Part | undefined;
+  const completePart = async (path: string, body: ArrayBuffer) => {
+    const part = { path, body, metadata: { captureCompletedAtMs: Date.now() } };
+    if (/^segment-\d+\.m4s$/.test(path)) {
+      if (held) throw new Error("live_segment_playlist_missing");
+      held = part;
+      return;
+    }
+    if (held && path === "live.m3u8") {
+      const lines = new TextDecoder().decode(body).trimEnd().split(/\r?\n/);
+      const last = lines.at(-1) === "#EXT-X-ENDLIST" ? lines.length - 2 : lines.length - 1;
+      const duration = /^#EXTINF:([0-9.]+),$/.exec(lines[last - 2] ?? "")?.[1];
+      const date = /^#EXT-X-PROGRAM-DATE-TIME:(.+)$/.exec(lines[last - 1] ?? "")?.[1];
+      if (lines[last] !== held.path || !duration || !date) throw new Error("live_segment_timing_missing");
+      held.metadata.segmentTiming = duration + "," + date;
+      const segment = held;
+      held = undefined;
+      const uploaded = enqueueUpload(segment);
+      await Promise.all([uploaded, enqueueUpload(part)]);
+      return;
+    }
+    await enqueueUpload(part);
   };
   const target = new PathedTarget(
     "master.m3u8",
     ({ path }) =>
       new BufferTarget({
-        onFinalize: (buffer) => enqueueUpload(path, buffer, Date.now()),
+        onFinalize: (buffer) => completePart(path, buffer),
       }),
   );
   const output = new Output({

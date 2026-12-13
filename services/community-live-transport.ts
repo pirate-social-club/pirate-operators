@@ -2,6 +2,7 @@ import type { LiveBroadcastView, LivePublicationView } from "../packages/communi
 
 export interface LiveTransportUpload {
   readonly captureId?: string;
+  readonly segmentTiming?: string;
   readonly broadcast: LiveBroadcastView;
   readonly path: string;
   readonly bytes: Uint8Array;

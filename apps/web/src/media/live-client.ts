@@ -1,3 +1,4 @@
+import type { LiveUploadMetadata } from "./live-capture.ts";
 import type {
   LiveBroadcastReadResponse,
   LiveBroadcastView,
@@ -60,11 +61,12 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
       return reply.broadcast;
     },
-    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }): Promise<void> {
+    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata): Promise<void> {
       await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
         method: "PUT",
         headers: {
           "content-type": "application/octet-stream",
+          ...(metadata?.segmentTiming ? { "x-live-segment-timing": metadata.segmentTiming } : {}),
           ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
         },
         body,

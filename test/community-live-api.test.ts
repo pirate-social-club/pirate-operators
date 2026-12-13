@@ -2688,7 +2688,7 @@ test("a reported Live capture failure interrupts immediately and a stale heartbe
   }
 });
 
-for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short"] as const) {
+for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short", "tail", "gap", "long"] as const) {
   test(`host grace expiry preserves the recording boundary for ${shape}`, { timeout: 35_000 }, async () => {
     const fixture = await startSwarmFixture();
     const h = await swarmServiceHarness(fixture);
@@ -2708,10 +2708,10 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short"]
       const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
       const ownerPath = "/api/live/broadcast/" + b.id;
       const path = "/api/public/live/" + b.postId;
-      const write = async (file: string, content: string) => {
+      const write = async (file: string, content: string, timing?: string) => {
         const bytes = new TextEncoder().encode(content);
         return h.call(ownerPath + "/file/" + file, "PUT", bytes, {
-          ...headers, "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+          ...headers, ...(timing ? { "x-live-segment-timing": timing } : {}), "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
         });
       };
       const feeds = () => fixture.requests.filter((request) => request.startsWith("POST /soc/")).length;
@@ -2725,11 +2725,19 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short"]
         assert.equal((await write("init.m4s", "fixture-init"))!.status, 201);
         assert.equal((await write("segment-1.m4s", "fixture-first"))!.status, 201);
         if (shape === "short") assert.equal((await write("segment-2.m4s", "fixture-second"))!.status, 201);
-        const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+        const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
         assert.equal((await write("live.m3u8", playlist + (shape === "closed" ? "#EXT-X-ENDLIST\n" : "")))!.status, 201);
         await waitFor(async () => (await h.call(path))?.status === 200, "never admitted");
         original = await (await h.call(path + "/live.m3u8"))!.text();
         assert.match(original, /#EXTINF:2.0/);
+        if (shape === "tail" || shape === "gap" || shape === "long") {
+          if (shape === "gap") assert.equal((await write("segment-2.m4s", "ignored", "1.5,invalid"))!.status, 400);
+          const segment = shape === "gap" ? "segment-3.m4s" : "segment-2.m4s";
+          assert.equal((await write(segment, "fixture-tail", (shape === "long" ? "2.6" : "1.987123456789") + ",2026-12-13T03:00:01.231Z"))!.status, 201);
+          await waitFor(async () => (await db.prepare(
+            "SELECT status FROM live_swarm_publication_events WHERE broadcast_id=? AND path=?",
+          ).bind(b.id, segment).first<{ status: string }>())?.status === "confirmed", "last segment never confirmed");
+        }
         await waitFor(async () => !(await db.prepare(
           "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
         ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
@@ -2752,19 +2760,26 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short"]
       assert.equal(ended.endReason, "grace_expired");
       assert.equal((await write("segment-2.m4s", "late"))!.status, 409);
       const after = feeds();
-      assert.equal(after, before + Number(shape === "unknown" || shape === "stream"));
+      assert.equal(after, before + Number(shape === "unknown" || shape === "stream" || shape === "tail"));
       fixture.setFailSoc(false);
       await recover();
       assert.equal(feeds(), after, "ambiguous final feed writes are read back, never repeated");
       if (shape === "empty" || shape === "missing") {
         assert.equal((await h.call(path))!.status, 404);
-      } else if (shape === "unknown" || shape === "short") {
+      } else if (shape === "unknown" || shape === "short" || shape === "gap" || shape === "long") {
         assert.equal((await owner()).replayPending, true);
         assert.equal((await h.call(path + "/live.m3u8"))!.status, 503);
       } else {
         const replay = await h.call(path + "/live.m3u8");
         assert.equal(replay!.status, 200);
-        assert.equal(await replay!.text(), original + (shape === "closed" ? "" : "#EXT-X-ENDLIST\n"));
+        const text = await replay!.text();
+        if (shape === "tail") {
+          assert.ok(text.startsWith(original));
+          assert.match(text.slice(original.length), /^#EXTINF:1\.987123456789,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T03:00:01\.231Z\nhttps:\/\/gateway\.fixture\/bzz\/[a-f0-9]{64}\/\n#EXT-X-ENDLIST\n$/);
+          assert.equal(await (await h.call(path + "/segment-2.m4s"))!.text(), "fixture-tail");
+        } else {
+          assert.equal(text, original + (shape === "closed" ? "" : "#EXT-X-ENDLIST\n"));
+        }
         assert.ok(!(await owner()).replayPending);
       }
       await h.startBroadcast("fixture-next-after-expiry-" + shape);

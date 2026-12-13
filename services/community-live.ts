@@ -1,4 +1,4 @@
-import { captureExpired, interruptionAt, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
+import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
   accountSession,
   authenticatedWrite,
@@ -634,6 +634,9 @@ export async function communityLiveApi(
     insist(stored.state === "live", "live_broadcast_ended", 409);
     const path = broadcastFile[2]!;
     insist(validFileName(path), "invalid_request", 400);
+    const timing = request.headers.get("x-live-segment-timing");
+    if (timing !== null)
+      insist(capture && /^segment-[1-9]\d*\.m4s$/.test(path) && segmentTiming(timing), "invalid_live_media", 400);
     const length = Number(request.headers.get("content-length") ?? "0");
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
     const body = await request.arrayBuffer();
@@ -648,6 +651,7 @@ export async function communityLiveApi(
       await uploadTransport.accept({
         broadcast: stored,
         ...(capture ? { captureId: capture.id } : {}),
+        ...(timing ? { segmentTiming: timing } : {}),
         path,
         bytes: new Uint8Array(body),
         contentType: contentType(path),
