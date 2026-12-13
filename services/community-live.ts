@@ -645,20 +645,32 @@ export async function communityLiveApi(
     insist(stored.state === "live", "live_broadcast_ended", 409);
     insist(capture && broadcastOwnerAuthority, "live_capture_changed", 409);
     const at = Date.now();
-    insist(!captureExpired(capture, at), "live_capture_expired", 409);
-    // Update only the heartbeat fields. Admission or another heartbeat can race
-    // this request. A stale pulse must never undo a failure or a terminal write.
+    // Use the committed pulse for both expiry and the failure boundary. An
+    // older healthy pulse must not change the revision offered to Resume.
+    const lastAt = "json_extract(broadcast_json,'$.hostCapture.lastAtMs')";
+    const heartbeat = body.failed
+      ? `'$.hostCapture.failedAtMs', MIN(?, ${lastAt} + ${LIVE_SILENCE_MS})`
+      : "'$.hostCapture.lastAtMs', ?";
     const result = await env.DB.prepare(
-      `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,
-         '${body.failed ? "$.hostCapture.failedAtMs" : "$.hostCapture.lastAtMs"}', ?),
-         updated_at_ms=?, revision=revision+1
+      `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json, ${heartbeat}),
+         updated_at_ms=MAX(updated_at_ms, ?), revision=revision+1
        WHERE community_id=? AND broadcast_id=? AND admission_state IN ('preparing','live')
        AND json_extract(broadcast_json,'$.hostCapture.id')=?
        AND json_extract(broadcast_json,'$.hostCapture.failedAtMs') IS NULL
-       AND json_extract(broadcast_json,'$.hostCapture.lastAtMs') BETWEEN ? AND ?`,
-    ).bind(body.failed ? Math.min(at, interruptionAt(capture)) : at, at, context.communityId, id,
-      capture.id, at - LIVE_SILENCE_MS - LIVE_GRACE_MS + 1, at).run();
-    insist(result.meta.changes === 1, "live_capture_changed", 409);
+       AND ${lastAt} > ? ${body.failed ? "" : `AND ${lastAt} < ?`}`,
+    ).bind(at, at, context.communityId, id, capture.id,
+      at - LIVE_SILENCE_MS - LIVE_GRACE_MS, ...(body.failed ? [] : [at])).run();
+    if (result.meta.changes !== 1) {
+      // A clock rollback or reordered request is harmless only while the
+      // same healthy capture still owns the broadcast.
+      const current = await broadcastAuthority(env.DB, context.communityId, id);
+      const latest = current?.broadcast.hostCapture;
+      insist(current && latest?.id === capture.id, "live_capture_changed", 409);
+      insist(current.admissionState === "preparing" || current.admissionState === "live", "live_broadcast_ended", 409);
+      insist(!captureExpired(latest, at), "live_capture_expired", 409);
+      insist(!body.failed && latest.failedAtMs === undefined && latest.lastAtMs >= at,
+        "live_capture_changed", 409);
+    }
     return reply({ received: true });
   }
   if (broadcastFile) {
@@ -722,9 +734,16 @@ export async function communityLiveApi(
     }
   }
   await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+  // Resume can replace the capture while End is waiting on Swarm or the terminal write.
+  const readEndAuthority = async () => {
+    const current = await broadcastAuthority(env.DB, context.communityId, id);
+    if (capture && current) insist(current.broadcast.hostCapture?.id === capture.id, "live_capture_changed", 409);
+    return current;
+  };
   let cancelUnpublished = false;
   if (finalizationError) {
-    const currentAuthority = await broadcastAuthority(env.DB, context.communityId, id);
+    const currentAuthority = await readEndAuthority();
+    if (currentAuthority?.broadcast.state === "ended") return reply({ broadcast: hostView(currentAuthority.broadcast) });
     if (currentAuthority?.admissionState !== "preparing") throw finalizationError;
     cancelUnpublished = true;
   }
@@ -745,7 +764,7 @@ export async function communityLiveApi(
        ${capture ? "AND json_extract(broadcast_json,'$.hostCapture.id')=?" : ""}`,
     ).bind(terminalJson, terminalWriteAtMs, context.communityId, id, ...(capture ? [capture.id] : [])).run();
     if (writeResult.meta.changes !== 1) {
-      const winner = await broadcastAuthority(env.DB, context.communityId, id);
+      const winner = await readEndAuthority();
       if (winner?.broadcast.state === "ended") return reply({ broadcast: hostView(winner.broadcast) });
       if (cancelUnpublished && finalizationError) throw finalizationError;
       throw new CommunityError("live_broadcast_not_found", 404);

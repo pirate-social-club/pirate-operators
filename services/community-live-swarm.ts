@@ -1402,12 +1402,14 @@ export function createSwarmLiveTransport(
       const row = [...rows].reverse().find((event) => event.kind === "media" && event.path === path && event.reference);
       if (!row?.reference) return null;
       try {
-        const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`);
-        if (!response.ok) return null;
-        return new Uint8Array(await response.arrayBuffer());
+        const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`, {
+          signal: AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS),
+        });
+        if (response.ok) return new Uint8Array(await response.arrayBuffer());
       } catch {
-        return null;
+        // A transport or body timeout does not invalidate a published reference.
       }
+      throw new CommunityError("live_media_unavailable", 503);
     },
     async status(broadcast) {
       const state = await ensurePublication(broadcast);
@@ -1513,8 +1515,9 @@ export function createSwarmLiveTransport(
             ).bind(broadcast.communityId, broadcast.id, final.sequence, ...args, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(
-              `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,
-            ).bind(final.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id).run();
+              `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=?
+               WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL ${fence}`,
+            ).bind(final.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id, ...args).run();
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           }
         }
