@@ -42,7 +42,7 @@ async function fixture(t: TestContext) {
       transport: http(node.url, { retryCount: 0 }),
     });
   function submit(
-    fault?: "before" | "after" | "oracleOffline",
+    fault?: "before" | "after" | "afterMining" | "oracleOffline",
     quote?: bigint,
   ) {
     const rpc = client();
@@ -50,6 +50,12 @@ async function fixture(t: TestContext) {
       sent.push(p.serializedTransaction);
       if (fault === "before") throw Error("disconnected before delivery");
       const hash = await rpc.sendRawTransaction(p);
+      if (fault === "afterMining") {
+        // A send acknowledgement can precede mining. This case loses the
+        // reply only after the node has included the journaled transaction.
+        await node.rpc("evm_mine");
+        throw Error("disconnected after mining");
+      }
       if (fault === "after") throw Error("disconnected after delivery");
       return hash;
     };
@@ -165,7 +171,8 @@ test("mined reverted Dance command is held after a lost acknowledgement", async 
 
 test("a mined Dance command with a dropped send reply returns its receipt in the same call", async (t) => {
   const f = await fixture(t);
-  const receipt = await f.submit("after");
+  await f.node.rpc("evm_setAutomine", [false]);
+  const receipt = await f.submit("afterMining");
   assert.equal(receipt.transactionHash, keccak256(f.sent[0]!));
   assert.equal(f.sent.length, 1);
   assert.equal(await f.count("dance_transaction_attempts"), 1);
