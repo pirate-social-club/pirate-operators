@@ -21,6 +21,8 @@ export interface ReservationAttempt {
   /** Full uncached authority recheck (installation, admission, pinned chain
    * configuration and profile) verifying authority matches opening state. */
   verifyFreshAuthority():Promise<void>;
+  /** A verified owner window superseded by a current non-overlapping grant. */
+  retiredOwnerWindow?(intent:AcceptedIntent):boolean;
   /** Optional attempt-scoped original identification runner for queue execution. */
   original?:OriginalIdentification;
 }
@@ -97,7 +99,31 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
       if(!call) {
-        const start=await s.begin(p,ports.quotas);operationId=start.operation_id;
+        // A retired job must never acquire the namespace again. Verify both
+        // intent and current authority before yielding a provably unsent job.
+        if(r.state==='queued' && attempt?.retiredOwnerWindow?.(p)) {
+          await verifyIntentAndAuthority();
+          insist(attempt.retiredOwnerWindow(p),"recognition_pairing_changed",403);
+          await s.yieldUndispatched(p);
+          throw new CommunityError("owner_authorization_outside_window",403);
+        }
+        const start=await s.begin(p,ports.quotas).catch(async error=>{
+          // The last wake for the older job may have run before renewal.
+          // Only a verified successor can yield its own community's fence.
+          if(!(error instanceof CommunityError) || error.code!=="recognition_catalog_pending" ||
+            r.state!=="queued" || !attempt?.retiredOwnerWindow) throw error;
+          const old=await s.queuedBlocker(p);
+          if(!old) throw error;
+          try {
+            const verified=acceptedIntent(await attempt.verifyIntent(old.jobId));
+            if(canonical(verified)!==canonical(old)) throw error;
+            await verifyIntentAndAuthority();
+          } catch { throw error; }
+          if(!attempt.retiredOwnerWindow(old) || attempt.retiredOwnerWindow(p) ||
+            !await s.yieldUndispatched(old)) throw error;
+          return s.begin(p,ports.quotas);
+        });
+        operationId=start.operation_id;
         stage='identification';
         // The adapter journals the call through dispatch() after the final
         // checks, just before it sends. A failure before that sends nothing and

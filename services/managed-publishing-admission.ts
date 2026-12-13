@@ -1,11 +1,12 @@
 import { bytes32, canonical, hashJson, CommunityError, exact, insist, jsonBody, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
-import { claimOwnerWindow, ownerBudgetKey, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
+import { claimOwnerWindow, ownerBudgetCeiling, ownerBudgetKey, ownerWindowCondition, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
 import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPrivatePracticeTarget, managedPublishingConfiguration,
   ManagedPublishingJournal, managedDigest, selectionFor, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "./shared-recognition-configuration.ts";
 import type { ManagedEnv } from "./managed-moderation.ts";
 import type { ReservationCondition } from "../packages/community/budgets.ts";
+import type { GrantAttachmentObservation } from "../deploy/linux/web2-operator-inputs.ts";
 import type { SignedRecord, TrustAnchor } from "../deploy/linux/installed-records.ts";
 
 export interface ManagedPublishingAdmissionEnv {
@@ -51,6 +52,110 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
     insist(canonical(registration(r.admissionReference)) === canonical(r), "managed_original_conflict", 409);
     const c = await configuration(r);
     await journal.registration(r); requireOwnerGrantTime(r.grant); unchanged(); return c;
+  }
+  /** A retained prepare/reconcile is historical. Renewal needs the live observer
+   * and one primary snapshot after it, including a positive registration row
+   * even when the successor has no admission yet. This read never prepares. */
+  async function renewal(r: ManagedPublishingRegistration, body: Record<string, unknown>,
+    action: "renewal" | "renewal-attachment" | "renewal-attach") {
+    exact(body, ["scope", "previousSelectionDigest", "selectionDigest", "previousRegistrationDigest", "registrationDigest"]);
+    insist(canonical(managedGrantScope(body.scope)) === canonical(r.scope), "managed_scope_changed", 409);
+    const previousDigest = managedDigest(body.previousSelectionDigest), digest = managedDigest(body.selectionDigest),
+      previousRecord = managedDigest(body.previousRegistrationDigest),
+      selected = config.registrations.find(value => value.body.admissionReference === r.admissionReference);
+    insist(selected && hashJson(selected) === managedDigest(body.registrationDigest) &&
+      digest === selectionFor(r).selectionDigest && previousDigest !== digest, "managed_original_conflict", 409);
+    await current(r);
+
+    const window = ownerWindowCondition(r.grant);
+    const snapshot = await env.DB.withSession("first-primary").prepare(`SELECT
+        p.admission_reference,p.record_json,p.state AS registration_state,
+        a.admission_reference AS prepared_reference,a.original_id,a.selection_digest,a.selection_json,
+        a.registration_json,a.state,a.attached_at
+      FROM managed_publishing_registrations p
+      JOIN managed_publishing_installation i ON i.origin=? AND i.epoch=? AND i.restore_anchor_sha256=?
+      LEFT JOIN managed_publishing_admissions a ON a.admission_reference=p.admission_reference
+      WHERE p.original_id=? AND ${window.clause} AND unixepoch()>=? AND unixepoch()<?
+        AND NOT EXISTS(SELECT 1 FROM managed_publishing_admissions WHERE selection_digest=? AND admission_reference IS NOT ?)
+      ORDER BY json_extract(p.record_json,'$.body.grant.validFrom')`)
+      .bind(config.origin, config.journal.epoch, config.journal.restoreAnchorSha256, r.scope.enrollmentId,
+        ...window.binds, r.grant.validFrom, r.grant.expiresAt, digest, r.admissionReference)
+      .all<{ admission_reference: string; record_json: string; registration_state: string;
+        prepared_reference: string | null; original_id: string | null; selection_digest: string | null;
+        selection_json: string | null; registration_json: string | null; state: string | null; attached_at: number | null }>();
+    const rows = snapshot.results;
+    insist(snapshot.success && rows.length >= 2, "managed_renewal_unavailable", 503);
+    // Provisioning appends non-overlapping windows. Require the immediate
+    // predecessor, so an older attached selection cannot skip a rotation.
+    let expiresAt = 0;
+    const observations = rows.map((row, index): GrantAttachmentObservation | null => {
+      const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(row.record_json);
+      const original = authenticatedManagedRegistration(signed, trust), selection = selectionFor(original);
+      const successor = index === rows.length - 1, predecessor = index === rows.length - 2;
+      insist(row.admission_reference === original.admissionReference && original.serviceOrigin === config.origin &&
+        canonical(original.scope) === canonical(r.scope) && original.configurationSha256 === r.configurationSha256 &&
+        canonical(original.registrationOriginal) === canonical(r.registrationOriginal) &&
+        row.registration_state === (successor ? "active" : "superseded"), "managed_original_conflict", 409);
+      insist(expiresAt <= original.grant.validFrom, "owner_budget_window_overlap", 409);
+      expiresAt = original.grant.expiresAt;
+      if (successor) insist(canonical(signed) === canonical(selected), "managed_original_conflict", 409);
+      if (predecessor) {
+        insist(selection.selectionDigest === previousDigest && hashJson(signed) === previousRecord &&
+          canonical(original.custody) === canonical(r.custody), "managed_original_conflict", 409);
+        insist(!config.disabledAdmissionReferences.includes(original.admissionReference), "managed_admission_revoked", 403);
+      }
+      if (row.prepared_reference === null) {
+        insist(!predecessor && !(successor && action !== "renewal"), "managed_original_unavailable", 503);
+        return null;
+      }
+      insist(row.original_id === r.scope.enrollmentId && row.selection_digest === selection.selectionDigest &&
+        row.registration_json === canonical(original) && row.selection_json === canonical(selection),
+        "managed_original_conflict", 409);
+      const prepared = successor && row.state === "prepared" && row.attached_at === null;
+      const attached = row.state === "attached" && row.attached_at !== null && Number.isSafeInteger(row.attached_at) &&
+        row.attached_at >= original.grant.validFrom && row.attached_at < original.grant.expiresAt;
+      insist(prepared || (attached && (!successor || action !== "renewal")), "managed_attachment_unknown", 503);
+      return { selectionDigest: selection.selectionDigest, grantDigest: original.grant.sha256,
+        admissionReference: original.admissionReference, state: prepared ? "absent" : "attached" };
+    });
+    unchanged();
+    insist(canonical(JSON.parse(env.SERVICE_CONFIGURATION_TRUST_JSON)) === canonical(trust), "managed_configuration_changed", 409);
+    requireOwnerGrantTime(r.grant);
+    const previousAdmission = observations.at(-2), successorAdmission = observations.at(-1);
+    insist(previousAdmission && successorAdmission !== undefined, "managed_renewal_unavailable", 503);
+    if (action === "renewal-attach") {
+      // Provisioning already claimed this window and all five ceilings.
+      // Recheck them in the same statement as the only change. An interruption
+      // cannot leave a new partial attachment or recreate a missing budget.
+      insist(successorAdmission?.state === "absent", "managed_renewal_changed", 409);
+      const prior = rows.at(-2)!, key = ownerBudgetKey(r.grant, "songs");
+      const assets = ["songs", "pin_adds", "pin_bytes", "recognition_requests", "post_fee_wei"] as const;
+      const result = await env.DB.prepare(`UPDATE managed_publishing_admissions
+        SET state='attached', attached_at=unixepoch()
+        WHERE original_id=? AND admission_reference=? AND selection_digest=?
+          AND registration_json=? AND selection_json=? AND state='prepared' AND attached_at IS NULL
+          AND unixepoch()>=? AND unixepoch()<? AND ${window.clause}
+          AND EXISTS(SELECT 1 FROM managed_publishing_installation WHERE origin=? AND epoch=? AND restore_anchor_sha256=?)
+          AND EXISTS(SELECT 1 FROM managed_publishing_registrations
+            WHERE original_id=? AND admission_reference=? AND state='active' AND record_json=?)
+          AND EXISTS(SELECT 1 FROM managed_publishing_registrations p JOIN managed_publishing_admissions a
+            ON a.admission_reference=p.admission_reference AND a.original_id=p.original_id
+            WHERE p.original_id=? AND p.admission_reference=? AND p.state='superseded' AND p.record_json=?
+              AND a.selection_digest=? AND a.selection_json=? AND a.registration_json=? AND a.state='attached' AND a.attached_at=?)
+          AND (SELECT count(*) FROM managed_publishing_registrations WHERE original_id=?)=?
+          AND (SELECT count(*) FROM spending_budgets WHERE scope=? AND period=? AND
+            (${assets.map(() => "(asset=? AND ceiling=?)").join(" OR ")}))=?`)
+        .bind(r.scope.enrollmentId, r.admissionReference, digest, canonical(r), canonical(selectionFor(r)),
+          r.grant.validFrom, r.grant.expiresAt, ...window.binds,
+          config.origin, config.journal.epoch, config.journal.restoreAnchorSha256,
+          r.scope.enrollmentId, r.admissionReference, canonical(selected),
+          r.scope.enrollmentId, prior.admission_reference, prior.record_json, previousDigest,
+          prior.selection_json, prior.registration_json, prior.attached_at, r.scope.enrollmentId, rows.length,
+          key.scope, key.period, ...assets.flatMap(asset => [asset, ownerBudgetCeiling(r.grant, asset)]), assets.length)
+        .run();
+      insist(result.success && result.meta.changes === 1, "managed_renewal_changed", 409);
+    }
+    return { journal: config.journal, previousAdmission, currentSelectionDigest: digest, successorAdmission };
   }
   // W1 owns ManagedEnv.MANAGED_ADMISSION_GATE and its final shared definition.
   // This indexed type deliberately requires that exact join; no local substitute.
@@ -143,12 +248,25 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
       try {
         const url = new URL(request.url), action = url.pathname.slice("/v1/managed-publishing/".length);
         insist(url.origin === config.origin && !url.search && request.method === "POST" &&
-          url.pathname === "/v1/managed-publishing/" + action && ["prepare", "attach", "reconcile"].includes(action), "not_found", 404);
+          url.pathname === "/v1/managed-publishing/" + action && ["prepare", "attach", "reconcile", "renewal", "renewal-attachment", "renewal-attach"].includes(action), "not_found", 404);
         const reference = request.headers.get("x-pirate-admission") ?? "",
           r = await retainedManagedRegistration(env.DB, reference, trust);
         authenticateManagedCredential(request, r);
         await journal.registration(r, false);
         const body = await jsonBody(request, 32 * 1024);
+        if (action === "renewal-attach") {
+          insist(reference === r.admissionReference, "managed_original_conflict", 409);
+          const { journal: expected, ...requestBody } = body;
+          insist(canonical(object(expected)) === canonical(config.journal), "managed_renewal_changed", 409);
+          await renewal(r, requestBody, action);
+          const after = await renewal(r, requestBody, "renewal-attachment");
+          insist(after.successorAdmission?.state === "attached", "managed_attachment_unknown", 503);
+          return Response.json(after.successorAdmission, { headers: { "cache-control": "no-store" } });
+        }
+        if (action === "renewal" || action === "renewal-attachment") {
+          insist(reference === r.admissionReference, "managed_original_conflict", 409);
+          return Response.json(await renewal(r, body, action), { headers: { "cache-control": "no-store" } });
+        }
         if (action === "prepare") {
           exact(body, ["scope"]);
           // The request may identify an original; only the signed server record selects it.

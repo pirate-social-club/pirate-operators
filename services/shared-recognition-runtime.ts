@@ -208,6 +208,13 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       verifyIntent,
       verifyPosting:(p,posting)=>ports.posting(p,posting),
       verifyPublication:(p,posting)=>ports.publication(p,posting),
+      retiredOwnerWindow:(p)=>{
+        const owner=attemptOwnerWindows.get(p.ownerAuthorizationSha256);
+        const active=inputs.grants.get(communityId);
+        const at=Math.floor(now()/1000);
+        return p.communityId===communityId && !!owner && !!active &&
+          owner.expiresAt<=active.validFrom && active.validFrom<=at && at<active.expiresAt;
+      },
       original:attemptOriginal,
       verifyFreshAuthority:loadAuthorityRecheck,
     };
