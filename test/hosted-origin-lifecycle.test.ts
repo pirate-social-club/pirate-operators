@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { signer } from "./fixtures/origin-signer.ts";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +8,6 @@ import type {
   HostedOriginOriginal,
   OriginBinding,
 } from "../apps/community-wizard/server/web2-hosted-origin.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import {
   createHostedNameVerifier,
@@ -24,16 +23,6 @@ import {
 import { fixtureCheckpoints } from "./fixtures/origin-checkpoints.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
-
-function signer(keyId: string) {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const trust = {
-    keyId,
-    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-  };
-  const key = privateKey.export({ format: "der", type: "pkcs8" });
-  return { trust, sign: <T>(body: T) => signRecord(body, trust, key) };
-}
 
 for (const kind of ["ens", "hns"] as const)
   test(

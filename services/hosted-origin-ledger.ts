@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import { canonicalPublicKeyIdentity } from "../deploy/linux/installed-records.ts";
-import { bytes32, canonical, insist } from "../packages/community/common.ts";
+import {
+  bytes32,
+  canonical,
+  CommunityError,
+  insist,
+} from "../packages/community/common.ts";
 import type { OriginScope } from "./hosted-name-verifier.ts";
 
 // Ledger scope is zone-wide. The issuer checks installation keys per row.
@@ -29,6 +34,13 @@ export interface OriginCheckpoint extends ReturnType<typeof ledgerScope> {
 // null is only for a never-provisioned zone. Uncertainty must throw.
 export interface OriginCheckpoints {
   latest(zone: string): OriginCheckpoint | null;
+  // Optional offline custody records a durable independent fence before
+  // commit. Its one-use completion archives the committed ledger before CAS.
+  prepareCommit?(
+    directory: string,
+    previous: OriginCheckpoint | null,
+    next: OriginCheckpoint,
+  ): () => void;
   advance(previous: OriginCheckpoint | null, next: OriginCheckpoint): boolean;
 }
 
@@ -45,11 +57,35 @@ export function requireLatest(
   head: OriginCheckpoint,
 ) {
   const latest = store.latest(head.zone);
+  if (latest && latest.ledgerId === head.ledgerId && latest.count > head.count)
+    throw Object.assign(new CommunityError("origin_checkpoint_mismatch", 503), {
+      neededBackup: latest.sha256,
+    });
   insist(
     latest && canonical(latest) === canonical(head),
     "origin_checkpoint_mismatch",
     503,
   );
+}
+
+export function prepareOriginCommit(
+  store: OriginCheckpoints,
+  directory: string,
+  previous: OriginCheckpoint | null,
+  next: OriginCheckpoint,
+) {
+  if (!store.prepareCommit)
+    return () => acknowledgeOrigin(store, previous, next);
+  const complete = store.prepareCommit(
+    directory,
+    structuredClone(previous),
+    structuredClone(next),
+  );
+  insist(typeof complete === "function", "origin_checkpoint_unconfirmed", 503);
+  return () => {
+    complete();
+    requireLatest(store, next);
+  };
 }
 
 export function acknowledgeOrigin(
