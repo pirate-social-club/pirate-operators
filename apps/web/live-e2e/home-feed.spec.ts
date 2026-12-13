@@ -268,10 +268,10 @@ for (const [screen, viewport] of Object.entries(screens)) {
     test("sound, once on, stays on for the next video", async ({ page }) => {
       await using site = await home();
       await page.goto(site.origin);
-      await post(page, 1)
+      const more = post(page, 1)
         .getByRole("button", { name: "More options" })
-        .filter({ visible: true })
-        .click();
+        .filter({ visible: true });
+      await more.click();
       await page
         .getByRole(screen === "phone" ? "button" : "menuitem", {
           name: "Unmute",
@@ -282,6 +282,9 @@ for (const [screen, viewport] of Object.entries(screens)) {
           .locator("video")
           .evaluate((video: HTMLVideoElement) => video.muted);
       await expect.poll(() => muted(1)).toBe(false);
+      // Closing the phone sheet restores focus after paint. An earlier
+      // ArrowDown can have its scroll cancelled by that focus change.
+      if (screen === "phone") await expect(more).toBeFocused();
       await swipe(page, 2);
       expect(await muted(2)).toBe(false);
     });
