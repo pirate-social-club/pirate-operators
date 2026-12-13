@@ -17,6 +17,7 @@ import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-pr
 import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { createWeb2DnsSetup, type DnsResolver } from "../../apps/community-wizard/server/web2-dns-setup.ts";
+import { ownHostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
 import { createWeb2PublishingSetup } from "../../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
@@ -80,6 +81,7 @@ export interface Web2ProductionProofSeam {
   speechTransport?: SpeechProbeTransport;
   telegramTransport?: typeof fetch;
   dnsResolver?: DnsResolver;
+  hostedOrigin?: Web2SetupInputs["hostedOrigin"];
 }
 
 /** Verified public configuration bytes for this warm host process only;
@@ -239,9 +241,15 @@ export async function createProductionWeb2BootstrapInputs(
   configurationFile: string,
   proofSeam: Web2ProductionProofSeam = {},
 ): Promise<Web2BootstrapInputs> {
+  const named = ownHostedOriginPorts(proofSeam.hostedOrigin);
+  if (proofSeam.hostedOrigin) assert(named && !proofSeam.dnsResolver, "web2_address_mode_conflict");
   const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
   const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled } =
     await validateProductionWeb2BootstrapConfiguration(raw);
+  if (named) {
+    assert(typeof bindingPolicy.origin === "string" && bindingPolicy.origin, "web2_binding_origin_required");
+    named.expectedOrigin = bindingPolicy.origin;
+  }
   const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined, authentication: Buffer | undefined;
   let key: KeyClient | undefined, closed = false, closing: Promise<void> | undefined;
@@ -763,11 +771,14 @@ export async function createProductionWeb2BootstrapInputs(
         signProfile: (body, generation, witness) => signDynamic("install-plan", body, generation, witness) },
       async createWizard(input) {
         await privateDirectory(input.directory);
-        const dnsDirectory = join(input.directory, "dns-journal");
-        await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
-        await privateDirectory(dnsDirectory);
-        const dns = await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: cfg.dns.serverIpv4,
-          ...(proofSeam.dnsResolver ? { resolver: proofSeam.dnsResolver } : {}) });
+        let dns: Web2SetupInputs["dns"];
+        if (!named) {
+          const dnsDirectory = join(input.directory, "dns-journal");
+          await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
+          await privateDirectory(dnsDirectory);
+          dns = await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: cfg.dns.serverIpv4,
+            ...(proofSeam.dnsResolver ? { resolver: proofSeam.dnsResolver } : {}) });
+        }
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,
           keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration, installationId: cfg.installationId,
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
@@ -799,7 +810,7 @@ export async function createProductionWeb2BootstrapInputs(
             }))
           : undefined;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostInstallationId: cfg.installationId,
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }

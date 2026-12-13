@@ -79,6 +79,8 @@ type Allocation = SignedRecord<{
 }>;
 
 export interface HostedOriginPorts {
+  /** When Linux has already signed the ingress, only that exact origin may enroll. */
+  expectedOrigin?: string;
   verifier: {
     trust: TrustAnchor;
     kinds: readonly CommunityAddress["kind"][];
@@ -113,6 +115,7 @@ export function ownHostedOriginPorts(
   if (!ports?.issuer || !ports.verifier) return undefined;
   const { issuer, verifier } = ports;
   return {
+    expectedOrigin: ports.expectedOrigin,
     issuer: {
       zone: issuer.zone,
       trust: structuredClone(issuer.trust),
@@ -124,6 +127,18 @@ export function ownHostedOriginPorts(
       verify: verifier.verify?.bind(verifier),
     },
   };
+}
+
+function directChild(origin: string, zone: string) {
+  try {
+    const url = new URL(httpsOrigin(origin));
+    const [label, ...suffix] = url.hostname.split(".");
+    return Boolean(label && !url.port &&
+      normalizeHostname(url.hostname) === url.hostname &&
+      suffix.join(".") === zone);
+  } catch {
+    return false;
+  }
 }
 
 function required(
@@ -152,6 +167,7 @@ function required(
   const zone = text(ports.issuer.zone, 251);
   insist(
     normalizeHostname(zone) === zone &&
+      (ports.expectedOrigin === undefined || directChild(ports.expectedOrigin, zone)) &&
       !/(^|\.)(eth|eth\.limo|localhost|local|[0-9]+)$/.test(zone),
     "web2_origin_zone_invalid",
     503,
@@ -210,15 +226,11 @@ function checkAllocation(
     exact(object(record), ["schema", "keyId", "body", "signature"]);
     const a = verifyRecord(record, ports.issuer.trust);
     exact(object(a), ["schema", "operationId", "origin"]);
-    const url = new URL(httpsOrigin(a.origin));
-    const [label, ...suffix] = url.hostname.split(".");
     insist(
       a.schema === "pirate.allocated-community-origin/1" &&
         a.operationId === hashJson(binding) &&
-        !url.port &&
-        normalizeHostname(url.hostname) === url.hostname &&
-        label &&
-        suffix.join(".") === binding.zone,
+        (ports.expectedOrigin === undefined || a.origin === ports.expectedOrigin) &&
+        directChild(a.origin, binding.zone),
       "web2_origin_allocation_invalid",
     );
     return a.origin;

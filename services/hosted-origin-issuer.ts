@@ -41,6 +41,20 @@ import {
   type OriginCheckpoints,
 } from "./hosted-origin-ledger.ts";
 
+// Known before the Wizard has a display name or Directory identity. Computing
+// this value for a signed Linux ingress neither reserves nor publishes a name.
+export function hostedInstallationOrigin(input: OriginScope) {
+  const { scope: { zone, issuer, installation } } = originScope(input);
+  const label = hashJson({
+    schema: "pirate.hosted-origin-label/1",
+    issuer: canonicalPublicKeyIdentity(issuer),
+    zone,
+    hostInstallationId: installation.id,
+    authority: canonicalPublicKeyIdentity(installation.trust),
+  }).slice(2, 42);
+  return "https://c-" + label + "." + zone;
+}
+
 type Allocation = NonNullable<HostedOriginOriginal["allocation"]>;
 interface InstallationChallenge {
   schema: "pirate.origin-installation/1";
@@ -211,6 +225,7 @@ export function createHostedOriginIssuer({
     503,
   );
   const authority = canonicalPublicKeyIdentity(installation.trust);
+  const origin = hostedInstallationOrigin(scope);
   return {
     zone,
     trust: structuredClone(issuer),
@@ -273,10 +288,6 @@ export function createHostedOriginIssuer({
         );
         requireLatest(store, previous);
         current();
-        // The signed origin also commits to the original installation key.
-        // Renewed proofs leave it unchanged. Refuse label collisions.
-        const label = hashJson({ operationId, authority }).slice(2, 42);
-        const origin = "https://c-" + label + "." + zone;
         const name = canonical(b.communityAddress);
         const keys = [
           name,
@@ -301,6 +312,11 @@ export function createHostedOriginIssuer({
           // Only an existing *different* operation is a conclusive refusal.
           // An inconsistent receipt for this operation still needs recovery.
           insist(row.operation === operationId, "origin_already_reserved", 409);
+          // A previously issued operation-derived hostname is immutable too.
+          // Accept it only on exact replay of an independently admitted row.
+          const legacyLabel = hashJson({ operationId, authority }).slice(2, 42);
+          if (row.origin === "https://c-" + legacyLabel + "." + zone)
+            body.origin = row.origin;
           insist(
             row.binding === canonical(b) &&
               row.authority === authority &&
@@ -308,7 +324,7 @@ export function createHostedOriginIssuer({
               row.host === b.hostInstallationId &&
               row.installation === b.installationId &&
               row.community === b.communityKey &&
-              row.origin === origin &&
+              row.origin === body.origin &&
               typeof row.receipt === "string",
             "origin_receipt_changed",
             503,

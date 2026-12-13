@@ -349,3 +349,40 @@ test("only an explicit switch before enrollment frees the choice of a hosted add
   await assert.rejects(f.send("dns-select", { name: "Audio", hostname }), /web2_original_selection_changed/);
   assert.deepEqual((await f.restart()).selection, chosen.selection);
 });
+
+test("named install pins the signed Linux origin before enrollment and on reopen", async (t) => {
+  const f = await hostedOriginFixture(t);
+  f.inputs.hostedOrigin!.expectedOrigin = origin;
+  await f.restart();
+  const sibling = "https://other.hosted.example";
+  f.state.origin = sibling;
+  // A late adapter mutation cannot override the preselected Linux policy.
+  f.inputs.hostedOrigin!.expectedOrigin = sibling;
+  await assert.rejects(f.prepare(ens), /web2_origin_allocation_invalid/);
+  assert.equal((await f.read()).hostedOrigin.allocation, null);
+  assert.deepEqual(f.pins, []);
+  assert.deepEqual(f.preparations, []);
+  f.state.origin = origin;
+  const recovered = await f.send("resume-prepare");
+  assert.equal(recovered.selection?.origin, origin);
+  await assert.rejects(f.restart(), /web2_original_unreadable/);
+  f.inputs.hostedOrigin!.expectedOrigin = origin;
+  assert.deepEqual((await f.restart()).selection, recovered.selection);
+});
+
+test("an origin outside the hosted zone is refused before reserving a name", async (t) => {
+  const f = await hostedOriginFixture(t);
+  for (const value of [
+    "https://wrong.example",
+    "https://hosted.example",
+    "https://child.extra.hosted.example",
+    "https://child.hosted.example:8443",
+  ]) {
+    f.inputs.hostedOrigin!.expectedOrigin = value;
+    const view = await f.restart();
+    assert.deepEqual(view.supportedCommunityAddresses, []);
+    await assert.rejects(f.prepare(hns), /web2_origin_zone_invalid/);
+    assert.equal(f.attempts.length, 0);
+    assert.equal(f.preparations.length, 0);
+  }
+});

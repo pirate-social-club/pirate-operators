@@ -11,8 +11,12 @@ import type {
   HostedOriginOriginal,
   OriginBinding,
 } from "../apps/community-wizard/server/web2-hosted-origin.ts";
-import { signRecord, verifyRecord } from "../deploy/linux/installed-records.ts";
-import { hashJson } from "../packages/community/common.ts";
+import {
+  canonicalPublicKeyIdentity,
+  signRecord,
+  verifyRecord,
+} from "../deploy/linux/installed-records.ts";
+import { canonical, hashJson } from "../packages/community/common.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import {
   createHostedNameVerifier,
@@ -24,6 +28,10 @@ import {
   createHostedOriginIssuer,
   initializeOriginLedger,
 } from "../services/hosted-origin-issuer.ts";
+import {
+  ledgerScope,
+  originCheckpoint,
+} from "../services/hosted-origin-ledger.ts";
 import { fixtureCheckpoints } from "./fixtures/origin-checkpoints.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
@@ -561,5 +569,62 @@ test("a positive acknowledgement without independent readback cannot release a r
   checkpoints.advance = () => true;
   await assert.rejects(f.prepare(ens), /web2_origin_issuer_unavailable/);
   assert.equal((await original()).allocation, null);
+  assert.equal(issues(), 1);
+});
+
+test("an admitted operation-derived origin replays its original signed receipt", async (t) => {
+  const {
+    f,
+    scope,
+    directory,
+    options,
+    issuer,
+    original,
+    checkpoints,
+    issues,
+  } = await services(t);
+  f.inputs.hostedOrigin!.issuer = {
+    ...issuer,
+    async allocate() {
+      throw Error("offline");
+    },
+  };
+  await f.restart();
+  await assert.rejects(f.prepare(hns), /web2_origin_issuer_unavailable/);
+  const { binding, verification } = await original();
+  const operationId = hashJson(binding);
+  const authority = canonicalPublicKeyIdentity(scope.installation.trust);
+  const label = hashJson({ operationId, authority }).slice(2, 42);
+  const origin = "https://c-" + label + "." + scope.zone;
+  const receipt = options.sign({
+    schema: "pirate.allocated-community-origin/1",
+    operationId,
+    origin,
+  });
+  // Simulate a reconciled historical receipt with independently retained custody.
+  const db = new DatabaseSync(join(directory, "origins.sqlite"));
+  try {
+    const before = checkpoints.latest(scope.zone);
+    db.prepare("INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?)").run(
+      operationId,
+      canonical(binding),
+      canonical(binding.communityAddress),
+      binding.hostInstallationId,
+      binding.installationId,
+      binding.communityKey,
+      origin,
+      authority,
+      canonical(receipt),
+    );
+    assert(
+      checkpoints.advance(before, originCheckpoint(db, ledgerScope(scope))),
+    );
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(
+    await issuer.allocate(binding, verification, signal),
+    receipt,
+  );
   assert.equal(issues(), 1);
 });

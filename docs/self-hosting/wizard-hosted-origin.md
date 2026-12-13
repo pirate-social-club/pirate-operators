@@ -49,3 +49,34 @@ browser acceptance require separate qualification.
 
 Run `node --test test/web2-hosted-origin.test.ts` for the offline Wizard flow
 with simulated authorities and a local HTTP handler.
+
+## Linux pairing and issuer recovery
+
+For a named installation, compute the candidate HTTPS origin before signing
+the Linux policy and ingress. Use the issuer public key, zone, host installation
+ID and installation public key. Changing any of these inputs before provisioning
+changes the address. Computing it does not reserve the hostname or publish DNS.
+Keep the same signed origin across restarts. Require a separate recovery decision
+if the host loses its installation key. Never reassign the original hostname.
+
+The in-process Linux pairing tests supply the named adapters explicitly and
+disable ordinary DNS selection for that test installation. The Wizard checks
+the signed allocation against the policy origin on receipt and on reopening
+the journal. Ordinary DNS setup has no issuer. The installed entry point still
+provides only ordinary DNS. The tests simulate registry observations and
+external custody. They stop before public routing, certificate issuance and
+installation.
+
+The issuer needs a private ledger per zone and an independently retained
+current checkpoint. Provision a fresh ledger only for a new zone. Serialize
+writers through local commit, durable external comparison and readback.
+An uncertain acknowledgement can leave the local ledger ahead of custody.
+Stop and reconcile it independently. Do not reset the ledger or accept a
+checkpoint from the backup. A lost reply after confirmed advancement can be
+recovered by repeating the same operation.
+
+Back up with the writer quiescent. Before admitting a restored copy, stop the
+previous writer and verify the complete snapshot against independent custody.
+A successful SQLite integrity check alone cannot detect an old backup.
+Untracked ledgers require separate reconciliation. The local checkpoint
+fixture does not provide production custody or exclude another writer.
