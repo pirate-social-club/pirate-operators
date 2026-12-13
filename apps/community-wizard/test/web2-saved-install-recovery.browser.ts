@@ -65,15 +65,19 @@ async function prepareGen2InstallApproval(
   await f.send("publishing-attach", {});
   const broadcastsAfterGen1 = f.broadcasts();
 
-  f.retireScriptedInstallation();
-  for (const file of [
-    "web2-signing-sidecar.json",
-    "web2-signing-selection.json",
-    "web2-signing-accepted.json",
-    "web2-signing-initialized.json",
-  ]) {
-    await rm(join(f.directory, file), { force: true });
-  }
+  // Retire the fixture while stopped. A running Wizard must refuse
+  // reselection if its settled signing records disappear underneath it.
+  await f.restart(async () => {
+    f.retireScriptedInstallation();
+    for (const file of [
+      "web2-signing-sidecar.json",
+      "web2-signing-selection.json",
+      "web2-signing-accepted.json",
+      "web2-signing-initialized.json",
+    ]) {
+      await rm(join(f.directory, file), { force: true });
+    }
+  });
   view = await f.send("installation-reselect", {
     planId: gen1Plan.planId,
     planDigest: gen1Plan.planDigest,
