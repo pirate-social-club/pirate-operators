@@ -62,7 +62,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     void fetchListenerCommunity(props.config, undefined, controller.signal)
       .then((snapshot) => {
         if (current !== requestGeneration || controller.signal.aborted) return;
-        document.title = `${snapshot.community.name} · Pirate`;
+        document.title = snapshot.community.name;
         document.documentElement.lang = snapshot.community.lang;
         document.documentElement.dir = snapshot.community.dir;
         setState({ kind: "ready", snapshot });
