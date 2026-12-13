@@ -229,15 +229,22 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     props.onClose();
   };
   const flipCamera = async () => {
-    if (flipping() || busy()) return;
+    if (flipping() || busy() || !stream()) return;
     const startedPhase = phase();
     if (startedPhase === "ended") return;
     const startedCapture = capture();
+    if (startedCapture && !updateMonitoredTracks) return;
     const previousStream = stream();
     const existingAudioTracks = (previousStream?.getAudioTracks() ?? [])
       .filter((track) => track.readyState !== "ended");
     const keepAudio = existingAudioTracks.length > 0;
     const next = facingMode() === "user" ? "environment" : "user";
+    const flipStillValid = () =>
+      !disposed &&
+      !busy() &&
+      phase() === startedPhase &&
+      capture() === startedCapture &&
+      (!startedCapture || Boolean(updateMonitoredTracks));
 
     setFlipping(true);
     setError("");
@@ -252,7 +259,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         throw new Error("No camera video track");
       }
 
-      if (disposed || phase() !== startedPhase || capture() !== startedCapture) {
+      if (!flipStillValid()) {
         stopTracks(openedTracks);
         return;
       }
@@ -274,7 +281,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           stopTracks(usedNewTracks);
           throw replaceError;
         }
-        if (disposed || phase() !== startedPhase || capture() !== startedCapture) {
+        if (!flipStillValid()) {
           stopTracks(usedNewTracks);
           return;
         }
@@ -296,7 +303,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (track !== nextVideoTrack) track.stop();
       }
     } catch {
-      if (!disposed && phase() === startedPhase && capture() === startedCapture) {
+      if (flipStillValid()) {
         setError("The other camera could not be opened.");
       }
     } finally {
@@ -409,7 +416,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Flip camera"
       class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-      disabled={flipping() || busy() || phase() === "ended"}
+      disabled={flipping() || busy() || !stream() || phase() === "ended"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"

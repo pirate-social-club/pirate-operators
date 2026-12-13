@@ -293,10 +293,16 @@ export async function startLiveCapture(
             frame.close();
             return;
           }
-          const sample = new VideoSample(frame, {
-            timestamp: nextTimestampSeconds(performance.now()),
-            duration: frameDurationSeconds,
-          });
+          let sample: VideoSample;
+          try {
+            sample = new VideoSample(frame, {
+              timestamp: nextTimestampSeconds(performance.now()),
+              duration: frameDurationSeconds,
+            });
+          } catch (error) {
+            frame.close();
+            throw error;
+          }
           submitVideoSample(sample);
         },
       });
@@ -349,11 +355,16 @@ export async function startLiveCapture(
       timer = setInterval(() => {
         if (detached || videoClosed || canceled || finalized || inFlightFrames >= maxInFlightFrames) return;
         if (element.readyState < 2 || element.videoWidth <= 0 || element.videoHeight <= 0) return;
-        const sample = new VideoSample(element, {
-          timestamp: nextTimestampSeconds(performance.now()),
-          duration: frameDurationSeconds,
-        });
-        submitVideoSample(sample);
+        try {
+          const sample = new VideoSample(element, {
+            timestamp: nextTimestampSeconds(performance.now()),
+            duration: frameDurationSeconds,
+          });
+          submitVideoSample(sample);
+        } catch (error) {
+          cleanup();
+          sourceFailed(error);
+        }
       }, Math.round(1000 / frameRate));
       return { detach: cleanup };
     }

@@ -20,6 +20,7 @@ let video: { fail: (error: Error) => void };
 let videoConfig: Record<string, unknown> | undefined;
 let addedSamples: RecordedSample[] = [];
 let nextVideoAddError: Error | undefined;
+let nextVideoSampleError: Error | undefined;
 let audioInstances = 0;
 let finalize: () => Promise<void>;
 vi.mock("mediabunny", () => {
@@ -40,6 +41,11 @@ vi.mock("mediabunny", () => {
     duration: number;
     closed = false;
     constructor(data: { id?: string; close?: () => void }, init: { timestamp: number; duration?: number }) {
+      if (nextVideoSampleError) {
+        const error = nextVideoSampleError;
+        nextVideoSampleError = undefined;
+        throw error;
+      }
       this.data = data;
       this.timestamp = init.timestamp;
       this.duration = init.duration ?? 0;
@@ -100,6 +106,7 @@ async function camera(upload = vi.fn<LiveCaptureOptions["upload"]>(async () => {
   vi.stubGlobal("isSecureContext", true);
   addedSamples = [];
   nextVideoAddError = undefined;
+  nextVideoSampleError = undefined;
   videoConfig = undefined;
   audioInstances = 0;
   const videoTrack = { kind: "video", readyState: "live", getSettings: () => ({ width: 1280, height: 720 }) };
@@ -372,4 +379,112 @@ test("replaceVideoTrack retains the previous camera when the replacement track i
 
   await session.stop();
   await expect(session.replaceVideoTrack(brokenRear)).rejects.toThrow("live_capture_closed");
+});
+
+test("processor path closes frame and reports failure when VideoSample construction throws synchronously", async () => {
+  const processors = fakeProcessorRegistry();
+  const { session, failed, videoTrack } = await camera();
+
+  const sampleError = new Error("frame wrap failed");
+  nextVideoSampleError = sampleError;
+  const frame = processors.push(videoTrack, "front-bad", 0);
+
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledWith(sampleError));
+  expect(frame.closed).toBe(true);
+  expect(addedSamples).toHaveLength(0);
+
+  await expect(session.stop()).rejects.toBe(sampleError);
+});
+
+test("hidden video fallback samples frames across flip, retains previous camera on play failure, and cleans up on synchronous VideoSample error", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("MediaStreamTrackProcessor", undefined);
+  class FakeMediaStream {
+    readonly tracks: MediaStreamTrack[];
+    constructor(tracks: MediaStreamTrack[] = []) {
+      this.tracks = tracks;
+    }
+    getTracks() { return this.tracks; }
+    getVideoTracks() { return this.tracks.filter((track) => track.kind === "video"); }
+    getAudioTracks() { return this.tracks.filter((track) => track.kind === "audio"); }
+  }
+  vi.stubGlobal("MediaStream", FakeMediaStream);
+
+  let nextPlayError: Error | undefined;
+  const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
+    if (nextPlayError) {
+      const error = nextPlayError;
+      nextPlayError = undefined;
+      throw error;
+    }
+    Object.defineProperties(this, {
+      readyState: { value: 2, configurable: true },
+      videoWidth: { value: 1280, configurable: true },
+      videoHeight: { value: 720, configurable: true },
+    });
+  });
+  const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  try {
+    const { session, failed, videoTrack } = await camera();
+    const initialVideos = [...document.body.querySelectorAll("video")];
+    expect(initialVideos).toHaveLength(1);
+    const firstVideo = initialVideos[0]!;
+    expect((firstVideo.srcObject as unknown as FakeMediaStream).tracks).toEqual([videoTrack]);
+
+    await vi.advanceTimersByTimeAsync(70);
+    expect(addedSamples.length).toBeGreaterThanOrEqual(2);
+    expect(addedSamples[0]!.data).toBe(firstVideo);
+    expect(addedSamples[1]!.timestamp).toBeGreaterThan(addedSamples[0]!.timestamp);
+
+    // Camera flip mounts a new hidden video, removes the old one, and keeps timestamps monotonic.
+    const rearTrack = { kind: "video", readyState: "live", getSettings: () => ({ width: 1920, height: 1080 }) } as unknown as MediaStreamTrack;
+    await session.replaceVideoTrack(rearTrack);
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(firstVideo.srcObject).toBeNull();
+    expect(firstVideo.isConnected).toBe(false);
+
+    const flippedVideos = [...document.body.querySelectorAll("video")];
+    expect(flippedVideos).toHaveLength(1);
+    const secondVideo = flippedVideos[0]!;
+    expect((secondVideo.srcObject as unknown as FakeMediaStream).tracks).toEqual([rearTrack]);
+    expect(audioInstances).toBe(1);
+
+    const beforeFlipCount = addedSamples.length;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(addedSamples.length).toBeGreaterThan(beforeFlipCount);
+    expect(addedSamples.at(-1)!.data).toBe(secondVideo);
+    expect(addedSamples.at(-1)!.timestamp).toBeGreaterThan(addedSamples[beforeFlipCount - 1]!.timestamp);
+
+    // Failed play on replacement cleans up the failed element and retains the active hidden video.
+    const brokenTrack = { kind: "video", readyState: "live", getSettings: () => ({}) } as unknown as MediaStreamTrack;
+    nextPlayError = new Error("play rejected");
+    await expect(session.replaceVideoTrack(brokenTrack)).rejects.toThrow("play rejected");
+    expect([...document.body.querySelectorAll("video")]).toEqual([secondVideo]);
+    expect(failed).not.toHaveBeenCalled();
+
+    const afterRejectedFlipCount = addedSamples.length;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(addedSamples.length).toBeGreaterThan(afterRejectedFlipCount);
+    expect(addedSamples.at(-1)!.data).toBe(secondVideo);
+
+    // Synchronous VideoSample construction throw in the interval is routed to session.error and cleans up the hidden video.
+    const syncError = new Error("video element sample failed");
+    nextVideoSampleError = syncError;
+    const countBeforeError = addedSamples.length;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(failed).toHaveBeenCalledWith(syncError);
+    expect(secondVideo.isConnected).toBe(false);
+    expect(secondVideo.srcObject).toBeNull();
+    expect([...document.body.querySelectorAll("video")]).toHaveLength(0);
+
+    // Timer was stopped so subsequent ticks do not keep sampling or throwing.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(addedSamples).toHaveLength(countBeforeError);
+    await expect(session.stop()).rejects.toBe(syncError);
+  } finally {
+    playSpy.mockRestore();
+    pauseSpy.mockRestore();
+    document.body.replaceChildren();
+  }
 });
