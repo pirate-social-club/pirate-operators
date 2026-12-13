@@ -236,13 +236,27 @@ export function StoragePage(
 
 export function ConnectWalletPage(props: {
   connecting?: boolean;
+  address?: string;
+  addressError?: string;
   error?: "not-finished" | "popup-blocked";
   onBack?: () => void;
   onConnect?: () => void;
 }) {
   return (
     <SetupShell step="approve">
-      <SetupHeading line="This wallet controls your community." onBack={props.onBack} title="Connect your wallet" />
+      <SetupHeading
+        line="This wallet controls your community."
+        onBack={props.connecting ? undefined : props.onBack}
+        title="Connect your wallet"
+      />
+      <Show when={props.address}>
+        {(address) => (
+          <p class="[overflow-wrap:anywhere]" role="status">
+            {props.connecting ? "Checking control of " : "Connect to verify control of "}{address()}.
+          </p>
+        )}
+      </Show>
+      <Show when={props.addressError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
     </SetupShell>

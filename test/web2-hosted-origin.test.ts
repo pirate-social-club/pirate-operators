@@ -4,6 +4,7 @@ import test from "node:test";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { createWeb2WizardClient } from "../apps/community-wizard/src/web2-api.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
+import { jpeg } from "./fixtures/community-image.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 import {
   hostedOriginFixture,
@@ -66,6 +67,31 @@ for (const communityAddress of [ens, hns])
       assert.equal(f.attempts.length, 1);
     },
   );
+
+test("a named reservation retains the approved display name and images through an interrupted allocation", async (t) => {
+  const f = await hostedOriginFixture(t);
+  const identity = { name: "Community studio", images: { publish: true, avatar: jpeg, cover: jpeg } };
+  await f.send("identity-save", identity);
+  f.state.dropAllocation = true;
+  await assert.rejects(f.prepare(hns), /web2_origin_issuer_unavailable/);
+  const saved = await f.read();
+  await writeFile(f.journal, JSON.stringify({ ...saved, identity: { ...identity, name: "Other studio" } }));
+  await assert.rejects(f.open(), /web2_original_unreadable/);
+  await writeFile(f.journal, JSON.stringify(saved));
+  await f.restart();
+  await assert.rejects(f.send("identity-save", { name: "Other studio" }), /web2_original_selection_changed/);
+  f.state.dropAllocation = false;
+  const view = await f.send("resume-prepare");
+  assert.equal(view.selection?.name, identity.name);
+  assert.equal(view.selection?.origin, origin);
+  assert.deepEqual(view.communityAddress, hns);
+  assert.deepEqual(f.attempts[1], f.attempts[0]);
+  assert.ok(!f.preparations[0].includes(jpeg));
+  await f.send("authorize", { signature: "0x01" });
+  await assert.rejects(f.send("installation-prepare"), /stop before host effects/);
+  assert.deepEqual(f.drafts[0].images, identity.images);
+  assert.equal(f.drafts[0].name, identity.name);
+});
 
 test("lost allocation then lost prepare recover one identity without switching address, controller or host", async (t) => {
   const f = await hostedOriginFixture(t);

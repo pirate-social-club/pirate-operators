@@ -1,5 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
-import { Button, IconGlobe, IconLink, TokenETH, cn } from "../design-system.ts";
+import { cn } from "../design-system.ts";
+import { DomainOptions, type Address, type Kind } from "../setup/domain-options.tsx";
+export type { Address, Kind };
 import {
   CopyButton,
   type CopyStatus,
@@ -11,14 +13,6 @@ import {
 } from "../setup/setup-shell.tsx";
 import { RecordRow } from "../setup/setup-pages.tsx";
 import { Actions, Hint, Step, TextAction } from "./preview-parts.tsx";
-
-const choices = {
-  web: { label: "Web2 domain", hint: "Opens in any browser.", icon: IconGlobe },
-  hns: { label: "Handshake TLD", hint: "Opens in browsers that support Handshake.", icon: IconLink },
-  ens: { label: "ENS name", hint: "Opens in browsers that support ENS.", icon: TokenETH },
-};
-export type Kind = keyof typeof choices;
-export type Address = { kind: Kind; name: string; confirmed: boolean };
 
 export function DomainsPage(props: {
   addresses: Address[];
@@ -37,70 +31,34 @@ export function DomainsPage(props: {
         title="Domains"
         line={!props.home ? "Add one or more. The first one you add is your home address." : undefined}
       />
-      <div class="divide-y divide-border-soft rounded-2xl border border-border">
-        <For each={rows()}>
-          {(kind) => {
-            const choice = choices[kind];
-            const Icon = choice.icon;
-            return (
-              <div class="flex items-center gap-3 px-3 py-4 sm:gap-4 sm:px-5">
-                <span class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
-                  <Icon class="size-[22px]" />
-                </span>
-                <Show
-                  when={props.addresses.find((a) => a.kind === kind)}
-                  fallback={
-                    <>
-                      <div class="flex-1">
-                        <p class="text-base font-semibold">{choice.label}</p>
-                        <Hint>{choice.hint}</Hint>
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        class="border border-border bg-transparent"
-                        aria-label={`Add ${choice.label}`}
-                        onClick={() => props.add(kind)}
-                      >
-                        Add
-                      </Button>
-                    </>
-                  }
+      <DomainOptions
+        rows={rows()}
+        addresses={props.addresses}
+        add={props.add}
+        render={(address) => (
+          <>
+            <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              <p class="text-base font-semibold">
+                {address.name}
+                {props.home === address.kind ? " · Home" : ""}
+              </p>
+            </div>
+            <div class="flex flex-col-reverse items-end gap-1 sm:flex-row sm:gap-4">
+              <Show when={props.home !== address.kind && address.confirmed}>
+                <TextAction
+                  label={`Make home · ${address.name}`}
+                  onClick={() => props.makeHome(address.kind)}
                 >
-                  {(address) => (
-                    <>
-                      <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                        <p class="text-base font-semibold">
-                          {address().name}
-                          {props.home === kind ? " · Home" : ""}
-                        </p>
-                      </div>
-                      <div class="flex flex-col-reverse items-end gap-1 sm:flex-row sm:gap-4">
-                        <Show when={props.home !== kind && address().confirmed}>
-                          <TextAction
-                            label={`Make home · ${address().name}`}
-                            onClick={() => props.makeHome(kind)}
-                          >
-                            Make home
-                          </TextAction>
-                        </Show>
-                        <span
-                          class={cn(
-                            "text-sm font-medium",
-                            address().confirmed ? "text-success" : "text-warning",
-                          )}
-                        >
-                          {address().confirmed ? "Connected" : "Confirming"}
-                        </span>
-                      </div>
-                    </>
-                  )}
-                </Show>
-              </div>
-            );
-          }}
-        </For>
-      </div>
+                  Make home
+                </TextAction>
+              </Show>
+              <span class={cn("text-sm font-medium", address.confirmed ? "text-success" : "text-warning")}>
+                {address.confirmed ? "Connected" : "Confirming"}
+              </span>
+            </div>
+          </>
+        )}
+      />
       <SetupAction disabled={!props.home} label="Continue" onClick={props.next} />
     </SetupShell>
   );

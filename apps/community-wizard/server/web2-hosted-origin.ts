@@ -270,6 +270,7 @@ export function checkHostedOriginal(
   bytes32(b.installationId);
   insist(
     b.schema === "pirate.community-origin-binding/1" &&
+      b.displayName === (journal.identity?.name ?? b.communityAddress.name) &&
       b.controller !== b.publisher &&
       hostId &&
       b.hostInstallationId === hostId &&

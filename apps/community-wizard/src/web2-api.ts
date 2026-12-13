@@ -1,3 +1,4 @@
+import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
 import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
 import type {
   Web2ActionView,
@@ -185,7 +186,18 @@ export function createWeb2WizardClient(
       throw Error(
         "This runner serves an incompatible setup model. Retain its original state.",
       );
-    return value as unknown as Web2Snapshot;
+    const snapshot = value as unknown as Web2Snapshot;
+    const { communityAddress, selection } = snapshot.view;
+    // Never treat a named reservation as an application URL. A missing
+    // selection can still be resumed, but an issued origin must be HTTPS.
+    if (communityAddress && selection) httpsOrigin(selection.origin);
+    const expected = action === "prepare" ? input.communityAddress : current?.view.communityAddress;
+    if (
+      record(expected) &&
+      (!communityAddress || communityAddress.kind !== expected.kind || communityAddress.name !== expected.name)
+    )
+      throw Error("The server did not retain the selected community address.");
+    return snapshot;
   }
   return {
     state: () => request(),

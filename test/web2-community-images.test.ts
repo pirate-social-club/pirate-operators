@@ -20,9 +20,7 @@ import { releasePostsFixture } from "./fixtures/release-posts.ts";
 import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 
-// Two pixels square, no metadata or external resources.
-const jpeg =
-  "/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAF/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AAEBT/9k=";
+import { jpeg } from "./fixtures/community-image.ts";
 
 test("installed Web2 community exposes only the images approved for this draft", async (t) => {
   const inputs = await wizardInputs();

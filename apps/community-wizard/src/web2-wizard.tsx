@@ -2,6 +2,14 @@ import { createEffect, createSignal, Match, onSettled, Show, Switch } from "soli
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
+import {
+  AddCommunityAddressPage,
+  CommunityDomainsPage,
+  addressCorrection,
+  entrance,
+  type CommunityAddress,
+  type NameKind,
+} from "./setup/community-address.tsx";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
@@ -69,7 +77,7 @@ import "./setup/setup.css";
  * once on their own. A failed step stops on "Setup stopped" with Try again,
  * which re-derives the page from a fresh snapshot. */
 
-type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "speech" | "wallet";
+type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
@@ -110,6 +118,8 @@ export function Web2Wizard() {
   const [domainError, setDomainError] = createSignal(false);
   const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
   const [token, setToken] = createSignal("");
+  const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
+  const [addressError, setAddressError] = createSignal<string>();
   const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
@@ -155,7 +165,22 @@ export function Web2Wizard() {
     },
   });
   const telegram = () => view()?.telegram ?? null;
-  const continuation = () => Boolean(view()?.selection);
+  const supportedNames = () => {
+    const v = view();
+    const kinds = v?.supportedCommunityAddresses;
+    if (!v?.signingOrigin || !v.serverPublisher || !Array.isArray(kinds)) return [];
+    return (["hns", "ens"] as const).filter((kind) => kinds.includes(kind));
+  };
+  const supportedDraft = () => {
+    const draft = addressDraft();
+    return draft && supportedNames().includes(draft.kind) ? draft : undefined;
+  };
+  const editingKind = () => {
+    const current = activeScreen();
+    if (current === "ens" || current === "hns") return current;
+  };
+  // A retained reservation owns the next step even before an origin is issued.
+  const continuation = () => Boolean(view()?.selection || view()?.communityAddress);
   const installRunning = () => view()?.observation?.state === "running";
   const operations = (kind: "registration" | "topup") =>
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
@@ -198,6 +223,8 @@ export function Web2Wizard() {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
+      const correction = addressCorrection(stopped.code);
+      if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required";
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
@@ -311,6 +338,11 @@ export function Web2Wizard() {
     setFailure(null);
     setDomainError(false);
     setDnsNotice(undefined);
+    if (addressDraft() && !supportedDraft()) {
+      setAddressDraft(undefined);
+      if (next === "wallet" || next === "storage" || next === "speech") next = "addresses";
+    }
+    setAddressError(undefined);
     setStorageError(undefined);
     speechKey.clear();
     setConnectError(undefined);
@@ -326,7 +358,7 @@ export function Web2Wizard() {
   };
   const nav = {
     open: (step: SetupStep) => {
-      if (step === "approve") return;
+      if (step === "approve" || busy() || view()?.busy) return;
       if (continuation()) {
         speechKey.clear();
         if (step === "storage") {
@@ -379,13 +411,22 @@ export function Web2Wizard() {
     setDnsNotice(undefined);
     if (!(await perform(() => send("dns-check")))) return;
     const control = dns()?.control;
-    if (control === "verified") go("addresses");
-    else if (control === "unanswered") setDnsNotice("not-found");
+    if (control === "verified") {
+      setAddressDraft(undefined);
+      go("addresses");
+    } else if (control === "unanswered") setDnsNotice("not-found");
     else if (control === "unavailable") setDnsNotice("check-failed");
+  }
+  function chooseDomain(kind: NameKind | "web") {
+    if (kind === "web") {
+      go(dns()?.selection && !dnsVerified() ? "records" : "add-domain");
+    } else if (supportedNames().includes(kind)) go(kind);
   }
   async function leaveAddresses() {
     // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
+    if (supportedDraft()) return go("storage");
+    if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
         return;
@@ -702,7 +743,11 @@ export function Web2Wizard() {
 
   // Wallet and enrollment ------------------------------------------------
   async function connectAndPrepare() {
+    if (continuation() || busy() || view()?.busy) return;
+    const draft = supportedDraft();
+    if (addressDraft() ? !draft : !dnsVerified()) return go("addresses");
     setConnectError(undefined);
+    setAddressError(undefined);
     await perform(async () => {
       const account = await wallet()
         .connect()
@@ -713,9 +758,18 @@ export function Web2Wizard() {
         controller: account.address,
         publisher: view()!.serverPublisher?.address ?? "",
         noticeAccepted: true,
+        ...(draft && { communityAddress: draft }),
       });
     });
     const f = failure();
+    // perform has reread the host. A retained choice must resume in place.
+    const correction = f?.kind === "stopped" && addressCorrection(f.code);
+    if (draft && correction && !continuation()) {
+      setFailure(null);
+      if (!supportedDraft()) return go("addresses");
+      setAddressError(correction);
+      return;
+    }
     if (f?.kind === "approval" && f.error !== "wrong-wallet" && f.error !== "expired") {
       setFailure(null);
       setConnectError(f.error);
@@ -818,8 +872,12 @@ export function Web2Wizard() {
   const nextStage = (): Stage => {
     const v = view()!;
     const publishing = v.publishing;
-    if (v.enrollmentStep === "prepare")
-      return { page: "wait", kind: "resuming", auto: ["resume", () => send("resume-prepare")] };
+    if (v.enrollmentStep === "prepare" || (v.communityAddress && !v.selection))
+      return {
+        page: "wait",
+        kind: "resuming",
+        auto: ["resume", () => send("resume-prepare"), { unsettled: "Setup couldn’t finish preparing your community." }],
+      };
     if (v.enrollmentStep === "approve")
       return {
         page: "approve",
@@ -1226,7 +1284,12 @@ export function Web2Wizard() {
     }
     const rows = [
       { label: "Community", value: v.selection!.name },
-      { label: "Address", value: new URL(v.selection!.origin).host },
+      ...(v.communityAddress
+        ? [
+            { label: "Verified name", value: entrance(v.communityAddress) },
+            { label: "Sign-in and posting", value: v.selection!.origin },
+          ]
+        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (f?.kind === "approval" && f.error === "wrong-wallet")
@@ -1312,6 +1375,32 @@ export function Web2Wizard() {
                   }}
                 />
               </Match>
+              <Match when={activeScreen() === "addresses" && supportedNames().length > 0}>
+                <CommunityDomainsPage
+                  kinds={supportedNames()}
+                  dns={Boolean(dns())}
+                  verifiedDomain={dnsVerified() ? hostname() : undefined}
+                  draft={supportedDraft()}
+                  add={chooseDomain}
+                  next={() => void leaveAddresses()}
+                />
+              </Match>
+              <Match when={editingKind()}>
+                {(kind) => (
+                  <AddCommunityAddressPage
+                    kind={kind()}
+                    initial={supportedDraft()?.kind === kind() ? supportedDraft()?.name : undefined}
+                    back={() => go("addresses")}
+                    save={(address) => {
+                      setAddressDraft(address);
+                      go("addresses");
+                    }}
+                  />
+                )}
+              </Match>
+              <Match when={activeScreen() === "addresses" && !dns()}>
+                <StatusPage kind="cant-continue" />
+              </Match>
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
@@ -1350,7 +1439,9 @@ export function Web2Wizard() {
                   </Match>
                   <Match when={true}>
                     <ConnectWalletPage
-                      connecting={busy()}
+                      connecting={busy() || Boolean(view()?.busy)}
+                      address={supportedDraft() && entrance(supportedDraft()!)}
+                      addressError={addressError()}
                       error={connectError()}
                       onBack={() => go("speech")}
                       onConnect={() => void connectAndPrepare()}
