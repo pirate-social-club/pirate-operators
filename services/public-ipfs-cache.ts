@@ -3,7 +3,7 @@
 // checked by each caller before resolving these bytes.
 import { hexToBytes, type Hex } from "viem";
 import {
-  readBounded,
+  readBoundedStream,
   type PublicIpfsCache,
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
@@ -22,7 +22,7 @@ export function publicIpfsCache(media: R2Bucket): PublicIpfsCache {
         await stored.body.cancel();
         insist(false, "ipfs_content_too_large", 503);
       }
-      return readBounded(new Response(stored.body), maximum);
+      return readBoundedStream(stored.body, maximum);
     },
     async write(uri, digest, bytes) {
       await media.put(publicIpfsCacheKey(uri, digest), new Uint8Array(bytes), {

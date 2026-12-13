@@ -6,7 +6,7 @@ import {
 } from "../packages/community/common.ts";
 import {
   fetchPublicIpfs,
-  readBounded,
+  readBoundedStream,
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
@@ -470,7 +470,7 @@ export async function publicVideoBytes(
       async read(_uri, _digest, maximum) {
         const object = await service.ports.bucket.get(key);
         if (!object) return;
-        return readBounded(new Response(object.body), maximum);
+        return readBoundedStream(object.body, maximum);
       },
       async write() {},
     },

@@ -108,8 +108,23 @@ export async function readBounded(
   requireOk = true,
 ) {
   insist((!requireOk || response.ok) && response.body, "ipfs_unavailable", 503);
-  const reader = response.body.getReader(),
-    chunks: Uint8Array[] = [];
+  return readBoundedStream(response.body, maximum);
+}
+
+// DOM and Workers stream readers differ in whether a completed read
+// includes a value. Only consume the bytes of unfinished reads.
+export async function readBoundedStream(
+  stream: {
+    getReader(): {
+      read(): Promise<{ done: true } | { done: false; value: Uint8Array }>;
+      cancel(): Promise<unknown>;
+      releaseLock(): void;
+    };
+  },
+  maximum: number,
+) {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
