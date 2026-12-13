@@ -184,6 +184,7 @@ export function SongPicker(props: {
     pending?.abort();
     pending = undefined;
     audio?.pause();
+    setPreview({ kind: "idle" });
   };
   onCleanup(() => {
     ++loadGeneration;
@@ -196,6 +197,15 @@ export function SongPicker(props: {
     return current.kind === "idle" ? undefined : current.postId;
   };
 
+  const playPreview = (element: HTMLAudioElement, postId: string) => {
+    const attempt = { kind: "playing", postId } as const;
+    setPreview(attempt);
+    void element.play().catch(() => {
+      if (pending && preview() === attempt)
+        setPreview({ kind: "unavailable", postId });
+    });
+  };
+
   const togglePreview = (postId: string) => {
     const current = preview();
     if (current.kind !== "idle" && current.postId === postId) {
@@ -205,13 +215,10 @@ export function SongPicker(props: {
         return;
       }
       if (current.kind === "paused" && audio) {
-        setPreview({ kind: "playing", postId });
-        void audio
-          .play()
-          .catch(() => setPreview({ kind: "unavailable", postId }));
+        playPreview(audio, postId);
         return;
       }
-      if (current.kind === "loading" || current.kind === "unavailable") return;
+      if (current.kind === "loading") return;
     }
     stopPreview();
     if (!previewSource || !audio) {
@@ -231,11 +238,7 @@ export function SongPicker(props: {
         }
         element.src = url;
         element.currentTime = 0;
-        setPreview({ kind: "playing", postId });
-        void element.play().catch(() => {
-          if (!controller.signal.aborted)
-            setPreview({ kind: "unavailable", postId });
-        });
+        playPreview(element, postId);
       },
       () => {
         if (!controller.signal.aborted)
