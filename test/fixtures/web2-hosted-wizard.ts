@@ -1014,6 +1014,9 @@ export async function hostedWizardFixture(
             origin + path,
             {
               method,
+              // Simulate a separate operator. Never reuse a fixture socket
+              // that could have closed while the browser was running.
+              agent: false,
               headers: {
                 "content-type": "application/json",
                 ...(overrides.pair === false

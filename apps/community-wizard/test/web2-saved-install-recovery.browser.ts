@@ -569,21 +569,26 @@ test("an unconfirmed install completing elsewhere leaves failed storage reconcil
       expect((await route.fetch()).status()).toBe(200);
       await route.abort("failed");
     }, { times: 1 });
+    let stoppedView: unknown;
     await page.route("**/api/web2/storage-reconcile", async (route) => {
       f.timeoutNextApply();
       const timeout = await f.post("install", { ...approvedPlan, installationSignature: installSignature });
       expect(timeout.status).toBe(503);
       expect(timeout.body.code).toBe("web2_installation_start_timeout");
+      // Observe only the browser refresh caused by the lost reconciliation.
+      // Read its real body once, before forwarding it unchanged to the page.
+      await page.route("**/api/web2/state", async (refresh) => {
+        const response = await refresh.fetch();
+        expect(response.status()).toBe(200);
+        stoppedView = (await response.json()).view;
+        await refresh.fulfill({ response });
+      }, { times: 1 });
       await route.abort("failed");
     }, { times: 1 });
-    const stoppedState = page.waitForResponse(async (response) => {
-      if (!response.url().endsWith("/api/web2/state") || !response.ok()) return false;
-      return (await response.json()).view.installationUnconfirmed === true;
-    }, { timeout: 10_000 });
     await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    expect((await (await stoppedState).json()).view.installationApproved).toBe(true);
-    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 10_000 });
+    expect(stoppedView).toMatchObject({ installationUnconfirmed: true, installationApproved: true });
     const requestId = storageRequests[0]?.requestId;
     expect(requestId).toMatch(/^[0-9a-f]{32}$/);
     expect(storageRequests).toEqual([
@@ -608,8 +613,15 @@ test("an unconfirmed install completing elsewhere leaves failed storage reconcil
     expect(installRequests).toBe(0);
     expect((await f.state()).mediaStorage?.pinCount).toBe(4);
   } finally {
-    await f.close();
-    process.chdir(previous);
+    try {
+      await page.unrouteAll({ behavior: "wait" });
+    } finally {
+      try {
+        await f.close();
+      } finally {
+        process.chdir(previous);
+      }
+    }
   }
 });
 
