@@ -24,6 +24,8 @@ import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts
 import type { Web2SetupInputs } from "../../apps/community-wizard/server/web2-setup.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
+import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
+import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
@@ -706,13 +708,17 @@ export async function createProductionWeb2BootstrapInputs(
         draft,
       );
     };
-    const publishingReader = await createWeb2PublishingSetup(cfg.wizardDirectory, {
+    const openReader = () => createWeb2PublishingSetup(cfg.wizardDirectory, {
       hostInstallationId: cfg.installationId, publisher: publisherProof,
       publishing: { chain, grants, authenticateEnrollment: authenticateScopedEnrollment, resolvePrivatePracticeRevision },
       now: () => Math.floor(Date.now() / 1000),
     });
+    const pendingCutover = await renewalCutoverPin(bindingPolicy.bindingDirectory);
+    let publishingReader = pendingCutover ? null : await openReader();
+    let recoveryStarted = false;
     const currentAttachment = async () =>
       attachmentCallScope.run({}, async () => {
+        insist(publishingReader, "web2_renewal_recovery_required", 409);
         const { plan, draft } = await consumedOriginal();
         insist(plan, "web2_publishing_registration_required", 409);
         const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(activationFile),
@@ -724,6 +730,17 @@ export async function createProductionWeb2BootstrapInputs(
         return attachment;
       });
     return {
+      ...(pendingCutover ? {
+        async resumeRenewalCutover(wizardDirectory: string) {
+          insist(!recoveryStarted && wizardDirectory === cfg.wizardDirectory, "web2_renewal_cutover_changed", 409);
+          recoveryStarted = true;
+          await resumePublishingBeforeBinding({
+            wizardDirectory, lease, trust: cfg.trust, bootstrap: cfg.bootstrap, policy: cfg.bindingPolicy,
+            managedInputsTrust: cfg.managedInputsTrust, publisherPolicy: policy, now: Date.now,
+          }, cfg.managedInputsFile, pendingCutover);
+          publishingReader = await openReader();
+        },
+      } : {}),
       communityStorage: { channel, keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration,
         send: proofSeam.pinTransport ?? pinataFallbackTransport((request: Request) => fetch(request)),
         registeredAttachment: currentAttachment,
@@ -776,6 +793,7 @@ export async function createProductionWeb2BootstrapInputs(
         signAdmission: (body) => signDynamic("host-admission", body, body.generation),
         signProfile: (body, generation, witness) => signDynamic("install-plan", body, generation, witness) },
       async createWizard(input) {
+        insist(publishingReader, "web2_renewal_recovery_required", 409);
         await privateDirectory(input.directory);
         let dns: Web2SetupInputs["dns"];
         if (!named) {
