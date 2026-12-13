@@ -173,7 +173,7 @@ export function Web2Wizard() {
   };
   const supportedDraft = () => {
     const draft = addressDraft();
-    return draft && supportedNames().includes(draft.kind) ? draft : undefined;
+    return !dnsVerified() && draft && supportedNames().includes(draft.kind) ? draft : undefined;
   };
   const editingKind = () => {
     const current = activeScreen();
@@ -416,6 +416,14 @@ export function Web2Wizard() {
       go("addresses");
     } else if (control === "unanswered") setDnsNotice("not-found");
     else if (control === "unavailable") setDnsNotice("check-failed");
+  }
+  async function removeDomain() {
+    const challenge = dns()?.challenge?.value;
+    if (busy() || !dnsVerified() || !challenge) return;
+    if (await perform(() => send("dns-clear", { hostname: hostname(), challenge }))) {
+      setAddressDraft(undefined);
+      go("addresses");
+    }
   }
   function chooseDomain(kind: NameKind | "web") {
     if (kind === "web") {
@@ -766,7 +774,7 @@ export function Web2Wizard() {
     const correction = f?.kind === "stopped" && addressCorrection(f.code);
     if (draft && correction && !continuation()) {
       setFailure(null);
-      if (!supportedDraft()) return go("addresses");
+      if (!supportedDraft()) go("addresses");
       setAddressError(correction);
       return;
     }
@@ -1381,7 +1389,9 @@ export function Web2Wizard() {
                   dns={Boolean(dns())}
                   verifiedDomain={dnsVerified() ? hostname() : undefined}
                   draft={supportedDraft()}
-                  clear={() => setAddressDraft(undefined)}
+                  busy={busy() || Boolean(view()?.busy)}
+                  notice={addressError()}
+                  removeDomain={() => void removeDomain()}
                   add={chooseDomain}
                   next={() => void leaveAddresses()}
                 />

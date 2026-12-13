@@ -26,6 +26,8 @@ function candidate(kind: NameKind, input: string): CommunityAddress | undefined 
 
 export function addressCorrection(code?: string) {
   switch (code) {
+    case "web2_verified_domain_selected":
+      return "A domain was verified in another window. Review it in Addresses before continuing.";
     case "web2_community_address_invalid":
       return "Check the spelling of your name in Addresses.";
     case "web2_name_verification_invalid":
@@ -48,11 +50,14 @@ export function CommunityDomainsPage(props: {
   dns: boolean;
   verifiedDomain?: string;
   draft?: CommunityAddress;
-  clear: () => void;
+  notice?: string;
+  removeDomain: () => void;
+  busy: boolean;
   add: (kind: Kind) => void;
   next: () => void;
 }) {
-  const rows = (): Kind[] => (props.dns ? ["web", ...props.kinds] : props.kinds);
+  const rows = (): Kind[] =>
+    props.verifiedDomain ? ["web"] : props.dns ? ["web", ...props.kinds] : props.kinds;
   const selected = (): Address[] => {
     if (props.draft) return [{ kind: props.draft.kind, name: entrance(props.draft), confirmed: false }];
     if (props.verifiedDomain) return [{ kind: "web", name: props.verifiedDomain, confirmed: true }];
@@ -61,6 +66,9 @@ export function CommunityDomainsPage(props: {
   return (
     <SetupShell step="addresses">
       <SetupHeading title="Domains" line="Choose one address for your community." />
+      <Show when={props.notice}>
+        <p class="text-sm leading-5 text-destructive-text" role="alert">{props.notice}</p>
+      </Show>
       <DomainOptions
         rows={rows()}
         addresses={selected()}
@@ -84,10 +92,16 @@ export function CommunityDomainsPage(props: {
           </>
         )}
       />
-      <Show when={props.draft && props.verifiedDomain}>
-        <Button variant="outline" onClick={props.clear}>Use verified domain</Button>
+      <Show when={props.verifiedDomain}>
+        <p class="text-sm text-muted-foreground">
+          Sign-in, posting and any connected Telegram bot will use this domain.
+          To choose a different address type, remove it from setup. Your DNS records stay unchanged.
+        </p>
+        <Button class="self-start" variant="outline" disabled={props.busy} onClick={props.removeDomain}>
+          Remove domain from setup
+        </Button>
       </Show>
-      <SetupAction disabled={!selected().length} label="Continue" onClick={props.next} />
+      <SetupAction disabled={props.busy || !selected().length} label="Continue" onClick={props.next} />
     </SetupShell>
   );
 }

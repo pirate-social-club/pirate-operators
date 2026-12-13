@@ -221,7 +221,20 @@ test("ordinary HTTPS still needs DNS control and never requests a hosted allocat
   await assert.rejects(f.prepare(), /web2_dns_control_required/);
   answer = dns.snapshot().challenge!.value;
   await dns.check();
+  for (const alternative of [ens, hns]) {
+    await assert.rejects(f.prepare(alternative), /web2_verified_domain_selected/);
+    assert.equal(f.attempts.length, 0);
+    assert.equal(f.preparations.length, 0);
+    assert.equal(f.pins.length, 0);
+  }
+  const original = { hostname: "audio.example", challenge: answer };
+  await assert.rejects(
+    f.send("dns-clear", { ...original, challenge: "stale" }),
+    /web2_revision_changed/,
+  );
+  assert.equal((await f.restart()).dns?.verifiedHostname, original.hostname);
   const ordinary = await f.prepare();
+  await assert.rejects(f.send("dns-clear", original), /web2_original_selection_changed/);
   assert.equal(ordinary.selection?.origin, "https://audio.example");
   assert.equal(ordinary.communityAddress, null);
   await f.restart();
@@ -300,4 +313,39 @@ test("a definitive reservation conflict releases the unallocated choice across r
   assert.equal(f.preparations.length, 0);
   f.state.reserved = false;
   assert.equal((await f.prepare(ens)).selection?.origin, origin);
+});
+
+test("only an explicit switch before enrollment frees the choice of a hosted address", async (t) => {
+  const f = await hostedOriginFixture(t);
+  const openDns = () => createWeb2DnsSetup({
+    directory: f.directory,
+    resolver: {
+      resolveTxt: async () => [[f.inputs.dns!.snapshot().challenge!.value]],
+      resolve4: async () => [],
+      resolve6: async () => [],
+    },
+  });
+  f.inputs.dns = await openDns();
+  await f.restart();
+  await f.send("identity-save", { name: "Audio" });
+  const hostname = "audio.example";
+  await f.send("dns-select", { name: "Audio", hostname });
+  const checked = await f.send("dns-check");
+  const previous = { hostname, challenge: checked.dns!.challenge!.value };
+  await f.send("dns-clear", previous);
+  f.inputs.dns = await openDns();
+  const reopened = await f.restart();
+  assert.equal(reopened.dns?.selection, null);
+  assert.equal(reopened.dns?.control, "unstarted");
+  assert.equal(reopened.identity?.name, "Audio");
+  await f.send("dns-select", { name: "Audio", hostname });
+  const fresh = await f.send("dns-check");
+  assert.notEqual(fresh.dns?.challenge?.value, previous.challenge);
+  await assert.rejects(f.send("dns-clear", previous), /web2_revision_changed/);
+  await f.send("dns-clear", { hostname, challenge: fresh.dns!.challenge!.value });
+  const chosen = await f.prepare(hns);
+  assert.equal(chosen.selection?.origin, origin);
+  assert.equal(f.attempts.length, 1);
+  await assert.rejects(f.send("dns-select", { name: "Audio", hostname }), /web2_original_selection_changed/);
+  assert.deepEqual((await f.restart()).selection, chosen.selection);
 });

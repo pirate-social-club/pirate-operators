@@ -188,7 +188,7 @@ test("DNS-only setup still requires proof and omits communityAddress", async ({ 
   expect(f.attempts).toHaveLength(0);
 });
 
-test("a named choice supersedes verified DNS and a lost reply resumes the original reservation", async ({
+test("explicitly removing the verified domain allows a named choice and a lost reply resumes the original reservation", async ({
   page,
   start,
 }, info) => {
@@ -201,6 +201,13 @@ test("a named choice supersedes verified DNS and a lost reply resumes the origin
   await button(page, "Continue").click();
   await button(page, "Check").click();
   await expect(page.getByText("Domain control verified")).toBeVisible();
+  await expect(button(page, "Add Handshake TLD")).toHaveCount(0);
+  await expect(button(page, "Add ENS name")).toHaveCount(0);
+  const challenge = f.web2.snapshot().dns!.challenge!.value;
+  await button(page, "Remove domain from setup").click();
+  await expect(page.getByText("audio.example")).toHaveCount(0);
+  expect(f.web2.snapshot().dns?.selection).toBeNull();
+  expect(f.attempts).toHaveLength(0);
   await button(page, "Add Handshake TLD").click();
   await page.getByLabel("Handshake TLD").fill("sound");
   await expect(page.getByText(/club\.sound/)).toBeVisible();
@@ -234,6 +241,7 @@ test("a named choice supersedes verified DNS and a lost reply resumes the origin
   expect(f.writes.filter((w) => w.action !== "identity-save")).toEqual([
     { action: "dns-select", body: expect.objectContaining({ hostname: "audio.example" }) },
     { action: "dns-check", body: expect.any(Object) },
+    { action: "dns-clear", body: expect.objectContaining({ hostname: "audio.example", challenge }) },
     { action: "prepare", body: { revision, ...roles, communityAddress: { kind: "ens", name: "sound.eth" } } },
     { action: "resume-prepare", body: { revision: retained } },
   ]);
@@ -288,4 +296,26 @@ test("a conflicting reservation allows a different name without repeating the or
   await button(page, "Continue").click();
   expect(f.attempts).toHaveLength(1);
   await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
+});
+
+test("a verified domain in another tab displaces a stale ENS draft before reservation", async ({ page, start }) => {
+  const f = await start(["ens"], true);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  await f.web2.send("dns-select", { name: "Sound club", hostname: "audio.example" });
+  await f.web2.send("dns-check", {});
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("alert")).toContainText("A domain was verified in another window");
+  await expect(page.getByText("audio.example", { exact: true })).toBeVisible();
+  expect(f.attempts).toHaveLength(0);
+  expect(f.preparations).toHaveLength(0);
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
+  expect(f.attempts).toHaveLength(0);
 });

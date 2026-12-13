@@ -698,6 +698,10 @@ export async function createWeb2Setup(
             "web2_original_selection_changed",
             409,
           );
+        // A stale named draft must never supersede a verified domain. An
+        // existing reservation still owns its original recovery operation.
+        if (named && !journal.hostedOrigin)
+          insist(!input.dns?.snapshot().verifiedHostname, "web2_verified_domain_selected", 409);
         const communityAddress = named ? hosted.select(body.communityAddress) : null;
         let dnsSelection: Pick<SelectionInput, "name" | "origin"> | undefined;
         if (!communityAddress) {
@@ -1366,7 +1370,13 @@ export async function createWeb2Setup(
     delete body.revision;
     busy = true;
     try {
-      if (action === "dns-select") await dns.select(body);
+      insist(!journal.hostedOrigin, "web2_original_selection_changed", 409);
+      if (action === "dns-clear") {
+        insist(!journal.request && journal.phase === "empty", "web2_original_selection_changed", 409);
+        insist(object(value).revision === journal.revision, "web2_revision_changed", 409);
+        exact(body, ["hostname", "challenge"]);
+        await dns.clear(body.hostname, body.challenge);
+      } else if (action === "dns-select") await dns.select(body);
       else if (action === "dns-check") await dns.check();
       else throw new CommunityError("web2_action_unknown", 400);
     } finally {

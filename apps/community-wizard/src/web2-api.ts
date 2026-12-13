@@ -43,6 +43,7 @@ export type Web2Action =
   | "telegram-disconnect"
   | "identity-save"
   | "dns-select"
+  | "dns-clear"
   | "dns-check";
 const actions: readonly string[] = [
   "prepare",
@@ -75,6 +76,7 @@ const actions: readonly string[] = [
   "telegram-disconnect",
   "identity-save",
   "dns-select",
+  "dns-clear",
   "dns-check",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
