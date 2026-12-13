@@ -268,6 +268,12 @@ export function createDancePrivateCatalogue(input: {
       "dance_private_policy_changed",
       409,
     );
+    return [
+      hostRowFence("dance_host_context", "community_id=?", [community], row),
+      await configurationFence(),
+    ];
+  }
+  async function configurationFence(): Promise<DanceFence> {
     const configRow = await db
       .prepare(
         "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
@@ -281,22 +287,19 @@ export function createDancePrivateCatalogue(input: {
       "dance_private_configuration_missing",
       503,
     );
-    return [
-      hostRowFence("dance_host_context", "community_id=?", [community], row),
-      {
-        sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
-        values: [
-          community,
-          config.app.origin,
-          community,
-          config.configurationRevision,
-          configRow.manifest_json,
-          configRow.manifest_sha256,
-          community,
-          config.configurationRevision,
-        ],
-      } satisfies DanceFence,
-    ];
+    return {
+      sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
+      values: [
+        community,
+        config.app.origin,
+        community,
+        config.configurationRevision,
+        configRow.manifest_json,
+        configRow.manifest_sha256,
+        community,
+        config.configurationRevision,
+      ],
+    };
   }
   async function account(actor: DancePrivateActor) {
     const row = await db
@@ -536,7 +539,16 @@ export function createDancePrivateCatalogue(input: {
   }
   async function operator(actor: DancePrivateActor) {
     if (input.operator) return input.operator(actor);
-    const fences = [...(await context()), await account(actor)];
+    return checkController(actor, await context());
+  }
+  // Public posts can precede the first Dance selection. Keep the verified
+  // configuration and account checks independent of private practice state.
+  async function publicVideoOperator(actor: DancePrivateActor) {
+    if (input.operator) return input.operator(actor);
+    return checkController(actor, [await configurationFence()]);
+  }
+  async function checkController(actor: DancePrivateActor, base: DanceFence[]) {
+    const fences = [...base, await account(actor)];
     if (input.currentConfiguration) {
       insist(
         canonical(await input.currentConfiguration()) === canonical(config),
@@ -1098,6 +1110,7 @@ export function createDancePrivateCatalogue(input: {
     context,
     account,
     operator,
+    publicVideoOperator,
     now: input.now,
     select,
     current,

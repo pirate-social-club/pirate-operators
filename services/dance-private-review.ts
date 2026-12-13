@@ -2808,7 +2808,7 @@ export class DancePrivateReviewService {
       if (input.media.purpose === "public-feed" && input.media.communityId === communityId) {
         const actor = await resolvePrivateActor(input.db, input.actor.accountId);
         if (!actor) return false;
-        const authority = await input.catalogue.operator(actor);
+        const authority = await input.catalogue.publicVideoOperator(actor);
         if (!authority.allowed) return false;
         await store.assert(checkedFences(authority.fences));
         return true;
