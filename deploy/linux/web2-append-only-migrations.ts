@@ -58,6 +58,7 @@ const STUDY_GRADER_V5_ENTRY = {
  * - private-dance-v1: 0022 + 0023 (pre-PR-139 privateDance)
  * - private-dance-rewards-expiry-v1: 0022 + 0023 + 0024 (current main privateDance + reward claim expiry)
  * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance)
+ * - live-after-study-v1: 0029 only, after Study v5 without legacy Live
  * - study-grader-v5-v1: 0028 only, on an installation that is otherwise current
  * - the two 0024 profiles again, each followed by 0028 */
 export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyMigrationProfile> =
@@ -83,6 +84,15 @@ export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyM
       privateDance: false,
       allowedAlteredTables: ["reward_offers"],
       migrations: [REWARD_CLAIM_EXPIRY_ENTRY],
+    },
+    {
+      id: "live-after-study-v1",
+      privateDance: "inherited",
+      allowedAlteredTables: [],
+      migrations: [{
+        name: "0029_live.sql",
+        sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
+      }],
     },
     {
       id: "study-grader-v5-v1",
@@ -695,7 +705,13 @@ export async function validateAppendOnlyMigrationTransition(
           appended[idx]!.sha256 === expected.sha256,
       ),
   );
-  if (!matchedProfile) {
+  if (
+    !matchedProfile ||
+    (matchedProfile.id === "live-after-study-v1" &&
+      (priorPrefix.at(-1)?.name !== STUDY_GRADER_V5_ENTRY.name ||
+        priorPrefix.at(-1)?.sha256 !== STUDY_GRADER_V5_ENTRY.sha256 ||
+        priorPrefix.some((m) => /^002[567]_/.test(m.name))))
+  ) {
     throw Error("web2_upgrade_unreviewed_migration_append_profile");
   }
 

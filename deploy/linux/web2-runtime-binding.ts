@@ -78,7 +78,7 @@ import {
   applyWeb2LiveToGraph,
   assertNoDirectLiveGraphBindings,
   validateWeb2LivePolicy,
-  WEB2_LIVE_REQUIRED_MIGRATIONS,
+  validateLiveMigrations,
   type Web2LivePolicySelection,
 } from "./web2-live-release.ts";
 import {
@@ -240,14 +240,7 @@ export async function validateWeb2PolicyFeatures(
   assertNoDirectLiveGraphBindings(policy.graph);
   if (policy.live) {
     validateWeb2LivePolicy(policy.live);
-    if (policy.live.enabled) {
-      for (const migration of WEB2_LIVE_REQUIRED_MIGRATIONS) {
-        assert(
-          Object.hasOwn(bootstrap.files, `sql/${migration}`),
-          `web2_live_migration_missing:${migration}`,
-        );
-      }
-    }
+    if (policy.live.enabled) validateLiveMigrations(bootstrap.files);
   }
   assertNoDirectPirateNamesGraphBindings(policy.graph);
   if (policy.pirateNames) {

@@ -86,6 +86,7 @@ const sha256Text = (text: string) =>
 function buildMigrationPlanDoc(options: {
   privateDance: boolean;
   studyGraderV5?: boolean;
+  liveSwarm?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -106,6 +107,7 @@ function buildMigrationPlanDoc(options: {
     media: true,
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
+    ...(options.liveSwarm ? { liveSwarm: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const migrations = JSON.parse(
@@ -334,6 +336,59 @@ test("pure-append SQL statement parser, bounded 0022+0023 profile, and exact b42
     () => verifyAppendOnlySchemaEquivalence(priorPlan, driftedSuccessor),
     /web2_upgrade_schema_equivalence_failed/,
   );
+});
+
+test("Live appends the same tables, checks and indexes as the original Live package", () => {
+  function schema(files: string[]) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      for (const file of files) db.exec(readFileSync(join(MIGRATIONS_DIR, file), "utf8"));
+      return db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+        .all().map(({type,name,sql}) => ({
+          type, name, sql: typeof sql === "string" ? sql.replace(/\s*,\s*/g, ",") : sql,
+        }));
+    } finally {
+      db.close();
+    }
+  }
+  const legacy = ["0025_live_swarm_publication.sql", "0026_live_broadcast_admission.sql", "0027_live_ingest_identity.sql"];
+  assert.deepEqual(schema(["0029_live.sql", "0029_live.sql"]), schema(legacy));
+});
+
+test("Live appends to Study v5 without replacing the installed ledger or widening prior grants", async () => {
+  for (const privateDance of [true, false]) {
+    const plan = (liveSwarm: boolean, studyGraderV5 = true) => buildMigrationPlanDoc({
+      privateDance, studyGraderV5, liveSwarm, frozenSchema: null,
+      releaseSha256: sha256Text(JSON.stringify({ privateDance, liveSwarm, studyGraderV5 })),
+    });
+    const prior = plan(false);
+    const next = plan(true);
+    const step = await validateAppendOnlyMigrationTransition(prior.migrations, next.migrations);
+    assert.equal(step.mode, "append_only");
+    assert.equal(step.requiresPrivateDance, privateDance);
+    assert.deepEqual(step.allowedAlteredTables, []);
+    assert.deepEqual(step.appended.map((m) => m.name), ["0029_live.sql"]);
+    const eq = await verifyAppendOnlySchemaEquivalence(prior, next);
+    assert.equal(eq.upgradedSchemaSha256, eq.freshSuccessorSchemaSha256);
+
+    const live = next.migrations.at(-1)!;
+    const mixed = [...plan(true, false).migrations, prior.migrations.at(-1)!];
+    await assert.rejects(validateAppendOnlyMigrationTransition(mixed, [...mixed, live]),
+      /web2_upgrade_unreviewed_migration_append_profile/);
+    const sql = live.sql + "DROP TABLE study_attempts;\n";
+    await assert.rejects(validateAppendOnlyMigrationTransition(prior.migrations, [
+      ...prior.migrations,
+      { ...live, sql, sha256: sha256Text(sql), statements: [...live.statements, "DROP TABLE study_attempts;\n"] },
+    ]), /web2_upgrade_unreviewed_migration_append_profile/);
+    for (const base of [plan(false, false), plan(true, false)]) {
+      await assert.rejects(validateAppendOnlyMigrationTransition(
+        base.migrations, [...base.migrations, live],
+      ), /web2_upgrade_unreviewed_migration_append_profile/);
+    }
+    await assert.rejects(validateAppendOnlyMigrationTransition(
+      next.migrations, prior.migrations,
+    ), /web2_upgrade_migration_not_pure_append/);
+  }
 });
 
 test("0028 is the only rebuild an upgrade may run, from whichever schema it finds", async () => {
@@ -841,6 +896,47 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
         ),
       /Foreign migration ledger/,
     );
+
+    // A populated Study v5 installation can enable Live without a table rebuild.
+    const gen3 = JSON.parse(gen3Raw) as Web2NativeUpgrade;
+    const gen4 = {
+      ...gen3,
+      previousGeneration: 3,
+      previousPlanDigest: nativeDigest(gen3.record.body),
+      previousUpgradeDigest: nativeDigest(gen3),
+      previousReleaseSha256: gen3ReleaseSha,
+      releaseSha256: "d".repeat(64),
+      record: makeSignedPlan(4, "0x" + "4a".repeat(32), "0x" + "4b".repeat(32)),
+      release: makeAppRelease("0x" + "4a".repeat(32), "0x" + "4b".repeat(32)),
+    };
+    const livePlan = buildMigrationPlanDoc({
+      privateDance: true, studyGraderV5: true, liveSwarm: true,
+      frozenSchema: null, releaseSha256: gen4.releaseSha256,
+    });
+    const startLive = () => maintenanceBootstrap.fetch(
+      new Request("http://maintenance.internal/initialize", { method: "POST" }),
+      {
+        DB: db,
+        MEDIA: media,
+        MIGRATION_PLAN_JSON: JSON.stringify(livePlan),
+        NATIVE_APPLICATION_ORIGINAL_JSON: origRaw,
+        NATIVE_APPLICATION_UPGRADE_JSON: nativeCanonical(gen4),
+      },
+    );
+    const liveResponse = await startLive();
+    assert.equal(liveResponse.status, 200, await liveResponse.clone().text());
+    assert.deepEqual(((await liveResponse.json()) as typeof init2).appendedMigrations.map((m) => m.name), ["0029_live.sql"]);
+    const insert = db.prepare(
+      "INSERT INTO live_swarm_publication_events (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,ingest_sha256,capture_completed_at_ms) VALUES(?,?,?,'segment-1.m4s','media','confirmed',123,1234,?,1200)",
+    );
+    const identity = draft.enrollment.communityId;
+    await insert.bind(identity, "one", 1, "f".repeat(64)).run();
+    assert.equal((await startLive()).status, 200);
+    await assert.rejects(insert.bind(identity, "one", 2, "f".repeat(64)).run(), /UNIQUE constraint/);
+    assert.equal(await db.prepare("SELECT capture_completed_at_ms FROM live_swarm_publication_events").first("capture_completed_at_ms"), 1200);
+    assert.deepEqual(await attempts(), upgraded);
+    await assert.rejects(startGen3, /Migration ledger changed/);
+    assert.deepEqual(await attempts(), upgraded);
   } finally {
     await mf.dispose();
     await hosted.close();

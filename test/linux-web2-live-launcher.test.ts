@@ -53,6 +53,7 @@ import {
   validateWeb2LivePolicy,
   verifyWeb2LiveSecretCustody,
   WEB2_LIVE_REQUIRED_MIGRATIONS,
+  validateLiveMigrations,
   type Web2LivePolicySelection,
 } from "../deploy/linux/web2-live-release.ts";
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
@@ -220,6 +221,16 @@ test("web2-live-release enforces strict HTTPS, complete five-setting policy, sec
       LIVE_INGEST_IDENTITY_MIGRATION,
     ],
   );
+
+  const legacy = WEB2_LIVE_REQUIRED_MIGRATIONS.map((name) => "sql/" + name);
+  const study = "sql/0028_study_grader_v5.sql";
+  const current = "sql/0029_live.sql";
+  for (let mask = 0; mask < 32; mask++) {
+    const files = [...legacy, study, current].filter((_, i) => mask & (1 << i));
+    const check = () => validateLiveMigrations(Object.fromEntries(files.map((name) => [name, true])));
+    if ([7, 15, 24].includes(mask)) check();
+    else assert.throws(check, /web2_live_migration/);
+  }
 
   const validPolicy: Web2LivePolicySelection = {
     schema: "pirate.web2-live-policy/1",
@@ -893,6 +904,7 @@ test(
       media: true,
       dance: true,
       liveSwarm: true,
+      studyGraderV5: true,
     };
     const baseMigrations = communityMigrations(
       await readdir(migrationDir),
