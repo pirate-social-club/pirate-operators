@@ -451,6 +451,8 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
 
 interface SwarmFixtureControls {
   readonly port: number;
+  readonly uploads: Map<string, Buffer>;
+  failFeedReads(count: number): void;
   readonly requests: string[];
   readonly requestEvents: Array<Record<string, unknown>>;
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
@@ -465,6 +467,7 @@ interface SwarmFixtureControls {
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
+  let failedReads = 0;
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
     requestEvents: Array<Record<string, unknown>> = [];
@@ -539,6 +542,11 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+          if (failedReads > 0) {
+            failedReads--;
+            response.writeHead(503).end();
+            return;
+          }
           const feed = feeds.get(url.pathname.split("/")[2]!);
           if (!feed) {
             response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
@@ -563,6 +571,8 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     requests,
     requestEvents,
     feeds,
+    uploads,
+    failFeedReads(count) { failedReads = count; },
     setFailSoc(value) { failSoc = value; },
     holdSoc(value) { holdSoc = value; },
     releaseHeldSoc() {
@@ -1394,6 +1404,26 @@ test("a long Swarm replay playlist is carried by reference while the feed payloa
     const text = await playlist!.text();
     assert.equal((text.match(/#EXTINF:/g) ?? []).length, segmentCount);
     assert.match(text, /#EXT-X-ENDLIST/);
+
+    const read = () => harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    const reference = payload.reference!;
+    const original = fixture.uploads.get(reference)!;
+    assert.ok(original);
+    const writes = () => fixture.requests.filter((request) => request.startsWith("POST ")).length;
+    const before = writes();
+    fixture.uploads.delete(reference);
+    const missing = await read();
+    assert.equal(missing!.status, 503, "a missing playlist cannot expose the feed pointer as HLS");
+    fixture.uploads.set(reference, Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"));
+    assert.equal((await read())!.status, 503, "a truncated playlist cannot replace the sealed replay");
+    fixture.uploads.set(reference, original);
+    fixture.failFeedReads(1);
+    assert.equal(await (await read())!.text(), text, "one failed feed read recovers without changing the replay");
+    fixture.failFeedReads(10);
+    assert.equal((await read())!.status, 503, "unavailable replay must be retryable");
+    fixture.failFeedReads(0);
+    assert.equal(await (await read())!.text(), text);
+    assert.equal(writes(), before, "viewer reads must not republish");
   } finally {
     await harness.community.dispose();
     await fixture.close();

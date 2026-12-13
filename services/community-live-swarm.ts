@@ -71,6 +71,8 @@ const FINALIZE_TIMEOUT_MS = 20_000;
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
+// Leave room for a second feed and object read before the player times out.
+const VIEWER_READ_TIMEOUT_MS = 2_000;
 
 function validHex(value: string, length: number, name: string) {
   if (!new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value)) throw new Error(name);
@@ -787,38 +789,57 @@ export function createSwarmLiveTransport(
     }
     return runtime.pumpPromise;
   }
-  async function downloadPlaylist(broadcast: LiveBroadcastView) {
+  async function downloadPlaylist(broadcast: LiveBroadcastView, viewer = false) {
     const state = await ensurePublication(broadcast);
     try {
-      const reader = bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address());
+      const reader = bee.feed.makeReader(
+        new Topic(state.feedTopic), key.publicKey().address(),
+        viewer ? { timeout: VIEWER_READ_TIMEOUT_MS } : undefined,
+      );
       const result = await reader.downloadPayload();
       const payload = result.payload.toUint8Array();
-      try {
-        const decoded = JSON.parse(new TextDecoder().decode(payload)) as { schema?: string; reference?: string };
-        if (decoded.schema === PLAYLIST_REFERENCE_SCHEMA && decoded.reference) {
-          const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
-          const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`);
-          if (response.ok) return new Uint8Array(await response.arrayBuffer());
-        }
-      } catch {
-        // A short playlist is carried directly as the feed payload.
+      const index = result.feedIndex.toHex();
+      if (viewer && state.finalSequence !== undefined &&
+          (index !== state.finalFeedIndex || await sha256Hex(payload) !== state.finalPayloadSha256)) return null;
+      const text = new TextDecoder().decode(payload);
+      if (text.startsWith("#EXTM3U")) return payload;
+
+      // The signed feed authenticates the pointer, not the bytes returned by the gateway.
+      const decoded = JSON.parse(text);
+      if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
+      const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
+      const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
+        signal: AbortSignal.timeout(viewer ? VIEWER_READ_TIMEOUT_MS : 20_000),
+      });
+      if (!response.ok) return null;
+      const playlist = new Uint8Array(await response.arrayBuffer());
+      // Recovery and sealing compare against their own pending version before committing it.
+      if (viewer) {
+        const rows = await events(broadcast);
+        const hash = await sha256Hex(payload);
+        const version = rows.find(row => row.kind === "playlist" && row.status === "confirmed" &&
+          row.feedIndex === index && row.payloadSha256 === hash);
+        if (!version) return null;
+        const expected = await rewrittenVersion(broadcast, version, rows, state);
+        if (await sha256Hex(playlist) !== await sha256Hex(expected)) return null;
       }
-      return payload;
+      return playlist;
     } catch {
       return null;
     }
   }
-  async function expectedRewrittenPlaylist(broadcast: LiveBroadcastView, final: EventRow) {
-    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, final));
+  async function rewrittenVersion(
+    broadcast: LiveBroadcastView, version: EventRow, rows: EventRow[], state: PublicationRow, requireEnd = false,
+  ) {
+    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, version));
     if (!object) throw new Error("swarm_versioned_playlist_missing");
     const original = new TextDecoder().decode(await object.arrayBuffer());
-    if (!original.includes("#EXT-X-ENDLIST")) throw new CommunityError("live_closing_playlist_unconfirmed", 503);
-    const rows = await events(broadcast), state = await publication(broadcast);
-    return new TextEncoder().encode(rewritePlaylist(original, (path) => {
-      const candidates = rows.filter((candidate) =>
-        candidate.kind === "media" && candidate.path === path && candidate.sequence < final.sequence && candidate.reference);
-      return candidates.at(-1)?.reference;
-    }, state.gatewayUrl));
+    if (requireEnd && !original.includes("#EXT-X-ENDLIST")) throw new CommunityError("live_closing_playlist_unconfirmed", 503);
+    const references = new Map<string, string>();
+    for (const row of rows) {
+      if (row.sequence < version.sequence && row.kind === "media" && row.reference) references.set(row.path, row.reference);
+    }
+    return new TextEncoder().encode(rewritePlaylist(original, path => references.get(path), state.gatewayUrl));
   }
   async function latestPlaylist(broadcast: LiveBroadcastView) {
     const row = await db.prepare(
@@ -1358,7 +1379,13 @@ export function createSwarmLiveTransport(
       wake(input.broadcast, runtime);
     },
     async readPlaylist(broadcast) {
-      return downloadPlaylist(broadcast);
+      const first = await downloadPlaylist(broadcast, true);
+      if (first) return first;
+      // An admitted stream can briefly outpace the feed reader. Never retry a write here.
+      await sleep(100);
+      const retry = await downloadPlaylist(broadcast, true);
+      if (!retry) throw new CommunityError("live_playlist_unavailable", 503);
+      return retry;
     },
     async readMedia(broadcast, path) {
       const rows = await events(broadcast);
@@ -1443,7 +1470,7 @@ export function createSwarmLiveTransport(
           if (!(await payloadMatches(writer, final.feedIndex, final.payloadSha256)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           const actualPlaylist = await downloadPlaylist(broadcast);
-          const expectedPlaylist = await expectedRewrittenPlaylist(broadcast, final);
+          const expectedPlaylist = await rewrittenVersion(broadcast, final, await events(broadcast), state, true);
           if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           // Verification used external reads. Seal only the same, settled playlist.
