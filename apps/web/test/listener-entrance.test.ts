@@ -434,6 +434,22 @@ test("mixed feeds keep valid songs in order and reject identity or origin drift"
     [postId, nextId],
   );
   assert.deepEqual(authors, [`/api/public/authors?ids=${authorId}`]);
+  assert.equal(snapshot.skippedPostCount, 6);
+  const future = await read(boot, community, {
+    ...feed,
+    posts: [
+      {
+        ...first,
+        manifest: { ...first.manifest, schema: "pirate.community-post/5" },
+      },
+    ],
+  });
+  assert.equal(future.feed.posts.length, 0);
+  assert.equal(future.skippedPostCount, 1);
+  assert.equal(
+    (await read(boot, community, { ...feed, posts: [] })).skippedPostCount,
+    0,
+  );
   assert.equal(
     (await read(boot, community, { ...feed, posts: [null, {}] })).feed.posts
       .length,

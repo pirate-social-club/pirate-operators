@@ -26,6 +26,7 @@ export interface ListenerSnapshot {
   readonly boot: CommunityClientConfig;
   readonly community: ListenerCommunitySummary;
   readonly feed: CommunityFeed;
+  readonly skippedPostCount: number;
   readonly authors?: ShellPostAuthors;
 }
 
@@ -429,6 +430,7 @@ export async function fetchListenerCommunity(
       lang: typeof rawCommunity.lang === "string" ? rawCommunity.lang : "en",
       dir: rawCommunity.dir === "rtl" ? "rtl" : "ltr",
     },
+    skippedPostCount: rawFeed.posts.length - posts.length,
     feed: {
       schema: "pirate.community-feed/1",
       communityId: boot.communityId,

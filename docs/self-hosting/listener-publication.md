@@ -17,10 +17,16 @@ uploads, resolves a name, issues a certificate or changes a record.
 3. From the checkout's `apps/web`, supply those three independent values and
    a new absolute directory outside the checkout. Keep the receipt outside
    the checkout too. Use a fresh receipt path. Start outside Git hooks with
-   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
+   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+   `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL` and
    `LISTENER_SITE_TITLE` unset. The gate refuses inherited overrides. Both
    HTML documents must exactly match the pinned listener configuration,
-   security policy and host-derived titles, even after repacking.
+   security policy and host-derived titles, even after repacking. The site
+   must contain only the fixed documents, redirects, release manifest and
+   the listed assets with matching sizes and digests. Use a full checkout
+   without assume-unchanged or skip-worktree flags. Local and global excludes
+   cannot hide extra source files from the additional untracked-file check.
+   It respects project ignore files and shared `node_modules` links.
 
 ```sh
 node scripts/check-listener-publication.ts \

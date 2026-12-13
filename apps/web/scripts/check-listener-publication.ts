@@ -9,6 +9,9 @@ for (const key of [
   "GIT_WORK_TREE",
   "GIT_INDEX_FILE",
   "GIT_COMMON_DIR",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_GLOBAL",
   "LISTENER_SITE_TITLE",
 ]) {
   if (process.env[key] !== undefined)
@@ -63,7 +66,20 @@ function checkSource() {
     throw new Error("run_from_apps_web");
   if (git("rev-parse", "HEAD") !== sourceCommit)
     throw new Error("head_mismatch");
+  // Git status alone can omit flagged tracked files and local excludes.
+  const tracked = git("ls-files", "-v", "-z", "--", ":/").split("\0");
+  if (tracked.some((row) => row && !row.startsWith("H ")))
+    throw new Error("unverified_index_flags");
   if (
+    git(
+      "ls-files",
+      "--others",
+      "--exclude-per-directory=.gitignore",
+      "--exclude=node_modules",
+      "-z",
+      "--",
+      ":/",
+    ) ||
     git(
       "status",
       "--porcelain",

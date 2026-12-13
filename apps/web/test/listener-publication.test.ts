@@ -31,6 +31,10 @@ test("inherited Git selectors and site titles refuse publication before building
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
     "LISTENER_SITE_TITLE",
   ]) {
     const result = spawnSync(
@@ -74,7 +78,29 @@ test("repacked listener documents must still match the independently pinned iden
   await mkdir(join(site, "not-found"));
   await mkdir(car);
   const identity = { mode: "listener", ...pins };
+  const boot = "/app/boot.js";
+  const entry = "/app/assets/entry.js";
+  await mkdir(join(site, "app/assets"));
+  const assets = [];
+  for (const [path, content] of [
+    [entry, 'document.title="Music";'],
+    [boot, 'import("/app/assets/entry.js");'],
+  ]) {
+    await writeFile(join(site, path), content);
+    assets.push({
+      path,
+      bytes: Buffer.byteLength(content),
+      sha256: sha256Hex(content),
+    });
+  }
+  await writeFile(
+    join(site, "_redirects"),
+    "# Subdomain and DNSLink gateway fallback.\n/* /not-found/index.html 404\n",
+  );
   const release = JSON.stringify({
+    boot,
+    entry,
+    assets,
     schema: "pirate.web-release/1",
     ...identity,
     version: "test",
@@ -105,6 +131,14 @@ test("repacked listener documents must still match the independently pinned iden
   };
   const root = await repack(index);
   assert.equal((await verifyListenerArchive(dir, pins)).rootCid, root);
+  await assert.rejects(
+    verifyListenerArchive(dir, { ...pins, expectedCommunityId: "" }),
+    /invalid_expected_community_id/,
+  );
+  await assert.rejects(
+    verifyListenerArchive(dir, { ...pins, sourceCommit: "abcd" }),
+    /full_commit_required/,
+  );
   await writeFile(join(car, "site.car"), "changed");
   await assert.rejects(
     verifyListenerArchive(dir, pins),
@@ -143,5 +177,26 @@ test("repacked listener documents must still match the independently pinned iden
   await assert.rejects(
     verifyListenerArchive(dir, pins),
     /listener_document_mismatch/,
+  );
+  const extra = join(site, "index.js");
+  await writeFile(extra, "unlisted");
+  await repack(index);
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_assets_mismatch/,
+  );
+  await rm(extra);
+  await writeFile(join(site, entry), 'document.title="Other";');
+  await repack(index);
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_assets_mismatch/,
+  );
+  await writeFile(join(site, entry), 'document.title="Music";');
+  await rm(join(site, boot));
+  await repack(index);
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_assets_mismatch/,
   );
 });

@@ -319,7 +319,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                     each={snapshot()?.feed.posts ?? []}
                     fallback={
                       <Type variant="body">
-                        No posts in this community yet.
+                        {snapshot()?.skippedPostCount
+                          ? "Posts are unavailable on this mirror."
+                          : "No posts in this community yet."}
                       </Type>
                     }
                   >
