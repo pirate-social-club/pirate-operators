@@ -122,7 +122,35 @@ export function LiveWatchPage(props: {
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
         if (data.fatal && !disposed) setState("unavailable");
       });
-      player.on(Hls.Events.FRAG_BUFFERED, () => {
+      // hls.js 1.7.4 can merge a small gap behind the playhead and then
+      // wait forever for that range before issuing EOS. Preserve normal gap
+      // handling until the final fragment and restore it before every seek.
+      const media = video;
+      const defaultHole = player.config.maxBufferHole;
+      let bufferedSN = -1;
+      const restoreHole = () => { player.config.maxBufferHole = defaultHole; };
+      const checkFinalRange = () => {
+        const details = player.latestLevelDetails;
+        const ranges = media.buffered;
+        const last = ranges.length - 1;
+        const tail = details?.fragments.at(-1);
+        player.config.maxBufferHole =
+          details && !details.live && details.startCC !== details.endCC &&
+          tail && bufferedSN === tail.sn && !media.seeking && last > 0 &&
+          media.currentTime >= ranges.start(last) &&
+          ranges.end(last) > tail.start ? 0 : defaultHole;
+      };
+      media.addEventListener("seeking", restoreHole, true);
+      media.addEventListener("timeupdate", checkFinalRange);
+      player.on(Hls.Events.LEVEL_UPDATED, checkFinalRange);
+      player.on(Hls.Events.DESTROYING, () => {
+        media.removeEventListener("seeking", restoreHole, true);
+        media.removeEventListener("timeupdate", checkFinalRange);
+      });
+      player.on(Hls.Events.FRAG_BUFFERED, (_event, { frag }) => {
+        if (frag.type === "main" && typeof frag.sn === "number")
+          bufferedSN = Math.max(bufferedSN, frag.sn);
+        checkFinalRange();
         if (!frameCallback) measureFrame();
       });
       player.loadSource(source);
