@@ -11,6 +11,8 @@ export interface CommunityShellStoryState {
   busy: boolean;
   canSignIn: boolean;
   accountHandle?: string;
+  communityAvatarSrc?: string;
+  storeComingSoon?: boolean;
 }
 
 /** Story-only session/community client boundary for the production shell. */

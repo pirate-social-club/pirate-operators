@@ -47,6 +47,10 @@ export function CommunityAppShell(props: {
   accountAvatarSrc?: string | null;
   accountSeed?: string;
   communities?: readonly NavigationCommunity[];
+  /** The community's chosen avatar, beside its name in the sidebar. */
+  communityAvatarSrc?: string | null;
+  /** List the Store in the sidebar as Coming soon. */
+  storeComingSoon?: boolean;
   onSignIn: () => void;
   composing?: boolean;
   children: JSX.Element;
@@ -117,6 +121,7 @@ export function CommunityAppShell(props: {
               communityId: props.communityId || "current",
               displayName: props.name,
               href: "/#/community",
+              avatarSrc: props.communityAvatarSrc,
             },
           ]
         : [];
@@ -136,6 +141,9 @@ export function CommunityAppShell(props: {
       href: "/#/account",
       iconKind: "profile",
     },
+    ...(props.storeComingSoon
+      ? [{ id: "store", label: "Store", iconKind: "store" as const, soon: true }]
+      : []),
   ];
   const navigateItem = (id: string) => {
     const href = items().find((item) => item.id === id)?.href;
@@ -179,6 +187,7 @@ export function CommunityAppShell(props: {
         community: {
           communityId: props.communityId,
           displayName: props.name,
+          avatarSrc: props.communityAvatarSrc,
           href: "/#/community",
         },
       }}
@@ -277,11 +286,13 @@ export function CommunityAppShell(props: {
               <NavigationDrawer
                 state={{ kind: "hidden" }}
                 communities={knownCommunities()}
+                storeComingSoon={props.storeComingSoon}
                 scope={{
                   kind: "community",
                   community: {
                     communityId: props.communityId,
                     displayName: props.name,
+                    avatarSrc: props.communityAvatarSrc,
                     href: "/#/community",
                   },
                 }}

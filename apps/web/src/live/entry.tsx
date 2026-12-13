@@ -157,6 +157,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const initialPractice = activityRoute(new URL(location.href));
   const initialDance = danceRoute(new URL(location.href));
   const [name, setName] = createSignal(""),
+    [communityAvatar, setCommunityAvatar] = createSignal<string>(),
+    [communityCover, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
@@ -758,6 +760,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly communityId?: string;
     readonly name?: string;
     readonly description?: string;
+    readonly avatarUrl?: string;
+    readonly coverUrl?: string;
     readonly posts?: unknown;
   }
   function isValidFeedPosts(value: unknown): value is CommunityFeed["posts"] {
@@ -808,6 +812,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setBoot(null);
       setFeed(null);
       setName("");
+      setCommunityAvatar(undefined);
+      setCommunityCover(undefined);
       setDescription("");
       document.title = "Community";
     }
@@ -943,6 +949,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     committedGen = gen;
     setBoot(config);
     setName(community.name);
+    setCommunityAvatar(
+      community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
+    );
+    setCommunityCover(
+      community.coverUrl === "/api/public/community/cover.jpg" ? community.coverUrl : undefined,
+    );
     setDescription(
       typeof community.description === "string" ? community.description : "",
     );
@@ -1790,6 +1802,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   return (
     <CommunityAppShell
+      storeComingSoon
+      communityAvatarSrc={communityAvatar()}
       name={name()}
       communityId={boot()?.communityId ?? ""}
       publicProfileAuthor={publicProfileAuthor(fragment())}
@@ -2042,6 +2056,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               home={fullScreenHome() ? homePage : undefined}
               hash={fragment()}
               name={name()}
+              avatarSrc={communityAvatar()}
+              bannerSrc={communityCover()}
               description={description()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}

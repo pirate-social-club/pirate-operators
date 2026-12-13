@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { Show } from "solid-js";
+import { expect, userEvent, within } from "storybook/test";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -71,3 +72,27 @@ export const NotificationsEmpty: Story = {
 };
 export const ResolvingSession: Story = { args: { ready: false } };
 export const Busy: Story = { args: { busy: true } };
+
+// Proposal, not yet on the approved Paper board: the Store listed before it
+// opens, and the community's chosen avatar beside its name.
+const harborAvatar = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><rect width="160" height="160" fill="rgb(31,59,77)"/><circle cx="112" cy="48" r="14" fill="rgb(244,201,107)"/><path d="M0 108c26-10 54-10 80 0s54 10 80 0v52H0z" fill="rgb(47,111,126)"/></svg>',
+)}`;
+export const StoreComingSoon: Story = {
+  args: { view: "notifications", storeComingSoon: true },
+  play: async ({ canvasElement }) => {
+    const screen = within(canvasElement);
+    const menu = screen.queryByRole("button", { name: "Open navigation" });
+    if (menu) await userEvent.click(menu);
+    const page = within(canvasElement.ownerDocument.body);
+    const rows = await page.findAllByText("Coming soon");
+    await expect(rows.filter((row) => row.checkVisibility())).toHaveLength(1);
+    await expect(page.queryByRole("link", { name: /Store/ })).toBeNull();
+  },
+};
+export const StoreComingSoonSignedIn: Story = {
+  args: { signedIn: true, storeComingSoon: true },
+};
+export const ChosenCommunityAvatar: Story = {
+  args: { communityAvatarSrc: harborAvatar, storeComingSoon: true },
+};

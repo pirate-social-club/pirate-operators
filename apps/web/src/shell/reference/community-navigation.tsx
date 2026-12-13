@@ -35,6 +35,7 @@ function CommunityLink(props: {
     <>
       <span aria-hidden="true">
         <CommunityAvatar
+          avatarSrc={props.community.avatarSrc}
           communityId={props.community.communityId}
           displayName={props.community.displayName}
           size="xs"

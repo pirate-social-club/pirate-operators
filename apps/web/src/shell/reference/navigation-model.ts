@@ -81,6 +81,8 @@ export interface NavigationCommunity {
   readonly communityId: string;
   readonly displayName: string;
   readonly href: string | null;
+  /** The community's chosen avatar; initials are generated without one. */
+  readonly avatarSrc?: string | null;
 }
 
 /** Supply popular entries in descending member-count order. */
