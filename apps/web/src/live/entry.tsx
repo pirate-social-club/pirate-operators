@@ -387,10 +387,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setDanceBootstrapStatus(null);
     },
   );
-  const danceAvailable = () =>
-    Boolean(
-      boot() && selectedDanceCapability(capabilities(), boot()!.communityId),
-    );
+  const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
   function enableDanceSong(postId: string) {
     const config = boot();
     const current = settling() ? null : session();
