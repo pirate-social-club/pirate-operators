@@ -462,7 +462,7 @@ interface SwarmFixtureControls {
   holdSoc(value: boolean): void;
   releaseHeldSoc(): void;
   holdBzz(value: boolean): void;
-  releaseBzz(count: number): void;
+  releaseBzz(name: string): void;
   loseBzzAck(name: string): void;
   dropHeldSoc(): void;
   acceptHeldSocAndLoseAck(): void;
@@ -474,7 +474,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
     requestEvents: Array<Record<string, unknown>> = [];
   let failSoc = false, holdSoc = false, holdBzzUploads = false, loseAcceptedSoc = false;
-  const held: Array<() => void> = [], heldBzz: Array<() => void> = [], lostBzzNames = new Set<string>();
+  const held: Array<() => void> = [], heldBzz: Array<{ name: string; release: () => void }> = [], lostBzzNames = new Set<string>();
   const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
     const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
       signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
@@ -505,7 +505,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
         });
         if (request.method === "POST" && url.pathname === "/bzz") {
-          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push(resolve));
+          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push({ name: url.searchParams.get("name") ?? "", release: resolve }));
           const reference = createHash("sha256").update(body).digest("hex");
           uploads.set(reference, body);
           requestEvents.push({
@@ -594,10 +594,12 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     },
     holdBzz(value) {
       holdBzzUploads = value;
-      if (!value) while (heldBzz.length) heldBzz.shift()!();
+      if (!value) while (heldBzz.length) heldBzz.shift()!.release();
     },
-    releaseBzz(count) {
-      for (let index = 0; index < count && heldBzz.length; index++) heldBzz.shift()!();
+    releaseBzz(name) {
+      const index = heldBzz.findIndex((entry) => entry.name === name);
+      assert.notEqual(index, -1, "missing held upload " + name);
+      heldBzz.splice(index, 1)[0]!.release();
     },
     loseBzzAck(name: string) { lostBzzNames.add(name); },
     dropHeldSoc() {
@@ -614,7 +616,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
       holdSoc = false;
       holdBzzUploads = false;
       while (held.length) held.shift()!();
-      while (heldBzz.length) heldBzz.shift()!();
+      while (heldBzz.length) heldBzz.shift()!.release();
       bee.closeAllConnections();
       await new Promise<void>((resolve) => bee.close(() => resolve()));
     },
@@ -1284,8 +1286,13 @@ test("a media backlog still publishes the newest contiguous playable playlist be
       `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
     ).bind(harness.configuration.communityId, broadcast.id).run();
     await harness.upload(broadcast, "master.m3u8", "#EXTM3U\n");
-    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length >= 2, "initial media uploads did not reach the node fixture");
-    fixture.releaseBzz(2);
+    // Concurrent requests can arrive out of order. Hold the second segment
+    // specifically so only the first playlist has a contiguous playable prefix.
+    await waitFor(() => ["init.m4s", "segment-1.m4s", "segment-2.m4s"].every((name) =>
+      fixture.requestEvents.some((event) => event.type === "request" && event.path === "/bzz" && event.name === name)),
+      "initial media uploads did not reach the node fixture");
+    fixture.releaseBzz("init.m4s");
+    fixture.releaseBzz("segment-1.m4s");
     try {
       await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "a playable playlist was not published while the media backlog existed");
     } catch (error) {
