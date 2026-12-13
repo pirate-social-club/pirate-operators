@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
 import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
@@ -865,10 +865,12 @@ export async function createProductionWeb2BootstrapInputs(
 }
 
 export async function createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs> {
+  assert(typeof backendFile === "string" && isAbsolute(backendFile), "installed_web2_service_configuration_required");
   return createProductionWeb2BootstrapInputs(backendFile);
 }
 
 export async function createHostedWeb2BootstrapInputs(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs> {
+  assert(typeof backendFile === "string" && isAbsolute(backendFile), "installed_web2_service_configuration_required");
   assert(typeof select === "function", "web2_hosted_origin_required");
   return createProductionWeb2BootstrapInputs(backendFile, {}, select);
 }

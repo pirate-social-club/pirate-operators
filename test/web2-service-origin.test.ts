@@ -1,7 +1,7 @@
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as backend from "../backend-production-web2.ts";
@@ -132,13 +132,14 @@ test("installed backend refuses mismatched named service inputs before control a
     },
   }), { mode: 0o600 });
   const service = new URL("../deploy/linux/web2-service.ts?programmatic", import.meta.url);
+  const nodePath = await realpath(process.execPath);
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL === service.href && specifier === "./installed-release.ts") {
         const source = `
           export const verifyWeb2BootstrapRelease = record => record;
           export const installedExecutionPaths = record => ({
-            node: process.execPath, loader: "fixture-loader", backend: record.backend
+            node: ${JSON.stringify(nodePath)}, loader: "fixture-loader", backend: record.backend
           });
         `;
         return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(source) };
@@ -147,9 +148,15 @@ test("installed backend refuses mismatched named service inputs before control a
     },
   });
   const previousFlags = process.execArgv;
+  const { NODE_PATH, NODE_OPTIONS } = process.env;
   try {
+    delete process.env.NODE_PATH;
+    delete process.env.NODE_OPTIONS;
     const { runWeb2Service } = await import(service.href);
     process.execArgv = ["--import", "fixture-loader"];
+    await assert.rejects(runWeb2Service(configurationFile), {
+      code: "ENOENT", path: cfg.controlDirectory,
+    });
     await assert.rejects(
       runWeb2Service(configurationFile, () => ({
         ...named.ports, expectedOrigin: "https://sibling.hosted.example",
@@ -157,6 +164,8 @@ test("installed backend refuses mismatched named service inputs before control a
       /web2_binding_origin_changed/,
     );
   } finally {
+    if (NODE_PATH !== undefined) process.env.NODE_PATH = NODE_PATH;
+    if (NODE_OPTIONS !== undefined) process.env.NODE_OPTIONS = NODE_OPTIONS;
     process.execArgv = previousFlags;
     hooks.deregister();
   }
@@ -166,6 +175,12 @@ test("installed backend refuses mismatched named service inputs before control a
     undefined,
   );
   const sibling = "https://sibling.hosted.example";
+  const invalidPath = /installed_web2_service_configuration_required/;
+  await assert.rejects(backend.createWeb2BootstrapInputs("backend.json"), invalidPath);
+  await assert.rejects(
+    backend.createHostedWeb2BootstrapInputs("backend.json", named.forInstallation),
+    invalidPath,
+  );
   const open = backend.createHostedWeb2BootstrapInputs.bind(null, file);
   await assert.rejects(
     open(() => ({ ...named.ports, expectedOrigin: sibling })),
