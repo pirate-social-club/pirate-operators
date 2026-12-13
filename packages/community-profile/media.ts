@@ -20,6 +20,19 @@ import {
 const key = (community: string, path: string) =>
   `profile-media/${community}${path}`;
 
+// Cleanup is best effort for uncommitted and superseded images.
+export async function retireProfileImage(
+  bucket: R2Bucket,
+  community: string,
+  path: string,
+) {
+  try {
+    await bucket.delete(key(community, path));
+  } catch {
+    // D1 controls public visibility even when storage is unavailable.
+  }
+}
+
 // The public version commits to the sanitized bytes and a fresh nonce. Even
 // identical concurrent uploads have independent lifetimes and cleanup keys.
 const version = (nonce: string, png: Uint8Array) =>
@@ -138,7 +151,10 @@ export async function saveProfile(
       } catch (recoveryError) {
         // A different command won this mutation ID. Only our staged images
         // are disposable. A failed read leaves the commit outcome unknown.
-        if (recoveryError instanceof CommunityError && recoveryError.status === 409)
+        if (
+          recoveryError instanceof CommunityError &&
+          recoveryError.status === 409
+        )
           uncertain = false;
         throw recoveryError;
       }
@@ -168,7 +184,7 @@ export async function saveProfile(
           path !== result?.profile.avatarRef &&
           path !== result?.profile.coverRef
         )
-          await bucket.delete(key(community, path)).catch(() => {});
+          await retireProfileImage(bucket, community, path);
     }
   }
 }

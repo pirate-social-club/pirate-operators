@@ -9,6 +9,7 @@ import {
   insist,
   jsonBody,
 } from "../packages/community/common.ts";
+import { removeProfileMedia } from "./community-profile-removal.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import {
   readProfileImage,
@@ -30,6 +31,7 @@ export interface CommunityProfilePorts {
     communityId: string;
     posts: readonly PublicSongView[];
   }>;
+  freshController?: () => Promise<string>;
   media?: R2Bucket;
   now?: () => number;
 }
@@ -84,6 +86,10 @@ export async function communityProfilesApi(
         403,
       );
       insist(!url.search, "invalid_profile_query");
+      if (url.pathname === "/api/profile/operator/remove-media") {
+        insist(request.method === "POST", "method_not_allowed", 405);
+        return reply(await removeProfileMedia(request, ports));
+      }
       const ownerPath = url.pathname === "/api/profile/owner";
       const receiptPath = /^\/api\/profile\/owner\/mutations\/([^/]+)$/.exec(
         url.pathname,

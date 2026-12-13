@@ -1044,8 +1044,7 @@ async function communityFetchBusiness(
       client: megaethReadClient(),
       profile: publicPostsProfile(deployment),
     };
-    const configuration = async (fresh = false) => {
-      const config = await (web2 && fresh ? freshAuthority(ports,deployment)() : ports.configuration());
+    const checkedConfiguration = (config: CommunityConfig) => {
       insist(
         config.communityId === context.communityId &&
           config.app.origin === context.origin,
@@ -1058,6 +1057,10 @@ async function communityFetchBusiness(
         config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
       return config;
     };
+    const configuration = async (fresh = false) =>
+      checkedConfiguration(
+        await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
+      );
     if (url.pathname === canonicalPath || url.pathname === communityPinSourcePath) {
       const local = url.pathname === communityPinSourcePath;
       insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);
@@ -1631,6 +1634,8 @@ async function communityFetchBusiness(
     const profileResponse = await communityProfilesApi(request, {
       db: env.DB,
       context,
+      freshController: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
       publicPosts: async () => {
         const current = await configuration();
         return {

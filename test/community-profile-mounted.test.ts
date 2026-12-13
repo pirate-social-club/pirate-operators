@@ -18,6 +18,7 @@ import type {
 } from "../packages/community-profile/contracts.ts";
 import { firstSong } from "../services/first-song-profile.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
+import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
 const learner = privateKeyToAccount(`0x${"11".repeat(32)}`);
@@ -122,7 +123,18 @@ async function fixture() {
         },
         body: JSON.stringify(body),
       });
-    return { ...runtime, call, post, auth, login, owner, save, env };
+    return {
+      ...runtime,
+      call,
+      post,
+      auth,
+      login,
+      owner,
+      save,
+      env,
+      ports,
+      config,
+    };
   } catch (error) {
     await runtime.dispose();
     throw error;
@@ -610,4 +622,145 @@ test("a lost D1 batch acknowledgement cannot delete committed profile images", a
   assert.equal((await f.call(coverRef!)).status, 200);
   assert.equal((await f.save(command)).status, 200);
   assert.equal((await f.media.list()).objects.length, 2);
+});
+
+const removalPath = "/api/profile/operator/remove-media";
+async function removalFixture() {
+  const f = await fixture();
+  try {
+    const operator = await f.login(web2Controller);
+    const other = await f.login(publisher);
+    const current = { ...f.config, controller: web2Controller.address };
+    f.ports.freshConfiguration = async () => current;
+    const original = { ...upload(), bio: "Member biography" };
+    assert.equal((await f.save(original)).status, 200);
+    assert.equal((await f.save(upload(), other)).status, 200);
+    const before = (await f.owner()).profile;
+    const command = { mediaRef: before.avatarRef, expectedRevision: 1 };
+    return { ...f, operator, other, current, original, before, command };
+  } catch (error) {
+    await f.dispose();
+    throw error;
+  }
+}
+
+test("operator removal retires only the selected version, even if storage cleanup fails", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { before, command, operator } = f;
+  const other = (await f.owner(f.other)).profile;
+  const author = "/api/public/authors/" + before.authorId;
+  const remove = (body: unknown) => f.post(removalPath, body, operator);
+  assert.equal((await f.call(before.avatarRef!)).status, 200);
+  const removed = await remove(command);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.headers.get("cache-control"), "no-store");
+  assert.equal(removed.headers.get("vary"), "Cookie");
+  const after = { ...before, revision: 2, avatarRef: null };
+  assert.deepEqual(await (await f.call(author)).json(), after);
+  assert.equal((await f.call(before.avatarRef!)).status, 404);
+  assert.equal((await f.call(before.coverRef!)).status, 200);
+  assert.equal((await f.media.list()).objects.length, 3);
+  assert.equal((await remove(command)).status, 409);
+  assert.equal((await f.save(f.original)).status, 200);
+  assert.deepEqual((await f.owner()).profile, after);
+
+  f.env.MEDIA = new Proxy(f.media, {
+    get(target, key) {
+      if (key === "delete")
+        return async () => {
+          throw Error("offline");
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal(
+    (await remove({ mediaRef: before.coverRef, expectedRevision: 2 })).status,
+    200,
+  );
+  assert.equal((await f.media.list()).objects.length, 3);
+  assert.equal((await f.call(before.coverRef!)).status, 404);
+  const list = (await (
+    await f.call(
+      "/api/public/authors?ids=" + before.authorId + "," + other.authorId,
+    )
+  ).json()) as { profiles: unknown[] };
+  assert.deepEqual(list.profiles, [
+    { ...after, revision: 3, coverRef: null },
+    other,
+  ]);
+  assert.equal((await f.call(other.avatarRef!)).status, 200);
+  assert.equal((await f.call(other.coverRef!)).status, 200);
+});
+
+test("operator removal requires a current controller session and exact same-origin command", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { command, operator } = f;
+  assert.equal((await f.post(removalPath, command)).status, 401);
+  for (const headers of [
+    f.auth,
+    f.other,
+    { cookie: operator.cookie },
+    { ...operator, origin: "https://other.example" },
+    { ...operator, "sec-fetch-site": "cross-site" },
+  ])
+    assert.equal((await f.post(removalPath, command, headers)).status, 403);
+  assert.equal(
+    (await f.call(removalPath, { method: "POST", headers: operator })).status,
+    403,
+  );
+  for (const body of [
+    { ...command, expectedRevision: 1.5 },
+    { ...command, bio: null },
+    { mediaRef: command.mediaRef },
+    { ...command, mediaRef: "/api/public/posts" },
+  ])
+    assert.equal((await f.post(removalPath, body, operator)).status, 400);
+  f.ports.configuration = async () => f.current;
+  f.ports.freshConfiguration = async () => f.config;
+  assert.equal((await f.post(removalPath, command, operator)).status, 403);
+  f.ports.freshConfiguration = async () => ({
+    ...f.current,
+    communityId: `0x${"e".repeat(64)}` as const,
+  });
+  assert.equal((await f.post(removalPath, command, operator)).status, 503);
+  f.ports.freshConfiguration = async () => {
+    assert.equal((await f.post("/api/logout", {}, operator)).status, 200);
+    return f.current;
+  };
+  assert.equal((await f.post(removalPath, command, operator)).status, 401);
+  assert.deepEqual((await f.owner()).profile, f.before);
+  assert.equal((await f.call(f.before.avatarRef!)).status, 200);
+});
+
+test("operator removal cannot clear a replacement committed during the authority read", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const remove = (body: unknown) => f.post(removalPath, body, f.operator);
+  f.ports.freshConfiguration = async () => {
+    f.ports.freshConfiguration = async () => f.current;
+    const saved = await f.save({
+      ...upload(),
+      expectedRevision: 1,
+      coverRef: f.before.coverRef,
+      uploads: { avatar },
+    });
+    assert.equal(saved.status, 200);
+    return f.current;
+  };
+  assert.equal((await remove(f.command)).status, 409);
+  const replacement = (await f.owner()).profile;
+  assert.notEqual(replacement.avatarRef, f.before.avatarRef);
+  assert.equal(
+    (await remove({ ...f.command, expectedRevision: 2 })).status,
+    409,
+  );
+  assert.equal(
+    (await remove({ ...f.command, mediaRef: replacement.avatarRef })).status,
+    409,
+  );
+  assert.deepEqual((await f.owner()).profile, replacement);
+  assert.equal((await f.call(replacement.avatarRef!)).status, 200);
 });
