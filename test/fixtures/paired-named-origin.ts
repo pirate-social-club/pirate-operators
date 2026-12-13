@@ -29,6 +29,8 @@ function signer(keyId: string) {
   return { trust, sign: <T>(body: T) => signRecord(body, trust, key) };
 }
 
+export { signer as fixtureOriginSigner };
+
 // Only the registry observation, installation signer and external custody
 // are local fixtures. Use the service verifier and issuer for every request.
 export async function pairedNamedOrigin(
@@ -36,6 +38,7 @@ export async function pairedNamedOrigin(
   policy: HostedPolicy,
   hostInstallationId: string,
   kind: "ens" | "hns",
+  clock = () => Math.floor(Date.now() / 1000),
 ) {
   const host = signer("host"),
     issuer = signer("issuer"),
@@ -51,7 +54,6 @@ export async function pairedNamedOrigin(
     authorities: { [kind]: registry.trust },
   };
   const address = { kind, name: kind === "ens" ? "sound.eth" : "sound" } as const;
-  const clock = () => Math.floor(Date.now() / 1000);
   const label = hashJson({
     schema: "pirate.hosted-origin-label/1",
     issuer: canonicalPublicKeyIdentity(issuer.trust),
@@ -91,8 +93,20 @@ export async function pairedNamedOrigin(
       prove: async (challenge) => host.sign(challenge),
     }),
   };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstream: "https://127.0.0.1:43443",
+    upstreamServerName: "upstream.example", upstreamCaFile: join(directory, "ca.pem"), upstreamCaSha256: "2".repeat(64),
+    executable: "/fixture/caddy", executableSha256: "3".repeat(64), configurationFile: join(directory, "Caddyfile"),
+    dataDirectory: join(directory, "ingress"), httpPort: 80, httpsPort: 443,
+    tls: { kind: "local-fixture-ca" },
+  };
   return {
+    ingress,
     origin,
+    forInstallation(id: string) {
+      assert.equal(id, hostInstallationId);
+      return { ...ports, expectedOrigin: origin };
+    },
     address,
     ports,
     count: () => checkpoints.latest(zone)?.count,

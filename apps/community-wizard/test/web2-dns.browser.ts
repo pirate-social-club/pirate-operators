@@ -118,16 +118,34 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await page.route(
       "**/api/web2/storage-save",
       async (route) => {
-        const fetched = route.fetch();
-        void fetched.catch(() => {});
-        await fetched;
-        await route.abort("failed");
+        try {
+          const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+          expect(response.status()).toBe(200);
+        } finally {
+          await route.abort("failed");
+        }
       },
       { times: 1 },
     );
-    await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    // Keep interception active through the state read that follows the
+    // second loss. Removing the last route mid-read can stall that GET.
+    const reconcileUrl = f.origin + "/api/web2/storage-reconcile";
+    let losses = 0;
+    await page.route(reconcileUrl, (route) => {
+      losses++;
+      return route.abort("failed");
+    });
+    const [save, reconcile] = await Promise.all([
+      page.waitForEvent("requestfailed", (request) => request.url() === f.origin + "/api/web2/storage-save"),
+      page.waitForEvent("requestfailed", (request) => request.url() === reconcileUrl),
+      page.getByRole("button", { name: "Save", exact: true }).click(),
+    ]);
+    const requestId = save.postDataJSON().requestId;
+    expect(requestId).toMatch(/^[0-9a-f]{32}$/);
+    expect(reconcile.postDataJSON().requestId).toBe(requestId);
     await expect(heading("Setup stopped")).toBeVisible();
+    await page.unroute(reconcileUrl);
+    expect(losses).toBe(1);
     await expect(page.getByLabel("Filebase key")).toHaveCount(0);
     await expect.poll(async () => {
       const state = await f.state();

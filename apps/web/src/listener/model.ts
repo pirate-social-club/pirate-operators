@@ -26,6 +26,7 @@ export interface ListenerSnapshot {
   readonly boot: CommunityClientConfig;
   readonly community: ListenerCommunitySummary;
   readonly feed: CommunityFeed;
+  readonly skippedPostCount: number;
   readonly authors?: ShellPostAuthors;
 }
 
@@ -232,14 +233,22 @@ async function fetchPublicJson<T>(
   }
 }
 
-function validateSongView(
+function parseSongView(
   canonicalOrigin: string,
   raw: unknown,
-): PublicSongView {
+): PublicSongView | null {
   if (!isRecord(raw) || !isRecord(raw.manifest)) {
-    throw new Error("invalid_public_song");
+    return null;
   }
   const manifest = raw.manifest;
+  const schema = manifest.schema;
+  if (
+    schema !== "pirate.community-post/1" &&
+    schema !== "pirate.community-post/2" &&
+    schema !== "pirate.community-post/3" &&
+    schema !== "pirate.community-post/4"
+  )
+    return null;
   const postId = manifest.postId;
   const authorId = manifest.authorId;
   if (
@@ -250,16 +259,26 @@ function validateSongView(
     typeof manifest.title !== "string" ||
     !manifest.title.trim() ||
     typeof manifest.language !== "string" ||
+    !manifest.language.trim() ||
     (manifest.rating !== "general" && manifest.rating !== "adult") ||
     typeof raw.audioUrl !== "string" ||
     typeof raw.transactionHash !== "string" ||
     !BYTES32.test(raw.transactionHash)
   ) {
-    throw new Error("invalid_public_song");
+    return null;
+  }
+  if (!URL.canParse(raw.audioUrl, canonicalOrigin)) return null;
+  let audioUrl: string;
+  try {
+    audioUrl = canonicalAudioUrl(canonicalOrigin, postId, raw.audioUrl);
+  } catch (error) {
+    if (error instanceof Error && error.message === "invalid_audio_url")
+      return null;
+    throw error;
   }
   return {
     manifest: {
-      schema: manifest.schema as PublicSongView["manifest"]["schema"],
+      schema,
       postId,
       authorId,
       title: manifest.title,
@@ -272,7 +291,7 @@ function validateSongView(
         ? { automatedContent: "deferred" }
         : {}),
     },
-    audioUrl: canonicalAudioUrl(canonicalOrigin, postId, raw.audioUrl),
+    audioUrl,
     postUrl: canonicalSongHref(canonicalOrigin, postId),
     transactionHash: raw.transactionHash,
     ...(typeof raw.lyricsText === "string"
@@ -341,7 +360,7 @@ export async function fetchListenerCommunity(
   fetcher: typeof fetch = globalThis.fetch.bind(globalThis),
   signal?: AbortSignal,
 ): Promise<ListenerSnapshot> {
-  const origin = config.canonicalOrigin;
+  const origin = requireHttpsOrigin(config.canonicalOrigin);
   const [rawBoot, rawCommunity, rawFeed] = await Promise.all([
     fetchPublicJson<unknown>(
       fetcher,
@@ -356,6 +375,8 @@ export async function fetchListenerCommunity(
   if (
     !isRecord(rawCommunity) ||
     rawCommunity.communityId !== boot.communityId ||
+    (rawCommunity.canonicalOrigin !== undefined &&
+      rawCommunity.canonicalOrigin !== origin) ||
     typeof rawCommunity.name !== "string" ||
     typeof rawCommunity.description !== "string"
   ) {
@@ -366,12 +387,29 @@ export async function fetchListenerCommunity(
     !isRecord(rawFeed) ||
     rawFeed.schema !== "pirate.community-feed/1" ||
     rawFeed.communityId !== boot.communityId ||
+    (rawFeed.canonicalOrigin !== undefined &&
+      rawFeed.canonicalOrigin !== origin) ||
     !Array.isArray(rawFeed.posts)
   ) {
     throw new Error("invalid_public_feed");
   }
 
-  const posts = rawFeed.posts.map((song) => validateSongView(origin, song));
+  const posts: PublicSongView[] = [];
+  for (const row of rawFeed.posts) {
+    // Optional identity fields are authoritative even on an unusable post.
+    for (const part of [row, isRecord(row) ? row.manifest : undefined]) {
+      if (
+        isRecord(part) &&
+        ((part.communityId !== undefined &&
+          part.communityId !== boot.communityId) ||
+          (part.canonicalOrigin !== undefined &&
+            part.canonicalOrigin !== origin))
+      )
+        throw new Error("invalid_public_feed");
+    }
+    const song = parseSongView(origin, row);
+    if (song) posts.push(song);
+  }
   const authors =
     posts.length > 0
       ? await fetchPublicAuthors(
@@ -392,6 +430,7 @@ export async function fetchListenerCommunity(
       lang: typeof rawCommunity.lang === "string" ? rawCommunity.lang : "en",
       dir: rawCommunity.dir === "rtl" ? "rtl" : "ltr",
     },
+    skippedPostCount: rawFeed.posts.length - posts.length,
     feed: {
       schema: "pirate.community-feed/1",
       communityId: boot.communityId,

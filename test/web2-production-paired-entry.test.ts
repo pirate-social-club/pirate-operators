@@ -140,6 +140,7 @@ test("production paired setup " + mode + " recovers the registrar's original aft
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
               graph: { installationId: installed.installationId }, origin: "https://" + hostname,
+              ...(named ? { ingress: named.ingress } : {}),
               currentAdmissionFile: join(directory, "admission.json"), bindingDirectory: directory,
             }),
             keyAuthenticationFile: installed.keyAuthenticationFile,
@@ -155,9 +156,9 @@ test("production paired setup " + mode + " recovers the registrar's original aft
         }
         return createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: installed.transport,
-          ...(named ? { hostedOrigin: named.ports } : { dnsResolver: resolver }),
+          ...(!named ? { dnsResolver: resolver } : {}),
           pinTransport, contentTransport: pinTransport, speechTransport,
-        });
+        }, named?.forInstallation);
       },
     },
   });

@@ -1,10 +1,11 @@
 import type { Hex } from "viem";
 import { normalize } from "viem/ens";
-import type {
-  CommunityAddress,
-  HostedOriginOriginal,
-  HostedOriginPorts,
-  OriginBinding,
+import { NameControlClockSkew } from "../packages/community/name-control-clock.ts";
+import {
+  type CommunityAddress,
+  type HostedOriginOriginal,
+  type HostedOriginPorts,
+  type OriginBinding,
 } from "../apps/community-wizard/server/web2-hosted-origin.ts";
 import { normalizeHostname } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import {
@@ -210,16 +211,19 @@ export function createHostedNameVerifier({
           canonical(grant.communityAddress) === canonical(b.communityAddress),
         "name_control_not_confirmed",
       );
+      let now: number;
       try {
-        checkWindow(
-          grant.observedAt,
+        now = integer(clock(), 1, Number.MAX_SAFE_INTEGER);
+        integer(grant.observedAt, 1, Number.MAX_SAFE_INTEGER);
+        integer(
           grant.expiresAt,
-          clock(),
-          scope.policy.challengeSeconds,
+          Math.max(now, grant.observedAt) + 1,
+          grant.observedAt + scope.policy.challengeSeconds,
         );
       } catch {
         throw new CommunityError("name_control_not_confirmed", 409);
       }
+      if (grant.observedAt > now) throw new NameControlClockSkew();
       const body: Verification["body"] = {
         schema: "pirate.verified-community-name/1",
         operationId,

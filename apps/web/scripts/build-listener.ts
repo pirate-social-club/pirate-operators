@@ -73,6 +73,31 @@ function listenerDocumentHtml(input: {
   ].join("\n");
 }
 
+export function listenerDocuments(
+  config: ListenerEntranceConfig,
+  siteTitle?: string,
+) {
+  const policy = listenerContentSecurityPolicy(config.canonicalOrigin);
+  const host = new URL(config.canonicalOrigin).host;
+  return {
+    policy,
+    index: listenerDocumentHtml({
+      config,
+      policy,
+      title: siteTitle ?? host,
+      page: "community",
+      indexable: true,
+    }),
+    notFound: listenerDocumentHtml({
+      config,
+      policy,
+      title: `Page not found · ${host}`,
+      page: "not-found",
+      indexable: false,
+    }),
+  };
+}
+
 export interface BuildListenerOptions {
   readonly canonicalOrigin: string;
   readonly expectedCommunityId?: string;
@@ -191,30 +216,12 @@ export async function buildListenerRelease(options: BuildListenerOptions) {
   });
   await writeSite(paths.boot, boot);
 
-  const policy = listenerContentSecurityPolicy(config.canonicalOrigin);
-  const hostLabel = new URL(config.canonicalOrigin).host;
-  const title = options.siteTitle ?? `${hostLabel} · Pirate`;
-
-  await writeSite(
-    "/index.html",
-    listenerDocumentHtml({
-      config,
-      policy,
-      title,
-      page: "community",
-      indexable: true,
-    }),
+  const { policy, index, notFound } = listenerDocuments(
+    config,
+    options.siteTitle,
   );
-  await writeSite(
-    "/not-found/index.html",
-    listenerDocumentHtml({
-      config,
-      policy,
-      title: `Page not found · ${hostLabel}`,
-      page: "not-found",
-      indexable: false,
-    }),
-  );
+  await writeSite("/index.html", index);
+  await writeSite("/not-found/index.html", notFound);
   await writeSite(
     "/_redirects",
     "# Subdomain and DNSLink gateway fallback.\n/* /not-found/index.html 404\n",

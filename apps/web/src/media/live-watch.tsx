@@ -1,3 +1,4 @@
+import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { Button, IconArrowLeft, Type } from "../design-system.ts";
@@ -220,6 +221,13 @@ export function LiveWatchPage(props: {
               <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
             </Show>
           </div>
+        </Show>
+        <Show when={publicReport(broadcast()?.reportUrl).reportUrl}>
+          {(href) => (
+            <a class="shrink-0 py-2 text-sm underline" href={href()} target="_blank" rel="noopener noreferrer">
+              Report
+            </a>
+          )}
         </Show>
       </header>
       <Show

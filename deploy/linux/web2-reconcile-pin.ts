@@ -192,7 +192,7 @@ if (
       16 * 1024 ** 2,
     );
     await privateDirectory(dirname(config.runtimeProfileFile));
-    const { inputs, runtime, execution } = await openWeb2ServiceInputs(config);
+    const { inputs, runtime, execution } = await openWeb2ServiceInputs(config, process.argv[2]);
     try {
       assert(
         process.argv[1] ===

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { insist } from "../../packages/community/common.ts";
 import { pathToFileURL } from "node:url";
 import { realpath } from "node:fs/promises";
-import { relative, isAbsolute, join } from "node:path";
+import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   canonicalDigest,
@@ -20,6 +20,7 @@ import {
 } from "./installed-release.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
+import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import {
@@ -59,6 +60,12 @@ import {
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
 import type { Web2TelegramSetup } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+
+/** In-process only. Resolve already provisioned ports for this installation.
+ * The issuer's candidate must match the signed ingress before allocation. */
+export type SelectWeb2HostedOrigin = (
+  installationId: string,
+) => HostedOriginPorts & { expectedOrigin: string };
 
 export interface Web2LocalInstallationConfiguration {
   schema: "pirate.web2-local-installation/1";
@@ -310,7 +317,11 @@ export class Web2ServiceStartupFailure extends AggregateError {
   }
 }
 /** Acquire the verified foreground lease without starting any listeners or jobs. */
-export async function openWeb2ServiceInputs(config: Web2LocalInstallationConfiguration) {
+export async function openWeb2ServiceInputs(
+  config: Web2LocalInstallationConfiguration,
+  configurationFile: string,
+  selectHostedOrigin?: SelectWeb2HostedOrigin,
+) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
     "release",
@@ -363,13 +374,26 @@ export async function openWeb2ServiceInputs(config: Web2LocalInstallationConfigu
   );
   for (const path of [runtime.wizardDirectory, runtime.pairingNonceDirectory])
     await privateDirectory(path);
-  const loaded: { createWeb2BootstrapInputs(): Promise<Web2BootstrapInputs> } =
-    await import(pathToFileURL(execution.backend).href);
+  assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
+  const backendFile = join(dirname(configurationFile), "service-secrets/backend.json");
+  const loaded: {
+    createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs>;
+    createHostedWeb2BootstrapInputs?(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs>;
+  } = await import(pathToFileURL(execution.backend).href);
   assert(
     typeof loaded.createWeb2BootstrapInputs === "function",
     "genuine_web2_installed_backend_required",
   );
-  const inputs = await loaded.createWeb2BootstrapInputs();
+  let inputs: Web2BootstrapInputs;
+  if (selectHostedOrigin === undefined) {
+    inputs = await loaded.createWeb2BootstrapInputs(backendFile);
+  } else {
+    assert(typeof loaded.createHostedWeb2BootstrapInputs === "function", "web2_hosted_backend_required");
+    inputs = await loaded.createHostedWeb2BootstrapInputs(backendFile, (installationId) => {
+      assert.equal(installationId, runtime.installationId, "installed_web2_backend_changed");
+      return selectHostedOrigin(installationId);
+    });
+  }
   try {
     assert(
       canonicalDigest(inputs.binding.bootstrap) ===
@@ -393,9 +417,11 @@ export async function openWeb2ServiceInputs(config: Web2LocalInstallationConfigu
 
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
+  configurationFile: string,
   signal?: AbortSignal,
+  selectHostedOrigin?: SelectWeb2HostedOrigin,
 ) {
-  const { inputs, runtime, execution } = await openWeb2ServiceInputs(config);
+  const { inputs, runtime, execution } = await openWeb2ServiceInputs(config, configurationFile, selectHostedOrigin);
   const installation = await createWeb2BootstrapInstallation(
       inputs.binding,
       runtime.wizardDirectory,
@@ -503,7 +529,10 @@ export async function launchWeb2LocalInstallation(
   }
 }
 
-export async function runWeb2Service(configurationFile: string) {
+export async function runWeb2Service(
+  configurationFile: string,
+  selectHostedOrigin?: SelectWeb2HostedOrigin,
+) {
   const cancellation = new AbortController();
   let owner: { shutdownService(): Promise<void> } | undefined,
     stopping = false;
@@ -543,7 +572,9 @@ export async function runWeb2Service(configurationFile: string) {
     try {
       const session = await launchWeb2LocalInstallation(
         config,
+        configurationFile,
         cancellation.signal,
+        selectHostedOrigin,
       );
       owner = session;
       if (cancellation.signal.aborted) stop();
