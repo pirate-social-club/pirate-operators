@@ -10,6 +10,11 @@ import {
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
+import {
+  checkHostedOriginal,
+  type HostedOriginOriginal,
+  type HostedOriginPorts,
+} from "./web2-hosted-origin.ts";
 import type { Hex } from "viem";
 import {
   canonical,
@@ -77,7 +82,8 @@ export interface Journal {
     recipients: Array<{ recipient: Hex; signature: Hex }> | null;
   }>;
   identity?: CommunityIdentity;
-  request: SelectionInput | null;
+  hostedOrigin?: HostedOriginOriginal;
+  request: (SelectionInput & { originOperationId?: Hex }) | null;
   plan: ReturnType<typeof planDocument> | null;
   deployment: Web2CommunityDeploymentProfile | null;
   prepared: PreparedHostedEnrollment | null;
@@ -101,6 +107,7 @@ export async function createWeb2Journal(
   policy: Readonly<HostedPolicy>,
   hostInstallationId: string | undefined,
   clock: () => number,
+  hostedOrigin?: HostedOriginPorts,
 ) {
   const directory = resolve(directoryInput);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -202,6 +209,7 @@ export async function createWeb2Journal(
       "rejectedAuthorizations",
       ...(Object.hasOwn(journal, "identity") ? ["identity"] : []),
       "request",
+      ...(journal.hostedOrigin ? ["hostedOrigin"] : []),
       "plan",
       "deployment",
       "prepared",
@@ -271,7 +279,13 @@ export async function createWeb2Journal(
       const plan = parsePlan(journal.plan);
       assertDeployment(policy, plan);
       const r = object(journal.request);
-      exact(r, ["name", "origin", "controller", "publisher"]);
+      exact(r, [
+        "name",
+        "origin",
+        "controller",
+        "publisher",
+        ...(journal.hostedOrigin ? ["originOperationId"] : []),
+      ]);
       insist(
         text(r.name, 63) === plan.config.app.label &&
           httpsOrigin(r.origin) === plan.config.app.origin &&
@@ -296,6 +310,7 @@ export async function createWeb2Journal(
           journal.prepared === null,
         "web2_original_changed",
       );
+    checkHostedOriginal(journal, policy, hostInstallationId, hostedOrigin, clock());
     if (journal.prepared) {
       insist(journal.plan, "web2_original_changed");
       const p = journal.prepared;

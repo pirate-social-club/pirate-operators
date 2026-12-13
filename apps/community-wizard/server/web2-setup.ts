@@ -1,4 +1,10 @@
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
+import {
+  hostedOriginSetup,
+  ownHostedOriginPorts,
+  type CommunityAddress,
+  type HostedOriginPorts,
+} from "./web2-hosted-origin.ts";
 import { canReselectInstallation, reselectRegisteredPlan } from "./web2-installation-reselection.ts";
 import {
   approvalRenewable,
@@ -173,6 +179,10 @@ export interface Web2WizardView {
    * module is configured. */
   dns: DnsView | null;
   identity?: CommunityIdentity;
+  /** A retained choice can still be awaiting allocation. Only selection.origin
+   * is the authenticated application origin. */
+  communityAddress: CommunityAddress | null;
+  supportedCommunityAddresses: CommunityAddress["kind"][];
 }
 /** What an action reply adds to the view: storage, speech and Telegram
  * actions carry their typed outcome alongside the composed snapshot, so the
@@ -219,6 +229,8 @@ export interface Web2SetupInputs {
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
   dns?: Web2DnsSetup;
+  /** Trusted host adapters, never supplied by the paired browser. */
+  hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
   transport?: typeof fetch;
@@ -283,17 +295,29 @@ export async function createWeb2Setup(
       ? bytes32(input.preassignedCommunityKey.toLowerCase())
       : undefined;
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
+  const ports = ownHostedOriginPorts(input.hostedOrigin);
   const store =
     await createWeb2Journal(
       directoryInput,
       policy,
       input.hostInstallationId,
       clock,
+      ports,
     );
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
-  if (preassignedCommunityKey !== undefined && journal.plan) {
+  const hosted = hostedOriginSetup(
+    journal,
+    save,
+    policy,
+    clock,
+    ports,
+    input.hostInstallationId,
+    preassignedCommunityKey,
+  );
+  const retainedKey = journal.plan?.profile.communityKey ?? journal.hostedOrigin?.binding.communityKey;
+  if (preassignedCommunityKey !== undefined && retainedKey !== undefined) {
     insist(
-      journal.plan.profile.communityKey === preassignedCommunityKey,
+      retainedKey === preassignedCommunityKey,
       "web2_preassigned_community_key_changed",
       409,
     );
@@ -441,6 +465,7 @@ export async function createWeb2Setup(
    * returns any other unchanged. True when there is a new one to sign. */
   async function renewApproval(): Promise<boolean> {
     insist(journal.prepared && journal.plan, "web2_prepare_required", 409);
+    await hosted.requireCurrent();
     const current = await client.prepare(parsePlan(journal.plan));
     if (canonical(current) === canonical(journal.prepared)) return false;
     Object.assign(journal, withRenewedApproval(journal, current));
@@ -516,6 +541,8 @@ export async function createWeb2Setup(
       telegram: telegramCache,
       dns: input.dns?.snapshot() ?? null,
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
+      communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
+      supportedCommunityAddresses: hosted.supported,
       notice,
       policy: {
         chainId: policy.deployment.chainId,
@@ -527,7 +554,10 @@ export async function createWeb2Setup(
       selection:
         journal.request && journal.plan
           ? {
-              ...journal.request,
+              name: journal.request.name,
+              origin: journal.request.origin,
+              controller: journal.request.controller,
+              publisher: journal.request.publisher,
               communityId: journal.plan.config.communityId,
               installationId: journal.plan.config.installationId,
               configurationUri: journal.plan.uri,
@@ -641,40 +671,49 @@ export async function createWeb2Setup(
     try {
       if (action === "resume-prepare") {
         exact(body, []);
-        insist(journal.request, "web2_prepare_required", 409);
-        // Only the operator-supplied roles carry forward: the community name
-        // and origin are never body input anymore. Preparation re-derives them
-        // from the DNS proof, and the original-selection consistency check
-        // below refuses any drift from the journaled request.
+        const binding = journal.hostedOrigin?.binding;
+        const original = journal.request ?? binding;
+        insist(original, "web2_prepare_required", 409);
+        // An interrupted reservation can precede both the plan and request.
         Object.assign(body, {
-          controller: journal.request.controller,
-          publisher: journal.request.publisher,
+          controller: original.controller,
+          publisher: original.publisher,
           noticeAccepted: true,
+          ...(binding ? { communityAddress: binding.communityAddress } : {}),
         });
         action = "prepare";
       }
       if (action === "prepare") {
+        const named = Object.hasOwn(body, "communityAddress");
         exact(body, [
           "controller",
           "publisher",
           "noticeAccepted",
+          ...(named ? ["communityAddress"] : []),
         ]);
         insist(body.noticeAccepted === true, "pilot_notice_required", 409);
-        // The saved display name is independent of the proven address.
-        // Preparation consumes the DNS-proven origin, so the
-        // enrollment can only ever be prepared for the hostname the operator
-        // actually proved control of. The same origin is what the signing
-        // window shows and what the registrar's installed-site check reads.
-        insist(input.dns, "web2_dns_unavailable", 503);
-        const dnsState = input.dns.snapshot();
-        insist(
-          dnsState.verifiedHostname !== null && dnsState.selection !== null,
-          "web2_dns_control_required",
-          409,
-        );
-        const selected: SelectionInput = {
-          name: journal.identity?.name ?? dnsState.selection.name,
-          origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
+        if (journal.request || journal.hostedOrigin)
+          insist(
+            named === Boolean(journal.hostedOrigin),
+            "web2_original_selection_changed",
+            409,
+          );
+        const communityAddress = named ? hosted.select(body.communityAddress) : null;
+        let dnsSelection: Pick<SelectionInput, "name" | "origin"> | undefined;
+        if (!communityAddress) {
+          insist(input.dns, "web2_dns_unavailable", 503);
+          const dnsState = input.dns.snapshot();
+          insist(
+            dnsState.verifiedHostname !== null && dnsState.selection !== null,
+            "web2_dns_control_required",
+            409,
+          );
+          dnsSelection = {
+            name: journal.identity?.name ?? dnsState.selection.name,
+            origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
+          };
+        }
+        const roles = {
           controller: inputAddress(body.controller, "controller"),
           publisher: inputAddress(body.publisher, "publisher"),
         };
@@ -688,8 +727,8 @@ export async function createWeb2Setup(
           const selectedPublisher = await input.publisherProof.selected();
           insist(
             canonical(selectedPublisher) === canonical(serverPublisher) &&
-              selected.publisher === serverPublisher.address &&
-              selected.controller !== serverPublisher.address,
+              roles.publisher === serverPublisher.address &&
+              roles.controller !== serverPublisher.address,
             "web2_server_publisher_changed",
             409,
           );
@@ -698,14 +737,6 @@ export async function createWeb2Setup(
             "web2_first_song_configuration_required",
             409,
           );
-        }
-        if (journal.request) {
-          insist(
-            canonical(selected) === canonical(journal.request),
-            "web2_original_selection_changed",
-            409,
-          );
-        } else {
           if (preassignedCommunityKey !== undefined) {
             const expectedCommunityId = directoryInstanceId(
               policy.deployment.chainId,
@@ -762,14 +793,30 @@ export async function createWeb2Setup(
               );
             }
           }
+        }
+        const selected: SelectionInput = communityAddress
+          ? await hosted.prepare(communityAddress, roles, journal.identity?.name)
+          : { ...roles, ...dnsSelection! };
+        const binding = journal.hostedOrigin?.binding;
+        const request = binding
+          ? { ...selected, originOperationId: hashJson(binding) }
+          : selected;
+        if (journal.request) {
+          insist(
+            canonical(request) === canonical(journal.request),
+            "web2_original_selection_changed",
+            409,
+          );
+        } else {
           const { plan, deployment } = await prepareWeb2WizardRegistration(
             policy,
             configuration,
             template,
             selected,
-            preassignedCommunityKey,
+            binding?.communityKey ?? preassignedCommunityKey,
+            binding?.installationId,
           );
-          journal.request = selected;
+          journal.request = request;
           journal.plan = wire(planDocument(plan));
           journal.deployment = deployment;
         }
@@ -781,12 +828,14 @@ export async function createWeb2Setup(
           await save();
           const plan = parsePlan(journal.plan),
             bytes = new TextEncoder().encode(canonical(plan.config));
+          await hosted.requireCurrent();
           await input.pinConfiguration({
             operationId: plan.commitment,
             uri: plan.uri,
             bytes,
             sha256: hashJson(plan.config),
           });
+          await hosted.requireCurrent();
           journal.prepared = await client.prepare(plan);
         }
         journal.phase = "prepared";
@@ -970,6 +1019,8 @@ export async function createWeb2Setup(
         ) {
           await requireVerifiedSpeech();
         }
+        if (action === "redeem" || reconcileFirstRegistration)
+          await hosted.requireCurrent();
         journal.revision++;
         // A failed status read cannot settle or hide an earlier unknown effect.
         if (action !== "reconcile" || !journal.pending) journal.pending = action;
@@ -1063,8 +1114,10 @@ export async function createWeb2Setup(
         );
         if (action !== "installation-prepare")
           insist(journal.installPlan, "web2_installation_review_required", 409);
-        if (action === "installation-prepare" || action === "install")
+        if (action === "installation-prepare" || action === "install") {
           await requireVerifiedSpeech();
+          await hosted.requireCurrent();
+        }
         if (!journal.installDraft) journal.installDraft = enrollmentDraft();
         if (!journal.installPlan) {
           journal.revision++;
@@ -1176,6 +1229,7 @@ export async function createWeb2Setup(
                 "web2_installation_commitment_required",
                 409,
               );
+              await hosted.requireCurrent();
               journal.revision++;
               journal.pending = "redeem";
               await save();
