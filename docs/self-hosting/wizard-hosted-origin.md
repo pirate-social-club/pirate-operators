@@ -59,13 +59,26 @@ changes the address. Computing it does not reserve the hostname or publish DNS.
 Keep the same signed origin across restarts. Require a separate recovery decision
 if the host loses its installation key. Never reassign the original hostname.
 
-The in-process Linux pairing tests supply the named adapters explicitly and
-disable ordinary DNS selection for that test installation. The Wizard checks
-the signed allocation against the policy origin on receipt and on reopening
-the journal. Ordinary DNS setup has no issuer. The installed entry point still
-provides only ordinary DNS. The tests simulate registry observations and
-external custody. They stop before public routing, certificate issuance and
-installation.
+The packaged CLI calls `runWeb2Service(configurationFile)` with ordinary DNS
+only. Telegram selection is independent. For a dedicated named installation,
+a trusted server in the verified service process can call
+`runWeb2Service(configurationFile, selectHostedOrigin)`. The callback only
+looks up preconfigured ports by host installation ID. Return the issuer,
+verifier and `expectedOrigin` from `hostedInstallationOrigin(scope)` for that
+installation. Throw on an unknown host. Keep each name kind disabled until
+its authority is ready. Supply the same selection on restart.
+
+The signed backend must export `createHostedWeb2BootstrapInputs`. It checks
+the expected origin against the signed policy and parsed ingress before
+opening host control. The Wizard checks it again on allocation and reopen.
+An explicit named selection disables ordinary DNS for that installation.
+There is no CLI, environment, boot JSON or browser switch for this callback.
+
+The server composition still needs an authenticated installation registry,
+independent authority pins, installation proof, current registry observations,
+issuer custody and an operator for routing and TLS. The offline tests use
+simulated registry observations and custody. They do not qualify the installed
+service, public routing or certificate issuance.
 
 The issuer needs a private ledger per zone and an independently retained
 current checkpoint. Provision a fresh ledger only for a new zone. Serialize

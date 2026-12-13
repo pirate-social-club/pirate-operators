@@ -1,3 +1,4 @@
+import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
   MediaError,
@@ -265,6 +266,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
+  PUBLIC_REPORT_URL?: string;
   PLAN_ID: string;
   APPLICATION_PROFILE_HASH: string;
   /** Registered release policy only; owner-only publishing has no creator service. */
@@ -2176,6 +2178,7 @@ async function communityFetchBusiness(
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
+        ...publicReport(env.PUBLIC_REPORT_URL),
         ...(images?.avatar ? { avatarUrl } : {}),
         ...(images?.cover ? { coverUrl } : {}),
         description: "Songs released by this community.",

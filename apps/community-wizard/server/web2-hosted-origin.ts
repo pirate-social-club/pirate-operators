@@ -1,3 +1,4 @@
+import { NameControlClockSkew } from "../../../packages/community/name-control-clock.ts";
 import type { Hex } from "viem";
 import { normalize } from "viem/ens";
 import {
@@ -141,7 +142,7 @@ function directChild(origin: string, zone: string) {
   }
 }
 
-function required(
+export function requireHostedOriginPorts(
   ports: HostedOriginPorts | undefined,
   kind: CommunityAddress["kind"],
 ) {
@@ -189,6 +190,7 @@ function checkProof(
   now: number,
   fresh: boolean,
 ) {
+  let verifiedAt: number;
   try {
     exact(object(proof), ["schema", "keyId", "body", "signature"]);
     const v = verifyRecord(proof, ports.verifier.trust);
@@ -200,7 +202,8 @@ function checkProof(
       "expiresAt",
     ]);
     bytes32(v.evidenceDigest);
-    integer(v.verifiedAt, 1, now);
+    integer(now, 1, Number.MAX_SAFE_INTEGER);
+    verifiedAt = integer(v.verifiedAt, 1, Number.MAX_SAFE_INTEGER);
     integer(
       v.expiresAt,
       v.verifiedAt + 1,
@@ -215,6 +218,7 @@ function checkProof(
   } catch {
     throw new CommunityError("web2_name_verification_invalid", 409);
   }
+  if (verifiedAt > now) throw new CommunityError("web2_name_clock_skew", 503);
 }
 
 function checkAllocation(
@@ -258,7 +262,7 @@ export function checkHostedOriginal(
     );
     return;
   }
-  const configured = required(ports, original.binding.communityAddress.kind);
+  const configured = requireHostedOriginPorts(ports, original.binding.communityAddress.kind);
   exact(object(original), ["binding", "verification", "allocation"]);
   const b = original.binding;
   exact(object(b), [
@@ -330,6 +334,8 @@ async function call<T>(
     return structuredClone(result);
   } catch (error) {
     if (error instanceof CommunityError) {
+      if (code === "web2_name_verifier_unavailable" && error instanceof NameControlClockSkew)
+        throw new CommunityError("web2_name_clock_skew", 503);
       if (code === "web2_name_verifier_unavailable" && error.code === "name_control_not_confirmed")
         throw new CommunityError("web2_name_verification_invalid", 409);
       if (code === "web2_origin_issuer_unavailable" && error.code === "origin_already_reserved" && error.status === 409)
@@ -351,7 +357,7 @@ export function hostedOriginSetup(
   const supported = (["ens", "hns"] as const).filter((kind) => {
     if (!hostId?.trim() || hostId.length > 256) return false;
     try {
-      required(ports, kind);
+      requireHostedOriginPorts(ports, kind);
       return true;
     } catch {
       return false;
@@ -361,7 +367,7 @@ export function hostedOriginSetup(
   // Check capability before any custody, chain or allocation work.
   function select(value: unknown) {
     const choice = communityAddressFrom(value);
-    required(ports, choice.kind);
+    requireHostedOriginPorts(ports, choice.kind);
     insist(
       hostId && text(hostId, 256).trim(),
       "web2_host_identity_required",
@@ -377,7 +383,7 @@ export function hostedOriginSetup(
   }
 
   async function verify(binding: OriginBinding) {
-    const configured = required(ports, binding.communityAddress.kind);
+    const configured = requireHostedOriginPorts(ports, binding.communityAddress.kind);
     const proof = await call(
       (signal) => configured.verifier.verify(structuredClone(binding), signal),
       "web2_name_verifier_unavailable",
@@ -397,7 +403,7 @@ export function hostedOriginSetup(
     checkProof(
       original.verification,
       binding,
-      required(ports, binding.communityAddress.kind),
+      requireHostedOriginPorts(ports, binding.communityAddress.kind),
       policy,
       clock(),
       true,
@@ -409,7 +415,7 @@ export function hostedOriginSetup(
     roles: Pick<SelectionInput, "controller" | "publisher">,
     displayName = communityAddress.name,
   ): Promise<SelectionInput> {
-    const configured = required(ports, communityAddress.kind);
+    const configured = requireHostedOriginPorts(ports, communityAddress.kind);
     insist(text(displayName, 63).trim(), "web2_community_address_invalid");
     insist(
       hostId && text(hostId, 256).trim(),

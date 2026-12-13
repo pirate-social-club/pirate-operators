@@ -364,3 +364,135 @@ test("builder provenance reports dirty trees even when SOURCE_COMMIT is supplied
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("mixed feeds keep valid songs in order and reject identity or origin drift", async () => {
+  const config = parseListenerConfig({
+    schema: "pirate.listener-entrance-config/1",
+    canonicalOrigin,
+    expectedCommunityId: communityId,
+  });
+  const nextId = "0x" + "6".repeat(64);
+  const song = (id: string) => ({
+    manifest: {
+      schema: "pirate.community-post/4",
+      postId: id,
+      authorId,
+      title: "Track",
+      language: "en",
+      rating: "general",
+    },
+    audioUrl: `/api/public/posts/${id}/audio`,
+    transactionHash: "0x" + "7".repeat(64),
+  });
+  const first = song(postId);
+  const boot = {
+    schema: "pirate.community-client-config/1",
+    communityId,
+    canonicalOrigin,
+    apiBase: "/api",
+    protocolVersions: [1],
+    defaultLanguage: "en",
+    supportedLanguages: ["en"],
+    mirrors: [],
+  };
+  const community = { communityId, name: "Music Club", description: "Songs" };
+  const feed = {
+    schema: "pirate.community-feed/1",
+    communityId,
+    posts: [
+      null,
+      first,
+      {},
+      {
+        ...first,
+        manifest: { ...first.manifest, authorId: nextId, title: " " },
+      },
+      { ...first, manifest: { ...first.manifest, schema: "unknown" } },
+      { ...first, audioUrl: "https://[" },
+      { ...first, audioUrl: "//outside.invalid/song" },
+      song(nextId),
+    ],
+  };
+  const authors: string[] = [];
+  const read = (b: unknown, c: unknown, f: unknown) =>
+    fetchListenerCommunity(config, async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/.well-known/pirate-client.json")
+        return Response.json(b);
+      if (url.pathname === "/api/public/community") return Response.json(c);
+      if (url.pathname === "/api/feed") return Response.json(f);
+      authors.push(url.pathname + url.search);
+      return Response.json({
+        schema: "pirate.community-profile-list/1",
+        communityId,
+        profiles: [],
+      });
+    });
+  const snapshot = await read(boot, community, feed);
+  assert.deepEqual(
+    snapshot.feed.posts.map((s) => s.manifest.postId),
+    [postId, nextId],
+  );
+  assert.deepEqual(authors, [`/api/public/authors?ids=${authorId}`]);
+  assert.equal(snapshot.skippedPostCount, 6);
+  const future = await read(boot, community, {
+    ...feed,
+    posts: [
+      {
+        ...first,
+        manifest: { ...first.manifest, schema: "pirate.community-post/5" },
+      },
+    ],
+  });
+  assert.equal(future.feed.posts.length, 0);
+  assert.equal(future.skippedPostCount, 1);
+  assert.equal(
+    (await read(boot, community, { ...feed, posts: [] })).skippedPostCount,
+    0,
+  );
+  assert.equal(
+    (await read(boot, community, { ...feed, posts: [null, {}] })).feed.posts
+      .length,
+    0,
+  );
+  await assert.rejects(
+    read(
+      { ...boot, canonicalOrigin: "https://other.example" },
+      community,
+      feed,
+    ),
+    /invalid_client_bootstrap/,
+  );
+  await assert.rejects(
+    read({ ...boot, communityId: nextId }, community, feed),
+    /invalid_client_bootstrap/,
+  );
+  await assert.rejects(
+    read(boot, { ...community, communityId: nextId }, feed),
+    /invalid_public_community/,
+  );
+  await assert.rejects(
+    read(boot, community, { ...feed, communityId: nextId }),
+    /invalid_public_feed/,
+  );
+  await assert.rejects(
+    read(boot, community, { ...feed, posts: null }),
+    /invalid_public_feed/,
+  );
+  await assert.rejects(
+    read(boot, community, {
+      ...feed,
+      posts: [first, { manifest: { communityId: nextId } }],
+    }),
+    /invalid_public_feed/,
+  );
+  await assert.rejects(
+    fetchListenerCommunity(
+      { ...config, canonicalOrigin: "http://community.example" },
+      async () => {
+        throw Error("unexpected read");
+      },
+    ),
+    /invalid_canonical_origin/,
+  );
+});

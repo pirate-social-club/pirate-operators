@@ -31,7 +31,7 @@ import {
   type OriginScope,
 } from "./hosted-name-verifier.ts";
 import {
-  acknowledgeOrigin,
+  prepareOriginCommit,
   ledgerScope,
   originCheckpoint,
   requireCustody,
@@ -128,9 +128,10 @@ export async function initializeOriginLedger(
       publicId(),
     );
     const head = originCheckpoint(db, scope);
+    const complete = prepareOriginCommit(store, directory, null, head);
     db.exec("COMMIT");
     await syncDirectory(directory);
-    acknowledgeOrigin(store, null, head);
+    complete();
     return admit(directory, scope, store, head.ledgerId);
   } finally {
     db.close();
@@ -346,12 +347,17 @@ export function createHostedOriginIssuer({
             canonical(receipt),
           );
         const next = row ? null : originCheckpoint(db, pinned);
+        // A cancelled caller may stop waiting, but cancellation must not
+        // strand a witnessed intent between independent staging and commit.
         current();
+        const complete = next
+          ? prepareOriginCommit(store, directory, previous, next)
+          : null;
         db.exec("COMMIT");
         // Preserve both sides on uncertain acknowledgement. If custody
         // advanced, a retry can recover the exact receipt. Otherwise halt
         // until independently reconciled. Never advance from a retry.
-        if (next) acknowledgeOrigin(store, previous, next);
+        complete?.();
         current();
         return receipt;
       } finally {

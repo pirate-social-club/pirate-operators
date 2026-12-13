@@ -78,7 +78,7 @@ export interface LiveBroadcastView {
 export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
   "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
->;
+> & { readonly reportUrl?: string };
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;
   readonly broadcast: LiveBroadcastView;

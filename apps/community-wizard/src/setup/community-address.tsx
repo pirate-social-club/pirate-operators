@@ -32,6 +32,8 @@ export function addressCorrection(code?: string) {
       return "Check the spelling of your name in Addresses.";
     case "web2_name_verification_invalid":
       return "Couldn’t verify control of this name. Check that the connected wallet still controls it and try again.";
+    case "web2_name_clock_skew":
+      return "Name check dated in the future. Sync the host, verifier and observer clocks, then retry.";
     case "web2_name_verifier_unavailable":
       return "Couldn’t reach the name verifier. Try again later.";
     case "web2_origin_already_reserved":

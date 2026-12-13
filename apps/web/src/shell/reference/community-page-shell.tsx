@@ -192,7 +192,7 @@ function CommunityAbout(props: {
                             aria-label={`Open ${link.label}`}
                             class="text-foreground underline underline-offset-4"
                             href={href()}
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             target="_blank"
                           >
                             {link.label}

@@ -215,6 +215,52 @@ for (const address of [ens, hns])
     },
   );
 
+for (const address of [ens, hns])
+  test(address.kind + " clock advice requires authenticated, bound name evidence", async (t) => {
+    const { f, faults, issues, verifier, issuer, names } = await services(t);
+    const observedAt = f.state.now + 1;
+    const invalid = { status: 409, code: "web2_name_verification_invalid" };
+    const skew = { status: 503, code: "web2_name_clock_skew" };
+    for (const change of [
+      { controller: roles.publisher },
+      { operationId: h("b") },
+      { expiresAt: observedAt + f.inputs.policy.challengeSeconds + 1 },
+    ]) {
+      faults.change = { observedAt, ...change };
+      await assert.rejects(f.prepare(address), invalid);
+    }
+    faults.change = { observedAt };
+    faults.wrongSource = true;
+    await assert.rejects(f.prepare(address), {
+      status: 503, code: "web2_name_verifier_unavailable",
+    });
+    faults.wrongSource = false;
+    await assert.rejects(f.prepare(address), skew);
+
+    faults.change = {};
+    let wrongBinding = true;
+    f.inputs.hostedOrigin = {
+      issuer,
+      verifier: {
+        ...verifier,
+        async verify(binding, signal) {
+          const { body } = await verifier.verify(binding, signal);
+          return names.sign({
+            ...body,
+            operationId: wrongBinding ? h("b") : body.operationId,
+            verifiedAt: observedAt,
+          });
+        },
+      },
+    };
+    await f.restart();
+    await assert.rejects(f.prepare(address), invalid);
+    wrongBinding = false;
+    await assert.rejects(f.prepare(address), skew);
+    assert.equal(issues(), 0);
+    assert.equal(f.pins.length, 0);
+  });
+
 test("current namespace authority must attest the exact operation and controller", async (t) => {
   const { f, faults, issues, scope, sources } = await services(t);
   for (const change of [
@@ -225,7 +271,7 @@ test("current namespace authority must attest the exact operation and controller
     { operationId: h("b") },
     { nonce: h("d") },
     { expiresAt: f.state.now },
-    { observedAt: f.state.now + 1 },
+    { observedAt: f.state.now + 1, expiresAt: f.state.now + 1 },
     { expiresAt: f.state.now + 901 },
   ]) {
     faults.change = change;
