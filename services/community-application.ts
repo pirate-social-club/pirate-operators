@@ -908,7 +908,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     let businessEnv = env;
     let images: CommunityImages | undefined;
     if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON) {
-      const original = await web2ApplicationOriginal(env);
+      const original = await timing.measure("native_original", () => web2ApplicationOriginal(env));
       const draft = original.record.body.draft;
       if (draft.images) {
         insist(draft.enrollment.communityId === deployment.directoryProfile.communityId &&
@@ -1795,14 +1795,21 @@ async function communityFetchBusiness(
         throw error;
       }
     }
+    const liveStarted = performance.now();
     const live = await communityLiveApi(request, env, context, reply, async () => {
-      const config = await configuration(true);
+      const config = await timing.measure("live_configuration", () => configuration(true));
       const runtime =
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
       return { config, ports: runtime };
     });
-    if (live) return live;
+    if (live) {
+      // Include the time to read the playlist or segment. Binary responses
+      // bypass reply(), and JSON replies were created before this measurement.
+      timing.record("live_request", performance.now() - liveStarted);
+      live.headers.set("server-timing", timing.header());
+      return live;
+    }
     const release = await communityReleaseApi(
       request,
       env,

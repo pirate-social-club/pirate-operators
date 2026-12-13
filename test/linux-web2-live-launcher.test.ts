@@ -2011,6 +2011,8 @@ if (cmd[0] === "info") {
       method: "GET",
     });
     assert.equal(watchMetaRes.status, 200);
+    assert.match(String(watchMetaRes.headers["server-timing"]), /\blive_configuration;dur=[0-9.]+/);
+    assert.match(String(watchMetaRes.headers["server-timing"]), /\blive_request;dur=[0-9.]+/);
     const watchMeta = JSON.parse(watchMetaRes.body.toString("utf8")) as {
       broadcast: {
         state: string;
@@ -2035,6 +2037,8 @@ if (cmd[0] === "info") {
       method: "GET",
     });
     assert.equal(livePlaylistRes.status, 200);
+    assert.match(String(livePlaylistRes.headers["server-timing"]), /\blive_configuration;dur=[0-9.]+/);
+    assert.match(String(livePlaylistRes.headers["server-timing"]), /\blive_request;dur=[0-9.]+/);
     const publishedLiveM3u8 = livePlaylistRes.body.toString("utf8");
     assert.match(
       publishedLiveM3u8,
