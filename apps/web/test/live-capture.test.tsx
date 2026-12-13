@@ -174,3 +174,36 @@ test("failed segment PUT blocks publication until stop drains the original bytes
   expect(session.uploadedPaths()).toEqual([segment, "live.m3u8"]);
   expect(session.bytesUploaded()).toBe(5 + encode(playlist).byteLength);
 });
+
+test("End releases a stalled writer and preserves the muxer tail despite a late source error", async () => {
+  const { emit, session, upload, failed, video } = await camera();
+  let release!: () => void;
+  upload.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+  await emit(segment, "first");
+  const writing = emit("live.m3u8", playlist);
+  await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
+  const error = new Error("codec closed during drain");
+  const tail = playlist + "#EXTINF:1.3,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.000Z\nsegment-2.m4s\n";
+  let closed = false;
+  finalize = async () => {
+    await writing;
+    video.fail(error);
+    await Promise.resolve();
+    await emit("segment-2.m4s", "last");
+    await emit("live.m3u8", tail);
+    await emit("live.m3u8", tail + "#EXT-X-ENDLIST\n");
+    closed = true;
+  };
+  const stop = session.stop().catch(reason => reason);
+  try {
+    await vi.waitFor(() => expect(closed).toBe(true), { timeout: 500 });
+    expect(upload).toHaveBeenCalledOnce();
+    expect(session.uploadedPaths()).toEqual([]);
+  } finally {
+    release();
+  }
+  expect(await stop).toBe(error);
+  expect(failed).not.toHaveBeenCalled();
+  expect(session.uploadedPaths()).toEqual([segment, "live.m3u8", "segment-2.m4s", "live.m3u8", "live.m3u8"]);
+  expect(upload.mock.calls.at(-1)?.[1]).toEqual(encode(tail + "#EXT-X-ENDLIST\n"));
+});

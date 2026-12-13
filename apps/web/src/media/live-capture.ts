@@ -93,6 +93,9 @@ export async function startLiveCapture(
   const uploaded: string[] = [];
   let bytes = 0;
   let captureFailure: Error | undefined;
+  let encoderStoppedAtMs: number | undefined;
+  let closingSourceError: Error | undefined;
+  const writers = new Set<() => void>();
   let canceled = false;
   let finalized = false;
   let rejectError!: (error: Error) => void;
@@ -145,7 +148,11 @@ export async function startLiveCapture(
     return captureFailure;
   };
   const sourceFailed = (error: unknown) => {
-    if (!canceled && !finalized) failCapture(error);
+    if (canceled || finalized) return;
+    // A codec can reject an outstanding sample as its source closes. Report
+    // that loss to End without blocking the muxer's remaining file callbacks.
+    if (encoderStoppedAtMs !== undefined) closingSourceError ??= asError(error);
+    else failCapture(error);
   };
 
   let lastPlaylist: string | undefined;
@@ -176,7 +183,18 @@ export async function startLiveCapture(
         throw failCapture(new Error("live_segment_playlist_missing"));
       }
     }
-    await enqueueUpload(part);
+    const uploaded = enqueueUpload(part);
+    if (encoderStoppedAtMs !== undefined) return;
+    // Apply backpressure during recording. At End, release the muxer lock
+    // even if a PUT is stalled. stop() drains the same ordered uploads.
+    let release!: () => void;
+    const closing = new Promise<void>(resolve => { release = resolve; });
+    writers.add(release);
+    try {
+      await Promise.race([uploaded, closing]);
+    } finally {
+      writers.delete(release);
+    }
   };
   const target = new PathedTarget(
     "master.m3u8",
@@ -226,12 +244,12 @@ export async function startLiveCapture(
   output.addVideoTrack(videoSource, { isRelativeToUnixEpoch: true });
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();
-  let encoderStoppedAtMs: number | undefined;
   let stopping: Promise<void> | undefined;
   let canceling: Promise<void> | undefined;
   const stop = async () => {
     if (!finalized) {
       encoderStoppedAtMs = Date.now();
+      for (const release of writers) release();
       try {
         videoSource.close();
         audioSource.close();
@@ -245,6 +263,7 @@ export async function startLiveCapture(
     await uploadChain.catch(() => {});
     for (const part of pending) await uploadFile(part);
     if (captureFailure) throw captureFailure;
+    if (closingSourceError) throw closingSourceError;
   };
   return {
     error: errorPromise,
