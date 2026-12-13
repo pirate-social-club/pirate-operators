@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { chmod, mkdir } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type {
   HostedOriginOriginal,
@@ -15,9 +15,13 @@ import {
   type NameControl,
 } from "../services/hosted-name-verifier.ts";
 import {
+  backupOriginLedger,
+  verifyOriginRestore,
+  type OriginLedger,
   createHostedOriginIssuer,
   initializeOriginLedger,
 } from "../services/hosted-origin-issuer.ts";
+import { fixtureCheckpoints } from "./fixtures/origin-checkpoints.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
 
@@ -59,7 +63,11 @@ for (const kind of ["ens", "hns"] as const)
         authorities: { [kind]: registry.trust },
       };
       let signatures = 0;
-      function ports(directory: string, id: string, installation: typeof host) {
+      function ports(
+        ledger: OriginLedger,
+        id: string,
+        installation: typeof host,
+      ) {
         const local = {
           ...scope,
           installation: {
@@ -86,7 +94,7 @@ for (const kind of ["ens", "hns"] as const)
             },
           }),
           issuer: createHostedOriginIssuer({
-            directory,
+            ledger,
             scope: local,
             clock,
             prove: async (challenge) => installation.sign(challenge),
@@ -99,29 +107,63 @@ for (const kind of ["ens", "hns"] as const)
       }
       const live = join(f.directory, "live"),
         restored = join(f.directory, "restored");
-      for (const dir of [live, restored]) await mkdir(dir, { mode: 0o700 });
-      await initializeOriginLedger(live, scope);
-      f.inputs.hostedOrigin = ports(live, "test-host", host);
+      const lag = join(f.directory, "lag");
+      const checkpoints = fixtureCheckpoints(
+        join(f.directory, "custody.sqlite"),
+      );
+      for (const dir of [live, restored, lag])
+        await mkdir(dir, { mode: 0o700 });
+      const writer = await initializeOriginLedger(live, scope, checkpoints);
+      await backupOriginLedger(writer, lag);
+      f.inputs.hostedOrigin = ports(writer, "test-host", host);
       await f.restart();
       await f.prepare({ kind, name });
       const { binding, verification, allocation }: HostedOriginOriginal = (
         await f.read()
       ).hostedOrigin;
       assert.ok(allocation);
-      const file = join(restored, "origins.sqlite");
-      const db = new DatabaseSync(join(live, "origins.sqlite"), {
+      const db = new DatabaseSync(join(lag, "origins.sqlite"), {
         readOnly: true,
       });
       try {
-        await backup(db, file);
+        assert.equal(
+          db.prepare("PRAGMA integrity_check").get()?.integrity_check,
+          "ok",
+        );
+        assert.equal(
+          db.prepare("SELECT count(*) AS n FROM reservations").get()?.n,
+          0,
+        );
       } finally {
         db.close();
       }
-      await chmod(file, 0o600);
+      await assert.rejects(
+        verifyOriginRestore(lag, scope, checkpoints, () => true),
+        /origin_checkpoint_mismatch/,
+      );
+      const snapshot = await backupOriginLedger(writer, restored);
+      assert.equal(snapshot.count, 1);
+      assert.deepEqual(snapshot, checkpoints.latest(scope.zone));
+      await assert.rejects(backupOriginLedger(writer, restored), {
+        code: "EEXIST",
+      });
+      await assert.rejects(
+        verifyOriginRestore(restored, scope, checkpoints, () => false),
+        /origin_prior_writer_not_stopped/,
+      );
+      const recovered = await verifyOriginRestore(
+        restored,
+        scope,
+        checkpoints,
+        (head) => {
+          assert.deepEqual(head, snapshot);
+          return true;
+        },
+      );
 
       grants.set(name, successor);
-      const old = ports(restored, "test-host", host),
-        next = ports(restored, "next-host", nextHost);
+      const old = ports(recovered, "test-host", host),
+        next = ports(recovered, "next-host", nextHost);
       await assert.rejects(
         old.verifier.verify(binding, signal),
         /name_control_not_confirmed/,
@@ -177,6 +219,16 @@ for (const kind of ["ens", "hns"] as const)
           signal,
         ),
         receipt,
+      );
+      // The first copy is still intact but no longer current. Even a
+      // previously admitted handle cannot return a retry from it.
+      await assert.rejects(
+        ports(writer, "test-host", host).issuer.allocate(
+          binding,
+          renewed,
+          signal,
+        ),
+        /origin_checkpoint_mismatch/,
       );
       assert.equal(signatures, 2);
     },

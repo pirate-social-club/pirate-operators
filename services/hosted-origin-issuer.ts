@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import type {
   HostedOriginOriginal,
@@ -30,6 +30,16 @@ import {
   verifiedBody,
   type OriginScope,
 } from "./hosted-name-verifier.ts";
+import {
+  acknowledgeOrigin,
+  ledgerScope,
+  originCheckpoint,
+  requireCustody,
+  requireLatest,
+  verifySnapshot,
+  type OriginCheckpoint,
+  type OriginCheckpoints,
+} from "./hosted-origin-ledger.ts";
 
 type Allocation = NonNullable<HostedOriginOriginal["allocation"]>;
 interface InstallationChallenge {
@@ -40,22 +50,51 @@ interface InstallationChallenge {
   nonce: Hex;
 }
 
-function ledgerScope(scope: OriginScope) {
-  return canonical({
-    schema: "pirate.origin-ledger/1",
-    zone: scope.zone,
-    issuer: canonicalPublicKeyIdentity(scope.issuer),
-    verifier: canonicalPublicKeyIdentity(scope.verifier),
-  });
+// Process-local admission. A directory, serialized handle or backup manifest
+// cannot enable writes. Keep installation authority per reservation.
+export interface OriginLedger {
+  readonly ledgerId: Hex;
+}
+interface Admission {
+  directory: string;
+  scope: ReturnType<typeof ledgerScope>;
+  store: OriginCheckpoints;
+}
+const admissions = new WeakMap<OriginLedger, Admission>();
+
+function admit(
+  directory: string,
+  scope: Admission["scope"],
+  store: OriginCheckpoints,
+  ledgerId: Hex,
+) {
+  const ledger = Object.freeze({ ledgerId });
+  admissions.set(ledger, { directory, scope, store });
+  return ledger;
 }
 
-// Explicit, one-time service provisioning. Never recreate an absent ledger on
-// a request. One private directory and one authoritative database per zone.
+function admitted(ledger: OriginLedger) {
+  const state = admissions.get(ledger);
+  insist(state, "origin_ledger_not_admitted", 503);
+  return state;
+}
+
+async function openOriginLedger(directory: string, readOnly: boolean) {
+  await privateDirectory(directory);
+  const path = join(directory, "origins.sqlite");
+  await (await privateFile(path, Number.MAX_SAFE_INTEGER)).close();
+  return new DatabaseSync(path, { readOnly });
+}
+
+// Fresh provisioning only. Never infer a baseline from an existing database.
 export async function initializeOriginLedger(
   directory: string,
   input: OriginScope,
+  store: OriginCheckpoints,
 ) {
-  const { scope } = originScope(input);
+  const scope = ledgerScope(originScope(input).scope);
+  requireCustody(store);
+  insist(store.latest(scope.zone) === null, "origin_checkpoint_exists");
   await privateDirectory(directory);
   const path = join(directory, "origins.sqlite");
   await (await open(path, "wx", 0o600)).close();
@@ -63,29 +102,98 @@ export async function initializeOriginLedger(
   try {
     db.exec(`PRAGMA synchronous=FULL;
       BEGIN IMMEDIATE;
-      CREATE TABLE ledger (id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL) STRICT;
+      CREATE TABLE ledger (id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL, ledgerId TEXT NOT NULL) STRICT;
       CREATE TABLE reservations (
         operation TEXT PRIMARY KEY, binding TEXT NOT NULL,
         name TEXT NOT NULL UNIQUE, host TEXT NOT NULL UNIQUE,
         installation TEXT NOT NULL UNIQUE, community TEXT NOT NULL UNIQUE,
         origin TEXT NOT NULL UNIQUE, authority TEXT NOT NULL, receipt TEXT NOT NULL
       ) STRICT;`);
-    db.prepare("INSERT INTO ledger VALUES (1,?)").run(ledgerScope(scope));
+    db.prepare("INSERT INTO ledger VALUES (1,?,?)").run(
+      canonical(scope),
+      publicId(),
+    );
+    const head = originCheckpoint(db, scope);
     db.exec("COMMIT");
+    await syncDirectory(directory);
+    acknowledgeOrigin(store, null, head);
+    return admit(directory, scope, store, head.ledgerId);
   } finally {
     db.close();
   }
-  await syncDirectory(directory);
+}
+
+// Run offline into a fresh private destination. Preserve failed copies for
+// inspection. Even a successful result is only an observation at backup time.
+export async function backupOriginLedger(
+  ledger: OriginLedger,
+  destination: string,
+) {
+  const { directory, scope, store } = admitted(ledger);
+  const path = join(destination, "origins.sqlite");
+  const db = await openOriginLedger(directory, true);
+  try {
+    const head = verifySnapshot(db, scope, store);
+    insist(head.ledgerId === ledger.ledgerId, "origin_ledger_mismatch", 503);
+    await privateDirectory(destination);
+    const file = await open(path, "wx", 0o600);
+    try {
+      await backup(db, path);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await syncDirectory(destination);
+    const copy = await openOriginLedger(destination, true);
+    try {
+      const observed = verifySnapshot(copy, scope, store);
+      insist(
+        canonical(head) === canonical(observed),
+        "origin_backup_mismatch",
+        503,
+      );
+      return observed;
+    } finally {
+      copy.close();
+    }
+  } finally {
+    db.close();
+  }
+}
+
+// For restart or a restored copy. External custody must confirm the previous
+// writer has stopped and stays stopped. This check cannot fence a live writer.
+export async function verifyOriginRestore(
+  directory: string,
+  input: OriginScope,
+  store: OriginCheckpoints,
+  priorWriterStopped: (head: OriginCheckpoint) => boolean,
+) {
+  const scope = ledgerScope(originScope(input).scope);
+  requireCustody(store);
+  const db = await openOriginLedger(directory, true);
+  try {
+    const head = verifySnapshot(db, scope, store);
+    insist(
+      priorWriterStopped?.(structuredClone(head)) === true,
+      "origin_prior_writer_not_stopped",
+      503,
+    );
+    requireLatest(store, head);
+    return admit(directory, scope, store, head.ledgerId);
+  } finally {
+    db.close();
+  }
 }
 
 export function createHostedOriginIssuer({
-  directory,
+  ledger,
   scope: input,
   clock,
   prove,
   sign,
 }: {
-  directory: string;
+  ledger: OriginLedger;
   scope: OriginScope;
   clock: () => number;
   prove: (
@@ -96,6 +204,12 @@ export function createHostedOriginIssuer({
 }): HostedOriginPorts["issuer"] {
   const { scope, operation } = originScope(input);
   const { zone, issuer, installation, policy } = scope;
+  const { directory, scope: pinned, store } = admitted(ledger);
+  insist(
+    canonical(ledgerScope(scope)) === canonical(pinned),
+    "origin_ledger_mismatch",
+    503,
+  );
   const authority = canonicalPublicKeyIdentity(installation.trust);
   return {
     zone,
@@ -146,20 +260,19 @@ export function createHostedOriginIssuer({
         "installation_not_confirmed",
       );
 
-      const path = join(directory, "origins.sqlite");
-      await privateDirectory(directory);
-      await (await privateFile(path, Number.MAX_SAFE_INTEGER)).close();
-      const db = new DatabaseSync(path);
+      const db = await openOriginLedger(directory, false);
       try {
         db.exec(
           "PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE",
         );
-        current();
+        const previous = originCheckpoint(db, pinned);
         insist(
-          db.prepare("SELECT scope FROM ledger WHERE id=1").get()?.scope ===
-            ledgerScope(scope),
+          previous.ledgerId === ledger.ledgerId,
           "origin_ledger_mismatch",
+          503,
         );
+        requireLatest(store, previous);
+        current();
         // The signed origin also commits to the original installation key.
         // Renewed proofs leave it unchanged. Refuse label collisions.
         const label = hashJson({ operationId, authority }).slice(2, 42);
@@ -216,8 +329,14 @@ export function createHostedOriginIssuer({
             authority,
             canonical(receipt),
           );
+        const next = row ? null : originCheckpoint(db, pinned);
         current();
         db.exec("COMMIT");
+        // Preserve both sides on uncertain acknowledgement. If custody
+        // advanced, a retry can recover the exact receipt. Otherwise halt
+        // until independently reconciled. Never advance from a retry.
+        if (next) acknowledgeOrigin(store, previous, next);
+        current();
         return receipt;
       } finally {
         // Closing rolls back any uncommitted work.

@@ -19,9 +19,12 @@ import {
   type NameControl,
 } from "../services/hosted-name-verifier.ts";
 import {
+  backupOriginLedger,
+  verifyOriginRestore,
   createHostedOriginIssuer,
   initializeOriginLedger,
 } from "../services/hosted-origin-issuer.ts";
+import { fixtureCheckpoints } from "./fixtures/origin-checkpoints.ts";
 import { a, h } from "./fixtures/web2-directory.ts";
 import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
 
@@ -83,17 +86,19 @@ async function services(t: TestContext) {
       return (faults.wrongSource ? zone : sources[kind]).sign(record);
     },
   });
+  const custody = join(f.directory, "custody.sqlite");
+  const checkpoints = fixtureCheckpoints(custody);
+  const ledger = await initializeOriginLedger(directory, scope, checkpoints);
   const options = {
+    ledger,
     scope,
     clock,
-    directory,
     prove: async <T>(body: T) => host.sign(body),
     sign: <T>(body: T) => {
       issues++;
       return zone.sign(body);
     },
   };
-  await initializeOriginLedger(directory, scope);
   const issuer = createHostedOriginIssuer(options);
   f.inputs.hostedOrigin = { verifier, issuer };
   await f.restart();
@@ -111,6 +116,8 @@ async function services(t: TestContext) {
     sources,
     faults,
     directory,
+    checkpoints,
+    custody,
     issues: () => issues,
   };
 }
@@ -120,8 +127,17 @@ for (const address of [ens, hns])
     address.kind +
       " lost allocation recovers across processes and renewed proof",
     async (t) => {
-      const { f, issuer, verifier, scope, original, directory, host, issues } =
-        await services(t);
+      const {
+        f,
+        issuer,
+        verifier,
+        scope,
+        original,
+        directory,
+        custody,
+        host,
+        issues,
+      } = await services(t);
       let committed: HostedOriginOriginal["allocation"] = null;
       f.inputs.hostedOrigin = {
         verifier,
@@ -160,6 +176,7 @@ for (const address of [ens, hns])
           input: serialize({
             scope,
             directory,
+            custody,
             now: f.state.now,
             binding,
             proof,
@@ -340,10 +357,11 @@ test("one permanent reservation per name, host, installation and community", asy
 });
 
 test("no silent reinitialization or replacement of a damaged original", async (t) => {
-  const { f, scope, directory, original, issuer, issues } = await services(t);
+  const { f, scope, directory, original, issuer, issues, checkpoints } =
+    await services(t);
   await f.prepare(ens);
   const { binding, verification } = await original();
-  await assert.rejects(initializeOriginLedger(directory, scope));
+  await assert.rejects(initializeOriginLedger(directory, scope, checkpoints));
   const path = join(directory, "origins.sqlite");
   const db = new DatabaseSync(path);
   try {
@@ -354,5 +372,194 @@ test("no silent reinitialization or replacement of a damaged original", async (t
   await assert.rejects(issuer.allocate(binding, verification, signal));
   await rename(path, path + ".held");
   await assert.rejects(issuer.allocate(binding, verification, signal));
+  assert.equal(issues(), 1);
+});
+
+test("a committed reservation without independent acknowledgement stays on hold", async (t) => {
+  const {
+    f,
+    checkpoints,
+    original,
+    issuer,
+    issues,
+    directory,
+    scope,
+    options,
+  } = await services(t);
+  const before = checkpoints.latest(scope.zone);
+  checkpoints.advance = () => false;
+  await assert.rejects(f.prepare(ens), /web2_origin_issuer_unavailable/);
+  const { binding, verification, allocation } = await original();
+  assert.equal(allocation, null);
+  assert.equal(issues(), 1);
+  await assert.rejects(
+    issuer.allocate(binding, verification, signal),
+    /origin_checkpoint_mismatch/,
+  );
+  assert.equal(issues(), 1);
+  assert.deepEqual(checkpoints.latest(scope.zone), before);
+  const dest = join(f.directory, "uncertain");
+  await mkdir(dest, { mode: 0o700 });
+  await assert.rejects(
+    backupOriginLedger(options.ledger, dest),
+    /origin_checkpoint_mismatch/,
+  );
+  await assert.rejects(
+    verifyOriginRestore(directory, scope, checkpoints, () => true),
+    /origin_checkpoint_mismatch/,
+  );
+});
+
+test("a lost checkpoint reply recovers the committed receipt without signing again", async (t) => {
+  const { f, checkpoints, original, issuer, issues } = await services(t);
+  const advance = checkpoints.advance;
+  checkpoints.advance = (previous, next) => {
+    assert.equal(advance(previous, next), true);
+    throw Error("checkpoint reply lost");
+  };
+  await assert.rejects(f.prepare(hns), /web2_origin_issuer_unavailable/);
+  const { binding, verification, allocation } = await original();
+  assert.equal(allocation, null);
+  assert.equal(issues(), 1);
+  const recovered = await issuer.allocate(binding, verification, signal);
+  assert.equal(recovered.body.operationId, hashJson(binding));
+  assert.equal(issues(), 1);
+});
+
+test("restart requires the independent head and prior writer confirmation even on the original", async (t) => {
+  const {
+    f,
+    checkpoints,
+    custody,
+    directory,
+    scope,
+    original,
+    options,
+    issues,
+  } = await services(t);
+  await f.prepare(ens);
+  const { binding, verification, allocation } = await original();
+  assert.ok(allocation);
+  const stopped = () => true;
+  await assert.rejects(
+    verifyOriginRestore(directory, scope, undefined!, stopped),
+    /origin_checkpoints_required/,
+  );
+  await assert.rejects(
+    verifyOriginRestore(directory, scope, checkpoints, undefined!),
+    /origin_prior_writer_not_stopped/,
+  );
+  await assert.rejects(
+    verifyOriginRestore(
+      directory,
+      scope,
+      { ...checkpoints, latest: () => null },
+      stopped,
+    ),
+    /origin_checkpoint_mismatch/,
+  );
+  for (const changed of [
+    { zone: "elsewhere.example" },
+    { issuer: signer("issuer").trust },
+    { verifier: signer("verifier").trust },
+    { issuer: { ...scope.issuer, keyId: "other" } },
+  ])
+    await assert.rejects(
+      verifyOriginRestore(
+        directory,
+        { ...scope, ...changed },
+        checkpoints,
+        stopped,
+      ),
+      /origin_ledger_mismatch/,
+    );
+  const ledger = await verifyOriginRestore(
+    directory,
+    scope,
+    fixtureCheckpoints(custody),
+    stopped,
+  );
+  const reopened = createHostedOriginIssuer({ ...options, ledger });
+  await assert.rejects(reopened.allocate(binding, undefined!, signal));
+  assert.deepEqual(
+    await reopened.allocate(binding, verification, signal),
+    allocation,
+  );
+  assert.equal(issues(), 1);
+});
+
+test("same zone and keys cannot substitute another empty ledger or reset an existing checkpoint", async (t) => {
+  const { f, scope, checkpoints, options } = await services(t);
+  const other = join(f.directory, "other");
+  await mkdir(other, { mode: 0o700 });
+  const first = checkpoints.latest(scope.zone);
+  assert.ok(first);
+  await assert.rejects(
+    initializeOriginLedger(other, scope, checkpoints),
+    /origin_checkpoint_exists/,
+  );
+  assert.deepEqual(checkpoints.latest(scope.zone), first);
+  const alternate = fixtureCheckpoints(
+    join(f.directory, "other-custody.sqlite"),
+  );
+  await initializeOriginLedger(other, scope, alternate);
+  await assert.rejects(
+    verifyOriginRestore(other, scope, checkpoints, () => true),
+    /origin_checkpoint_mismatch/,
+  );
+  assert.throws(
+    () =>
+      createHostedOriginIssuer({ ...options, ledger: { ...options.ledger } }),
+    /origin_ledger_not_admitted/,
+  );
+});
+
+test("backup verification detects changed contents, changed schema and an untracked populated ledger", async (t) => {
+  const { f, scope, checkpoints, options } = await services(t);
+  await f.prepare(hns);
+  for (const [label, sql] of [
+    ["row", "UPDATE reservations SET authority='changed'"],
+    [
+      "schema",
+      "CREATE TRIGGER changed AFTER INSERT ON reservations BEGIN DELETE FROM reservations; END",
+    ],
+    ["legacy", "ALTER TABLE ledger DROP COLUMN ledgerId"],
+  ]) {
+    const dest = join(f.directory, label);
+    await mkdir(dest, { mode: 0o700 });
+    await backupOriginLedger(options.ledger, dest);
+    const db = new DatabaseSync(join(dest, "origins.sqlite"));
+    try {
+      db.exec(sql);
+      assert.equal(
+        db.prepare("PRAGMA integrity_check").get()?.integrity_check,
+        "ok",
+      );
+      assert.equal(
+        db.prepare("SELECT count(*) AS n FROM reservations").get()?.n,
+        1,
+      );
+    } finally {
+      db.close();
+    }
+    await assert.rejects(
+      verifyOriginRestore(dest, scope, checkpoints, () => true),
+    );
+    await assert.rejects(
+      initializeOriginLedger(
+        dest,
+        scope,
+        fixtureCheckpoints(join(f.directory, label + ".sqlite")),
+      ),
+      { code: "EEXIST" },
+    );
+  }
+});
+
+test("a positive acknowledgement without independent readback cannot release a receipt", async (t) => {
+  const { f, checkpoints, original, issues } = await services(t);
+  checkpoints.advance = () => true;
+  await assert.rejects(f.prepare(ens), /web2_origin_issuer_unavailable/);
+  assert.equal((await original()).allocation, null);
   assert.equal(issues(), 1);
 });
