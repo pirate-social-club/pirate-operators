@@ -8,12 +8,13 @@ import { CommunityAvatar, IconImage, IconX, cn } from "../design-system.ts";
 import { SetupAction, SetupField, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 export type CommunityImageKind = "avatar" | "cover";
-export type CommunityImageError = "type" | "size" | "unreadable";
+export type CommunityImageError = "type" | "size" | "unreadable" | "prepare";
 
 /** Same refusals and limits as a song's cover. */
 export const COMMUNITY_IMAGE_ERRORS: Record<CommunityImageError, string> = {
   type: "Choose a JPEG, PNG or WebP image.",
   size: "Choose an image up to 10 MB.",
+  prepare: "This browser couldn’t prepare that image. Try another image or browser.",
   unreadable: "That image couldn’t be read. Choose another.",
 };
 export const COMMUNITY_IMAGE_TYPES = "image/jpeg,image/png,image/webp";

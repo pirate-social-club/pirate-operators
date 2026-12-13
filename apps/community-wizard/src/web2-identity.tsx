@@ -1,12 +1,35 @@
 import { createSignal } from "solid-js";
 import { artworkType } from "../../../packages/community/artwork-image.ts";
-import { imageLimits, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
+import {
+  communityJpeg,
+  imageLimits,
+  type CommunityIdentity,
+} from "../../../packages/community-setup/community-images.ts";
 import {
   COMMUNITY_IMAGE_MAX_BYTES,
   NameImagesPage,
   type CommunityImageError,
   type CommunityImageKind,
 } from "./setup/community-images.tsx";
+
+// Only process the browser's fresh canvas output. Skip APP0–APP15 (including
+// ICC profiles) and comments by segment length, leaving scan bytes untouched.
+function canvasJpeg(url: string) {
+  if (!url.startsWith(prefix)) return;
+  const bytes = atob(url.slice(prefix.length));
+  if (!bytes.startsWith("\xff\xd8")) return;
+  const parts = [bytes.slice(0, 2)];
+  for (let i = 2; i + 4 <= bytes.length; ) {
+    if (bytes.charCodeAt(i) !== 255) return;
+    const marker = bytes.charCodeAt(i + 1);
+    const length = bytes.charCodeAt(i + 2) * 256 + bytes.charCodeAt(i + 3);
+    const end = i + 2 + length;
+    if (length < 2 || end > bytes.length) return;
+    if (marker === 0xda) return btoa(parts.join("") + bytes.slice(i));
+    if ((marker < 0xe0 || marker > 0xef) && marker !== 0xfe) parts.push(bytes.slice(i, end));
+    i = end;
+  }
+}
 
 // As in the song composer, redraw the image to discard the source file and
 // camera metadata. Shrink noisy images until they fit the paired JSON request.
@@ -25,11 +48,13 @@ async function redraw(kind: CommunityImageKind, source: Blob) {
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
       for (const quality of [0.88, 0.72]) {
-        const url = canvas.toDataURL("image/jpeg", quality);
-        if (!url.startsWith(prefix)) return;
-        if (url.length <= prefix.length + encoded) return url.slice(prefix.length);
+        const value = canvasJpeg(canvas.toDataURL("image/jpeg", quality));
+        if (!value) return;
+        if (value.length <= encoded) return communityJpeg(value, kind);
       }
     }
+  } catch {
+    return;
   } finally {
     image.close();
   }
@@ -74,7 +99,7 @@ export function CommunityNameStep(props: {
       const type = artworkType(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
       if (!type || (file.type && file.type !== type)) return refuse("type");
       const value = await redraw(kind, file.slice(0, file.size, type));
-      if (!value) return refuse("unreadable");
+      if (!value) return refuse("prepare");
       if (request === pending[kind]) change(kind, value);
     } catch {
       refuse("unreadable");
