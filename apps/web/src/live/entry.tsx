@@ -160,6 +160,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [communityAvatar, setCommunityAvatar] = createSignal<string>(),
     [communityCover, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
+    [reportUrl, setReportUrl] = createSignal<string>(),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
@@ -760,6 +761,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly communityId?: string;
     readonly name?: string;
     readonly description?: string;
+    readonly reportUrl?: string;
     readonly avatarUrl?: string;
     readonly coverUrl?: string;
     readonly posts?: unknown;
@@ -815,6 +817,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setCommunityAvatar(undefined);
       setCommunityCover(undefined);
       setDescription("");
+      setReportUrl(undefined);
       document.title = "Community";
     }
   }
@@ -949,6 +952,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     committedGen = gen;
     setBoot(config);
     setName(community.name);
+    setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setCommunityAvatar(
       community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
@@ -2060,6 +2064,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               avatarSrc={communityAvatar()}
               bannerSrc={communityCover()}
               description={description()}
+              reportUrl={reportUrl()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}

@@ -1,3 +1,4 @@
+import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
   accountSession,
@@ -24,6 +25,7 @@ import {
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
 interface LiveEnv extends LiveConfigEnvironment {
+  PUBLIC_REPORT_URL?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
   /** The one wallet allowed to go live in this community: the musician's own
@@ -337,9 +339,10 @@ function hostView(row: StoredLiveBroadcast) {
       hostCapture.failedAtMs !== undefined } : {}),
   };
 }
-function publicBroadcast(row: StoredLiveBroadcast): PublicLiveBroadcastView {
+function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLiveBroadcastView {
   const { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath } = row;
   return { schema, communityId, postId, slug, postPath, title, state, startedAtMs, endedAtMs, replayUntilMs, playlistPath,
+    ...publicReport(reportUrl),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending };
 }
 function publicExpiryReply(broadcast: StoredLiveBroadcast, nowMs: number) {
@@ -434,7 +437,7 @@ export async function communityLiveApi(
     insist(request.method === "GET", "method_not_allowed", 405);
     const stored = await findLiveBroadcastBySlug(env.DB, env.MEDIA, context.communityId, publicLiveSlug[1]!);
     insist(stored && stored.slug === publicLiveSlug[1], "live_broadcast_not_found", 404);
-    return reply({ broadcast: publicBroadcast(stored) });
+    return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL) });
   }
 
   if (publicLive) {
@@ -445,7 +448,7 @@ export async function communityLiveApi(
     if (legacyStored) await adoptLegacyBroadcast(env.DB, legacyStored);
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
-    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored) });
+    if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL) });
     insist(!stored.replayPending, "live_replay_pending", 503);
     const path = publicLive[2]!;
     insist(validFileName(path), "invalid_request", 400);

@@ -1,3 +1,4 @@
+import { publicReport } from "../../../../packages/community/public-report.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
 import { For, lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -42,6 +43,7 @@ export interface CommunityPagesProps {
   hash: string;
   name: string;
   description?: string;
+  reportUrl?: string;
   avatarSrc?: string;
   bannerSrc?: string;
   communityId: string;
@@ -95,7 +97,12 @@ export function CommunityPages(props: CommunityPagesProps) {
         : undefined,
     );
   };
+  const reportLinks = () => {
+    const { reportUrl } = publicReport(props.reportUrl);
+    return reportUrl ? [{ label: "Report", href: reportUrl, position: 0 }] : undefined;
+  };
   const community = () => ({
+    referenceLinks: reportLinks(),
     id: props.communityId,
     name: props.name,
     avatarSrc: props.avatarSrc,
