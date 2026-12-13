@@ -5,6 +5,7 @@ export interface LiveReplayCleanupOptions {
   readonly broadcastLimit?: number;
   readonly objectLimit?: number;
   readonly pageLimit?: number;
+  readonly scanPageLimit?: number;
 }
 
 export interface LiveReplayCleanupResult {
@@ -32,15 +33,46 @@ function ownedReplayPrefixes(communityId: string, broadcastId: string) {
   ] as const;
 }
 
-async function deleteOwnedKeys(bucket: R2Bucket, keys: string[]) {
+async function deleteOwnedKeys(
+  bucket: R2Bucket,
+  keys: string[],
+  attemptBudget: number,
+) {
+  if (keys.length === 0 || attemptBudget <= 0) {
+    return {
+      deleted: 0,
+      attempts: 0,
+      errors: [] as unknown[],
+      exhausted: keys.length > 0,
+    };
+  }
   try {
     await bucket.delete(keys);
-    return { deleted: keys.length, errors: [] as unknown[] };
+    return {
+      deleted: keys.length,
+      attempts: keys.length,
+      errors: [] as unknown[],
+      exhausted: false,
+    };
   } catch (batchError) {
-    if (keys.length === 1) return { deleted: 0, errors: [batchError] };
+    if (keys.length === 1) {
+      return {
+        deleted: 0,
+        attempts: 1,
+        errors: [batchError],
+        exhausted: false,
+      };
+    }
     let deleted = 0;
+    let attempts = 1;
     const errors: unknown[] = [];
+    let exhausted = false;
     for (const objectKey of keys) {
+      if (attempts >= attemptBudget) {
+        exhausted = true;
+        break;
+      }
+      attempts += 1;
       try {
         await bucket.delete(objectKey);
         deleted += 1;
@@ -48,7 +80,10 @@ async function deleteOwnedKeys(bucket: R2Bucket, keys: string[]) {
         errors.push(error);
       }
     }
-    return { deleted, errors };
+    if (exhausted && errors.length === 0) {
+      errors.push(batchError);
+    }
+    return { deleted, attempts, errors, exhausted };
   }
 }
 
@@ -66,6 +101,7 @@ export async function cleanupExpiredLiveReplayMedia(
   const broadcastLimit = options?.broadcastLimit ?? 20;
   const objectLimit = options?.objectLimit ?? 250;
   const pageLimit = options?.pageLimit ?? 100;
+  const scanPageLimit = options?.scanPageLimit ?? 50;
   const nowMs = now();
   insist(
     /^0x[0-9a-f]{64}$/.test(communityId) &&
@@ -83,7 +119,10 @@ export async function cleanupExpiredLiveReplayMedia(
       objectLimit <= 1000 &&
       Number.isInteger(pageLimit) &&
       pageLimit > 0 &&
-      pageLimit <= 1000,
+      pageLimit <= 1000 &&
+      Number.isInteger(scanPageLimit) &&
+      scanPageLimit > 0 &&
+      scanPageLimit <= 1000,
     "invalid_live_cleanup_bounds",
     500,
   );
@@ -110,22 +149,29 @@ export async function cleanupExpiredLiveReplayMedia(
                 broadcast_id ASC
        LIMIT ?`,
     )
-    .bind(communityId, nowMs, broadcastLimit)
+    .bind(communityId, nowMs, broadcastLimit + 1)
     .all<{
       broadcast_id: string;
       admission_state: string;
       broadcast_json: string;
     }>();
 
+  const hasMoreBroadcasts = rows.results.length > broadcastLimit;
+  const selectedRows = hasMoreBroadcasts
+    ? rows.results.slice(0, broadcastLimit)
+    : rows.results;
+
   let broadcastsChecked = 0;
   let broadcastsCleaned = 0;
   let objectsDeleted = 0;
-  let truncated = false;
+  let deleteAttempts = 0;
+  let pagesScanned = 0;
+  let budgetExhausted = false;
   const failures: unknown[] = [];
 
-  for (const row of rows.results) {
-    if (objectsDeleted >= objectLimit) {
-      truncated = true;
+  for (const row of selectedRows) {
+    if (deleteAttempts >= objectLimit || pagesScanned >= scanPageLimit) {
+      budgetExhausted = true;
       break;
     }
     let parsed: {
@@ -167,32 +213,55 @@ export async function cleanupExpiredLiveReplayMedia(
       let cursor: string | undefined;
       try {
         do {
-          if (objectsDeleted >= objectLimit) {
+          if (deleteAttempts >= objectLimit || pagesScanned >= scanPageLimit) {
             broadcastComplete = false;
-            truncated = true;
+            budgetExhausted = true;
             break;
           }
-          const remaining = objectLimit - objectsDeleted;
+          const remaining = objectLimit - deleteAttempts;
           const page = await bucket.list({
             prefix,
             cursor,
             limit: Math.min(pageLimit, remaining),
           });
-          const keys = page.objects
+          pagesScanned += 1;
+          const allOwnedKeys = page.objects
             .map((object) => object.key)
             .filter((objectKey) => objectKey.startsWith(prefix));
+          const keys = allOwnedKeys.slice(0, remaining);
+          const pageClipped = allOwnedKeys.length > keys.length;
           if (keys.length) {
-            const outcome = await deleteOwnedKeys(bucket, keys);
+            const outcome = await deleteOwnedKeys(bucket, keys, remaining);
+            deleteAttempts += outcome.attempts;
             objectsDeleted += outcome.deleted;
             if (outcome.errors.length) {
               broadcastFailed = true;
+              broadcastComplete = false;
               failures.push(...outcome.errors);
             }
+            if (outcome.exhausted) {
+              broadcastComplete = false;
+              budgetExhausted = true;
+              break;
+            }
+          }
+          if (pageClipped) {
+            broadcastComplete = false;
+            budgetExhausted = true;
+            break;
+          }
+          if (page.truncated && !page.cursor) {
+            broadcastComplete = false;
+            budgetExhausted = true;
+            break;
           }
           cursor = page.truncated ? page.cursor : undefined;
-          if (cursor && objectsDeleted >= objectLimit) {
+          if (
+            cursor &&
+            (deleteAttempts >= objectLimit || pagesScanned >= scanPageLimit)
+          ) {
             broadcastComplete = false;
-            truncated = true;
+            budgetExhausted = true;
             break;
           }
         } while (cursor);
@@ -201,7 +270,7 @@ export async function cleanupExpiredLiveReplayMedia(
         broadcastComplete = false;
         failures.push(error);
       }
-      if (truncated) break;
+      if (budgetExhausted) break;
     }
 
     if (broadcastFailed) {
@@ -240,5 +309,10 @@ export async function cleanupExpiredLiveReplayMedia(
     throw new AggregateError(failures, "live_replay_cleanup_failed");
   }
   if (failures.length === 1) throw failures[0];
-  return { broadcastsChecked, broadcastsCleaned, objectsDeleted, truncated };
+  return {
+    broadcastsChecked,
+    broadcastsCleaned,
+    objectsDeleted,
+    truncated: budgetExhausted || hasMoreBroadcasts,
+  };
 }

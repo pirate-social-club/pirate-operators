@@ -696,3 +696,505 @@ test("scheduled replay cleanup survives partial deletion failure without blockin
     await f.community.dispose();
   }
 });
+
+test("total R2 delete outage across multiple pages terminates at per-tick attempted-work cap without false completion", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const cid = f.configuration.communityId;
+    const t0 = f.now();
+    const firstId = crypto.randomUUID();
+    const secondId = crypto.randomUUID();
+    await seedBroadcastRow(f.community.db, {
+      communityId: cid,
+      broadcastId: firstId,
+      setupId: crypto.randomUUID(),
+      accountId: f.accountId,
+      postId: `0x${"a".repeat(64)}`,
+      slug: `outage-a-${"a".repeat(64)}`,
+      admissionState: "ended",
+      title: "Outage A",
+      state: "ended",
+      startedAtMs: t0,
+      endedAtMs: t0 + 1_000,
+      replayUntilMs: t0 + REPLAY_WINDOW_MS,
+    });
+    await seedBroadcastRow(f.community.db, {
+      communityId: cid,
+      broadcastId: secondId,
+      setupId: crypto.randomUUID(),
+      accountId: f.accountId,
+      postId: `0x${"b".repeat(64)}`,
+      slug: `outage-b-${"b".repeat(64)}`,
+      admissionState: "ended",
+      title: "Outage B",
+      state: "ended",
+      startedAtMs: t0 + 1_000,
+      endedAtMs: t0 + 2_000,
+      replayUntilMs: t0 + REPLAY_WINDOW_MS + 1_000,
+    });
+    for (let i = 1; i <= 6; i++) {
+      await f.community.media.put(
+        `live/${cid}/broadcast/${firstId}/media/segment-${i}.m4s`,
+        `a-seg-${i}`,
+      );
+    }
+    for (let i = 1; i <= 2; i++) {
+      await f.community.media.put(
+        `live/${cid}/broadcast/${firstId}/swarm-version/0000000${i}/segment-${i}.m4s`,
+        `a-swarm-${i}`,
+      );
+    }
+    for (let i = 1; i <= 3; i++) {
+      await f.community.media.put(
+        `live/${cid}/broadcast/${secondId}/media/segment-${i}.m4s`,
+        `b-seg-${i}`,
+      );
+    }
+
+    let listCalls = 0;
+    let deleteCalls = 0;
+    const outageMedia = new Proxy(f.community.media, {
+      get(target, prop, receiver) {
+        if (prop === "list") {
+          return async (options?: R2ListOptions) => {
+            listCalls += 1;
+            return target.list(options);
+          };
+        }
+        if (prop === "delete") {
+          return async () => {
+            deleteCalls += 1;
+            throw new Error("r2_total_delete_outage");
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    f.setNow(t0 + REPLAY_WINDOW_MS + 5_000);
+
+    await assert.rejects(
+      () =>
+        cleanupExpiredLiveReplayMedia(
+          f.community.db,
+          outageMedia,
+          cid,
+          f.now,
+          { objectLimit: 4, pageLimit: 2 },
+        ),
+      (error: unknown) =>
+        error instanceof AggregateError &&
+        error.errors.every(
+          (entry) => entry instanceof Error && entry.message === "r2_total_delete_outage",
+        ),
+    );
+
+    assert.ok(
+      deleteCalls <= 4,
+      `expected total delete calls (including fallback) <= objectLimit (4), got ${deleteCalls}`,
+    );
+    assert.ok(
+      listCalls <= 4,
+      `expected list calls to stay bounded at cap, got ${listCalls}`,
+    );
+
+    const rowA = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, firstId)
+      .first<{ broadcast_json: string }>();
+    const rowB = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, secondId)
+      .first<{ broadcast_json: string }>();
+    const parsedA = JSON.parse(rowA!.broadcast_json) as {
+      replayMediaCleanedAtMs?: number;
+      replayCleanupAttempts?: number;
+    };
+    const parsedB = JSON.parse(rowB!.broadcast_json) as {
+      replayMediaCleanedAtMs?: number;
+      replayCleanupAttempts?: number;
+    };
+    assert.equal(parsedA.replayMediaCleanedAtMs, undefined, "broadcast A must not be marked cleaned");
+    assert.equal(parsedA.replayCleanupAttempts, 1, "broadcast A must record cleanup attempt");
+    assert.equal(parsedB.replayMediaCleanedAtMs, undefined, "broadcast B must not be marked cleaned");
+    assert.equal(parsedB.replayCleanupAttempts, undefined, "broadcast B should not be scanned past cap");
+  } finally {
+    await f.community.dispose();
+  }
+});
+
+test("zero-progress paginated listing terminates at the scanned-page cap without false completion", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const cid = f.configuration.communityId;
+    const t0 = f.now();
+    const broadcastId = crypto.randomUUID();
+    await seedBroadcastRow(f.community.db, {
+      communityId: cid,
+      broadcastId,
+      setupId: crypto.randomUUID(),
+      accountId: f.accountId,
+      postId: `0x${"c".repeat(64)}`,
+      slug: `zero-progress-${"c".repeat(64)}`,
+      admissionState: "ended",
+      title: "Zero progress",
+      state: "ended",
+      startedAtMs: t0,
+      endedAtMs: t0 + 1_000,
+      replayUntilMs: t0 + REPLAY_WINDOW_MS,
+    });
+    const mediaKey = `live/${cid}/broadcast/${broadcastId}/media/segment-1.m4s`;
+    await f.community.media.put(mediaKey, "seg-1");
+
+    let listCalls = 0;
+    const zeroProgressMedia = new Proxy(f.community.media, {
+      get(target, prop, receiver) {
+        if (prop === "list") {
+          return async () => {
+            listCalls += 1;
+            if (listCalls > 20) {
+              throw new Error("unbounded_zero_progress_scan");
+            }
+            return {
+              objects: [],
+              truncated: true,
+              cursor: `cursor-${listCalls}`,
+              delimitedPrefixes: [],
+            };
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    f.setNow(t0 + REPLAY_WINDOW_MS + 1_000);
+
+    const result = await cleanupExpiredLiveReplayMedia(
+      f.community.db,
+      zeroProgressMedia,
+      cid,
+      f.now,
+      { objectLimit: 10, pageLimit: 2, scanPageLimit: 3 },
+    );
+
+    assert.deepEqual(result, {
+      broadcastsChecked: 1,
+      broadcastsCleaned: 0,
+      objectsDeleted: 0,
+      truncated: true,
+    });
+    assert.equal(listCalls, 3, "must terminate exactly at scanPageLimit");
+
+    const row = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, broadcastId)
+      .first<{ broadcast_json: string }>();
+    const parsed = JSON.parse(row!.broadcast_json) as { replayMediaCleanedAtMs?: number };
+    assert.equal(parsed.replayMediaCleanedAtMs, undefined, "zero-progress broadcast must not be marked cleaned");
+    assert.ok(await f.community.media.head(mediaKey), "unlisted object remains untouched");
+  } finally {
+    await f.community.dispose();
+  }
+});
+
+test("broadcast-limit truncation is reported accurately when more expired broadcasts remain", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const cid = f.configuration.communityId;
+    const t0 = f.now();
+    for (let i = 1; i <= 3; i++) {
+      const broadcastId = crypto.randomUUID();
+      await seedBroadcastRow(f.community.db, {
+        communityId: cid,
+        broadcastId,
+        setupId: crypto.randomUUID(),
+        accountId: f.accountId,
+        postId: `0x${String(i).repeat(64)}`,
+        slug: `limit-b-${i}-${String(i).repeat(64)}`,
+        admissionState: "ended",
+        title: `Limit broadcast ${i}`,
+        state: "ended",
+        startedAtMs: t0 + i * 1_000,
+        endedAtMs: t0 + i * 1_000 + 500,
+        replayUntilMs: t0 + REPLAY_WINDOW_MS + i * 1_000,
+      });
+      await f.community.media.put(
+        `live/${cid}/broadcast/${broadcastId}/media/segment-1.m4s`,
+        `seg-${i}`,
+      );
+    }
+
+    f.setNow(t0 + REPLAY_WINDOW_MS + 10_000);
+
+    const tick1 = await cleanupExpiredLiveReplayMedia(
+      f.community.db,
+      f.community.media,
+      cid,
+      f.now,
+      { broadcastLimit: 2, objectLimit: 10, pageLimit: 10 },
+    );
+    assert.deepEqual(tick1, {
+      broadcastsChecked: 2,
+      broadcastsCleaned: 2,
+      objectsDeleted: 2,
+      truncated: true,
+    });
+
+    const tick2 = await cleanupExpiredLiveReplayMedia(
+      f.community.db,
+      f.community.media,
+      cid,
+      f.now,
+      { broadcastLimit: 2, objectLimit: 10, pageLimit: 10 },
+    );
+    assert.deepEqual(tick2, {
+      broadcastsChecked: 1,
+      broadcastsCleaned: 1,
+      objectsDeleted: 1,
+      truncated: false,
+    });
+  } finally {
+    await f.community.dispose();
+  }
+});
+
+test("Web2 communityScheduled bounds live replay cleanup on total R2 delete outage without starving sibling scheduled tasks", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const cid = f.configuration.communityId;
+    const t0 = f.now();
+    const expiredId = crypto.randomUUID();
+    const unexpiredId = crypto.randomUUID();
+    await seedBroadcastRow(f.community.db, {
+      communityId: cid,
+      broadcastId: expiredId,
+      setupId: crypto.randomUUID(),
+      accountId: f.accountId,
+      postId: `0x${"d".repeat(64)}`,
+      slug: `web2-outage-${"d".repeat(64)}`,
+      admissionState: "ended",
+      title: "Web2 expired broadcast",
+      state: "ended",
+      startedAtMs: t0,
+      endedAtMs: t0 + 1_000,
+      replayUntilMs: t0 + REPLAY_WINDOW_MS,
+    });
+    await seedBroadcastRow(f.community.db, {
+      communityId: cid,
+      broadcastId: unexpiredId,
+      setupId: crypto.randomUUID(),
+      accountId: f.accountId,
+      postId: `0x${"e".repeat(64)}`,
+      slug: `web2-fresh-${"e".repeat(64)}`,
+      admissionState: "ended",
+      title: "Web2 fresh broadcast",
+      state: "ended",
+      startedAtMs: t0 + HOUR_MS,
+      endedAtMs: t0 + HOUR_MS + 1_000,
+      replayUntilMs: t0 + REPLAY_WINDOW_MS + HOUR_MS,
+    });
+    // Seed 260 media objects across 3+ default pages (default pageLimit=100, objectLimit=250).
+    for (let i = 1; i <= 260; i++) {
+      await f.community.media.put(
+        `live/${cid}/broadcast/${expiredId}/media/segment-${String(i).padStart(4, "0")}.m4s`,
+        `seg-${i}`,
+      );
+    }
+    const freshKey = `live/${cid}/broadcast/${unexpiredId}/media/segment-1.m4s`;
+    await f.community.media.put(freshKey, "fresh-seg");
+
+    const web2Deployment = {
+      schema: "pirate.community-deployment/2" as const,
+      origin: f.context.origin,
+      name: "Web2 Live Expiry Fixture",
+      planId: "a".repeat(64),
+      postingPeriod: "test-period",
+      rpcUrl: firstSong.rpcUrl,
+      ipfsGateways: firstSong.ipfsGateways,
+      managedOrigin: firstSong.managedOrigin,
+      directoryProfile: {
+        schema: "pirate.web2-directory/3" as const,
+        chainId: 6343 as const,
+        directory: f.configuration.directory as `0x${string}`,
+        directoryCodeHash: `0x${"55".repeat(32)}` as `0x${string}`,
+        directoryAbiSha256: `0x${"56".repeat(32)}` as `0x${string}`,
+        sourceCommit: "0".repeat(40),
+        deploymentBlock: "1",
+        communityKey: `0x${"66".repeat(32)}` as `0x${string}`,
+        communityId: cid as `0x${string}`,
+        installationId: `0x${"88".repeat(32)}` as `0x${string}`,
+      },
+      posts: { ...firstSong.posts, address: f.configuration.postsContract as `0x${string}` },
+      freshness: { maxSafeBlockAgeSeconds: "300" },
+    };
+    const web2Config = {
+      schema: "pirate.community-config/4" as const,
+      chainId: 6343 as const,
+      directory: web2Deployment.directoryProfile.directory,
+      communityKey: web2Deployment.directoryProfile.communityKey,
+      communityId: cid as `0x${string}`,
+      installationId: web2Deployment.directoryProfile.installationId,
+      configurationRevision: 1,
+      postsContract: web2Deployment.posts.address,
+      controller: f.configuration.controller as `0x${string}`,
+      publisher: f.configuration.publisher as `0x${string}`,
+      operatorPayments: "0x0000000000000000000000000000000000000000" as `0x${string}`,
+      learningRecords: "0x0000000000000000000000000000000000000000" as `0x${string}`,
+      app: { label: "Web2 Live Expiry Fixture", origin: f.context.origin },
+      feed: { endpoint: `${f.context.origin}/api/feed`, signingKeyId: "k1" },
+      policies: {
+        admission: f.configuration.policies.admission,
+        moderationSigner: `0x${"99".repeat(20)}` as `0x${string}`,
+      },
+      publisherRevocations: [],
+    };
+
+    const dancePolicyHash = `0x${"77".repeat(32)}`;
+    let danceTicks = 0;
+    let studyRetentionQueried = 0;
+    let listCalls = 0;
+    let deleteCalls = 0;
+    let failDeletes = true;
+
+    const observedDb = new Proxy(f.community.db, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("FROM study_lessons")) {
+              studyRetentionQueried += 1;
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const observedMedia = new Proxy(f.community.media, {
+      get(target, prop, receiver) {
+        if (prop === "list") {
+          return async (options?: R2ListOptions) => {
+            listCalls += 1;
+            return target.list(options);
+          };
+        }
+        if (prop === "delete") {
+          return async (keys: string | string[]) => {
+            deleteCalls += 1;
+            if (failDeletes) {
+              throw new Error("web2_r2_delete_outage");
+            }
+            return target.delete(keys);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const web2Ports: CommunityDependencies = {
+      ...f.ports,
+      deployment: web2Deployment,
+      configuration: async () => web2Config as never,
+      freshConfiguration: async () => web2Config as never,
+      privateDance: async () =>
+        ({
+          communityId: cid,
+          privateV2: { policyHash: dancePolicyHash },
+          tick: async () => {
+            danceTicks += 1;
+          },
+        }) as never,
+    };
+
+    const makeWeb2Env = (): CommunityEnv =>
+      ({
+        ...f.makeEnv(observedMedia),
+        DB: observedDb,
+        COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(web2Deployment),
+        COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
+          schema: "pirate.community-private-practice/1",
+          communityId: cid,
+          installationId: web2Deployment.directoryProfile.installationId,
+          deploymentDigest: hashJson(web2Deployment),
+          activities: {
+            study: null,
+            karaoke: null,
+            dance: { kind: "private-v2", policyHash: dancePolicyHash },
+          },
+        }),
+      }) as unknown as CommunityEnv;
+
+    f.setNow(t0 + REPLAY_WINDOW_MS + 1_000);
+
+    await assert.rejects(
+      () => communityScheduled(makeWeb2Env(), web2Ports),
+      (error: unknown) =>
+        error instanceof AggregateError &&
+        error.errors.some(
+          (entry) => entry instanceof Error && entry.message === "web2_r2_delete_outage",
+        ),
+    );
+
+    assert.ok(
+      deleteCalls <= 250,
+      `Web2 scheduled tick must cap delete calls at default objectLimit (250), got ${deleteCalls}`,
+    );
+    assert.ok(
+      listCalls <= 50,
+      `Web2 scheduled tick must cap list calls at default scanPageLimit (50), got ${listCalls}`,
+    );
+    assert.equal(danceTicks, 1, "maintainWeb2Media must not be starved by Live cleanup outage");
+    assert.ok(
+      studyRetentionQueried >= 1,
+      "deleteExpiredStudyHistory must not be starved by Live cleanup outage",
+    );
+
+    const rowDuringOutage = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, expiredId)
+      .first<{ broadcast_json: string }>();
+    const parsedDuringOutage = JSON.parse(rowDuringOutage!.broadcast_json) as {
+      replayMediaCleanedAtMs?: number;
+      replayCleanupAttempts?: number;
+    };
+    assert.equal(parsedDuringOutage.replayMediaCleanedAtMs, undefined);
+    assert.equal(parsedDuringOutage.replayCleanupAttempts, 1);
+
+    // Recover R2 and drain across two Web2 scheduled ticks (250 objects, then remaining 10).
+    failDeletes = false;
+    await communityScheduled(makeWeb2Env(), web2Ports);
+    const rowAfterTick1 = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, expiredId)
+      .first<{ broadcast_json: string }>();
+    assert.equal(
+      (JSON.parse(rowAfterTick1!.broadcast_json) as { replayMediaCleanedAtMs?: number })
+        .replayMediaCleanedAtMs,
+      undefined,
+      "must not mark cleaned while 10 objects remain",
+    );
+
+    await communityScheduled(makeWeb2Env(), web2Ports);
+    const rowAfterTick2 = await f.community.db
+      .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
+      .bind(cid, expiredId)
+      .first<{ broadcast_json: string }>();
+    assert.equal(
+      (JSON.parse(rowAfterTick2!.broadcast_json) as { replayMediaCleanedAtMs?: number })
+        .replayMediaCleanedAtMs,
+      f.now(),
+      "must mark cleaned once all owned objects are reclaimed",
+    );
+    assert.equal(
+      await f.community.media.head(`live/${cid}/broadcast/${expiredId}/media/segment-0260.m4s`),
+      null,
+    );
+    assert.ok(await f.community.media.head(freshKey), "unexpired broadcast media survives Web2 cleanup");
+  } finally {
+    await f.community.dispose();
+  }
+});
