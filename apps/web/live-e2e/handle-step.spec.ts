@@ -305,3 +305,47 @@ test("a refused claim read says so at once", async ({ page }) => {
   await page.clock.fastForward(5_000);
   await expect(offer.getByText(couldNotGet)).toBeVisible();
 });
+
+test("retry checks the same handle without claiming it and allows another edit", async ({ page }) => {
+  const state = await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  const labels: string[] = [];
+  await page.route(origin + "/api/pirate-names/quote**", route => {
+    labels.push(new URL(route.request().url()).searchParams.get("label")!);
+    if (labels.length === 1) return route.abort();
+    if (labels.length === 3) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fallback();
+  });
+  await page.goto(origin + "/#/");
+  const sheet = page.getByRole("dialog", { name: "Choose your handle" });
+  const field = sheet.getByLabel("Handle");
+  await expect(sheet.getByText("Available.")).toBeVisible();
+  await field.fill("first-choice");
+  const retry = sheet.getByRole("button", { name: "Try again" });
+  await retry.click({ timeout: 5000 });
+  await expect(field).toHaveValue("first-choice");
+  await expect(sheet.getByText("Available.")).toBeVisible();
+  await field.fill("second-choice");
+  await expect(retry).toBeVisible();
+  await field.fill("third-choice");
+  await expect(sheet.getByText("Available.")).toBeVisible();
+  expect(labels).toEqual(["first-choice", "first-choice", "second-choice", "third-choice"]);
+  expect(state.events.filter(e => e.path === "/api/pirate-names/claims")).toHaveLength(0);
+});
+
+test("a failed availability check still lets the member continue to Post on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
+  await page.route(origin + "/api/pirate-names/quote**", route =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }));
+  await page.goto(origin + "/#/");
+  const sheet = page.getByRole("dialog", { name: "Choose your handle" });
+  await expect(sheet).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(sheet).toHaveCount(0);
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(sheet.getByText("Available.")).toBeVisible();
+  await sheet.getByLabel("Handle").fill("local-choice");
+  await expect(sheet.getByRole("button", { name: "Try again" })).toBeVisible();
+  await sheet.getByRole("button", { name: "Continue without a handle" }).click();
+  await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
+});
