@@ -658,10 +658,14 @@ export async function communityLiveApi(
       `UPDATE live_broadcasts SET broadcast_json=?,
        admission_state=CASE WHEN admission_state IN ('live','ended') THEN 'ended' ELSE 'unpublished' END,
        revision=revision+1, updated_at_ms=?
-       WHERE community_id=? AND broadcast_id=?${cancelUnpublished ? " AND admission_state='preparing'" : ""}`,
+       WHERE community_id=? AND broadcast_id=? AND ${cancelUnpublished ? "admission_state='preparing'" : "admission_state IN ('preparing','live')"}`,
     ).bind(terminalJson, terminalWriteAtMs, context.communityId, id).run();
-    if (writeResult.meta.changes !== 1 && cancelUnpublished && finalizationError) throw finalizationError;
-    insist(writeResult.meta.changes === 1, "live_broadcast_not_found", 404);
+    if (writeResult.meta.changes !== 1) {
+      const winner = await broadcastAuthority(env.DB, context.communityId, id);
+      if (winner?.broadcast.state === "ended") return reply({ broadcast: winner.broadcast });
+      if (cancelUnpublished && finalizationError) throw finalizationError;
+      throw new CommunityError("live_broadcast_not_found", 404);
+    }
   } else {
     await writeJson(env.MEDIA, broadcastKey(context.communityId, id), ended);
   }

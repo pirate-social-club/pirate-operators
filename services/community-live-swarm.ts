@@ -881,11 +881,14 @@ export function createSwarmLiveTransport(
     }
     return false;
   }
-  async function admissionAuthorityPreparing(broadcast: LiveBroadcastView) {
+  async function hasAdmissionTable() {
     const table = await db.prepare(
       `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
     ).first<Record<string, unknown>>();
-    if (!table) return false;
+    return !!table;
+  }
+  async function admissionAuthorityPreparing(broadcast: LiveBroadcastView) {
+    if (!(await hasAdmissionTable())) return false;
     const row = await db.prepare(
       `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
     ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
@@ -1005,7 +1008,19 @@ export function createSwarmLiveTransport(
     playback: "direct-gateway",
     async accept(input) {
       const runtime = runtimeFor(input.broadcast);
-      await ensurePublication(input.broadcast);
+      const state = await ensurePublication(input.broadcast);
+      if (state.finalSequence !== undefined) throw new CommunityError("live_broadcast_ended", 409);
+      // The version write can outlive End. Check both the replay seal and unpublished
+      // cancellation inside each journal mutation. Older installs lack admission rows.
+      const open = `EXISTS (SELECT 1 FROM live_swarm_publications p
+        WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
+        ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
+          AND b.admission_state IN ('ended','unpublished'))` : ""})`;
+      const requireOpen = async () => {
+        if (!(await db.prepare(`SELECT 1 WHERE ${open}`).bind(state.communityId, state.broadcastId).first()))
+          throw new CommunityError("live_broadcast_ended", 409);
+      };
       const ingestSha256 = await sha256Hex(input.bytes);
       if (input.captureCompletedAtMs) {
         const latest = await db.prepare(
@@ -1013,7 +1028,7 @@ export function createSwarmLiveTransport(
            WHERE community_id=? AND broadcast_id=? AND path=? ORDER BY sequence DESC LIMIT 1`,
         ).bind(input.broadcast.communityId, input.broadcast.id, input.path).first<Record<string, unknown>>();
         const latestCapture = Number(latest?.capture_completed_at_ms ?? 0);
-        if (latestCapture > 0 && input.captureCompletedAtMs < latestCapture) return;
+        if (latestCapture > 0 && input.captureCompletedAtMs < latestCapture) return requireOpen();
       }
       const sequence = await allocateSequence(input.broadcast);
       const row: EventRow = {
@@ -1037,23 +1052,26 @@ export function createSwarmLiveTransport(
       const inserted = await db.prepare(
         `INSERT OR IGNORE INTO live_swarm_publication_events
          (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,attempts,ingest_sha256,capture_completed_at_ms)
-         VALUES (?,?,?,?,?,?,?,?,0,?,?)`,
+         SELECT ?,?,?,?,?,?,?,?,0,?,? WHERE ${open}`,
       ).bind(
         row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status,
-        row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null,
+        row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null, row.communityId, row.broadcastId,
       ).run();
       if (!inserted.meta.changes) {
+        await requireOpen();
         const existing = await db.prepare(
           `SELECT * FROM live_swarm_publication_events
            WHERE community_id=? AND broadcast_id=? AND path=? AND ingest_sha256=? ORDER BY sequence LIMIT 1`,
         ).bind(input.broadcast.communityId, input.broadcast.id, input.path, ingestSha256).first<Record<string, unknown>>();
         if (existing) {
           const existingRow = eventRow(existing);
-          if (existingRow.status === "failed")
-            await db.prepare(
+          if (existingRow.status === "failed") {
+            const reset = await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'`,
-            ).bind(existingRow.communityId, existingRow.broadcastId, existingRow.sequence).run();
+               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' AND ${open}`,
+            ).bind(row.communityId, row.broadcastId, existingRow.sequence, row.communityId, row.broadcastId).run();
+            if (!reset.meta.changes) await requireOpen();
+          }
         }
         wake(input.broadcast, runtime);
         return;
@@ -1148,10 +1166,21 @@ export function createSwarmLiveTransport(
           const expectedPlaylist = await expectedRewrittenPlaylist(broadcast, final);
           if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
-          await db.prepare(
+          // Verification used external reads. Seal only the same, settled playlist.
+          const sealed = await db.prepare(
             `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?, final_confirmed_at_ms=?, final_error=NULL, updated_at_ms=?
-             WHERE community_id=? AND broadcast_id=?`,
-          ).bind(final.sequence, final.feedIndex ?? null, final.payloadSha256 ?? null, Date.now(), Date.now(), broadcast.communityId, broadcast.id).run();
+             WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL
+             AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events
+               WHERE community_id=? AND broadcast_id=?
+               AND ((kind='playlist' AND sequence>?) OR status IN ('pending','uploading')))`,
+          ).bind(final.sequence, final.feedIndex ?? null, final.payloadSha256 ?? null, Date.now(), Date.now(),
+            broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id, final.sequence).run();
+          if (!sealed.meta.changes) {
+            const winner = await publication(broadcast);
+            if (winner.finalSequence !== final.sequence || winner.finalFeedIndex !== final.feedIndex ||
+                winner.finalPayloadSha256 !== final.payloadSha256)
+              throw new CommunityError("live_final_playlist_unconfirmed", 503);
+          }
           return;
         }
         if (final.status === "failed") {
@@ -1159,11 +1188,12 @@ export function createSwarmLiveTransport(
             retried = true;
             await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-               WHERE community_id=? AND broadcast_id=? AND sequence=?`,
-            ).bind(broadcast.communityId, broadcast.id, final.sequence).run();
+               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'
+               AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL)`,
+            ).bind(broadcast.communityId, broadcast.id, final.sequence, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(
-              `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=? WHERE community_id=? AND broadcast_id=?`,
+              `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,
             ).bind(final.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id).run();
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           }
