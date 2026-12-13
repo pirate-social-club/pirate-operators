@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { dirname, join } from "node:path";
-import { open, rename, rm, writeFile } from "node:fs/promises";
+import { open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {needsRegistrationWitness} from "./web2-plan-signing.ts";
 import type { Hex } from "viem";
@@ -137,6 +137,7 @@ interface PublishingActivationRestartIntent {
   planId: string;
   planDigest: string;
   activationDigest: string;
+  privatePracticeActivationDigest?: string;
   containers: Array<{
     key: string;
     id: string;
@@ -150,6 +151,7 @@ interface PublishingActivationAppliedReceipt {
   planId: string;
   planDigest: string;
   activationDigest: string;
+  privatePracticeActivationDigest?: string;
   containers: Array<{
     key: string;
     id: string;
@@ -162,6 +164,7 @@ interface PrivatePracticeActivationRestartIntent {
   planId: string;
   planDigest: string;
   activationDigest: string;
+  publishingActivationDigest?: string;
   containers: Array<{
     key: string;
     id: string;
@@ -181,6 +184,7 @@ export interface PrivatePracticeActivationAppliedReceipt {
   danceVerdicts?: string;
   danceOwnerContextExpiresAtSeconds?: number;
   restartElapsedMs: number;
+  publishingActivationDigest?: string;
   containers: Array<{
     key: string;
     id: string;
@@ -507,6 +511,121 @@ export async function createWeb2Installation(
     return parsed as PublishingActivationRestartIntent;
   }
   const controller = await createLocalController(selected.target, lease);
+  // A restart changes StartedAt for both features. An unchanged companion
+  // must already have been applied on these instances, or be covered by the
+  // exact restart intent being resumed. Never certify a staged file on sight.
+  type Applied =
+    | PublishingActivationAppliedReceipt
+    | PrivatePracticeActivationAppliedReceipt;
+  type Before = Awaited<ReturnType<typeof controller.inspect>>;
+  async function companionApplied(
+    kind: "publishing" | "practice",
+    plan: Web2InstallPlan,
+    before: Before,
+    primary: Applied | null | undefined,
+    intent:
+      | PublishingActivationRestartIntent
+      | PrivatePracticeActivationRestartIntent
+      | null,
+    activationDigest: string,
+    companion: string | undefined,
+  ) {
+    const publishing = kind === "publishing";
+    type Pair = {
+      privatePracticeActivationDigest?: string;
+      publishingActivationDigest?: string;
+    };
+    const field: keyof Pair = publishing
+      ? "privatePracticeActivationDigest"
+      : "publishingActivationDigest";
+    const otherField: keyof Pair = publishing
+      ? "publishingActivationDigest"
+      : "privatePracticeActivationDigest";
+    const pin = (record: Pair | null | undefined, key: keyof Pair) =>
+      record?.[key];
+    const changed = "web2_activation_companion_changed";
+    if (intent) insist(pin(intent, field) === companion, changed, 409);
+    if (!selected.privatePracticeTemplate || selected.activeUpgrade) {
+      insist(!companion && pin(primary, field) === undefined, changed, 409);
+      return false;
+    }
+    const opposite = publishing
+      ? await readStrictPrivatePracticeRestartIntent(plan)
+      : await readStrictRestartIntent(plan);
+    insist(opposite === null, changed, 409);
+    if (!companion) {
+      // A missing activation cannot supersede an existing applied receipt.
+      // Even JSON null or a dangling link is evidence of a partial state.
+      const oppositeReceipt = publishing
+        ? "web2-private-practice-activation-applied.json"
+        : "web2-publishing-activation-applied.json";
+      insist(
+        pin(primary, field) === undefined &&
+          !(await readdir(selected.planDirectory)).includes(oppositeReceipt),
+        changed,
+        409,
+      );
+      return false;
+    }
+    const other = await optionalRecord<Applied>(
+      publishing ? privatePracticeAppliedReceiptPath : appliedReceiptPath,
+    );
+    const expected = publishing
+      ? "pirate.web2-private-practice-activation-applied/1"
+      : "pirate.web2-publishing-activation-applied/1";
+    const planDigest = canonicalDigest(plan);
+    const containers = before.resources.map(({ spec, actual }) => ({
+      key: spec.key,
+      id: actual!.Id,
+      startedAt: actual!.State.StartedAt,
+    }));
+    const running = (receipt: Applied) =>
+      before.resources.every(
+        ({ actual }) =>
+          actual!.State.Running &&
+          typeof actual!.State.StartedAt === "string" &&
+          actual!.State.StartedAt.length > 0,
+      ) && canonical(receipt.containers) === canonical(containers);
+    insist(
+      other &&
+        other.schema === expected &&
+        other.planId === plan.planId &&
+        other.planDigest === planDigest &&
+        other.activationDigest === companion &&
+        Array.isArray(other.containers) &&
+        other.containers.length === containers.length &&
+        other.containers.every(
+          (row, i) =>
+            row?.key === containers[i].key && row.id === containers[i].id,
+        ),
+      changed,
+      409,
+    );
+    const current = running(other);
+    const saved =
+      primary &&
+      primary.schema ===
+        (publishing
+          ? "pirate.web2-publishing-activation-applied/1"
+          : "pirate.web2-private-practice-activation-applied/1") &&
+      primary.planId === plan.planId &&
+      primary.planDigest === planDigest &&
+      Array.isArray(primary.containers);
+    insist(
+      current ||
+        (saved && running(primary) && pin(primary, field) === companion) ||
+        (intent && intent.activationDigest === activationDigest),
+      changed,
+      409,
+    );
+    return (
+      !intent &&
+      saved &&
+      primary.activationDigest === activationDigest &&
+      current &&
+      pin(other, otherField) === activationDigest
+    );
+  }
   let closed = false,
     busy = false,
     edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
@@ -1163,13 +1282,21 @@ export async function createWeb2Installation(
           );
           if (!startIntent) return observation(owned);
         }
-        const signedActivation = await readSignedPublishingActivation(originalBody);
+        const signedActivation =
+          await readSignedPublishingActivation(originalBody);
         insist(
           signedActivation !== null &&
             signedActivation.digest === activationDigest,
           "web2_publishing_activation_changed",
           409,
         );
+        const companion =
+          selected.privatePracticeTemplate && !selected.activeUpgrade
+            ? await readSignedPrivatePracticeActivation(originalBody)
+            : null;
+        const pair = companion
+          ? { privatePracticeActivationDigest: companion.digest }
+          : {};
         const probe = await installationProbe(body);
         const checkCurrent = async () =>
           (await authorize(body.draft, body.planId, body.generation)).admission;
@@ -1216,28 +1343,41 @@ export async function createWeb2Installation(
         // Only an exact verified receipt for this activationDigest and these
         // exact running container instances (id + StartedAt) proves the running
         // service already loaded this activation without needing a restart.
-        const matchingApplied =
-          rawApplied &&
-          rawApplied.schema === "pirate.web2-publishing-activation-applied/1" &&
-          rawApplied.planId === body.planId &&
-          rawApplied.planDigest === planDigest &&
-          rawApplied.activationDigest === activationDigest &&
-          (!rawIntent || rawIntent.activationDigest === activationDigest) &&
-          Array.isArray(rawApplied.containers) &&
-          rawApplied.containers.length === before.resources.length &&
-          before.resources.every((r) => {
-            const recorded = rawApplied.containers.find(
-              (c) => c.key === r.spec.key,
-            );
-            return (
-              recorded !== undefined &&
-              recorded.id === r.actual!.Id &&
-              r.actual!.State.Running &&
-              typeof r.actual!.State.StartedAt === "string" &&
-              r.actual!.State.StartedAt.length > 0 &&
-              r.actual!.State.StartedAt === recorded.startedAt
-            );
-          })
+        const covered = await companionApplied(
+          "publishing",
+          body,
+          before,
+          rawApplied,
+          rawIntent,
+          activationDigest,
+          companion?.digest,
+        );
+        const matchingApplied = covered
+          ? rawApplied
+          : rawApplied &&
+              rawApplied.schema ===
+                "pirate.web2-publishing-activation-applied/1" &&
+              rawApplied.planId === body.planId &&
+              rawApplied.planDigest === planDigest &&
+              rawApplied.activationDigest === activationDigest &&
+              rawApplied.privatePracticeActivationDigest ===
+                companion?.digest &&
+              (!rawIntent || rawIntent.activationDigest === activationDigest) &&
+              Array.isArray(rawApplied.containers) &&
+              rawApplied.containers.length === before.resources.length &&
+              before.resources.every((r) => {
+                const recorded = rawApplied.containers.find(
+                  (c) => c.key === r.spec.key,
+                );
+                return (
+                  recorded !== undefined &&
+                  recorded.id === r.actual!.Id &&
+                  r.actual!.State.Running &&
+                  typeof r.actual!.State.StartedAt === "string" &&
+                  r.actual!.State.StartedAt.length > 0 &&
+                  r.actual!.State.StartedAt === recorded.startedAt
+                );
+              })
             ? rawApplied
             : null;
         const containerCount = Math.max(1, before.resources.length);
@@ -1342,6 +1482,7 @@ export async function createWeb2Installation(
               planId: body.planId,
               planDigest,
               activationDigest,
+              ...pair,
               containers: intentContainers,
             };
             await writeAtomicPrivateJson(restartIntentPath, restartIntent);
@@ -1366,17 +1507,39 @@ export async function createWeb2Installation(
         await waitForUpstreamReadiness(body, current);
         await current();
         await ensurePublicIngress(current);
-        await waitForPublishingCapabilities(
-          ingress,
-          current,
-          PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
-        );
+        if (companion) {
+          const practice = companion.body.privatePractice;
+          await waitForPrivatePracticeCapabilities(
+            ingress,
+            current,
+            {
+              study: Boolean(practice.learning?.study),
+              karaoke: Boolean(practice.learning?.karaoke),
+              dance: Boolean(practice.dance),
+              danceOwnerContextExpiresAtSeconds:
+                companion.body.danceOwnerContextExpiresAtSeconds,
+            },
+            PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+          );
+        } else
+          await waitForPublishingCapabilities(
+            ingress,
+            current,
+            PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+          );
         const postSigned = await readSignedPublishingActivation(originalBody);
         insist(
           postSigned !== null && postSigned.digest === activationDigest,
           "web2_publishing_activation_changed",
           409,
         );
+        if (selected.privatePracticeTemplate && !selected.activeUpgrade)
+          insist(
+            (await readSignedPrivatePracticeActivation(originalBody))
+              ?.digest === companion?.digest,
+            "web2_activation_companion_changed",
+            409,
+          );
         const after = await controller.inspect(
           AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
         );
@@ -1410,6 +1573,7 @@ export async function createWeb2Installation(
           planId: body.planId,
           planDigest,
           activationDigest: postSigned.digest,
+          ...pair,
           containers: after.resources.map((r) => ({
             key: r.spec.key,
             id: String(r.actual!.Id),
@@ -1509,13 +1673,21 @@ export async function createWeb2Installation(
           join(selected.planDirectory, "web2-start-intent.json"),
         );
         if (!startIntent) return observation(owned);
-        const signedActivation = await readSignedPrivatePracticeActivation(originalBody);
+        const signedActivation =
+          await readSignedPrivatePracticeActivation(originalBody);
         insist(
           signedActivation !== null &&
             signedActivation.digest === activationDigest,
           "web2_private_practice_activation_changed",
           409,
         );
+        const companion =
+          selected.privatePracticeTemplate && !selected.activeUpgrade
+            ? await readSignedPublishingActivation(originalBody)
+            : null;
+        const pair = companion
+          ? { publishingActivationDigest: companion.digest }
+          : {};
         const probe = await installationProbe(body);
         const checkCurrent = async () =>
           (await authorize(body.draft, body.planId, body.generation)).admission;
@@ -1559,29 +1731,40 @@ export async function createWeb2Installation(
           rawIntent && rawIntent.activationDigest === activationDigest
             ? rawIntent
             : null;
-        const matchingApplied =
-          rawApplied &&
-          rawApplied.schema ===
-            "pirate.web2-private-practice-activation-applied/1" &&
-          rawApplied.planId === body.planId &&
-          rawApplied.planDigest === planDigest &&
-          rawApplied.activationDigest === activationDigest &&
-          (!rawIntent || rawIntent.activationDigest === activationDigest) &&
-          Array.isArray(rawApplied.containers) &&
-          rawApplied.containers.length === before.resources.length &&
-          before.resources.every((r) => {
-            const recorded = rawApplied.containers.find(
-              (c) => c.key === r.spec.key,
-            );
-            return (
-              recorded !== undefined &&
-              recorded.id === r.actual!.Id &&
-              r.actual!.State.Running &&
-              typeof r.actual!.State.StartedAt === "string" &&
-              r.actual!.State.StartedAt.length > 0 &&
-              r.actual!.State.StartedAt === recorded.startedAt
-            );
-          })
+        const covered = await companionApplied(
+          "practice",
+          body,
+          before,
+          rawApplied,
+          rawIntent,
+          activationDigest,
+          companion?.digest,
+        );
+        const matchingApplied = covered
+          ? rawApplied
+          : rawApplied &&
+              rawApplied.schema ===
+                "pirate.web2-private-practice-activation-applied/1" &&
+              rawApplied.planId === body.planId &&
+              rawApplied.planDigest === planDigest &&
+              rawApplied.activationDigest === activationDigest &&
+              rawApplied.publishingActivationDigest === companion?.digest &&
+              (!rawIntent || rawIntent.activationDigest === activationDigest) &&
+              Array.isArray(rawApplied.containers) &&
+              rawApplied.containers.length === before.resources.length &&
+              before.resources.every((r) => {
+                const recorded = rawApplied.containers.find(
+                  (c) => c.key === r.spec.key,
+                );
+                return (
+                  recorded !== undefined &&
+                  recorded.id === r.actual!.Id &&
+                  r.actual!.State.Running &&
+                  typeof r.actual!.State.StartedAt === "string" &&
+                  r.actual!.State.StartedAt.length > 0 &&
+                  r.actual!.State.StartedAt === recorded.startedAt
+                );
+              })
             ? rawApplied
             : null;
         const containerCount = Math.max(1, before.resources.length);
@@ -1684,6 +1867,7 @@ export async function createWeb2Installation(
               planId: body.planId,
               planDigest,
               activationDigest,
+              ...pair,
               containers: intentContainers,
             };
             await writeAtomicPrivateJson(
@@ -1727,12 +1911,20 @@ export async function createWeb2Installation(
         const restartElapsedMs = matchingApplied
           ? matchingApplied.restartElapsedMs
           : Date.now() - restartStartedAt;
-        const postSigned = await readSignedPrivatePracticeActivation(originalBody);
+        const postSigned =
+          await readSignedPrivatePracticeActivation(originalBody);
         insist(
           postSigned !== null && postSigned.digest === activationDigest,
           "web2_private_practice_activation_changed",
           409,
         );
+        if (selected.privatePracticeTemplate && !selected.activeUpgrade)
+          insist(
+            (await readSignedPublishingActivation(originalBody))?.digest ===
+              companion?.digest,
+            "web2_activation_companion_changed",
+            409,
+          );
         const after = await controller.inspect(
           AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
         );
@@ -1766,6 +1958,7 @@ export async function createWeb2Installation(
           planId: body.planId,
           planDigest,
           activationDigest: postSigned.digest,
+          ...pair,
           configurationRevision: postSigned.body.configurationRevision,
           activationTransactionHash: postSigned.body.activationTransactionHash,
           learningRecords: postSigned.body.learningRecords,
