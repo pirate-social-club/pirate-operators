@@ -1,5 +1,6 @@
 import type { LiveUploadMetadata } from "./live-capture.ts";
 import type {
+  ActiveLiveHost,
   LiveBroadcastReadResponse,
   LiveBroadcastView,
   LiveGoLiveResponse,
@@ -24,7 +25,7 @@ async function parse<T>(response: Response): Promise<T> {
 
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
-  const captureId = crypto.randomUUID();
+  let captureId = crypto.randomUUID();
   const call = async <T>(path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method)) {
@@ -34,6 +35,26 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     return parse<T>(await transport(path, { ...init, headers, credentials: "same-origin" }));
   };
   return {
+    async active(): Promise<ActiveLiveHost | null> {
+      const reply = await call<{ active: ActiveLiveHost | null }>("/api/live/active", {
+        cache: "no-store", signal: AbortSignal.timeout(4_000),
+      });
+      return reply.active;
+    },
+    async resume(active: ActiveLiveHost): Promise<LiveBroadcastView> {
+      captureId = crypto.randomUUID();
+      const send = () => call<LiveBroadcastReadResponse>(`/api/live/broadcast/${active.id}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revision: active.revision }),
+        signal: AbortSignal.timeout(6_000),
+      });
+      const response = await send().catch(error => {
+        if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) return send();
+        throw error;
+      });
+      return response.broadcast;
+    },
     async createSetup(input: { requestId: string; title: string }): Promise<LiveSetupView> {
       const reply = await call<LiveSetupCreateResponse>("/api/live/setup", {
         method: "POST",

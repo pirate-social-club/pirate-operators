@@ -1395,3 +1395,32 @@ for (const width of [390, 1280]) {
     expect(broadcast.files.get("live.m3u8")?.toString()).toContain("#EXT-X-ENDLIST");
   });
 }
+
+test("a returning Live host waits for interruption and explicitly resumes the original post", async ({ page }) => {
+  await serve(page, true, false, false, "strict-origin", { membership: false, liveHost: true });
+  let reads = 0;
+  const writes: string[] = [];
+  await page.route("**/api/live/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "GET" && path === "/api/live/active") {
+      reads++;
+      return route.fulfill({ json: { active: { id: "returning", title: "Same live", revision: 17, interrupted: reads > 1 } } });
+    }
+    writes.push(path);
+    expect(request.postDataJSON()).toEqual({ revision: 17 });
+    return route.fulfill({ status: 409, json: { error: "live_capture_changed" } });
+  });
+  await page.goto(origin + "/#/");
+  await page.getByRole("button", { name: "Post", exact: true }).click();
+  const panel = page.locator("[data-live-broadcast]");
+  await expect(panel.getByText("Same live", { exact: true })).toBeVisible();
+  await expect(panel.getByText("Broadcasting on another page.")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Go live", exact: true })).toHaveCount(0);
+  const action = panel.getByRole("button", { name: "Resume live", exact: true });
+  await expect(action).toBeEnabled({ timeout: 8000 });
+  expect(writes).toEqual([]);
+  await action.click();
+  await expect(panel.getByText("Couldn’t resume. Check the other page and try again.")).toBeVisible();
+  expect(writes).toEqual(["/api/live/broadcast/returning/resume"]);
+});

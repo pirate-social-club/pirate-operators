@@ -16,6 +16,7 @@ import {
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
 import type {
+  ActiveLiveHost,
   LiveBroadcastView,
   LiveGoLiveResponse,
   LiveSetupView,
@@ -28,6 +29,8 @@ export interface LivePreviewOptions {
 export interface LiveBroadcastPorts {
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
+  readonly active?: () => Promise<ActiveLiveHost | null>;
+  readonly resume?: (active: ActiveLiveHost) => Promise<LiveBroadcastView>;
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
@@ -76,6 +79,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [micOn, setMicOn] = createSignal(true);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
+  const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(null);
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const refreshActive = async () => {
+    if (disposed || broadcast() || !ports.active || !ports.resume) return;
+    let watch = !!previous();
+    try {
+      const current = await ports.active();
+      watch = !!current;
+      if (!disposed && !busy() && !broadcast()) setPrevious(current);
+    } catch {
+      // Go live also checks for an existing broadcast before it can start.
+    }
+    if (!disposed && !broadcast() && watch) refreshTimer = setTimeout(refreshActive, 2000);
+  };
+  void refreshActive();
   let stopPulses: (() => void) | undefined;
   const monitor = (id: string, session: LiveCaptureSession, media: MediaStream) => {
     let stopped = false, pending = false;
@@ -142,6 +160,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   onCleanup(() => {
     disposed = true;
+    clearTimeout(refreshTimer);
     stopPulses?.();
     void capture()?.cancel().catch(() => undefined);
     stream()?.getTracks().forEach((track) => track.stop());
@@ -183,7 +202,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const goLive = async () => {
     const currentStream = stream();
-    if (busy() || !title().trim()) return;
+    const prior = previous();
+    if (busy() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
@@ -191,17 +211,25 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setBusy(true);
     setError("");
     try {
-      const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
-      setSetup(current);
-      const started = await ports.goLive(current.id);
+      let started: LiveBroadcastView;
+      if (prior && ports.resume) {
+        started = await ports.resume(prior);
+      } else {
+        const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+        setSetup(current);
+        const response = await ports.goLive(current.id);
+        setSetup(response.setup);
+        started = response.broadcast;
+      }
       let session: LiveCaptureSession;
       try {
         session = await ports.startCapture({
           stream: currentStream,
-          upload: (path, body, metadata) => ports.uploadFile(started.broadcast.id, path, body, metadata),
+          upload: (path, body, metadata) => ports.uploadFile(started.id, path, body, metadata),
         });
       } catch (captureError) {
-        await ports.endBroadcast(started.broadcast.id).catch(() => undefined);
+        if (prior) await ports.heartbeat?.(started.id, true).catch(() => undefined);
+        else await ports.endBroadcast(started.id).catch(() => undefined);
         throw captureError;
       }
       if (disposed) {
@@ -209,13 +237,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await session.cancel();
         return;
       }
-      monitor(started.broadcast.id, session, currentStream);
+      monitor(started.id, session, currentStream);
       setCapture(session);
-      setBroadcast(started.broadcast);
-      setSetup(started.setup);
-      props.onGoLive?.(started.broadcast);
+      setBroadcast(started);
+      clearTimeout(refreshTimer);
+      props.onGoLive?.(started);
     } catch {
-      setError("The live could not be started safely.");
+      setError(prior ? "Couldn’t resume. Check the other page and try again." : "The live could not be started safely.");
+      if (!prior) void refreshActive();
     } finally {
       setBusy(false);
     }
@@ -317,13 +346,23 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
       // Waits for the camera preview: with no payment step, a host can type a
       // title before the camera has opened.
-      disabled={busy() || !title().trim() || !stream()}
+      disabled={busy() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
       loading={busy()}
       onClick={() => void goLive()}
       type="button"
     >
-      Go live
+      {previous() ? "Resume live" : "Go live"}
     </Button>
+  );
+  const setupFields = (mobile: boolean) => (
+    <Show when={previous()} fallback={<>{titleField(mobile)}{addCause()}</>}>
+      {(live) => (
+        <div class="grid gap-2" role="status">
+          <span class="break-words font-medium">{live().title}</span>
+          <span>{live().interrupted ? "Live interrupted. Resume with this camera." : "Broadcasting on another page."}</span>
+        </div>
+      )}
+    </Show>
   );
   const copyPostLink = async (current: LiveBroadcastView) => {
     const href = new URL(postHref(current), location.origin).href;
@@ -408,8 +447,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Show>
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         <Show when={!broadcast()} fallback={broadcastControls(true)}>
-          {titleField(true)}
-          {addCause()}
+          {setupFields(true)}
           {goLiveAction(true)}
         </Show>
       </div>
@@ -444,8 +482,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         }
       >
         {desktopCamera()}
-        {titleField()}
-        {addCause()}
+        {setupFields(false)}
         <div class="flex justify-end border-t border-border-soft pt-4">
           {goLiveAction(false)}
         </div>

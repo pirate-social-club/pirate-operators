@@ -44,6 +44,12 @@ export interface LivePublicationView {
 
 export const LIVE_BROADCAST_VERSION = "pirate.community-live-broadcast/1" as const;
 export type LiveBroadcastState = "live" | "ended";
+export interface ActiveLiveHost {
+  readonly id: string;
+  readonly title: string;
+  readonly revision: number;
+  readonly interrupted: boolean;
+}
 export interface LiveBroadcastView {
   readonly schema: typeof LIVE_BROADCAST_VERSION;
   readonly id: string;

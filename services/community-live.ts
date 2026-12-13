@@ -408,11 +408,12 @@ export async function communityLiveApi(
 ) {
   const url = new URL(request.url);
   const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
-  const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end|\/journal|\/heartbeat)?$/.exec(url.pathname);
+  const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end|\/journal|\/heartbeat|\/resume)?$/.exec(url.pathname);
   const broadcastFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(url.pathname);
   const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(url.pathname);
   const publicLiveSlug = /^\/api\/public\/live-post\/([a-z0-9][a-z0-9-]{1,80})$/.exec(url.pathname);
   if (
+    url.pathname !== "/api/live/active" &&
     url.pathname !== "/api/live/setup" &&
     !setupItem &&
     !broadcastItem &&
@@ -468,6 +469,22 @@ export async function communityLiveApi(
     insist(media, "live_media_not_found", 404);
     if (media.etag) headers.set("etag", media.etag);
     return new Response(request.method === "HEAD" ? null : media.body, { headers });
+  }
+
+  if (url.pathname === "/api/live/active") {
+    insist(request.method === "GET", "method_not_allowed", 405);
+    const session = await accountSession(request, env.DB, context);
+    requireLiveHost(env, session, livePorts);
+    const row = authorityFromRow(await env.DB.prepare(
+      `SELECT broadcast_json, revision, admission_state FROM live_broadcasts
+       WHERE community_id=? AND account_id=? AND admission_state='live' LIMIT 1`,
+    ).bind(context.communityId, session.account_id).first<Record<string, unknown>>());
+    const b = row?.broadcast;
+    const active = row && b?.hostCapture && b.mediaTransport === "swarm" && !captureExpired(b.hostCapture, nowMs)
+      ? { id: b.id, title: b.title, revision: row.revision, interrupted: !!hostView(b).interrupted } : null;
+    const response = reply({ active });
+    response.headers.set("cache-control", "private, no-store");
+    return response;
   }
 
   if (url.pathname === "/api/live/setup") {
@@ -602,6 +619,22 @@ export async function communityLiveApi(
     404,
   );
   const capture = stored.hostCapture;
+  if (broadcastItem?.[2] === "/resume") {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    requireLiveHost(env, session, livePorts);
+    const body = object(await jsonBody(request));
+    exact(body, ["revision"]);
+    insist(captureId && typeof body.revision === "number" && Number.isSafeInteger(body.revision), "invalid_request", 400);
+    insist(capture && broadcastOwnerAuthority?.admissionState === "live" && !captureExpired(capture, Date.now()),
+      "live_capture_expired", 409);
+    if (capture.id === captureId && capture.continuation?.revision === body.revision && !capture.failedAtMs)
+      return reply({ broadcast: hostView(stored) });
+    const transport = broadcastTransport(stored, configuredTransport);
+    insist(transport?.resume && capture.id !== captureId && broadcastOwnerAuthority.revision === body.revision &&
+      Date.now() >= interruptionAt(capture), "live_capture_changed", 409);
+    await transport.resume(stored, body.revision, captureId);
+    return reply({ broadcast: { ...hostView(stored), interrupted: false } });
+  }
   if (!read && capture) insist(capture.id === captureId, "live_capture_changed", 409);
   if (broadcastItem?.[2] === "/heartbeat") {
     insist(request.method === "POST", "method_not_allowed", 405);
@@ -650,7 +683,7 @@ export async function communityLiveApi(
     if (uploadTransport)
       await uploadTransport.accept({
         broadcast: stored,
-        ...(capture ? { captureId: capture.id } : {}),
+        ...(capture ? { captureId: capture.id, continuation: capture.continuation } : {}),
         ...(timing ? { segmentTiming: timing } : {}),
         path,
         bytes: new Uint8Array(body),
@@ -682,7 +715,7 @@ export async function communityLiveApi(
   let finalizationError: CommunityError | undefined;
   if (endTransport) {
     try {
-      await endTransport.finalize(stored);
+      await endTransport.finalize(stored, capture?.id);
     } catch (error) {
       if (!(error instanceof CommunityError)) throw error;
       finalizationError = error;
@@ -708,8 +741,9 @@ export async function communityLiveApi(
       `UPDATE live_broadcasts SET broadcast_json=?,
        admission_state=CASE WHEN admission_state IN ('live','ended') THEN 'ended' ELSE 'unpublished' END,
        revision=revision+1, updated_at_ms=?
-       WHERE community_id=? AND broadcast_id=? AND ${cancelUnpublished ? "admission_state='preparing'" : "admission_state IN ('preparing','live')"}`,
-    ).bind(terminalJson, terminalWriteAtMs, context.communityId, id).run();
+       WHERE community_id=? AND broadcast_id=? AND ${cancelUnpublished ? "admission_state='preparing'" : "admission_state IN ('preparing','live')"}
+       ${capture ? "AND json_extract(broadcast_json,'$.hostCapture.id')=?" : ""}`,
+    ).bind(terminalJson, terminalWriteAtMs, context.communityId, id, ...(capture ? [capture.id] : [])).run();
     if (writeResult.meta.changes !== 1) {
       const winner = await broadcastAuthority(env.DB, context.communityId, id);
       if (winner?.broadcast.state === "ended") return reply({ broadcast: hostView(winner.broadcast) });

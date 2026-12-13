@@ -729,6 +729,10 @@ export async function serveCommunity(
         },
       });
     }
+    if (path === "/api/live/active") {
+      expect(method).toBe("GET");
+      return json({ active: null });
+    }
     if (path === "/api/live/setup") {
       csrf();
       expect(method).toBe("POST");

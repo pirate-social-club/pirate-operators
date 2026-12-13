@@ -995,12 +995,11 @@ export function createSwarmLiveTransport(
     return true;
   }
 
-  async function finishExpired(broadcast: Recoverable, revision: number) {
-    const boundary = broadcast.recovery;
-    if (!boundary || !broadcast.replayPending || broadcast.endReason !== "grace_expired") return;
+  async function recordingBoundary(broadcast: Recoverable, source?: number) {
     const state = await publication(broadcast);
     const rows = await events(broadcast);
-    const prior = rows.find(row => row.sequence === boundary.source);
+    const prior = source === undefined ? rows.findLast(row => row.kind === "playlist")
+      : rows.find(row => row.sequence === source);
     if (!prior || prior.kind !== "playlist" || prior.status !== "confirmed" || !prior.feedIndex || !prior.payloadSha256) return;
     if (rows.some(row => row.kind === "playlist" && row.status !== "confirmed" && row.feedIndex)) return;
     const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, prior));
@@ -1010,8 +1009,8 @@ export function createSwarmLiveTransport(
     if (!segments.length || segments.some((name, i) => name !== `segment-${i + 1}.m4s`) ||
         !playlistMediaPaths(original).includes("init.m4s")) return;
     const media = rows.filter(row => row.kind === "media" && row.status === "confirmed");
-    const included = new Set(["init.m4s", ...segments]);
-    if (media.some(row => row.sequence < prior.sequence && !included.has(row.path))) return;
+    const included = new Set(playlistMediaPaths(original));
+    if (media.some(row => row.sequence < prior.sequence && !included.has(row.path) && !/^init-r\d+\.m4s$/.test(row.path))) return;
     const referenceFor = (path: string) =>
       media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference;
     const rewritten = rewritePlaylist(original, referenceFor, state.gatewayUrl);
@@ -1019,7 +1018,9 @@ export function createSwarmLiveTransport(
     // Only append an unbroken suffix. A replacement init, duplicate path,
     // missing timing or sequence gap must leave the replay unavailable.
     let suffix = "";
-    const tail = media.filter(row => row.sequence > prior.sequence);
+    const later = media.filter(row => row.sequence > prior.sequence);
+    const part = broadcast.hostCapture?.continuation;
+    const tail = later.filter(row => !/^init-r\d+\.m4s$/.test(row.path));
     // HLS forbids changing the target duration of an existing playlist.
     const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
@@ -1028,11 +1029,99 @@ export function createSwarmLiveTransport(
       const meta = await bucket.head(versionKey(broadcast.communityId, broadcast.id, row));
       const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
       if (!timing || Math.round(Number(timing.duration)) > target) return;
+      const init = rows.findLast(candidate => candidate.sequence > prior.sequence &&
+        candidate.sequence < row.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
+      if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
+          init?.path !== `init-r${part.revision}.m4s`) return;
+      if (init && init.sequence > (tail[offset - 1]?.sequence ?? prior.sequence)) {
+        if (init.status !== "confirmed" || !init.reference) return;
+        suffix += `#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="${init.path}"\n`;
+      }
       suffix += `#EXTINF:${timing.duration},\n#EXT-X-PROGRAM-DATE-TIME:${timing.date}\n${row.path}\n`;
     }
+    return { state, rows, prior, original, rewritten, alreadyClosed, suffix, later, offset: segments.length + tail.length };
+  }
+
+  async function resume(broadcast: Recoverable, revision: number, captureId: string) {
+    const capture = broadcast.hostCapture;
+    const snapshot = await recordingBoundary(broadcast);
+    if (!capture || !snapshot || snapshot.alreadyClosed || snapshot.state.finalSequence !== undefined ||
+        snapshot.rows.some(row => row.status !== "confirmed" && !(row.status === "skipped" &&
+          (row.kind === "master" || (row.kind === "playlist" && !row.feedIndex && row.sequence < snapshot.prior.sequence)))))
+      throw new CommunityError("live_resume_unavailable", 409);
+    const { state, rows, prior, suffix, offset, rewritten } = snapshot;
+    const actual = await downloadPlaylist(broadcast);
+    if (!actual || new TextDecoder().decode(actual) !== rewritten)
+      throw new CommunityError("live_resume_unavailable", 409);
+    const now = Date.now();
+    if (captureExpired(capture, now)) throw new CommunityError("live_capture_expired", 409);
+    const next: HostCapture = {
+      id: captureId, lastAtMs: now,
+      continuation: { revision, source: prior.sequence, firstSequence: state.nextSequence, offset, suffix },
+    };
+    // Check both allocation and insertion. A delayed version write can insert
+    // an already allocated sequence without changing the sequence counter.
+    const changed = await db.prepare(
+      `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture',json(?)),
+         updated_at_ms=?,revision=revision+1
+       WHERE community_id=? AND broadcast_id=? AND admission_state='live' AND revision=?
+         AND json_extract(broadcast_json,'$.hostCapture.id')=?
+         AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=?
+           AND p.next_sequence=? AND p.final_sequence IS NULL AND p.lease_expires_at_ms<=?)
+         AND (SELECT COUNT(*) FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=?)=?`,
+    ).bind(JSON.stringify(next), now, broadcast.communityId, broadcast.id, revision, capture.id,
+      broadcast.communityId, broadcast.id, state.nextSequence, now, broadcast.communityId, broadcast.id, rows.length).run();
+    if (changed.meta.changes !== 1) throw new CommunityError("live_capture_changed", 409);
+  }
+
+  // The encoder starts from one on each page. Only the service assigns paths
+  // in the durable recording and joins the previous camera's playlist.
+  async function continueUpload(input: LiveTransportUpload): Promise<LiveTransportUpload> {
+    const part = input.continuation;
+    if (!part) return input;
+    const init = `init-r${part.revision}.m4s`;
+    const segment = (index: number) => `segment-${part.offset + index}.m4s`;
+    if (input.path === "init.m4s") return { ...input, path: init };
+    const match = /^segment-([1-9]\d{0,8})\.m4s$/.exec(input.path);
+    if (match) return { ...input, path: segment(Number(match[1])) };
+    if (input.path === "master.m3u8") return input;
+    if (input.path !== "live.m3u8") throw new CommunityError("invalid_live_media", 400);
+    const object = await bucket.get(versionKey(input.broadcast.communityId, input.broadcast.id,
+      { path: input.path, sequence: part.source }));
+    if (!object) throw new CommunityError("live_resume_unavailable", 409);
+    const prefix = new TextDecoder().decode(await object.arrayBuffer());
+    const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(prefix)?.[1]);
+    const lines = new TextDecoder().decode(input.bytes).trimEnd().split(/\r?\n/);
+    const map = lines.indexOf('#EXT-X-MAP:URI="init.m4s"');
+    if (map < 0 || !Number.isSafeInteger(target)) throw new CommunityError("invalid_live_media", 400);
+    let count = 0;
+    const joined = [prefix.trimEnd(), ...(part.suffix ? [part.suffix.trimEnd()] : []),
+      "#EXT-X-DISCONTINUITY", `#EXT-X-MAP:URI="${init}"`];
+    for (const line of lines.slice(map + 1)) {
+      if (!line) continue;
+      if (line.startsWith("#EXTINF:")) {
+        const duration = Number(/^#EXTINF:([0-9.]+),$/.exec(line)?.[1]);
+        if (!(duration > 0) || Math.round(duration) > target) throw new CommunityError("invalid_live_media", 400);
+      } else if (line === `segment-${count + 1}.m4s`) {
+        joined.push(segment(++count));
+        continue;
+      } else if (!line.startsWith("#EXT-X-PROGRAM-DATE-TIME:") && line !== "#EXT-X-ENDLIST")
+        throw new CommunityError("invalid_live_media", 400);
+      joined.push(line);
+    }
+    if (!count) throw new CommunityError("invalid_live_media", 400);
+    return { ...input, bytes: new TextEncoder().encode(joined.join("\n") + "\n") };
+  }
+
+  async function finishExpired(broadcast: Recoverable, revision: number) {
+    const boundary = broadcast.recovery;
+    if (!boundary || !broadcast.replayPending || broadcast.endReason !== "grace_expired") return;
+    const snapshot = await recordingBoundary(broadcast, boundary.source);
+    if (!snapshot) return;
+    const { state, prior, original, rewritten, alreadyClosed, suffix, later } = snapshot;
     const close = (text: string, extra: string) =>
       alreadyClosed ? text : text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n";
-    const gatewaySuffix = rewritePlaylist(suffix, path => tail.find(row => row.path === path)?.reference, state.gatewayUrl);
+    const gatewaySuffix = rewritePlaylist(suffix, path => later.find(row => row.path === path)?.reference, state.gatewayUrl);
     const body = new TextEncoder().encode(close(original, suffix));
     const expected = close(rewritten, gatewaySuffix);
     const writer = writerFor(state);
@@ -1180,7 +1269,9 @@ export function createSwarmLiveTransport(
   return {
     mode: "swarm",
     playback: "direct-gateway",
-    async accept(input) {
+    resume,
+    async accept(raw) {
+      const input = await continueUpload(raw);
       const runtime = runtimeFor(input.broadcast);
       const state = await ensurePublication(input.broadcast);
       if (state.finalSequence !== undefined) throw new CommunityError("live_broadcast_ended", 409);
@@ -1210,8 +1301,8 @@ export function createSwarmLiveTransport(
       if (input.captureCompletedAtMs) {
         const latest = await db.prepare(
           `SELECT capture_completed_at_ms FROM live_swarm_publication_events
-           WHERE community_id=? AND broadcast_id=? AND path=? ORDER BY sequence DESC LIMIT 1`,
-        ).bind(input.broadcast.communityId, input.broadcast.id, input.path).first<Record<string, unknown>>();
+           WHERE community_id=? AND broadcast_id=? AND path=? AND sequence>=? ORDER BY sequence DESC LIMIT 1`,
+        ).bind(input.broadcast.communityId, input.broadcast.id, input.path, input.continuation?.firstSequence ?? 0).first<Record<string, unknown>>();
         const latestCapture = Number(latest?.capture_completed_at_ms ?? 0);
         if (latestCapture > 0 && input.captureCompletedAtMs < latestCapture) return requireOpen();
       }
@@ -1334,7 +1425,10 @@ export function createSwarmLiveTransport(
       await pump(broadcast, runtime);
       await waitForRuntime(runtime);
     },
-    async finalize(broadcast) {
+    async finalize(broadcast, captureId) {
+      const fence = captureId ? `AND EXISTS (SELECT 1 FROM live_broadcasts
+        WHERE community_id=? AND broadcast_id=? AND json_extract(broadcast_json,'$.hostCapture.id')=?)` : "";
+      const args = captureId ? [broadcast.communityId, broadcast.id, captureId] : [];
       const runtime = runtimeFor(broadcast);
       const deadline = Date.now() + FINALIZE_TIMEOUT_MS;
       let retried = false;
@@ -1358,9 +1452,9 @@ export function createSwarmLiveTransport(
              WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL
              AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events
                WHERE community_id=? AND broadcast_id=?
-               AND ((kind='playlist' AND sequence>?) OR status IN ('pending','uploading')))`,
+               AND ((kind='playlist' AND sequence>?) OR status IN ('pending','uploading'))) ${fence}`,
           ).bind(final.sequence, final.feedIndex ?? null, final.payloadSha256 ?? null, Date.now(), Date.now(),
-            broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id, final.sequence).run();
+            broadcast.communityId, broadcast.id, broadcast.communityId, broadcast.id, final.sequence, ...args).run();
           if (!sealed.meta.changes) {
             const winner = await publication(broadcast);
             if (winner.finalSequence !== final.sequence || winner.finalFeedIndex !== final.feedIndex ||
@@ -1374,12 +1468,12 @@ export function createSwarmLiveTransport(
             retried = true;
             await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
-               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'
+               WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' ${fence}
                AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
                  ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
                    WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
                    AND b.admission_state IN ('ended','unpublished'))` : ""})`,
-            ).bind(broadcast.communityId, broadcast.id, final.sequence, broadcast.communityId, broadcast.id).run();
+            ).bind(broadcast.communityId, broadcast.id, final.sequence, ...args, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(
               `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,

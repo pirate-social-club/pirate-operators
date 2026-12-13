@@ -7,6 +7,15 @@ export interface HostCapture {
   readonly id: string;
   readonly lastAtMs: number;
   readonly failedAtMs?: number;
+  readonly continuation?: LiveContinuation;
+}
+
+export interface LiveContinuation {
+  readonly revision: number;
+  readonly source: number;
+  readonly firstSequence: number;
+  readonly offset: number;
+  readonly suffix: string;
 }
 
 export function interruptionAt(capture: HostCapture) {

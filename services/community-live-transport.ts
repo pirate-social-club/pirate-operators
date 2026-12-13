@@ -2,6 +2,7 @@ import type { LiveBroadcastView, LivePublicationView } from "../packages/communi
 
 export interface LiveTransportUpload {
   readonly captureId?: string;
+  readonly continuation?: import("./community-live-health.ts").LiveContinuation;
   readonly segmentTiming?: string;
   readonly broadcast: LiveBroadcastView;
   readonly path: string;
@@ -45,6 +46,7 @@ export interface LivePublicationJournal {
 export interface LiveMediaTransport {
   readonly mode: "swarm";
   readonly playback: "direct-gateway";
+  resume?(broadcast: LiveBroadcastView, revision: number, captureId: string): Promise<void>;
   accept(input: LiveTransportUpload): Promise<void>;
   readPlaylist(broadcast: LiveBroadcastView): Promise<Uint8Array | null>;
   readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
@@ -53,7 +55,7 @@ export interface LiveMediaTransport {
   /** True once a non-closing confirmed playlist references confirmed initialization and first contiguous media. */
   admissionReady?(broadcast: LiveBroadcastView): Promise<boolean>;
   drain(broadcast: LiveBroadcastView): Promise<void>;
-  finalize(broadcast: LiveBroadcastView): Promise<void>;
+  finalize(broadcast: LiveBroadcastView, captureId?: string): Promise<void>;
   recover(): Promise<void>;
   close(): void;
 }
