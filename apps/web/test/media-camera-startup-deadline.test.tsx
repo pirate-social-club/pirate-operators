@@ -151,7 +151,7 @@ interface PlayAttempt {
 
 interface HarnessOptions {
   readonly rejectRemote?: boolean;
-  readonly lateDuration?: boolean;
+  readonly lateDuration?: boolean | "silent" | "expired" | "changed" | "error";
   readonly onVideoPlay: (attempt: PlayAttempt, index: number) => void;
 }
 
@@ -426,6 +426,19 @@ async function mountCaptureHarness(options: HarnessOptions) {
 
   const dispose = render(() => <Harness />, host);
   disposers.push(dispose);
+  const harness = {
+    host,
+    dispose,
+    streams,
+    playAttempts,
+    drawImage,
+    captureStream,
+    getUserMedia,
+    guideReleases: () => guideReleases,
+    guidePauses: () => guidePauses,
+    guidePlays: () => guidePlays,
+    exits: () => exits,
+  };
 
   await settleAsync();
   const previewAudio = host.querySelector("audio");
@@ -437,10 +450,42 @@ async function mountCaptureHarness(options: HarnessOptions) {
   previewAudio!.dispatchEvent(new Event("loadedmetadata"));
   if (options.lateDuration) {
     await settleAsync();
-    expect(host.textContent).toContain("This song’s length couldn’t load.");
+    expect(host.textContent).not.toContain("This song’s length couldn’t load.");
     expect(findButton(host, "Next")?.disabled ?? true).toBe(true);
-    Object.defineProperty(previewAudio!, "duration", { value: 30 });
-    previewAudio!.dispatchEvent(new Event("loadeddata"));
+    if (options.lateDuration === true) {
+      Object.defineProperty(previewAudio!, "duration", { value: 30 });
+      previewAudio!.dispatchEvent(new Event("loadeddata"));
+    } else {
+      previewAudio!.dispatchEvent(new Event("loadeddata"));
+      previewAudio!.dispatchEvent(new Event("canplay"));
+      await vi.advanceTimersByTimeAsync(450);
+      expect(findButton(host, "Next")?.disabled ?? true).toBe(true);
+      if (options.lateDuration === "changed") {
+        const change = findButton(host, "Change");
+        expect(change).toBeDefined();
+        change!.click();
+        await settleAsync();
+        expect(host.textContent).not.toContain("This song’s length couldn’t load.");
+      }
+      if (options.lateDuration === "expired") {
+        await vi.advanceTimersByTimeAsync(4_549);
+        expect(host.textContent).not.toContain("This song’s length couldn’t load.");
+        await vi.advanceTimersByTimeAsync(1);
+        await settleAsync();
+        expect(host.textContent).toContain("This song’s length couldn’t load.");
+      }
+      if (options.lateDuration === "error")
+        previewAudio!.dispatchEvent(new Event("error"));
+      Object.defineProperty(previewAudio!, "duration", { value: 30 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (options.lateDuration !== "silent") {
+        expect(findButton(host, "Next")?.disabled ?? true).toBe(true);
+        expect(host.textContent?.includes("That audio couldn’t be played")).toBe(
+          options.lateDuration === "error",
+        );
+        return harness;
+      }
+    }
   }
   await settleAsync();
   await vi.advanceTimersByTimeAsync(1_000);
@@ -463,19 +508,7 @@ async function mountCaptureHarness(options: HarnessOptions) {
   expect(isInert(startButton!)).toBe(false);
   expect(streams).toHaveLength(1);
 
-  return {
-    host,
-    dispose,
-    streams,
-    playAttempts,
-    drawImage,
-    captureStream,
-    getUserMedia,
-    guideReleases: () => guideReleases,
-    guidePauses: () => guidePauses,
-    guidePlays: () => guidePlays,
-    exits: () => exits,
-  };
+  return harness;
 }
 
 function setVideoFrameReady(
@@ -692,3 +725,21 @@ test("a rejected remote stream must play from the verified guide before capture"
   expect(harness.guidePauses()).toBe(2);
   expect(harness.guideReleases()).toBe(1);
 });
+
+test("a positive duration after canplay without a media event unlocks capture", async () => {
+  await mountCaptureHarness({
+    lateDuration: "silent",
+    onVideoPlay(attempt) { attempt.playDeferred.resolve(); },
+  });
+});
+
+test.each(["changed", "expired", "error"] as const)(
+  "late duration cannot revive a song after %s",
+  async lateDuration => {
+    const harness = await mountCaptureHarness({
+      lateDuration,
+      onVideoPlay(attempt) { attempt.playDeferred.resolve(); },
+    });
+    expect(harness.streams).toHaveLength(0);
+  },
+);

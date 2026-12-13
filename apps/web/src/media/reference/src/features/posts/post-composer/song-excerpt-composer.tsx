@@ -168,7 +168,13 @@ export function SongExcerptComposer(props: {
     if (recheck !== undefined) clearTimeout(recheck);
     recheck = undefined;
   };
+  let durationRetry: ReturnType<typeof setTimeout> | undefined;
+  const stopDurationRetry = () => {
+    clearTimeout(durationRetry);
+    durationRetry = undefined;
+  };
   const stopChecking = () => {
+    stopDurationRetry();
     stopPlanCheck();
     if (timingRetry !== undefined) clearTimeout(timingRetry);
     timingRetry = undefined;
@@ -493,14 +499,13 @@ export function SongExcerptComposer(props: {
    * is the thing that will play, so its own idea of the length is the one the
    * bounds have to respect.
    *
-   * Once metadata has loaded, a length that is not a positive finite number is
-   * final rather than pending — a live or unbounded stream reports `Infinity`
-   * and never improves — so it is reported as unusable instead of leaving the
-   * surface waiting for a number that is not coming. */
+   * Keep editing disabled until the element reports a finite length. WebKit
+   * can initially expose zero even through loadeddata and canplay. */
   const noteDuration = (seconds: number, settled: boolean) => {
     const total = Math.round(seconds * 1_000);
     if (Number.isFinite(total) && total > 0) {
       setAudioProblem(undefined);
+      stopDurationRetry();
       setDurationMs(total);
       const held = pendingRestore;
       pendingRestore = undefined;
@@ -541,8 +546,32 @@ export function SongExcerptComposer(props: {
     }
   };
 
+  const readMetadata = (element: HTMLAudioElement) => {
+    if (element !== audio || element.error) return;
+    stopDurationRetry();
+    if (element.duration !== 0 || !element.src.startsWith("blob:")) {
+      noteDuration(element.duration, true);
+      return;
+    }
+
+    // The duration can become positive without another media event. Only
+    // sample the current local file, for at most five seconds.
+    const mine = generation;
+    let remaining = 20;
+    const sample = () => {
+      durationRetry = undefined;
+      if (generation !== mine || element !== audio || element.error) return;
+      const seconds = element.duration;
+      if (seconds === 0 && --remaining > 0)
+        durationRetry = setTimeout(sample, 250);
+      else noteDuration(seconds, true);
+    };
+    durationRetry = setTimeout(sample, 250);
+  };
+
   /** The element could not fetch or decode the source at all. */
   const noteAudioFailure = () => {
+    stopDurationRetry();
     stopPlayback();
     setDurationMs(0);
     setAudioProblem(
@@ -708,7 +737,7 @@ export function SongExcerptComposer(props: {
                   noteDuration(element.duration, false);
               }}
               onLoadedMetadata={(event) =>
-                noteDuration(event.currentTarget.duration, true)
+                readMetadata(event.currentTarget)
               }
               onTimeUpdate={(event) =>
                 observe(event.currentTarget.currentTime * 1_000)
