@@ -154,6 +154,19 @@ export async function serveCommunity(
     liveStore?: LiveFixtureStore;
     /** Designated live host; defaults to the publisher. */
     liveHost?: boolean;
+    /** Controller on a community with private-v2 Dance configured (display only). */
+    danceBootstrap?: boolean;
+    /** Dynamic Dance capability returned on GET /api/capabilities (null/undefined = pre-bootstrap). */
+    getDanceCapability?: () => Record<string, unknown> | null | undefined;
+    /** Optional override for GET /api/capabilities HTTP status/body. */
+    capabilitiesUnavailable?: () => boolean;
+    /** Optional handler for POST /api/dance/songs/:postId. */
+    onDanceSongBootstrap?: (input: {
+      postId: string;
+      csrfToken: string | undefined;
+      body: string | null;
+      method: string;
+    }) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown };
     /** Mounts /api/pirate-names/* with the claim service's response shapes. */
     pirateNames?: boolean;
     /** Initial owner profile displayName; defaults to "Fixture member". Pass null for a fresh account. */
@@ -347,7 +360,10 @@ export async function serveCommunity(
           });
     if (path === "/api/public/community")
       return json({ communityId, name: "Browser Fixture Community" });
-    if (path === "/api/capabilities")
+    if (path === "/api/capabilities") {
+      if (options.capabilitiesUnavailable?.())
+        return json({ error: "capabilities_unavailable" }, 503);
+      const dance = options.getDanceCapability?.();
       return json({
         schema: "pirate.community-capabilities/1",
         signIn: true,
@@ -357,8 +373,10 @@ export async function serveCommunity(
         policyVersion: policy,
         rewards: !!options.rewards,
         study: false,
+        ...(dance ? { dance } : {}),
         ...(options.membership === undefined ? {} : {membership: options.membership}),
       });
+    }
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)
@@ -387,6 +405,7 @@ export async function serveCommunity(
             pendingConnection: null,
             publisher: releasing,
             liveHost: options.liveHost ?? releasing,
+            danceBootstrap: options.danceBootstrap ?? false,
             publicResults: "unavailable",
           })
         : json({ error: "session_required" }, 401);
@@ -487,6 +506,16 @@ export async function serveCommunity(
       !authenticated
     )
       return json({ error: "session_required" }, 401);
+    const danceSongMatch = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})$/.exec(path);
+    if (danceSongMatch && options.onDanceSongBootstrap) {
+      const result = await options.onDanceSongBootstrap({
+        postId: danceSongMatch[1]!,
+        csrfToken: request.headers()["x-csrf-token"],
+        body: request.postData(),
+        method,
+      });
+      return json(result.body, result.status);
+    }
     if (path === "/api/uploads" && method === "GET")
       return json({
         uploads: [...releases].reverse().map((row) => ({

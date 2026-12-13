@@ -374,42 +374,85 @@ export function CommunityPages(props: CommunityPagesProps) {
           onOpenCommunity={() => props.onNavigate("/#/community")}
           onRetry={props.onRefresh}
           extraContent={
-            <Show when={cardPost() && props.session && props.rewards && props.offers}>
-              <For
-                each={props.offers?.offers.filter(
-                  (offer) => offer.postId === cardPost()!.id,
-                )}
-              >
-                {(offer) => (
-                  <details>
-                    <summary>
-                      Lottery reward · {offer.ticketCount}{" "}
-                      {offer.ticketCount === 1 ? "ticket" : "tickets"}
-                    </summary>
-                    <p>
-                      Practice rewards have no cash value in this pilot.
-                      Complete Study with at least 70% correct on the
-                      first try, or Karaoke with a score of at least 70%
-                      and at least 90% of lines measured. One entry per
-                      account.
-                    </p>
-                    <p>
-                      Complete and publish your result between{" "}
-                      {new Date(offer.opensAt).toLocaleString()} and{" "}
-                      {new Date(offer.cutoffAt).toLocaleString()}.
-                      Winnings are shared equally among qualifying
-                      accounts. There may be no prize. Any remainder stays
-                      with the operator.
-                    </p>
-                    <p>
-                      Winning shares appear in your wallet. Scan your palm
-                      to claim; payments are approved daily. If nobody
-                      qualifies, winnings stay with the operator.
-                    </p>
-                  </details>
-                )}
-              </For>
-            </Show>
+            <>
+              <Show when={cardPost() && props.integrations?.danceSongBootstrap}>
+                {(bootstrap) => {
+                  const songId = () => cardPost()!.id;
+                  const isPending = () => bootstrap().pending(songId());
+                  const feedback = () => bootstrap().status(songId());
+                  return (
+                    <section
+                      aria-label="Dance setup"
+                      class="flex flex-col gap-2 pt-2"
+                    >
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        class="min-h-11 w-full sm:w-auto"
+                        disabled={isPending()}
+                        aria-busy={isPending() ? "true" : undefined}
+                        onClick={() => bootstrap().enable(songId())}
+                      >
+                        {isPending() ? "Enabling Dance…" : "Enable Dance"}
+                      </Button>
+                      <Show when={feedback()}>
+                        {(item) => (
+                          <p
+                            role={item().kind === "error" ? "alert" : "status"}
+                            aria-live={
+                              item().kind === "error" ? undefined : "polite"
+                            }
+                            class={
+                              item().kind === "error"
+                                ? "text-sm text-destructive-text"
+                                : "text-sm text-muted-foreground"
+                            }
+                          >
+                            {item().message}
+                          </p>
+                        )}
+                      </Show>
+                    </section>
+                  );
+                }}
+              </Show>
+              <Show when={cardPost() && props.session && props.rewards && props.offers}>
+                <For
+                  each={props.offers?.offers.filter(
+                    (offer) => offer.postId === cardPost()!.id,
+                  )}
+                >
+                  {(offer) => (
+                    <details>
+                      <summary>
+                        Lottery reward · {offer.ticketCount}{" "}
+                        {offer.ticketCount === 1 ? "ticket" : "tickets"}
+                      </summary>
+                      <p>
+                        Practice rewards have no cash value in this pilot.
+                        Complete Study with at least 70% correct on the
+                        first try, or Karaoke with a score of at least 70%
+                        and at least 90% of lines measured. One entry per
+                        account.
+                      </p>
+                      <p>
+                        Complete and publish your result between{" "}
+                        {new Date(offer.opensAt).toLocaleString()} and{" "}
+                        {new Date(offer.cutoffAt).toLocaleString()}.
+                        Winnings are shared equally among qualifying
+                        accounts. There may be no prize. Any remainder stays
+                        with the operator.
+                      </p>
+                      <p>
+                        Winning shares appear in your wallet. Scan your palm
+                        to claim; payments are approved daily. If nobody
+                        qualifies, winnings stay with the operator.
+                      </p>
+                    </details>
+                  )}
+                </For>
+              </Show>
+            </>
           }
         />
       </Show>
