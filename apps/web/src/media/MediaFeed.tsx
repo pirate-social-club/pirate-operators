@@ -85,6 +85,7 @@ function FeedVideo(props: {
   activities: readonly FeedActivity[];
   share: FeedShare;
   onSong: () => void;
+  onRevoke?: () => void;
   moreBelowHeader: boolean;
 }) {
   // ownedWrite: the effect below writes it from its apply phase.
@@ -167,6 +168,17 @@ function FeedVideo(props: {
           <MediaMore
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
+            actions={
+              props.onRevoke
+                ? [
+                    {
+                      id: "revoke",
+                      label: "Remove video",
+                      onSelect: props.onRevoke,
+                    },
+                  ]
+                : undefined
+            }
             onToggleMute={() => {
               props.context.markUserInteracted();
               props.context.reportMuteToggle(!muted());
@@ -222,8 +234,10 @@ export function MediaFeed(props: {
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
+  onRevoke?: (item: MediaFeedItem) => void;
   onBrowse: () => void;
   moreBelowHeader?: boolean;
+  refreshKey?: number;
 }) {
   const [items, setItems] = createSignal<readonly MediaFeedItem[]>([]),
     [hasMore, setHasMore] = createSignal(true),
@@ -236,39 +250,56 @@ export function MediaFeed(props: {
    * last. Each page moves it, so a failed one is all that is read again. */
   let cursor: string | null | undefined;
   let busy = false,
-    gone = false;
+    gone = false,
+    generation = 0;
   onCleanup(() => {
     gone = true;
   });
   /** Reads on to the next page with a new video on it. Videos that can no
    * longer be shown are left out of their page, so one can be empty before the
    * last. After a few of those it stops, and its viewer can have it go on. */
-  async function read() {
-    if (busy || cursor === null) return;
+  async function read(reset = false) {
+    if (busy || (!reset && cursor === null)) return;
+    const readGen = generation;
     busy = true;
     setReading("now");
-    const seen = new Set(items().map(({ id }) => id));
+    const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
     let found: readonly MediaFeedItem[] = [],
       end: "stopped" | "failed" = "stopped";
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
         const page = await props.client.feed(cursor);
-        if (gone) return;
+        if (gone || readGen !== generation) return;
         cursor = page.cursor;
         found = page.items.filter(({ id }) => !seen.has(id));
       }
     } catch {
-      if (gone) return;
+      if (gone || readGen !== generation) return;
       end = "failed";
     }
+    if (readGen !== generation) return;
     busy = false;
-    setItems((before) => [...before, ...found]);
+    setItems((before) => (reset ? found : [...before, ...found]));
     setHasMore(cursor !== null);
     setReading(end);
+  }
+  function reload() {
+    generation++;
+    cursor = undefined;
+    busy = false;
+    setItems([]);
+    setHasMore(true);
+    void read(true);
   }
   onSettled(() => {
     void read();
   });
+  createEffect(
+    () => props.refreshKey ?? 0,
+    (next, prev) => {
+      if (prev !== undefined && next !== prev) reload();
+    },
+  );
   const state = () =>
     items().length || reading() === "stopped"
       ? "ready"
@@ -297,6 +328,9 @@ export function MediaFeed(props: {
           activities={props.activities?.(item()) ?? []}
           share={props.share(item())}
           onSong={() => props.onSong(item())}
+          onRevoke={
+            props.onRevoke ? () => props.onRevoke!(item()) : undefined
+          }
           moreBelowHeader={props.moreBelowHeader ?? false}
         />
       )}

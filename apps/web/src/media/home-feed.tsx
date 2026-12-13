@@ -4,6 +4,11 @@ import type { PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
+import {
+  createVideoModeration,
+  VideoRevokeDialog,
+  type VideoModerationSession,
+} from "./video-moderation.tsx";
 
 /** Home for a community that posts videos. */
 export function HomeFeed(props: {
@@ -14,13 +19,23 @@ export function HomeFeed(props: {
   startAt?: string;
   onVideo?: (id: string) => void;
   moreBelowHeader?: boolean;
+  moderation?: VideoModerationSession | null;
+  onRevoked?: (id: string) => void;
+  refreshKey?: number;
   transport?: typeof fetch;
 }) {
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
   const client = mediaClient(() => "", transport);
   const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  const [localRefresh, setLocalRefresh] = createSignal(0);
   const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const moderation = createVideoModeration({
+    session: () => props.moderation,
+    transport,
+    onRevoked: (id) => props.onRevoked?.(id),
+    onRefresh: () => setLocalRefresh((v) => v + 1),
+  });
   let live = true;
   let taps = 0;
   let reading: Promise<SongIdentity | null> | undefined;
@@ -47,34 +62,49 @@ export function HomeFeed(props: {
   }
 
   return (
-    <MediaFeed
-      client={client}
-      startAt={props.startAt}
-      onVideo={props.onVideo}
-      activities={(item) => {
-        const postId = posts().get(item.songKey);
-        return postId ? props.activities(postId) : [];
-      }}
-      onSong={(item) => void openSong(item)}
-      share={(item) => {
-        const postId = posts().get(item.songKey);
-        return postId
-          ? {
-              label: "Share song",
-              open: () =>
-                void shareCommunityLink(
-                  `${location.origin}/#song-${postId}`,
-                  item.title,
-                ),
-            }
-          : {
-              label: "Share community",
-              open: () =>
-                void shareCommunityLink(`${location.origin}/`, document.title),
-            };
-      }}
-      onBrowse={() => props.navigate("/#/community")}
-      moreBelowHeader={props.moreBelowHeader}
-    />
+    <>
+      <MediaFeed
+        client={client}
+        startAt={props.startAt}
+        onVideo={props.onVideo}
+        activities={(item) => {
+          const postId = posts().get(item.songKey);
+          return postId ? props.activities(postId) : [];
+        }}
+        onSong={(item) => void openSong(item)}
+        onRevoke={
+          moderation.allowed()
+            ? (item) => moderation.requestRevoke(item)
+            : undefined
+        }
+        share={(item) => {
+          const postId = posts().get(item.songKey);
+          return postId
+            ? {
+                label: "Share song",
+                open: () =>
+                  void shareCommunityLink(
+                    `${location.origin}/#song-${postId}`,
+                    item.title,
+                  ),
+              }
+            : {
+                label: "Share community",
+                open: () =>
+                  void shareCommunityLink(`${location.origin}/`, document.title),
+              };
+        }}
+        onBrowse={() => props.navigate("/#/community")}
+        moreBelowHeader={props.moreBelowHeader}
+        refreshKey={(props.refreshKey ?? 0) + localRefresh()}
+      />
+      <VideoRevokeDialog
+        target={moderation.target()}
+        pending={moderation.pending()}
+        error={moderation.error()}
+        onCancel={moderation.cancel}
+        onConfirm={() => void moderation.confirm()}
+      />
+    </>
   );
 }

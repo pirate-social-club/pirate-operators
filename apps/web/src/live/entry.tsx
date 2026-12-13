@@ -1735,15 +1735,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
     profileIntegration.ownerAccountId(),
   ));
+  const videoModeration = createMemo(() => {
+    const current = session();
+    const communityId = boot()?.communityId;
+    return current && communityId
+      ? {
+          communityId,
+          mossAddress: current.mossAddress,
+          csrf: current.csrf,
+          authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+        }
+      : null;
+  });
+  const onVideoRemoved = (id: string) => {
+    if (lastVideo === id) lastVideo = undefined;
+    setVideoFeedVersion((value) => value + 1);
+  };
   const ownerVideos = () => (
     <OwnerVideos
       authorityKey={`${boot()?.communityId}:${profileIntegration.authorityKey()}`}
       accountId={profileIntegration.ownerAccountId() ?? ""}
       csrf={() => session()?.csrf ?? ""}
-      onWithdrawn={(id) => {
-        if (lastVideo === id) lastVideo = undefined;
-        setVideoFeedVersion((value) => value + 1);
-      }}
+      onWithdrawn={onVideoRemoved}
     />
   );
   const settingsServices = {
@@ -1799,6 +1812,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             startAt={lastVideo}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
+            moderation={videoModeration()}
+            onRevoked={onVideoRemoved}
+            refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
       )}
@@ -2105,6 +2121,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         >
                           <LazyPublicVideoFeedSection
                             refreshKey={videoFeedVersion()}
+                            moderation={videoModeration()}
+                            onRevoked={onVideoRemoved}
                           />
                         </DeferredFeatureBoundary>
                       ),
