@@ -1,3 +1,4 @@
+import type { RenewalConsentView } from "./web2-renewal-consent.ts";
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import {
   hostedOriginSetup,
@@ -188,6 +189,8 @@ export interface Web2WizardView {
  * actions carry their typed outcome alongside the composed snapshot, so the
  * browser never casts. */
 export type Web2ActionView = Web2WizardView & {
+  renewalConsent?: RenewalConsentView;
+  renewalRetry?: { retryDigest: Hex };
   outcome?: Web2StorageOutcome | Web2SpeechOutcome | Web2TelegramOutcome;
 };
 export interface Web2SetupInputs {
@@ -450,8 +453,11 @@ export async function createWeb2Setup(
       unsignedCommitment(),
     );
   }
-  const canReselect = () => Boolean(input.installation?.checkReselection) &&
-    !publishing.snapshot()?.pending && canReselectInstallation(journal);
+  function canReselect() {
+    if (!input.installation?.checkReselection || !canReselectInstallation(journal)) return false;
+    const view = publishing.snapshot();
+    return !view?.pending && (!view?.renewal || view.renewal.state === "review");
+  }
   const hasRegistration = () => registrationOf(journal) !== undefined;
   /** Every attempt that could send the first registration stores pending
    * "redeem" before it reaches the service: install's inline redeem, redeem,
@@ -602,6 +608,7 @@ export async function createWeb2Setup(
     insist(canReselect() && input.installation?.checkReselection, "web2_reselection_unavailable", 409);
     busy = true;
     try {
+      await publishing.assertReselectionAvailable();
       const next = await reselectRegisteredPlan(store, input.installation.checkReselection.bind(input.installation), body);
       // A sync failure can follow a successful rename. Reopen the durable journal
       // before admitting any further writes in that case.
@@ -660,6 +667,7 @@ export async function createWeb2Setup(
         action === "installation-status" ||
         action === "installation-observe",
       "web2_installation_status_required", 409);
+    let renewalReply: RenewalConsentView | Web2ActionView["renewalRetry"];
     let uncertainInstall = false;
     let observeOnly = false;
     // An ambiguous registration is settled only by a status read that finds
@@ -1077,9 +1085,10 @@ export async function createWeb2Setup(
           "safe_registration_required",
           409,
         );
-        if (action !== "publishing-reconcile") await requireVerifiedSpeech();
+        if (action !== "publishing-reconcile" && action !== "publishing-renewal-reconcile")
+          await requireVerifiedSpeech();
         const draft = enrollmentDraft();
-        await publishing.act(action, body, draft);
+        renewalReply = await publishing.act(action, body, draft);
       } else if (action.startsWith("activation-")) {
         insist(
           journal.request &&
@@ -1294,7 +1303,15 @@ export async function createWeb2Setup(
     } finally {
       busy = false;
     }
-    return snapshot();
+    const view: Web2ActionView = snapshot();
+    if (renewalReply) {
+      const grant = view.publishing!.renewal!.selection.grant;
+      const now = clock();
+      insist(now >= grant.validFrom && now < grant.expiresAt, "owner_grant_outside_window", 403);
+      if ("retryDigest" in renewalReply) view.renewalRetry = renewalReply;
+      else view.renewalConsent = renewalReply;
+    }
+    return view;
   }
   // Storage actions never touch the enrollment journal: the vault carries
   // its own immutable generations, so no revision fencing or journal mutation

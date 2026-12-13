@@ -419,7 +419,13 @@ export async function createProductionWeb2BootstrapInputs(
         if (error instanceof CommunityError) throw error;
         throw new CommunityError("web2_private_practice_activation_changed", 409);
       }
-      return web2PrivatePracticeRevisionBinding(verified.privatePractice);
+      return {
+        ...web2PrivatePracticeRevisionBinding(verified.privatePractice),
+        activation: {
+          digest: canonicalDigest(verified),
+          configurationSha256: verified.configurationSha256,
+        },
+      };
     };
     const draftIdentity = (draft: LinuxWeb2Draft) => ({
       ...draft, enrollment: { ...draft.enrollment, operations: [] },

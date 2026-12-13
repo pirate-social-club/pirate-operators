@@ -24,6 +24,12 @@ export type Web2Action =
   | "publishing-authorize"
   | "publishing-attach"
   | "publishing-reconcile"
+  | "publishing-renewal-review"
+  | "publishing-renewal-prepare"
+  | "publishing-renewal-request"
+  | "publishing-renewal-authorize"
+  | "publishing-renewal-attach"
+  | "publishing-renewal-reconcile"
   | "activation-prepare"
   | "activation-confirm"
   | "activation-reconcile"
@@ -57,6 +63,12 @@ const actions: readonly string[] = [
   "publishing-authorize",
   "publishing-attach",
   "publishing-reconcile",
+  "publishing-renewal-review",
+  "publishing-renewal-prepare",
+  "publishing-renewal-request",
+  "publishing-renewal-authorize",
+  "publishing-renewal-attach",
+  "publishing-renewal-reconcile",
   "activation-prepare",
   "activation-confirm",
   "activation-reconcile",

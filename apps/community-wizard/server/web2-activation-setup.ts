@@ -215,6 +215,122 @@ async function createWeb2ActivationJournal(directory: string) {
   };
 }
 
+// Reconstruct the exact two-call approval from the original plan and the
+// configured targets. Local recovery never submits or pins a transaction.
+export async function web2ActivationProposal(
+  draft: LinuxWeb2Draft,
+  targets: {learningRecords:Address;danceVerdicts:Address;communityId:Hex;directoryAddress:Address},
+  validFromSeconds:number,
+) {
+  const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+  const rev2Config = validateWeb2Configuration(
+    {
+      ...structuredClone(draft.configuration),
+      configurationRevision: 2,
+      learningRecords: targets.learningRecords,
+    },
+    profile,
+  );
+  const rev2Bytes = new TextEncoder().encode(canonical(rev2Config));
+  const rev2Sha256 = hashJson(rev2Config);
+  const pin = await preparePin(rev2Bytes, "application/json");
+  insist(
+    Number.isSafeInteger(validFromSeconds) && validFromSeconds > 0,
+    "web2_activation_timestamp_invalid",
+    503,
+  );
+  const expiresAtSeconds = validFromSeconds + TEN_YEAR_OWNER_WINDOW_SECONDS;
+  insist(
+    Number.isSafeInteger(expiresAtSeconds) &&
+      expiresAtSeconds <= MAX_OWNER_CONTEXT_EXPIRES_AT_SECONDS,
+    "web2_activation_window_invalid",
+    503,
+  );
+  const call0Data = encodeFunctionData({
+    abi: directoryV3Abi,
+    functionName: "configureHostedCommunity",
+    args: [
+      targets.communityId,
+      1n,
+      {
+        controller: rev2Config.controller,
+        publisher: rev2Config.publisher,
+        operatorPayments: rev2Config.operatorPayments,
+        learningRecords: rev2Config.learningRecords,
+        sha256Digest: rev2Sha256,
+        uri: pin.uri,
+      },
+      hashText(rev2Config.app.origin),
+    ],
+  }).toLowerCase() as Hex;
+  const commandId = hashJson({
+    schema: "pirate.web2-dance-configure-owner/1",
+    communityId: targets.communityId,
+    configurationRevision: 2,
+    learningRecords: targets.learningRecords,
+    validFromSeconds,
+    expiresAtSeconds,
+  });
+  const cmd = danceCommand(
+    {
+      chainId: 6343n,
+      verifier: targets.danceVerdicts,
+      communityId: targets.communityId,
+    },
+    "configureOwner",
+    rev2Config.controller,
+    commandId,
+    {
+      expectedOwnerEpoch: 0n,
+      expectedConfigurationRevision: 2n,
+      expectedController: rev2Config.controller,
+      expectedPublisher: rev2Config.publisher,
+      expectedLearningRecords: targets.learningRecords,
+      ownerWallet: rev2Config.controller,
+      validFromSeconds: BigInt(validFromSeconds),
+      expiresAtSeconds: BigInt(expiresAtSeconds),
+    },
+  );
+  const batch = checkedCommunityActivationBatch(
+    {
+      schema: "pirate.web2-community-activation-batch/1",
+      chainId: 6343,
+      communityId: targets.communityId,
+      calls: [
+        { address: targets.directoryAddress, data: call0Data, value: "0" },
+        {
+          address: targets.danceVerdicts,
+          data: cmd.data.toLowerCase() as Hex,
+          value: "0",
+        },
+      ],
+    },
+    rev2Config.controller,
+  );
+  const requestDigest = hashJson(batch);
+  const sidecar: Web2ActivationSidecar = {
+    schema: "pirate.web2-activation-sidecar/1",
+    communityId: targets.communityId,
+    configurationRevision: 2,
+    configurationUri: pin.uri,
+    configurationSha256: rev2Sha256,
+    learningRecords: targets.learningRecords,
+    danceVerdicts: targets.danceVerdicts,
+    validFromSeconds,
+    expiresAtSeconds,
+    commandId,
+    commandHash: cmd.hash.toLowerCase() as Hex,
+    batch,
+    requestDigest,
+    transactionHash: null,
+    confirmedOnChain: false,
+    activationPending: false,
+    live: false,
+    restartElapsedMs: null,
+  };
+  return { sidecar, rev2Bytes };
+}
+
 export async function createWeb2ActivationSetup(
   directory: string,
   input: {
@@ -536,122 +652,20 @@ export async function createWeb2ActivationSetup(
         "web2_activation_contracts_not_deployed",
         409,
       );
-      const rev2Config = validateWeb2Configuration(
-        {
-          ...structuredClone(draft.configuration),
-          configurationRevision: 2,
-          learningRecords: targets.learningRecords,
-        },
-        profile,
+      const { sidecar, rev2Bytes } = await web2ActivationProposal(
+        draft, targets, Number(safeBlock.timestamp),
       );
-      const rev2Bytes = new TextEncoder().encode(canonical(rev2Config));
-      const rev2Sha256 = hashJson(rev2Config);
-      const pin = await preparePin(rev2Bytes, "application/json");
       await input.pinConfiguration({
         operationId: hashJson({
           schema: "pirate.web2-activation-rev2-pin/1",
           communityId: targets.communityId,
-          sha256: rev2Sha256,
+          sha256: sidecar.configurationSha256,
         }),
-        uri: pin.uri,
+        uri: sidecar.configurationUri,
         bytes: rev2Bytes,
-        sha256: rev2Sha256,
+        sha256: sidecar.configurationSha256,
       });
-      const validFromSeconds = Number(safeBlock.timestamp);
-      insist(
-        Number.isSafeInteger(validFromSeconds) && validFromSeconds > 0,
-        "web2_activation_timestamp_invalid",
-        503,
-      );
-      const expiresAtSeconds = validFromSeconds + TEN_YEAR_OWNER_WINDOW_SECONDS;
-      insist(
-        Number.isSafeInteger(expiresAtSeconds) &&
-          expiresAtSeconds <= MAX_OWNER_CONTEXT_EXPIRES_AT_SECONDS,
-        "web2_activation_window_invalid",
-        503,
-      );
-      const call0Data = encodeFunctionData({
-        abi: directoryV3Abi,
-        functionName: "configureHostedCommunity",
-        args: [
-          targets.communityId,
-          1n,
-          {
-            controller: rev2Config.controller,
-            publisher: rev2Config.publisher,
-            operatorPayments: rev2Config.operatorPayments,
-            learningRecords: rev2Config.learningRecords,
-            sha256Digest: rev2Sha256,
-            uri: pin.uri,
-          },
-          hashText(rev2Config.app.origin),
-        ],
-      }).toLowerCase() as Hex;
-      const commandId = hashJson({
-        schema: "pirate.web2-dance-configure-owner/1",
-        communityId: targets.communityId,
-        configurationRevision: 2,
-        learningRecords: targets.learningRecords,
-        validFromSeconds,
-        expiresAtSeconds,
-      });
-      const cmd = danceCommand(
-        {
-          chainId: 6343n,
-          verifier: targets.danceVerdicts,
-          communityId: targets.communityId,
-        },
-        "configureOwner",
-        rev2Config.controller,
-        commandId,
-        {
-          expectedOwnerEpoch: 0n,
-          expectedConfigurationRevision: 2n,
-          expectedController: rev2Config.controller,
-          expectedPublisher: rev2Config.publisher,
-          expectedLearningRecords: targets.learningRecords,
-          ownerWallet: rev2Config.controller,
-          validFromSeconds: BigInt(validFromSeconds),
-          expiresAtSeconds: BigInt(expiresAtSeconds),
-        },
-      );
-      const batch = checkedCommunityActivationBatch(
-        {
-          schema: "pirate.web2-community-activation-batch/1",
-          chainId: 6343,
-          communityId: targets.communityId,
-          calls: [
-            { address: targets.directoryAddress, data: call0Data, value: "0" },
-            {
-              address: targets.danceVerdicts,
-              data: cmd.data.toLowerCase() as Hex,
-              value: "0",
-            },
-          ],
-        },
-        rev2Config.controller,
-      );
-      const requestDigest = hashJson(batch);
-      await journal.save({
-        schema: "pirate.web2-activation-sidecar/1",
-        communityId: targets.communityId,
-        configurationRevision: 2,
-        configurationUri: pin.uri,
-        configurationSha256: rev2Sha256,
-        learningRecords: targets.learningRecords,
-        danceVerdicts: targets.danceVerdicts,
-        validFromSeconds,
-        expiresAtSeconds,
-        commandId,
-        commandHash: cmd.hash.toLowerCase() as Hex,
-        batch,
-        requestDigest,
-        transactionHash: null,
-        confirmedOnChain: false,
-        activationPending: false,
-        live: false,
-        restartElapsedMs: null,
-      });
+      await journal.save(sidecar);
       return;
     }
 
