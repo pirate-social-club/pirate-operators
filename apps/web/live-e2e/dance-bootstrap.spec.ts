@@ -19,6 +19,8 @@ const danceCapabilityV2 = {
 };
 
 const songUrl = `${origin}/#song-${catalogPostId}`;
+const secondPostId = "0x" + "7".repeat(64);
+const secondSongUrl = `${origin}/#song-${secondPostId}`;
 
 test("hides Dance bootstrap action for signed-out visitors, non-controllers, and disabled Dance policy", async ({
   page,
@@ -275,4 +277,128 @@ test("mobile viewport keeps Dance bootstrap button usable with adequate touch ta
   await expect(
     page.getByRole("link", { name: "Dance", exact: true }),
   ).toBeVisible();
+});
+
+test("blocks silent ignored clicks on a second song while another song is enabling without showing false progress", async ({
+  page,
+}) => {
+  let danceReady = false;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstInFlight = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondInFlight = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  const calls: Array<{
+    postId: string;
+    csrfToken: string | undefined;
+    body: string | null;
+    method: string;
+  }> = [];
+
+  await serveCommunity(page, true, false, true, "strict-origin", {
+    songs: true,
+    initialOwnerSong: true,
+    membership: false,
+    danceBootstrap: true,
+    getDanceCapability: () => (danceReady ? danceCapabilityV2 : undefined),
+    onDanceSongBootstrap: async (input) => {
+      calls.push(input);
+      if (input.postId === catalogPostId) await firstInFlight;
+      if (input.postId === secondPostId) await secondInFlight;
+      danceReady = true;
+      return {
+        status: 200,
+        body: {
+          version: "pirate.dance-song-selection/1",
+          communityId,
+          accountId: "fixture-controller-account",
+          postId: input.postId,
+          songKey: "0x" + "9".repeat(64),
+          contextRevision: 2,
+          selectionRevision: 1,
+          selected: {},
+        },
+      };
+    },
+  });
+
+  await page.goto(songUrl);
+  await expect(
+    page.getByRole("heading", { name: "Published fixture song", level: 1 }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Enable Dance" }).click();
+
+  const firstBusy = page.getByRole("button", { name: "Enabling Dance…" });
+  await expect(firstBusy).toBeVisible();
+  await expect(firstBusy).toBeDisabled();
+  await expect(firstBusy).toHaveAttribute("aria-busy", "true");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.postId).toBe(catalogPostId);
+
+  // Rapidly navigate to a second song while the first POST is still in flight.
+  await page.goto(secondSongUrl);
+  await expect(
+    page.getByRole("heading", { name: "Earlier owner song", level: 1 }),
+  ).toBeVisible();
+
+  // Second song button must be disabled to prevent silent ignored clicks,
+  // while keeping its idle label and no aria-busy so it never shows false progress.
+  const secondButton = page.getByRole("button", { name: "Enable Dance" });
+  await expect(secondButton).toBeVisible();
+  await expect(secondButton).toBeDisabled();
+  await expect(secondButton).not.toHaveAttribute("aria-busy", "true");
+  await expect(
+    page.getByRole("button", { name: "Enabling Dance…" }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("status")).toContainText(/another song/i);
+  expect(calls).toHaveLength(1);
+
+  // Navigating back to the first song while still in flight preserves its true progress state.
+  await page.goto(songUrl);
+  await expect(
+    page.getByRole("heading", { name: "Published fixture song", level: 1 }),
+  ).toBeVisible();
+  await expect(firstBusy).toBeVisible();
+  await expect(firstBusy).toBeDisabled();
+  await expect(firstBusy).toHaveAttribute("aria-busy", "true");
+  await expect(page.getByRole("status")).toHaveCount(0);
+
+  // Return to the second song and finish the first request.
+  await page.goto(secondSongUrl);
+  await expect(
+    page.getByRole("heading", { name: "Earlier owner song", level: 1 }),
+  ).toBeVisible();
+  await expect(secondButton).toBeDisabled();
+
+  releaseFirst();
+
+  // Once the first request finishes, the second song unlocks without claiming it was enabled.
+  await expect(secondButton).toBeEnabled();
+  await expect(page.getByRole("status")).toHaveCount(0);
+  await expect(
+    page.getByRole("link", { name: "Dance", exact: true }),
+  ).toBeVisible();
+
+  // Controller can now enable Dance for the second song directly.
+  await secondButton.click();
+  const secondBusy = page.getByRole("button", { name: "Enabling Dance…" });
+  await expect(secondBusy).toBeVisible();
+  await expect(secondBusy).toBeDisabled();
+  await expect(secondBusy).toHaveAttribute("aria-busy", "true");
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual({
+    postId: secondPostId,
+    csrfToken: "fixture-csrf",
+    body: "{}",
+    method: "POST",
+  });
+
+  releaseSecond();
+  await expect(secondButton).toBeEnabled();
+  await expect(page.getByRole("status")).toContainText(
+    "Dance is enabled for this song.",
+  );
 });

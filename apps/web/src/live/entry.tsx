@@ -448,6 +448,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     boot() && !settling() && session()?.danceBootstrap === true
       ? {
           pending: (postId: string) => danceBootstrapPending() === postId,
+          busy: () => danceBootstrapPending() !== null,
           status: (postId: string) => {
             const current = danceBootstrapStatus();
             return current && current.postId === postId

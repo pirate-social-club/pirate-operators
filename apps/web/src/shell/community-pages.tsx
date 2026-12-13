@@ -379,6 +379,8 @@ export function CommunityPages(props: CommunityPagesProps) {
                 {(bootstrap) => {
                   const songId = () => cardPost()!.id;
                   const isPending = () => bootstrap().pending(songId());
+                  const isBusyElsewhere = () =>
+                    !isPending() && bootstrap().busy();
                   const feedback = () => bootstrap().status(songId());
                   return (
                     <section
@@ -389,13 +391,23 @@ export function CommunityPages(props: CommunityPagesProps) {
                         type="button"
                         variant="secondary"
                         class="min-h-11 w-full sm:w-auto"
-                        disabled={isPending()}
+                        disabled={isPending() || isBusyElsewhere()}
                         aria-busy={isPending() ? "true" : undefined}
                         onClick={() => bootstrap().enable(songId())}
                       >
                         {isPending() ? "Enabling Dance…" : "Enable Dance"}
                       </Button>
-                      <Show when={feedback()}>
+                      <Show when={isBusyElsewhere()}>
+                        <p
+                          role="status"
+                          aria-live="polite"
+                          class="text-sm text-muted-foreground"
+                        >
+                          Another song is currently enabling Dance. Wait for it
+                          to finish before enabling this song.
+                        </p>
+                      </Show>
+                      <Show when={!isBusyElsewhere() && feedback()}>
                         {(item) => (
                           <p
                             role={item().kind === "error" ? "alert" : "status"}

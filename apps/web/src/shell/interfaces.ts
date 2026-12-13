@@ -15,6 +15,7 @@ export interface ShellDanceNavigation {
 }
 export interface ShellDanceSongBootstrap {
   pending(postId: string): boolean;
+  busy(): boolean;
   status(
     postId: string,
   ): { readonly kind: "ready" | "error"; readonly message: string } | null;
