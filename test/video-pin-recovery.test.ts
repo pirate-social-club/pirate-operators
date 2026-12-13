@@ -107,6 +107,9 @@ async function setup(t: TestContext, content = bytes) {
   const grant = windowGrant(now - 60, now + 60);
   const provider = {
     retained: false,
+    corrupt: false,
+    reads: 0,
+    lookups: 0,
     adds: 0,
     removals: 0,
     offline: false,
@@ -124,6 +127,11 @@ async function setup(t: TestContext, content = bytes) {
       return Response.json({ Hash: cid });
     }
     if (url.pathname === "/api/v0/pin/ls") {
+      if (url.searchParams.has("arg")) {
+        provider.lookups++;
+        if (req.headers.get("authorization") !== "Bearer offline-fixture")
+          return new Response(null, { status: 403 });
+      }
       if (provider.offline) return new Response(null, { status: 503 });
       if (url.searchParams.has("arg") && provider.list) return provider.list();
       return Response.json({
@@ -139,11 +147,12 @@ async function setup(t: TestContext, content = bytes) {
       return Response.json({ Pins: [cid] });
     }
     assert.equal(url.pathname, "/ipfs/" + cid);
-    return new Response(content);
+    provider.reads++;
+    return new Response(provider.corrupt ? new Uint8Array(content.length) : content);
   };
   const { lease, channel } = host;
   const vault = await openCommunityMediaVault({
-    stateRoot: join(host.root, "vault"),
+    stateRoot: join(host.root, "pins"),
     lease,
     channel,
     keyRef: "community-media",
@@ -204,6 +213,7 @@ async function setup(t: TestContext, content = bytes) {
         ?.state;
     },
     journalPath,
+    lease, channel, send, vault,
     reservations(budgets = false) {
       const db = new DatabaseSync(journalPath, { readOnly: true });
       try {
@@ -529,8 +539,8 @@ test("expiry during the final authority check prevents dispatch", async (t) => {
   assert.equal(await f.state(), "prepared");
 });
 
-test("the service checks closing configuration even for a signed no-cost removal", async (t) => {
-  const { pins, grant, provider } = await setup(t);
+async function mountedRelease(f: Awaited<ReturnType<typeof setup>>, stable = false) {
+  const { grant, provider } = f;
   const {
     communityId,
     controller,
@@ -606,15 +616,15 @@ test("the service checks closing configuration even for a signed no-cost removal
   };
   const service = communityReleaseService({
     installationId,
-    pins,
+    get pins() { return f.pins; },
     deployment: deployment as never,
     currentAttachment: async () => ({ ...body, digest: hashJson(body) }),
     currentConfiguration: async () => {
       revision++;
-      return { ...config, configurationRevision: purchase && !provider.adds ? 1 : revision };
+      return { ...config, configurationRevision: stable || (purchase && !provider.adds) ? 1 : revision };
     },
     managedGrant: { reconcile: async () => {
-      assert(purchase);
+      assert(stable || purchase);
       return {
         selectionDigest: body.selection.selectionDigest,
         grantDigest: grant.sha256,
@@ -626,6 +636,16 @@ test("the service checks closing configuration even for a signed no-cost removal
       ownerVerification: { client, now: () => Math.floor(Date.now() / 1000), maxSafeBlockAgeSeconds: 180n },
     } as never },
   });
+  return {
+    service, deployment, attachment: { ...body, digest: hashJson(body) },
+    setPurchase(value: boolean) { purchase = value; revision = 0; },
+  };
+}
+
+test("the service checks closing configuration even for a signed no-cost removal", async (t) => {
+  const f = await setup(t);
+  const { pins, grant, provider } = f;
+  const { service, setPurchase } = await mountedRelease(f);
   const response = await service(await request(post, true));
   assert.deepEqual(await response.json(), {
     error: "community_authority_changed",
@@ -638,13 +658,11 @@ test("the service checks closing configuration even for a signed no-cost removal
 
   // Opening and both purchase checks see one configuration. A later change
   // must not mask a paid result. A no-cost replay still checks on return.
-  purchase = true;
-  revision = 0;
+  setPurchase(true);
   const paid = await service(await request(second));
   assert.equal(paid.status, 200, JSON.stringify(await paid.json()));
   assert.equal(provider.adds, 1);
-  purchase = false;
-  revision = 0;
+  setPurchase(false);
   const replay = await service(await request(second));
   assert.equal(replay.status, 403);
   assert.deepEqual(await replay.json(), { error: "community_authority_changed" });
@@ -845,4 +863,146 @@ test("offline pin status reads a pre-video Song journal without migrating it", a
   const before = await readFile(f.journalPath);
   assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1 });
   assert.deepEqual(await readFile(f.journalPath), before);
+});
+
+test("operator reconciles one mounted 202 across restart without another buy", async t => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+  const f = await setup(t);
+  const { service, attachment, deployment } = await mountedRelease(f, true);
+  const root = dirname(dirname(f.journalPath));
+  const key = join(root, "readback");
+  const dispatch = async () => {
+    const socket = await listenCommunityRelease(key, config.app.origin, service);
+    try {
+      return await socketFetch(communityPinSocket(key), await request(post));
+    } finally {
+      await socket.close();
+    }
+  };
+  const status = await statusReader(f);
+  f.provider.loseAdd = true;
+  assert.equal((await dispatch()).status, 202);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.retained, true);
+  await f.pins.close();
+  assert.deepEqual(await status(), { ...emptyJournal, uncertain: 1, reservedHolds: 3 });
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  const pending = f.reservations();
+  const rotated = await f.vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "next-offline-fixture",
+    baseGeneration: 1,
+  });
+  assert.equal(rotated.state, "saved");
+  t.mock.timers.enable({ apis: ["Date"], now: f.grant.expiresAt * 1000 });
+  assert.deepEqual(await check(second), { state: "absent" });
+  f.provider.retained = false;
+  assert.deepEqual(await check(), { state: "pending" });
+  assert.equal(f.provider.reads, 0);
+  f.provider.retained = true;
+  f.provider.list = () => Response.json({ Keys: { [cid]: { Type: "recursive" } } }, {status: 202});
+  assert.deepEqual(await check(), { state: "pending" });
+  f.provider.list = undefined;
+  f.provider.corrupt = true;
+  assert.deepEqual(await check(), { state: "pending" });
+  assert.deepEqual(f.reservations(), pending);
+  f.provider.corrupt = false;
+  const reads = f.provider.reads;
+  assert.deepEqual(await check(), { state: "confirmed" });
+  assert.equal(f.provider.reads, reads + 1);
+  assert.deepEqual(await status(), { ...emptyJournal, confirmed: 1 });
+  const settled = f.reservations();
+  assert.equal(settled.length, 3);
+  assert.deepEqual(settled.map(r => r.actual), ["1", "1", String(bytes.length)]);
+  const lookups = f.provider.lookups;
+  assert.deepEqual(await check(), { state: "already_confirmed" });
+  assert.equal(f.provider.lookups, lookups);
+  await f.restart();
+  assert.equal((await dispatch()).status, 200);
+  assert.deepEqual(f.reservations(), settled);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
+  t.diagnostic("Mounted 202, three holds, confirmed after readback, mounted 200 after restart, one add and zero removals.");
+});
+
+test("operator leaves prepared, shared and withdrawing purchases alone", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const root = dirname(dirname(f.journalPath));
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.offline = true;
+  await assert.rejects(f.run(), /community_storage_access_unconfirmed/);
+  await f.pins.close();
+  assert.deepEqual(await check(), { state: "prepared" });
+  f.provider.offline = false;
+  await f.restart();
+  await f.run(second);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const holds = f.reservations();
+  assert.deepEqual(await check(), { state: "shared_root" });
+  await f.restart();
+  f.provider.retained = false;
+  await f.run(second, true);
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await f.pins.close();
+  f.provider.retained = true;
+  assert.deepEqual(await check(), { state: "withdrawn" });
+  assert.deepEqual(f.reservations(), holds);
+  assert.equal(f.provider.adds, 2);
+  assert.equal(f.provider.removals, 0);
+});
+
+test("operator refuses a changed hold before contacting the provider", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const root = dirname(dirname(f.journalPath));
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("UPDATE spending_reservations SET amount='1' WHERE asset='pin_bytes'");
+  } finally { db.close(); }
+  const holds = f.reservations();
+  const lookups = f.provider.lookups;
+  await assert.rejects(check(), /pin_hold_changed/);
+  assert.equal(f.provider.lookups, lookups);
+  assert.deepEqual(f.reservations(), holds);
+  assert.equal(f.provider.reads, 0);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("operator completes only outstanding settlements after an interrupted confirmation", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const root = dirname(dirname(f.journalPath));
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const change = (sql: string) => {
+    const db = new DatabaseSync(f.journalPath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  change(`UPDATE funded_pins SET state='running';
+    CREATE TRIGGER interrupt BEFORE UPDATE ON spending_reservations
+    WHEN OLD.asset='pin_bytes' BEGIN SELECT RAISE(ABORT,'fixture_interruption'); END;`);
+  await assert.rejects(check(), /fixture_interruption/);
+  assert.deepEqual(f.reservations().map(r => r.actual), ["1", "1", null]);
+  change("DROP TRIGGER interrupt");
+  assert.deepEqual(await check(), { state: "confirmed" });
+  const expected = ["1", "1", String(bytes.length)];
+  assert.deepEqual(f.reservations().map(r => r.actual), expected);
+  assert.deepEqual(f.reservations(true).map(r => r.spent), expected);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
 });
