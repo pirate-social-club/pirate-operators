@@ -16,7 +16,15 @@ import type { activatedHost } from "./web2-renewal-observation.ts";
 
 // Disposable issuer, with exactly the original plan's activation admission.
 export async function signRenewal(
-  installed: Awaited<ReturnType<typeof activatedHost>>,
+  installed: Pick<
+    Awaited<ReturnType<typeof activatedHost>>,
+    "dir" | "root" | "f"
+  > & {
+    inputs: Pick<
+      Awaited<ReturnType<typeof activatedHost>>["inputs"],
+      "trust" | "lease"
+    >;
+  },
   body: Web2PublishingActivation,
 ) {
   const { inputs, dir, root, f } = installed;

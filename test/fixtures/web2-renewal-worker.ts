@@ -139,6 +139,7 @@ export async function checkRenewedWorker(
         : activation.body.attachment.selection;
     let checks = 0;
     const worker = new Miniflare({
+      cf: false,
       name: "renewed-publication",
       modules: true,
       script:

@@ -746,7 +746,7 @@ async function releaseSafeTempRoot(preferred: string) {
 /** Full real createWeb2Installation harness (real chain authority, real signed
  * release + host admission, real createLocalController + Docker stub, real
  * startPublicIngress HTTPS reverse proxy + HTTPS upstream). */
-async function createInstallationHarness(
+export async function createInstallationHarness(
   t: TestContext,
   options: {
     approvalExpiresAt?: number;
@@ -935,7 +935,7 @@ async function createInstallationHarness(
   // Build minimal immutable FullRelease tree.
   const keys = generateKeyPairSync("ed25519");
   const privateKey = keys.privateKey.export({ format: "der", type: "pkcs8" });
-  const trust: TrustAnchor = {
+  const trust: TrustAnchor = offline?.joined ? offline.f.host.trust : {
     keyId: "web2-activation-test-key",
     spki: keys.publicKey
       .export({ format: "der", type: "spki" })
@@ -1076,12 +1076,11 @@ async function createInstallationHarness(
     sourceDigest: "0x" + canonicalDigest(sourceHashes),
     imageId,
   };
-  const release = signRecord(fullReleaseBody, trust, privateKey);
-  const applicationRelease = signRecord(
-    web2ApplicationReleaseBody(fullReleaseBody),
-    trust,
-    privateKey,
-  );
+  const issue = <T>(body: T) => offline?.joined
+    ? offline.f.host.sign(body)
+    : signRecord(body, trust, privateKey);
+  const release = issue(fullReleaseBody);
+  const applicationRelease = issue(web2ApplicationReleaseBody(fullReleaseBody));
 
   // Docker socket + fake docker executable.
   const socket = join(root, "docker.sock");
@@ -1180,7 +1179,7 @@ async function createInstallationHarness(
     };
     await writeFile(
       admissionFile,
-      canonical(signRecord(body, trust, privateKey)) + "\n",
+      canonical(issue(body)) + "\n",
       { mode: 0o600 },
     );
   };
@@ -1300,10 +1299,10 @@ async function createInstallationHarness(
         onNowRead?.();
         return currentNowMs;
       },
-      signProfile: async (body) => signRecord(body, trust, privateKey),
+      signProfile: async (body) => issue(body),
     };
     const service = offline
-      ? await offline.open(inputs, body => signRecord(body, trust, privateKey))
+      ? await offline.open(inputs, body => issue(body))
       : await createWeb2Installation(inputs);
     return { service, lease };
   };
@@ -1427,7 +1426,7 @@ async function createInstallationHarness(
           }
         : {}),
     });
-    const signed = signRecord(body, trust, privateKey);
+    const signed = issue(body);
     await writeFile(activationFile, canonical(signed) + "\n", { mode: 0o600 });
     return canonicalDigest(body);
   };
@@ -1441,6 +1440,7 @@ async function createInstallationHarness(
     docker,
     initialStartedAt,
     firstService,
+    prepared,
     firstLease: firstOpened.lease,
     openService,
     writeAdmission,
@@ -1481,7 +1481,7 @@ async function createInstallationHarness(
       );
       await writeFile(
         path,
-        canonical(signRecord(body, trust, privateKey)) + "\n",
+        canonical(issue(body)) + "\n",
         { mode: 0o600 },
       );
       return canonicalDigest(body);
@@ -2506,5 +2506,14 @@ test(
     assert.equal((await h.docker.readState()).startCount, after.startCount);
     await verifyInstalledPair(b);
     assert.equal(offline.providerCalls, 0);
+  },
+);
+
+test(
+  "joined renewal applies the promoted grant with the installer and recovers a lost stop reply",
+  { timeout: 180000 },
+  async (t) => {
+    const { joinedRenewal } = await import("./fixtures/web2-renewal-joined.ts");
+    await joinedRenewal(t, createInstallationHarness);
   },
 );

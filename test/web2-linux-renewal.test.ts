@@ -15,43 +15,8 @@ import {
 } from "../deploy/linux/web2-renewal-promotion.ts";
 import { reviewInstalledRenewal } from "../deploy/linux/web2-renewal-activation.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
-import { registerHooks } from "node:module";
+import { offlineService } from "./fixtures/web2-renewal-service.ts";
 import { canonical } from "../packages/community/common.ts";
-import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
-let duringRead: () => Promise<unknown> = async () => {};
-export async function readPinnedManagedCommunity(
-  r: ManagedPublishingRegistration,
-) {
-  await duringRead();
-  return (r.registrationOriginal.plan as { config: unknown }).config;
-}
-async function offlineService() {
-  const observer = new URL(
-    "../services/shared-recognition-configuration.ts",
-    import.meta.url,
-  ).href;
-  const service = new URL(
-    "../services/managed-publishing-admission.ts",
-    import.meta.url,
-  ).href;
-  // Only the admission service uses the synthetic canonical observer. The
-  // Linux installer must still import the ordinary recognition module.
-  const hook = registerHooks({
-    resolve(specifier, context, next) {
-      const result = next(specifier, context);
-      return context.parentURL === service && result.url === observer
-        ? { url: import.meta.url, shortCircuit: true }
-        : result;
-    },
-  });
-  try {
-    return (await import("../services/managed-publishing-admission.ts"))
-      .configuredPublishingAdmission;
-  } finally {
-    hook.deregister();
-  }
-}
-
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile, writeFile, rm, readdir, stat } from "node:fs/promises";

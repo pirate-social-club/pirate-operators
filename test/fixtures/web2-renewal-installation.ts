@@ -20,6 +20,8 @@ import {
   enrollmentDocument,
   enrollmentTypedData,
   parseEnrollment,
+  parsePolicyDocument,
+  policyHash,
 } from "../../packages/community/hosted-enrollment.ts";
 import { ownerAuthorizationTypedData } from "../../packages/community/owner-authorization-typed-data.ts";
 import {
@@ -32,10 +34,10 @@ import { web2Publisher } from "./web2-first-song-chain.ts";
 import { renewalFixture } from "./web2-publishing-renewal.ts";
 import { installFirstRegistration } from "./web2-renewal-installed.ts";
 
-export async function renewalInstallation() {
+export async function renewalInstallation(joined = false) {
   const postsCode = "0x6000";
   const f = await installFirstRegistration(
-    await renewalFixture(undefined, {
+    await renewalFixture(joined ? "fixture".repeat(6) : undefined, {
       publisher: web2Publisher.address.toLowerCase() as Hex,
       postsHash: keccak256(postsCode),
     }),
@@ -43,21 +45,31 @@ export async function renewalInstallation() {
   const { draft, controller, clock, directoryState, transactionHash, chain } =
     f;
   // Put the cut behind wall time too, even for a fast run.
-  clock.now -= 60;
+  if (!joined) clock.now -= 60;
   directoryState.safeTimestamp = directoryState.web2ObservedAt = BigInt(
     clock.now,
   );
   const cut = clock.now + 30;
-  const a = f.config("first", clock.now - 120, cut).registrations[0].body;
-  const b = f.config("second", cut, cut + 3600).registrations[0].body;
+  const A = f.config("first", clock.now - 120, cut);
+  const B = f.config("second", cut, cut + 3600);
+  const a = A.registrations[0].body;
+  const publisherPolicy = parsePolicyDocument(
+    f.installed(A).body.publisherPolicy,
+  );
+  const consumed = structuredClone(draft.enrollment.operations);
+  const b = B.registrations[0].body;
   const enrollment = parseEnrollment({
     schema: "pirate.hosted-enrollment/1",
     id: draft.enrollment.enrollmentId,
     inviteId: null,
     allowanceId: null,
-    expiresAt: clock.now + 15,
-    policyHash: hashText("fixture policy"),
-    noticeSha256: hashText("fixture notice"),
+    expiresAt: clock.now + (joined ? 10 : 15),
+    policyHash: joined
+      ? policyHash(publisherPolicy)
+      : hashText("fixture policy"),
+    noticeSha256: joined
+      ? publisherPolicy.noticeSha256
+      : hashText("fixture notice"),
     plan: a.registrationOriginal.plan,
   });
   draft.enrollment.operations = [];
@@ -141,6 +153,13 @@ export async function renewalInstallation() {
   };
   return {
     draft,
+    joined,
+    f,
+    A,
+    B,
+    consumed,
+    enrollment,
+    publisherPolicy,
     authority,
     initialMs,
     first,
@@ -188,6 +207,15 @@ export async function renewalInstallation() {
           issuedAt: initialMs - 60000,
           expiresAt: initialMs + 3600000,
           origin: draft.origin,
+          ...(joined
+            ? {
+                publisherCustody: {
+                  keyReference: a.custody.keyReference,
+                  generation: a.custody.generation,
+                  publisher: draft.configuration.publisher,
+                },
+              }
+            : {}),
           ...(inputs.privatePracticeTemplate
             ? {
                 preassignedCommunityKey: draft.configuration.communityKey,
