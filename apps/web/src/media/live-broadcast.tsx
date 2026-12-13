@@ -30,6 +30,7 @@ export interface LiveBroadcastPorts {
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
   readonly startCapture: (input: {
@@ -56,6 +57,8 @@ function requestId() {
  * phone uses the composer convention: the camera is the flat full-screen
  * surface and the controls float over it. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
+  // Both host mounts can supply a getter. One flow must keep one capture identity.
+  const ports = props.ports;
   const phone = createPhoneLayout();
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
@@ -73,12 +76,52 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [micOn, setMicOn] = createSignal(true);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
+  let stopPulses: (() => void) | undefined;
+  const monitor = (id: string, session: LiveCaptureSession, media: MediaStream) => {
+    let stopped = false, pending = false;
+    const heartbeat = ports.heartbeat;
+    const pulse = async () => {
+      if (stopped || pending || !heartbeat) return;
+      pending = true;
+      try {
+        await heartbeat(id, false);
+      } catch (error) {
+        // A transient connection failure gets another tick inside the resume window.
+        if (!stopped && error instanceof Error &&
+            ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(error.message)) {
+          stop();
+          media.getTracks().forEach(track => track.stop());
+          void session.cancel().catch(() => undefined);
+          setError("This camera is no longer broadcasting.");
+        }
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
+    const stop = () => {
+      stopped = true;
+      clearInterval(timer);
+      for (const track of media.getTracks()) track.removeEventListener("ended", reportFailure);
+    };
+    const reportFailure = () => {
+      if (stopped || disposed) return;
+      stop();
+      setError("The live upload stopped. End the live and try again.");
+      void heartbeat?.(id, true).catch(() => undefined);
+    };
+    stopPulses = stop;
+    for (const track of media.getTracks()) track.addEventListener("ended", reportFailure);
+    session.error.catch(reportFailure);
+    if (media.getTracks().some(track => track.readyState === "ended")) reportFailure();
+    else void pulse();
+  };
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
   void (async () => {
     try {
-      const opened = await props.ports.openPreview({ facingMode: facingMode() });
+      const opened = await ports.openPreview({ facingMode: facingMode() });
       if (disposed) {
         opened?.getTracks().forEach((track) => track.stop());
         return;
@@ -99,6 +142,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   onCleanup(() => {
     disposed = true;
+    stopPulses?.();
+    void capture()?.cancel().catch(() => undefined);
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
@@ -126,7 +171,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     try {
       stream()?.getTracks().forEach((track) => track.stop());
       setStream(null);
-      const opened = await props.ports.openPreview({ facingMode: next });
+      const opened = await ports.openPreview({ facingMode: next });
       if (!opened) throw new Error("No camera stream");
       setStream(opened);
       setFacingMode(next);
@@ -146,22 +191,25 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setBusy(true);
     setError("");
     try {
-      const current = setup() ?? await props.ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+      const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
       setSetup(current);
-      const started = await props.ports.goLive(current.id);
+      const started = await ports.goLive(current.id);
       let session: LiveCaptureSession;
       try {
-        session = await props.ports.startCapture({
+        session = await ports.startCapture({
           stream: currentStream,
-          upload: (path, body, metadata) => props.ports.uploadFile(started.broadcast.id, path, body, metadata),
+          upload: (path, body, metadata) => ports.uploadFile(started.broadcast.id, path, body, metadata),
         });
       } catch (captureError) {
-        await props.ports.endBroadcast(started.broadcast.id).catch(() => undefined);
+        await ports.endBroadcast(started.broadcast.id).catch(() => undefined);
         throw captureError;
       }
-      session.error.catch(() => {
-        if (!disposed) setError("The live upload stopped. End the live and try again.");
-      });
+      if (disposed) {
+        session.error.catch(() => undefined);
+        await session.cancel();
+        return;
+      }
+      monitor(started.broadcast.id, session, currentStream);
       setCapture(session);
       setBroadcast(started.broadcast);
       setSetup(started.setup);
@@ -184,7 +232,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         incomplete = true;
       });
       setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
-      const ended = await props.ports.endBroadcast(current.id);
+      stopPulses?.();
+      const ended = await ports.endBroadcast(current.id);
       stream()?.getTracks().forEach(track => track.stop());
       setStream(null);
       setBroadcast(ended);
@@ -278,8 +327,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   const copyPostLink = async (current: LiveBroadcastView) => {
     const href = new URL(postHref(current), location.origin).href;
-    const copiedValue = props.ports.copyAddress
-      ? await props.ports.copyAddress(href)
+    const copiedValue = ports.copyAddress
+      ? await ports.copyAddress(href)
       : await navigator.clipboard.writeText(href).then(() => true, () => false);
     setCopied(copiedValue);
     if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);

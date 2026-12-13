@@ -1317,6 +1317,13 @@ for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 844 });
     const liveStore = createLiveFixtureStore();
     await serve(page, true, false, true, "strict-origin", { membership: false, joined: false, liveStore });
+    const beats: string[] = [];
+    let capture: string | undefined;
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname.endsWith("/go-live")) capture = request.headers()["x-live-capture"];
+      if (url.pathname.endsWith("/heartbeat")) beats.push(request.headers()["x-live-capture"] ?? "");
+    });
     let ends = 0;
     page.on("request", request => {
       if (request.method() === "POST" && /^\/api\/live\/broadcast\/[^/]+\/end$/.test(new URL(request.url()).pathname)) ends++;
@@ -1363,11 +1370,17 @@ for (const width of [390, 1280]) {
     await expect(broadcasting).toBeVisible();
     const files = broadcast.files.size;
     await expect.poll(() => broadcast.files.size, { timeout: 15_000 }).toBeGreaterThan(files);
+    expect(capture).toBeTruthy();
+    await expect.poll(() => beats.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+    expect(beats.every(id => id === capture)).toBe(true);
     expect(broadcast.state).toBe("live");
     expect(ends).toBe(0);
     await close.click();
     await dialog.getByRole("button", { name: "End live", exact: true }).click();
     await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 20_000 });
+    const stoppedAt = beats.length;
+    await page.waitForTimeout(4_000);
+    expect(beats).toHaveLength(stoppedAt);
     expect(ends).toBe(1);
     expect(broadcast.state).toBe("ended");
     expect(broadcast.files.get("live.m3u8")?.toString()).toContain("#EXT-X-ENDLIST");

@@ -23,9 +23,13 @@ async function parse<T>(response: Response): Promise<T> {
 
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
+  const captureId = crypto.randomUUID();
   const call = async <T>(path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
-    if (init.method && !["GET", "HEAD"].includes(init.method)) headers.set("x-csrf-token", csrf());
+    if (init.method && !["GET", "HEAD"].includes(init.method)) {
+      headers.set("x-csrf-token", csrf());
+      if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
+    }
     return parse<T>(await transport(path, { ...init, headers, credentials: "same-origin" }));
   };
   return {
@@ -43,6 +47,14 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     },
     async goLive(id: string): Promise<LiveGoLiveResponse> {
       return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
+    },
+    async heartbeat(id: string, failed: boolean): Promise<void> {
+      await call(`/api/live/broadcast/${id}/heartbeat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ failed }),
+        signal: AbortSignal.timeout(4_000),
+      });
     },
     async readBroadcast(id: string): Promise<LiveBroadcastView> {
       const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);

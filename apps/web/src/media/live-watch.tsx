@@ -19,7 +19,7 @@ export function LiveWatchPage(props: {
 }) {
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
-  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired">("loading");
+  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   let video: HTMLVideoElement | undefined;
@@ -43,7 +43,7 @@ export function LiveWatchPage(props: {
       setState(
         current.state === "ended" && Date.now() >= current.replayUntilMs
           ? "expired"
-          : "ready",
+          : current.replayPending ? "preparing" : "ready",
       );
     } catch {
       if (initial && !disposed) setState("unavailable");
@@ -188,7 +188,9 @@ export function LiveWatchPage(props: {
         </div>
         <Show when={broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
-            <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
+            <Show when={!broadcast()?.interrupted} fallback={<span role="status">Live interrupted</span>}>
+              <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
+            </Show>
           </div>
         </Show>
       </header>
@@ -200,6 +202,10 @@ export function LiveWatchPage(props: {
               <Show when={state() === "loading"}>
                 <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
                 <Type as="p" variant="body">Loading live post</Type>
+              </Show>
+              <Show when={state() === "preparing"}>
+                <Type as="h2" variant="h2">Live ended</Type>
+                <Type as="p" variant="body">The replay is not ready yet.</Type>
               </Show>
               <Show when={state() === "expired"}>
                 <Type as="h2" variant="h2">Replay unavailable</Type>

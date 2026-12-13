@@ -55,6 +55,9 @@ export interface LiveBroadcastView {
   readonly postPath: string;
   readonly title: string;
   readonly state: LiveBroadcastState;
+  readonly interrupted?: boolean;
+  readonly endReason?: "grace_expired";
+  readonly replayPending?: boolean;
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
@@ -68,7 +71,7 @@ export interface LiveBroadcastView {
 }
 export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
-  "state" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
+  "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
 >;
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;

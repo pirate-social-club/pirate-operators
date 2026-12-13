@@ -1,6 +1,7 @@
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
 // media uploads use bounded parallelism while feed writes remain ordered.
+import { captureExpired, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
@@ -930,7 +931,11 @@ export function createSwarmLiveTransport(
       runtime.admissionRecoveryRunning = false;
     });
   }
-  function recoveredBroadcast(value: unknown): LiveBroadcastView | null {
+  type Recoverable = LiveBroadcastView & {
+    hostCapture?: HostCapture;
+    recovery?: { source: number; closing: number; intent?: { index: string; hash: string } };
+  };
+  function recoveredBroadcast(value: unknown): Recoverable | null {
     if (!value || typeof value !== "object") return null;
     const broadcast = value as LiveBroadcastView;
     if (
@@ -943,6 +948,151 @@ export function createSwarmLiveTransport(
       return null;
     return broadcast;
   }
+  // Record the immutable replay boundary before any recovery write. The one
+  // active slot is freed by this commit, even when the gateway is unavailable.
+  async function expireCapture(broadcast: Recoverable, revision: number, admitted: boolean) {
+    const capture = broadcast.hostCapture;
+    if (!capture || !captureExpired(capture, Date.now())) return false;
+    const state = await publication(broadcast);
+    const rows = await events(broadcast);
+    const latest = rows.findLast(row => row.kind === "playlist");
+    const now = Date.now();
+    if (state.leaseExpiresAtMs > now) return true;
+    if (!admitted && latest?.status === "confirmed" && await playlistAdmissionReady(broadcast)) {
+      await reconcileAdmission(broadcast);
+      return true;
+    }
+    const ended: Recoverable = {
+      ...broadcast, state: "ended", endReason: "grace_expired", endedAtMs: now, updatedAtMs: now,
+      ...(admitted ? { replayPending: true, recovery: { source: latest?.sequence ?? 0, closing: state.nextSequence } } : {}),
+    };
+    const commit = db.prepare(
+      `UPDATE live_broadcasts SET admission_state=?, broadcast_json=?, revision=revision+1, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND revision=? AND admission_state=?
+       AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=?
+         AND p.next_sequence=? AND p.lease_expires_at_ms<=?)
+       AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events e WHERE e.community_id=? AND e.broadcast_id=?
+         AND e.sequence>?)`,
+    ).bind(admitted ? "ended" : "unpublished", JSON.stringify(ended), now,
+      broadcast.communityId, broadcast.id, revision, admitted ? "live" : "preparing",
+      broadcast.communityId, broadcast.id, state.nextSequence, now,
+      broadcast.communityId, broadcast.id, rows.at(-1)?.sequence ?? 0);
+    // Reserve the replay object key before a delayed PUT can allocate it.
+    // Work still waiting for missing media must not keep a dead host active.
+    const terminal = `EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=?
+      AND admission_state IN ('ended','unpublished') AND revision=? AND broadcast_json=?)`;
+    const args = [broadcast.communityId, broadcast.id];
+    const [result] = await db.batch([
+      commit,
+      db.prepare(`UPDATE live_swarm_publications SET next_sequence=next_sequence+1
+        WHERE community_id=? AND broadcast_id=? AND next_sequence=? AND ${terminal}`)
+        .bind(...args, state.nextSequence, ...args, revision + 1, JSON.stringify(ended)),
+      db.prepare(`UPDATE live_swarm_publication_events SET status='skipped',error='live_grace_expired'
+        WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading') AND ${terminal}`)
+        .bind(...args, ...args, revision + 1, JSON.stringify(ended)),
+    ]);
+    if (result.meta.changes && admitted) await finishExpired(ended, revision + 1);
+    return true;
+  }
+
+  async function finishExpired(broadcast: Recoverable, revision: number) {
+    const boundary = broadcast.recovery;
+    if (!boundary || !broadcast.replayPending || broadcast.endReason !== "grace_expired") return;
+    const state = await publication(broadcast);
+    const rows = await events(broadcast);
+    const prior = rows.find(row => row.sequence === boundary.source);
+    if (!prior || prior.kind !== "playlist" || prior.status !== "confirmed" || !prior.feedIndex || !prior.payloadSha256) return;
+    if (rows.some(row => row.kind === "playlist" && row.status !== "confirmed" && row.feedIndex)) return;
+    const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, prior));
+    if (!object) return;
+    const original = new TextDecoder().decode(await object.arrayBuffer());
+    const segments = original.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+    if (!segments.length || segments.some((name, i) => name !== `segment-${i + 1}.m4s`) ||
+        !playlistMediaPaths(original).includes("init.m4s")) return;
+    const media = rows.filter(row => row.kind === "media" && row.status === "confirmed");
+    // Never silently discard a confirmed tail or resolve an old path to a
+    // replacement uploaded after the playlist.
+    const included = new Set(segments);
+    if (media.some(row => row.sequence > prior.sequence || (row.path !== "init.m4s" && !included.has(row.path)))) return;
+    const rewritten = rewritePlaylist(original, path =>
+      media.findLast(row => row.path === path && row.sequence < prior.sequence)?.reference, state.gatewayUrl);
+    const alreadyClosed = original.split(/\r?\n/).some(line => line.trim() === "#EXT-X-ENDLIST");
+    const close = (text: string) => alreadyClosed ? text : text.trimEnd() + "\n#EXT-X-ENDLIST\n";
+    const body = new TextEncoder().encode(close(original));
+    const expected = close(rewritten);
+    const writer = writerFor(state);
+    const sequence = alreadyClosed ? prior.sequence : boundary.closing;
+    const digest = await sha256Hex(body);
+    const args = [broadcast.communityId, broadcast.id];
+    let intent = boundary.intent;
+    if (!intent) {
+      const latest = await writer.downloadPayload();
+      if (latest.feedIndex.toHex() !== prior.feedIndex ||
+          await sha256Hex(latest.payload.toUint8Array()) !== prior.payloadSha256) return;
+      const actual = await downloadPlaylist(broadcast);
+      if (!actual || new TextDecoder().decode(actual) !== rewritten) return;
+      if (alreadyClosed) {
+        intent = { index: prior.feedIndex, hash: prior.payloadSha256 };
+      } else {
+        if (state.finalSequence !== undefined) return;
+        const next = latest.feedIndexNext ?? latest.feedIndex.next();
+        await bucket.put(versionKey(broadcast.communityId, broadcast.id, { sequence, path: prior.path }), body, {
+          httpMetadata: { contentType: "application/vnd.apple.mpegurl" }, customMetadata: { ingestsha256: digest },
+        });
+        const bytes = new TextEncoder().encode(expected);
+        let payload = expected;
+        if (bytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
+          const reference = referenceHex(await bee.file.upload(config.postageBatchId, bytes, `playlist-${sequence}.m3u8`,
+            { contentType: "application/vnd.apple.mpegurl" }));
+          payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference });
+        }
+        intent = { index: next.toHex(), hash: await sha256Hex(new TextEncoder().encode(payload)) };
+        // Only the winner can send. After a crash or lost reply recovery only
+        // reads this exact index, even if the provider currently returns 404.
+        const claim = await db.prepare(
+          `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent',json(?)),
+             revision=revision+1, updated_at_ms=?
+           WHERE community_id=? AND broadcast_id=? AND revision=? AND admission_state='ended'
+           AND json_extract(broadcast_json,'$.recovery.intent') IS NULL`,
+        ).bind(JSON.stringify(intent), Date.now(), ...args, revision).run();
+        if (!claim.meta.changes) return;
+        revision++;
+        try {
+          await writer.uploadPayload(config.postageBatchId, payload, { index: next });
+        } catch {
+          // Only verified readback below can turn an uncertain send into a replay.
+        }
+      }
+    }
+    if (!(await payloadMatches(writer, intent.index, intent.hash))) return;
+    const latest = await writer.downloadPayload();
+    if (latest.feedIndex.toHex() !== intent.index || await sha256Hex(latest.payload.toUint8Array()) !== intent.hash) return;
+    const actual = await downloadPlaylist(broadcast);
+    if (!actual || new TextDecoder().decode(actual) !== expected) return;
+    const now = Date.now();
+    const journal = db.prepare(
+      `INSERT INTO live_swarm_publication_events
+       (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,confirmed_at_ms,attempts,
+        ingest_sha256,feed_index,payload_sha256)
+       SELECT ?,?,?,'live.m3u8','playlist','confirmed',?,?,?,1,?,?,?
+       WHERE EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
+    ).bind(...args, sequence, body.byteLength, broadcast.endedAtMs!, now, digest, intent.index, intent.hash, ...args, revision);
+    await db.batch([
+      ...(alreadyClosed ? [] : [journal]),
+      db.prepare(
+        `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?,
+           final_confirmed_at_ms=?, next_sequence=MAX(next_sequence,?), final_error=NULL, updated_at_ms=?
+         WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,
+      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args),
+      db.prepare(
+        `UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayPending','$.recovery'),
+           revision=revision+1, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND revision=?
+         AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?
+           AND final_sequence=? AND final_feed_index=? AND final_payload_sha256=?)`,
+      ).bind(now, ...args, revision, ...args, sequence, intent.index, intent.hash),
+    ]);
+  }
+
   async function recoverActiveBroadcasts() {
     if (closed) return;
     const table = await db.prepare(
@@ -950,19 +1100,28 @@ export function createSwarmLiveTransport(
     ).first<Record<string, unknown>>();
     if (!table) return;
     const rows = await db.prepare(
-      `SELECT broadcast_json FROM live_broadcasts
-       WHERE admission_state IN ('preparing','live') ORDER BY created_at_ms LIMIT 25`,
+      `SELECT broadcast_json,revision,admission_state FROM live_broadcasts
+       WHERE admission_state IN ('preparing','live')
+          OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
+       ORDER BY admission_state='ended',updated_at_ms LIMIT 25`,
     ).all<Record<string, unknown>>();
     for (const row of rows.results) {
       if (closed) return;
-      let broadcast: LiveBroadcastView | null = null;
+      let broadcast: Recoverable | null = null;
       try {
         broadcast = recoveredBroadcast(JSON.parse(String(row.broadcast_json)));
       } catch {
         continue;
       }
       if (!broadcast) continue;
+      if (broadcast.replayPending) {
+        await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
+        continue;
+      }
       const state = await ensurePublication(broadcast);
+      if (broadcast.hostCapture && captureExpired(broadcast.hostCapture, Date.now())) {
+        if (await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch(() => true)) continue;
+      }
       const unfinished = await db.prepare(
         `SELECT MIN(received_at_ms) AS received_at_ms, COUNT(*) AS count FROM live_swarm_publication_events
          WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')`,
@@ -1014,11 +1173,22 @@ export function createSwarmLiveTransport(
       // cancellation inside each journal mutation. Older installs lack admission rows.
       const open = `EXISTS (SELECT 1 FROM live_swarm_publications p
         WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
-        ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+        ${input.captureId ? `AND EXISTS (SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
+          AND b.admission_state IN ('preparing','live')
+          AND json_extract(b.broadcast_json,'$.hostCapture.id')=?
+          AND json_extract(b.broadcast_json,'$.hostCapture.lastAtMs')>?
+          AND COALESCE(json_extract(b.broadcast_json,'$.hostCapture.failedAtMs'),?)>?)` :
+          await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
           WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
           AND b.admission_state IN ('ended','unpublished'))` : ""})`;
+      const openArgs = () => {
+        const now = Date.now();
+        return [state.communityId, state.broadcastId, ...(input.captureId
+          ? [input.captureId, now - LIVE_SILENCE_MS - LIVE_GRACE_MS, now, now - LIVE_GRACE_MS] : [])];
+      };
       const requireOpen = async () => {
-        if (!(await db.prepare(`SELECT 1 WHERE ${open}`).bind(state.communityId, state.broadcastId).first()))
+        if (!(await db.prepare(`SELECT 1 WHERE ${open}`).bind(...openArgs()).first()))
           throw new CommunityError("live_broadcast_ended", 409);
       };
       const ingestSha256 = await sha256Hex(input.bytes);
@@ -1055,7 +1225,7 @@ export function createSwarmLiveTransport(
          SELECT ?,?,?,?,?,?,?,?,0,?,? WHERE ${open}`,
       ).bind(
         row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status,
-        row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null, row.communityId, row.broadcastId,
+        row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null, ...openArgs(),
       ).run();
       if (!inserted.meta.changes) {
         await requireOpen();
@@ -1069,7 +1239,7 @@ export function createSwarmLiveTransport(
             const reset = await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
                WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' AND ${open}`,
-            ).bind(row.communityId, row.broadcastId, existingRow.sequence, row.communityId, row.broadcastId).run();
+            ).bind(row.communityId, row.broadcastId, existingRow.sequence, ...openArgs()).run();
             if (!reset.meta.changes) await requireOpen();
           }
         }
@@ -1189,7 +1359,10 @@ export function createSwarmLiveTransport(
             await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
                WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed'
-               AND EXISTS (SELECT 1 FROM live_swarm_publications WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL)`,
+               AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
+                 ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+                   WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
+                   AND b.admission_state IN ('ended','unpublished'))` : ""})`,
             ).bind(broadcast.communityId, broadcast.id, final.sequence, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(

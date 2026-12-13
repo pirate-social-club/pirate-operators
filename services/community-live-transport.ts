@@ -1,6 +1,7 @@
 import type { LiveBroadcastView, LivePublicationView } from "../packages/community/live.ts";
 
 export interface LiveTransportUpload {
+  readonly captureId?: string;
   readonly broadcast: LiveBroadcastView;
   readonly path: string;
   readonly bytes: Uint8Array;

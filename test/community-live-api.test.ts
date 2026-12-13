@@ -2603,3 +2603,175 @@ test("End cannot seal a playlist superseded during verification", { timeout: 35_
     await fixture.close();
   }
 });
+
+test("Live host interruption survives transport replacement and only its capture can resume inside grace", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-heartbeat-interruption");
+    const capture = crypto.randomUUID();
+    const headers = { ...harness.ownerHeaders, "x-live-capture": capture };
+    const started = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    assert.equal(started!.status, 201);
+    const { broadcast: b } = await started!.json() as { broadcast: { id: string; postId: string } };
+    const pulse = (id = capture, failed = false) => harness.call(`/api/live/broadcast/${b.id}/heartbeat`, "POST",
+      JSON.stringify({ failed }), { ...headers, "content-type": "application/json", "x-live-capture": id });
+    assert.equal((await pulse())?.status, 200);
+    const send = async (path: string, value: string, id = capture) => {
+      const bytes = new TextEncoder().encode(value);
+      return harness.call(`/api/live/broadcast/${b.id}/file/${path}`, "PUT", bytes, {
+        ...headers, "x-live-capture": id, "content-type": "application/octet-stream", "content-length": String(bytes.length),
+      });
+    };
+    assert.equal((await send("init.m4s", "fixture-init"))!.status, 201);
+    assert.equal((await send("segment-1.m4s", "fixture-first"))!.status, 201);
+    const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    assert.equal((await send("live.m3u8", playlist))!.status, 201);
+    const path = "/api/public/live/" + b.postId;
+    await waitFor(async () => (await harness.call(path))?.status === 200, "never admitted");
+    const view = async () => {
+      const { broadcast } = await (await harness.call(path))!.json() as { broadcast: Record<string, unknown> };
+      assert.equal(broadcast.state, "live");
+      assert.equal(JSON.stringify(broadcast).includes(capture), false);
+      assert.equal("hostCapture" in broadcast, false);
+      return broadcast.interrupted;
+    };
+    const age = async (ms: number) => {
+      await harness.community.db.prepare(
+        "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+      ).bind(Date.now() - ms, b.id).run();
+    };
+    assert.equal(await view(), false);
+    await age(11_000);
+    harness.replaceTransport();
+    assert.equal(await view(), true);
+    const other = crypto.randomUUID();
+    assert.equal((await pulse(other))!.status, 409);
+    assert.equal((await send("segment-2.m4s", "other", other))!.status, 409);
+    assert.equal((await harness.end(b))!.status, 409);
+    assert.equal(await view(), true);
+    assert.equal((await pulse())!.status, 200);
+    assert.equal(await view(), false);
+    await age(41_000);
+    assert.equal((await pulse())!.status, 409);
+    assert.equal((await send("segment-2.m4s", "late"))!.status, 409);
+    assert.equal(await view(), true);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a reported Live capture failure interrupts immediately and a stale heartbeat cannot undo it", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-live-capture-failed");
+    const headers = { ...harness.ownerHeaders, "x-live-capture": crypto.randomUUID(), "content-type": "application/json" };
+    const start = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    const { broadcast } = await start!.json() as { broadcast: { id: string } };
+    const path = "/api/live/broadcast/" + broadcast.id;
+    const beat = (failed: boolean) => harness.call(path + "/heartbeat", "POST", JSON.stringify({ failed }), headers);
+    assert.equal((await beat(true))?.status, 200);
+    assert.equal((await beat(false))?.status, 409);
+    const read = await harness.call(path, "GET", undefined, headers);
+    assert.equal((await read!.json() as { broadcast: { interrupted: boolean } }).broadcast.interrupted, true);
+    assert.equal((await harness.call(path + "/end", "POST", "{}", headers))?.status, 200);
+    assert.equal((await beat(true))?.status, 409);
+    assert.equal((await beat(false))?.status, 409);
+    await harness.startBroadcast("fixture-live-after-failure");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short"] as const) {
+  test(`host grace expiry preserves the recording boundary for ${shape}`, { timeout: 35_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    const h = await swarmServiceHarness(fixture);
+    const { db, media } = h.community;
+    const recover = async () => {
+      const transport = createSwarmLiveTransport(db, media, h.swarm, { recoverOnStart: false });
+      try {
+        await transport.recover();
+      } finally {
+        transport.close();
+      }
+    };
+    try {
+      const setup = await h.createSetup("fixture-grace-expiry-" + shape);
+      const headers = { ...h.ownerHeaders, "x-live-capture": crypto.randomUUID() };
+      const start = await h.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+      const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
+      const ownerPath = "/api/live/broadcast/" + b.id;
+      const path = "/api/public/live/" + b.postId;
+      const write = async (file: string, content: string) => {
+        const bytes = new TextEncoder().encode(content);
+        return h.call(ownerPath + "/file/" + file, "PUT", bytes, {
+          ...headers, "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+        });
+      };
+      const feeds = () => fixture.requests.filter((request) => request.startsWith("POST /soc/")).length;
+      let original = "";
+      if (shape === "missing") {
+        assert.equal((await write("live.m3u8", "#EXTM3U\n#EXTINF:2.0,\nsegment-1.m4s\n"))!.status, 201);
+        await waitFor(async () => !(await db.prepare(
+          "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
+        ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
+      } else if (shape !== "empty") {
+        assert.equal((await write("init.m4s", "fixture-init"))!.status, 201);
+        assert.equal((await write("segment-1.m4s", "fixture-first"))!.status, 201);
+        if (shape === "short") assert.equal((await write("segment-2.m4s", "fixture-second"))!.status, 201);
+        const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+        assert.equal((await write("live.m3u8", playlist + (shape === "closed" ? "#EXT-X-ENDLIST\n" : "")))!.status, 201);
+        await waitFor(async () => (await h.call(path))?.status === 200, "never admitted");
+        original = await (await h.call(path + "/live.m3u8"))!.text();
+        assert.match(original, /#EXTINF:2.0/);
+        await waitFor(async () => !(await db.prepare(
+          "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
+        ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
+      }
+      const age = (elapsed: number) => db.prepare(
+        "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+      ).bind(Date.now() - elapsed, b.id).run();
+      const owner = async () => (await (await h.call(ownerPath, "GET", undefined, headers))!.json() as {
+        broadcast: { state: string; endReason?: string; replayPending?: boolean };
+      }).broadcast;
+      await age(15_000);
+      await recover();
+      assert.equal((await owner()).state, "live");
+      const before = feeds();
+      await age(41_000);
+      fixture.setFailSoc(shape === "unknown");
+      await recover();
+      const ended = await owner();
+      assert.equal(ended.state, "ended");
+      assert.equal(ended.endReason, "grace_expired");
+      assert.equal((await write("segment-2.m4s", "late"))!.status, 409);
+      const after = feeds();
+      assert.equal(after, before + Number(shape === "unknown" || shape === "stream"));
+      fixture.setFailSoc(false);
+      await recover();
+      assert.equal(feeds(), after, "ambiguous final feed writes are read back, never repeated");
+      if (shape === "empty" || shape === "missing") {
+        assert.equal((await h.call(path))!.status, 404);
+      } else if (shape === "unknown" || shape === "short") {
+        assert.equal((await owner()).replayPending, true);
+        assert.equal((await h.call(path + "/live.m3u8"))!.status, 503);
+      } else {
+        const replay = await h.call(path + "/live.m3u8");
+        assert.equal(replay!.status, 200);
+        assert.equal(await replay!.text(), original + (shape === "closed" ? "" : "#EXT-X-ENDLIST\n"));
+        assert.ok(!(await owner()).replayPending);
+      }
+      await h.startBroadcast("fixture-next-after-expiry-" + shape);
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}

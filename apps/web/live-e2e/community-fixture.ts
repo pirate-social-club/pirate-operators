@@ -782,6 +782,12 @@ export async function serveCommunity(
       broadcast!.files.set(decodeURIComponent(liveFile[2]!), Buffer.from(body));
       return json({ stored: true }, 201);
     }
+    if (/^\/api\/live\/broadcast\/[a-f0-9-]{36}\/heartbeat$/.test(path)) {
+      csrf();
+      expect(method).toBe("POST");
+      expect(liveStore.broadcasts.has(path.split("/")[4]!)).toBe(true);
+      return json({ received: true });
+    }
     const liveBroadcast = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(path);
     if (liveBroadcast) {
       csrf();
