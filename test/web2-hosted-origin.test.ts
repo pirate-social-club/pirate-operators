@@ -286,3 +286,18 @@ test("Wizard client and mounted HTTP handler advertise and enforce only configur
   assert.deepEqual(checked, [prepared.view.selection?.communityId]);
   assert.deepEqual(gates, ["read", "write", "read", "write"]);
 });
+
+test("a definitive reservation conflict releases the unallocated choice across restart", async (t) => {
+  const f = await hostedOriginFixture(t);
+  await f.send("identity-save", { name: "Listening room" });
+  f.state.reserved = true;
+  await assert.rejects(f.prepare(hns), /web2_origin_already_reserved/);
+  const next = await f.restart();
+  assert.equal(next.communityAddress, null);
+  assert.equal(next.selection, null);
+  assert.equal(next.identity?.name, "Listening room");
+  assert.equal(f.pins.length, 0);
+  assert.equal(f.preparations.length, 0);
+  f.state.reserved = false;
+  assert.equal((await f.prepare(ens)).selection?.origin, origin);
+});

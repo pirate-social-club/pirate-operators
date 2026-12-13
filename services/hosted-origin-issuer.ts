@@ -185,9 +185,11 @@ export function createHostedOriginIssuer({
         };
         let receipt: Allocation;
         if (row) {
+          // Only an existing *different* operation is a conclusive refusal.
+          // An inconsistent receipt for this operation still needs recovery.
+          insist(row.operation === operationId, "origin_already_reserved", 409);
           insist(
-            row.operation === operationId &&
-              row.binding === canonical(b) &&
+            row.binding === canonical(b) &&
               row.authority === authority &&
               row.name === name &&
               row.host === b.hostInstallationId &&
@@ -195,8 +197,8 @@ export function createHostedOriginIssuer({
               row.community === b.communityKey &&
               row.origin === origin &&
               typeof row.receipt === "string",
-            "origin_already_reserved",
-            409,
+            "origin_receipt_changed",
+            503,
           );
           receipt = JSON.parse(row.receipt);
         } else {

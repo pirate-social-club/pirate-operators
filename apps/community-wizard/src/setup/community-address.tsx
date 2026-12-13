@@ -1,3 +1,4 @@
+import { Button } from "../design-system.ts";
 import { createSignal, Show } from "solid-js";
 import { normalize } from "viem/ens";
 import { canonicalTld } from "../../../../packages/community/shared-identity.ts";
@@ -9,7 +10,7 @@ export type { CommunityAddress };
 export type NameKind = CommunityAddress["kind"];
 
 export function entrance(address: CommunityAddress) {
-  return address.kind === "hns" ? "club." + address.name : address.name;
+  return address.name;
 }
 
 function candidate(kind: NameKind, input: string): CommunityAddress | undefined {
@@ -31,6 +32,8 @@ export function addressCorrection(code?: string) {
       return "Couldn’t verify control of this name. Check that the connected wallet still controls it and try again.";
     case "web2_name_verifier_unavailable":
       return "Couldn’t reach the name verifier. Try again later.";
+    case "web2_origin_already_reserved":
+      return "This name or installation is already reserved. Choose another name in Addresses or reopen the original installation.";
     case "web2_origin_issuer_unavailable":
       return "Couldn’t reserve the HTTPS address. Try again to resume this reservation.";
     case "web2_origin_allocation_invalid":
@@ -45,6 +48,7 @@ export function CommunityDomainsPage(props: {
   dns: boolean;
   verifiedDomain?: string;
   draft?: CommunityAddress;
+  clear: () => void;
   add: (kind: Kind) => void;
   next: () => void;
 }) {
@@ -80,6 +84,9 @@ export function CommunityDomainsPage(props: {
           </>
         )}
       />
+      <Show when={props.draft && props.verifiedDomain}>
+        <Button variant="outline" onClick={props.clear}>Use verified domain</Button>
+      </Show>
       <SetupAction disabled={!selected().length} label="Continue" onClick={props.next} />
     </SetupShell>
   );
@@ -103,7 +110,7 @@ export function AddCommunityAddressPage(props: {
     <SetupShell step="addresses">
       <SetupHeading
         title={ens() ? "Add an ENS name" : "Add a Handshake TLD"}
-        line="When you connect your wallet, the server will verify control and reserve an HTTPS address for sign-in and posting."
+        line="Verify control with your wallet to reserve an HTTPS address for sign-in and posting. This step leaves name records unchanged."
         onBack={props.back}
       />
       <SetupField
@@ -125,7 +132,7 @@ export function AddCommunityAddressPage(props: {
       <Show when={!ens() && candidate("hns", value())}>
         {(address) => (
           <p class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-            Community address · {entrance(address())}
+            To open club.{address().name}, configure Handshake records separately.
           </p>
         )}
       </Show>

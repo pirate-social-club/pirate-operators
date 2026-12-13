@@ -204,7 +204,7 @@ test("current namespace authority must attest the exact operation and controller
     { expiresAt: f.state.now + 901 },
   ]) {
     faults.change = change;
-    await assert.rejects(f.prepare(ens), /web2_name_verifier_unavailable/);
+    await assert.rejects(f.prepare(ens), /web2_name_verification_invalid/);
   }
   faults.change = {};
   faults.wrongSource = true;
@@ -213,7 +213,7 @@ test("current namespace authority must attest the exact operation and controller
   scope.authorities.ens.spki = sources.hns.trust.spki;
   await assert.rejects(
     f.prepare({ ...ens, name: "other.eth" }),
-    /web2_name_verifier_unavailable/,
+    /web2_name_verification_invalid/,
   );
   assert.equal(issues(), 0);
   assert.equal(f.pins.length, 0);

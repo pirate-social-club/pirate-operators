@@ -1286,7 +1286,7 @@ export function Web2Wizard() {
       { label: "Community", value: v.selection!.name },
       ...(v.communityAddress
         ? [
-            { label: "Verified name", value: entrance(v.communityAddress) },
+            { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
         : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
@@ -1381,6 +1381,7 @@ export function Web2Wizard() {
                   dns={Boolean(dns())}
                   verifiedDomain={dnsVerified() ? hostname() : undefined}
                   draft={supportedDraft()}
+                  clear={() => setAddressDraft(undefined)}
                   add={chooseDomain}
                   next={() => void leaveAddresses()}
                 />

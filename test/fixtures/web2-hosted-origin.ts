@@ -13,7 +13,7 @@ import type {
   OriginBinding,
 } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import { signRecord } from "../../deploy/linux/installed-records.ts";
-import { hashJson, hashText } from "../../packages/community/common.ts";
+import { CommunityError, hashJson, hashText } from "../../packages/community/common.ts";
 import {
   enrollmentTypedData,
   policyHash,
@@ -64,6 +64,7 @@ export async function hostedOriginFixture(t: {
   const state = {
     now: 1800000000,
     dropAllocation: false,
+    reserved: false,
     dropPrepare: false,
     origin,
     invalidName: false,
@@ -101,6 +102,7 @@ export async function hostedOriginFixture(t: {
         const saved = await read();
         assert.deepEqual(saved.hostedOrigin.binding, binding);
         assert.deepEqual(saved.hostedOrigin.verification, proof);
+        if (state.reserved) throw new CommunityError("origin_already_reserved", 409);
         if (state.dropAllocation) throw Error("lost allocation reply");
         return zone.sign({
           schema: "pirate.allocated-community-origin/1" as const,

@@ -15,6 +15,7 @@ import {
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
 import {
+  CommunityError,
   bytes32,
   canonical,
   exact,
@@ -209,12 +210,16 @@ export function createHostedNameVerifier({
           canonical(grant.communityAddress) === canonical(b.communityAddress),
         "name_control_not_confirmed",
       );
-      checkWindow(
-        grant.observedAt,
-        grant.expiresAt,
-        clock(),
-        scope.policy.challengeSeconds,
-      );
+      try {
+        checkWindow(
+          grant.observedAt,
+          grant.expiresAt,
+          clock(),
+          scope.policy.challengeSeconds,
+        );
+      } catch {
+        throw new CommunityError("name_control_not_confirmed", 409);
+      }
       const body: Verification["body"] = {
         schema: "pirate.verified-community-name/1",
         operationId,

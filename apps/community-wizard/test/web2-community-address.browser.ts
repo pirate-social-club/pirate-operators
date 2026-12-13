@@ -113,7 +113,7 @@ for (const kind of ["ens", "hns"] as const) {
       const ens = kind === "ens";
       const label = ens ? "ENS name" : "Handshake TLD";
       const address = { kind, name: ens ? "sound.eth" : "sound" };
-      const entrance = ens ? "sound.eth" : "club.sound";
+      const entrance = address.name;
       await expect(button(page, "Add Web2 domain")).toHaveCount(0);
       await expect(button(page, ens ? "Add Handshake TLD" : "Add ENS name")).toHaveCount(0);
       await expect(button(page, "Continue")).toBeDisabled();
@@ -205,7 +205,7 @@ test("a named choice supersedes verified DNS and a lost reply resumes the origin
   await page.getByLabel("Handshake TLD").fill("sound");
   await expect(page.getByText(/club\.sound/)).toBeVisible();
   await button(page, "Continue").click();
-  await button(page, "Change club.sound").click();
+  await button(page, "Change sound").click();
   await expect(page.getByLabel("Handshake TLD")).toHaveValue("sound");
   await button(page, "Back").click();
   await button(page, "Add ENS name").click();
@@ -270,4 +270,22 @@ test("a rejected allocation never enables approval, and an expired proof needs a
   expect(f.attempts[1]).toEqual(f.attempts[0]);
   expect(f.writes.filter((w) => w.action === "prepare")).toHaveLength(1);
   expect(f.writes.filter((w) => w.action === "resume-prepare")).toHaveLength(2);
+});
+
+test("a conflicting reservation allows a different name without repeating the original", async ({ page, start }) => {
+  const f = await start(["ens"]);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("taken.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  f.state.reserved = true;
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("alert")).toContainText("already reserved");
+  await button(page, "Addresses").click();
+  await button(page, "Change taken.eth").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  expect(f.attempts).toHaveLength(1);
+  await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
 });

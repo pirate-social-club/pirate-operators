@@ -316,7 +316,13 @@ async function call<T>(
       ),
     ]);
     return structuredClone(result);
-  } catch {
+  } catch (error) {
+    if (error instanceof CommunityError) {
+      if (code === "web2_name_verifier_unavailable" && error.code === "name_control_not_confirmed")
+        throw new CommunityError("web2_name_verification_invalid", 409);
+      if (code === "web2_origin_issuer_unavailable" && error.code === "origin_already_reserved" && error.status === 409)
+        throw new CommunityError("web2_origin_already_reserved", 409);
+    }
     throw new CommunityError(code, 503);
   }
 }
@@ -440,7 +446,16 @@ export function hostedOriginSetup(
             signal,
           ),
         "web2_origin_issuer_unavailable",
-      );
+      ).catch((error: unknown) => {
+        // A definitive refusal precedes enrollment. Leave the approved identity
+        // intact and let the outer action save the editable selection again.
+        if (error instanceof CommunityError && error.code === "web2_origin_already_reserved" && !journal.request) {
+          delete journal.hostedOrigin;
+          journal.pending = null;
+          journal.phase = "empty";
+        }
+        throw error;
+      });
       checkAllocation(allocation, binding, configured);
       original.allocation = allocation;
       await save();
