@@ -71,8 +71,8 @@ const FINALIZE_TIMEOUT_MS = 20_000;
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
-// Leave room for a second feed and object read before the player times out.
-const VIEWER_READ_TIMEOUT_MS = 2_000;
+// Each attempt shares a deadline across the feed and the referenced object.
+const VIEWER_READ_TIMEOUT_MS = 4_000;
 
 function validHex(value: string, length: number, name: string) {
   if (!new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value)) throw new Error(name);
@@ -368,9 +368,9 @@ export function createSwarmLiveTransport(
     if (!row) throw new Error("swarm_publication_missing");
     return publicationRow(row);
   }
-  async function ensurePublication(broadcast: LiveBroadcastView): Promise<PublicationRow> {
+  async function ensurePublication(broadcast: LiveBroadcastView, readOnly = false): Promise<PublicationRow> {
     const now = Date.now(), topic = await topicFor(broadcast), gatewayUrl = config.gatewayUrl.replace(/\/+$/, "");
-    await db.prepare(
+    if (!readOnly) await db.prepare(
       `INSERT OR IGNORE INTO live_swarm_publications
        (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,lease_expires_at_ms,created_at_ms,updated_at_ms)
        VALUES (?,?,?,?,?,?,0,?,?)`,
@@ -789,12 +789,15 @@ export function createSwarmLiveTransport(
     }
     return runtime.pumpPromise;
   }
+  // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
+  let verifiedVersion: { key: string; digest: string } | undefined;
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer = false) {
-    const state = await ensurePublication(broadcast);
     try {
+      const state = await ensurePublication(broadcast, viewer);
+      const signal = AbortSignal.timeout(viewer ? VIEWER_READ_TIMEOUT_MS : 20_000);
       const reader = bee.feed.makeReader(
         new Topic(state.feedTopic), key.publicKey().address(),
-        viewer ? { timeout: VIEWER_READ_TIMEOUT_MS } : undefined,
+        { signal },
       );
       const result = await reader.downloadPayload();
       const payload = result.payload.toUint8Array();
@@ -809,19 +812,26 @@ export function createSwarmLiveTransport(
       if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
       const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
       const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-        signal: AbortSignal.timeout(viewer ? VIEWER_READ_TIMEOUT_MS : 20_000),
+        signal,
       });
       if (!response.ok) return null;
       const playlist = new Uint8Array(await response.arrayBuffer());
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
-        const rows = await events(broadcast);
         const hash = await sha256Hex(payload);
-        const version = rows.find(row => row.kind === "playlist" && row.status === "confirmed" &&
-          row.feedIndex === index && row.payloadSha256 === hash);
+        const cacheKey = JSON.stringify([broadcast.communityId, broadcast.id, index, hash, state.finalSequence]);
+        const actual = await sha256Hex(playlist);
+        if (verifiedVersion?.key === cacheKey) return actual === verifiedVersion.digest ? playlist : null;
+        const rows = await events(broadcast);
+        // A signed update can become visible before its acknowledgement reaches the writer.
+        const version = rows.find(row => row.kind === "playlist" && row.feedIndex === index &&
+          row.payloadSha256 === hash && (state.finalSequence === undefined
+            ? row.status === "confirmed" || row.status === "uploading" || row.status === "pending"
+            : row.status === "confirmed" && row.sequence === state.finalSequence));
         if (!version) return null;
         const expected = await rewrittenVersion(broadcast, version, rows, state);
-        if (await sha256Hex(playlist) !== await sha256Hex(expected)) return null;
+        if (actual !== await sha256Hex(expected)) return null;
+        if (version.status === "confirmed") verifiedVersion = { key: cacheKey, digest: actual };
       }
       return playlist;
     } catch {

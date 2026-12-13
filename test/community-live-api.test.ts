@@ -453,6 +453,8 @@ interface SwarmFixtureControls {
   readonly port: number;
   readonly uploads: Map<string, Buffer>;
   failFeedReads(count: number): void;
+  stallNextFeedRead(): void;
+  holdNextAcknowledgement(): void;
   readonly requests: string[];
   readonly requestEvents: Array<Record<string, unknown>>;
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
@@ -467,7 +469,7 @@ interface SwarmFixtureControls {
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
-  let failedReads = 0;
+  let failedReads = 0, stallRead = false, holdAck = false;
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
     requestEvents: Array<Record<string, unknown>> = [];
@@ -533,7 +535,10 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           const send = writeSoc(url, body, response), lose = loseAcceptedSoc;
           loseAcceptedSoc = false;
           if (lose) response.destroy();
-          else send();
+          else if (holdAck) {
+            holdAck = false;
+            held.push(send);
+          } else send();
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
@@ -542,6 +547,12 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+          if (stallRead) {
+            stallRead = false;
+            const timer = setTimeout(() => response.writeHead(504).end(), 7_000);
+            response.once("close", () => clearTimeout(timer));
+            return;
+          }
           if (failedReads > 0) {
             failedReads--;
             response.writeHead(503).end();
@@ -573,6 +584,8 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     feeds,
     uploads,
     failFeedReads(count) { failedReads = count; },
+    stallNextFeedRead() { stallRead = true; },
+    holdNextAcknowledgement() { holdAck = true; },
     setFailSoc(value) { failSoc = value; },
     holdSoc(value) { holdSoc = value; },
     releaseHeldSoc() {
@@ -1366,6 +1379,44 @@ test("a media backlog still publishes the newest contiguous playable playlist be
       fixtureRequestEvents: fixture.requestEvents,
     }, null, 2));
   } finally {
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a viewer retries a stalled feed and verifies a long live playlist before its acknowledgement", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-feed-read-deadline");
+    const path = `/api/public/live/${broadcast.postId}/live.m3u8`;
+    await harness.upload(broadcast, "init.m4s", "init");
+    await harness.upload(broadcast, "segment-1.m4s", "first");
+    const first = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n';
+    await harness.upload(broadcast, "live.m3u8", first);
+    await waitFor(async () => (await harness.call(path))?.status === 200, "no first playlist");
+    const original = await (await harness.call(path))!.text();
+    fixture.stallNextFeedRead();
+    const start = Date.now();
+    const recovered = await (await harness.call(path))!.text();
+    const elapsed = Date.now() - start;
+    assert.equal(recovered, original);
+    await harness.upload(broadcast, "segment-2.m4s", "second");
+    fixture.holdNextAcknowledgement();
+    const longer = first + "#" + "x".repeat(3900) + "\n#EXTINF:1,\nsegment-2.m4s\n";
+    await harness.upload(broadcast, "live.m3u8", longer);
+    await waitFor(() => [...fixture.feeds.values()].some((feed) =>
+      feed.payload.includes("pirate.live-playlist-reference/1")), "no visible pointer");
+    const pending = await harness.call(path);
+    fixture.releaseHeldSoc();
+    await waitFor(async () => (await harness.call(path))?.status === 200, "no settled playlist");
+    assert.deepEqual({ status: pending!.status, bounded: elapsed < 6_000 }, { status: 200, bounded: true });
+    const playlist = await pending!.text();
+    assert.equal((playlist.match(/#EXTINF:/g) ?? []).length, 2);
+    assert.equal(playlist, await (await harness.call(path))!.text());
+  } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
