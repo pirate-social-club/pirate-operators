@@ -21,7 +21,6 @@ import { skipTelegramStep } from "./telegram-step.ts";
 interface RecordedPost {
   action: string;
   status: number;
-  code?: string;
   body: Record<string, unknown> | null;
 }
 
@@ -143,7 +142,7 @@ async function prepareGen2InstallApproval(
   });
 
   const posts: RecordedPost[] = [];
-  page.on("response", async (res) => {
+  page.on("response", (res) => {
     const url = new URL(res.url());
     if (!url.pathname.startsWith("/api/web2/") || res.request().method() !== "POST") return;
     const rawBody = res.request().postData();
@@ -155,14 +154,11 @@ async function prepareGen2InstallApproval(
         parsedBody = null;
       }
     }
-    const entry: RecordedPost = {
+    posts.push({
       action: url.pathname.slice("/api/web2/".length),
       status: res.status(),
       body: parsedBody,
-    };
-    posts.push(entry);
-    const json = (await res.json().catch(() => ({}))) as { code?: string };
-    if (json.code) entry.code = json.code;
+    });
   });
 
   const initiateWindow = async (label: string) => {
@@ -198,6 +194,14 @@ async function prepareGen2SavedInstallDeadline(
   // leaving status unavailable before public ingress starts.
   f.timeoutNextApply(options.timeoutShape ?? "abort-timeout");
   const appliesBeforeGen2 = f.applies();
+  // Capture the first install reply before delivering it. Waiting for the
+  // stopped screen does not ensure Chromium still retains its response body.
+  let installReply: unknown;
+  await page.route("**/api/web2/install", async (route) => {
+    const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+    installReply = await response.json();
+    await route.fulfill({ response });
+  }, { times: 1 });
   await initiateWindow("Approve");
 
   await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
@@ -229,7 +233,9 @@ async function prepareGen2SavedInstallDeadline(
   ]);
   const firstInstallPost = posts.find((p) => p.action === "install");
   expect(firstInstallPost?.status).toBe(503);
-  expect(firstInstallPost?.code).toBe("web2_installation_start_timeout");
+  expect(installReply).toMatchObject({
+    code: "web2_installation_start_timeout",
+  });
 
   return {
     ...approval,
