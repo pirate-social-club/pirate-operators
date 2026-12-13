@@ -25,6 +25,8 @@ import {
 } from "../reference/profile-activity.tsx";
 import { publicPlaybackAccess } from "../playback-access.ts";
 import { ProfileRequestError, type ProfileClient } from "./client.ts";
+import type { CommunitySessionView } from "../../api-contract.ts";
+import { ProfileModeration } from "./moderation.tsx";
 import type { CommunityProfileIntegration } from "./integration.ts";
 
 export interface ProfileSettingsServices {
@@ -50,7 +52,11 @@ export interface CommunityAccountProps {
     termsUrl: string;
     privacyUrl: string;
   };
-  /** Called after an owner profile mutation commits cleanly. */
+  session?: Pick<
+    CommunitySessionView,
+    "authenticated" | "authorId" | "mossAddress" | "csrf"
+  > | null;
+  /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;
   services?: ProfileSettingsServices;
 }
@@ -198,6 +204,25 @@ export function CommunityProfilePage(
       state.view.owner.profile.authorId === profile()?.authorId
     );
   };
+  const moderation = createMemo(() => {
+    const session = props.session;
+    const member = profile();
+    const view = props.integration.state().view;
+    const client = props.integration.client();
+    if (
+      !props.authorId ||
+      !member ||
+      !client ||
+      !props.onProfileSaved ||
+      session?.authenticated !== true ||
+      !session.csrf ||
+      view.kind !== "ready" ||
+      view.owner.profile.authorId !== session.authorId ||
+      session.authorId === member.authorId
+    )
+      return;
+    return { session, member, client, refresh: props.onProfileSaved };
+  });
   return (
     <Show
       when={profile()}
@@ -311,7 +336,14 @@ export function CommunityProfilePage(
               }
               moreActions={moreActions()}
               settingsControl={
-                <Show when={owns()}>
+                <Show
+                  when={owns()}
+                  fallback={
+                    <Show when={moderation()} keyed>
+                      {(target) => <ProfileModeration {...target} />}
+                    </Show>
+                  }
+                >
                   <Show when={props.canGetHandle}>
                     <Button
                       class="w-full rounded-lg"

@@ -2021,6 +2021,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         </Show>
         <MountedCommunityProfiles
           integration={profileIntegration}
+          session={settling() ? null : session()}
           view={view()}
           hash={fragment()}
           communityId={boot()?.communityId ?? ""}
