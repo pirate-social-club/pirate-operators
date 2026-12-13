@@ -563,7 +563,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         : record()?.pending === "withdraw"
           ? "This video is being withdrawn. Playback is unavailable."
           : record()?.pending
-            ? "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
+            ? snapshot().matches("submitting")
+              ? "Uploading video…"
+              : "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )
