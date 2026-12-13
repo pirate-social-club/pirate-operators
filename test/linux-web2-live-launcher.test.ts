@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import {
   chmod,
@@ -201,6 +201,30 @@ function cookiePairFromSetCookie(
   assert(session, "expected Set-Cookie header");
   return session.split(";")[0]!;
 }
+
+test("Web2 launcher reports a bounded configuration failure without echoing the private path", () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(WORKSPACE_ROOT, "deploy/linux/web2-launch.ts"),
+      join(WORKSPACE_ROOT, "missing-\nprivate-canary", "launch.json"),
+    ],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.doesNotMatch(result.stderr, /private-canary/);
+  assert.ok(result.stderr.length < 256);
+  const event = JSON.parse(result.stderr);
+  assert.deepEqual(event, {
+    event: "web2-launch-failed",
+    phase: "preflight",
+    step: "configuration",
+    elapsedMs: event.elapsedMs,
+    error: "ENOENT",
+  });
+  assert.ok(Number.isSafeInteger(event.elapsedMs) && event.elapsedMs >= 0);
+});
 
 test("web2-live-release enforces strict HTTPS, complete five-setting policy, secret custody, and native HTTPS boundary", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pw2-live-policy-"));
@@ -1784,6 +1808,14 @@ if (cmd[0] === "info") {
     const zeroKeyExit = await zeroKeyLauncher.exited;
     assert.notEqual(zeroKeyExit.code, 0);
     assert.match(zeroKeyLauncher.logs(), /web2_live_feed_key_invalid/);
+    const failures = zeroKeyLauncher.logs().split("\n")
+      .filter((line) => line.includes('"web2-launch-failed"'));
+    assert.equal(failures.length, 1);
+    assert.partialDeepStrictEqual(JSON.parse(failures[0]!), {
+      phase: "preflight",
+      step: "live-custody",
+      error: "web2_live_feed_key_invalid",
+    });
     assert.equal(zeroKeyLauncher.logs().includes("00".repeat(32)), false);
     await writeFile(feedKeyFile, `${FEED_PRIVATE_KEY}\n`, { mode: 0o600 });
 
