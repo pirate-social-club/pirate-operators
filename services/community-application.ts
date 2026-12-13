@@ -37,6 +37,7 @@ import {
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
+import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
 import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
@@ -905,8 +906,18 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     const timing = new RequestTiming();
     const deployment = provided?.deployment ?? deploymentProfile(env);
     let businessEnv = env;
-    if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON)
-      businessEnv = await web2PublishingActivationEnvironment(env, await web2ApplicationOriginal(env));
+    let images: CommunityImages | undefined;
+    if (isWeb2Deployment(deployment) && env.NATIVE_APPLICATION_ORIGINAL_JSON) {
+      const original = await web2ApplicationOriginal(env);
+      const draft = original.record.body.draft;
+      if (draft.images) {
+        insist(draft.enrollment.communityId === deployment.directoryProfile.communityId &&
+          draft.enrollment.installationId === deployment.directoryProfile.installationId &&
+          draft.origin === deployment.origin, "web2_native_original_changed", 503);
+        images = draft.images;
+      }
+      businessEnv = await web2PublishingActivationEnvironment(env, original);
+    }
     // Bind the verified activation before constructing the HTTP media factory.
     const actual = provided ?? dependencies(businessEnv, timing);
     if (isWeb2Deployment(deployment)) {
@@ -918,7 +929,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images)});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
@@ -952,6 +963,7 @@ async function communityFetchBusiness(
   callerProvidedDance?: boolean,
   /** The timer those dependencies record their chain calls in. */
   timing = new RequestTiming(),
+  images?: CommunityImages,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -2138,10 +2150,22 @@ async function communityFetchBusiness(
         }),
       );
     }
+    const avatarUrl = "/api/public/community/avatar.jpg";
+    const coverUrl = "/api/public/community/cover.jpg";
+    if (url.pathname === avatarUrl || url.pathname === coverUrl) {
+      insist(request.method === "GET" || request.method === "HEAD", "method_not_allowed", 405);
+      const encoded = url.pathname === avatarUrl ? images?.avatar : images?.cover;
+      insist(encoded && !url.search, "not_found", 404);
+      security.set("content-type", "image/jpeg");
+      const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+      return new Response(body, { headers: security });
+    }
     if (request.method === "GET" && url.pathname === "/api/public/community")
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
+        ...(images?.avatar ? { avatarUrl } : {}),
+        ...(images?.cover ? { coverUrl } : {}),
         description: "Songs released by this community.",
         lang: "en",
         dir: "ltr",

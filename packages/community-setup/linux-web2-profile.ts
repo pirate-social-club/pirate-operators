@@ -1,3 +1,4 @@
+import { communityImagesFrom, type CommunityImages } from "./community-images.ts";
 import type { Hex } from "viem";
 import { canonical, exact, insist, object, text } from "../community/common.ts";
 import { httpsOrigin, ipfsUri } from "../community/manifest-core.ts";
@@ -42,6 +43,7 @@ export interface HostedEnrollmentStatus {
 export interface LinuxWeb2Draft {
   schema: "pirate.linux-web2-draft/1";
   name: string;
+  images?: CommunityImages;
   origin: string;
   deployment: Web2CommunityDeploymentProfile;
   enrollment: HostedEnrollmentStatus;
@@ -207,6 +209,7 @@ export function linuxWeb2DraftFrom(value: unknown): LinuxWeb2Draft {
     "enrollment",
     "configuration",
   ];
+  if (Object.hasOwn(row, "images")) keys.push("images");
   if (Object.hasOwn(row, "authorization")) keys.push("authorization");
   exact(row, keys);
   insist(
@@ -256,6 +259,7 @@ export function linuxWeb2DraftFrom(value: unknown): LinuxWeb2Draft {
   return {
     schema: row.schema,
     name,
+    ...(Object.hasOwn(row, "images") ? { images: communityImagesFrom(row.images) } : {}),
     origin,
     deployment,
     enrollment,

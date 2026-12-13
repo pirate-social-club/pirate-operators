@@ -7,6 +7,7 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
+import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { Hex } from "viem";
@@ -75,6 +76,7 @@ export interface Journal {
     controller: Hex | null;
     recipients: Array<{ recipient: Hex; signature: Hex }> | null;
   }>;
+  identity?: CommunityIdentity;
   request: SelectionInput | null;
   plan: ReturnType<typeof planDocument> | null;
   deployment: Web2CommunityDeploymentProfile | null;
@@ -198,6 +200,7 @@ export async function createWeb2Journal(
       "phase",
       "pending",
       "rejectedAuthorizations",
+      ...(Object.hasOwn(journal, "identity") ? ["identity"] : []),
       "request",
       "plan",
       "deployment",
@@ -227,6 +230,10 @@ export async function createWeb2Journal(
       503,
     );
     integer(journal.revision, 0, Number.MAX_SAFE_INTEGER);
+    if (Object.hasOwn(journal, "identity")) {
+      journal.identity = communityIdentityFrom(journal.identity);
+      insist(!journal.request || journal.request.name === journal.identity.name, "web2_original_changed");
+    }
     insist(
       Array.isArray(journal.rejectedAuthorizations) &&
         journal.rejectedAuthorizations.length <= 32,
@@ -321,6 +328,7 @@ export async function createWeb2Journal(
       journal.installDraft = linuxWeb2DraftFrom(journal.installDraft);
       insist(
         journal.plan &&
+          canonical(journal.installDraft.images ?? null) === canonical(journal.identity?.images ?? null) &&
           canonical(journal.installDraft.configuration) ===
             canonical(journal.plan.config) &&
           canonical(journal.installDraft.deployment) ===
@@ -428,6 +436,7 @@ export async function createWeb2Journal(
     return linuxWeb2DraftFrom({
       schema: "pirate.linux-web2-draft/1",
       name: journal.request.name,
+      ...(journal.identity?.images ? { images: journal.identity.images } : {}),
       origin: journal.request.origin,
       deployment: journal.deployment,
       enrollment,

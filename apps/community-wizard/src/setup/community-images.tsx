@@ -151,7 +151,9 @@ export interface NameImagesPageProps {
   onInput?: (value: string) => void;
   onContinue?: () => void;
   busy?: boolean;
-  error?: "empty";
+  error?: "empty" | "long";
+  disabled?: boolean;
+  consent?: { checked: boolean; onChange: (checked: boolean) => void };
   images: Omit<CommunityImagesProps, "name">;
 }
 
@@ -161,13 +163,28 @@ export function NameImagesPage(props: NameImagesPageProps) {
     <SetupShell step="name">
       <SetupHeading title="Name your community" />
       <SetupField
-        error={props.error && "Enter a name."}
+        disabled={props.busy}
+        error={props.error === "long" ? "Use up to 63 characters." : props.error && "Enter a name."}
         label="Community name"
         onInput={props.onInput}
         value={props.value}
       />
       <CommunityImagesField {...props.images} name={props.value} />
-      <SetupAction label="Continue" loading={props.busy} onClick={props.onContinue} />
+      <Show when={props.consent}>
+        {(consent) => (
+          <label class="flex items-start gap-2 text-sm leading-5">
+            <input
+              type="checkbox"
+              class="mt-1"
+              disabled={props.busy}
+              checked={consent().checked}
+              onChange={(event) => consent().onChange(event.currentTarget.checked)}
+            />
+            I agree to show these images publicly on the installed community.
+          </label>
+        )}
+      </Show>
+      <SetupAction label="Continue" disabled={props.disabled} loading={props.busy} onClick={props.onContinue} />
     </SetupShell>
   );
 }

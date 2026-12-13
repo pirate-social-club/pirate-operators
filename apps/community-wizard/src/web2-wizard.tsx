@@ -25,10 +25,10 @@ import {
   ApprovalPage,
   ConnectDomainPage,
   ConnectWalletPage,
-  NamePage,
   StoragePage,
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
+import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
@@ -106,8 +106,6 @@ export function Web2Wizard() {
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
-  const [nameDraft, setNameDraft] = createSignal("");
-  const [nameError, setNameError] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal(false);
   const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
@@ -131,7 +129,7 @@ export function Web2Wizard() {
   const view = () => snapshot()?.view;
   const dns = () => view()?.dns ?? null;
   const hostname = () => dns()?.selection?.hostname ?? "";
-  const communityName = () => nameDraft().trim() || dns()?.selection?.name || view()?.selection?.name || "";
+  const communityName = () => view()?.identity?.name || dns()?.selection?.name || view()?.selection?.name || "";
   const dnsVerified = () => dns()?.control === "verified";
   const media = () => view()?.mediaStorage;
   /** The last reply's outcome when it came from a storage action. */
@@ -311,14 +309,12 @@ export function Web2Wizard() {
   };
   function go(next: Screen) {
     setFailure(null);
-    setNameError(false);
     setDomainError(false);
     setDnsNotice(undefined);
     setStorageError(undefined);
     speechKey.clear();
     setConnectError(undefined);
     if (next === "add-domain") setDomainDraft(hostname());
-    if (next === "name") setNameDraft(communityName());
     setScreen(next);
     window.scrollTo(0, 0);
   }
@@ -388,7 +384,7 @@ export function Web2Wizard() {
     else if (control === "unavailable") setDnsNotice("check-failed");
   }
   async function leaveAddresses() {
-    // The name stays a draft until dns-select stores it with the hostname.
+    // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
@@ -1307,14 +1303,13 @@ export function Web2Wizard() {
                 />
               </Match>
               <Match when={activeScreen() === "name"}>
-                <NamePage
-                  error={nameError() ? "empty" : undefined}
-                  onContinue={() => (nameDraft().trim() ? go("addresses") : setNameError(true))}
-                  onInput={(value) => {
-                    setNameDraft(value);
-                    setNameError(false);
+                <CommunityNameStep
+                  saved={view()?.identity}
+                  previousName={communityName()}
+                  busy={busy() || Boolean(view()?.busy)}
+                  onSave={async (identity) => {
+                    if (await perform(() => send("identity-save", { ...identity }))) go("addresses");
                   }}
-                  value={nameDraft()}
                 />
               </Match>
               <Match when={activeScreen() === "addresses"}>

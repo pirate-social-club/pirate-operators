@@ -1,3 +1,4 @@
+import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import { canReselectInstallation, reselectRegisteredPlan } from "./web2-installation-reselection.ts";
 import {
   approvalRenewable,
@@ -171,6 +172,7 @@ export interface Web2WizardView {
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
+  identity?: CommunityIdentity;
 }
 /** What an action reply adds to the view: storage, speech and Telegram
  * actions carry their typed outcome alongside the composed snapshot, so the
@@ -513,6 +515,7 @@ export async function createWeb2Setup(
       speechCredential: speechCache,
       telegram: telegramCache,
       dns: input.dns?.snapshot() ?? null,
+      ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       notice,
       policy: {
         chainId: policy.deployment.chainId,
@@ -588,6 +591,23 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "identity-save") {
+      insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
+        "web2_original_selection_changed", 409);
+      const next = { ...journal, identity: communityIdentityFrom(body), revision: revision + 1 };
+      busy = true;
+      try {
+        await save(next);
+        Object.assign(journal, next);
+      } catch (error) {
+        // A directory sync failure can follow a successful rename.
+        reopenRequired = true;
+        throw error;
+      } finally {
+        busy = false;
+      }
+      return snapshot();
+    }
     // An ambiguous first registration admits only status reads over the
     // existing running installation and the explicit redeem (Try again).
     insist(
@@ -640,8 +660,8 @@ export async function createWeb2Setup(
           "noticeAccepted",
         ]);
         insist(body.noticeAccepted === true, "pilot_notice_required", 409);
-        // The community name and origin are never operator-typed at this
-        // step: preparation consumes the DNS-proven selection, so the
+        // The saved display name is independent of the proven address.
+        // Preparation consumes the DNS-proven origin, so the
         // enrollment can only ever be prepared for the hostname the operator
         // actually proved control of. The same origin is what the signing
         // window shows and what the registrar's installed-site check reads.
@@ -653,7 +673,7 @@ export async function createWeb2Setup(
           409,
         );
         const selected: SelectionInput = {
-          name: dnsState.selection.name,
+          name: journal.identity?.name ?? dnsState.selection.name,
           origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
           controller: inputAddress(body.controller, "controller"),
           publisher: inputAddress(body.publisher, "publisher"),
