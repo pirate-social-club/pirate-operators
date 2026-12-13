@@ -15,6 +15,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import {
   publicReferenceAudioResource,
+  telegramReferenceBundle,
   telegramReferenceAudioPort,
 } from "./public-reference-audio.ts";
 import {
@@ -318,7 +319,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   TELEGRAM_SPEECH_ENDPOINT?: string;
   /** Optional pinned single-post study catalog JSON (pirate.telegram-public-study-post/1). */
   TELEGRAM_SELECTED_POST_JSON?: string;
-  /** Optional pinned reference-audio selection JSON (pirate.telegram-reference-audio-selection/1). */
+  /** Optional pinned reference-audio selection or reviewed clip bundle. */
   TELEGRAM_REFERENCE_AUDIO_JSON?: string;
   /** Optional same-origin `.pirate` handle claim proxy config JSON (unset disables proxy -> 404). */
   PIRATE_NAMES_PROXY_CONFIG_JSON?: string;
@@ -2169,6 +2170,7 @@ async function communityFetchBusiness(
       env.DB,
       config,
       publicReads,
+      env,
     );
     if (referenceAudio) return referenceAudio;
     const publicResource = await publicSongResource(
@@ -3029,6 +3031,7 @@ export class TelegramSignupFreeStateImplementation {
       const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
         ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
         : undefined;
+      const bundle = rawReference ? telegramReferenceBundle(rawReference, selection) : null;
       catalog = telegramSelectedPostCatalog({
         selection: selected,
         scope: registration,
@@ -3036,9 +3039,9 @@ export class TelegramSignupFreeStateImplementation {
         readIpfs: publicReads.transport,
         referenceAudio: rawReference
           ? verifiedTelegramReferenceAudio(
-              rawReference,
+              bundle?.selection ?? rawReference,
               selection,
-              telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+              telegramReferenceAudioPort({ bucket: env.MEDIA, origin, bundle }),
             )
           : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
       });

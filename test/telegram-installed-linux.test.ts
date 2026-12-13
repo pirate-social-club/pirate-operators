@@ -784,6 +784,71 @@ test("selected-post catalog, reference-audio readiness, and speech admission pol
     ),
   };
   selectedTelegramReferenceAudio(referenceSelection, parsedSelection);
+  // Pack independently pinned clips without writing to the running bucket.
+  // Reject changed bytes, wrong revisions, mixed-up ordering and reuse of output.
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const dir = await fs.mkdtemp(
+    path.join((await import("node:os")).tmpdir(), "clips-"),
+  );
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const write = (name: string, bytes: string | Uint8Array) =>
+    fs.writeFile(path.join(dir, name), bytes, { mode: 0o600 });
+  await write("post.json", JSON.stringify(selection));
+  await write("pins.json", JSON.stringify(referenceSelection));
+  for (const [id, bytes] of clipMap) await write(id + ".ogg", bytes);
+  const { packTelegramReferences } = await import(
+    "../deploy/linux/pack-telegram-references.ts"
+  );
+  const { telegramReferenceBundle } = await import(
+    "../services/public-reference-audio.ts"
+  );
+  const first = parsedLines[0]!;
+  await write(first.lineId + ".ogg", makeOggBytes("changed"));
+  await assert.rejects(
+    packTelegramReferences(dir),
+    /telegram_reference_bundle_invalid/,
+  );
+  await assert.rejects(fs.stat(path.join(dir, "reference.json")), {
+    code: "ENOENT",
+  });
+  await write(first.lineId + ".ogg", clipMap.get(first.lineId)!);
+  await packTelegramReferences(dir);
+  await assert.rejects(packTelegramReferences(dir), { code: "EEXIST" });
+  const packed = JSON.parse(
+    await fs.readFile(path.join(dir, "reference.json"), "utf8"),
+  );
+  const source = telegramReferenceBundle(packed, parsedSelection)!;
+  for (const line of parsedLines) {
+    assert.deepEqual(source.read(line)?.bytes, clipMap.get(line.lineId));
+    assert.equal(
+      source.read({ ...line, lineVersion: line.lineVersion + 1 }),
+      null,
+    );
+    assert.equal(
+      source.read({ ...line, lyricRevision: line.lyricRevision + 1 }),
+      null,
+    );
+  }
+  assert.throws(() =>
+    telegramReferenceBundle(
+      { ...packed, manifestSha256: txHash },
+      parsedSelection,
+    ),
+  );
+  assert.throws(() =>
+    telegramReferenceBundle(
+      { ...packed, audio: [...packed.audio].reverse() },
+      parsedSelection,
+    ),
+  );
+  assert.throws(() =>
+    telegramReferenceBundle({ ...packed, audio: [] }, parsedSelection),
+  );
+  assert.equal(
+    telegramReferenceBundle(referenceSelection, parsedSelection),
+    null,
+  );
 
   const readSite = async (request: Request) => {
     const url = new URL(request.url);

@@ -1,5 +1,16 @@
 import { sha256 } from "viem";
-import { bytes32, insist } from "../packages/community/common.ts";
+import {
+  selectedTelegramReferenceAudio,
+  selectedTelegramStudyPost,
+} from "./telegram-selected-post-catalog.ts";
+import {
+  bytes32,
+  insist,
+  exact,
+  object,
+  hashJson,
+  CommunityError,
+} from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { StudyLine } from "../packages/study/contracts.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
@@ -9,6 +20,71 @@ import {
   publicSongs,
   type PublicReadPorts,
 } from "./community-public.ts";
+
+type SelectedPost = ReturnType<typeof selectedTelegramStudyPost>;
+const invalid = "telegram_reference_bundle_invalid";
+
+// The original selection pins clips stored in MEDIA. A bundle supplies the
+// reviewed bytes too. Keep the two sources exclusive for the selected post.
+export function telegramReferenceBundle(value: unknown, post: SelectedPost) {
+  const row = object(value);
+  if (row.schema === "pirate.telegram-reference-audio-selection/1") return null;
+  exact(row, ["schema", "manifestSha256", "selection", "audio"]);
+  const pins = selectedTelegramReferenceAudio(row.selection, post);
+  const audio = row.audio;
+  insist(
+    row.schema === "pirate.telegram-reference-audio-bundle/1" &&
+      row.manifestSha256 === post.manifestSha256 &&
+      Array.isArray(audio) &&
+      audio.length === pins.clips.length &&
+      new TextEncoder().encode(JSON.stringify(row)).length <= 1024 * 1024,
+    invalid,
+    503,
+  );
+  const entries = new Map(
+    pins.clips.map((pin, index) => {
+      const encoded: unknown = audio[index];
+      insist(typeof encoded === "string", invalid, 503);
+      let raw: string;
+      try {
+        raw = atob(encoded);
+      } catch {
+        throw new CommunityError(invalid, 503);
+      }
+      insist(
+        raw.length === pin.byteLength &&
+          raw.length > 12 &&
+          raw.startsWith("OggS") &&
+          btoa(raw) === encoded,
+        invalid,
+        503,
+      );
+      const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+      insist(sha256(bytes) === pin.sha256, invalid, 503);
+      return [pin.lineId, { ...pin, bytes }] as const;
+    }),
+  );
+  return {
+    selection: row.selection,
+    read(line: StudyLine) {
+      const entry = entries.get(bytes32(line.lineId));
+      return entry &&
+        entry.lineVersion === line.lineVersion &&
+        line.postId === post.postId &&
+        line.communityId === post.communityId &&
+        line.chainId === post.chainId &&
+        line.postsContract === post.postsContract &&
+        line.lyricRevision === post.lyricRevision
+        ? entry
+        : null;
+    },
+  };
+}
+
+type ReferenceBindings = {
+  TELEGRAM_SELECTED_POST_JSON?: string;
+  TELEGRAM_REFERENCE_AUDIO_JSON?: string;
+};
 
 export const publicReferenceAudioKey = (line: StudyLine) =>
   `study-reference/${line.postId}/${line.lineId}.ogg`;
@@ -44,6 +120,7 @@ export async function publicReferenceAudioResource(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
+  bindings: ReferenceBindings = {},
 ): Promise<Response | null> {
   const url = new URL(request.url),
     match =
@@ -72,13 +149,45 @@ export async function publicReferenceAudioResource(
         (entry) => entry.line.lineId === lineId,
       )?.line;
   insist(line, "public_reference_unavailable", 404);
-  const clip = await admitted(bucket, line!);
+  const post =
+    bindings.TELEGRAM_SELECTED_POST_JSON &&
+    bindings.TELEGRAM_REFERENCE_AUDIO_JSON
+      ? selectedTelegramStudyPost(
+          JSON.parse(bindings.TELEGRAM_SELECTED_POST_JSON),
+        )
+      : undefined;
+  const bundle =
+    post && post.postId === postId
+      ? telegramReferenceBundle(
+          JSON.parse(bindings.TELEGRAM_REFERENCE_AUDIO_JSON!),
+          post,
+        )
+      : null;
+  if (bundle && post) {
+    insist(
+      post.origin === url.origin &&
+        post.communityId === config.communityId &&
+        record.transactionHash === post.transactionHash &&
+        hashJson(record.post) === post.manifestSha256 &&
+        record.post.media.some(
+          (m) => m.role === "lyrics" && m.sha256 === post.lyricsSha256,
+        ) &&
+        record.post.media.some(
+          (m) => m.role === "audio" && m.sha256 === post.audioSha256,
+        ),
+      "public_reference_unavailable",
+      404,
+    );
+  }
+  const clip = bundle ? bundle.read(line) : await admitted(bucket, line);
   insist(clip, "public_reference_unavailable", 404);
   return new Response(clip!.bytes, {
     headers: {
       "content-type": "audio/ogg",
       "content-length": String(clip!.byteLength),
-      "cache-control": "public, max-age=31536000, immutable",
+      "cache-control": bundle
+        ? "no-store"
+        : "public, max-age=31536000, immutable",
       etag: `"${clip!.sha256}"`,
       "x-content-type-options": "nosniff",
       "access-control-allow-origin": "*",
@@ -89,9 +198,12 @@ export async function publicReferenceAudioResource(
 export function telegramReferenceAudioPort(options: {
   bucket: R2Bucket;
   origin: string;
+  bundle?: ReturnType<typeof telegramReferenceBundle>;
 }): (line: StudyLine) => Promise<TelegramPublicAudio | null> {
   return async (line) => {
-    const clip = await admitted(options.bucket, line);
+    const clip = options.bundle
+      ? options.bundle.read(line)
+      : await admitted(options.bucket, line);
     return clip
       ? {
           url:
