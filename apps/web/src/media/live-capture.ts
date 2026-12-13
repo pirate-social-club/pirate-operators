@@ -34,6 +34,21 @@ export interface LiveCaptureOptions {
   readonly targetDurationSeconds?: number;
 }
 
+function playlistBody(text: string) {
+  return text.trimEnd().replace(/\r?\n#EXT-X-ENDLIST$/, "").trimEnd();
+}
+
+// Match the live ingest timing contract without rounding the muxer's EXTINF.
+function segmentTiming(text: string, path: string) {
+  const lines = text.split(/\r?\n/);
+  const duration = /^#EXTINF:([0-9]{1,3}(?:\.[0-9]{1,12})?),$/.exec(lines.at(-3) ?? "")?.[1];
+  const date = /^#EXT-X-PROGRAM-DATE-TIME:(.+)$/.exec(lines.at(-2) ?? "")?.[1];
+  if (lines[0] !== "#EXTM3U" || lines.at(-1) !== path || !duration || !date ||
+      !(Number(duration) > 0 && Number(duration) <= 60) ||
+      !Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date) return;
+  return duration + "," + date;
+}
+
 /** Starts browser-owned live HLS/CMAF capture from the already-previewed
  * camera stream. File writes are uploaded in completion order; playlist updates
  * therefore cannot overtake the init or media segment they name. */
@@ -77,76 +92,89 @@ export async function startLiveCapture(
 
   const uploaded: string[] = [];
   let bytes = 0;
-  let failed: Error | null = null;
+  let captureFailure: Error | undefined;
+  let canceled = false;
+  let finalized = false;
   let rejectError!: (error: Error) => void;
   const errorPromise = new Promise<void>((_resolve, reject) => {
     rejectError = reject;
   });
-  let uploadChain = Promise.resolve();
-  let pendingSequence = 0;
+  // A target or source can fail before start() hands the promise to the host.
+  void errorPromise.catch(() => {});
+  const asError = (error: unknown) => error instanceof Error ? error : new Error(String(error));
+
   type Part = { path: string; body: ArrayBuffer; metadata: LiveUploadMetadata };
-  const pending = new Map<number, Part>();
-  const uploadFile = async ({ path, body, metadata }: Part) => {
-    for (let attempt = 0; attempt < 3; attempt++) {
+  const pending = new Set<Part>();
+  let uploadChain = Promise.resolve();
+  const uploadFile = async (part: Part) => {
+    for (let attempt = 0; !canceled; attempt++) {
       try {
-        await options.upload(path, body, metadata);
+        await options.upload(part.path, part.body, part.metadata);
+        pending.delete(part);
+        uploaded.push(part.path);
+        bytes += part.body.byteLength;
         return;
       } catch (error) {
+        if (canceled) return;
         if (attempt === 2) throw error;
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
     }
   };
-  const acknowledge = (id: number, path: string, byteLength: number) => {
-    if (!pending.delete(id)) return;
-    uploaded.push(path);
-    bytes += byteLength;
-  };
   const enqueueUpload = (part: Part) => {
-    const id = ++pendingSequence;
-    pending.set(id, part);
-    uploadChain = uploadChain.then(async () => {
-      if (failed) throw failed;
-      const file = pending.get(id);
-      if (!file) return;
-      await uploadFile(file);
-      acknowledge(id, file.path, file.body.byteLength);
-    }).catch((error) => {
-      failed = error instanceof Error ? error : new Error(String(error));
-      rejectError(failed);
-      throw failed;
+    pending.add(part);
+    uploadChain = uploadChain.then(() => uploadFile(part));
+    // Keep the chain rejected so a playlist cannot overtake a failed segment.
+    // The source error path can enqueue a final segment without a waiting writer.
+    void uploadChain.catch(error => {
+      if (!canceled) rejectError(asError(error));
     });
     return uploadChain;
   };
-  const flushPending = async () => {
-    for (const [id, file] of [...pending.entries()]) {
-      await uploadFile(file);
-      acknowledge(id, file.path, file.body.byteLength);
-    }
-  };
-  // The playlist immediately following a segment carries its exact timing.
-  // Let the muxer finish that playlist before starting the segment request.
-  // A tab can disappear after the segment is confirmed but before the next PUT.
+
   let held: Part | undefined;
+  const failCapture = (error: unknown) => {
+    captureFailure ??= asError(error);
+    rejectError(captureFailure);
+    // Preserve the bytes even if the muxer never supplied timing. Only the
+    // service can decide whether a confirmed tail is safe to include in replay.
+    if (held) {
+      enqueueUpload(held);
+      held = undefined;
+    }
+    return captureFailure;
+  };
+  const sourceFailed = (error: unknown) => {
+    if (!canceled && !finalized) failCapture(error);
+  };
+
+  let lastPlaylist: string | undefined;
   const completePart = async (path: string, body: ArrayBuffer) => {
+    if (canceled || finalized) return;
+    if (captureFailure) throw captureFailure;
     const part = { path, body, metadata: { captureCompletedAtMs: Date.now() } };
     if (/^segment-\d+\.m4s$/.test(path)) {
-      if (held) throw new Error("live_segment_playlist_missing");
+      if (held) {
+        const error = failCapture(new Error("live_segment_playlist_missing"));
+        enqueueUpload(part);
+        throw error;
+      }
       held = part;
       return;
     }
-    if (held && path === "live.m3u8") {
-      const lines = new TextDecoder().decode(body).trimEnd().split(/\r?\n/);
-      const last = lines.at(-1) === "#EXT-X-ENDLIST" ? lines.length - 2 : lines.length - 1;
-      const duration = /^#EXTINF:([0-9.]+),$/.exec(lines[last - 2] ?? "")?.[1];
-      const date = /^#EXT-X-PROGRAM-DATE-TIME:(.+)$/.exec(lines[last - 1] ?? "")?.[1];
-      if (lines[last] !== held.path || !duration || !date) throw new Error("live_segment_timing_missing");
-      held.metadata.segmentTiming = duration + "," + date;
-      const segment = held;
-      held = undefined;
-      const uploaded = enqueueUpload(segment);
-      await Promise.all([uploaded, enqueueUpload(part)]);
-      return;
+    if (path === "live.m3u8") {
+      const text = playlistBody(new TextDecoder().decode(body));
+      if (held) {
+        const timing = segmentTiming(text, held.path);
+        if (!timing) throw failCapture(new Error("live_segment_timing_missing"));
+        held.metadata.segmentTiming = timing;
+        enqueueUpload(held);
+        held = undefined;
+        lastPlaylist = text;
+      } else if (text !== lastPlaylist) {
+        // At End the muxer repeats the last complete playlist with ENDLIST.
+        throw failCapture(new Error("live_segment_playlist_missing"));
+      }
     }
     await enqueueUpload(part);
   };
@@ -163,6 +191,13 @@ export async function startLiveCapture(
       segmentFormat: new CmafOutputFormat({ minimumFragmentDuration: 1 }),
       targetDuration: options.targetDurationSeconds ?? 2,
       live: true,
+      // The muxer knows the timing before the playlist target finalizes.
+      // Preserve it if the file write fails, but wait for the file to publish.
+      onPlaylist(text) {
+        if (!held) return;
+        const timing = segmentTiming(playlistBody(text), held.path);
+        if (timing) held.metadata.segmentTiming = timing;
+      },
       getPlaylistPath: () => "live.m3u8",
       getSegmentPath: (info) => `segment-${info.n}.m4s`,
       getInitPath: () => "init.m4s",
@@ -186,35 +221,51 @@ export async function startLiveCapture(
   const audioSource = new MediaStreamAudioTrackSource(audio, audioConfig, {
     timestampBase: "unix",
   });
-  videoSource.errorPromise.catch((error) => rejectError(error instanceof Error ? error : new Error(String(error))));
-  audioSource.errorPromise.catch((error) => rejectError(error instanceof Error ? error : new Error(String(error))));
+  videoSource.errorPromise.catch(sourceFailed);
+  audioSource.errorPromise.catch(sourceFailed);
   output.addVideoTrack(videoSource, { isRelativeToUnixEpoch: true });
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();
-  let ended = false;
   let encoderStoppedAtMs: number | undefined;
+  let stopping: Promise<void> | undefined;
+  let canceling: Promise<void> | undefined;
+  const stop = async () => {
+    if (!finalized) {
+      encoderStoppedAtMs = Date.now();
+      try {
+        videoSource.close();
+        audioSource.close();
+        await output.finalize();
+      } catch (error) {
+        failCapture(error);
+      }
+      finalized = true;
+      if (held) failCapture(new Error("live_segment_playlist_missing"));
+    }
+    await uploadChain.catch(() => {});
+    for (const part of pending) await uploadFile(part);
+    if (captureFailure) throw captureFailure;
+  };
   return {
     error: errorPromise,
     encoderStoppedAtMs: () => encoderStoppedAtMs,
     uploadedPaths: () => uploaded,
     bytesUploaded: () => bytes,
-    async stop() {
-      if (!ended) {
-        ended = true;
-        encoderStoppedAtMs ??= Date.now();
-        videoSource.close();
-        audioSource.close();
-        await output.finalize();
-      }
-      await uploadChain.catch(() => undefined);
-      await flushPending();
-      if (failed && pending.size) throw failed;
+    stop() {
+      if (canceling) return canceling;
+      // Concurrent callers share the drain. A later End may retry unacked files.
+      return stopping ??= stop().finally(() => { stopping = undefined; });
     },
     async cancel() {
-      if (ended) return;
-      ended = true;
-      await output.cancel().catch(() => {});
-      await uploadChain.catch(() => {});
+      if (stopping) return stopping.catch(() => {});
+      canceled = true;
+      held = undefined;
+      pending.clear();
+      canceling ??= (async () => {
+        if (!finalized) await output.cancel().catch(() => {});
+        await uploadChain.catch(() => {});
+      })();
+      return canceling;
     },
   };
 }
