@@ -581,6 +581,8 @@ export function Web2Wizard() {
     staged: Boolean(telegram()?.state === "pending" || telegram()?.pendingReplacement),
     error: telegramError(),
   });
+  const telegramPending = () => telegramSave().requested || telegramSave().staged;
+
   /** The runner answered this save: it keeps the token, not yet connected. */
   function confirmTelegram(requestId: string) {
     retainConfirmedTelegramRequest(requestId);
@@ -1411,6 +1413,9 @@ export function Web2Wizard() {
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
+                          deliveryOff={tg().state === "disconnecting"}
+                          pending={telegramPending()}
+                          cleanupPending={tg().cleanupPending}
                           onAdd={() => {
                             setTelegramToken("");
                             setTelegramError(undefined);
@@ -1423,9 +1428,7 @@ export function Web2Wizard() {
                             setTelegramReplacing(false);
                             setTelegramScreen("bot");
                           }}
-                          username={
-                            tg().state === "connected" || tg().state === "disconnecting" ? tg().username : undefined
-                          }
+                          username={tg().state === "connected" ? tg().username : undefined}
                         />
                       )}
                     </Show>
@@ -1451,6 +1454,7 @@ export function Web2Wizard() {
                 </Match>
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
+                    community={view()?.selection ?? undefined}
                     busy={telegramBusy()}
                     confirming={confirmsTelegramSave(telegramSave())}
                     error={telegramShownError(telegramSave())}
@@ -1482,6 +1486,8 @@ export function Web2Wizard() {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      deliveryOff={telegram()?.state === "disconnecting"}
+                      pending={telegramPending()}
                       cleanupMessage={
                         telegram()?.cleanupCustodyMissing
                           ? "A previous bot’s token file is missing on this server, so its webhook couldn’t be removed automatically. Restore it to retry, or revoke that bot in @BotFather."

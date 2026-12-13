@@ -1,4 +1,4 @@
-import { Show, createSignal } from "solid-js";
+import { Show, createSignal, type ParentProps } from "solid-js";
 import { Spinner } from "../design-system.ts";
 import { ConnectWalletPage } from "../setup/setup-pages.tsx";
 import { SetupField } from "../setup/setup-shell.tsx";
@@ -9,11 +9,14 @@ const issues = {
   "telegram-not-reached": "Couldn’t reach Telegram. Try again.",
   "telegram-save-unconfirmed": "Couldn’t confirm the save. Check again.",
 };
-export function LaunchTelegram(props: {
-  state: "telegram" | keyof typeof issues;
-  back: () => void;
-  finish: (skipped: boolean) => void;
-}) {
+/** Children sit between the BotFather link and the token, such as the bot's profile. */
+export function LaunchTelegram(
+  props: ParentProps<{
+    state: "telegram" | keyof typeof issues;
+    back: () => void;
+    finish: (skipped: boolean) => void;
+  }>,
+) {
   const [token, setToken] = createSignal("TELEGRAMFIXTURE1");
   const [issue, setIssue] = createSignal(props.state === "telegram" ? undefined : props.state);
   const action = () =>
@@ -37,6 +40,7 @@ export function LaunchTelegram(props: {
       >
         Open BotFather
       </a>
+      {props.children}
       <div class="grid gap-2">
         <SetupField
           type="password"

@@ -13,6 +13,7 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
 const bot = "@harborlightsbot";
+const community = { name: "Harbor Lights", communityId: "harbor-lights" };
 const token = "TELEGRAMFIXTURE1";
 
 export const LiveTelegram: Story = {
@@ -29,7 +30,31 @@ export const ConnectTelegram: Story = {
 };
 export const TelegramStep: Story = {
   name: "telegram-step",
-  render: () => <ConnectTelegramPage onSkip={back} value="" />,
+  render: () => <ConnectTelegramPage community={community} onSkip={back} value="" />,
+};
+export const LiveTelegramPending: Story = {
+  name: "live-telegram-pending",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <TelegramRow pending onAdd={back} />
+    </StatusPage>
+  ),
+};
+export const LiveTelegramReplacement: Story = {
+  name: "live-telegram-replacement",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <TelegramRow pending onAdd={back} onOpen={back} username={bot} />
+    </StatusPage>
+  ),
+};
+export const LiveTelegramOff: Story = {
+  name: "live-telegram-off",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <TelegramRow deliveryOff onOpen={back} />
+    </StatusPage>
+  ),
 };
 export const LiveTelegramConnected: Story = {
   name: "live-telegram-connected",
@@ -77,6 +102,7 @@ export const TelegramDisconnectError: Story = {
   name: "telegram-disconnect-error",
   render: () => (
     <TelegramBotPage
+      deliveryOff
       disconnectError="Couldn’t disconnect from Telegram. Try again."
       onBack={back}
       username={bot}

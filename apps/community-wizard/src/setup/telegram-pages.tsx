@@ -5,28 +5,46 @@
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show, type ParentProps } from "solid-js";
 import { Button, IconTelegramLogo, buttonVariants, cn } from "../design-system.ts";
+import { CommunityIdentityCard } from "./community-images.tsx";
 import { SetupAlert, SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
 
 export interface TelegramRowProps {
   /** The bot's @username once connected. */
   username?: string;
+  pending?: boolean;
+  deliveryOff?: boolean;
+  cleanupPending?: boolean;
   onAdd?: () => void;
   onOpen?: () => void;
 }
 
 /** The Telegram row under the live address. */
 export function TelegramRow(props: TelegramRowProps) {
+  const action = () => {
+    if (props.deliveryOff) return { label: "Telegram off", text: "Review", name: "Review Telegram disconnect" };
+    if (props.pending) return { label: "Telegram pending", text: "Resume", name: "Resume Telegram setup" };
+    return { label: "Telegram", text: "Add", name: "Add Telegram" };
+  };
   return (
-    <SetupRow
-      addLabel="Add Telegram"
-      icon={<IconTelegramLogo class="size-[22px]" />}
-      label="Telegram"
-      onAdd={props.onAdd}
-      onOpen={props.onOpen}
-      openLabel={`Telegram bot ${props.username}`}
-      value={props.username}
-    />
+    <div class="flex flex-col gap-3 [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
+      <SetupRow
+        addLabel={action().name}
+        addText={action().text}
+        icon={<IconTelegramLogo class="size-[22px]" />}
+        label={action().label}
+        onAdd={props.deliveryOff ? props.onOpen : props.onAdd}
+        onOpen={props.onOpen}
+        openLabel={`Telegram bot ${props.username}`}
+        value={props.deliveryOff ? undefined : props.username}
+      />
+      <Show when={props.username && !props.deliveryOff && props.pending}>
+        <Button onClick={props.onAdd} size="sm" variant="outline">Resume Telegram setup</Button>
+      </Show>
+      <Show when={props.username && !props.deliveryOff && props.cleanupPending}>
+        <p class="text-sm text-muted-foreground">Open the bot to finish removing the previous webhook.</p>
+      </Show>
+    </div>
   );
 }
 
@@ -41,6 +59,7 @@ const TELEGRAM_ERRORS: Record<TelegramError, string> = {
 const TELEGRAM_FIELD_ERRORS: TelegramError[] = ["empty", "rejected", "not-saved"];
 
 export interface ConnectTelegramPageProps {
+  community?: { name: string; communityId: string; avatarSrc?: string };
   value: string;
   onInput?: (value: string) => void;
   /** Save, or Check again while `confirming`. */
@@ -68,7 +87,7 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         code={refusal()?.code}
         error={inField() ? message() : undefined}
         label="Bot token"
-        line="Create a bot with BotFather, then copy its token."
+        line="People can study songs in Telegram without a Pirate account. Create a bot in BotFather and paste its token here."
         link={{ label: "Open BotFather", href: "https://t.me/BotFather" }}
         note={inField() ? undefined : message()}
         onAction={props.onContinue}
@@ -78,6 +97,20 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         title="Connect Telegram"
         value={props.value}
       />
+      <Show when={props.community}>
+        {(community) => (
+          <div class="grid gap-2">
+            <CommunityIdentityCard
+              label="Community profile"
+              name={community().name}
+              communityId={community().communityId}
+              avatarSrc={community().avatarSrc}
+              detail="Community"
+            />
+            <p class="text-sm text-muted-foreground">Set the bot name and photo in BotFather to match your community.</p>
+          </div>
+        )}
+      </Show>
     </SetupShell>
   );
 }
@@ -89,6 +122,8 @@ export interface TelegramBotPageProps {
   onReplace?: () => void;
   onDisconnect?: () => void;
   disconnecting?: boolean;
+  deliveryOff?: boolean;
+  pending?: boolean;
   /** Shown when Telegram could not confirm disconnecting; retry stays available. */
   disconnectError?: string;
   /** Shown when a retired bot's webhook deletion still needs confirmation. */
@@ -104,6 +139,11 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
     <SetupShell>
       <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
       {props.children}
+      <p class="text-base leading-6 text-muted-foreground">
+        {props.deliveryOff
+          ? "Local delivery is off. Finish disconnecting to remove the webhook."
+          : "Send /start to the bot in Telegram to try a song without a Pirate account."}
+      </p>
       <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show when={!props.disconnectError && props.cleanupPending}>
         <SetupAlert>{props.cleanupMessage ?? "Previous bot webhook wasn’t removed yet. Try again."}</SetupAlert>
@@ -132,16 +172,18 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
           size="lg"
           variant="outline"
         >
-          Replace
+          {props.pending ? "Resume Telegram setup" : "Replace"}
         </Button>
-        <a
-          class={cn(buttonVariants({ size: "lg" }), "px-6")}
-          href={`https://t.me/${props.username.replace(/^@/, "")}`}
-          rel="noreferrer"
-          target="_blank"
-        >
-          Open in Telegram
-        </a>
+        <Show when={!props.deliveryOff}>
+          <a
+            class={cn(buttonVariants({ size: "lg" }), "px-6")}
+            href={`https://t.me/${props.username.replace(/^@/, "")}`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            Open in Telegram
+          </a>
+        </Show>
       </div>
     </SetupShell>
   );

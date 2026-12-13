@@ -292,7 +292,15 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
     await expect(page.getByText("Couldn’t disconnect from Telegram. Try again.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await expect(page.getByRole("link", { name: "Open in Telegram" })).toHaveCount(0);
     await checkLayout("telegram-disconnect-error");
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(heading("Your community is live")).toBeVisible();
+    await expect(page.getByText("Telegram off", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Telegram bot @harbornightsbot" })).toHaveCount(0);
+    await checkLayout("telegram-off");
+    await page.getByRole("button", { name: "Review Telegram disconnect" }).click();
+    await expect(heading("Telegram")).toBeVisible();
     expect((await f.state()).telegram?.state).toBe("disconnecting");
     expect((await f.state()).telegram?.cleanupPending).toBe(true);
     await expect(lstat(f.telegramDirectory + "/bot-token.secret")).rejects.toThrow(/ENOENT/);

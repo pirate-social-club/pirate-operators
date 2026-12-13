@@ -38,7 +38,7 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
 const preview: Preview = {
   decorators: [withDocumentA11yScope],
   parameters: {
-    options: { storySort: { order: ["Wizard", ["Screens", ["Community preview", ["Setup", "Options", "Recovery"]], "Flows", "Parts"]] } },
+    options: { storySort: { order: ["Wizard", ["Screens", ["Community preview", ["Setup", "Identity", "Options", "Recovery"]], "Flows", "Parts"]] } },
     layout: "fullscreen",
     a11y: { test: "error" },
   },
