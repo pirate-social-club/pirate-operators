@@ -1,3 +1,4 @@
+import { NameControlClockSkew } from "../../../packages/community/name-control-clock.ts";
 import type { Hex } from "viem";
 import { normalize } from "viem/ens";
 import {
@@ -189,6 +190,7 @@ function checkProof(
   now: number,
   fresh: boolean,
 ) {
+  let verifiedAt: number;
   try {
     exact(object(proof), ["schema", "keyId", "body", "signature"]);
     const v = verifyRecord(proof, ports.verifier.trust);
@@ -200,7 +202,8 @@ function checkProof(
       "expiresAt",
     ]);
     bytes32(v.evidenceDigest);
-    integer(v.verifiedAt, 1, now);
+    integer(now, 1, Number.MAX_SAFE_INTEGER);
+    verifiedAt = integer(v.verifiedAt, 1, Number.MAX_SAFE_INTEGER);
     integer(
       v.expiresAt,
       v.verifiedAt + 1,
@@ -215,6 +218,7 @@ function checkProof(
   } catch {
     throw new CommunityError("web2_name_verification_invalid", 409);
   }
+  if (verifiedAt > now) throw new CommunityError("web2_name_clock_skew", 503);
 }
 
 function checkAllocation(
@@ -330,6 +334,8 @@ async function call<T>(
     return structuredClone(result);
   } catch (error) {
     if (error instanceof CommunityError) {
+      if (code === "web2_name_verifier_unavailable" && error instanceof NameControlClockSkew)
+        throw new CommunityError("web2_name_clock_skew", 503);
       if (code === "web2_name_verifier_unavailable" && error.code === "name_control_not_confirmed")
         throw new CommunityError("web2_name_verification_invalid", 409);
       if (code === "web2_origin_issuer_unavailable" && error.code === "origin_already_reserved" && error.status === 409)
