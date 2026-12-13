@@ -163,6 +163,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
@@ -1809,7 +1810,7 @@ async function communityFetchBusiness(
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
       return { config, ports: runtime };
-    });
+    }, ports.now);
     if (live) {
       // Include the time to read the playlist or segment. Binary responses
       // bypass reply(), and JSON replies were created before this measurement.
@@ -2192,7 +2193,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
-        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId),
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
       };
       return reply(feed);
     }
@@ -2681,12 +2682,23 @@ export async function communityScheduled(
       (async () => {
         await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
         await recoverLivePublications(env);
-        await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
-        const [study] = await Promise.allSettled([
-          maintainWeb2Study(env, deployment, ports, config),
-          alignWeb2Karaoke(env, deployment, ports, config),
+        const [liveCleanup, studyWork] = await Promise.allSettled([
+          cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
+          (async () => {
+            await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
+            const [study] = await Promise.allSettled([
+              maintainWeb2Study(env, deployment, ports, config),
+              alignWeb2Karaoke(env, deployment, ports, config),
+            ]);
+            if (study.status === "rejected") throw study.reason;
+          })(),
         ]);
-        if (study.status === "rejected") throw study.reason;
+        const subErrors = [
+          ...(liveCleanup.status === "rejected" ? [liveCleanup.reason] : []),
+          ...(studyWork.status === "rejected" ? [studyWork.reason] : []),
+        ];
+        if (subErrors.length > 1) throw new AggregateError(subErrors, "community_scheduled_failed");
+        if (subErrors.length) throw subErrors[0];
       })(),
     ]);
     const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
@@ -2718,6 +2730,16 @@ export async function communityScheduled(
   }
   try {
     await recoverLivePublications(env);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await cleanupExpiredLiveReplayMedia(
+      env.DB,
+      env.MEDIA,
+      deployment.directoryProfile.communityId,
+      provided?.now,
+    );
   } catch (error) {
     failures.push(error);
   }
