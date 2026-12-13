@@ -526,9 +526,11 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     const panel = waitingDialog.querySelector("[data-very-verifier-panel]");
     expect(panel).not.toBeNull();
     expect(panel!.textContent).toContain("Scan with the Very app");
-    expect(
-      panel!.querySelector('img[alt="Scan with Very to verify this claim"]'),
-    ).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(
+        panel!.querySelector('img[alt="Scan with Very to verify this claim"]'),
+      ).not.toBeNull();
+    });
     const openLink = panel!.querySelector<HTMLAnchorElement>(
       'a[href^="https://verify.example/palm"]',
     );
@@ -765,9 +767,11 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(dialog.textContent).toContain(
         "Open Very to scan your palm, or scan the QR code below.",
       );
-      expect(
-        dialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
-      ).not.toBeNull();
+      await vi.waitFor(() => {
+        expect(
+          dialog.querySelector('img[alt="Scan with Very to verify this claim"]'),
+        ).not.toBeNull();
+      });
       const openLink = dialog.querySelector<HTMLAnchorElement>('a[href^="veros://verify"]');
       expect(openLink?.getAttribute("href")).toBe(verosUrl);
       expect(openLink?.getAttribute("target")).toBeNull();
