@@ -81,17 +81,24 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   let disposed = false;
   const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(null);
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshVersion = 0;
+  const stopRefreshing = () => {
+    clearTimeout(refreshTimer);
+    // A read already in flight must not restore an old host or schedule another poll.
+    refreshVersion++;
+  };
   const refreshActive = async () => {
-    if (disposed || broadcast() || !ports.active || !ports.resume) return;
-    let watch = !!previous();
+    if (disposed || !ports.active || !ports.resume) return;
+    const version = refreshVersion;
+    let current: ActiveLiveHost | null | undefined;
     try {
-      const current = await ports.active();
-      watch = !!current;
-      if (!disposed && !busy() && !broadcast()) setPrevious(current);
+      current = await ports.active();
     } catch {
-      // Go live also checks for an existing broadcast before it can start.
+      // Even the first lookup can fail. Keep the last known host and retry.
     }
-    if (!disposed && !broadcast() && watch) refreshTimer = setTimeout(refreshActive, 2000);
+    if (version !== refreshVersion) return;
+    if (current !== undefined) setPrevious(current);
+    if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
   void refreshActive();
   let stopPulses: (() => void) | undefined;
@@ -160,7 +167,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   onCleanup(() => {
     disposed = true;
-    clearTimeout(refreshTimer);
+    stopRefreshing();
     stopPulses?.();
     void capture()?.cancel().catch(() => undefined);
     stream()?.getTracks().forEach((track) => track.stop());
@@ -208,6 +215,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setError("Camera or microphone access is off.");
       return;
     }
+    stopRefreshing();
     setBusy(true);
     setError("");
     try {
@@ -240,11 +248,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       monitor(started.id, session, currentStream);
       setCapture(session);
       setBroadcast(started);
-      clearTimeout(refreshTimer);
       props.onGoLive?.(started);
     } catch {
       setError(prior ? "Couldn’t resume. Check the other page and try again." : "The live could not be started safely.");
-      if (!prior) void refreshActive();
+      if (!broadcast()) void refreshActive();
     } finally {
       setBusy(false);
     }
