@@ -25,6 +25,7 @@ import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
+  readonly audio?: boolean;
 }
 export interface LiveBroadcastPorts {
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
@@ -53,6 +54,22 @@ export interface LiveBroadcastFlowProps {
 
 function requestId() {
   return `live-${crypto.randomUUID()}`;
+}
+
+function stopTracks(tracks: Iterable<MediaStreamTrack>) {
+  for (const track of tracks) track.stop();
+}
+
+function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly MediaStreamTrack[]): MediaStream {
+  if (typeof MediaStream === "function") {
+    return new MediaStream([videoTrack, ...audioTracks]);
+  }
+  const tracks = [videoTrack, ...audioTracks];
+  return {
+    getTracks: () => [...tracks],
+    getVideoTracks: () => [videoTrack],
+    getAudioTracks: () => [...audioTracks],
+  } as unknown as MediaStream;
 }
 
 /** Production host live surface: camera preview with a title, then Go live,
@@ -102,9 +119,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   void refreshActive();
   let stopPulses: (() => void) | undefined;
-  const monitor = (id: string, session: LiveCaptureSession, media: MediaStream) => {
+  let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
+  const monitor = (id: string, session: LiveCaptureSession, initialMedia: MediaStream) => {
     let stopped = false, pending = false;
     const heartbeat = ports.heartbeat;
+    const watchedTracks = new Set<MediaStreamTrack>();
     const pulse = async () => {
       if (stopped || pending || !heartbeat) return;
       pending = true;
@@ -115,7 +134,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (!stopped && error instanceof Error &&
             ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(error.message)) {
           stop();
-          media.getTracks().forEach(track => track.stop());
+          const currentTracks = stream()?.getTracks() ?? [];
+          stopTracks(currentTracks.length ? currentTracks : initialMedia.getTracks());
           void session.cancel().catch(() => undefined);
           setError("This camera is no longer broadcasting.");
         }
@@ -124,21 +144,40 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
     };
     const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
-    const stop = () => {
-      stopped = true;
-      clearInterval(timer);
-      for (const track of media.getTracks()) track.removeEventListener("ended", reportFailure);
-    };
     const reportFailure = () => {
       if (stopped || disposed) return;
       stop();
       setError("The live upload stopped. End the live and try again.");
       void heartbeat?.(id, true).catch(() => undefined);
     };
+    const syncTracks = (media: MediaStream) => {
+      if (stopped) return;
+      const nextTracks = new Set(media.getTracks());
+      for (const track of watchedTracks) {
+        if (!nextTracks.has(track)) {
+          track.removeEventListener("ended", reportFailure);
+          watchedTracks.delete(track);
+        }
+      }
+      for (const track of nextTracks) {
+        if (!watchedTracks.has(track)) {
+          track.addEventListener("ended", reportFailure);
+          watchedTracks.add(track);
+        }
+      }
+    };
+    const stop = () => {
+      stopped = true;
+      clearInterval(timer);
+      for (const track of watchedTracks) track.removeEventListener("ended", reportFailure);
+      watchedTracks.clear();
+      updateMonitoredTracks = undefined;
+    };
     stopPulses = stop;
-    for (const track of media.getTracks()) track.addEventListener("ended", reportFailure);
+    updateMonitoredTracks = syncTracks;
+    syncTracks(initialMedia);
     session.error.catch(reportFailure);
-    if (media.getTracks().some(track => track.readyState === "ended")) reportFailure();
+    if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
   // One request id per flow, so a retried Go live reuses the same setup.
@@ -146,7 +185,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
 
   void (async () => {
     try {
-      const opened = await ports.openPreview({ facingMode: facingMode() });
+      const opened = await ports.openPreview({ facingMode: "user" });
       if (disposed) {
         opened?.getTracks().forEach((track) => track.stop());
         return;
@@ -190,19 +229,76 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     props.onClose();
   };
   const flipCamera = async () => {
-    if (flipping()) return;
+    if (flipping() || busy()) return;
+    const startedPhase = phase();
+    if (startedPhase === "ended") return;
+    const startedCapture = capture();
+    const previousStream = stream();
+    const existingAudioTracks = (previousStream?.getAudioTracks() ?? [])
+      .filter((track) => track.readyState !== "ended");
+    const keepAudio = existingAudioTracks.length > 0;
+    const next = facingMode() === "user" ? "environment" : "user";
+
     setFlipping(true);
     setError("");
-    const next = facingMode() === "user" ? "environment" : "user";
     try {
-      stream()?.getTracks().forEach((track) => track.stop());
-      setStream(null);
-      const opened = await ports.openPreview({ facingMode: next });
+      const opened = await ports.openPreview({ facingMode: next, audio: !keepAudio });
       if (!opened) throw new Error("No camera stream");
-      setStream(opened);
+
+      const openedTracks = opened.getTracks();
+      const nextVideoTrack = opened.getVideoTracks().find((track) => track.readyState !== "ended");
+      if (!nextVideoTrack) {
+        stopTracks(openedTracks);
+        throw new Error("No camera video track");
+      }
+
+      if (disposed || phase() !== startedPhase || capture() !== startedCapture) {
+        stopTracks(openedTracks);
+        return;
+      }
+
+      const usedNewTracks = new Set<MediaStreamTrack>([nextVideoTrack]);
+      if (!keepAudio) {
+        for (const track of opened.getAudioTracks()) {
+          if (track.readyState !== "ended") usedNewTracks.add(track);
+        }
+      }
+      for (const track of openedTracks) {
+        if (!usedNewTracks.has(track)) track.stop();
+      }
+
+      if (startedCapture) {
+        try {
+          await startedCapture.replaceVideoTrack(nextVideoTrack);
+        } catch (replaceError) {
+          stopTracks(usedNewTracks);
+          throw replaceError;
+        }
+        if (disposed || phase() !== startedPhase || capture() !== startedCapture) {
+          stopTracks(usedNewTracks);
+          return;
+        }
+      }
+
+      const nextStream = keepAudio
+        ? combineStream(nextVideoTrack, existingAudioTracks)
+        : opened;
+
+      if (startedCapture) {
+        updateMonitoredTracks?.(nextStream);
+      }
+
+      const previousVideoTracks = previousStream?.getVideoTracks() ?? [];
+      setStream(nextStream);
       setFacingMode(next);
+
+      for (const track of previousVideoTracks) {
+        if (track !== nextVideoTrack) track.stop();
+      }
     } catch {
-      setError("The other camera could not be opened.");
+      if (!disposed && phase() === startedPhase && capture() === startedCapture) {
+        setError("The other camera could not be opened.");
+      }
     } finally {
       setFlipping(false);
     }
@@ -210,7 +306,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
-    if (busy() || (prior ? !prior.interrupted : !title().trim())) return;
+    if (busy() || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
@@ -313,7 +409,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Flip camera"
       class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-      disabled={flipping()}
+      disabled={flipping() || busy() || phase() === "ended"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
@@ -353,7 +449,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
       // Waits for the camera preview: with no payment step, a host can type a
       // title before the camera has opened.
-      disabled={busy() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
+      disabled={busy() || flipping() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
       loading={busy()}
       onClick={() => void goLive()}
       type="button"

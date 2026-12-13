@@ -8,8 +8,19 @@ type Muxer = {
   target: (info: { path: string }) => Sink;
   format: { onPlaylist?: (text: string) => void };
 };
+type RecordedSample = {
+  data: { id?: string; close?: () => void };
+  timestamp: number;
+  duration: number;
+  closed: boolean;
+  close: () => void;
+};
 let muxer: Muxer;
 let video: { fail: (error: Error) => void };
+let videoConfig: Record<string, unknown> | undefined;
+let addedSamples: RecordedSample[] = [];
+let nextVideoAddError: Error | undefined;
+let audioInstances = 0;
 let finalize: () => Promise<void>;
 vi.mock("mediabunny", () => {
   class Source {
@@ -17,17 +28,61 @@ vi.mock("mediabunny", () => {
     errorPromise = new Promise<void>((_, reject) => { this.fail = reject; });
     close() {}
   }
+  class MockAudioSource extends Source {
+    constructor() {
+      super();
+      audioInstances++;
+    }
+  }
+  class MockVideoSample {
+    data: { id?: string; close?: () => void };
+    timestamp: number;
+    duration: number;
+    closed = false;
+    constructor(data: { id?: string; close?: () => void }, init: { timestamp: number; duration?: number }) {
+      this.data = data;
+      this.timestamp = init.timestamp;
+      this.duration = init.duration ?? 0;
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.data?.close?.();
+    }
+  }
+  class MockVideoSampleSource {
+    config: Record<string, unknown>;
+    closed = false;
+    constructor(config: Record<string, unknown>) {
+      this.config = config;
+      videoConfig = config;
+    }
+    async add(sample: RecordedSample) {
+      if (nextVideoAddError) {
+        const error = nextVideoAddError;
+        nextVideoAddError = undefined;
+        throw error;
+      }
+      addedSamples.push(sample);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
   return {
     canEncodeVideo: () => true, canEncodeAudio: () => true,
     Quality: class {}, CmafOutputFormat: class {},
     HlsOutputFormat: class { constructor(options: object) { return options; } },
     PathedTarget: class { constructor(_: string, create: Muxer["target"]) { return create; } },
     BufferTarget: class { constructor(options: Sink) { return options; } },
-    MediaStreamVideoTrackSource: Source, MediaStreamAudioTrackSource: Source,
+    MediaStreamVideoTrackSource: Source, MediaStreamAudioTrackSource: MockAudioSource,
+    VideoSampleSource: MockVideoSampleSource, VideoSample: MockVideoSample,
     Output: class {
       constructor(options: Muxer) { muxer = options; }
-      addVideoTrack(source: Source) { video = source; }
-      addAudioTrack() {}
+      addVideoTrack(source: Source | MockVideoSampleSource) {
+        if ("fail" in source) video = source;
+      }
+      addAudioTrack(source: Source) { video = source; }
       async start() {}
       async cancel() {}
       finalize() { return finalize(); }
@@ -43,15 +98,23 @@ const encode = (text: string) => new TextEncoder().encode(text).buffer;
 
 async function camera(upload = vi.fn<LiveCaptureOptions["upload"]>(async () => {})) {
   vi.stubGlobal("isSecureContext", true);
-  const tracks = () => [{ getSettings: () => ({}) }];
-  const stream = { getVideoTracks: tracks, getAudioTracks: tracks } as unknown as MediaStream;
+  addedSamples = [];
+  nextVideoAddError = undefined;
+  videoConfig = undefined;
+  audioInstances = 0;
+  const videoTrack = { kind: "video", readyState: "live", getSettings: () => ({ width: 1280, height: 720 }) };
+  const audioTrack = { kind: "audio", readyState: "live", getSettings: () => ({}) };
+  const stream = {
+    getVideoTracks: () => [videoTrack],
+    getAudioTracks: () => [audioTrack],
+  } as unknown as MediaStream;
   finalize = async () => {};
   const session = await startLiveCapture({ stream, upload });
   const failed = vi.fn();
   session.error.catch(failed);
   const { target, format } = muxer;
   const emit = (path: string, body: string) => target({ path }).onFinalize(encode(body));
-  return { session, failed, upload, emit, format, video };
+  return { session, failed, upload, emit, format, video, videoTrack, audioTrack };
 }
 
 afterEach(() => {
@@ -206,4 +269,107 @@ test("End releases a stalled writer and preserves the muxer tail despite a late 
   expect(failed).not.toHaveBeenCalled();
   expect(session.uploadedPaths()).toEqual([segment, "live.m3u8", "segment-2.m4s", "live.m3u8", "live.m3u8"]);
   expect(upload.mock.calls.at(-1)?.[1]).toEqual(encode(tail + "#EXT-X-ENDLIST\n"));
+});
+
+function fakeProcessorRegistry() {
+  type FakeFrame = { id: string; timestamp: number; closed: boolean; close: () => void };
+  const controllers = new Map<object, ReadableStreamDefaultController<FakeFrame>>();
+  const canceled = new Set<object>();
+  let failNext: Error | undefined;
+  class FakeMediaStreamTrackProcessor {
+    readable: ReadableStream<FakeFrame>;
+    constructor({ track }: { track: object }) {
+      if (failNext) {
+        const error = failNext;
+        failNext = undefined;
+        throw error;
+      }
+      this.readable = new ReadableStream<FakeFrame>({
+        start(controller) {
+          controllers.set(track, controller);
+        },
+        cancel() {
+          canceled.add(track);
+        },
+      });
+    }
+  }
+  vi.stubGlobal("MediaStreamTrackProcessor", FakeMediaStreamTrackProcessor);
+  return {
+    push(track: object, id: string, timestamp = 0) {
+      const frame: FakeFrame = {
+        id,
+        timestamp,
+        closed: false,
+        close() { this.closed = true; },
+      };
+      controllers.get(track)!.enqueue(frame);
+      return frame;
+    },
+    isCanceled: (track: object) => canceled.has(track),
+    failNextProcessor: (error: Error) => { failNext = error; },
+  };
+}
+
+test("replaceVideoTrack continues the recording, monotonic stream clock and microphone across camera flips", async () => {
+  const processors = fakeProcessorRegistry();
+  const { session, failed, videoTrack } = await camera();
+  expect(videoConfig).toMatchObject({ sizeChangeBehavior: "cover" });
+  expect(audioInstances).toBe(1);
+
+  const f1 = processors.push(videoTrack, "front-1", 0);
+  const f2 = processors.push(videoTrack, "front-2", 33_333);
+  await vi.waitFor(() => expect(addedSamples).toHaveLength(2));
+  expect(f1.closed).toBe(true);
+  expect(f2.closed).toBe(true);
+
+  const rearTrack = { kind: "video", readyState: "live", getSettings: () => ({ width: 1920, height: 1080 }) } as unknown as MediaStreamTrack;
+  await session.replaceVideoTrack(rearTrack);
+  expect(processors.isCanceled(videoTrack)).toBe(true);
+  expect(audioInstances).toBe(1);
+
+  // Rear camera frame timestamps reset to 0, yet the encoded stream clock stays strictly monotonic.
+  const r1 = processors.push(rearTrack, "rear-1", 0);
+  const r2 = processors.push(rearTrack, "rear-2", 33_333);
+  await vi.waitFor(() => expect(addedSamples).toHaveLength(4));
+  expect(r1.closed).toBe(true);
+  expect(r2.closed).toBe(true);
+  expect(addedSamples.map(s => s.data.id)).toEqual(["front-1", "front-2", "rear-1", "rear-2"]);
+  expect(addedSamples[1]!.timestamp).toBeGreaterThan(addedSamples[0]!.timestamp);
+  expect(addedSamples[2]!.timestamp).toBeGreaterThan(addedSamples[1]!.timestamp);
+  expect(addedSamples[3]!.timestamp).toBeGreaterThan(addedSamples[2]!.timestamp);
+  expect(failed).not.toHaveBeenCalled();
+
+  await session.stop();
+  expect(processors.isCanceled(rearTrack)).toBe(true);
+});
+
+test("replaceVideoTrack retains the previous camera when the replacement track is invalid or processor setup fails", async () => {
+  const processors = fakeProcessorRegistry();
+  const { session, failed, videoTrack } = await camera();
+
+  processors.push(videoTrack, "front-1", 0);
+  await vi.waitFor(() => expect(addedSamples).toHaveLength(1));
+
+  const endedTrack = { kind: "video", readyState: "ended", getSettings: () => ({}) } as unknown as MediaStreamTrack;
+  await expect(session.replaceVideoTrack(endedTrack)).rejects.toThrow("live_capture_invalid_video_track");
+  expect(processors.isCanceled(videoTrack)).toBe(false);
+
+  const audioOnlyTrack = { kind: "audio", readyState: "live", getSettings: () => ({}) } as unknown as MediaStreamTrack;
+  await expect(session.replaceVideoTrack(audioOnlyTrack)).rejects.toThrow("live_capture_invalid_video_track");
+  expect(processors.isCanceled(videoTrack)).toBe(false);
+
+  const brokenRear = { kind: "video", readyState: "live", getSettings: () => ({}) } as unknown as MediaStreamTrack;
+  processors.failNextProcessor(new Error("processor unavailable"));
+  await expect(session.replaceVideoTrack(brokenRear)).rejects.toThrow("processor unavailable");
+  expect(processors.isCanceled(videoTrack)).toBe(false);
+
+  // Previous camera continues feeding frames uninterrupted.
+  processors.push(videoTrack, "front-2", 33_333);
+  await vi.waitFor(() => expect(addedSamples).toHaveLength(2));
+  expect(addedSamples.map(s => s.data.id)).toEqual(["front-1", "front-2"]);
+  expect(failed).not.toHaveBeenCalled();
+
+  await session.stop();
+  await expect(session.replaceVideoTrack(brokenRear)).rejects.toThrow("live_capture_closed");
 });
