@@ -15,7 +15,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import {
   publicReferenceAudioResource,
-  telegramReferenceBundle,
+  telegramReferenceBindings,
   telegramReferenceAudioPort,
 } from "./public-reference-audio.ts";
 import {
@@ -32,7 +32,6 @@ import type {
 import { telegramApi } from "./telegram-api.ts";
 import { telegramPublishedCatalog } from "./telegram-catalog.ts";
 import {
-  selectedTelegramStudyPost,
   telegramSelectedPostCatalog,
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
@@ -3019,31 +3018,23 @@ export class TelegramSignupFreeStateImplementation {
       );
     }
     let catalog;
-    if (env.TELEGRAM_SELECTED_POST_JSON) {
-      const selected = JSON.parse(env.TELEGRAM_SELECTED_POST_JSON),
-        selection = selectedTelegramStudyPost(selected);
+    const references = telegramReferenceBindings(env);
+    if (references) {
+      const { selected, post, pins, bundle } = references;
       telegramCheck(
-        selection.communityId === config.communityId &&
-          selection.origin === origin,
+        post.communityId === config.communityId && post.origin === origin,
         "telegram_wrong_community",
         503,
       );
-      const rawReference = env.TELEGRAM_REFERENCE_AUDIO_JSON
-        ? JSON.parse(env.TELEGRAM_REFERENCE_AUDIO_JSON)
-        : undefined;
-      const bundle = rawReference ? telegramReferenceBundle(rawReference, selection) : null;
+      const read = telegramReferenceAudioPort({ bucket: env.MEDIA, origin, bundle });
       catalog = telegramSelectedPostCatalog({
         selection: selected,
         scope: registration,
         readSite: selfFetch,
         readIpfs: publicReads.transport,
-        referenceAudio: rawReference
-          ? verifiedTelegramReferenceAudio(
-              bundle?.selection ?? rawReference,
-              selection,
-              telegramReferenceAudioPort({ bucket: env.MEDIA, origin, bundle }),
-            )
-          : telegramReferenceAudioPort({ bucket: env.MEDIA, origin }),
+        referenceAudio: pins
+          ? verifiedTelegramReferenceAudio(pins, post, read)
+          : read,
       });
     } else {
       catalog = telegramPublishedCatalog({
@@ -3225,7 +3216,7 @@ export class TelegramSignupFreeStateImplementation {
       }
       return await (await this.compose()).fetch(request);
     } catch (error) {
-      if (error instanceof TelegramError)
+      if (error instanceof TelegramError || error instanceof CommunityError)
         return Response.json(
           { error: error.code },
           { status: error.status, headers: { "cache-control": "no-store" } },

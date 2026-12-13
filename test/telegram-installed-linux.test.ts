@@ -3044,8 +3044,172 @@ const config :Workerd.Config=(extensions=[(modules=[
         body: JSON.stringify(payload),
       });
 
+    // Exercise file bindings through the installed gateway. The bucket already
+    // has different bytes for every line, so a fallback cannot pass this check.
+    const packDir = await mkdtemp(join(root, "clips-"));
+    const postFile = join(packDir, "post.json");
+    const referenceFile = join(packDir, "reference.json");
+    const identity = {
+      chainId: 6343,
+      postsContract: input.config.postsContract,
+      communityId,
+      postId,
+      lyricRevision: lyricsObj.revision,
+    };
+    const selected = {
+      schema: "pirate.telegram-public-study-post/1",
+      ...identity,
+      origin,
+      transactionHash: publishTxHash,
+      manifestSha256: postManifestPin.sha256,
+      lyricsSha256: lyricsPin.sha256,
+      audioSha256: audioPin.sha256,
+    };
+    const clips = await Promise.all(
+      parsedLines.slice(0, 2).map(async (line, i) => {
+        const bytes = makeOggBytes(`packed-${i}`);
+        await writeFile(join(packDir, line.lineId + ".ogg"), bytes, {
+          mode: 0o600,
+        });
+        return {
+          lineId: line.lineId,
+          lineVersion: line.lineVersion,
+          sha256: sha256(bytes),
+          byteLength: bytes.length,
+        };
+      }),
+    );
+    const pins = {
+      schema: "pirate.telegram-reference-audio-selection/1",
+      ...identity,
+      clips,
+    };
+    const postJson = JSON.stringify(selected);
+    await writeFile(postFile, postJson, { mode: 0o600 });
+    await writeFile(join(packDir, "pins.json"), JSON.stringify(pins), {
+      mode: 0o600,
+    });
+    const { packTelegramReferences } = await import(
+      "../deploy/linux/pack-telegram-references.ts"
+    );
+    await packTelegramReferences(packDir);
+    const referenceJson = await readFile(referenceFile, "utf8");
+    const packed = JSON.parse(referenceJson);
+    const reference = (index = 0) =>
+      httpsCall({
+        port: listenPort,
+        ca: tlsCa,
+        serverName: originHost,
+        host: originHost,
+        path: `/api/public/study-reference/${postId}/${parsedLines[index]!.lineId}`,
+      });
+    const originalBindings = graph.applicationBindings;
+    graph.applicationBindings = [
+      ...originalBindings,
+      { name: "TELEGRAM_SELECTED_POST_JSON", file: postFile },
+      { name: "TELEGRAM_REFERENCE_AUDIO_JSON", file: referenceFile },
+    ];
+    await t.test(
+      "packed references serve only pinned bytes over HTTPS",
+      async () => {
+        await startServeBoot("packed");
+        try {
+          for (const index of [0, 1, 0]) {
+            const response = await reference(index);
+            assert.equal(response.status, 200);
+            assert.equal(response.headers["content-type"], "audio/ogg");
+            assert.equal(response.headers["cache-control"], "no-store");
+            assert.equal(response.headers.etag, `"${clips[index]!.sha256}"`);
+            assert.deepEqual(
+              response.body,
+              Buffer.from(makeOggBytes(`packed-${index}`)),
+            );
+          }
+          assert.equal((await reference(2)).status, 404);
+          assert.equal(
+            (await postWebhook({ update_id: 899 }, "bad-secret")).status,
+            403,
+          );
+        } finally {
+          await stopWorkerd();
+        }
+      },
+    );
+    const stale = hashText("other-manifest");
+    const foreign = hashText("other-community");
+    for (const [label, post, audio, error] of [
+      ["malformed post", "{", referenceJson, "telegram_selected_post_invalid"],
+      ["empty audio", postJson, "", "telegram_reference_bundle_invalid"],
+      ["malformed audio", postJson, "{", "telegram_reference_bundle_invalid"],
+      [
+        "invalid pins",
+        postJson,
+        JSON.stringify({ ...packed, selection: {} }),
+        "telegram_reference_bundle_invalid",
+      ],
+      [
+        "changed bytes",
+        postJson,
+        JSON.stringify({ ...packed, audio: [...packed.audio].reverse() }),
+        "telegram_reference_bundle_invalid",
+      ],
+      [
+        "wrong origin",
+        JSON.stringify({ ...selected, origin: "https://other.example" }),
+        referenceJson,
+      ],
+      [
+        "wrong community",
+        JSON.stringify({ ...selected, communityId: foreign }),
+        JSON.stringify({
+          ...packed,
+          selection: { ...pins, communityId: foreign },
+        }),
+      ],
+      [
+        "stale manifest",
+        JSON.stringify({ ...selected, manifestSha256: stale }),
+        JSON.stringify({ ...packed, manifestSha256: stale }),
+      ],
+    ] as const) {
+      await t.test(`reference rejects ${label}`, async (check) => {
+        await writeFile(postFile, post);
+        await writeFile(referenceFile, audio);
+        await startServeBoot(label);
+        try {
+          const checkError = (
+            response: Awaited<ReturnType<typeof httpsCall>>,
+          ) => {
+            assert.equal(response.status, error ? 503 : 404);
+            assert.equal(response.headers["cache-control"], "no-store");
+            assert.deepEqual(JSON.parse(response.body.toString()), {
+              error: error ?? "public_reference_unavailable",
+            });
+          };
+          await check.test("public GET", async () =>
+            checkError(await reference()),
+          );
+          if (error) {
+            await check.test("webhook", async () =>
+              checkError(await postWebhook({ update_id: 899 })),
+            );
+          }
+        } finally {
+          await stopWorkerd();
+        }
+      });
+    }
+    graph.applicationBindings = originalBindings;
+
     // 3. Start REAL installed Linux workerd (Boot #1)!
     await startServeBoot("boot-1");
+    const stored = await reference();
+    assert.equal(stored.status, 200);
+    assert.equal(
+      stored.headers["cache-control"],
+      "public, max-age=31536000, immutable",
+    );
+    assert.deepEqual(stored.body, Buffer.from(makeOggBytes("linux-ref-0")));
 
     // Verify wrong secret, GET method, and group chat update handling on real workerd.
     assert.equal(

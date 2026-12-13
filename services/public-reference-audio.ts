@@ -23,6 +23,7 @@ import {
 
 type SelectedPost = ReturnType<typeof selectedTelegramStudyPost>;
 const invalid = "telegram_reference_bundle_invalid";
+const maxBindingBytes = 1024 * 1024;
 
 // The original selection pins clips stored in MEDIA. A bundle supplies the
 // reviewed bytes too. Keep the two sources exclusive for the selected post.
@@ -37,7 +38,7 @@ export function telegramReferenceBundle(value: unknown, post: SelectedPost) {
       row.manifestSha256 === post.manifestSha256 &&
       Array.isArray(audio) &&
       audio.length === pins.clips.length &&
-      new TextEncoder().encode(JSON.stringify(row)).length <= 1024 * 1024,
+      new TextEncoder().encode(JSON.stringify(row)).length <= maxBindingBytes,
     invalid,
     503,
   );
@@ -85,6 +86,73 @@ type ReferenceBindings = {
   TELEGRAM_SELECTED_POST_JSON?: string;
   TELEGRAM_REFERENCE_AUDIO_JSON?: string;
 };
+
+function parseBinding<T>(
+  json: string,
+  code: string,
+  validate: (value: unknown) => T,
+): T {
+  try {
+    insist(
+      json.length <= maxBindingBytes &&
+        new TextEncoder().encode(json).length <= maxBindingBytes,
+      code,
+      503,
+    );
+    return validate(JSON.parse(json));
+  } catch {
+    // The operator supplied this binding. Never expose parser details or
+    // report a malformed server configuration as a client input error.
+    throw new CommunityError(code, 503);
+  }
+}
+
+type References = {
+  selected: unknown;
+  post: SelectedPost;
+  pins?: unknown;
+  bundle?: ReturnType<typeof telegramReferenceBundle>;
+};
+
+// Linux wraps env per request. Retain at most one verified pack per isolate,
+// keyed by both complete bindings, never the request, env or publication proof.
+let lastPack: {
+  postJson: string;
+  audioJson: string;
+  references: References;
+} | undefined;
+
+export function telegramReferenceBindings(
+  bindings: ReferenceBindings,
+  requestedPostId?: string,
+): References | null {
+  const postJson = bindings.TELEGRAM_SELECTED_POST_JSON;
+  const audioJson = bindings.TELEGRAM_REFERENCE_AUDIO_JSON;
+  if (postJson === undefined) {
+    insist(audioJson === undefined, "telegram_reference_binding_incomplete", 503);
+    return null;
+  }
+  if (lastPack?.postJson === postJson && lastPack.audioJson === audioJson) {
+    const { references } = lastPack;
+    return requestedPostId && requestedPostId !== references.post.postId
+      ? null
+      : references;
+  }
+  const { selected, post } = parseBinding(
+    postJson,
+    "telegram_selected_post_invalid",
+    (selected) => ({ selected, post: selectedTelegramStudyPost(selected) }),
+  );
+  if (requestedPostId && post.postId !== requestedPostId) return null;
+  if (audioJson === undefined) return { selected, post };
+  const references = parseBinding(audioJson, invalid, (audio) => {
+    const bundle = telegramReferenceBundle(audio, post);
+    if (!bundle) selectedTelegramReferenceAudio(audio, post);
+    return { selected, post, pins: bundle?.selection ?? audio, bundle };
+  });
+  if (references.bundle) lastPack = { postJson, audioJson, references };
+  return references;
+}
 
 export const publicReferenceAudioKey = (line: StudyLine) =>
   `study-reference/${line.postId}/${line.lineId}.ogg`;
@@ -149,21 +217,10 @@ export async function publicReferenceAudioResource(
         (entry) => entry.line.lineId === lineId,
       )?.line;
   insist(line, "public_reference_unavailable", 404);
-  const post =
-    bindings.TELEGRAM_SELECTED_POST_JSON &&
-    bindings.TELEGRAM_REFERENCE_AUDIO_JSON
-      ? selectedTelegramStudyPost(
-          JSON.parse(bindings.TELEGRAM_SELECTED_POST_JSON),
-        )
-      : undefined;
-  const bundle =
-    post && post.postId === postId
-      ? telegramReferenceBundle(
-          JSON.parse(bindings.TELEGRAM_REFERENCE_AUDIO_JSON!),
-          post,
-        )
-      : null;
-  if (bundle && post) {
+  const references = telegramReferenceBindings(bindings, postId);
+  const bundle = references?.bundle;
+  if (bundle) {
+    const { post } = references;
     insist(
       post.origin === url.origin &&
         post.communityId === config.communityId &&
