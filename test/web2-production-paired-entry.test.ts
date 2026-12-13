@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { Resolver } from "node:dns/promises";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -383,6 +383,26 @@ test("paired prepare succeeds with managed record absent and late grant transpor
           }), { mode: 0o600, flag: "wx" });
           await assert.rejects(createProductionWeb2BootstrapInputs(configPath), /production_issuer_private_key_refused/);
           await writeFile(configPath, canonical(backendConfiguration), { mode: 0o600 });
+          // Recovery precedes both the binding and storage journal readers.
+          // A refusal must release the foreground lease for ordinary startup.
+          const lock = join(directory, "web2-renewal-cutover.json");
+          const mixed = join(directory, "web2-signing-sidecar.json");
+          const bound = join(directory, "web2-bound-runtime.json");
+          const bytes = JSON.stringify({schema: "pirate.web2-renewal-cutover/1", archiveDigest: "a".repeat(64)}) + "\n";
+          await writeFile(mixed, "null", {mode:0o600,flag:"wx"});
+          await writeFile(lock, bytes, {mode:0o600,flag:"wx"});
+          await writeFile(bound, "{}", {mode:0o600,flag:"wx"});
+          const {openForegroundInstallation} = await import("../deploy/linux/web2-service.ts");
+          for (const reason of ["web2_renewal_cutover_changed","web2_renewal_bound_release_required"]) {
+            const waiting = await createProductionWeb2BootstrapInputs(configPath);
+            if (reason === "web2_renewal_cutover_changed") await writeFile(lock, bytes.replace("a".repeat(64),"b".repeat(64)));
+            await assert.rejects(openForegroundInstallation(waiting, directory), {code:reason});
+            assert.equal(await readFile(mixed,"utf8"),"null");
+            await writeFile(lock,bytes);
+          }
+          await unlink(mixed);
+          await unlink(bound);
+          await unlink(lock);
         }
         capturedFactory = await createProductionWeb2BootstrapInputs(configPath, {
           hostedTransport: transport, managedTransport: countingManagedTransport, dnsResolver: resolver,

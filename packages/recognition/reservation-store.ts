@@ -67,6 +67,36 @@ export class ReservationStore {
     insist(gate?.reservation_id===id,"recognition_catalog_pending",409);
     return {operation_id:operation,request_sha256:request};
   }
+  /** A candidate only. Recheck the same facts atomically when yielding. */
+  async queuedBlocker(p: AcceptedIntent) {
+    const row=await this.database.withSession("first-primary").prepare(`SELECT r.reservation_id,r.intent_json
+      FROM shared_recognition_original_gate g JOIN shared_recognition_reservations r
+        ON r.reservation_id=g.reservation_id AND r.namespace=g.namespace
+      WHERE g.namespace=? AND r.community_id=? AND r.reservation_id<>? AND r.state='queued'
+        AND r.recording_id IS NULL AND r.posting_json IS NULL AND r.publication_json IS NULL
+        AND r.disposition_sha256 IS NULL
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls c WHERE c.reservation_id=r.reservation_id)`)
+      .bind(this.namespace,p.communityId,reservationId(p)).first<{reservation_id:string;intent_json:string}>();
+    if(!row) return null;
+    const old=acceptedIntent(JSON.parse(row.intent_json));
+    return old.communityId===p.communityId && old.namespace===this.namespace &&
+      reservationId(old)===row.reservation_id && old.ownerAuthorizationSha256!==p.ownerAuthorizationSha256 ? old : null;
+  }
+  /** A retired intent can yield its own fence until dispatch wins the race.
+   * Keep its reservation and both quota charges for later reconciliation. */
+  async yieldUndispatched(p: AcceptedIntent) {
+    const id=reservationId(p);
+    insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
+    const result=await this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL
+      WHERE namespace=? AND reservation_id=?
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations
+          WHERE reservation_id=? AND namespace=? AND community_id=? AND intent_sha256=? AND intent_json=?
+            AND state='queued' AND recording_id IS NULL AND posting_json IS NULL AND publication_json IS NULL
+            AND disposition_sha256 IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`)
+      .bind(this.namespace,id,id,this.namespace,p.communityId,hashJson(p),canonical(p),id).run();
+    return result.meta.changes===1;
+  }
   /** The last step before the provider request: journal the call as unknown and
    * move the reservation out of queued, under the fence this reservation holds.
    * Only one run can insert it; any other run stops here without sending. From

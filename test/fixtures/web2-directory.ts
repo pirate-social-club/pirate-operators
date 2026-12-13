@@ -36,18 +36,20 @@ export async function web2DirectoryFixture(
   count = 1,
   fault = "",
   policies?: Web2CommunityConfig["policies"],
+  identity?: Pick<Web2CommunityConfig, "chainId" | "controller"> & { publisher?: Hex },
 ) {
+  const chainId = identity?.chainId ?? 31337;
   const config: Web2CommunityConfig = {
     schema: "pirate.community-config/4",
-    chainId: 31337,
+    chainId,
     directory: a("1"),
     communityKey: h("d"),
-    communityId: directoryInstanceId(31337, h("d")),
+    communityId: directoryInstanceId(chainId, h("d")),
     installationId: h("e"),
     configurationRevision: 1,
     postsContract: a("3"),
-    controller: a("4"),
-    publisher: a("5"),
+    controller: identity?.controller ?? a("4"),
+    publisher: identity?.publisher ?? a("5"),
     operatorPayments: a("0"),
     learningRecords: a("0"),
     app: { label: "Web2 community", origin: "https://community.example" },
@@ -66,7 +68,7 @@ export async function web2DirectoryFixture(
   };
   const profile = validateWeb2Profile({
     schema: "pirate.web2-directory/3",
-    chainId: 31337,
+    chainId,
     directory: config.directory,
     directoryCodeHash: build.runtimeCodeHash,
     directoryAbiSha256: build.abiSha256,
@@ -247,7 +249,7 @@ export async function web2DirectoryFixture(
     transport: custom({
       async request({ method, params }) {
         if (method === "eth_chainId")
-          return fault === "chain" ? "0x1" : "0x7a69";
+          return fault === "chain" ? "0x1" : "0x" + chainId.toString(16);
         if (method === "eth_getCode")
           return fault === "code" ? "0x6000" : directoryV3Runtime;
         if (method === "eth_getBlockByNumber") {

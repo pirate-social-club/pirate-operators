@@ -31,8 +31,16 @@ import {
   planDocument,
 } from "../packages/community/hosted-enrollment.ts";
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
+import { web2PrivatePracticeActivationBodyFor } from "../packages/community/web2-private-practice-activation.ts";
+import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";
+import { web2ActivationProposal } from "../apps/community-wizard/server/web2-activation-setup.ts";
+import { readPracticeEvidence } from "../deploy/linux/web2-renewal-practice.ts";
+import { web2PrivatePracticeActorModules, type Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
 import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
-import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
+import {
+  ownerGrantDigest,
+  validateOwnerGrant,
+} from "../packages/release/owner-grant.ts";
 import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import {
   acquireOperation,
@@ -62,6 +70,7 @@ import {
 } from "../deploy/linux/public-ingress.ts";
 import {
   createWeb2Installation,
+  type Web2InstallationHostInputs,
   publishingActivationAdmissionBufferMs,
   publishingActivationStartAdmissionBufferMs,
 } from "../deploy/linux/web2-local-installation.ts";
@@ -74,6 +83,8 @@ import {
   availablePort,
   installationAuthorityFixture,
 } from "./fixtures/linux-web2-installation.ts";
+import { renewalInstallation } from "./fixtures/web2-renewal-installation.ts";
+import type { Web2PublishingAttachment } from "../deploy/linux/web2-operator-inputs.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
 const execute = promisify(execFile);
@@ -141,6 +152,7 @@ interface DockerFixtureState {
   restarting?: boolean;
   dead?: boolean;
   stopDelayMs?: number;
+  loseStopReply?: boolean;
   startCount: number;
   stopCount: number;
   nextStartBootFailures?: number;
@@ -253,7 +265,10 @@ if (cmd[0] === "info") {
   latest.running = false;
   latest.pid = 0;
   latest.exitCode = 0;
+  const loseReply = latest.loseStopReply;
+  delete latest.loseStopReply;
   save(latest);
+  if (loseReply) process.exit(1);
   process.stdout.write(latest.containerId + "\\n");
 } else if (cmd[0] === "container" && cmd[1] === "start") {
   const s = load();
@@ -731,13 +746,18 @@ async function releaseSafeTempRoot(preferred: string) {
 /** Full real createWeb2Installation harness (real chain authority, real signed
  * release + host admission, real createLocalController + Docker stub, real
  * startPublicIngress HTTPS reverse proxy + HTTPS upstream). */
-async function createInstallationHarness(
+export async function createInstallationHarness(
   t: TestContext,
-  options: { approvalExpiresAt?: number } = {},
+  options: {
+    approvalExpiresAt?: number;
+    offline?: Awaited<ReturnType<typeof renewalInstallation>>;
+    practice?: Web2PrivatePracticePolicySelection;
+  } = {},
 ) {
-  const auth = await installationAuthorityFixture();
-  t.after(auth.close);
-  if (options.approvalExpiresAt !== undefined) {
+  const { offline } = options;
+  const auth = offline ?? (await installationAuthorityFixture());
+  if ("close" in auth) t.after(auth.close);
+  if ("chain" in auth && options.approvalExpiresAt !== undefined) {
     // The same community before its registration reached the chain.
     const enrollment = parseEnrollment({
       schema: "pirate.hosted-enrollment/1",
@@ -786,6 +806,10 @@ async function createInstallationHarness(
   for (const name of dirs) await mkdir(join(root, name), { mode: 0o700 });
   const planDir = join(root, "plan");
   const runtimeDir = join(root, "runtime");
+  if (options.practice?.dance) {
+    options.practice.dance.rendererStateRoot = join(runtimeDir, "renderer");
+    options.practice.learning!.karaokeOperator.stateRoot = join(runtimeDir, "operator");
+  }
   const ingressDataDir = join(root, "ingress-data");
   await mkdir(join(ingressDataDir, "pki", "authorities", "local"), {
     recursive: true,
@@ -911,7 +935,7 @@ async function createInstallationHarness(
   // Build minimal immutable FullRelease tree.
   const keys = generateKeyPairSync("ed25519");
   const privateKey = keys.privateKey.export({ format: "der", type: "pkcs8" });
-  const trust: TrustAnchor = {
+  const trust: TrustAnchor = offline?.joined ? offline.f.host.trust : {
     keyId: "web2-activation-test-key",
     spki: keys.publicKey
       .export({ format: "der", type: "spki" })
@@ -942,6 +966,10 @@ async function createInstallationHarness(
   ]) {
     put(path, "// fixture\n");
   }
+  if (options.practice)
+    for (const module of web2PrivatePracticeActorModules({
+      study: true, dance: !!options.practice.dance,
+    })) put(module.output, "// fixture module\n");
   put("wizard/index.html", "<!doctype html>\n");
   for (const path of [
     "application.mjs",
@@ -991,7 +1019,8 @@ async function createInstallationHarness(
   for (const path of files.keys()) await chmod(join(releaseRoot, path), 0o444);
   await freeze(releaseRoot);
 
-  const installationId = "web2-activation-restart-fixture";
+  const installationId =
+    offline?.first.selection.scope.hostInstallationId ?? "web2-activation-restart-fixture";
   const imageId = "sha256:" + "c".repeat(64);
   const fullReleaseBody: FullRelease = {
     schema: "pirate.complete-linux-web2-release/1",
@@ -1047,12 +1076,11 @@ async function createInstallationHarness(
     sourceDigest: "0x" + canonicalDigest(sourceHashes),
     imageId,
   };
-  const release = signRecord(fullReleaseBody, trust, privateKey);
-  const applicationRelease = signRecord(
-    web2ApplicationReleaseBody(fullReleaseBody),
-    trust,
-    privateKey,
-  );
+  const issue = <T>(body: T) => offline?.joined
+    ? offline.f.host.sign(body)
+    : signRecord(body, trust, privateKey);
+  const release = issue(fullReleaseBody);
+  const applicationRelease = issue(web2ApplicationReleaseBody(fullReleaseBody));
 
   // Docker socket + fake docker executable.
   const socket = join(root, "docker.sock");
@@ -1127,9 +1155,12 @@ async function createInstallationHarness(
   };
   const targetDigest = web2TargetDigest(target, ingress, runtimeDir);
 
-  let currentNowMs = Date.now();
+  let currentNowMs = offline?.initialMs ?? Date.now();
   let admissionExpiresAtMs = currentNowMs + 3_600_000;
-  const admissionFile = join(root, "host-admission.json");
+  const admissionFile = join(
+    root,
+    offline ? "web2-host-admission.json" : "host-admission.json",
+  );
   const writeAdmission = async (expiresAtMs: number) => {
     admissionExpiresAtMs = expiresAtMs;
     const body = {
@@ -1148,21 +1179,41 @@ async function createInstallationHarness(
     };
     await writeFile(
       admissionFile,
-      canonical(signRecord(body, trust, privateKey)) + "\n",
+      canonical(issue(body)) + "\n",
       { mode: 0o600 },
     );
   };
-  await writeAdmission(admissionExpiresAtMs);
+  if (!offline) await writeAdmission(admissionExpiresAtMs);
 
   // Hook fake-docker start -> optionally flip capabilitiesPayload to active!
   // We observe startCount changes via a small poller or wrapper; even simpler:
   // wrap upstreamServer handler to inspect docker-state.json's startCount!
+  let practiceProposal: Awaited<ReturnType<typeof web2ActivationProposal>>["sidecar"] | undefined;
   upstreamServer.removeAllListeners("request");
   upstreamServer.on("request", (req, res) => {
     void (async () => {
       const state = await docker.readState();
       if (!state.running) {
         req.socket.destroy();
+        return;
+      }
+      if (options.practice && req.url === "/health") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({
+            schema: "pirate.community-application/1",
+            danceOwnerContextExpiresAt: practiceProposal?.expiresAtSeconds,
+          }));
+        return;
+      }
+      if (
+        offline &&
+        req.url?.startsWith("/.well-known/pirate-community.json?")
+      ) {
+        const response = await offline.readback(req.url, prepared.binding);
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(response));
         return;
       }
       if (req.url === "/api/public/community") {
@@ -1181,6 +1232,7 @@ async function createInstallationHarness(
         return;
       }
       if (req.url === "/api/capabilities") {
+        if (offline) offline.capabilities++;
         if (capabilityWarmupFalseRemaining > 0) {
           capabilityWarmupFalseRemaining--;
           res
@@ -1200,6 +1252,9 @@ async function createInstallationHarness(
                 schema: "pirate.community-capabilities/1",
                 upload: true,
                 publication: true,
+                ...(options.practice
+                  ? { study: true, studyRuntime: "private-v5", learningServiceMode: "internal" }
+                  : {}),
               }
             : capabilitiesPayload;
         res
@@ -1224,7 +1279,7 @@ async function createInstallationHarness(
       {},
       holder.pidNamespace,
     );
-    const svc = await createWeb2Installation({
+    const inputs: Web2InstallationHostInputs = {
       release,
       applicationRelease,
       trust,
@@ -1232,6 +1287,9 @@ async function createInstallationHarness(
       target,
       ingress,
       chain: auth.authority,
+      ...(options.practice
+        ? { privatePracticeTemplate: options.practice }
+        : {}),
       currentAdmissionFile: admissionFile,
       minimumGeneration: 1,
       planDirectory: planDir,
@@ -1241,9 +1299,12 @@ async function createInstallationHarness(
         onNowRead?.();
         return currentNowMs;
       },
-      signProfile: async (body) => signRecord(body, trust, privateKey),
-    });
-    return { service: svc, lease };
+      signProfile: async (body) => issue(body),
+    };
+    const service = offline
+      ? await offline.open(inputs, body => issue(body))
+      : await createWeb2Installation(inputs);
+    return { service, lease };
   };
 
   const activationFile = join(
@@ -1349,10 +1410,13 @@ async function createInstallationHarness(
     ...attBody,
     digest: hashJson(attBody) as `0x${string}`,
   };
-  const writeSignedActivation = async (managedProfileGeneration?: number) => {
+  const writeSignedActivation = async (
+    managedProfileGeneration?: number,
+    attachment: Web2PublishingAttachment = baseAttachment,
+  ) => {
     const body = web2PublishingActivationBodyFor({
       plan: planForActivation,
-      attachment: baseAttachment,
+      attachment,
       ...(managedProfileGeneration !== undefined
         ? {
             managedProfileHash: hashText(
@@ -1362,7 +1426,7 @@ async function createInstallationHarness(
           }
         : {}),
     });
-    const signed = signRecord(body, trust, privateKey);
+    const signed = issue(body);
     await writeFile(activationFile, canonical(signed) + "\n", { mode: 0o600 });
     return canonicalDigest(body);
   };
@@ -1376,10 +1440,52 @@ async function createInstallationHarness(
     docker,
     initialStartedAt,
     firstService,
+    prepared,
     firstLease: firstOpened.lease,
     openService,
     writeAdmission,
     writeSignedActivation,
+    async retainPracticeApproval(restartElapsedMs: number) {
+      assert(practiceProposal);
+      await writeFile(join(planDir, "wizard", "web2-activation-sidecar.json"),
+        canonical({...practiceProposal, confirmedOnChain:true, live:true,
+          transactionHash:hashText("activation"), restartElapsedMs}) + "\n",
+        {flag:"wx",mode:0o600});
+    },
+    async activatePractice() {
+      assert(offline && options.practice?.learning);
+      const pin = await offline.revisionTwo(options.practice.learning.contract);
+      if (options.practice.dance) {
+        const { sidecar } = await web2ActivationProposal(offline.draft, {
+          communityId: offline.draft.enrollment.communityId,
+          directoryAddress: offline.draft.configuration.directory,
+          learningRecords: options.practice.learning.contract,
+          danceVerdicts: options.practice.dance.source.domain.verifier,
+        }, 1700000000);
+        assert.equal(sidecar.configurationSha256, pin.sha256);
+        assert.equal(sidecar.configurationUri, pin.uri);
+        practiceProposal = sidecar;
+      }
+      const body = web2PrivatePracticeActivationBodyFor({
+        danceOwnerContextExpiresAtSeconds: practiceProposal?.expiresAtSeconds,
+        plan: planForActivation,
+        configurationRevision: 2,
+        configurationUri: pin.uri,
+        configurationSha256: pin.sha256,
+        activationTransactionHash: hashText("activation"),
+        privatePractice: options.practice,
+      });
+      const path = join(
+        dirname(admissionFile),
+        "web2-private-practice-activation.json",
+      );
+      await writeFile(
+        path,
+        canonical(issue(body)) + "\n",
+        { mode: 0o600 },
+      );
+      return canonicalDigest(body);
+    },
     setNow: (ms: number) => {
       currentNowMs = ms;
     },
@@ -2037,5 +2143,377 @@ test(
       releaseLastCall?.();
       await f.close();
     }
+  },
+);
+
+test(
+  "install-first renewal recovers signed B after A expires and rechecks the applied instance",
+  { timeout: 120_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const h = await createInstallationHarness(t, { offline });
+    let service = h.firstService;
+    t.after(() => service.shutdownService());
+    const reopen = async () => {
+      await service.shutdownService();
+      service = (await h.openService()).service;
+    };
+    const { selection, docker } = h;
+    const original = join(h.planDir, "web2-original.json");
+    const applied = join(h.planDir, "web2-publishing-activation-applied.json");
+    const intent = join(h.planDir, "web2-publishing-activation-restart.json");
+    const read = async (file: string) =>
+      JSON.parse(await readFile(file, "utf8"));
+    const snapshot = await readFile(original);
+    const plan = (await read(original)).body;
+    assert.equal(
+      plan.enrollment.schema,
+      "pirate.linux-web2-installation-authorization/1",
+    );
+    assert.deepEqual(plan.draft.enrollment.operations, []);
+    assert(!Object.hasOwn(plan, "publishingAttachmentDigest"));
+    const counts = async (stops: number, starts: number) => {
+      const state = await docker.readState();
+      assert.deepEqual([state.stopCount, state.startCount], [stops, starts]);
+      return state;
+    };
+    const receipt = async (
+      activationDigest: string,
+      state: DockerFixtureState,
+    ) => {
+      assert.deepEqual(await read(applied), {
+        schema: "pirate.web2-publishing-activation-applied/1",
+        ...selection,
+        activationDigest,
+        containers: [
+          {
+            key: "application",
+            id: state.containerId,
+            startedAt: state.startedAt,
+          },
+        ],
+      });
+      await assert.rejects(lstat(intent), { code: "ENOENT" });
+    };
+
+    const bound = await read(join(h.planDir, "web2-bound-runtime.json"));
+    assert(!Object.hasOwn(bound.intent, "publishingAttachment"));
+    assert.deepEqual(bound.release.body.graph.applicationBindings, [
+      { name: "COMMUNITY_NAME", text: h.draft.name },
+      { name: "PLAN_ID", text: h.draft.deployment.planId },
+      { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: h.activationFile },
+    ]);
+    offline.register();
+    const wizard = join(h.planDir, "wizard");
+    await offline.retainFirst(wizard);
+    const sidecar = join(wizard, "web2-signing-sidecar.json");
+    const retainedA = await readFile(sidecar);
+    const firstGrant = offline.first.selection.grant;
+    assert(
+      firstGrant.validFrom * 1000 <= h.getNow() &&
+        h.getNow() < firstGrant.expiresAt * 1000,
+    );
+    const a = await h.writeSignedActivation(1, offline.first);
+    assert.equal(
+      (await service.activatePublishing!(selection, a)).state,
+      "running",
+    );
+    const prior = await counts(1, 1);
+    await receipt(a, prior);
+    const receiptA = await readFile(applied);
+
+    const nextGrant = offline.second.selection.grant;
+    assert.notEqual(firstGrant.sha256, nextGrant.sha256);
+    assert.equal(firstGrant.expiresAt, nextGrant.validFrom);
+    assert.deepEqual(firstGrant.limits, nextGrant.limits);
+    const now = nextGrant.validFrom + 1;
+    offline.setNow(BigInt(now));
+    h.setNow(now * 1000);
+    assert(now > Number(plan.enrollment.expiresAt));
+    assert(now > firstGrant.expiresAt && now < nextGrant.expiresAt);
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(selection)).state, "running");
+    await service.checkPublishingActivation!(selection);
+    // Grant B replaces only the activation file. Neither the managed profile
+    // generation nor the immutable plan changes.
+    const b = await h.writeSignedActivation(1, offline.second);
+    assert.notEqual(a, b);
+    const signedB = await readFile(h.activationFile);
+    assert.deepEqual(
+      (await read(h.activationFile)).body.attachment,
+      offline.second,
+    );
+    await reopen();
+    await service.resumeOriginal();
+    await receipt(a, prior);
+    await assert.rejects(service.activatePublishing!(selection, a), {
+      code: "web2_publishing_activation_changed",
+    });
+    const changed = await read(h.activationFile);
+    changed.signature =
+      (changed.signature[0] === "A" ? "B" : "A") + changed.signature.slice(1);
+    await writeFile(h.activationFile, canonical(changed));
+    await assert.rejects(service.activatePublishing!(selection, b), {
+      code: "web2_publishing_activation_changed",
+    });
+    await writeFile(h.activationFile, signedB);
+    await counts(1, 1);
+    await assert.rejects(lstat(intent), { code: "ENOENT" });
+
+    await docker.writeState({ ...prior, loseStopReply: true });
+    await assert.rejects(
+      service.activatePublishing!(selection, b),
+      /backend_command_failed_or_custody_uncertain/,
+    );
+    assert.equal((await counts(2, 1)).running, false);
+    const pending = await read(intent);
+    assert.deepEqual(pending, {
+      schema: "pirate.web2-publishing-activation-restart/1",
+      ...selection,
+      activationDigest: b,
+      containers: [
+        {
+          key: "application",
+          id: prior.containerId,
+          running: true,
+          startedAt: prior.startedAt,
+        },
+      ],
+    });
+    const unchanged = async () => {
+      assert.deepEqual(await read(intent), pending);
+      assert.deepEqual(await readFile(applied), receiptA);
+    };
+    await unchanged();
+
+    await reopen();
+    const beforeRecovery = offline.capabilities;
+    offline.wrongPublisher = true;
+    await assert.rejects(
+      service.resumeOriginal(),
+      /actual_application_installation_changed/,
+    );
+    assert.equal(offline.capabilities, beforeRecovery);
+    const restarted = await counts(2, 2);
+    assert.notEqual(restarted.startedAt, prior.startedAt);
+    await unchanged();
+
+    await reopen();
+    offline.wrongPublisher = false;
+    h.setActivateOnStart(false);
+    h.setCapabilities({
+      schema: "pirate.community-capabilities/1",
+      upload: true,
+      publication: "true",
+    });
+    await assert.rejects(service.resumeOriginal(), {
+      code: "web2_publishing_capabilities_invalid",
+    });
+    await counts(2, 2);
+    await unchanged();
+
+    await reopen();
+    const beforeWarmup = offline.capabilities;
+    h.setCapabilityWarmupFalse(1);
+    h.setActivateOnStart(true);
+    await service.resumeOriginal();
+    assert.equal((await service.status(selection)).state, "running");
+    assert(offline.capabilities >= beforeWarmup + 2);
+    await receipt(b, restarted);
+    await counts(2, 2);
+    const receiptB = await readFile(applied);
+    await reopen();
+    await service.resumeOriginal();
+    const beforeReplay = offline.capabilities;
+    assert.equal(
+      (await service.activatePublishing!(selection, b)).state,
+      "running",
+    );
+    assert(offline.capabilities > beforeReplay);
+    assert.deepEqual(await readFile(applied), receiptB);
+    await counts(2, 2);
+
+    // Same ID and signed B. A stale receipt cannot vouch for this instance.
+    const stale = await read(applied);
+    stale.containers[0].startedAt = prior.startedAt;
+    await writeFile(applied, canonical(stale));
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal(
+      (await service.activatePublishing!(selection, b)).state,
+      "running",
+    );
+    const second = await counts(3, 3);
+    assert.notEqual(second.startedAt, restarted.startedAt);
+    await receipt(b, second);
+    assert.notDeepEqual(await readFile(applied), receiptB);
+    assert.deepEqual(await readFile(h.activationFile), signedB);
+    assert.deepEqual(await readFile(original), snapshot);
+    assert.deepEqual(await readFile(sidecar), retainedA);
+    assert.equal(offline.providerCalls, 0);
+    t.diagnostic(
+      JSON.stringify({
+        stops: second.stopCount,
+        starts: second.startCount,
+        publisherProbes: offline.probes,
+        capabilityProbes: offline.capabilities,
+        unexpectedCalls: offline.providerCalls,
+        originalUnchanged: true,
+        signingSidecarUnchanged: true,
+        secondReceiptChanged: true,
+      }),
+    );
+  },
+);
+
+test(
+  "alternating restarts retain both publishing and practice digests for the running instances",
+  { timeout: 120000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const practice = renewalPractice(offline.draft, tmpdir());
+    const h = await createInstallationHarness(t, { offline, practice });
+    const service = h.firstService;
+    t.after(() => service.shutdownService());
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    const receipt = async (name: string) =>
+      JSON.parse(
+        await readFile(
+          join(h.planDir, "web2-" + name + "-activation-applied.json"),
+          "utf8",
+        ),
+      );
+    const a = await h.writeSignedActivation(1, offline.first);
+    assert.equal(
+      (await service.activatePublishing!(h.selection, a)).state,
+      "running",
+    );
+    const original = await receipt("publishing");
+    assert(!Object.hasOwn(original, "privatePracticeActivationDigest"));
+    const opposite = join(
+      h.planDir,
+      "web2-private-practice-activation-restart.json",
+    );
+    await writeFile(opposite, "null\n", { mode: 0o600 });
+    await assert.rejects(service.activatePublishing!(h.selection, a), {
+      code: "web2_private_practice_activation_state_ambiguous",
+    });
+    await rm(opposite);
+    const verifyInstalledPair = async (digest:string) => {
+      const original = JSON.parse(await readFile(join(h.planDir,"web2-original.json"),"utf8"));
+      const evidence = await readPracticeEvidence({
+        policy:offline.binding.policy,
+        trust:offline.binding.trust,
+        wizardDirectory:join(h.planDir,"wizard")
+      },original.body);
+      assert(evidence?.pair);
+      const state = await h.docker.readState();
+      assert.equal(state.running,true);
+      evidence.pair.verify(await readFile(join(h.planDir,"web2-publishing-activation-applied.json"),"utf8"),
+        digest,[{key:"application",id:state.containerId,startedAt:state.startedAt}]);
+      await evidence.stable();
+    };
+    const pp = await h.activatePractice();
+    // A file staged on disk cannot be attested by restarting a different feature.
+    const prior = await readFile(h.activationFile);
+    await h.writeSignedActivation(2, offline.first);
+    await assert.rejects(service.activatePrivatePractice!(h.selection, pp), {
+      code: "web2_activation_companion_changed",
+    });
+    assert.equal((await h.docker.readState()).stopCount, 1);
+    await writeFile(h.activationFile, prior);
+    assert.equal(
+      (await service.activatePrivatePractice!(h.selection, pp)).state,
+      "running",
+    );
+    const applied = await receipt("private-practice");
+    assert.equal(applied.activationDigest, pp);
+    assert.notEqual(
+      applied.containers[0].startedAt,
+      original.containers[0].startedAt,
+    );
+    assert.equal(applied.publishingActivationDigest, a);
+    await assert.rejects(verifyInstalledPair(a));
+    // The fixture supplies the Wizard confirmation only. Both receipts come
+    // directly from the installer and the instance comes from the controller.
+    await h.retainPracticeApproval(applied.restartElapsedMs);
+    await verifyInstalledPair(a);
+    const now = offline.second.selection.grant.validFrom + 1;
+    offline.setNow(BigInt(now));
+    h.setNow(now * 1000);
+    const b = await h.writeSignedActivation(2, offline.second);
+    const ppFile = join(
+      dirname(h.activationFile),
+      "web2-private-practice-activation.json",
+    );
+    const retained = await readFile(ppFile);
+    await rm(ppFile);
+    await assert.rejects(service.activatePublishing!(h.selection, b), {
+      code: "install_current_authority_changed",
+    });
+    // Even a stale rev-1 Directory read cannot erase the applied receipt.
+    const restore = offline.staleDirectory();
+    await assert.rejects(service.activatePublishing!(h.selection, b), {
+      code: "web2_activation_companion_changed",
+    });
+    assert.deepEqual(await receipt("publishing"), original);
+    restore();
+    await writeFile(ppFile, retained, { mode: 0o600 });
+    await assert.rejects(service.activatePrivatePractice!(h.selection, pp), {
+      code: "web2_activation_companion_changed",
+    });
+    assert.equal((await h.docker.readState()).stopCount, 2);
+    const before = await h.docker.readState();
+    await h.docker.writeState({ ...before, loseStopReply: true });
+    await assert.rejects(
+      service.activatePublishing!(h.selection, b),
+      /backend_command_failed_or_custody_uncertain/,
+    );
+    const fence = join(h.planDir, "web2-publishing-activation-restart.json");
+    const pending = JSON.parse(await readFile(fence, "utf8"));
+    assert.equal(pending.privatePracticeActivationDigest, pp);
+    await writeFile(
+      fence,
+      canonical({
+        ...pending,
+        privatePracticeActivationDigest: "a".repeat(64),
+      }) + "\n",
+    );
+    await assert.rejects(service.activatePublishing!(h.selection, b), {
+      code: "web2_activation_companion_changed",
+    });
+    assert.equal((await h.docker.readState()).startCount, 2);
+    await writeFile(fence, canonical(pending) + "\n");
+    assert.equal(
+      (await service.activatePublishing!(h.selection, b)).state,
+      "running",
+    );
+    const promoted = await receipt("publishing");
+    assert.equal(promoted.activationDigest, b);
+    assert.equal(promoted.privatePracticeActivationDigest, pp);
+    await verifyInstalledPair(b);
+    assert.notEqual(
+      promoted.containers[0].startedAt,
+      applied.containers[0].startedAt,
+    );
+    const after = await h.docker.readState();
+    assert.equal(
+      (await service.activatePrivatePractice!(h.selection, pp)).state,
+      "running",
+    );
+    assert.equal((await h.docker.readState()).startCount, after.startCount);
+    await verifyInstalledPair(b);
+    assert.equal(offline.providerCalls, 0);
+  },
+);
+
+test(
+  "joined renewal applies the promoted grant with the installer and recovers a lost stop reply",
+  { timeout: 180000 },
+  async (t) => {
+    const { joinedRenewal } = await import("./fixtures/web2-renewal-joined.ts");
+    await joinedRenewal(t, createInstallationHarness);
   },
 );

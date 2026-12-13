@@ -50,18 +50,25 @@ import type {
   PublisherProofSigner,
   Web2PublishingAttachment,
 } from "../../../deploy/linux/web2-operator-inputs.ts";
+import {
+  createPublishingRenewal,
+  type Web2PublishingRenewal,
+} from "./web2-publishing-renewal.ts";
 import { createWeb2SigningJournal } from "./web2-signing-journal.ts";
 import { web2Wire } from "./web2-journal.ts";
 
 export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
+  renewal?: Web2PublishingRenewal;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
   authenticateEnrollment?(draft: LinuxWeb2Draft): Promise<unknown>;
   /** Optional dynamic rev >= 2 private-practice revision binding once
    * post-enrollment activation has written web2-private-practice-activation.json. */
   resolvePrivatePracticeRevision?(): Promise<
-    Web2PrivatePracticeRevisionBinding | undefined
+    (Web2PrivatePracticeRevisionBinding & {
+      activation?: { digest: string; configurationSha256: Hex };
+    }) | undefined
   >;
   activate?(
     attachment: Web2PublishingAttachment,
@@ -90,6 +97,31 @@ export async function createWeb2PublishingSetup(
     chain = input.publishing
       ? ownWeb2ChainAuthority(input.publishing.chain)
       : null;
+  const renewal = await createPublishingRenewal(
+    journal,
+    input.publishing?.renewal,
+    chain?.deployment.directory,
+    input.now,
+    async (draft, j, practiceDigest) => {
+      const c = await context(draft, j.selection.scope.ownerWallet, {
+        renewal: { practiceDigest },
+      });
+      insist(
+        canonical(c.scope) === canonical(j.selection.scope) &&
+          c.selected.custodyBindingDigest === j.custodyBindingDigest,
+        "web2_configured_grant_changed",
+        409,
+      );
+      // Authenticate the expired original for identity only.
+      await validateOwnerAuthorization(j.accepted, c.config, c.verification);
+      insist(
+        canonical(await input.publisher!.selected()) === canonical(c.selected),
+        "publisher_custody_binding_changed",
+        409,
+      );
+      return c;
+    },
+  );
   function snapshot() {
     const j = journal.value;
     if (!j) return null;
@@ -102,6 +134,7 @@ export async function createWeb2PublishingSetup(
         communityId: j.selection.scope.communityId,
       }),
     );
+    const successor = renewal.snapshot();
     return {
       // The authenticated admission reference remains service-side.
       selection: {
@@ -117,21 +150,41 @@ export async function createWeb2PublishingSetup(
       activationPending: Boolean(j.attachment) && j.attachmentPending,
       attached: Boolean(j.attachment) && !j.attachmentPending,
       pending: j.attachmentPending,
+      ...(successor ? { renewal: successor } : {}),
     };
   }
   async function context(
     draft: LinuxWeb2Draft,
     ownerWallet: Address,
-    options?: { skipInitialConfigRecheck?: boolean },
+    options?: {
+      skipInitialConfigRecheck?: boolean;
+      renewal?: { practiceDigest: string | undefined };
+    },
   ) {
     insist(
       chain && input.publisher && input.publishing && input.hostInstallationId,
       "web2_publishing_authority_unavailable",
       503,
     );
-    const ppRev =
-      (await input.publishing.resolvePrivatePracticeRevision?.()) ??
-      chain.privatePracticeRevision;
+    // A pending revision may complete setup. Only the already applied,
+    // signed activation observed by the host can participate in renewal.
+    const resolveRevision = async () => {
+      const resolved = await input.publishing?.resolvePrivatePracticeRevision?.();
+      const revision = resolved ?? chain.privatePracticeRevision;
+      if (options?.renewal) {
+        const digest = options.renewal.practiceDigest;
+        insist(
+          digest === undefined
+            ? revision === undefined
+            : resolved?.activation?.digest === digest &&
+                resolved.configurationRevision === 2,
+          "web2_renewal_practice_changed",
+          409,
+        );
+      }
+      return { revision, activation: resolved?.activation };
+    };
+    const { revision: ppRev, activation } = await resolveRevision();
     const effectiveChain = ppRev
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
       : chain;
@@ -170,9 +223,7 @@ export async function createWeb2PublishingSetup(
     };
     const zeroAddress = "0x0000000000000000000000000000000000000000";
     const currentConfiguration = async () => {
-      const activePpRev =
-        (await input.publishing?.resolvePrivatePracticeRevision?.()) ??
-        chain.privatePracticeRevision;
+      const { revision: activePpRev, activation: current } = await resolveRevision();
       const read = await readWeb2Community(
         chain.client,
         parseWeb2ProfileDocument(draft.deployment.directoryProfile),
@@ -183,6 +234,13 @@ export async function createWeb2PublishingSetup(
         chain.send,
         chain.cache,
       );
+      if (options?.renewal && activation)
+        insist(
+          current?.configurationSha256 === activation.configurationSha256 &&
+            hashJson(read.config) === activation.configurationSha256,
+          "web2_renewal_practice_changed",
+          409,
+        );
       const rev1 = read.history[0];
       const matches = activePpRev
         ? Boolean(
@@ -241,8 +299,14 @@ export async function createWeb2PublishingSetup(
     const c = await context(draft, j.selection.scope.ownerWallet, {
       skipInitialConfigRecheck: options?.skipIntermediateConfigRecheck,
     });
+    // A settled attachment already has a managed original. Preparing by
+    // scope here could silently create a different selection after rotation.
+    const settled = Boolean(j.attachment) && !j.attachmentPending;
+    const grants = input.publishing!.grants;
     const selected = configuredGrantSelection(
-      await input.publishing!.grants.prepare(structuredClone(c.scope), draft),
+      settled
+        ? j.selection
+        : await grants.prepare(structuredClone(c.scope), draft),
       c.scope,
     );
     insist(
@@ -262,9 +326,27 @@ export async function createWeb2PublishingSetup(
       "web2_original_authorization_changed",
       409,
     );
+    let readback: ReturnType<typeof requireGrantObservation> | undefined;
+    if (settled) {
+      try {
+        readback = requireGrantObservation(
+          await grants.reconcile(selected.selectionDigest, draft),
+          selected,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError && error.code === "managed_selection_changed")
+          throw new CommunityError("web2_configured_grant_changed", 409);
+        throw error;
+      }
+      insist(
+        readback.state === "attached",
+        "web2_managed_grant_admission_unavailable",
+        503,
+      );
+    }
     if (!options?.skipIntermediateConfigRecheck)
       await c.verification.currentConfiguration();
-    return { j, c };
+    return { j, c, readback };
   }
   async function act(
     action: string,
@@ -272,6 +354,15 @@ export async function createWeb2PublishingSetup(
     draft: LinuxWeb2Draft,
   ) {
     await journal.reload();
+    if (
+      action === "publishing-renewal-review" ||
+      action === "publishing-renewal-prepare" ||
+      action === "publishing-renewal-request" ||
+      action === "publishing-renewal-attach" ||
+      action === "publishing-renewal-reconcile" ||
+      action === "publishing-renewal-authorize"
+    )
+      return renewal.act(action, body, draft);
     if (action === "publishing-prepare") {
       exact(body, ["ownerWallet", "rolesReviewed"]);
       insist(body.rolesReviewed === true, "web2_roles_review_required", 409);
@@ -339,7 +430,7 @@ export async function createWeb2PublishingSetup(
           409,
         );
     } else exact(body, []);
-    const { j, c } = await reselect(draft);
+    const { j, c, readback } = await reselect(draft);
     if (action === "publishing-authorize") {
       if (j.accepted) return;
       const accepted=ownerAuthorizationRecord({authorization:j.authorization,signature:body.signature});
@@ -360,7 +451,7 @@ export async function createWeb2PublishingSetup(
     await validateOwnerAuthorization(j.accepted, c.config, c.verification);
     // Retain before attach. After an unknown reply, reconcile the original
     // before any retry. The configured service owns its idempotency/admission.
-    let observation = requireGrantObservation(
+    let observation = readback ?? requireGrantObservation(
       await port.reconcile(j.selection.selectionDigest, draft),
       j.selection,
     );
@@ -436,8 +527,18 @@ export async function createWeb2PublishingSetup(
   return {
     snapshot,
     act,
+    confirmedRenewal: renewal.confirmed,
+    async assertReselectionAvailable() {
+      // An interrupted intent write or another reader can leave the view stale.
+      await journal.reload();
+      insist(
+        !journal.value?.attachmentPending && !(await renewal.reload()),
+        "web2_reselection_unavailable",
+        409,
+      );
+    },
     async attachment(draft: LinuxWeb2Draft): Promise<Web2PublishingAttachment> {
-      const { j, c } = await reselect(draft, {
+      const { j, c, readback } = await reselect(draft, {
         skipIntermediateConfigRecheck: true,
       });
       insist(
@@ -445,7 +546,7 @@ export async function createWeb2PublishingSetup(
         "web2_publishing_attachment_required",
         409,
       );
-      const observation = requireGrantObservation(
+      const observation = readback ?? requireGrantObservation(
         await input.publishing!.grants.reconcile(j.selection.selectionDigest, draft),
         j.selection,
       );

@@ -76,6 +76,7 @@ export interface Web2LocalInstallationConfiguration {
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
+  resumeRenewalCutover?(wizardDirectory: string): Promise<void>;
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
   communityTelegram?: CommunityPackageTelegram;
@@ -415,6 +416,26 @@ export async function openWeb2ServiceInputs(
   }
 }
 
+// The binder itself reads the signing journal. Finish local recovery before
+// constructing it, before opening vaults and before paired setup can listen.
+export async function openForegroundInstallation(
+  inputs: Web2BootstrapInputs,
+  directory: string,
+  signal?: AbortSignal,
+) {
+  try {
+    signal?.throwIfAborted();
+    await inputs.resumeRenewalCutover?.(directory);
+    signal?.throwIfAborted();
+    return await createWeb2BootstrapInstallation(inputs.binding, directory, signal);
+  } catch (error) {
+    const cleanup = () => inputs.closeControl();
+    try { await cleanup(); }
+    catch (failure) { throw new Web2ServiceStartupFailure([error, failure], cleanup); }
+    throw error;
+  }
+}
+
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
@@ -422,8 +443,8 @@ export async function launchWeb2LocalInstallation(
   selectHostedOrigin?: SelectWeb2HostedOrigin,
 ) {
   const { inputs, runtime, execution } = await openWeb2ServiceInputs(config, configurationFile, selectHostedOrigin);
-  const installation = await createWeb2BootstrapInstallation(
-      inputs.binding,
+  const installation = await openForegroundInstallation(
+      inputs,
       runtime.wizardDirectory,
       signal,
     ),
