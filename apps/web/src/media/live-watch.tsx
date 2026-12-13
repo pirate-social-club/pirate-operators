@@ -19,7 +19,7 @@ export function LiveWatchPage(props: {
 }) {
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
-  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired">("loading");
+  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   let video: HTMLVideoElement | undefined;
@@ -43,7 +43,7 @@ export function LiveWatchPage(props: {
       setState(
         current.state === "ended" && Date.now() >= current.replayUntilMs
           ? "expired"
-          : "ready",
+          : current.replayPending ? "preparing" : "ready",
       );
     } catch {
       if (initial && !disposed) setState("unavailable");
@@ -122,7 +122,35 @@ export function LiveWatchPage(props: {
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
         if (data.fatal && !disposed) setState("unavailable");
       });
-      player.on(Hls.Events.FRAG_BUFFERED, () => {
+      // hls.js 1.7.4 can merge a small gap behind the playhead and then
+      // wait forever for that range before issuing EOS. Preserve normal gap
+      // handling until the final fragment and restore it before every seek.
+      const media = video;
+      const defaultHole = player.config.maxBufferHole;
+      let bufferedSN = -1;
+      const restoreHole = () => { player.config.maxBufferHole = defaultHole; };
+      const checkFinalRange = () => {
+        const details = player.latestLevelDetails;
+        const ranges = media.buffered;
+        const last = ranges.length - 1;
+        const tail = details?.fragments.at(-1);
+        player.config.maxBufferHole =
+          details && !details.live && details.startCC !== details.endCC &&
+          tail && bufferedSN === tail.sn && !media.seeking && last > 0 &&
+          media.currentTime >= ranges.start(last) &&
+          ranges.end(last) > tail.start ? 0 : defaultHole;
+      };
+      media.addEventListener("seeking", restoreHole, true);
+      media.addEventListener("timeupdate", checkFinalRange);
+      player.on(Hls.Events.LEVEL_UPDATED, checkFinalRange);
+      player.on(Hls.Events.DESTROYING, () => {
+        media.removeEventListener("seeking", restoreHole, true);
+        media.removeEventListener("timeupdate", checkFinalRange);
+      });
+      player.on(Hls.Events.FRAG_BUFFERED, (_event, { frag }) => {
+        if (frag.type === "main" && typeof frag.sn === "number")
+          bufferedSN = Math.max(bufferedSN, frag.sn);
+        checkFinalRange();
         if (!frameCallback) measureFrame();
       });
       player.loadSource(source);
@@ -188,7 +216,9 @@ export function LiveWatchPage(props: {
         </div>
         <Show when={broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
-            <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
+            <Show when={!broadcast()?.interrupted} fallback={<span role="status">Live interrupted</span>}>
+              <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
+            </Show>
           </div>
         </Show>
       </header>
@@ -200,6 +230,10 @@ export function LiveWatchPage(props: {
               <Show when={state() === "loading"}>
                 <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
                 <Type as="p" variant="body">Loading live post</Type>
+              </Show>
+              <Show when={state() === "preparing"}>
+                <Type as="h2" variant="h2">Live ended</Type>
+                <Type as="p" variant="body">The replay is not ready yet.</Type>
               </Show>
               <Show when={state() === "expired"}>
                 <Type as="h2" variant="h2">Replay unavailable</Type>

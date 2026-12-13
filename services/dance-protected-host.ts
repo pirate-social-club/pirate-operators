@@ -3,8 +3,9 @@
  * leases that recheck the exact ready routine resource and canonical song on
  * every grant. */
 import type { PublicClient } from "viem";
-import { bytes32, insist, integer } from "../packages/community/common.ts";
+import { bytes32, CommunityError, insist, integer } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { isVideoPostUnavailable, verifiedVideo } from "../packages/community-media/video-post.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
@@ -33,6 +34,7 @@ export function createCommunityMediaReferenceAccess(input: {
   db: D1Database;
   origin: string;
   song: CommunityMediaPorts["song"];
+  publicVideo?: Pick<NonNullable<CommunityMediaPorts["video"]>, "currentConfiguration" | "reads">;
   now?: () => number;
   leaseMs?: number;
 }): DanceReferenceAccess {
@@ -101,7 +103,7 @@ export function createCommunityMediaReferenceAccess(input: {
         record.state === "ready" &&
         !!record.rendition &&
         record.expiresAt === row.expires_at,
-      "dance_reference_unavailable",
+      record.publicationConsent ? "dance_public_reference_unavailable" : "dance_reference_unavailable",
       410,
     );
     insist(
@@ -126,18 +128,36 @@ export function createCommunityMediaReferenceAccess(input: {
       409,
     );
 
-    const canonicalSong = await input.song(record.songKey, record.songRevision);
-    insist(
-      canonicalSong.communityId === communityId &&
-        canonicalSong.songKey === record.songKey &&
-        canonicalSong.songRevision === record.songRevision &&
-        canonicalSong.audioSha256 === record.audioSha256 &&
-        record.startSample + record.durationSamples <=
-          canonicalSong.durationSamples,
-      "dance_reference_changed",
-      409,
-    );
-
+    const checkSong: CommunityMediaPorts["song"] = async (_key, _revision, head) => {
+      const canonicalSong = await input.song(record.songKey, record.songRevision, head);
+      insist(
+        canonicalSong.communityId === communityId &&
+          canonicalSong.songKey === record.songKey &&
+          canonicalSong.songRevision === record.songRevision &&
+          canonicalSong.audioSha256 === record.audioSha256 &&
+          record.startSample + record.durationSamples <=
+            canonicalSong.durationSamples,
+        record.publicationConsent ? "dance_song_revision_changed" : "dance_reference_changed",
+        409,
+      );
+      return canonicalSong;
+    };
+    if (record.publicationConsent) {
+      const video = input.publicVideo;
+      insist(video, "dance_public_reference_unavailable", 410);
+      // Local readiness is insufficient after an external hide or quarantine.
+      // Only a fresh, verified post may grant access to this routine.
+      const config = await video.currentConfiguration();
+      try {
+        await verifiedVideo(record, config, video.reads, checkSong);
+      } catch (error) {
+        if (!(error instanceof CommunityError) || !isVideoPostUnavailable(error.code))
+          throw error;
+        throw new CommunityError("dance_public_reference_unavailable", 410);
+      }
+    } else {
+      await checkSong(record.songKey, record.songRevision);
+    }
     const now = clock();
     insist(row.expires_at > now + 2_000, "dance_reference_access_expired", 410);
     const expiresAt = Math.min(row.expires_at, now + leaseMs);

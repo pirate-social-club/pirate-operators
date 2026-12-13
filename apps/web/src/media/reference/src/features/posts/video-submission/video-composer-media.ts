@@ -76,6 +76,7 @@ export interface ComposerMediaOptions {
   ) => Promise<VideoCaptureSession>;
   readonly createGuideAudio?: (url: string) => GuideAudio;
   readonly prepareGuideSource: GuideSourcePreparation;
+  readonly getPreviewElement?: () => HTMLVideoElement | null;
   readonly alignTake?: (
     file: File,
     offsetMs: number,
@@ -117,6 +118,8 @@ export class VideoComposerMedia {
   private guidePlaying = false;
   private guideWaitTimer: ReturnType<typeof setTimeout> | undefined;
   private guideReleases = new WeakMap<GuideAudio, () => void>();
+  private startupGeneration = 0;
+  private abortActiveStartup: (() => void) | null = null;
   private disposed = false;
 
   private readonly options: ComposerMediaOptions;
@@ -236,32 +239,52 @@ export class VideoComposerMedia {
   }
 
   async checkPlayback(selection: SoundtrackSelection, signal: AbortSignal) {
-    const audio = this.createGuide(selection.audioUrl);
-    audio.currentTime = selection.bounds.startMs / 1_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const probe = async (url: string) => {
+      signal.throwIfAborted();
+      if (this.disposed) throw aborted();
+      const audio = this.createGuide(url);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancel: () => void = () => {};
+      try {
+        audio.currentTime = selection.bounds.startMs / 1_000;
+        const stopped = new Promise<false>((resolve) => {
+          cancel = () => resolve(false);
+          signal.addEventListener("abort", cancel, { once: true });
+          timer = setTimeout(cancel, GUIDE_BUFFER_TIMEOUT_MS);
+        });
+        const played = await Promise.race([audio.play().then(() => true), stopped]);
+        if (!played || signal.aborted || this.disposed) throw aborted();
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+        audio.pause();
+      }
+    };
+
     try {
-      const played = await Promise.race([
-        audio.play().then(() => true),
-        new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), GUIDE_BUFFER_TIMEOUT_MS);
-        }),
-        new Promise<false>((resolve) => {
-          signal.addEventListener("abort", () => resolve(false), {
-            once: true,
-          });
-        }),
-      ]);
-      if (!played || signal.aborted)
-        throw new Error(
-          "This song won’t play. Try again or choose another song.",
-        );
+      try {
+        await probe(selection.audioUrl);
+      } catch (error) {
+        // Some WebKit streams fail even when the complete song decodes.
+        // Retry playback once with the same verified bytes used for recording.
+        if (
+          !(error instanceof DOMException && error.name === "NotSupportedError") ||
+          !selection.audioUrl.startsWith("https:") ||
+          signal.aborted ||
+          this.disposed
+        )
+          throw error;
+        const source = await this.options.prepareGuideSource(selection.songPostId, signal);
+        try {
+          await probe(source.url);
+        } finally {
+          source.release();
+        }
+      }
     } catch {
       throw new Error(
         "This song won’t play. Try again or choose another song.",
       );
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      audio.pause();
     }
   }
 
@@ -356,10 +379,26 @@ export class VideoComposerMedia {
       this.options.startCapture ??
       (async (input: OriginalVideoCaptureInput) =>
         (await import("./capture.ts")).startOriginalVideoCapture(input));
+    const startupId = ++this.startupGeneration;
+    const startupController = new AbortController();
+    const abortStartup = () => startupController.abort();
+    signal.addEventListener("abort", abortStartup, { once: true });
+    this.abortActiveStartup = abortStartup;
+    let releasedPrepared = false;
+    const releasePreparedOnce = () => {
+      if (releasedPrepared) return;
+      releasedPrepared = true;
+      this.releasePrepared(prepared.audio);
+    };
+    const isStale = () =>
+      startupId !== this.startupGeneration ||
+      signal.aborted ||
+      startupController.signal.aborted ||
+      this.disposed;
     let session: VideoCaptureSession;
     let reported = false;
     const reportFailure = (failure: VideoCaptureError) => {
-      if (reported || signal.aborted || this.disposed) return;
+      if (reported || isStale()) return;
       reported = true;
       this.session = null;
       this.stopGuide();
@@ -369,7 +408,8 @@ export class VideoComposerMedia {
           failure.message,
           failure.reason === "orientation_lost"
             ? "orientation_lost"
-            : failure.reason === "interrupted"
+            : failure.reason === "interrupted" ||
+                failure.reason === "startup_timeout"
               ? null
               : failure.reason === "camera_denied"
                 ? "camera_denied"
@@ -379,30 +419,51 @@ export class VideoComposerMedia {
         );
     };
     try {
+      const previewElement = this.options.getPreviewElement?.() ?? null;
       const input: OriginalVideoCaptureInput = {
         onFailure: reportFailure,
         onLimit: () => {
-          if (!reported && !signal.aborted && !this.disposed)
-            this.options.onLimit();
+          if (!reported && !isStale()) this.options.onLimit();
         },
         limitMs: captureStopAfterMs(prepared.guide.bounds),
         stream: handed ?? undefined,
+        previewElement: previewElement?.isConnected ? previewElement : undefined,
+        signal: startupController.signal,
       };
       session = await start(input);
     } catch (failure) {
       stopTracks(handed);
-      this.releasePrepared(prepared.audio);
-      if (!signal.aborted && failure instanceof VideoCaptureError)
+      releasePreparedOnce();
+      if (!isStale() && failure instanceof VideoCaptureError) {
         reportFailure(failure);
+      } else if (
+        handed &&
+        !this.disposed &&
+        this.session === null &&
+        this.previewStream === null
+      ) {
+        this.options.onStream(null);
+      }
       throw failure;
+    } finally {
+      signal.removeEventListener("abort", abortStartup);
+      if (this.abortActiveStartup === abortStartup)
+        this.abortActiveStartup = null;
     }
     if (
-      signal.aborted ||
-      this.disposed ||
+      isStale() ||
       (!isServer && document.visibilityState === "hidden")
     ) {
       await session.cancel();
-      this.releasePrepared(prepared.audio);
+      releasePreparedOnce();
+      if (
+        handed &&
+        !this.disposed &&
+        this.session === null &&
+        this.previewStream === null
+      ) {
+        this.options.onStream(null);
+      }
       throw aborted();
     }
     this.session = session;
@@ -561,6 +622,8 @@ export class VideoComposerMedia {
   }
 
   async cancelCapture() {
+    this.abortActiveStartup?.();
+    this.abortActiveStartup = null;
     const current = this.session;
     this.session = null;
     this.stopGuide();
@@ -570,6 +633,8 @@ export class VideoComposerMedia {
 
   dispose() {
     this.disposed = true;
+    this.abortActiveStartup?.();
+    this.abortActiveStartup = null;
     this.discardPrepared();
     this.closePreview();
     void this.cancelCapture();

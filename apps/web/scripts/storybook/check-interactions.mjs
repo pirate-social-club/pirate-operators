@@ -1,0 +1,162 @@
+// Fast release regressions for shared primitives and the private-review fixture.
+// The complete catalog audit and its signed-off review matrix remain separate.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { chromium, expect } from "@playwright/test";
+import { preview } from "vite";
+import { avatarContrast } from "./avatar-contrast.mjs";
+import { installAuditChannel } from "./audit-channel.mjs";
+
+const root = resolve(process.argv[2] ?? "storybook-static");
+const { entries } = JSON.parse(await readFile(join(root, "index.json"), "utf8"));
+const avatarChecks = [
+  ["components-data-display-avatar--sizes", 1440],
+  ["patterns-engagement-communityavatar--sizes", 1440],
+  ["patterns-navigation-appheader--desktop-header", 1440, "Open profile"],
+  ["patterns-navigation-mobilefooternav--rtl", 390, "الملف الشخصي"],
+  ["patterns-navigation-mobilepageheader--avatar-title", 390, "Open Atlas Gardens"],
+  ["patterns-engagement-verticalfeed--mobile", 390, "Profile"],
+];
+const checks = [
+  ...avatarChecks.flatMap(([id, width, button]) =>
+    ["light", "dark"].map((theme) => [id, width, undefined, { theme, button }])),
+
+  ["components-overlays-dialog--default", 1440, "Open dialog"],
+  ["components-overlays-sheet--default", 390, "Open (right)"],
+  ["patterns-overlays-actionmenu--open", 1440, "Song actions"],
+  ["patterns-overlays-actionmenu--open-accessibility", 1440],
+  ["patterns-navigation-sidebar--default", 390],
+  ["components-forms-select--interaction", 1440],
+  ["components-media-scrubber--default", 1440],
+  ["shell-parts-playback-controls--paused", 1440],
+  ["dance-flows-private-review--review-with-sharing-choice", 390],
+  ["community-screens-song-detail--loading", 1440],
+  ["community-screens-song-detail--signed-in", 390],
+  ["community-flows-song-composer--cover-from-audio-file", 390],
+  ["community-flows-song-composer--own-cover", 1440],
+  ["live-flows-broadcast--mobile-live", 390],
+  ["live-flows-broadcast--mobile-ended", 390],
+  ["live-flows-broadcast--desktop-preview", 1280],
+  ["live-flows-broadcast--desktop-live", 1280],
+  ["live-flows-broadcast--desktop-ended", 1280],
+];
+for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
+
+async function verifyOverlay(page, name) {
+  const trigger = page.getByRole("button", { name, exact: true });
+  const surface = page.getByRole(name === "Song actions" ? "menu" : "dialog");
+  const element = await trigger.elementHandle();
+  const isInert = () => element.evaluate((el) => Boolean(el.closest("[inert]")));
+  await trigger.click();
+  await expect(surface).toBeVisible();
+  await expect.poll(isInert).toBe(true);
+  await expect.poll(() => surface.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(surface).toHaveCount(0);
+  await expect.poll(isInert).toBe(false);
+  await expect(trigger).toBeFocused();
+
+  // The scrim covers the top-left corner outside this centered dialog.
+  if (name !== "Open dialog") return;
+  await trigger.click();
+  await expect(surface).toBeVisible();
+  await expect(surface.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.mouse.move(4, 4);
+  await page.mouse.click(4, 4);
+  await expect(surface, "outside click").toHaveCount(0);
+  await expect.poll(isInert).toBe(false);
+
+  // Open from another focus target, then unmount the library trigger as a
+  // responsive layout can do. The focus scope must restore the previous stop.
+  await element.evaluate((el) => {
+    const previous = document.createElement("button");
+    previous.textContent = "Previous focus";
+    el.before(previous);
+    previous.focus();
+    el.click();
+  });
+  await expect(surface).toBeVisible();
+  await expect.poll(() => surface.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await element.evaluate((el) => el.remove());
+  await page.keyboard.press("Escape");
+  await expect(surface, "Escape after trigger removal").toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
+}
+
+async function verifySeeking(page) {
+  const thumb = page.getByRole("slider", { name: "Track position for Catalog preview" });
+  await expect(thumb).toHaveAttribute("aria-valuenow", "30000");
+  await thumb.press("ArrowRight");
+  await expect(thumb).toHaveAttribute("aria-valuenow", "31000");
+  const box = await thumb.boundingBox();
+  assert(box, "Missing playback thumb");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 60, y, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => Number(await thumb.getAttribute("aria-valuenow"))).toBeGreaterThan(31000);
+  await thumb.press("Home");
+  await expect(thumb).toHaveAttribute("aria-valuenow", "0");
+}
+
+const server = await preview({
+  configFile: false,
+  build: { outDir: root },
+  preview: { host: "127.0.0.1", port: 0, open: false },
+});
+const failures = [];
+let browser;
+try {
+  const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+  browser = await chromium.launch();
+  for (const [id, width, trigger, avatar] of checks) {
+    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
+    const label = avatar ? id + " " + avatar.theme : id;
+    page.on("pageerror", (error) => failures.push(label + ": " + error.message));
+    await page.addInitScript(installAuditChannel);
+    await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort());
+    try {
+      const url = new URL("/iframe.html?viewMode=story&id=" + id, origin);
+      const theme = avatar?.theme ?? (id.startsWith("live-flows-broadcast--mobile-") ? "light" : undefined);
+      if (theme) url.searchParams.set("globals", "theme:" + theme);
+      await page.goto(url.href);
+      const done = await page.waitForFunction((storyId) => {
+        const { events, phases } = window.__PIRATE_STORY_AUDIT__;
+        const event = events.find((e) => e.storyId === storyId);
+        if (!event) return false;
+        const axe = event.payload?.reporters?.find((report) => report.type === "a11y");
+        return {
+          played: phases.some((step) => step.storyId === storyId && step.phase === "playing"),
+          success: event.name === "storyFinished" && event.payload?.status === "success",
+          accessible: axe?.status === "passed" && Boolean(axe.result?.passes?.length),
+          message: event.payload?.message || axe?.result?.violations?.map((v) => v.id).join(", "),
+        };
+      }, id, { timeout: 20000 });
+      const result = await done.jsonValue();
+      assert(result.played && result.success && result.accessible, JSON.stringify(result));
+      if (theme) await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      if (avatar) {
+        if (avatar.button) {
+          await expect(page.getByRole("button", { name: avatar.button, exact: true })).toBeVisible();
+        }
+        const ratios = await page.evaluate(avatarContrast);
+        assert(ratios.length && Math.min(...ratios) >= 4.5, "Avatar contrast " + JSON.stringify(ratios));
+      }
+      if (trigger) await verifyOverlay(page, trigger);
+      if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
+      console.log("Passed", label);
+    } catch (error) {
+      failures.push(label + ": " + error.message);
+    } finally {
+      await page.close();
+    }
+  }
+} finally {
+  await browser?.close();
+  await server.close();
+}
+if (failures.length) throw new Error(failures.join("\n"));

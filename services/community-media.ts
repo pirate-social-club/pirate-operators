@@ -15,9 +15,14 @@ import type {
   MediaIntervalPreflightResult,
   MediaRecord,
   MediaStatus,
+  OwnerVideoPage,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import { MEDIA_VERSION } from "../packages/community-media/contracts.ts";
+import { verifiedVideo, type VideoHead } from "../packages/community-media/video-post.ts";
+import {
+  MEDIA_VERSION,
+  VIDEO_CONSENT,
+} from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
   mediaText,
@@ -30,6 +35,7 @@ import {
   sha256,
   SONG_CLIP_POLICY,
   terminal,
+  publicSongBinding,
   validateIntent,
 } from "../packages/community-media/validation.ts";
 
@@ -40,6 +46,7 @@ import {
   processCommunityMedia,
 } from "./community-media-jobs.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
   constructor(ports: CommunityMediaPorts) {
@@ -51,8 +58,8 @@ export class CommunityMedia {
   async actor(actor: MediaActor) {
     requireMedia(await this.ports.active(actor), "media_account_inactive", 403);
   }
-  async song(record: MediaBinding) {
-    const song = await this.ports.song(record.songKey, record.songRevision);
+  async song(record: MediaBinding, head?: VideoHead) {
+    const song = await this.ports.song(record.songKey, record.songRevision, head);
     requireMedia(
       song.communityId === record.communityId &&
         song.songKey === record.songKey &&
@@ -63,8 +70,19 @@ export class CommunityMedia {
     );
     return song;
   }
+  publishingAvailable() {
+    return this.ports.video?.publishingAvailable?.() ?? true;
+  }
   async capability(actor: MediaActor, song: PublishedMediaSong) {
+    const permission = await this.visibility(actor, song);
+    return permission.allowed && !this.publishingAvailable()
+      ? { allowed: false, reason: "media_publishing_unavailable" }
+      : permission;
+  }
+  private async visibility(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
+    if (this.ports.video && song.allowsDerivatives === false)
+      return { allowed: false, reason: "derivative_video_blocked" };
     return this.ports.publicPosting(actor, song);
   }
   async songFacts(
@@ -178,6 +196,20 @@ export class CommunityMedia {
         503,
       );
     validateIntent(intent, song, policy);
+    const permanent = intent.purpose === "public-feed" && !!this.ports.video;
+    if (permanent) {
+      requireMedia(
+        intent.publicationConsent === VIDEO_CONSENT,
+        "media_public_consent_required",
+        403,
+      );
+      requireMedia(
+        song.allowsDerivatives !== false,
+        "derivative_video_blocked",
+        403,
+      );
+      requireMedia(song.publication, "media_song_publication_required", 409);
+    }
     if (intent.purpose === "public-feed") {
       requireMedia(
         (await this.capability(actor, song)).allowed,
@@ -204,6 +236,16 @@ export class CommunityMedia {
         songKey: song.songKey,
         songRevision: song.songRevision,
         audioSha256: song.audioSha256,
+        ...publicSongBinding(intent, song),
+        ...(permanent
+          ? {
+              publicationConsent: VIDEO_CONSENT,
+              publicSong: {
+                ...song.publication!,
+                durationSamples: song.durationSamples,
+              },
+            }
+          : {}),
         recordingSha256: intent.recordingSha256,
         sourceBytes: intent.bytes,
         startSample: intent.startSample,
@@ -232,7 +274,8 @@ export class CommunityMedia {
       }) &&
         record.sourceBytes === intent.bytes &&
         record.purpose === intent.purpose &&
-        record.publicConsent === intent.publicConsent,
+        record.publicConsent === intent.publicConsent &&
+        (!permanent || record.publicationConsent === VIDEO_CONSENT),
       "media_idempotency_conflict",
       409,
     );
@@ -244,14 +287,26 @@ export class CommunityMedia {
     requireMedia(record.accountId === actor.accountId, "media_not_found", 404);
     return record;
   }
-  async usable(record: MediaRecord) {
+  async usable(record: MediaRecord, head?: VideoHead) {
     requireMedia(
       !terminal(record) && this.ports.now() < record.expiresAt,
       "media_unavailable",
       410,
     );
     await this.actor({ accountId: record.accountId });
-    return this.song(record);
+    const song = await this.song(record, head);
+    if (record.publicSong) {
+      requireMedia(
+        song.publication &&
+          song.publication.postId === record.publicSong.postId &&
+          song.publication.manifestSha256 ===
+            record.publicSong.manifestSha256 &&
+          song.durationSamples === record.publicSong.durationSamples,
+        "media_song_revision_changed",
+        409,
+      );
+    }
+    return song;
   }
   prefix(id: string) {
     return `community-media/${encodeURIComponent(this.communityId)}/${id}/`;
@@ -271,7 +326,11 @@ export class CommunityMedia {
       422,
     );
     // A lost completion response can be replayed without replacing the sealed source.
-    if (["queued", "processing", "ready", "failed"].includes(before.state))
+    if (
+      ["queued", "processing", "publishing", "ready", "failed"].includes(
+        before.state,
+      )
+    )
       return this.statusOf(before);
     requireMedia(before.state === "uploading", "media_upload_busy", 409);
     const claim = crypto.randomUUID(),
@@ -334,6 +393,8 @@ export class CommunityMedia {
     );
     const queued = await this.ports.repository.save(record, {
       state: "queued",
+      // A previously failed upload can acquire its first verified binding on retry.
+      ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       error: undefined,
     });
     await this.ports.enqueue(id).catch(() => {});
@@ -380,7 +441,11 @@ export class CommunityMedia {
         this.ports.now() >= record.uploadExpiresAt);
     return {
       id: record.id,
-      state: expired ? "expired" : record.state,
+      state: expired
+        ? "expired"
+        : record.state === "publishing"
+          ? "processing"
+          : record.state,
       purpose: record.purpose,
       error: record.error,
       canRetry:
@@ -414,7 +479,7 @@ export class CommunityMedia {
       );
     } else
       requireMedia(
-        (await this.capability({ accountId: record.accountId }, song)).allowed,
+        (await this.visibility({ accountId: record.accountId }, song)).allowed,
         "media_unavailable",
         410,
       );
@@ -426,39 +491,88 @@ export class CommunityMedia {
   readyForSubmission(id: string, binding: MediaBinding, uploader: MediaActor) {
     return readyForMediaSubmission(this, id, binding, uploader);
   }
-  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+  async ownerVideos(
+    actor: MediaActor,
+    limit = 20,
+    cursor?: string,
+  ): Promise<OwnerVideoPage> {
+    await this.actor(actor);
+    const position = mediaPosition(limit, cursor);
     requireMedia(
-      Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,
-      "invalid_media_limit",
+      cursor !== "" && (!position || position.readyAt >= 0),
+      "invalid_media_cursor",
     );
-    let position: { readyAt: number; id: string } | undefined;
-    if (cursor) {
-      requireMedia(cursor.length < 256, "invalid_media_cursor");
-      try {
-        position = JSON.parse(atob(cursor));
-      } catch {
-        requireMedia(false, "invalid_media_cursor");
+    const rows = await this.ports.repository.ownerVideos(
+      actor.accountId,
+      limit,
+      position,
+    );
+    const titles = new Map<string, string | null>();
+    const items: OwnerVideoPage["items"] = [];
+    for (const row of rows) {
+      const state = this.statusOf(row).state;
+      if (state === "expired") continue;
+      // A removed or changed song must never block managing its recording.
+      const key = JSON.stringify([
+        row.songKey,
+        row.songRevision,
+        row.audioSha256,
+      ]);
+      if (!titles.has(key)) {
+        const title = await this.song(row).then(
+          (song) => song.title,
+          () => null,
+        );
+        titles.set(key, title);
       }
-      requireMedia(
-        position &&
-          Number.isSafeInteger(position.readyAt) &&
-          typeof position.id === "string",
-        "invalid_media_cursor",
-      );
-      mediaText(position.id, 80);
+      items.push({
+        id: row.id,
+        title: titles.get(key) ?? null,
+        state,
+        createdAt: row.createdAt,
+        readyAt: row.readyAt ?? null,
+        durationMs: row.rendition?.durationMs ?? null,
+      });
     }
+    const last = rows.at(-1);
+    return {
+      version: MEDIA_VERSION,
+      items,
+      cursor:
+        rows.length === limit && last
+          ? btoa(JSON.stringify({ readyAt: last.readyAt ?? 0, id: last.id }))
+          : null,
+    };
+  }
+  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+    const position = mediaPosition(limit, cursor);
     const rows = await this.ports.repository.feed(limit, position),
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {
       try {
-        const song = await this.usable(record);
-        if (
-          !(await this.capability({ accountId: record.accountId }, song))
-            .allowed
-        )
+        let song: PublishedMediaSong | undefined;
+        if (record.publicationConsent) {
+          const video = this.ports.video;
+          if (!video) continue;
+          await verifiedVideo(
+            record,
+            await video.currentConfiguration(),
+            video.reads,
+            async (_key, _revision, head) => {
+              song = await this.usable(record, head);
+              return song;
+            },
+          );
+        } else {
+          song = await this.usable(record);
+        }
+        if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed)
           continue;
         items.push({
           id: record.id,
+          ...(record.videoPost?.transactionHash
+            ? { postId: record.videoPost.postId }
+            : {}),
           songKey: record.songKey,
           songRevision: record.songRevision,
           title: song.title,
@@ -480,4 +594,28 @@ export class CommunityMedia {
           : null,
     };
   }
+}
+
+function mediaPosition(limit: number, cursor?: string) {
+  requireMedia(
+    Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,
+    "invalid_media_limit",
+  );
+  let position: { readyAt: number; id: string } | undefined;
+  if (cursor) {
+    requireMedia(cursor.length < 256, "invalid_media_cursor");
+    try {
+      position = JSON.parse(atob(cursor));
+    } catch {
+      requireMedia(false, "invalid_media_cursor");
+    }
+    requireMedia(
+      position &&
+        Number.isSafeInteger(position.readyAt) &&
+        typeof position.id === "string",
+      "invalid_media_cursor",
+    );
+    mediaText(position.id, 80);
+  }
+  return position;
 }

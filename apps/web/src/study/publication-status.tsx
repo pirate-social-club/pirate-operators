@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { Button, Type } from "./ui.ts";
+import { Button, Type } from "../design-system.ts";
 import type { StudyPublicationReceipt } from "../../../../packages/study/publication-view.ts";
 
 export interface LearningPublicationView {

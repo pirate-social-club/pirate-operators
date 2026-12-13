@@ -6,7 +6,7 @@ import {
   LearningPageMount,
   type LearningPageRoute,
 } from "../src/live/learning-pages.tsx";
-import { createLearningActionOwner } from "../src/live/learning-action-owner.ts";
+import { createLearningActionState } from "../src/live/learning-action-owner.ts";
 import { createSavedKaraokeHistory } from "../src/karaoke/saved-history.ts";
 import * as karaokeAdapter from "../src/karaoke/operator-karaoke-adapter.ts";
 import type { StudyLesson } from "../../../packages/study/lesson.ts";
@@ -79,7 +79,7 @@ function mount(account: string | null = "account-a") {
       lessonId: "lesson-a",
     } as LearningPageRoute | null,
   });
-  const actions = createLearningActionOwner(() => {});
+  const { actions: visibleActions, owner: actions } = createLearningActionState();
   const host = document.createElement("div");
   document.body.append(host);
   const opened = vi.fn();
@@ -102,7 +102,7 @@ function mount(account: string | null = "account-a") {
     host,
   );
   disposers.push(dispose);
-  return { host, setScope, actions, opened, dispose };
+  return { host, setScope, actions, visibleActions, opened, dispose };
 }
 function transport() {
   let account = "account-a";
@@ -149,6 +149,7 @@ test("the default source mount resumes the URL lesson and remounts for lesson tr
   const view = mount();
   await vi.waitFor(() => expect(view.opened).toHaveBeenCalledWith("lesson-a"));
   await vi.waitFor(() => expect(view.actions.current()).not.toBeNull());
+  expect(view.visibleActions()).toBe(view.actions.current());
   view.setScope((scope) => ({
     ...scope,
     route: { ...scope.route!, lessonId: "lesson-b" },
@@ -221,6 +222,7 @@ test("switching from Study to the actual Karaoke page clears private Study actio
   const http = transport();
   const view = mount();
   await vi.waitFor(() => expect(view.actions.current()).not.toBeNull());
+  expect(view.visibleActions()).toBe(view.actions.current());
   view.setScope((scope) => ({
     ...scope,
     route: { kind: "sing", postId: "post-a", title: "Song A" },
@@ -234,6 +236,7 @@ test("switching from Study to the actual Karaoke page clears private Study actio
     ).toBe(true),
   );
   expect(view.actions.current()).toBeNull();
+  expect(view.visibleActions()).toBeNull();
   expect(
     http.requests.some(
       (request) => request.url.pathname === "/api/karaoke/tickets",
@@ -322,7 +325,7 @@ test.each(["closed", "account", "community", "generation"] as const)(
     );
     let history!: ReturnType<typeof createSavedKaraokeHistory>;
     const handedOff = vi.fn();
-    const karaokeActions = createLearningActionOwner(() => {});
+    const { owner: karaokeActions } = createLearningActionState();
     function Owner() {
       history = createSavedKaraokeHistory(() => ({
         communityId: scope().communityId,
@@ -414,3 +417,61 @@ test.each(["closed", "account", "community", "generation"] as const)(
     );
   },
 );
+
+test("private Study resumes its acknowledged completed lesson after an owner remount", async () => {
+  const current = lesson("first", "post-a");
+  const [generation, replaceOwner] = createSignal(0);
+  let linked = 0, starts = 0, latest = 0, urlLesson: string | undefined;
+  let completed = false;
+  let publicationChecks = 0, receipts = 0;
+  const route: LearningPageRoute = { kind: "study", postId: "post-a", title: "Song A" };
+  const { owner: actions } = createLearningActionState();
+  const host = document.createElement("div");
+  document.body.append(host);
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
+    const path = new URL(String(input), "https://community.example").pathname;
+    if (path === "/api/session")
+      return Response.json({ authenticated: true, mossAddress: "account-a", csrf: "csrf-a" });
+    if (path === "/api/study/song") return Response.json(current.song);
+    if (path === "/api/study/lessons/first" && completed) {
+      // The completed screen checks the same lesson again before asking for
+      // a publication receipt. Count that separate no-store read independently.
+      if (init?.cache === "no-store") publicationChecks++;
+      else linked++;
+      return Response.json({ ...current, status: "completed", current: null,
+        completedAt: 2, completionReason: "all_resolved",
+        progress: { ...current.progress, resolved: 4, mastered: 4, firstPassGraded: 4, firstPassCorrect: 3 } });
+    }
+    if (path === "/api/study/lessons/first/publication" && completed && init?.method === "POST") {
+      receipts++;
+      return Response.json({ state: "private" });
+    }
+    if (path === "/api/study/lessons") {
+      if (init?.method === "POST") {
+        starts++;
+        return Response.json(lesson(starts === 1 ? "first" : "second", "post-a"));
+      }
+      latest++;
+      return Response.json(null);
+    }
+    throw new Error("Unexpected request " + path);
+  }));
+  const opened = vi.fn((id: string, runtime?: "private-v5") => { urlLesson = id; });
+  disposers.push(render(() => (
+    <LearningPageMount
+      route={route} communityId={fixtureCommunityId} account="account-a" csrf="csrf-a"
+      historyGeneration={generation()} studyRuntime="private-v5" signInPermission={true}
+      actions={actions} wallet={{ signConsent: async () => { throw new Error("Unexpected signature"); } }}
+      onExit={() => {}} onConnect={() => {}} onLessonOpened={opened}
+      studyLessonAtMount={post => post === route.postId ? urlLesson : undefined}
+    />
+  ), host));
+  await vi.waitFor(() => expect(urlLesson).toBe("first"));
+  completed = true;
+  replaceOwner(1);
+  await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(2));
+  expect({ linked, starts, latest, urlLesson }).toEqual({ linked: 1, starts: 1, latest: 1, urlLesson: "first" });
+  await vi.waitFor(() => expect(receipts).toBe(1));
+  expect(publicationChecks).toBe(1);
+  expect(opened.mock.calls[0]).toEqual(["first", "private-v5"]);
+});

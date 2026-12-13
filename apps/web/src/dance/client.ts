@@ -174,6 +174,7 @@ export function createDanceClient(options: {
         mediaId,
         recordingSha256,
         showPubliclyIfPassed: submissionOptions.showPubliclyIfPassed,
+        publicationConsent: "pirate.public-video/1",
       };
     }
     return { captureId, mediaId, recordingSha256 };
@@ -544,7 +545,7 @@ export function createDanceClient(options: {
       mutate(
         `visibility:${id}:${revision}:${showPubliclyIfPassed ? "on" : "off"}`,
         "reviews/" + encodeURIComponent(id) + "/visibility",
-        { revision, showPubliclyIfPassed },
+        { revision, showPubliclyIfPassed, publicationConsent: "pirate.public-video/1" },
         signal,
       ),
     recover,

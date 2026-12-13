@@ -327,7 +327,7 @@ function CaptureMessage(props: {
   readonly onSecondaryAction?: () => void;
 }) {
   return (
-    <div class="flex h-full flex-col items-center justify-center gap-4 bg-black px-8 text-center">
+    <div class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-black px-8 text-center">
       <span class="grid size-16 place-items-center rounded-full bg-white/10">
         {props.icon}
       </span>
@@ -406,6 +406,8 @@ export function OriginalVideoReviewSurface(
     <ActionFooterShell
       class="bg-background text-foreground"
       footer={
+        <div class="mx-auto grid w-full max-w-4xl gap-2">
+        <p class="text-sm text-muted-foreground">Posting makes this video public on IPFS with a permanent blockchain record. Copies can remain after removal.</p>
         <Button
           class="mx-auto flex w-full max-w-4xl"
           disabled={props.submitting || props.publishDisabled}
@@ -415,6 +417,7 @@ export function OriginalVideoReviewSurface(
         >
           {props.submitLabel ?? "Post"}
         </Button>
+        </div>
       }
       fullViewport
       header={

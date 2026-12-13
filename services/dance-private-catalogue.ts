@@ -6,6 +6,7 @@ import { danceOfferId } from "../packages/dance-chain/v2/wire.ts";
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashText,
   insist,
@@ -31,7 +32,7 @@ import {
 import type { OfferRow } from "../packages/rewards/store.ts";
 import { offerInput, offerView } from "../packages/rewards/offers.ts";
 import { hashJson } from "../packages/community/common.ts";
-import type { MediaRecord } from "../packages/community-media/contracts.ts";
+import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/contracts.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
@@ -267,6 +268,12 @@ export function createDancePrivateCatalogue(input: {
       "dance_private_policy_changed",
       409,
     );
+    return [
+      hostRowFence("dance_host_context", "community_id=?", [community], row),
+      await configurationFence(),
+    ];
+  }
+  async function configurationFence(): Promise<DanceFence> {
     const configRow = await db
       .prepare(
         "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
@@ -280,22 +287,19 @@ export function createDancePrivateCatalogue(input: {
       "dance_private_configuration_missing",
       503,
     );
-    return [
-      hostRowFence("dance_host_context", "community_id=?", [community], row),
-      {
-        sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
-        values: [
-          community,
-          config.app.origin,
-          community,
-          config.configurationRevision,
-          configRow.manifest_json,
-          configRow.manifest_sha256,
-          community,
-          config.configurationRevision,
-        ],
-      } satisfies DanceFence,
-    ];
+    return {
+      sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
+      values: [
+        community,
+        config.app.origin,
+        community,
+        config.configurationRevision,
+        configRow.manifest_json,
+        configRow.manifest_sha256,
+        community,
+        config.configurationRevision,
+      ],
+    };
   }
   async function account(actor: DancePrivateActor) {
     const row = await db
@@ -535,7 +539,16 @@ export function createDancePrivateCatalogue(input: {
   }
   async function operator(actor: DancePrivateActor) {
     if (input.operator) return input.operator(actor);
-    const fences = [...(await context()), await account(actor)];
+    return checkController(actor, await context());
+  }
+  // Public posts can precede the first Dance selection. Keep the verified
+  // configuration and account checks independent of private practice state.
+  async function publicVideoOperator(actor: DancePrivateActor) {
+    if (input.operator) return input.operator(actor);
+    return checkController(actor, [await configurationFence()]);
+  }
+  async function checkController(actor: DancePrivateActor, base: DanceFence[]) {
+    const fences = [...base, await account(actor)];
     if (input.currentConfiguration) {
       insist(
         canonical(await input.currentConfiguration()) === canonical(config),
@@ -569,14 +582,28 @@ export function createDancePrivateCatalogue(input: {
       )
       .bind(community, normalizedSongKey)
       .first<{ present: number }>();
+    // Only definitive local withdrawals and expiry can be skipped before paging.
+    // Legacy references and live publication checks still go through select().
+    const candidates = `candidates AS (
+      SELECT s.reference_id, s.offer_id, s.song_key, s.body_json,
+             m.account_id, COALESCE(m.ready_at, 0) AS ready_at
+      FROM dance_host_selections s
+      LEFT JOIN community_media m
+        ON s.reference_id!=''
+       AND m.community_id=s.community_id
+       AND m.id=json_extract(s.body_json,'$.reference.resourceId')
+      WHERE s.community_id=? AND s.song_key=?
+        AND NOT (
+          json_extract(m.body,'$.publicationConsent') IS '${VIDEO_CONSENT}'
+          AND (m.state IN ('withdrawn','revoked','expired') OR m.expires_at<=${DANCE_DB_NOW})
+        )
+    )`;
     if (hasOfferRows) {
       const orphaned = await db
         .prepare(
-          `SELECT 1 AS orphaned
-           FROM dance_host_selections s
-           WHERE s.community_id=?
-             AND s.song_key=?
-             AND s.offer_id!=''
+          `WITH ${candidates}
+           SELECT 1 AS orphaned FROM candidates s
+           WHERE s.offer_id!=''
              AND NOT EXISTS(
                SELECT 1 FROM reward_offers o
                WHERE o.program_id=json_extract(s.body_json,'$.offerProgramId')
@@ -617,129 +644,63 @@ export function createDancePrivateCatalogue(input: {
       priority: 0 | 1 | 2;
       ready_at: number;
     };
-    const rows = hasOfferRows
-      ? (
-          await db
-            .prepare(
-              `WITH active_offers AS (
-                 SELECT s.reference_id, s.offer_id, s.body_json
-                 FROM dance_host_selections s
-                 JOIN reward_offers o
-                   ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
-                  AND o.offer_id=s.offer_id
-                  AND o.song_key=s.song_key
-                 WHERE s.community_id=?
-                   AND s.song_key=?
-                   AND s.offer_id!=''
-                   AND o.state='open'
-                   AND o.opens_at<=${DANCE_DB_NOW}
-                   AND o.cutoff_at>${DANCE_DB_NOW}
-               ),
-               visible AS (
-                 SELECT
-                   ao.reference_id,
-                   ao.offer_id,
-                   0 AS priority,
-                   COALESCE(m.ready_at, 0) AS ready_at
-                 FROM active_offers ao
-                 LEFT JOIN community_media m
-                   ON ao.reference_id!=''
-                  AND m.community_id=?
-                  AND m.id=json_extract(ao.body_json,'$.reference.resourceId')
-                 UNION ALL
-                 SELECT
-                   s.reference_id,
-                   s.offer_id,
-                   CASE
-                     WHEN s.reference_id!='' AND m.account_id IS NOT NULL AND EXISTS(
-                       SELECT 1
-                       FROM community_accounts a
-                       JOIN credential_bindings b ON b.account_id=a.account_id
-                       WHERE a.account_id=m.account_id
-                         AND b.namespace='moss'
-                         AND b.network=6343
-                         AND LOWER(b.subject)=LOWER(?)
-                     ) THEN 1
-                     ELSE 2
-                   END AS priority,
-                   COALESCE(m.ready_at, 0) AS ready_at
-                 FROM dance_host_selections s
-                 LEFT JOIN community_media m
-                   ON s.reference_id!=''
-                  AND m.community_id=s.community_id
-                  AND m.id=json_extract(s.body_json,'$.reference.resourceId')
-                 WHERE s.community_id=?
-                   AND s.song_key=?
-                   AND s.offer_id=''
-                   AND (
-                     s.reference_id=''
-                     OR NOT EXISTS(
-                       SELECT 1 FROM active_offers ao WHERE ao.reference_id=s.reference_id
-                     )
-                   )
-               )
-               SELECT reference_id, offer_id, priority, ready_at
-               FROM visible
-               ${afterClause}
-               ORDER BY priority ASC, ready_at DESC, reference_id DESC, offer_id ASC
-               LIMIT ?`,
-            )
-            .bind(
-              community,
-              normalizedSongKey,
-              community,
-              controllerWallet,
-              community,
-              normalizedSongKey,
-              ...afterParams,
-              DANCE_CATALOGUE_PAGE_SIZE + 1,
-            )
-            .all<CatalogueListRow>()
-        ).results
-      : (
-          await db
-            .prepare(
-              `WITH visible AS (
-                 SELECT
-                   s.reference_id,
-                   s.offer_id,
-                   CASE
-                     WHEN s.reference_id!='' AND m.account_id IS NOT NULL AND EXISTS(
-                       SELECT 1
-                       FROM community_accounts a
-                       JOIN credential_bindings b ON b.account_id=a.account_id
-                       WHERE a.account_id=m.account_id
-                         AND b.namespace='moss'
-                         AND b.network=6343
-                         AND LOWER(b.subject)=LOWER(?)
-                     ) THEN 1
-                     ELSE 2
-                   END AS priority,
-                   COALESCE(m.ready_at, 0) AS ready_at
-                 FROM dance_host_selections s
-                 LEFT JOIN community_media m
-                   ON s.reference_id!=''
-                  AND m.community_id=s.community_id
-                  AND m.id=json_extract(s.body_json,'$.reference.resourceId')
-                 WHERE s.community_id=?
-                   AND s.song_key=?
-                   AND s.offer_id=''
-               )
-               SELECT reference_id, offer_id, priority, ready_at
-               FROM visible
-               ${afterClause}
-               ORDER BY priority ASC, ready_at DESC, reference_id DESC, offer_id ASC
-               LIMIT ?`,
-            )
-            .bind(
-              controllerWallet,
-              community,
-              normalizedSongKey,
-              ...afterParams,
-              DANCE_CATALOGUE_PAGE_SIZE + 1,
-            )
-            .all<CatalogueListRow>()
-        ).results;
+    // Communities without offers need no reward tables.
+    const offers = hasOfferRows
+      ? `active_offers AS (
+           SELECT s.reference_id, s.offer_id, s.ready_at
+           FROM candidates s
+           JOIN reward_offers o
+             ON o.program_id=json_extract(s.body_json,'$.offerProgramId')
+            AND o.offer_id=s.offer_id
+            AND o.song_key=s.song_key
+           WHERE s.offer_id!=''
+             AND o.state='open'
+             AND o.opens_at<=${DANCE_DB_NOW}
+             AND o.cutoff_at>${DANCE_DB_NOW}
+         ),`
+      : "";
+    const rows = (
+      await db
+        .prepare(
+          `WITH ${candidates}, ${offers}
+           visible AS (
+             ${hasOfferRows ? `SELECT reference_id, offer_id, 0 AS priority, ready_at
+                               FROM active_offers UNION ALL` : ""}
+             SELECT s.reference_id, s.offer_id,
+               CASE
+                 WHEN s.reference_id!='' AND s.account_id IS NOT NULL AND EXISTS(
+                   SELECT 1
+                   FROM community_accounts a
+                   JOIN credential_bindings b ON b.account_id=a.account_id
+                   WHERE a.account_id=s.account_id
+                     AND b.namespace='moss'
+                     AND b.network=6343
+                     AND LOWER(b.subject)=LOWER(?)
+                 ) THEN 1
+                 ELSE 2
+               END AS priority,
+               s.ready_at
+             FROM candidates s
+             WHERE s.offer_id=''
+               ${hasOfferRows ? `AND (s.reference_id='' OR NOT EXISTS(
+                 SELECT 1 FROM active_offers ao WHERE ao.reference_id=s.reference_id
+               ))` : ""}
+           )
+           SELECT reference_id, offer_id, priority, ready_at
+           FROM visible
+           ${afterClause}
+           ORDER BY priority ASC, ready_at DESC, reference_id DESC, offer_id ASC
+           LIMIT ?`,
+        )
+        .bind(
+          community,
+          normalizedSongKey,
+          controllerWallet,
+          ...afterParams,
+          DANCE_CATALOGUE_PAGE_SIZE + 1,
+        )
+        .all<CatalogueListRow>()
+    ).results;
     const hasMore = rows.length > DANCE_CATALOGUE_PAGE_SIZE;
     const pageRows = hasMore
       ? rows.slice(0, DANCE_CATALOGUE_PAGE_SIZE)
@@ -764,7 +725,15 @@ export function createDancePrivateCatalogue(input: {
           : null,
         offerId: s.offer?.offerId ?? null,
       };
-      const selected = await select(actor, target);
+      let selected;
+      try {
+        selected = await select(actor, target);
+      } catch (error) {
+        // A stale routine cannot remove other choices or grant a playback lease.
+        if (target.reference && error instanceof CommunityError &&
+            error.code === "dance_public_reference_unavailable") continue;
+        throw error;
+      }
       fences.push(...selected.fences);
       choices.push({
         ...target,
@@ -1141,6 +1110,7 @@ export function createDancePrivateCatalogue(input: {
     context,
     account,
     operator,
+    publicVideoOperator,
     now: input.now,
     select,
     current,

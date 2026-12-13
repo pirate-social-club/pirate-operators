@@ -44,6 +44,12 @@ export interface LivePublicationView {
 
 export const LIVE_BROADCAST_VERSION = "pirate.community-live-broadcast/1" as const;
 export type LiveBroadcastState = "live" | "ended";
+export interface ActiveLiveHost {
+  readonly id: string;
+  readonly title: string;
+  readonly revision: number;
+  readonly interrupted: boolean;
+}
 export interface LiveBroadcastView {
   readonly schema: typeof LIVE_BROADCAST_VERSION;
   readonly id: string;
@@ -55,6 +61,9 @@ export interface LiveBroadcastView {
   readonly postPath: string;
   readonly title: string;
   readonly state: LiveBroadcastState;
+  readonly interrupted?: boolean;
+  readonly endReason?: "grace_expired";
+  readonly replayPending?: boolean;
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
@@ -68,7 +77,7 @@ export interface LiveBroadcastView {
 }
 export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
-  "state" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
+  "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
 >;
 export interface LiveGoLiveResponse {
   readonly setup: LiveSetupView;

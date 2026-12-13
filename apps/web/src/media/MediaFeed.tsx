@@ -1,5 +1,5 @@
 // Reference: pirate-web-solid c7cb8783, home-video-feed.tsx and the pinned
-// VerticalFeed/VideoPlayer/MediaMore pure presentation components.
+// VerticalFeed/MediaMore pure presentation components.
 import {
   createEffect,
   createSignal,
@@ -13,10 +13,7 @@ import type { JSX } from "@solidjs/web";
 import {
   VerticalFeed,
   type VerticalFeedPlaceholderContext,
-} from "@/patterns/engagement/vertical-feed/vertical-feed";
-import { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
-import { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
-import {
+  MediaMore,
   Button,
   IconChatCircleDots,
   IconMicrophoneStage,
@@ -25,8 +22,9 @@ import {
   IconVideoCamera,
   Spinner,
   createMediaQuery,
-} from "./reference-ui.ts";
+} from "../design-system.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
+import { FeedVideoPlayer } from "./feed-video-player.tsx";
 
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
@@ -146,7 +144,7 @@ function FeedVideo(props: {
     >
       <div class="relative flex h-full w-full md:h-auto md:w-auto md:items-end md:gap-5">
         <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
-          <VideoPlayer
+          <FeedVideoPlayer
             videoUrl={props.item.playbackUrl}
             isPlaying={playing()}
             isMuted={muted()}

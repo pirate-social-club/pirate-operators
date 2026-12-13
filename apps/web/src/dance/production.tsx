@@ -1,3 +1,4 @@
+import { RecordingVideo } from "./recording-video.tsx";
 import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type {
   DanceConsentPolicy,
@@ -21,7 +22,7 @@ import { createDancePlaybackPort } from "./source/playback-adapter.ts";
 import { createDanceSourceServices } from "./source/services.ts";
 import { createBrowserDanceRecordingStorage } from "./source/dance-recording-storage.ts";
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
-import { Button } from "./design-system.ts";
+import { Button } from "../design-system.ts";
 
 /** Construct per Root owner generation; dispose on route-owner teardown. This
  * composes the existing machine/controllers/IDB original and command stores.
@@ -190,7 +191,7 @@ function DanceOperatorQueueView(props: {
   onCleanup(() => {
     active = false;
     unsubscribe();
-    clear();
+    request?.abort();
   });
   async function run(work: (signal: AbortSignal) => Promise<void>) {
     if (!active || busy()) return;
@@ -293,14 +294,7 @@ function DanceOperatorQueueView(props: {
         detail={detail()}
         privatePreview={
           detail() && preview() ? (
-            <video
-              ref={(element) => {
-                onCleanup(() => {
-                  element.pause();
-                  element.removeAttribute("src");
-                  element.load();
-                });
-              }}
+            <RecordingVideo
               class="w-full max-h-[45dvh] rounded-xl bg-black"
               src={`/api/media/${encodeURIComponent(detail()!.mediaId)}/playback`}
               controls
@@ -426,7 +420,7 @@ export function DanceProductionPage(props: {
       else setStatus("Your recording could not be loaded. Go back and try again.");
     });
   });
-  onCleanup(() => { unsubscribe(); request.abort(); clear(); });
+  onCleanup(() => { unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });
   if (route.kind === "queue") {
     return (
       <DanceOperatorQueueView

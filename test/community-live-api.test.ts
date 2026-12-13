@@ -451,6 +451,11 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
 
 interface SwarmFixtureControls {
   readonly port: number;
+  readonly uploads: Map<string, Buffer>;
+  failFeedReads(count: number): void;
+  stallNextFeedRead(): void;
+  failNextMediaRead(mode: "stall" | "gateway"): void;
+  holdNextAcknowledgement(): void;
   readonly requests: string[];
   readonly requestEvents: Array<Record<string, unknown>>;
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
@@ -458,18 +463,20 @@ interface SwarmFixtureControls {
   holdSoc(value: boolean): void;
   releaseHeldSoc(): void;
   holdBzz(value: boolean): void;
-  releaseBzz(count: number): void;
+  releaseBzz(name: string): void;
   loseBzzAck(name: string): void;
   dropHeldSoc(): void;
   acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
+  let failedReads = 0, stallRead = false, holdAck = false;
+  let mediaFailure: "stall" | "gateway" | undefined;
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
     requestEvents: Array<Record<string, unknown>> = [];
   let failSoc = false, holdSoc = false, holdBzzUploads = false, loseAcceptedSoc = false;
-  const held: Array<() => void> = [], heldBzz: Array<() => void> = [], lostBzzNames = new Set<string>();
+  const held: Array<() => void> = [], heldBzz: Array<{ name: string; release: () => void }> = [], lostBzzNames = new Set<string>();
   const writeSoc = (url: URL, body: Buffer, response: http.ServerResponse) => {
     const owner = url.pathname.split("/")[2]!, identifier = url.pathname.split("/")[3]!,
       signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
@@ -500,7 +507,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
         });
         if (request.method === "POST" && url.pathname === "/bzz") {
-          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push(resolve));
+          if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push({ name: url.searchParams.get("name") ?? "", release: resolve }));
           const reference = createHash("sha256").update(body).digest("hex");
           uploads.set(reference, body);
           requestEvents.push({
@@ -514,10 +521,23 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
         }
         if (request.method === "GET" && url.pathname.startsWith("/bzz/")) {
           const reference = url.pathname.split("/")[2]!, data = uploads.get(reference);
+          const failure = mediaFailure;
+          mediaFailure = undefined;
           requestEvents.push({
             type: "public-fetch", atMs: Date.now(), method: request.method, path: url.pathname,
-            reference, status: data ? 200 : 404, bytes: data?.byteLength ?? 0,
+            reference, status: failure === "gateway" ? 502 : data ? 200 : 404, bytes: data?.byteLength ?? 0,
           });
+          if (failure === "gateway") {
+            response.writeHead(502).end();
+            return;
+          }
+          if (failure === "stall" && data) {
+            response.writeHead(200, { "content-type": "application/octet-stream" });
+            response.write(data.subarray(0, 1));
+            const timer = setTimeout(() => response.end(data.subarray(1)), 7_000);
+            response.once("close", () => clearTimeout(timer));
+            return;
+          }
           response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
           return;
         }
@@ -530,7 +550,10 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           const send = writeSoc(url, body, response), lose = loseAcceptedSoc;
           loseAcceptedSoc = false;
           if (lose) response.destroy();
-          else send();
+          else if (holdAck) {
+            holdAck = false;
+            held.push(send);
+          } else send();
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
@@ -539,6 +562,17 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+          if (stallRead) {
+            stallRead = false;
+            const timer = setTimeout(() => response.writeHead(504).end(), 7_000);
+            response.once("close", () => clearTimeout(timer));
+            return;
+          }
+          if (failedReads > 0) {
+            failedReads--;
+            response.writeHead(503).end();
+            return;
+          }
           const feed = feeds.get(url.pathname.split("/")[2]!);
           if (!feed) {
             response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
@@ -563,6 +597,11 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     requests,
     requestEvents,
     feeds,
+    uploads,
+    failFeedReads(count) { failedReads = count; },
+    stallNextFeedRead() { stallRead = true; },
+    failNextMediaRead(mode) { mediaFailure = mode; },
+    holdNextAcknowledgement() { holdAck = true; },
     setFailSoc(value) { failSoc = value; },
     holdSoc(value) { holdSoc = value; },
     releaseHeldSoc() {
@@ -571,10 +610,12 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     },
     holdBzz(value) {
       holdBzzUploads = value;
-      if (!value) while (heldBzz.length) heldBzz.shift()!();
+      if (!value) while (heldBzz.length) heldBzz.shift()!.release();
     },
-    releaseBzz(count) {
-      for (let index = 0; index < count && heldBzz.length; index++) heldBzz.shift()!();
+    releaseBzz(name) {
+      const index = heldBzz.findIndex((entry) => entry.name === name);
+      assert.notEqual(index, -1, "missing held upload " + name);
+      heldBzz.splice(index, 1)[0]!.release();
     },
     loseBzzAck(name: string) { lostBzzNames.add(name); },
     dropHeldSoc() {
@@ -591,7 +632,7 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
       holdSoc = false;
       holdBzzUploads = false;
       while (held.length) held.shift()!();
-      while (heldBzz.length) heldBzz.shift()!();
+      while (heldBzz.length) heldBzz.shift()!.release();
       bee.closeAllConnections();
       await new Promise<void>((resolve) => bee.close(() => resolve()));
     },
@@ -604,7 +645,10 @@ async function waitFor(condition: () => boolean | Promise<boolean>, message: str
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
-async function swarmServiceHarness(fixture: SwarmFixtureControls) {
+async function swarmServiceHarness(
+  fixture: SwarmFixtureControls,
+  afterStorage?: (operation: "get" | "put", key: string) => Promise<void>,
+) {
   const community = await communityRuntime();
   const configuration = validateConfig({
     ...baselineConfiguration,
@@ -645,7 +689,23 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
     LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
   };
   const swarm = swarmConfiguration(swarmEnv)!;
-  let liveTransport = createSwarmLiveTransport(community.db, community.media, swarm), transportEnabled = true, allowLocalDiskFixture = false;
+  const bucket = afterStorage ? new Proxy(community.media, {
+    get(target, prop) {
+      if (prop === "put") return async (...args: Parameters<typeof target.put>) => {
+        const result = await target.put(...args);
+        await afterStorage("put", args[0]);
+        return result;
+      };
+      if (prop === "get") return async (...args: Parameters<typeof target.get>) => {
+        const result = await target.get(...args);
+        await afterStorage("get", args[0]);
+        return result;
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) : community.media;
+  let liveTransport = createSwarmLiveTransport(community.db, bucket, swarm), transportEnabled = true, allowLocalDiskFixture = false;
   const authority = async () => ({
     config: configuration,
     ports: {
@@ -657,7 +717,7 @@ async function swarmServiceHarness(fixture: SwarmFixtureControls) {
   const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
     try {
       return await communityLiveApi(
-        new Request(context.origin + path, { method, headers, body }),
+        new Request(context.origin + path, { method, headers, body, duplex: "half" } as RequestInit),
         { DB: community.db, MEDIA: community.media, ...swarmEnv }, context,
         (value, status = 200) => Response.json(value, { status }), authority,
       );
@@ -1242,8 +1302,13 @@ test("a media backlog still publishes the newest contiguous playable playlist be
       `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
     ).bind(harness.configuration.communityId, broadcast.id).run();
     await harness.upload(broadcast, "master.m3u8", "#EXTM3U\n");
-    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length >= 2, "initial media uploads did not reach the node fixture");
-    fixture.releaseBzz(2);
+    // Concurrent requests can arrive out of order. Hold the second segment
+    // specifically so only the first playlist has a contiguous playable prefix.
+    await waitFor(() => ["init.m4s", "segment-1.m4s", "segment-2.m4s"].every((name) =>
+      fixture.requestEvents.some((event) => event.type === "request" && event.path === "/bzz" && event.name === name)),
+      "initial media uploads did not reach the node fixture");
+    fixture.releaseBzz("init.m4s");
+    fixture.releaseBzz("segment-1.m4s");
     try {
       await waitFor(() => fixture.requests.some((row) => row.startsWith("POST /soc/")), "a playable playlist was not published while the media backlog existed");
     } catch (error) {
@@ -1342,6 +1407,44 @@ test("a media backlog still publishes the newest contiguous playable playlist be
   }
 });
 
+test("a viewer retries a stalled feed and verifies a long live playlist before its acknowledgement", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-feed-read-deadline");
+    const path = `/api/public/live/${broadcast.postId}/live.m3u8`;
+    await harness.upload(broadcast, "init.m4s", "init");
+    await harness.upload(broadcast, "segment-1.m4s", "first");
+    const first = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n';
+    await harness.upload(broadcast, "live.m3u8", first);
+    await waitFor(async () => (await harness.call(path))?.status === 200, "no first playlist");
+    const original = await (await harness.call(path))!.text();
+    fixture.stallNextFeedRead();
+    const start = Date.now();
+    const recovered = await (await harness.call(path))!.text();
+    const elapsed = Date.now() - start;
+    assert.equal(recovered, original);
+    await harness.upload(broadcast, "segment-2.m4s", "second");
+    fixture.holdNextAcknowledgement();
+    const longer = first + "#" + "x".repeat(3900) + "\n#EXTINF:1,\nsegment-2.m4s\n";
+    await harness.upload(broadcast, "live.m3u8", longer);
+    await waitFor(() => [...fixture.feeds.values()].some((feed) =>
+      feed.payload.includes("pirate.live-playlist-reference/1")), "no visible pointer");
+    const pending = await harness.call(path);
+    fixture.releaseHeldSoc();
+    await waitFor(async () => (await harness.call(path))?.status === 200, "no settled playlist");
+    assert.deepEqual({ status: pending!.status, bounded: elapsed < 6_000 }, { status: 200, bounded: true });
+    const playlist = await pending!.text();
+    assert.equal((playlist.match(/#EXTINF:/g) ?? []).length, 2);
+    assert.equal(playlist, await (await harness.call(path))!.text());
+  } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
 test("a long Swarm replay playlist is carried by reference while the feed payload stays bounded", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
@@ -1375,6 +1478,26 @@ test("a long Swarm replay playlist is carried by reference while the feed payloa
     const text = await playlist!.text();
     assert.equal((text.match(/#EXTINF:/g) ?? []).length, segmentCount);
     assert.match(text, /#EXT-X-ENDLIST/);
+
+    const read = () => harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    const reference = payload.reference!;
+    const original = fixture.uploads.get(reference)!;
+    assert.ok(original);
+    const writes = () => fixture.requests.filter((request) => request.startsWith("POST ")).length;
+    const before = writes();
+    fixture.uploads.delete(reference);
+    const missing = await read();
+    assert.equal(missing!.status, 503, "a missing playlist cannot expose the feed pointer as HLS");
+    fixture.uploads.set(reference, Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"));
+    assert.equal((await read())!.status, 503, "a truncated playlist cannot replace the sealed replay");
+    fixture.uploads.set(reference, original);
+    fixture.failFeedReads(1);
+    assert.equal(await (await read())!.text(), text, "one failed feed read recovers without changing the replay");
+    fixture.failFeedReads(10);
+    assert.equal((await read())!.status, 503, "unavailable replay must be retryable");
+    fixture.failFeedReads(0);
+    assert.equal(await (await read())!.text(), text);
+    assert.equal(writes(), before, "viewer reads must not republish");
   } finally {
     await harness.community.dispose();
     await fixture.close();
@@ -1923,6 +2046,36 @@ test("a slow feed write publishes the newest queued playlist and skips the versi
   }
 });
 
+for (const failure of ["stall", "gateway"] as const) {
+  test(`Swarm segment remains retryable after a ${failure} failure`, { timeout: 15_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    const h = await swarmServiceHarness(fixture);
+    try {
+      const b = await h.startBroadcast("fixture-media-deadline");
+      const viewer = "/api/public/live/" + b.postId;
+      await h.upload(b, "init.m4s", "init");
+      await h.upload(b, "segment-1.m4s", "first");
+      await h.upload(b, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n');
+      await waitFor(async () => (await h.call(viewer))?.status === 200, "not admitted");
+      const missing = await h.call(viewer + "/segment-2.m4s");
+      assert.equal(missing?.status, 404);
+      assert.deepEqual(await missing!.json(), { error: "live_media_not_found" });
+      fixture.failNextMediaRead(failure);
+      const start = performance.now();
+      const unavailable = await h.call(viewer + "/segment-1.m4s");
+      assert.ok(performance.now() - start < 6_000, "media read outlived the viewer deadline");
+      assert.equal(unavailable?.status, 503);
+      assert.deepEqual(await unavailable!.json(), { error: "live_media_unavailable" });
+      assert.doesNotMatch(unavailable!.headers.get("cache-control") ?? "", /immutable/);
+      assert.equal(await (await h.call(viewer + "/segment-1.m4s"))!.text(), "first");
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
 test("a live-only playlist cannot finalize as replay until the closing playlist arrives", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
@@ -2453,3 +2606,690 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
     await fixture.close();
   }
 });
+
+for (const admitted of [true, false]) {
+  test(`End fences an in-flight segment on a ${admitted ? "live" : "preparing"} broadcast`, { timeout: 35_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    let held = false, release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const harness = await swarmServiceHarness(fixture, async (operation, key) => {
+      if (operation === "put" && key.includes("/swarm-version/") && key.endsWith("/segment-2.m4s")) {
+        held = true;
+        await gate;
+      }
+    });
+    try {
+      const b = await harness.startBroadcast("fixture-live-upload-at-end");
+      const base = Date.now();
+      const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+      if (admitted) {
+        await harness.upload(b, "init.m4s", "fixture-init", base);
+        await harness.upload(b, "segment-1.m4s", "fixture-first", base + 1);
+        await harness.upload(b, "live.m3u8", playlist, base + 2);
+        await waitFor(async () => (await harness.call("/api/public/live/" + b.postId))?.status === 200, "never admitted");
+      }
+      const bytes = new TextEncoder().encode("fixture-late");
+      const put = () => harness.call(`/api/live/broadcast/${b.id}/file/segment-2.m4s`, "PUT", bytes, {
+        ...harness.ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.length),
+      });
+      const pending = put();
+      await waitFor(async () => held, "media write never reached storage");
+      if (admitted) await harness.upload(b, "live.m3u8", playlist + "#EXT-X-ENDLIST\n", base + 3);
+      assert.equal((await harness.end(b))!.status, 200);
+      release();
+      const response = (await pending)!;
+      const late = () => harness.community.db.prepare(
+        "SELECT status FROM live_swarm_publication_events WHERE broadcast_id=? AND path='segment-2.m4s'",
+      ).bind(b.id).first<{ status: string }>();
+      const row = await late();
+      if (row) await waitFor(async () => (await late())?.status === "confirmed", "unexpected late write never settled");
+      assert.deepEqual({ delayed: response.status, journaled: !!row, fresh: (await put())!.status },
+        { delayed: 409, journaled: false, fresh: 409 });
+      assert.deepEqual(await response.json(), { error: "live_broadcast_ended" });
+      assert.equal((await harness.call("/api/public/live/" + b.postId))!.status, admitted ? 200 : 404);
+    } finally {
+      release();
+      harness.closeTransport();
+      await harness.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+test("a sealed replay rejects uploads while End awaits an authority write retry", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const b = await harness.startBroadcast("fixture-live-sealed-retry");
+    await harness.upload(b, "init.m4s", "fixture-init");
+    await harness.upload(b, "segment-1.m4s", "fixture-first");
+    await harness.upload(b, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n#EXT-X-ENDLIST\n');
+    await waitFor(async () => (await harness.call("/api/public/live/" + b.postId))?.status === 200, "never admitted");
+    const { db } = harness.community;
+    await db.prepare(
+      `CREATE TRIGGER fixture_end_write_fault BEFORE UPDATE OF admission_state ON live_broadcasts
+       WHEN NEW.admission_state='ended' BEGIN SELECT RAISE(ABORT,'fixture end unavailable'); END`,
+    ).run();
+    await assert.rejects(harness.end(b), /fixture end unavailable/);
+    const seal = () => db.prepare(
+      `SELECT final_sequence, final_feed_index, final_payload_sha256, final_confirmed_at_ms
+       FROM live_swarm_publications WHERE broadcast_id=?`,
+    ).bind(b.id).first<{ final_sequence: number }>();
+    const before = await seal();
+    assert.equal(before?.final_sequence, 3);
+    const writes = () => fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+    const published = writes();
+    assert.ok(published > 0);
+    await db.prepare("DROP TRIGGER fixture_end_write_fault").run();
+    harness.replaceTransport();
+    const bytes = new TextEncoder().encode("fixture-late");
+    const rejected = await harness.call(`/api/live/broadcast/${b.id}/file/segment-2.m4s`, "PUT", bytes, {
+      ...harness.ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.length),
+    });
+    assert.equal(rejected!.status, 409);
+    assert.equal((await harness.end(b))!.status, 200);
+    assert.deepEqual(await seal(), before);
+    assert.equal(writes(), published);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("End cannot seal a playlist superseded during verification", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  let arm = false, held = false, release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const harness = await swarmServiceHarness(fixture, async (operation, key) => {
+    if (arm && operation === "get" && key.endsWith("/00000003/live.m3u8")) {
+      arm = false;
+      held = true;
+      await gate;
+    }
+  });
+  try {
+    const b = await harness.startBroadcast("fixture-live-superseded-end");
+    const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    await harness.upload(b, "init.m4s", "fixture-init");
+    await harness.upload(b, "segment-1.m4s", "fixture-first");
+    await harness.upload(b, "live.m3u8", playlist + "#EXT-X-ENDLIST\n");
+    await waitFor(async () => (await harness.call("/api/public/live/" + b.postId))?.status === 200, "never admitted");
+    arm = true;
+    const pending = harness.end(b);
+    await waitFor(async () => held, "closing playlist never read");
+    await harness.upload(b, "segment-2.m4s", "fixture-second");
+    await harness.upload(b, "live.m3u8", playlist + "#EXTINF:2.0,\nsegment-2.m4s\n#EXT-X-ENDLIST\n");
+    release();
+    const rejected = (await pending)!;
+    assert.equal(rejected.status, 503);
+    assert.deepEqual(await rejected.json(), { error: "live_final_playlist_unconfirmed" });
+    assert.equal((await harness.end(b))!.status, 200);
+    const replay = await harness.call(`/api/public/live/${b.postId}/live.m3u8`);
+    assert.equal(replay!.status, 200);
+    const text = await replay!.text();
+    assert.equal(text.match(/#EXTINF:/g)?.length, 2);
+    assert.match(text, /#EXT-X-ENDLIST/);
+  } finally {
+    release();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+// Let a concurrent operation commit after host authorization but before the body arrives.
+function delayedLiveBody(json: string, beforeRead: () => Promise<void>) {
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await beforeRead();
+      controller.enqueue(new TextEncoder().encode(json));
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+}
+
+for (const failed of [false, true]) {
+  test(`Live heartbeat clock rollback preserves the capture deadline, failed=${failed}`, async (t) => {
+    const fixture = await startSwarmFixture();
+    const h = await swarmServiceHarness(fixture);
+    try {
+      const setup = await h.createSetup("fixture-clock-rollback");
+      const headers = { ...h.ownerHeaders, "x-live-capture": crypto.randomUUID(), "content-type": "application/json" };
+      const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers);
+      const { broadcast } = await start!.json() as { broadcast: { id: string } };
+      const host = "/api/live/broadcast/" + broadcast.id;
+      const pulse = (failure: boolean) => h.call(host + "/heartbeat", "POST", JSON.stringify({ failed: failure }), headers);
+      const row = () => h.community.db.prepare(
+        "SELECT broadcast_json, revision, updated_at_ms FROM live_broadcasts WHERE broadcast_id=?",
+      ).bind(broadcast.id).first<{ broadcast_json: string; revision: number; updated_at_ms: number }>();
+      const last = Date.now() + 1_000;
+      let now = last;
+      t.mock.method(Date, "now", () => now);
+      assert.equal((await pulse(false))?.status, 200);
+      const before = await row();
+      if (!failed) {
+        now = last - 250;
+        assert.equal((await pulse(false))?.status, 200);
+        assert.deepEqual(await row(), before);
+      }
+      now = last - 5_000;
+      assert.equal((await pulse(failed))?.status, 200);
+      const after = await row();
+      const capture = JSON.parse(after!.broadcast_json).hostCapture;
+      assert.equal(capture.lastAtMs, last);
+      assert.equal(capture.failedAtMs, failed ? now : undefined);
+      assert.equal(after!.revision, before!.revision + Number(failed));
+      assert.equal(after!.updated_at_ms, last);
+      if (failed) {
+        now += 1_000;
+        const duplicate = await pulse(true);
+        assert.equal(duplicate?.status, 200);
+        assert.deepEqual(await duplicate!.json(), { received: true });
+        assert.deepEqual(await row(), after);
+        assert.equal((await pulse(false))?.status, 409);
+      } else {
+        now = last;
+        assert.equal((await pulse(false))?.status, 200);
+        assert.deepEqual(await row(), before);
+      }
+      now = failed ? capture.failedAtMs + 30_000 : last + 40_000;
+      for (const suffix of ["/heartbeat", "/end"]) {
+        const expired = await h.call(host + suffix, "POST", suffix === "/end" ? "{}" : '{"failed":false}', headers);
+        assert.equal(expired?.status, 409);
+        assert.deepEqual(await expired!.json(), { error: "live_capture_expired" });
+      }
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+test("Live failed pulse uses the latest committed heartbeat to bound interruption", async (t) => {
+  const fixture = await startSwarmFixture();
+  const h = await swarmServiceHarness(fixture);
+  try {
+    const setup = await h.createSetup("fixture-delayed-failure");
+    const headers = { ...h.ownerHeaders, "x-live-capture": crypto.randomUUID(), "content-type": "application/json" };
+    const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers);
+    const { broadcast } = await start!.json() as { broadcast: { id: string; startedAtMs: number } };
+    const heartbeat = "/api/live/broadcast/" + broadcast.id + "/heartbeat";
+    const last = broadcast.startedAtMs + 15_000;
+    let now = last;
+    t.mock.method(Date, "now", () => now);
+    const failure = delayedLiveBody('{"failed":true}', async () => {
+      assert.equal((await h.call(heartbeat, "POST", '{"failed":false}', headers))?.status, 200);
+      now += 12_000;
+    });
+    assert.equal((await h.call(heartbeat, "POST", failure, headers))?.status, 200);
+    const row = await h.community.db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(broadcast.id).first<{ broadcast_json: string }>();
+    const capture = JSON.parse(row!.broadcast_json).hostCapture;
+    assert.equal(capture.lastAtMs, last);
+    assert.equal(capture.failedAtMs, last + 10_000);
+  } finally {
+    h.closeTransport();
+    await h.community.dispose();
+    await fixture.close();
+  }
+});
+
+function pauseLivePlaylist() {
+  const pause = {
+    next: undefined as (() => Promise<void>) | undefined,
+    async afterStorage(operation: "get" | "put", key: string) {
+      if (operation !== "get" || !key.endsWith("/live.m3u8") || !pause.next) return;
+      const compete = pause.next;
+      pause.next = undefined;
+      await compete();
+    },
+  };
+  return pause;
+}
+
+async function interruptedLive(h: Awaited<ReturnType<typeof swarmServiceHarness>>) {
+  const setup = await h.createSetup("fixture-end-resume");
+  const old = crypto.randomUUID(), fresh = crypto.randomUUID();
+  const headers = (id: string) => ({ ...h.ownerHeaders, "x-live-capture": id, "content-type": "application/json" });
+  const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers(old));
+  const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
+  const host = "/api/live/broadcast/" + b.id;
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
+  const publish = async (id: string, content: string) => {
+    for (const [file, bytes] of [["init.m4s", "init"], ["segment-1.m4s", content], ["live.m3u8", playlist]]) {
+      const response = await h.call(host + "/file/" + file, "PUT", bytes, {
+        ...headers(id), "content-type": "application/octet-stream", "content-length": String(bytes.length),
+      });
+      assert.equal(response?.status, 201);
+    }
+  };
+  await publish(old, "first");
+  await waitFor(async () => (await h.call("/api/public/live/" + b.postId))?.status === 200, "not admitted");
+  const db = h.community.db;
+  await waitFor(async () => !!await db.prepare(
+    "SELECT 1 FROM live_swarm_publications WHERE broadcast_id=? AND lease_owner IS NULL",
+  ).bind(b.id).first(), "publisher did not settle");
+  assert.equal((await h.call(host + "/heartbeat", "POST", '{"failed":true}', headers(old)))?.status, 200);
+  const active = await h.call("/api/live/active", "GET", undefined, headers(fresh));
+  const { active: { revision } } = await active!.json() as { active: { revision: number } };
+  const expire = () => db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.failedAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 31_000, b.id).run();
+  const recover = async () => {
+    await expire();
+    const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
+    try { await recovery.recover(); } finally { recovery.close(); }
+  };
+  return { host, old, fresh, headers, publish, db, b, revision, expire, recover };
+}
+
+for (const race of ["duplicate", "competitor", "grace recovery", "database expiry"] as const) {
+  test(`Live Resume race with ${race} preserves the winning authority`, { timeout: 35_000 }, async (t) => {
+    const fixture = await startSwarmFixture();
+    const pause = pauseLivePlaylist();
+    const h = await swarmServiceHarness(fixture, pause.afterStorage);
+    try {
+      const { host, old, fresh, headers, db, b, revision, expire, recover } = await interruptedLive(h);
+      const resume = (id: string) => h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(id));
+      const authority = () => db.prepare(
+        "SELECT broadcast_json,revision,admission_state FROM live_broadcasts WHERE broadcast_id=?",
+      ).bind(b.id).first<{ broadcast_json: string; revision: number; admission_state: string }>();
+      const winner = race === "competitor" ? crypto.randomUUID() : fresh;
+      if (race === "database expiry") {
+        // The service clock still sees grace. The database is already past the deadline.
+        const behind = Date.now() - 2_000;
+        await expire();
+        t.mock.method(Date, "now", () => behind);
+      } else if (race === "grace recovery") {
+        pause.next = recover;
+      } else {
+        pause.next = async () => { assert.equal((await resume(winner))?.status, 200); };
+      }
+      const result = await resume(fresh);
+      assert.equal(pause.next, undefined);
+      const row = await authority();
+      const saved = JSON.parse(row!.broadcast_json);
+      if (race === "duplicate" || race === "competitor") {
+        assert.equal(row!.revision, revision + 1);
+        assert.equal(saved.hostCapture.id, winner);
+        assert.equal(saved.hostCapture.continuation.revision, revision);
+        if (race === "duplicate") {
+          assert.equal(result?.status, 200);
+          assert.deepEqual(await result!.json(), await (await resume(fresh))!.json());
+        } else {
+          assert.equal(result?.status, 409);
+          assert.deepEqual(await result!.json(), { error: "live_capture_changed" });
+        }
+      } else {
+        assert.equal(result?.status, 409);
+        assert.deepEqual(await result!.json(), { error: "live_capture_expired" });
+        assert.equal(saved.hostCapture.id, old);
+        assert.equal(row!.admission_state, race === "grace recovery" ? "ended" : "live");
+      }
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+for (const winner of ["Resume", "grace expiry", "replacement failure"] as const) {
+  test(`End racing ${winner} respects the winning capture`, { timeout: 25_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    const pause = pauseLivePlaylist();
+    const h = await swarmServiceHarness(fixture, pause.afterStorage);
+    try {
+      const { host, old, fresh, headers, publish, db, b, revision, recover } = await interruptedLive(h);
+      const resume = async () => {
+        const resumed = await h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(fresh));
+        assert.equal(resumed?.status, 200);
+      };
+      let body: BodyInit = "{}";
+      if (winner === "replacement failure") {
+        // The old request was authorized before Resume. Its finalizer will see the new failed playlist.
+        body = delayedLiveBody("{}", async () => {
+          await resume();
+          fixture.setFailSoc(true);
+          await publish(fresh, "second");
+          await waitFor(async () => !!await db.prepare(
+            "SELECT 1 FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='playlist' AND status='failed'",
+          ).bind(b.id).first(), "replacement playlist did not fail");
+        });
+      } else if (winner === "Resume") {
+        pause.next = resume;
+      } else {
+        pause.next = recover;
+      }
+      const ended = await h.call(host + "/end", "POST", body, headers(old));
+      assert.equal(pause.next, undefined);
+      if (winner === "grace expiry") {
+        assert.equal(ended?.status, 200);
+        const { broadcast } = await ended!.json() as { broadcast: { state: string; endReason: string } };
+        assert.equal(broadcast.state, "ended");
+        assert.equal(broadcast.endReason, "grace_expired");
+        const retry = await h.call(host + "/end", "POST", "{}", headers(old));
+        assert.equal(retry?.status, 200);
+        assert.deepEqual(await retry!.json(), { broadcast });
+        const expired = await h.call(host + "/heartbeat", "POST", '{"failed":true}', headers(old));
+        assert.equal(expired?.status, 409);
+        assert.deepEqual(await expired!.json(), { error: "live_capture_expired" });
+      } else {
+        assert.equal(ended?.status, 409);
+        assert.deepEqual(await ended!.json(), { error: "live_capture_changed" });
+        const state = await db.prepare("SELECT final_error, final_sequence FROM live_swarm_publications WHERE broadcast_id=?")
+          .bind(b.id).first<{ final_error: string | null; final_sequence: number | null }>();
+        assert.equal(state!.final_error, null);
+        assert.equal(state!.final_sequence, null);
+        const stale = await h.call(host + "/heartbeat", "POST", '{"failed":false}', headers(old));
+        assert.equal(stale?.status, 409);
+        assert.deepEqual(await stale!.json(), { error: "live_capture_changed" });
+        assert.equal((await h.call(host + "/heartbeat", "POST", '{"failed":false}', headers(fresh)))?.status, 200);
+      }
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+test("Live host interruption survives transport replacement and only its capture can resume inside grace", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-heartbeat-interruption");
+    const capture = crypto.randomUUID();
+    const headers = { ...harness.ownerHeaders, "x-live-capture": capture };
+    const started = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    assert.equal(started!.status, 201);
+    const { broadcast: b } = await started!.json() as { broadcast: { id: string; postId: string } };
+    const pulse = (id = capture, failed = false) => harness.call(`/api/live/broadcast/${b.id}/heartbeat`, "POST",
+      JSON.stringify({ failed }), { ...headers, "content-type": "application/json", "x-live-capture": id });
+    assert.equal((await pulse())?.status, 200);
+    const send = async (path: string, value: string, id = capture) => {
+      const bytes = new TextEncoder().encode(value);
+      return harness.call(`/api/live/broadcast/${b.id}/file/${path}`, "PUT", bytes, {
+        ...headers, "x-live-capture": id, "content-type": "application/octet-stream", "content-length": String(bytes.length),
+      });
+    };
+    assert.equal((await send("init.m4s", "fixture-init"))!.status, 201);
+    assert.equal((await send("segment-1.m4s", "fixture-first"))!.status, 201);
+    const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+    assert.equal((await send("live.m3u8", playlist))!.status, 201);
+    const path = "/api/public/live/" + b.postId;
+    await waitFor(async () => (await harness.call(path))?.status === 200, "never admitted");
+    const view = async () => {
+      const { broadcast } = await (await harness.call(path))!.json() as { broadcast: Record<string, unknown> };
+      assert.equal(broadcast.state, "live");
+      assert.equal(JSON.stringify(broadcast).includes(capture), false);
+      assert.equal("hostCapture" in broadcast, false);
+      return broadcast.interrupted;
+    };
+    const age = async (ms: number) => {
+      await harness.community.db.prepare(
+        "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+      ).bind(Date.now() - ms, b.id).run();
+    };
+    assert.equal(await view(), false);
+    await age(11_000);
+    harness.replaceTransport();
+    assert.equal(await view(), true);
+    const other = crypto.randomUUID();
+    assert.equal((await pulse(other))!.status, 409);
+    assert.equal((await send("segment-2.m4s", "other", other))!.status, 409);
+    assert.equal((await harness.end(b))!.status, 409);
+    assert.equal(await view(), true);
+    assert.equal((await pulse())!.status, 200);
+    assert.equal(await view(), false);
+    await age(41_000);
+    assert.equal((await pulse())!.status, 409);
+    assert.equal((await send("segment-2.m4s", "late"))!.status, 409);
+    assert.equal(await view(), true);
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a reported Live capture failure interrupts immediately and a stale heartbeat cannot undo it", async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const setup = await harness.createSetup("fixture-live-capture-failed");
+    const headers = { ...harness.ownerHeaders, "x-live-capture": crypto.randomUUID(), "content-type": "application/json" };
+    const start = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+    const { broadcast } = await start!.json() as { broadcast: { id: string } };
+    const path = "/api/live/broadcast/" + broadcast.id;
+    const beat = (failed: boolean) => harness.call(path + "/heartbeat", "POST", JSON.stringify({ failed }), headers);
+    assert.equal((await beat(true))?.status, 200);
+    assert.equal((await beat(false))?.status, 409);
+    const read = await harness.call(path, "GET", undefined, headers);
+    assert.equal((await read!.json() as { broadcast: { interrupted: boolean } }).broadcast.interrupted, true);
+    assert.equal((await harness.call(path + "/end", "POST", "{}", headers))?.status, 200);
+    const ended = await beat(true);
+    assert.equal(ended?.status, 409);
+    assert.deepEqual(await ended!.json(), { error: "live_broadcast_ended" });
+    assert.equal((await beat(false))?.status, 409);
+    await harness.startBroadcast("fixture-live-after-failure");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short", "tail", "gap", "long"] as const) {
+  test(`host grace expiry preserves the recording boundary for ${shape}`, { timeout: 35_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    const h = await swarmServiceHarness(fixture);
+    const { db, media } = h.community;
+    const recover = async () => {
+      const transport = createSwarmLiveTransport(db, media, h.swarm, { recoverOnStart: false });
+      try {
+        await transport.recover();
+      } finally {
+        transport.close();
+      }
+    };
+    try {
+      const setup = await h.createSetup("fixture-grace-expiry-" + shape);
+      const headers = { ...h.ownerHeaders, "x-live-capture": crypto.randomUUID() };
+      const start = await h.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+      const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
+      const ownerPath = "/api/live/broadcast/" + b.id;
+      const path = "/api/public/live/" + b.postId;
+      const write = async (file: string, content: string, timing?: string) => {
+        const bytes = new TextEncoder().encode(content);
+        return h.call(ownerPath + "/file/" + file, "PUT", bytes, {
+          ...headers, ...(timing ? { "x-live-segment-timing": timing } : {}), "content-type": "application/octet-stream", "content-length": String(bytes.byteLength),
+        });
+      };
+      const feeds = () => fixture.requests.filter((request) => request.startsWith("POST /soc/")).length;
+      let original = "";
+      if (shape === "missing") {
+        assert.equal((await write("live.m3u8", "#EXTM3U\n#EXTINF:2.0,\nsegment-1.m4s\n"))!.status, 201);
+        await waitFor(async () => !(await db.prepare(
+          "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
+        ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
+      } else if (shape !== "empty") {
+        assert.equal((await write("init.m4s", "fixture-init"))!.status, 201);
+        assert.equal((await write("segment-1.m4s", "fixture-first"))!.status, 201);
+        if (shape === "short") assert.equal((await write("segment-2.m4s", "fixture-second"))!.status, 201);
+        const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
+        assert.equal((await write("live.m3u8", playlist + (shape === "closed" ? "#EXT-X-ENDLIST\n" : "")))!.status, 201);
+        await waitFor(async () => (await h.call(path))?.status === 200, "never admitted");
+        original = await (await h.call(path + "/live.m3u8"))!.text();
+        assert.match(original, /#EXTINF:2.0/);
+        if (shape === "tail" || shape === "gap" || shape === "long") {
+          if (shape === "gap") assert.equal((await write("segment-2.m4s", "ignored", "1.5,invalid"))!.status, 400);
+          const segment = shape === "gap" ? "segment-3.m4s" : "segment-2.m4s";
+          assert.equal((await write(segment, "fixture-tail", (shape === "long" ? "2.6" : "1.987123456789") + ",2026-12-13T03:00:01.231Z"))!.status, 201);
+          await waitFor(async () => (await db.prepare(
+            "SELECT status FROM live_swarm_publication_events WHERE broadcast_id=? AND path=?",
+          ).bind(b.id, segment).first<{ status: string }>())?.status === "confirmed", "last segment never confirmed");
+        }
+        await waitFor(async () => !(await db.prepare(
+          "SELECT lease_owner FROM live_swarm_publications WHERE broadcast_id=?",
+        ).bind(b.id).first<{ lease_owner: string | null }>())?.lease_owner, "publisher never settled");
+      }
+      const age = (elapsed: number) => db.prepare(
+        "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+      ).bind(Date.now() - elapsed, b.id).run();
+      const owner = async () => (await (await h.call(ownerPath, "GET", undefined, headers))!.json() as {
+        broadcast: { state: string; endReason?: string; replayPending?: boolean };
+      }).broadcast;
+      await age(15_000);
+      await recover();
+      assert.equal((await owner()).state, "live");
+      const before = feeds();
+      await age(41_000);
+      fixture.setFailSoc(shape === "unknown");
+      await recover();
+      const ended = await owner();
+      assert.equal(ended.state, "ended");
+      assert.equal(ended.endReason, "grace_expired");
+      assert.equal((await write("segment-2.m4s", "late"))!.status, 409);
+      const after = feeds();
+      assert.equal(after, before + Number(shape === "unknown" || shape === "stream" || shape === "tail"));
+      fixture.setFailSoc(false);
+      await recover();
+      assert.equal(feeds(), after, "ambiguous final feed writes are read back, never repeated");
+      if (shape === "empty" || shape === "missing") {
+        assert.equal((await h.call(path))!.status, 404);
+      } else if (shape === "unknown" || shape === "short" || shape === "gap" || shape === "long") {
+        assert.equal((await owner()).replayPending, true);
+        assert.equal((await h.call(path + "/live.m3u8"))!.status, 503);
+      } else {
+        const replay = await h.call(path + "/live.m3u8");
+        assert.equal(replay!.status, 200);
+        const text = await replay!.text();
+        if (shape === "tail") {
+          assert.ok(text.startsWith(original));
+          assert.match(text.slice(original.length), /^#EXTINF:1\.987123456789,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T03:00:01\.231Z\nhttps:\/\/gateway\.fixture\/bzz\/[a-f0-9]{64}\/\n#EXT-X-ENDLIST\n$/);
+          assert.equal(await (await h.call(path + "/segment-2.m4s"))!.text(), "fixture-tail");
+        } else {
+          assert.equal(text, original + (shape === "closed" ? "" : "#EXT-X-ENDLIST\n"));
+        }
+        assert.ok(!(await owner()).replayPending);
+      }
+      await h.startBroadcast("fixture-next-after-expiry-" + shape);
+    } finally {
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+for (const [tail, lostInit] of [[false, false], [true, false], [false, true]] as const) {
+  test(`an interrupted host resumes the same Live post across cameras, confirmed tail=${tail}, missing init=${lostInit}`, { timeout: 45_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    let pending: Promise<Response | null> | undefined;
+    let held = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = await swarmServiceHarness(fixture, async (operation, key) => {
+      if (operation === "put" && key.includes("/swarm-version/") && key.endsWith("/segment-9.m4s")) {
+        held = true;
+        await gate;
+      }
+    });
+    try {
+      const setup = await h.createSetup("fixture-return-live-" + tail);
+      const old = crypto.randomUUID(), fresh = crypto.randomUUID();
+      const headers = (id: string) => ({ ...h.ownerHeaders, "x-live-capture": id, "content-type": "application/json" });
+      const start = await h.call("/api/live/setup/" + setup.id + "/go-live", "POST", undefined, headers(old));
+      const { broadcast: b } = await start!.json() as { broadcast: { id: string; postId: string } };
+      const host = "/api/live/broadcast/" + b.id, viewer = "/api/public/live/" + b.postId;
+      const send = (id: string, path: string, content: string) => {
+        const bytes = new TextEncoder().encode(content);
+        return h.call(host + "/file/" + path, "PUT", bytes, {
+          ...headers(id), "content-length": String(bytes.length), "content-type": "application/octet-stream",
+          "x-live-capture-completed-at-ms": String(id === old ? 9000 : 4000),
+          ...(path.startsWith("segment-") ? { "x-live-segment-timing": "2,2026-12-13T04:00:02.000Z" } : {}),
+        });
+      };
+      const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
+      if (tail) assert.equal((await send(old, "live.m3u8", playlist + "#EXTINF:2,\nsegment-8.m4s\n"))?.status, 201);
+      const read = () => h.call("/api/live/active", "GET", undefined, headers(fresh));
+      const active = async () => {
+        const result = await read();
+        assert.equal(result?.status, 200);
+        const text = await result!.text();
+        assert.ok(!text.includes(old) && !text.includes(fresh));
+        return JSON.parse(text).active;
+      };
+      const resume = (id: string, revision: number) => h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(id));
+      const post = (id: string, action: string, body: string) => h.call(host + action, "POST", body, headers(id));
+      const visible = async () => (await h.call(viewer + "/live.m3u8"))!.text();
+      for (const [path, content] of [["init.m4s", "old-init"], ["segment-1.m4s", "first"], ["live.m3u8", playlist]] as const)
+        assert.equal((await send(old, path, content))?.status, 201);
+      await waitFor(async () => (await h.call(viewer))?.status === 200, "not admitted");
+      const first = await visible();
+      assert.equal((await h.call("/api/live/active"))?.status, 401);
+      assert.equal((await active()).interrupted, false);
+      assert.equal((await resume(fresh, (await active()).revision))?.status, 409);
+      if (tail) assert.equal((await send(old, "segment-2.m4s", "second"))?.status, 201);
+      pending = send(old, "segment-9.m4s", "stale");
+      await waitFor(async () => held, "no delayed PUT");
+      const db = h.community.db;
+      await waitFor(async () => !!await db.prepare(
+        "SELECT 1 FROM live_swarm_publications WHERE broadcast_id=? AND lease_owner IS NULL",
+      ).bind(b.id).first(), "publisher did not settle");
+      assert.equal((await post(old, "/heartbeat", '{"failed":true}'))?.status, 200);
+      const item = await active();
+      assert.ok(item.interrupted && item.id === b.id);
+      assert.equal((await resume(fresh, item.revision - 1))?.status, 409);
+      assert.equal((await resume(fresh, item.revision))?.status, 200);
+      assert.equal((await resume(fresh, item.revision))?.status, 200);
+      assert.equal((await resume(crypto.randomUUID(), item.revision))?.status, 409);
+      release();
+      assert.equal((await pending)?.status, 409);
+      assert.equal(await db.prepare("SELECT 1 FROM live_swarm_publication_events WHERE broadcast_id=? AND path='segment-9.m4s'").bind(b.id).first(), null);
+      assert.equal((await post(old, "/end", "{}"))?.status, 409);
+      assert.equal((await post(old, "/heartbeat", '{"failed":false}'))?.status, 409);
+      assert.equal((await active()).interrupted, false);
+      h.replaceTransport();
+      if (lostInit) {
+        assert.equal((await send(fresh, "segment-1.m4s", "new-first"))?.status, 201);
+        await waitFor(async () => !!await db.prepare(
+          "SELECT 1 FROM live_swarm_publication_events WHERE broadcast_id=? AND path='segment-2.m4s' AND status='confirmed'",
+        ).bind(b.id).first(), "missing segment");
+        await db.prepare(
+          "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+        ).bind(Date.now()-45_000, b.id).run();
+        const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
+        try {
+          await waitFor(async () => {
+            await recovery.recover();
+            return (await (await h.call(viewer))!.json() as { broadcast: { state: string } }).broadcast.state === "ended";
+          }, "not ended");
+        } finally { recovery.close(); }
+        assert.equal((await h.call(viewer + "/live.m3u8"))?.status, 503);
+        return;
+      }
+      for (const [path, content] of [["init.m4s", "new-init"], ["segment-1.m4s", "new-first"], ["live.m3u8", playlist]] as const)
+        assert.equal((await send(fresh, path, content))?.status, 201);
+      await waitFor(async () => (await visible()).includes("#EXT-X-DISCONTINUITY"), "no continued playlist");
+      const continued = await visible();
+      assert.ok(continued.startsWith(first));
+      assert.equal(continued.match(/#EXT-X-MAP:/g)?.length, 2);
+      assert.equal(continued.match(/#EXTINF:/g)?.length, tail ? 3 : 2);
+      assert.equal(await (await h.call(viewer + "/segment-1.m4s"))!.text(), "first");
+      assert.equal(await (await h.call(viewer + (tail ? "/segment-3.m4s" : "/segment-2.m4s")))!.text(), "new-first");
+      assert.equal((await send(fresh, "live.m3u8", playlist + "#EXT-X-ENDLIST\n"))?.status, 201);
+      assert.equal((await post(fresh, "/end", "{}"))?.status, 200);
+      assert.equal(await active(), null);
+      assert.equal(await visible(), continued + "#EXT-X-ENDLIST\n");
+    } finally {
+      release();
+      await pending;
+      h.closeTransport();
+      await h.community.dispose();
+      await fixture.close();
+    }
+  });
+}

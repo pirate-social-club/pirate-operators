@@ -1,35 +1,34 @@
-# Catalog coverage and next work
+# Web Storybook coverage
 
-The viewport audit used an exact build of `9e20166902411c99c8c9e9b03b3534177082de37`. Its catalog index contains 332 stories, with 93 app stories and 239 vendored design-system stories.
+The catalog built from `76cebbdd` contains 500 stories. The app owns 261 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
-## Coverage snapshot
+## App stories
 
-| Area | Current catalog position | Important remaining gap |
-| --- | --- | --- |
-| Study | Route and surface stories cover loading, failure, auth, recording, grading, completion, missed attempts, expiry and the happy-path lesson flow. | Real microphone, account and lesson-service acceptance remain outside the catalog. |
-| Karaoke | Route and practice stories cover ready, loading, empty, error, auth, start uncertainty, recovery, scoring and interrupted playback. | Real recording, playback, WebSocket and recovery acceptance remain outside the catalog. |
-| Wallet | Learner wallet stories cover ready, loading, failure, zero balance and receive. Reward-operator stories cover ready, loading, load failure and guarded payment review. | Sponsored sending, claim effects, MOSS/account lifecycle and real signing remain uncovered. |
-| Shell | Shell and membership stories cover session/resolution and optional naming slices. | The shell content is still fixture-like; full community composition and navigation coverage are thin. |
-| Dance | Source, recovery and async-resize stories cover a broad repair matrix. | Real service/private-state acceptance and exact design review remain open. |
-| Playback controls | Paused, playing, buffering and unavailable-seek states are covered. | Real media delivery, timing, seeking and persistence remain open. |
-| Posting / video composer | No proper production story coverage yet. | Highest-priority gap: map restoration, song choice, playback checking, capture, preparation, recording, interruption, finalization, review, submission, retention and refresh states to stories. |
-| Community pages | No proper production story coverage yet. | Feed, songs, song detail and account areas remain uncovered. |
-| Profile / settings | No proper production story coverage yet. | Mounted profile, author and settings routes remain uncovered. |
+Counts come from the built Storybook index. The first three columns count tier tags. The last column counts individual story entries with a play function, including screens and parts. A flow file can also contain static snapshots.
 
-## Verification state
+| Area | Screens | Flows | Parts | With play |
+| --- | ---: | ---: | ---: | ---: |
+| Studying | 14 | 0 | 14 | 20 |
+| Karaoke | 11 | 13 | 7 | 20 |
+| Wallet | 16 | 0 | 0 | 13 |
+| Shell | 28 | 15 | 4 | 20 |
+| Community | 29 | 19 | 17 | 18 |
+| Dance | 0 | 37 | 0 | 15 |
+| Telegram | 0 | 19 | 0 | 19 |
+| Live | 0 | 6 | 0 | 6 |
+| Shared app components | 0 | 0 | 12 | 2 |
+| Total | 98 | 109 | 54 | 133 |
 
-The full viewport sweep recorded 634 rows, each exactly once. All stories rendered and all play functions passed. Raw axe reported 19 label-content-name findings on decorative avatar initials, including both Overflow Chat rows. The comparison with the 453-row reduced sweep found no changed outcomes in the overlapping rows.
+Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
-The [avatar disposition ledger](../../scripts/storybook/avatar-dispositions.json) records the inspected stories, selectors, names, and text. The audit retains the raw axe findings and checks the live button against the ledger before accepting a match. These entries need review by December 2, 2026.
+## Accessibility and browser checks
 
-The full viewport sweep recorded 139 incomplete axe rule results across 451 node observations. A separate 104-row accessibility audit covered 13 stories across light and dark themes, LTR and RTL, and phone and desktop. It recorded zero violations and 28 incomplete rule results in VerticalFeed More Menu Open. Full-catalog theme and direction coverage is pending.
+Run `npm run build-storybook` followed by `npm run check:storybook:interactions` for the focused Chromium gate. It checks overlay focus and inertness, seeking, private review, song loading and commenting, cover selection and mobile and desktop broadcasting. In both themes it also checks avatar content, accessible control names and a minimum contrast of 4.5 to 1 for generated initials.
 
-## Next expansion order
+The older 332-story catalog at `9e201669` had 19 raw axe findings across 13 stories where fallback initials appeared inside profile and community buttons. The exception expired in December 2026. The current kit renders initials as decoration while retaining an accessible image name. Every axe violation fails the audit. Incomplete axe rules still require human review.
 
-1. Production posting/video composer, with a short state-to-story map before implementation.
-2. Community feed, songs, song detail and account areas.
-3. Profile, author and settings routes.
-4. Remaining wallet send/claim states and reward payment recovery paths.
-5. Disposition the floating module inventory: mount, mark as harness-only, or retire each file with provenance.
+The focused gate is distinct from the supervised catalog audit. The full review matrix covers explicit and system themes, direction, locales and viewports. Stories can set their own viewport or direction. Verify source, browser and screenshot evidence before using an audit for release acceptance.
 
-The coverage map is still a planning document. It does not claim complete accessibility, localization, Paper parity, real provider/device effects or production acceptance.
+## Remaining coverage
+
+The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. Expand wallet send and claim recovery scenarios separately. Real devices, live providers, production accounts and transactions need their own acceptance checks.

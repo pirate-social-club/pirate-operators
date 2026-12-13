@@ -35,6 +35,7 @@ import { MediaError, sha256 } from "../packages/community-media/validation.ts";
 import {
   communityFetch,
   communityQueue,
+  communityScheduled,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
@@ -1045,6 +1046,9 @@ test(
     }
 
     const c = f.config;
+    // Both senders use the fifth local account in hostedFixture.
+    const publisherKey = `0x${"5".padStart(64, "0")}` as const;
+    assert.equal(privateKeyToAccount(publisherKey).address.toLowerCase(), c.publisher);
     const d: Web2CommunityDeploymentProfile = {
       schema: "pirate.community-deployment/2",
       origin: c.app.origin,
@@ -1167,8 +1171,8 @@ test(
         COMMUNITY_NAME: c.app.label,
         PLAN_ID: d.planId,
         APPLICATION_PROFILE_HASH: hex(44),
-        COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
-        DANCE_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+        COMMUNITY_PUBLISHER_PRIVATE_KEY: publisherKey,
+        DANCE_PUBLISHER_PRIVATE_KEY: publisherKey,
         COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(d),
         COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: bindingMap.get(
           "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
@@ -1211,12 +1215,15 @@ test(
       assert.equal(res.status, 200, await res.clone().text());
       return (await res.json()) as {
         publicVideo?: boolean;
+        publicVideoPublishing?: boolean;
         dance?: { captureProfile?: string };
       };
     };
 
     // The installed runtime advertises public video with no grant.
     const caps = await fetchCaps(undefined);
+    // The feed is readable before the operator attaches the publishing services.
+    assert.equal(caps.publicVideoPublishing, false);
     assert.equal(caps.publicVideo, true);
 
     // A leftover grant binding from an older release neither enables nor
@@ -1283,5 +1290,31 @@ test(
         error.code === "media_account_inactive" &&
         error.status === 403,
     );
+    // Even on a failed tick the installed media cursor must make progress.
+    // A failed authority check must prevent the whole tick from starting.
+    const cursor = () => runtime.db.prepare(
+      "SELECT revision FROM community_media_recovery WHERE community_id=?",
+    ).bind(c.communityId).first<number>("revision");
+    assert.equal(await cursor(), null);
+    await assert.rejects(communityScheduled(makeEnv(), {
+      ...installedPorts,
+      freshConfiguration: async () => { throw Error("no authority"); },
+    }), /no authority/);
+    assert.equal(await cursor(), null);
+    const brokenStudy = makeEnv();
+    const profile = JSON.parse(brokenStudy.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON!);
+    profile.activities.study = { kind: "private-v5", profileHash: hex(99) };
+    brokenStudy.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON = JSON.stringify(profile);
+    await assert.rejects(
+      communityScheduled(brokenStudy, installedPorts),
+      /study_private_v5_runtime_required/,
+    );
+    assert.equal(await cursor(), 0);
+    await communityScheduled(makeEnv(), installedPorts);
+    assert.equal(await cursor(), 1);
+    // Simulate an unavailable publication queue in the disposable database.
+    await runtime.db.prepare("ALTER TABLE publication_jobs RENAME TO offline_jobs").run();
+    await assert.rejects(communityScheduled(makeEnv(), installedPorts), /publication_jobs/);
+    assert.equal(await cursor(), 2);
   },
 );

@@ -1,3 +1,4 @@
+import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -16,6 +17,10 @@ export async function listenCommunityRelease(
   await privateDirectory(dirname(file));
   assert(Buffer.byteLength(file) < 108, "community_pin_socket_path_too_long");
   const origin = new URL(serviceOrigin);
+  // A disconnected client can leave a pin journal write in flight after
+  // server.close() finishes. Keep the journal and vault alive until it settles.
+  const pending = new Set<Promise<Response>>();
+  let closing: Promise<void> | undefined;
   const server = createServer(
     { requestTimeout: 30_000, headersTimeout: 10_000 },
     async (req, res) => {
@@ -23,7 +28,7 @@ export async function listenCommunityRelease(
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          !["/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
+          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
             req.url ?? "",
           )
         ) {
@@ -34,19 +39,25 @@ export async function listenCommunityRelease(
         let size = 0;
         for await (const part of req) {
           size += part.length;
-          if (size > 256 * 1024) {
+          if (size > (req.url === VIDEO_PIN_PATH ? VIDEO_PIN_LIMIT : 256 * 1024)) {
             res.writeHead(413).end();
             return;
           }
           chunks.push(part);
         }
-        const response = await dispatch(
+        if (closing) {
+          res.writeHead(503, { "cache-control": "no-store" }).end();
+          return;
+        }
+        const task = dispatch(
           new Request(origin.origin + req.url, {
             method: "POST",
             headers: { "content-type": req.headers["content-type"] ?? "" },
             body: Buffer.concat(chunks),
           }),
         );
+        pending.add(task);
+        const response = await task.finally(() => pending.delete(task));
         const body = Buffer.from(await response.arrayBuffer());
         res.writeHead(response.status, Object.fromEntries(response.headers)).end(body);
       } catch {
@@ -61,16 +72,16 @@ export async function listenCommunityRelease(
       resolve();
     });
   });
+  function close() {
+    return (closing ??= new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    ).finally(() => Promise.allSettled(pending)));
+  }
   try {
     await chmod(file, 0o600);
   } catch (error) {
-    server.close();
+    await close();
     throw error;
   }
-  return {
-    close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      ),
-  };
+  return { close };
 }

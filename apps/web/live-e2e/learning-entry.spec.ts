@@ -412,3 +412,282 @@ test("leaving the song cancels its pending activity even when Forward returns to
     release();
   }
 });
+
+test.describe("practice link resilience", () => {
+  test.describe.configure({ timeout: 55_000, mode: "parallel" });
+  for (const kind of ["study", "sing"] as const) {
+    test(`${kind} keeps its destination through slow community loading and retry`, async ({ page }) => {
+      const fixture = await serveLearningEntry(page, "web2-private", true);
+      const url = `${origin}/?${kind}=${fixture.postId}${kind === "study" ? "&lesson=fixture-lesson" : ""}#/songs`;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(origin + "/api/public/community", async route => {
+        await held;
+        await route.abort().catch(() => undefined);
+      }, { times: 1 });
+      try {
+        await page.goto(url);
+        await expect(page.getByText(kind === "study" ? "Loading Study" : "Loading karaoke", {exact: true}).filter({visible: true}).last()).toBeInViewport();
+        await expect(page.getByRole("button", { name: /^try again$/i })).toBeVisible({ timeout: 32_000 });
+        expect(fixture.signInRequests).toEqual([]);
+        await page.getByRole("button", { name: /^try again$/i }).click();
+        await expect(page.getByText(kind === "study" ? "Sign in to study" : "Sign in to sing", { exact: true }).first()).toBeVisible();
+        await expect(page).toHaveURL(url);
+        expect(fixture.counts.starts).toBe(0);
+        expect(fixture.takeRequests).toEqual([]);
+      } finally {
+        release();
+      }
+    });
+
+    test(`${kind} can recover a held account-bound song read without automatic writes`, async ({ page }) => {
+      const fixture = await serveLearningEntry(page, "web2-private");
+      const path = kind === "study" ? "/api/study/song?*" : "/api/public/posts/*/karaoke";
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(origin + path, async route => {
+        await held;
+        await route.abort().catch(() => undefined);
+      }, { times: 1 });
+      try {
+        await page.goto(`${origin}/?${kind}=${fixture.postId}#/songs`);
+        const retry = page.getByRole("button", { name: /^try again$/i });
+        await expect(retry).toBeVisible({ timeout: 33_000 });
+        expect(fixture.counts.starts).toBe(0);
+        expect(fixture.takeRequests).toEqual([]);
+        await retry.click();
+        if (kind === "study") {
+          await readyStudy(page);
+          expect(fixture.counts.starts).toBe(1);
+        } else {
+          await expect(startKaraoke(page)).toBeEnabled();
+          expect(fixture.attemptReads()).toBe(1);
+        }
+        expect(fixture.takeRequests).toEqual([]);
+      } finally {
+        release();
+      }
+    });
+  }
+
+  test("only the visible Songs screen polls the feed", async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private");
+    let reads = 0;
+    page.on("request", request => { if (request.url() === origin + "/api/feed") reads++; });
+    await page.goto(`${origin}/?sing=${fixture.postId}#/songs`);
+    await expect(startKaraoke(page)).toBeEnabled();
+    const initial = reads;
+    // The fixture needs one initial feed, followed by two poll intervals.
+    expect(initial).toBeGreaterThan(0);
+    await page.waitForTimeout(2300);
+    expect(reads).toBe(initial);
+    await page.getByRole("button", { name: /^(back|exit karaoke|close)$/i }).first().click();
+    await expect(page).toHaveURL(origin + "/#/songs");
+    await expect.poll(() => reads).toBeGreaterThan(initial);
+  });
+});
+
+test("an unknown session on a direct link requires a new check before opening practice", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private");
+  await page.route(sessionUrl, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  const url = `${origin}/?sing=${fixture.postId}#/songs`;
+  await page.goto(url);
+  const retry = page.getByRole("button", { name: /^try again$/i });
+  await expect(retry).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in" })).toHaveCount(0);
+  expect(fixture.attemptReads()).toBe(0);
+  await retry.click();
+  await expect(startKaraoke(page)).toBeEnabled();
+  await expect(page).toHaveURL(url);
+  expect(fixture.attemptReads()).toBe(1);
+  expect(fixture.signInRequests).toEqual([]);
+});
+
+test("exiting a pending direct Study link never starts the lesson when the session arrives", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private");
+  const release = await holdSession(page);
+  try {
+    await page.goto(`${origin}/?study=${fixture.postId}#/songs`);
+    await page.getByRole("button", { name: "Exit study" }).click();
+    await expect(page).toHaveURL(origin + "/#/songs");
+    const finished = page.waitForResponse(sessionUrl);
+    release();
+    await (await finished).finished();
+    await expect(page.getByRole("heading", { name: "Your songs", level: 1 })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Fixture song" })).toBeVisible();
+    await expect(study(page)).toHaveCount(0);
+    expect(fixture.counts.starts).toBe(0);
+    await expect(page).toHaveURL(origin + "/#/songs");
+  } finally {
+    release();
+  }
+});
+
+test("a stalled linked lesson can resume without starting a second lesson", async ({ page }) => {
+  test.setTimeout(50_000);
+  const fixture = await serveLearningEntry(page, "web2-private");
+  await page.goto(`${origin}/?study=${fixture.postId}#/songs`);
+  await readyStudy(page);
+  const link = new URL(page.url());
+  const lesson = link.searchParams.get("lesson");
+  expect(lesson).toBeTruthy();
+  expect(fixture.counts.starts).toBe(1);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(origin + "/api/study/lessons/" + lesson, async route => {
+    await held;
+    await route.abort().catch(() => undefined);
+  }, { times: 1 });
+  try {
+    await page.reload();
+    const retry = page.getByRole("button", { name: /^(try again|retry)$/i });
+    await expect(retry).toBeVisible({ timeout: 33_000 });
+    await retry.click();
+    await readyStudy(page);
+    await expect(page).toHaveURL(link.href);
+    expect(fixture.counts.starts).toBe(1);
+  } finally {
+    release();
+  }
+});
+
+// A private start acknowledges its own lesson URL. It must not mount a second
+// page or expose a lesson to a replacement session while accepting that reply.
+test("private Study acknowledges its lesson once and rechecks a real reload", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  let songReads = 0, latest = 0, linked = 0;
+  page.on("request", (req) => {
+    const path = new URL(req.url()).pathname;
+    if (path === "/api/study/song") songReads++;
+    if (path === "/api/study/lessons" && req.method() === "GET") latest++;
+    if (path.startsWith("/api/study/lessons/")) linked++;
+  });
+  const entry = origin + "/?study=" + f.postId + "#/songs";
+  await page.goto(entry);
+  await readyStudy(page);
+  const url = new URL(page.url());
+  expect(url.searchParams.get("lesson")).toBeTruthy();
+  expect({ songReads, latest, linked, starts: f.counts.starts })
+    .toEqual({ songReads: 1, latest: 1, linked: 0, starts: 1 });
+  await page.reload();
+  await readyStudy(page);
+  await expect(page).toHaveURL(url.href);
+  expect({ songReads, latest, linked, starts: f.counts.starts })
+    .toEqual({ songReads: 2, latest: 1, linked: 1, starts: 1 });
+  await page.goto(entry);
+  await readyStudy(page);
+  await expect(page).toHaveURL(url.href);
+  expect({ songReads, latest, linked, starts: f.counts.starts })
+    .toEqual({ songReads: 3, latest: 2, linked: 1, starts: 1 });
+});
+
+for (const changed of ["account", "session", "signed-out", "unreachable", "malformed", "empty-csrf"] as const) {
+  test("private Study holds the card if its owner changes after start: " + changed, async ({ page }) => {
+    const f = await serveLearningEntry(page, "web2-private");
+    let checked = 0;
+    await page.route(sessionUrl, async (route) => {
+      if (!f.counts.starts) return route.fallback();
+      checked++;
+      if (changed === "signed-out")
+        return route.fulfill({ status: 401, json: { error: "session_required" } });
+      if (changed === "unreachable") return route.abort();
+      if (changed === "malformed") return route.fulfill({ status: 200, body: "not JSON" });
+      return route.fulfill({ json: {
+        authenticated: true,
+        mossAddress: "0x" + (changed === "account" ? "4" : "7").repeat(40),
+        csrf: changed === "session" ? "other-session" : changed === "empty-csrf" ? "" : "fixture-csrf",
+        authorId: "0x" + "8".repeat(64),
+        creator: null, pendingConnection: null, publicResults: "unavailable", publisher: false,
+      } });
+    });
+    await page.goto(origin + "/?study=" + f.postId + "#/songs");
+    await expect.poll(() => checked).toBeGreaterThan(0);
+    const overlay = study(page);
+    const button = changed === "unreachable" || changed === "malformed" ? /^(try again|retry)$/i : /sign in|connect/i;
+    await expect(overlay.getByRole("button", { name: button }).first()).toBeVisible();
+    await expect(page).toHaveURL(origin + "/?study=" + f.postId + "#/songs");
+    await expect(overlay.getByRole("heading", { name: "Hold me close" })).toHaveCount(0);
+    await expect(overlay.getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
+    expect(f.counts.starts).toBe(1);
+  });
+}
+
+test("private Study retries an interrupted session check without a second start", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  let interrupted = false, starts = 0;
+  page.on("request", req => {
+    if (req.method() === "POST" && req.url() === origin + "/api/study/lessons") starts++;
+  });
+  await page.route(sessionUrl, async route => {
+    if (!f.counts.starts || interrupted) return route.fallback();
+    interrupted = true;
+    return route.abort();
+  });
+  const entry = origin + "/?study=" + f.postId + "#/songs";
+  await page.goto(entry);
+  const retry = study(page).getByRole("button", { name: /^(try again|retry)$/i });
+  await expect(retry).toBeVisible();
+  await expect(page).toHaveURL(entry);
+  await retry.click();
+  await readyStudy(page);
+  expect(new URL(page.url()).searchParams.get("lesson")).toBeTruthy();
+  expect(interrupted).toBe(true);
+  expect(starts).toBe(1);
+  expect(f.counts.starts).toBe(1);
+});
+
+test("private Study cannot replace the URL after exit during the final session check", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  let release!: () => void, waiting = false;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(sessionUrl, async route => {
+    if (!f.counts.starts || waiting) return route.fallback();
+    waiting = true;
+    await held;
+    await route.fallback();
+  });
+  try {
+    const entry = origin + "/?study=" + f.postId + "#/songs";
+    await page.goto(entry);
+    await expect.poll(() => waiting).toBe(true);
+    await expect(page).toHaveURL(entry);
+    await page.getByRole("button", { name: "Exit study" }).click();
+    await expect(page).toHaveURL(origin + "/#/songs");
+    const reply = page.waitForResponse(sessionUrl);
+    release();
+    await (await reply).finished();
+    await expect(page.getByRole("heading", { name: "Your songs", level: 1 })).toBeVisible();
+    await expect(study(page)).toHaveCount(0);
+    await expect(page).toHaveURL(origin + "/#/songs");
+    expect(f.counts.starts).toBe(1);
+  } finally {
+    release();
+  }
+});
+
+test("private Study rechecks an unlinked active lesson before showing a replaced session", async ({ page }) => {
+  const f = await serveLearningEntry(page, "web2-private");
+  const entry = origin + "/?study=" + f.postId + "#/songs";
+  await page.goto(entry);
+  await readyStudy(page);
+  let latest = 0, checks = 0, starts = 0;
+  page.on("request", req => {
+    if (new URL(req.url()).pathname !== "/api/study/lessons") return;
+    if (req.method() === "POST") starts++;
+    else latest++;
+  });
+  await page.route(sessionUrl, async route => {
+    if (!latest) return route.fallback();
+    checks++;
+    return route.fulfill({ json: {
+      authenticated: true, mossAddress: "0x" + "7".repeat(40), csrf: "different-session",
+      authorId: "0x" + "8".repeat(64), creator: null, pendingConnection: null,
+      publicResults: "unavailable", publisher: false,
+    } });
+  });
+  await page.goto(entry);
+  await expect(study(page).getByRole("button", { name: /sign in|connect/i })).toBeVisible();
+  await expect(page).toHaveURL(entry);
+  await expect(study(page).getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
+  expect({ latest, checks, starts }).toEqual({ latest: 1, checks: 1, starts: 0 });
+});

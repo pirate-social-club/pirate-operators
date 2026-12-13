@@ -202,6 +202,9 @@ export async function fetchCommunityDanceRendererSocket(
   return new Promise<Response>((resolve, reject) => {
     const req = httpRequest(
       {
+        // A replacement can take over this path between probes. Connect
+        // to its current listener instead of reusing the prior process.
+        agent: false,
         socketPath,
         method: request.method,
         path: `${url.pathname}${url.search}`,

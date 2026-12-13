@@ -97,7 +97,7 @@ test("communityQueue does not double-fetch freshAuthority on Web2 single-message
       authority_json TEXT NOT NULL,
       phase TEXT NOT NULL,
       progress_json TEXT NOT NULL,
-      revision INTEGER NOT NULL DEFAULT 1,
+      revision INTEGER NOT NULL DEFAULT 0,
       attempts INTEGER NOT NULL DEFAULT 0,
       due_at INTEGER NOT NULL DEFAULT 0,
       lease_token TEXT,
@@ -179,7 +179,7 @@ test("communityQueue does not double-fetch freshAuthority on Web2 single-message
   }
 });
 
-test("runCommunityJob schedules immediate handoff on phase advance and bounded 15s wake on catalog_pending", async () => {
+test("runCommunityJob schedules immediate handoff on phase advance and faster initial wakes on catalog_pending", async () => {
   const { nextJobWakeDelay } = await import("../services/community-jobs.ts");
   // Advancing from one publication step to the next hands off immediately (0s delay)
   assert.equal(nextJobWakeDelay("catalog_reserve", "pin_audio", null, true), 0);
@@ -190,11 +190,11 @@ test("runCommunityJob schedules immediate handoff on phase advance and bounded 1
   // A losing wake that did not acquire a lease terminates immediately instead of multiplying chains
   assert.equal(nextJobWakeDelay("pin_audio", "pin_audio", null, false), null);
   assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", false), null);
-  // Waiting on async catalog enrollment or safe-block confirmation polls every 15s
-  // instead of idling for the 60s maintenance cron
-  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 15);
-  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 15);
-  // Non-catalog uncertain failures do not tight-loop on the queue
+  // Initial catalog checks follow the recognition service's quick checks.
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 5);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 5);
+  // A generic failure code alone never qualifies for a receipt check.
+  assert.equal(nextJobWakeDelay("publication", "uncertain", "external_result_uncertain", true), null);
   assert.equal(nextJobWakeDelay("pin_audio", "uncertain", "external_result_uncertain", true), null);
   // Terminal phases schedule nothing
   assert.equal(nextJobWakeDelay("catalog_confirm", "published", null, true), null);
@@ -343,11 +343,11 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
       },
     };
 
-    // Initial run moves job into uncertain / catalog_pending with one 15s wake carrying revision
+    // Initial run moves job into uncertain / catalog_pending with one 5s wake carrying revision
     const firstPhase = await runCommunityJob(ports, jobs, sealed.jobId);
     assert.equal(firstPhase, "uncertain");
     assert.equal(pending.length, 1, "initial catalog_pending park should enqueue 1 wake");
-    assert.equal(typeof pending[0]!.revision, "number");
+    assert.equal(pending[0]!.revision, 1);
     assert.equal(providerPolls, 1);
 
     const drainDue = async () => {
@@ -359,14 +359,15 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
       }
     };
 
-    // Simulate four 60-second maintenance cron ticks while the 15s wake chain is active.
-    // On tick 2, also inject both a simultaneous overlapping delivery AND a sequential
-    // duplicate delivery of the same wake message.
+    // Two early checks, then the original 15s cadence. Competing deliveries
+    // during both intervals must leave one chain with the same total budget.
     for (let tick = 1; tick <= 4; tick++) {
       const pollsAtStart: number = providerPolls;
-      for (let step = 0; step < 4; step++) {
-        now += 15_000;
-        if (tick === 2 && step === 0) {
+      const delays = tick === 1 ? [5, 10, 15, 15, 15] : [15, 15, 15, 15];
+      for (const [step, delay] of delays.entries()) {
+        now += delay * 1000;
+        assert.equal(pending[0]!.deliverAt, now);
+        if (tick <= 2 && step === 0) {
           const [orig] = pending.splice(0, 1);
           assert.ok(orig);
           const dup = { ...orig };
@@ -390,8 +391,8 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
       );
       assert.equal(
         providerPolls - pollsAtStart,
-        4,
-        `expected exactly 4 effective polls (1 per 15s) during 60s tick ${tick}, got ${providerPolls - pollsAtStart}`,
+        delays.length,
+        `expected one effective poll per wake during 60s tick ${tick}`,
       );
     }
 
@@ -655,7 +656,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
       return { db: wrap(baseDb), entered: entered.promise, release: resume.resolve };
     };
 
-    // 0. Legacy unversioned initial run enters uncertain / catalog_pending with revision 2
+    // 0. Legacy unversioned initial run enters uncertain / catalog_pending with revision 1
     assert.equal(await runCommunityJob(ports, jobs, sealed.jobId), "uncertain");
     assert.equal(providerPolls, 1);
     assert.equal(pending.length, 1);

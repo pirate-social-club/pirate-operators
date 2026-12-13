@@ -16,7 +16,7 @@ export interface PinIntent {
   uri: string;
   sha256: Hex;
   byteLength: number;
-  mediaType: "audio/mpeg" | "application/json";
+  mediaType: "audio/mpeg" | "application/json" | "video/mp4";
 }
 export type IpfsTransport = (request: Request) => Promise<Response>;
 /** Public bytes only. A hit never replaces current chain or schema authority. */
@@ -77,7 +77,7 @@ export async function preparePin(
   mediaType: PinIntent["mediaType"],
 ): Promise<PinIntent> {
   insist(
-    bytes.length > 0 && bytes.length <= MAX_AUDIO_BYTES,
+    bytes.length > 0 && bytes.length <= (mediaType === "video/mp4" ? 32 * 1024 * 1024 : MAX_AUDIO_BYTES),
     "invalid_pin_size",
   );
   let uri: string | undefined;
@@ -108,8 +108,23 @@ export async function readBounded(
   requireOk = true,
 ) {
   insist((!requireOk || response.ok) && response.body, "ipfs_unavailable", 503);
-  const reader = response.body.getReader(),
-    chunks: Uint8Array[] = [];
+  return readBoundedStream(response.body, maximum);
+}
+
+// DOM and Workers stream readers differ in whether a completed read
+// includes a value. Only consume the bytes of unfinished reads.
+export async function readBoundedStream(
+  stream: {
+    getReader(): {
+      read(): Promise<{ done: true } | { done: false; value: Uint8Array }>;
+      cancel(): Promise<unknown>;
+      releaseLock(): void;
+    };
+  },
+  maximum: number,
+) {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
@@ -145,7 +160,7 @@ export async function fetchPublicIpfs(
     insist(bytes.length <= maximum, "ipfs_content_too_large", 503);
     insist(sha256(bytes) === expectedSha256, "ipfs_digest_mismatch", 503);
     // A correct file hash is not the root CID for a multi-block file.
-    const root = await preparePin(bytes, "application/json");
+    const root = await preparePin(bytes, bytes.length > MAX_AUDIO_BYTES ? "video/mp4" : "application/json");
     insist(root.uri === uri, "ipfs_root_mismatch", 503);
   };
   if (cache) {

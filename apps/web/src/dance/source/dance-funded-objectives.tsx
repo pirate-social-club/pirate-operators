@@ -1,6 +1,6 @@
 // c7 DanceFundedObjectives composition: prospective decentralized admission
 // cannot display centralized drawing/payout facts which these ports do not own.
-import { Button, Type } from "../design-system.ts";
+import { Button, Type } from "../../design-system.ts";
 import type { DanceObjectivesContext } from "./dance-preparation-api.ts";
 export function DanceFundedObjectives(props: {
   readonly context: DanceObjectivesContext;

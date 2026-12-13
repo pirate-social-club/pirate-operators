@@ -1,6 +1,6 @@
 import { Dynamic, type JSX } from "@solidjs/web";
 import { Show } from "solid-js";
-import { cn } from "@/lib/cn";
+import { cn } from "../design-system.ts";
 
 export interface LearningActivityFrameProps {
   as?: "div" | "main" | "section";

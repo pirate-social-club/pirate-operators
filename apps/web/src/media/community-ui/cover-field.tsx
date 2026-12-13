@@ -51,7 +51,6 @@ export function CoverField(props: {
         {(file) => (
           <div class="flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-lg)] border border-border-soft bg-card px-4 py-3">
             <button
-              aria-label="Replace cover art"
               class="flex min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-start text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
               disabled={props.locked}
               onClick={() => input?.click()}
@@ -73,15 +72,13 @@ export function CoverField(props: {
                 <Type as="span" class="block truncate" variant="body-strong">
                   {props.embedded ? "From the audio file" : file().name}
                 </Type>
-                <Show when={!props.locked}>
-                  <Type
-                    as="span"
-                    class="block truncate text-muted-foreground"
-                    variant="body"
-                  >
-                    Replace
-                  </Type>
-                </Show>
+                <Type
+                  as="span"
+                  class={props.locked ? "sr-only" : "block truncate text-muted-foreground"}
+                  variant="body"
+                >
+                  Replace<span class="sr-only"> cover art</span>
+                </Type>
               </span>
             </button>
             <Show when={!props.locked}>

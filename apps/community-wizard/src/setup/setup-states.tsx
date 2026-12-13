@@ -3,12 +3,17 @@
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
 import { For, Show } from "solid-js";
+import {
+  Button,
+  IconCheck,
+  IconCheckCircle,
+  IconWarningCircle,
+  Spinner,
+  Type,
+  buttonVariants,
+  cn,
+} from "../design-system.ts";
 import type { JSX } from "@solidjs/web";
-import { Button, buttonVariants } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
-import { Spinner } from "@/components/feedback/spinner/spinner";
-import { IconCheck, IconCheckCircle, IconWarningCircle } from "@/components/media/icons";
-import { cn } from "@/lib/cn";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import type { WaitKind, WaitProgress } from "./setup-progress.ts";
 import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";
@@ -29,6 +34,7 @@ export interface WaitPageProps {
   kind: WaitKind;
   /** Steps from `waitProgress`. Omit when no runner fact places the wait. */
   progress?: WaitProgress;
+  elapsed?: string;
 }
 
 export function WaitPage(props: WaitPageProps) {
@@ -69,6 +75,9 @@ export function WaitPage(props: WaitPageProps) {
                       </Show>
                     </span>
                     <span class="flex-1">{label}</span>
+                    <Show when={state() === "current" && props.elapsed}>
+                      <span class="tabular-nums text-muted-foreground">{props.elapsed}</span>
+                    </Show>
                   </li>
                 );
               }}

@@ -984,6 +984,7 @@ export async function runOperatorCli(
   extraArgs: string[] = [],
 ): Promise<{
   exitCode: number;
+  signal?: string;
   stdout: string;
   stderr: string;
 }> {
@@ -1008,12 +1009,14 @@ export async function runOperatorCli(
   } catch (error) {
     const err = error as {
       code?: number;
+      signal?: string;
       stdout?: string;
       stderr?: string;
       message?: string;
     };
     return {
       exitCode: typeof err.code === "number" ? err.code : 1,
+      ...(err.signal ? { signal: err.signal } : {}),
       stdout: err.stdout ?? "",
       stderr: err.stderr ?? err.message ?? "",
     };
@@ -1028,6 +1031,9 @@ export const SUPPORTED_NODE_ERRNOS: ReadonlySet<string> = new Set([
   "EEXIST",
   "ETIMEDOUT",
   "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "UND_ERR_SOCKET",
   "EPIPE",
 ]);
 
@@ -1111,6 +1117,7 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
  * Ignores source snippets, file paths, stack frames, and unrecognized tokens. */
 export function extractNonSecretErrorId(stderr: string): string {
   const lines = stderr.split(/\r?\n/);
+  let failureClass: string | undefined;
   let headerSafeId: string | undefined;
   let structuredSafeId: string | undefined;
   for (const rawLine of lines) {
@@ -1124,6 +1131,8 @@ export function extractNonSecretErrorId(stderr: string): string {
       continue;
     }
     if (/^\s/.test(rawLine)) continue;
+    const kind = /^(HttpRequestError|SyntaxError|SocketError): /.exec(rawLine);
+    if (kind) failureClass ??= kind[1];
     const errnoHeader = rawLine.match(
       /^(?:[A-Z][A-Za-z0-9]*Error):\s+([A-Z]{2,16}):\s/,
     );
@@ -1143,7 +1152,7 @@ export function extractNonSecretErrorId(stderr: string): string {
       }
     }
   }
-  return headerSafeId ?? structuredSafeId ?? "unknown_cli_error";
+  return headerSafeId ?? structuredSafeId ?? failureClass ?? "unknown_cli_error";
 }
 
 /** Assert a fault-injected CLI run failed for the intended Docker command error,
@@ -1152,24 +1161,32 @@ export function extractNonSecretErrorId(stderr: string): string {
  * refusal. */
 export async function assertInjectedDockerFailureReached(input: {
   label: string;
-  result: { exitCode: number; stdout: string; stderr: string };
+  result: { exitCode: number; signal?: string; stdout: string; stderr: string };
   docker: { readState: () => Promise<UpgradeDockerState> };
   injectedField: "injectLostReply" | "injectRefusalNoEffect" | "injectStartFailure";
   journalPath: string;
   expectedJournalPhase: Web2UpgradeJournal["phase"] | null;
 }): Promise<Web2UpgradeJournal | undefined> {
   const errorId = extractNonSecretErrorId(input.result.stderr);
-  assert.notEqual(
-    input.result.exitCode,
-    0,
-    `${input.label}: expected non-zero CLI exit`,
-  );
-  assert.equal(
-    errorId,
-    "backend_command_failed_or_custody_uncertain",
-    `${input.label}: expected injected docker command failure, got errorId=${errorId}`,
-  );
   const postState = await input.docker.readState();
+  if (input.result.exitCode === 0 || errorId !== "backend_command_failed_or_custody_uncertain") {
+    const signal = input.result.signal;
+    const stoppedBy = !signal ? "none" :
+      ["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV"].includes(signal) ? signal : "other";
+    const phases = new Set(["prepared", "staged", "stopping", "stopped", "backing_up",
+      "backed_up", "rolling_back", "retiring_prior", "retired_prior", "committed",
+      "creating", "created", "starting", "completed"]);
+    const phase = await readPrivateJSON<Web2UpgradeJournal>(input.journalPath).then(
+      (j) => phases.has(j.phase) ? j.phase : "unknown",
+      () => "unavailable",
+    );
+    const consumed = postState[input.injectedField] ===
+      (input.injectedField === "injectStartFailure" ? false : null);
+    assert.fail(input.label + " expected injected Docker failure " + JSON.stringify({
+      errorId, exitCode: input.result.exitCode, signal: stoppedBy,
+      stderrBytes: Buffer.byteLength(input.result.stderr), phase, consumed,
+    }));
+  }
   if (input.injectedField === "injectStartFailure") {
     assert.equal(
       postState.injectStartFailure,

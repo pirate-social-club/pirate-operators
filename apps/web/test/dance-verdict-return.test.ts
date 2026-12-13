@@ -3,7 +3,10 @@ import test from "node:test";
 import { createDanceClient } from "../src/dance/client.ts";
 import {
   assertDanceReview,
+  dancePublicationPending,
   danceResultPresentation,
+  danceReviewEditable,
+  danceReviewPending,
 } from "../src/dance/source/dance-review-api.ts";
 import { createProductionDanceApi } from "../src/dance/source/production-api.ts";
 import { simulatedCommandStorage } from "./dance-command-storage.ts";
@@ -72,6 +75,86 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
       detail:
         "Your dance did not pass review. Your video was not posted publicly.",
     },
+  );
+
+  const pendingPublicPass = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: true,
+    releaseState: "pending",
+    reason: "internal_release_queue_token",
+  });
+  assert.doesNotThrow(() =>
+    assertDanceReview(
+      pendingPublicPass.review,
+      pendingPublicPass.scope,
+      pendingPublicPass.capture,
+    ),
+  );
+  const pendingPublicResult = {
+    kind: "review" as const,
+    state: pendingPublicPass.review.state,
+    review: pendingPublicPass.review,
+  };
+  const pendingPresentation = danceResultPresentation(pendingPublicResult);
+  assert.deepEqual(pendingPresentation, {
+    title: "Passed",
+    detail:
+      "Your dance passed review. Your video is being posted to the community feed.",
+  });
+  assert.equal(pendingPresentation.detail.includes("internal_release_queue_token"), false);
+  assert.equal(danceReviewPending(pendingPublicResult), false);
+  assert.equal(danceReviewEditable(pendingPublicResult), false);
+  assert.equal(dancePublicationPending(pendingPublicResult), true);
+
+  const pendingPrivatePass = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: false,
+    releaseState: "pending",
+  });
+  assert.equal(
+    dancePublicationPending({
+      kind: "review",
+      state: pendingPrivatePass.review.state,
+      review: pendingPrivatePass.review,
+    }),
+    false,
+  );
+  assert.equal(
+    dancePublicationPending({
+      kind: "review",
+      state: publicPass.review.state,
+      review: publicPass.review,
+    }),
+    false,
+  );
+  assert.equal(
+    dancePublicationPending({
+      kind: "review",
+      state: privatePass.review.state,
+      review: privatePass.review,
+    }),
+    false,
+  );
+  assert.equal(
+    dancePublicationPending({
+      kind: "review",
+      state: failed.review.state,
+      review: failed.review,
+    }),
+    false,
+  );
+  const failedRelease = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: true,
+    releaseState: "failed",
+  });
+  assert.equal(
+    dancePublicationPending({
+      kind: "review",
+      state: failedRelease.review.state,
+      review: failedRelease.review,
+    }),
+    false,
   );
 
   // Tampered canonical evidence without matching decision intent must be rejected.

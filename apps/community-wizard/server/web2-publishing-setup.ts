@@ -468,12 +468,13 @@ export async function prepareWeb2WizardRegistration(
   template: Web2SetupInputs["deployment"],
   selected: SelectionInput,
   preassignedCommunityKey?: Hex,
+  reservedInstallationId?: Hex,
 ) {
   const communityKey =
       preassignedCommunityKey !== undefined
         ? bytes32(preassignedCommunityKey.toLowerCase())
         : publicId(),
-    installationId = publicId();
+    installationId = reservedInstallationId === undefined ? publicId() : bytes32(reservedInstallationId);
   const profile = parseProfile({
     ...policy.deployment,
     deploymentBlock: String(policy.deployment.deploymentBlock),

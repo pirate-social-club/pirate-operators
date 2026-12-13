@@ -11,6 +11,7 @@ import type {
   NavigationCommunity,
 } from "./navigation-model.ts";
 import { IconPerson, handleInitial } from "./profile-avatar.tsx";
+import { ComingSoonRow, IconStorefront } from "./coming-soon.tsx";
 
 import {
   Avatar,
@@ -27,9 +28,11 @@ export interface SidebarItem {
   id: string;
   label: string;
   href?: string;
-  iconKind?: "home" | "songs" | "wallet" | "profile" | "notifications";
+  iconKind?: "home" | "songs" | "wallet" | "profile" | "notifications" | "store";
   unread?: boolean;
   badge?: string;
+  /** Listed before it opens: no link, marked Coming soon. */
+  soon?: boolean;
 }
 
 export interface AppSidebarProps {
@@ -73,6 +76,7 @@ const sidebarIcons = {
   wallet: IconWallet,
   profile: IconPerson,
   notifications: IconBell,
+  store: IconStorefront,
 };
 
 function SidebarLink(props: {
@@ -106,38 +110,48 @@ function SidebarLink(props: {
     );
   return (
     <Show
-      when={props.item.href}
+      when={!props.item.soon}
       fallback={
-        <button
-          aria-current={props.active ? "page" : undefined}
-          class={classes()}
-          onClick={() => props.onNavigate?.(props.item.id)}
-          type="button"
-        >
-          {content()}
-        </button>
+        <ComingSoonRow
+          icon={<Dynamic component={sidebarIcons[props.item.iconKind ?? "profile"]} class="size-5" />}
+          label={props.item.label}
+        />
       }
     >
-      <a
-        href={props.item.href}
-        aria-current={props.active ? "page" : undefined}
-        class={classes()}
-        onClick={(event) => {
-          if (
-            !props.onNavigate ||
-            event.button !== 0 ||
-            event.metaKey ||
-            event.ctrlKey ||
-            event.shiftKey ||
-            event.altKey
-          )
-            return;
-          event.preventDefault();
-          props.onNavigate(props.item.id);
-        }}
+      <Show
+        when={props.item.href}
+        fallback={
+          <button
+            aria-current={props.active ? "page" : undefined}
+            class={classes()}
+            onClick={() => props.onNavigate?.(props.item.id)}
+            type="button"
+          >
+            {content()}
+          </button>
+        }
       >
-        {content()}
-      </a>
+        <a
+          href={props.item.href}
+          aria-current={props.active ? "page" : undefined}
+          class={classes()}
+          onClick={(event) => {
+            if (
+              !props.onNavigate ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            event.preventDefault();
+            props.onNavigate(props.item.id);
+          }}
+        >
+          {content()}
+        </a>
+      </Show>
     </Show>
   );
 }

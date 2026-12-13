@@ -6,7 +6,9 @@ status absent with reason deferred_for_launch and carries no asset or
 transaction fields. Readers accept /1, /2 and /3; /1 and /2 keep strict
 confirmed-receipt validation. Recovery and the old/new reader order are in
 [owner-only MegaETH song publication](../megaeth-song-publication.md).
-General-user hide and removal belong to a later release.
+Video posts support withdrawal through a hidden revision 2. General hide
+and restore for other post kinds remain deferred. Withdrawal leaves public
+chain history and any retained IPFS copies intact.
 
 [CommunityPostsV1](../../contracts/community/CommunityPostsV1.sol) implements
 [ICommunityPostsV1](../../contracts/interfaces/community/ICommunityPostsV1.sol)
@@ -23,11 +25,12 @@ The community service retains its local account mapping in D1. Do not derive
 the public ID from an unsalted wallet hash or reuse the ID across communities.
 Neither the directory nor the post calldata contains that mapping.
 
-The community publication account is the transaction sender and pays MegaETH
-gas from its bounded operational balance. It submits for authenticated users
-after authorization and admission. The contract verifies the current publisher
-and current directory config revision on every call. It does not independently
-prove that the account behind authorId requested publication. A compromised
+For direct service submissions the community publication account sends the
+transaction and pays MegaETH gas from its bounded operational balance. It
+submits for authenticated users after authorization and admission. The
+contract verifies the current publisher and directory config revision on
+every call. It cannot independently prove that the account behind authorId
+requested publication. A compromised
 publisher can forge new publications and append a new revision to every existing
 post in its community, replacing any manifest while keeping the fixed author
 and kind. The controller can rotate it, which stops further writes by that
@@ -64,15 +67,17 @@ separate identity migration, not ordinary key rotation.
 The latest state contains the manifest URI and SHA-256, revision, author, kind
 and directory configuration revision under which it was published. Events
 retain every revision. Manifest URIs use the same immutable IPFS and 512-byte
-limit as directory configuration. Require a nonzero manifest digest. Both kind
-values are reserved in the ABI; only Song has a first-release admission policy.
-An ordinary video requires its own approved admission/publication policy before
-the publisher may emit it. A Dance submission for private owner review is not
-automatically a public Video post.
+limit as directory configuration. Require a nonzero manifest digest. The V1 public video path uses
+`Kind.Video` (1) with a separate canonical `pirate.community-video/1` manifest.
+Revision 1 binds a processed MP4 to the verified song and interval. Revision 2
+marks it hidden and omits the media. A new public upload requires an explicit
+Post action after disclosure. A private Dance submission requires a separate
+affirmative choice and a safe Pass before release. Legacy uploads and reviews
+are never promoted. See [public video indexing](feed-indexing.md#public-video-replay).
 
-The publication manifest is JCS JSON with schema `pirate.community-post/1`.
+The original song publication manifest is JCS JSON with schema `pirate.community-post/1`.
 Its required identity fields are chainId, postsContract, communityId, postId,
-authorId, kind (`song` or `video`), revision and configurationRevision.
+authorId, kind (`song`), revision and configurationRevision.
 `publishedAt` is service-declared metadata; block time/order comes from the
 event and cannot be replaced by that value. Content fields include title,
 language, rating and a media list. Each media entry has a role, immutable
@@ -127,9 +132,37 @@ of blindly substituting its revision. Unknown receipts remain pending.
 
 The ABI deliberately has no comments, grade storage, deletion, moderator roles
 or reward enrollment method. Comments' chain representation is still open.
-Later hide/restore actions should be explicit revisioned community decisions
-that indexers can replay; they cannot erase public chain history or IPFS copies.
-Those actions and their UI are not prerequisites for the first admitted song.
+Future withdrawal and restoration for songs should use explicit revisions
+that indexers can replay. Those actions and their UI are outside the first
+admitted song flow.
+
+## Video revisions and recovery
+
+For Video, authenticate the receipt log at the supplied index and compare its
+author, kind, revision, configuration revision, digest and URI to the current
+post at one confirmed block. The contract checks its immediate caller.
+A publisher contract can call Posts several times in one transaction.
+Only local reconciliation of a retained signed operation needs to validate
+the outer transaction. See [incremental replay](feed-indexing.md#public-video-replay).
+
+A hide requires a trusted revision 2 and the exact canonical manifest with
+schema `pirate.community-video/1`, chainId, postsContract, communityId, postId,
+authorId, configurationRevision, kind 1, revision 2 and visibility `hidden`.
+It contains no song, media or reference fields. Once the trusted event and
+current post agree, missing or unverifiable bytes require a retry. If the
+verified bytes violate the schema, the reader returns `suppressed` with
+reason `video_manifest_invalid` and the current event. Withhold earlier
+public content in both cases. Only the exact hide body authenticates a
+withdrawal. A malformed location alone cannot change visibility.
+
+The inclusive publisher cutoff below applies before fetching either video
+manifest. Preserve quarantined evidence and never project a quarantined hide
+as an authorized withdrawal. The incremental reader verifies only the current
+on-chain revision. When that revision is quarantined, it withholds the video.
+Selecting an earlier trusted revision with a recovery marker requires canonical
+history replay and remains unresolved for video. The current video schema also
+has no restoration flow for revisions above 2. Retain those events without
+inferring visibility or rolling back the on-chain counter.
 
 ## Publisher compromise and recovery
 

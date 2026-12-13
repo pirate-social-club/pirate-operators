@@ -8,7 +8,7 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
   karaokeStageLinesOf,
   type KaraokeTimedLine,
@@ -35,6 +35,7 @@ import {
   learningAuthorityMessage,
 } from "./operator-learning-http.ts";
 import { KaraokeCompletionStatus } from "./completion-status.tsx";
+import { karaokeResultsSummary } from "./results-model.ts";
 import {
   karaokeHistoryTicket,
   type KaraokeHistoryTicket,
@@ -128,17 +129,18 @@ export function KaraokePage(props: KaraokePageProps) {
   );
 }
 function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
-  const learningActions = props.onLearningActions;
-  const owner = {
+  const learningActions = untrack(() => props.onLearningActions);
+  // Capture the keyed route identity once. Late work compares it with live props.
+  const owner = untrack(() => ({
     account: props.account,
     postId: props.postId,
     csrf: props.csrf,
-  };
+  }));
   const port =
-    props.port ??
+    untrack(() => props.port) ??
     createOperatorKaraokePort({
-      postId: props.postId,
-      account: props.account,
+      postId: owner.postId,
+      account: owner.account,
       csrf: () => owner.csrf,
       onAuthorityLoss: loseAuthority,
     });
@@ -948,7 +950,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
                   singingStatus={singingStatus()}
-                  summary={finished()?.result.presentation ?? null}
+                  summary={karaokeResultsSummary(finished()?.result)}
                   startError={startError() ?? undefined}
                   restarting={Boolean(finished()) && starting()}
                   statusSlot={

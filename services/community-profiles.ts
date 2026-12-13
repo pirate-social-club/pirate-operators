@@ -9,9 +9,16 @@ import {
   insist,
   jsonBody,
 } from "../packages/community/common.ts";
+import { removeProfileMedia } from "./community-profile-removal.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
+import {
+  readProfileImage,
+  saveProfile,
+} from "../packages/community-profile/media.ts";
 import { CommunityProfileStore } from "../packages/community-profile/store.ts";
 import {
+  mediaPath,
+  profileBodyLimit,
   mutationId,
   profileMutation,
 } from "../packages/community-profile/validation.ts";
@@ -24,7 +31,8 @@ export interface CommunityProfilePorts {
     communityId: string;
     posts: readonly PublicSongView[];
   }>;
-  publicMediaExists?: (path: string) => Promise<boolean>;
+  freshController?: () => Promise<string>;
+  media?: R2Bucket;
   now?: () => number;
 }
 /** Exact-base HTTP mount is coordinator-owned. Public DTOs are allowlisted. */
@@ -78,6 +86,10 @@ export async function communityProfilesApi(
         403,
       );
       insist(!url.search, "invalid_profile_query");
+      if (url.pathname === "/api/profile/operator/remove-media") {
+        insist(request.method === "POST", "method_not_allowed", 405);
+        return reply(await removeProfileMedia(request, ports));
+      }
       const ownerPath = url.pathname === "/api/profile/owner";
       const receiptPath = /^\/api\/profile\/owner\/mutations\/([^/]+)$/.exec(
         url.pathname,
@@ -89,12 +101,19 @@ export async function communityProfilesApi(
           ports.db,
           ports.context,
         );
-        const body = await profileMutation(
-          await jsonBody(request, 12_000),
+        const body = profileMutation(
+          await jsonBody(request, profileBodyLimit),
           ports.context.origin,
-          ports.publicMediaExists,
         );
-        return reply(await store.write(session, body, now));
+        return reply(
+          await saveProfile(
+            store,
+            session,
+            body,
+            ports.media,
+            ports.now ?? Date.now,
+          ),
+        );
       }
       insist(request.method === "GET", "method_not_allowed", 405);
       const session = await accountSession(
@@ -120,7 +139,7 @@ export async function communityProfilesApi(
         profile: await store.owner(session),
         capabilities: {
           metadata: true,
-          publicMedia: !!ports.publicMediaExists,
+          publicMedia: !!ports.media,
           handles: false,
         },
       });
@@ -151,6 +170,27 @@ export async function communityProfilesApi(
         schema: "pirate.community-profile-list/1",
         communityId: ports.context.communityId,
         profiles,
+      });
+    }
+    const media = mediaPath.exec(url.pathname);
+    if (media) {
+      insist(!url.search, "invalid_profile_query");
+      const profile = await store.public(bytes32(media[1]));
+      const ref = media[2] === "avatar" ? profile.avatarRef : profile.coverRef;
+      insist(ref === url.pathname, "profile_media_not_found", 404);
+      insist(ports.media, "profile_media_unavailable", 503);
+      const png = await readProfileImage(
+        ports.media,
+        ports.context.communityId,
+        ref,
+      );
+      insist(png, "profile_media_unavailable", 503);
+      return new Response(png, {
+        headers: {
+          "content-type": "image/png",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
       });
     }
     const match =

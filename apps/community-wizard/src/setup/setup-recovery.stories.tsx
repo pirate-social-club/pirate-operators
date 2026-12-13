@@ -2,7 +2,6 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import {
   AddDomainPage,
   ApprovalPage,
-  CodePage,
   ConnectDomainPage,
   NamePage,
   StoragePage,
@@ -13,7 +12,7 @@ import { domain, publishRows, records, registerRows } from "./setup-story-fixtur
 
 // One story per page of Paper's recovery row, in order.
 const meta = {
-  title: "Wizard/Setup/Recovery",
+  title: "Wizard/Screens/Installed recovery",
   tags: ["screen"],
 } satisfies Meta;
 
@@ -128,18 +127,6 @@ export const PublishApprovalExpired: Story = {
   render: () => <ApprovalPage error="expired" kind="publish" rows={publishRows} />,
 };
 export const Stopped: Story = { name: "stopped", render: () => <StatusPage kind="stopped" /> };
-export const CodeWrong: Story = {
-  name: "code-wrong",
-  render: () => <CodePage error="wrong" value="8492 3104" />,
-};
-export const CodeLocked: Story = {
-  name: "code-locked",
-  render: () => <CodePage error="locked" value="8492 3104" />,
-};
-export const CodeExpired: Story = {
-  name: "code-expired",
-  render: () => <CodePage error="expired" value="8492 3104" />,
-};
 export const ConnectionLost: Story = {
   name: "connection-lost",
   render: () => <StatusPage kind="connection-lost" />,

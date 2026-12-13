@@ -7,15 +7,21 @@ import {
   IconPlus,
   IconX,
   Input,
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalHeader,
+  ModalTitle,
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
 import type {
+  ActiveLiveHost,
   LiveBroadcastView,
   LiveGoLiveResponse,
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
-import type { LiveCaptureSession } from "./live-capture.ts";
+import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
@@ -23,13 +29,16 @@ export interface LivePreviewOptions {
 export interface LiveBroadcastPorts {
   readonly openPreview: (options?: LivePreviewOptions) => Promise<MediaStream | null>;
   readonly createSetup: (input: { requestId: string; title: string }) => Promise<LiveSetupView>;
+  readonly active?: () => Promise<ActiveLiveHost | null>;
+  readonly resume?: (active: ActiveLiveHost) => Promise<LiveBroadcastView>;
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
+  readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
-  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+  readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
-    upload: (path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }) => Promise<void>;
+    upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
   readonly copyAddress?: (address: string) => Promise<boolean>;
 }
@@ -51,6 +60,8 @@ function requestId() {
  * phone uses the composer convention: the camera is the flat full-screen
  * surface and the controls float over it. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
+  // Both host mounts can supply a getter. One flow must keep one capture identity.
+  const ports = props.ports;
   const phone = createPhoneLayout();
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
@@ -60,18 +71,82 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
+  const [confirmEnd, setConfirmEnd] = createSignal(false);
+  let closeTrigger: HTMLButtonElement | undefined;
   const [busy, setBusy] = createSignal(false);
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
+  const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(null);
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshVersion = 0;
+  const stopRefreshing = () => {
+    clearTimeout(refreshTimer);
+    // A read already in flight must not restore an old host or schedule another poll.
+    refreshVersion++;
+  };
+  const refreshActive = async () => {
+    if (disposed || !ports.active || !ports.resume) return;
+    const version = refreshVersion;
+    let current: ActiveLiveHost | null | undefined;
+    try {
+      current = await ports.active();
+    } catch {
+      // Even the first lookup can fail. Keep the last known host and retry.
+    }
+    if (version !== refreshVersion) return;
+    if (current !== undefined) setPrevious(current);
+    if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
+  };
+  void refreshActive();
+  let stopPulses: (() => void) | undefined;
+  const monitor = (id: string, session: LiveCaptureSession, media: MediaStream) => {
+    let stopped = false, pending = false;
+    const heartbeat = ports.heartbeat;
+    const pulse = async () => {
+      if (stopped || pending || !heartbeat) return;
+      pending = true;
+      try {
+        await heartbeat(id, false);
+      } catch (error) {
+        // A transient connection failure gets another tick inside the resume window.
+        if (!stopped && error instanceof Error &&
+            ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(error.message)) {
+          stop();
+          media.getTracks().forEach(track => track.stop());
+          void session.cancel().catch(() => undefined);
+          setError("This camera is no longer broadcasting.");
+        }
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
+    const stop = () => {
+      stopped = true;
+      clearInterval(timer);
+      for (const track of media.getTracks()) track.removeEventListener("ended", reportFailure);
+    };
+    const reportFailure = () => {
+      if (stopped || disposed) return;
+      stop();
+      setError("The live upload stopped. End the live and try again.");
+      void heartbeat?.(id, true).catch(() => undefined);
+    };
+    stopPulses = stop;
+    for (const track of media.getTracks()) track.addEventListener("ended", reportFailure);
+    session.error.catch(reportFailure);
+    if (media.getTracks().some(track => track.readyState === "ended")) reportFailure();
+    else void pulse();
+  };
   // One request id per flow, so a retried Go live reuses the same setup.
   const setupRequestId = requestId();
 
   void (async () => {
     try {
-      const opened = await props.ports.openPreview({ facingMode: facingMode() });
+      const opened = await ports.openPreview({ facingMode: facingMode() });
       if (disposed) {
         opened?.getTracks().forEach((track) => track.stop());
         return;
@@ -92,6 +167,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
   onCleanup(() => {
     disposed = true;
+    stopRefreshing();
+    stopPulses?.();
+    void capture()?.cancel().catch(() => undefined);
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
@@ -102,9 +180,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     return "preview" as const;
   };
   const postHref = (current: LiveBroadcastView) => current.postPath;
-  const close = () => {
+  const close = (trigger: HTMLButtonElement) => {
+    if (busy()) return;
     if (broadcast()?.state === "live") {
-      void endLive();
+      closeTrigger = trigger;
+      setConfirmEnd(true);
       return;
     }
     props.onClose();
@@ -117,7 +197,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     try {
       stream()?.getTracks().forEach((track) => track.stop());
       setStream(null);
-      const opened = await props.ports.openPreview({ facingMode: next });
+      const opened = await ports.openPreview({ facingMode: next });
       if (!opened) throw new Error("No camera stream");
       setStream(opened);
       setFacingMode(next);
@@ -129,36 +209,49 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const goLive = async () => {
     const currentStream = stream();
-    if (busy() || !title().trim()) return;
+    const prior = previous();
+    if (busy() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
     }
+    stopRefreshing();
     setBusy(true);
     setError("");
     try {
-      const current = setup() ?? await props.ports.createSetup({ requestId: setupRequestId, title: title().trim() });
-      setSetup(current);
-      const started = await props.ports.goLive(current.id);
+      let started: LiveBroadcastView;
+      if (prior && ports.resume) {
+        started = await ports.resume(prior);
+      } else {
+        const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+        setSetup(current);
+        const response = await ports.goLive(current.id);
+        setSetup(response.setup);
+        started = response.broadcast;
+      }
       let session: LiveCaptureSession;
       try {
-        session = await props.ports.startCapture({
+        session = await ports.startCapture({
           stream: currentStream,
-          upload: (path, body, metadata) => props.ports.uploadFile(started.broadcast.id, path, body, metadata),
+          upload: (path, body, metadata) => ports.uploadFile(started.id, path, body, metadata),
         });
       } catch (captureError) {
-        await props.ports.endBroadcast(started.broadcast.id).catch(() => undefined);
+        if (prior) await ports.heartbeat?.(started.id, true).catch(() => undefined);
+        else await ports.endBroadcast(started.id).catch(() => undefined);
         throw captureError;
       }
-      session.error.catch(() => {
-        if (!disposed) setError("The live upload stopped. End the live and try again.");
-      });
+      if (disposed) {
+        session.error.catch(() => undefined);
+        await session.cancel();
+        return;
+      }
+      monitor(started.id, session, currentStream);
       setCapture(session);
-      setBroadcast(started.broadcast);
-      setSetup(started.setup);
-      props.onGoLive?.(started.broadcast);
+      setBroadcast(started);
+      props.onGoLive?.(started);
     } catch {
-      setError("The live could not be started safely.");
+      setError(prior ? "Couldn’t resume. Check the other page and try again." : "The live could not be started safely.");
+      if (!broadcast()) void refreshActive();
     } finally {
       setBusy(false);
     }
@@ -175,7 +268,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         incomplete = true;
       });
       setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
-      const ended = await props.ports.endBroadcast(current.id);
+      stopPulses?.();
+      const ended = await ports.endBroadcast(current.id);
       stream()?.getTracks().forEach(track => track.stop());
       setStream(null);
       setBroadcast(ended);
@@ -196,7 +290,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Close live setup"
       class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
-      onClick={close}
+      disabled={busy()}
+      onClick={(event) => close(event.currentTarget)}
       type="button"
       variant="ghost"
     >
@@ -258,18 +353,28 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
       // Waits for the camera preview: with no payment step, a host can type a
       // title before the camera has opened.
-      disabled={busy() || !title().trim() || !stream()}
+      disabled={busy() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
       loading={busy()}
       onClick={() => void goLive()}
       type="button"
     >
-      Go live
+      {previous() ? "Resume live" : "Go live"}
     </Button>
+  );
+  const setupFields = (mobile: boolean) => (
+    <Show when={previous()} fallback={<>{titleField(mobile)}{addCause()}</>}>
+      {(live) => (
+        <div class="grid gap-2" role="status">
+          <span class="break-words font-medium">{live().title}</span>
+          <span>{live().interrupted ? "Live interrupted. Resume with this camera." : "Broadcasting on another page."}</span>
+        </div>
+      )}
+    </Show>
   );
   const copyPostLink = async (current: LiveBroadcastView) => {
     const href = new URL(postHref(current), location.origin).href;
-    const copiedValue = props.ports.copyAddress
-      ? await props.ports.copyAddress(href)
+    const copiedValue = ports.copyAddress
+      ? await ports.copyAddress(href)
       : await navigator.clipboard.writeText(href).then(() => true, () => false);
     setCopied(copiedValue);
     if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
@@ -283,7 +388,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
         Signed-out viewers can watch at this post link while you are live.
       </Type>
-      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm">
+      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
         {postHref(current)}
       </code>
       <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
@@ -306,7 +411,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
         The same post link now opens the replay while it remains available.
       </Type>
-      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm underline" href={postHref(current)}>
+      <a class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground underline" href={postHref(current)}>
         {postHref(current)}
       </a>
       <Button class="h-12 w-full rounded-xl" onClick={props.onClose} type="button">
@@ -349,8 +454,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Show>
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         <Show when={!broadcast()} fallback={broadcastControls(true)}>
-          {titleField(true)}
-          {addCause()}
+          {setupFields(true)}
           {goLiveAction(true)}
         </Show>
       </div>
@@ -385,8 +489,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         }
       >
         {desktopCamera()}
-        {titleField()}
-        {addCause()}
+        {setupFields(false)}
         <div class="flex justify-end border-t border-border-soft pt-4">
           {goLiveAction(false)}
         </div>
@@ -395,8 +498,39 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   );
 
   return (
-    <Show when={phone()} fallback={desktopSurface()}>
-      {mobileSurface()}
-    </Show>
+    <>
+      <Show when={phone()} fallback={desktopSurface()}>
+        {mobileSurface()}
+      </Show>
+      <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
+        <ModalContent
+          aria-label="End live?"
+          hideCloseButton
+          class="grid gap-5 rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+          onCloseAutoFocus={(event) => {
+            if (closeTrigger?.isConnected && !closeTrigger.disabled) {
+              event.preventDefault();
+              closeTrigger.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <ModalHeader>
+            <ModalTitle>End live?</ModalTitle>
+            <ModalDescription>This will stop broadcasting to everyone watching.</ModalDescription>
+          </ModalHeader>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <Button type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
+              Keep going
+            </Button>
+            <Button type="button" disabled={busy()} onClick={() => {
+              setConfirmEnd(false);
+              void endLive();
+            }}>
+              End live
+            </Button>
+          </div>
+        </ModalContent>
+      </Modal>
+    </>
   );
 }

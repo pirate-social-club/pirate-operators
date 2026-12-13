@@ -1,5 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports only.
-import { Button, IconButton, IconCaretLeft, Spinner, Type } from "./ui.ts";
+import { Button, IconButton, IconCaretLeft, Spinner, Type } from "../design-system.ts";
 import { ActivityProgressHeader } from "../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../ui/learning-activity-frame.tsx";
@@ -20,8 +20,8 @@ export function KaraokeRouteLoadingState(props: KaraokeRouteLoadingStateProps) {
       contentClass="items-center justify-center"
       header={props.onExit ? <ActivityProgressHeader exitIcon="close" exitLabel="Exit karaoke" onExit={props.onExit} /> : undefined}
     >
-      <h1 class="sr-only">{props.label ?? "Loading"}</h1>
       <Spinner class="size-6" decorative />
+      <Type as="h1" class="mt-3" variant="body">{props.label ?? "Loading"}</Type>
     </LearningActivityFrame>
   );
 }

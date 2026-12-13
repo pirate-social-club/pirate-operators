@@ -1,4 +1,6 @@
+import type { LiveUploadMetadata } from "./live-capture.ts";
 import type {
+  ActiveLiveHost,
   LiveBroadcastReadResponse,
   LiveBroadcastView,
   LiveGoLiveResponse,
@@ -23,12 +25,36 @@ async function parse<T>(response: Response): Promise<T> {
 
 /** Same-origin authenticated live setup and host publication transport. */
 export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
+  let captureId = crypto.randomUUID();
   const call = async <T>(path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
-    if (init.method && !["GET", "HEAD"].includes(init.method)) headers.set("x-csrf-token", csrf());
+    if (init.method && !["GET", "HEAD"].includes(init.method)) {
+      headers.set("x-csrf-token", csrf());
+      if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
+    }
     return parse<T>(await transport(path, { ...init, headers, credentials: "same-origin" }));
   };
   return {
+    async active(): Promise<ActiveLiveHost | null> {
+      const reply = await call<{ active: ActiveLiveHost | null }>("/api/live/active", {
+        cache: "no-store", signal: AbortSignal.timeout(4_000),
+      });
+      return reply.active;
+    },
+    async resume(active: ActiveLiveHost): Promise<LiveBroadcastView> {
+      captureId = crypto.randomUUID();
+      const send = () => call<LiveBroadcastReadResponse>(`/api/live/broadcast/${active.id}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revision: active.revision }),
+        signal: AbortSignal.timeout(6_000),
+      });
+      const response = await send().catch(error => {
+        if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) return send();
+        throw error;
+      });
+      return response.broadcast;
+    },
     async createSetup(input: { requestId: string; title: string }): Promise<LiveSetupView> {
       const reply = await call<LiveSetupCreateResponse>("/api/live/setup", {
         method: "POST",
@@ -44,15 +70,24 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     async goLive(id: string): Promise<LiveGoLiveResponse> {
       return call<LiveGoLiveResponse>(`/api/live/setup/${id}/go-live`, { method: "POST" });
     },
+    async heartbeat(id: string, failed: boolean): Promise<void> {
+      await call(`/api/live/broadcast/${id}/heartbeat`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ failed }),
+        signal: AbortSignal.timeout(4_000),
+      });
+    },
     async readBroadcast(id: string): Promise<LiveBroadcastView> {
       const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
       return reply.broadcast;
     },
-    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: { captureCompletedAtMs: number }): Promise<void> {
+    async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata): Promise<void> {
       await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
         method: "PUT",
         headers: {
           "content-type": "application/octet-stream",
+          ...(metadata?.segmentTiming ? { "x-live-segment-timing": metadata.segmentTiming } : {}),
           ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
         },
         body,

@@ -3115,6 +3115,9 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   assert.equal(derived.unsignedControllerCommitment.targetDigest, derived.targetDigest);
   assert.equal(derived.controllerCommitmentTypedData.primaryType, "InstallationPlan");
 
+});
+
+test("S4 zero-effect rollback leaves forward retry viable", async (t) => {
   // Part D: Distinguish zero-effect rollback (rollbackEffectsApplied=false -> forward retry viable)
   // from partially applied rollback (rollbackEffectsApplied=true -> forward retry refused, rollback completes).
   const f2 = await createDisposableInstallationFixture(t);
@@ -3151,6 +3154,9 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   assert.equal(f2Forward.exitCode, 0, f2Forward.stderr);
   assert.equal((JSON.parse(f2Forward.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
 
+});
+
+test("S4 partial rollback requires rollback completion before forward retry", async (t) => {
   // Now prove partially applied rollback (rollbackEffectsApplied=true) STILL blocks forward retry
   // and lets rollback retry finish restoring gen-1!
   const f3 = await createDisposableInstallationFixture(t);
@@ -3189,6 +3195,9 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   );
   assert.equal((await f3.docker.readState()).containers[0]?.State.Running, true);
 
+});
+
+test("S4 a start racing rollback prevents removal but allows forward recovery", async (t) => {
   // Part E: S4 racing start BETWEEN pre-write read-only inspect and removeUnstartedOrStoppedForRollback!
   // Rollback sees Status="created" on pre-write inspect, writes rolling_back(rollbackEffectsApplied=false),
   // then a racing start flips gen-2 to StartedAt!=empty before removal. Rollback must refuse with ZERO
@@ -3212,6 +3221,9 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
   assert.equal(racedForward.exitCode, 0, racedForward.stderr);
   assert.equal((JSON.parse(racedForward.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
 
+});
+
+test("S4 a lost create reply and externally started successor preserve data on recovery", async (t) => {
   // Part F (L2): lost create reply (journal at "creating", no resource evidence),
   // then verified signed successor starts outside the upgrade, initializes D1, stops,
   // and receipt is removed. Rollback must refuse with ZERO file/container changes,
@@ -6960,6 +6972,11 @@ test("extractNonSecretErrorId parses exception headers and supported errno witho
     );
   }
 
+  assert.equal(extractNonSecretErrorId("Error: read ECONNRESET\n  code: 'ECONNRESET',"), "ECONNRESET");
+  assert.equal(extractNonSecretErrorId("SocketError: other\n  code: 'UND_ERR_SOCKET'"), "UND_ERR_SOCKET");
+  assert.equal(extractNonSecretErrorId("HttpRequestError: request failed at /private/example"), "HttpRequestError");
+  assert.equal(extractNonSecretErrorId("    at HttpRequestError: /private/example"), "unknown_cli_error");
+  assert.equal(extractNonSecretErrorId("SyntaxError: malformed input"), "SyntaxError");
   // 2. Real assertion and structured domain error headers retain only their known-safe IDs.
   const realAssertionStderr = [
     "/repo/deploy/linux/backend-command.ts:147",

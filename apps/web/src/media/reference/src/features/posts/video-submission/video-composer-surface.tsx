@@ -167,6 +167,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               notice={captureNotice()}
               preview={
                 <>
+                  {/* WebKit can stall if display changes from none as the stream attaches. */}
                   <video
                     ref={(element) => {
                       viewfinder = element;
@@ -175,7 +176,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                     autoplay
                     muted
                     playsinline
-                    class={stream() ? "h-full w-full object-cover" : "hidden"}
+                    class="h-full w-full object-cover"
                   />
                   <Show when={stream() && viewfinderStalled()}>
                     <button

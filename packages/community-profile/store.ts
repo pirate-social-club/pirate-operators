@@ -73,14 +73,21 @@ export class CommunityProfileStore {
   async receipt(
     session: AccountSession,
     id: string,
+    requestHash?: string,
   ): Promise<ProfileMutationReceipt | null> {
     const row = await this.db
       .prepare(
-        "SELECT result_json FROM community_profile_mutations WHERE community_id=? AND account_id=? AND mutation_id=?",
+        "SELECT request_hash,result_json FROM community_profile_mutations WHERE community_id=? AND account_id=? AND mutation_id=?",
       )
       .bind(this.context.communityId, session.account_id, id)
-      .first<{ result_json: string | null }>();
+      .first<{ request_hash: string; result_json: string | null }>();
     if (!row) return null;
+    if (requestHash !== undefined)
+      insist(
+        row.request_hash === requestHash,
+        "profile_mutation_conflict",
+        409,
+      );
     insist(row.result_json, "profile_mutation_unavailable", 503);
     return {
       schema: "pirate.community-profile-mutation/1",
@@ -88,10 +95,14 @@ export class CommunityProfileStore {
       profile: JSON.parse(row.result_json) as PublicProfile,
     };
   }
-  async write(session: AccountSession, body: ProfileMutation, now: number) {
+  async write(
+    session: AccountSession,
+    body: Omit<ProfileMutation, "uploads">,
+    now: number,
+    hash: string,
+  ) {
     const community = this.context.communityId,
       account = session.account_id;
-    const hash = hashJson({ community, account, body });
     const command = [
       community,
       account,
@@ -155,12 +166,7 @@ export class CommunityProfileStore {
           hash,
         ),
     ]);
-    const saved = await this.db
-      .prepare(
-        "SELECT request_hash,result_json FROM community_profile_mutations WHERE community_id=? AND account_id=? AND mutation_id=?",
-      )
-      .bind(community, account, body.mutationId)
-      .first<{ request_hash: string; result_json: string | null }>();
+    const saved = await this.receipt(session, body.mutationId, hash);
     if (!saved) {
       const live = await this.db
         .prepare(
@@ -171,13 +177,7 @@ export class CommunityProfileStore {
       insist(live, "session_required", 401);
       insist(false, "profile_revision_conflict", 409);
     }
-    insist(saved.request_hash === hash, "profile_mutation_conflict", 409);
-    insist(saved.result_json, "profile_mutation_unavailable", 503);
-    return {
-      schema: "pirate.community-profile-mutation/1" as const,
-      mutationId: body.mutationId,
-      profile: JSON.parse(saved.result_json) as PublicProfile,
-    };
+    return saved;
   }
   async page<
     T extends { manifest: { postId: string }; transactionHash: string },

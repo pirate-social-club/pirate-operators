@@ -23,6 +23,8 @@ import {
   integer,
   object,
 } from "../packages/community/common.ts";
+import { mediaCapacity } from "../packages/community-media/repository.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { captureNativeBusiness } from "../packages/community/native-business-binding.ts";
 import type {
   MediaActor,
@@ -331,6 +333,14 @@ async function loadPrivateReview(
     releasedMediaId: releaseRow ? releaseRow.released_media_id : null,
     reason: releaseRow ? releaseRow.reason : null,
   };
+  if (publicationChoice.releaseState === "released" && publicationChoice.releasedMediaId) {
+    const row=await db.prepare("SELECT state FROM community_media WHERE community_id=? AND id=?")
+      .bind(communityId,publicationChoice.releasedMediaId).first<{state:string}>();
+    if (row?.state !== "ready") {
+      publicationChoice.releaseState = row?.state === "publishing" ? "pending" : "not_permitted";
+      publicationChoice.releasedMediaId = null;
+    }
+  }
   return {
     ...raw,
     capture: capture as PrivateCaptureV2,
@@ -405,6 +415,7 @@ export class DancePrivateReviewService {
       "mediaId",
       "recordingSha256",
       "showPubliclyIfPassed",
+      ...(body.publicationConsent === VIDEO_CONSENT ? ["publicationConsent"] : []),
     ]);
     const commandId = danceId(body.commandId);
     const captureId = bytes32(body.captureId);
@@ -421,6 +432,10 @@ export class DancePrivateReviewService {
       400,
     );
     const showPubliclyIfPassed = body.showPubliclyIfPassed;
+    const consent = body.publicationConsent === VIDEO_CONSENT
+      ? {publicationConsent: VIDEO_CONSENT} as const : {};
+    if (this.media.ports.video && showPubliclyIfPassed)
+      insist(body.publicationConsent === VIDEO_CONSENT,"dance_public_choice_required",400);
 
     await this.session.check();
     const actor = this.session.actor;
@@ -428,6 +443,7 @@ export class DancePrivateReviewService {
       captureId,
       mediaId,
       recordingSha256,
+      ...consent,
       showPubliclyIfPassed,
     });
     const prior = await this.observed(
@@ -437,6 +453,8 @@ export class DancePrivateReviewService {
       await this.observed(this.store.assert([...this.session.fences]));
       return prior;
     }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
 
     const stored = await this.observed(this.store.storedCapture(captureId));
     insist(
@@ -576,6 +594,7 @@ export class DancePrivateReviewService {
       mediaId,
       recordingSha256,
       sealedAtMs,
+      ...consent,
       showPubliclyIfPassed,
     });
     const nextMediaRevision = readyCheck.witness.revision + 1;
@@ -600,6 +619,7 @@ export class DancePrivateReviewService {
       trustedSubmittedAtMs: now,
       reviewDeadlineMs,
       mediaRevision: nextMediaRevision,
+      ...consent,
       showPubliclyIfPassed,
     };
 
@@ -1096,6 +1116,8 @@ export class DancePrivateReviewService {
       "dance_review_forbidden",
       403,
     );
+    if (this.media.ports.video && showPubliclyIfPassed)
+      insist(review.receipt.publicationConsent === VIDEO_CONSENT,"publication_choice_closed",409);
     const requestHash = DanceStore.request("private-visibility-v2", {
       reviewId,
       revision,
@@ -1108,6 +1130,8 @@ export class DancePrivateReviewService {
       await this.observed(this.store.assert([...this.session.fences]));
       return prior;
     }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
     insist(
       review.state === "awaiting_review" &&
         !review.localDenied &&
@@ -2046,6 +2070,10 @@ export class DancePrivateReviewService {
       await recordTerminalNonRelease("not_applicable", "verdict_not_passed");
       return;
     }
+    if (this.media.ports.video && review.receipt.publicationConsent !== VIDEO_CONSENT) {
+      await recordTerminalNonRelease("private_kept", "publication_consent_missing");
+      return;
+    }
     if (!snapshot.showPubliclyIfPassed) {
       await recordTerminalNonRelease("private_kept", "show_publicly_off");
       return;
@@ -2092,6 +2120,10 @@ export class DancePrivateReviewService {
         durationSamples: freshReview.capture.durationSamples,
         mediaPolicyVersion: freshReview.capture.mediaPolicyVersion,
       });
+      if (this.media.ports.video) {
+        insist(song.publication,"media_song_publication_required",409);
+        insist(latestObservation && freshReview.canonical?.finality === "safe","dance_pass_pending",503);
+      }
       const cap = await this.media.capability(learnerActor, song);
       insist(
         cap.allowed,
@@ -2143,6 +2175,7 @@ export class DancePrivateReviewService {
         latestObservation,
         privateLearner,
         privateMedia,
+        song,
         privateMediaBody: privateMediaRow.body,
         now,
         fences: [...sourceFences, accountFence],
@@ -2365,7 +2398,12 @@ export class DancePrivateReviewService {
       id: releasedId,
       requestId: releaseRequestId,
       revision: 1,
-      state: "ready",
+      state: this.media.ports.video ? "publishing" : "ready",
+      ...(this.media.ports.video ? {
+        publicationConsent: VIDEO_CONSENT,
+        performance: { referenceId: postcheck.review.capture.reference?.id ?? null },
+        publicSong: {...postcheck.song.publication!,durationSamples:postcheck.song.durationSamples},
+      } : {}),
       purpose: "public-feed",
       publicConsent: true,
       communityId: this.communityId,
@@ -2401,6 +2439,7 @@ export class DancePrivateReviewService {
     const nowValues = this.now ? [commitNow] : [];
     const commitFences: DanceFence[] = [
       ...postcheck.fences,
+      ...(this.media.ports.video ? [mediaCapacity(releasedRecord,this.media.ports.quota)] : []),
       {
         sql: `EXISTS(SELECT 1 FROM dance_reviews r
           JOIN dance_decision_intents i ON i.review_id=r.review_id
@@ -2497,6 +2536,8 @@ export class DancePrivateReviewService {
 
     try {
       await this.store.atomic(commitFences, commitStatements);
+      if (releasedRecord.state === "publishing")
+        await this.media.ports.enqueue(releasedRecord.id).catch(()=>{});
       await sweepPrefixKeepingWinner(renditionKey, true);
     } catch (error) {
       // Recover committed state first via one consistent joined snapshot:
@@ -2760,11 +2801,19 @@ export class DancePrivateReviewService {
     media: MediaRecord;
     now?: () => number;
   }): Promise<boolean> {
-    if (!input.media.submissionId || input.actor.accountId === input.media.accountId)
-      return false;
+    if (input.actor.accountId === input.media.accountId) return false;
     try {
       const communityId = bytes32(input.communityId);
       const store = new DanceStore(input.db);
+      if (input.media.purpose === "public-feed" && input.media.communityId === communityId) {
+        const actor = await resolvePrivateActor(input.db, input.actor.accountId);
+        if (!actor) return false;
+        const authority = await input.catalogue.publicVideoOperator(actor);
+        if (!authority.allowed) return false;
+        await store.assert(checkedFences(authority.fences));
+        return true;
+      }
+      if (!input.media.submissionId) return false;
       const review = await loadPrivateReview(
         store,
         input.db,

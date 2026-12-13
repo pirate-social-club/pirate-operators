@@ -234,8 +234,10 @@ test("shared checkReleaseReady keeps upload path fresh re-reads while capabiliti
   let includeGrant = true;
   let activeAuth = await makeAuth(nowSec - 60, nowSec + 3600);
 
+  let videoPublishing = true;
   const mockDance = {
     hasPublicPosting: true,
+    media: { publishingAvailable: () => videoPublishing },
     async danceCapability(verifyCurrent = true) {
       danceCapabilityVerifyFlags.push(verifyCurrent);
       if (verifyCurrent) danceCurrentCalls++;
@@ -295,13 +297,18 @@ test("shared checkReleaseReady keeps upload path fresh re-reads while capabiliti
   assert.equal(ok.upload, true);
   assert.equal(ok.publication, true);
   assert.equal(ok.publicVideo, true);
+  assert.equal(ok.publicVideoPublishing, true);
   assert.equal(configCalls, 1);
   assert.equal(freshCalls, 0);
   assert.equal(danceCurrentCalls, 0);
   assert.deepEqual(danceCapabilityVerifyFlags, [false]);
 
   // Second request does its own configuration() read (belongs to that request).
-  await callCaps();
+  videoPublishing = false;
+  const readOnlyVideo = await callCaps();
+  assert.equal(readOnlyVideo.publicVideo, true);
+  assert.equal(readOnlyVideo.publicVideoPublishing, false);
+  videoPublishing = true;
   assert.equal(configCalls, 2);
   assert.equal(freshCalls, 0);
 

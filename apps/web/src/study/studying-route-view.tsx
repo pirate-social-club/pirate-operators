@@ -2,7 +2,7 @@
 import type { JSX } from "@solidjs/web";
 import { createSignal, onCleanup, Show } from "solid-js";
 
-import { Button, Type } from "./ui.ts";
+import { Button, Type } from "../design-system.ts";
 
 import {
   applyServerLesson,

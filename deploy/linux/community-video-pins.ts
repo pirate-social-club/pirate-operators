@@ -1,0 +1,464 @@
+import { verifyMessage, type Hex } from "viem";
+import {
+  bytes32,
+  canonical,
+  hashJson,
+  insist,
+  object,
+} from "../../packages/community/common.ts";
+import {
+  configureBudget,
+  reserveBudget,
+  settleBudget,
+} from "../../packages/community/budgets.ts";
+import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
+import {
+  preparePin,
+  readBounded,
+  type IpfsTransport,
+} from "../../packages/community/ipfs.ts";
+import { ipfsUri } from "../../packages/community/manifest-core.ts";
+import {
+  VIDEO_PIN_LIMIT,
+  VIDEO_PIN_PATH,
+  videoPinScope,
+  type VideoRole,
+} from "../../packages/community-media/video-pin.ts";
+import {
+  ownerBudgetKey,
+  reserveOwnerBudget,
+  ownerWindowCondition,
+  requireOwnerGrantTime,
+  type OwnerBudgetGrant,
+} from "../../packages/release/owner-grant.ts";
+import type {
+  CommunityPinExecutor,
+  CommunityPinExecutorInputs,
+} from "./community-publication-pins.ts";
+
+export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
+  operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
+  operation_id TEXT PRIMARY KEY
+);`;
+
+async function removeRoot(
+  db: D1Database,
+  id: string,
+  cid: string,
+  confirmed: boolean,
+  token: string,
+  send: IpfsTransport,
+) {
+  const rpc = async (verb: "ls" | "rm") => {
+    const response = await send(
+      new Request(
+        "https://rpc.filebase.io/api/v0/pin/" + verb + "?arg=" + cid,
+        {
+          method: "POST",
+          headers: { authorization: "Bearer " + token },
+          redirect: "manual",
+          signal: AbortSignal.timeout(30000),
+        },
+      ),
+    );
+    const raw = await readBounded(response, verb === "ls" ? 1024 * 1024 : 65536, false);
+    const body = object(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
+    );
+    // Only a structured, root-specific lookup error is negative evidence.
+    // A removal error still needs a separate readback.
+    if (
+      response.status === 500 &&
+      body.Type === "error" &&
+      body.Code === 0 &&
+      Object.keys(body).length === 3 &&
+      (body.Message === `path '/ipfs/${cid}' is not pinned` ||
+        body.Message === `path '${cid}' is not pinned` ||
+        (verb === "rm" && body.Message === "not pinned or pinned indirectly"))
+    )
+      return null;
+    insist(
+      response.status === 200 &&
+        Object.keys(body).length === 1 &&
+        Object.hasOwn(body, verb === "ls" ? "Keys" : "Pins"),
+      "video_unpin_pending",
+      503,
+    );
+    return body;
+  };
+  const attempted = await db
+    .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
+    .bind(id)
+    .first();
+  const retained = async (afterAttempt: boolean) => {
+    const result = await rpc("ls");
+    if (!result) return false;
+    const keys = object(result.Keys);
+    if (!Object.hasOwn(keys, cid)) {
+      // A filtered lookup returning only unrelated roots is ambiguous on
+      // its own. Some providers return a bucket listing even with arg set.
+      const others = Object.entries(keys);
+      insist(!others.length || afterAttempt, "video_unpin_pending", 503);
+      for (const [other, pin] of others) {
+        ipfsUri("ipfs://" + other);
+        const type = object(pin).Type;
+        insist(
+          type === "recursive" || type === "direct" || type === "indirect",
+          "video_unpin_pending",
+          503,
+        );
+      }
+      return false;
+    }
+    insist(object(keys[cid]).Type === "recursive", "video_unpin_pending", 503);
+    return true;
+  };
+  if (!(await retained(!!attempted))) {
+    // An unobserved add can still land after a negative lookup.
+    insist(
+      confirmed || attempted,
+      "video_pin_outcome_unknown",
+      503,
+    );
+    return;
+  }
+  // Persist the positive observation before rm so even a lost reply and
+  // restart can be resolved by a later negative lookup.
+  await db
+    .prepare(
+      "INSERT INTO video_pin_removal_attempts VALUES(?) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .run();
+  const result = await rpc("rm");
+  insist(
+    !result ||
+      (Array.isArray(result.Pins) &&
+        result.Pins.length === 1 &&
+        result.Pins[0] === cid),
+    "video_unpin_pending",
+    503,
+  );
+  insist(!(await retained(true)), "video_unpin_pending", 503);
+}
+
+/** The local executor serializes video pin and removal requests under its
+ * installation lease. Tombstones also fence a delayed, signed add. */
+export function videoPins(
+  db: D1Database,
+  input: CommunityPinExecutorInputs,
+  send: IpfsTransport,
+  pinFor: (role: VideoRole) => CommunityPinExecutor["pin"],
+) {
+  let tail = Promise.resolve();
+  async function run(
+    request: Request,
+    config: CommunityConfig,
+    grant: OwnerBudgetGrant,
+    beforePurchase: () => Promise<void>,
+  ) {
+    await input.lease.assertHeld();
+    insist(
+      request.method === "POST" &&
+        request.url === config.app.origin + VIDEO_PIN_PATH,
+      "video_pin_route_invalid",
+      403,
+    );
+    const wire = await readBounded(new Response(request.body), VIDEO_PIN_LIMIT);
+    const size = new DataView(wire.buffer).getUint32(0);
+    insist(
+      size > 0 && size <= 8192 && wire.length >= 4 + size,
+      "video_pin_invalid",
+    );
+    const header = object(
+      JSON.parse(new TextDecoder().decode(wire.subarray(4, 4 + size))),
+    );
+    const message = object(header.message),
+      scope = object(message.scope),
+      intent = object(message.intent);
+    const role = scope.role;
+    insist(
+      role === "video" || role === "manifest" || role === "hidden",
+      "video_pin_invalid",
+    );
+    insist(
+      canonical(scope) ===
+        canonical(videoPinScope(config, bytes32(scope.postId), role)) &&
+        typeof message.expiresAt === "number" &&
+        message.expiresAt > Date.now() &&
+        message.expiresAt <= Date.now() + 120000 &&
+        (await verifyMessage({
+          address: config.publisher,
+          message: hashJson(message),
+          signature: header.signature as Hex,
+        })),
+      "video_pin_unauthorized",
+      403,
+    );
+    const id = hashJson(scope),
+      bytes = wire.subarray(size + 4);
+    const removed = async () =>
+      db
+        .prepare(
+          "SELECT completed FROM video_pin_removals WHERE operation_id=?",
+        )
+        .bind(id)
+        .first<{ completed: number }>();
+    const row = await db
+      .prepare(
+        `SELECT f.intent_json,f.state,f.request_hash,f.grant_hash,c.generation,
+        f.provider_receipt_json IS NULL AND f.result_json IS NULL AS no_receipt_or_result
+        FROM funded_pins f
+        LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
+      )
+      .bind(id)
+      .first<{
+        intent_json: string;
+        state: string;
+        request_hash: string;
+        grant_hash: string;
+        no_receipt_or_result: number;
+        generation: number | null;
+      }>();
+    if (message.action === "remove") {
+      insist(!bytes.length && role !== "hidden", "video_remove_invalid");
+      insist(
+        !row || row.intent_json === canonical(intent),
+        "video_remove_changed",
+        409,
+      );
+      await db
+        .prepare(
+          "INSERT INTO video_pin_removals(operation_id) VALUES(?) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .run();
+      if ((await removed())?.completed) return Response.json({ removed: true });
+      if (row && row.state !== "prepared") {
+        const uri = ipfsUri(intent.uri);
+        const shared = await db
+          .prepare(
+            `SELECT 1 FROM funded_pins f
+          WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
+          )
+          .bind(id, uri)
+          .first();
+        if (!shared) {
+          insist(row.generation, "community_pin_generation_unknown", 409);
+          await input.vault.useToken(
+            (token) =>
+              removeRoot(
+                db,
+                id,
+                uri.slice(7),
+                row.state === "confirmed",
+                token,
+                send,
+              ),
+            row.generation,
+          );
+        }
+      }
+      await db
+        .prepare(
+          "UPDATE video_pin_removals SET completed=1 WHERE operation_id=?",
+        )
+        .bind(id)
+        .run();
+      return Response.json({ removed: true });
+    }
+    insist(
+      message.action === "pin" && !(await removed()),
+      "video_pin_withdrawn",
+      409,
+    );
+    const expected = await preparePin(
+      bytes,
+      role === "video" ? "video/mp4" : "application/json",
+    );
+    insist(
+      canonical(expected) === canonical(intent) &&
+        (role === "video" || bytes.length <= 16384),
+      "video_pin_changed",
+      409,
+    );
+    const reservation = hashJson({ scope, intent });
+    const owner = ownerBudgetKey(grant, "pin_adds");
+    const pinGrant = {
+      sha256: hashJson({ ...scope, role: "video-post" }),
+      period: owner.period,
+      maximumAdds: 3,
+    };
+    const charges = [
+      { asset: "pin_adds", key: id + ":adds", amount: "1" },
+      { asset: "pin_bytes", key: id + ":bytes", amount: String(bytes.length) },
+    ] as const;
+    const reconcile = row !== null && row.state !== "prepared";
+    const attempt = {
+      scope: "release:pins:" + pinGrant.sha256,
+      asset: "ipfs_add_attempts",
+      period: owner.period,
+    };
+    const requestHash = (period: string) =>
+      hashJson({ grant: { ...pinGrant, period }, intent: expected });
+
+    // A crash can precede the funded row, even between the two owner holds.
+    // Look up by operation across windows so neither bytes nor payer can drift.
+    const { results: saved } = await db
+      .prepare(
+        `SELECT * FROM spending_reservations WHERE reservation_id IN (?,?,?)`,
+      )
+      .bind(id, charges[0].key, charges[1].key)
+      .all<{
+        reservation_id: string;
+        scope: string;
+        asset: string;
+        period: string;
+        request_hash: string;
+        amount: string;
+        status: string;
+        actual: string | null;
+      }>();
+    const original =
+      row &&
+      saved.find(
+        (r) => r.reservation_id === id && r.request_hash === row.request_hash,
+      );
+    if (row) {
+      insist(original, "video_pin_period_changed", 409);
+      insist(
+        row.grant_hash === pinGrant.sha256 &&
+          row.intent_json === canonical(expected) &&
+          row.request_hash === requestHash(original.period),
+        "funded_pin_intent_changed",
+        409,
+      );
+      insist(
+        saved.filter((r) => r.period === original.period).length === 3,
+        "video_pin_budget_changed",
+        409,
+      );
+      if (reconcile) pinGrant.period = original.period;
+      else
+        insist(
+          role === "hidden"
+            ? row.generation === null && row.no_receipt_or_result
+            : original.period === owner.period,
+          "video_pin_period_changed",
+          409,
+        );
+    }
+    for (const r of saved) {
+      if (reconcile && r.period !== pinGrant.period) continue;
+      const charge = charges.find((c) => c.key === r.reservation_id);
+      insist(
+        charge
+          ? r.scope === owner.scope &&
+              r.asset === charge.asset &&
+              r.request_hash === reservation &&
+              r.amount === charge.amount
+          : r.scope === attempt.scope &&
+              r.asset === attempt.asset &&
+              r.request_hash === requestHash(r.period) &&
+              r.amount === "1",
+        "video_pin_budget_changed",
+        409,
+      );
+      const expired = !reconcile && r.period !== owner.period;
+      if (expired)
+        insist(
+          /^[0-9]+-[0-9]+$/.test(r.period) &&
+            Number(r.period.split("-")[1]) <= grant.validFrom,
+          "video_pin_period_changed",
+          409,
+        );
+      const released =
+        expired && r.period !== original?.period && r.actual === "0";
+      insist(
+        (r.status === "reserved" && r.actual === null) ||
+          (r.status === "settled" &&
+            (reconcile ? r.actual === r.amount : released)),
+        "video_pin_budget_changed",
+        409,
+      );
+    }
+    if (!reconcile) {
+      requireOwnerGrantTime(grant);
+      await beforePurchase();
+      for (const charge of charges)
+        await reserveOwnerBudget(
+          db,
+          grant,
+          charge.asset,
+          charge.key,
+          reservation,
+          charge.amount,
+        );
+
+      if (row && original && original.period !== owner.period) {
+        // Keep the prepared journal intact until all successor holds exist.
+        // A retry on either side of the update sees a complete bound period.
+        const window = ownerWindowCondition(grant);
+        const hash = requestHash(owner.period);
+        await configureBudget(db, attempt, String(pinGrant.maximumAdds));
+        requireOwnerGrantTime(grant);
+        await reserveBudget(db, id, hash, [attempt], "1", window);
+        const rebound = await db
+          .prepare(
+            `UPDATE funded_pins SET request_hash=?
+           WHERE operation_id=? AND request_hash=? AND state='prepared'
+           AND provider_receipt_json IS NULL AND result_json IS NULL
+           AND NOT EXISTS(SELECT 1 FROM pin_credentials WHERE operation_id=?)
+           AND ${window.clause} RETURNING operation_id`,
+          )
+          .bind(hash, id, row.request_hash, id, ...window.binds)
+          .first();
+        insist(rebound, "video_pin_period_changed", 409);
+      }
+      // No add can be claimed before this finishes. Retain zero settlements
+      // so a restart during cleanup can resume without losing request identity.
+      for (const r of saved)
+        if (r.period !== owner.period && r.status === "reserved")
+          await settleBudget(db, r.reservation_id, [r], "0");
+    }
+    const result = await pinFor(role)(
+      id,
+      pinGrant,
+      expected,
+      bytes,
+      reconcile ? "reconcile" : "execute",
+      async () => {
+        await beforePurchase();
+        // Existing reservations can replay after expiry. A new add cannot.
+        const window = ownerWindowCondition(grant);
+        const current = await db
+          .prepare(`SELECT 1 WHERE ${window.clause}`)
+          .bind(...window.binds)
+          .first();
+        insist(current, window.code, 409);
+        requireOwnerGrantTime(grant);
+      },
+    );
+    if (result.state !== "confirmed")
+      return Response.json(result, { status: 202 });
+    for (const charge of charges)
+      await settleBudget(
+        db,
+        charge.key,
+        [{ scope: owner.scope, period: pinGrant.period, asset: charge.asset }],
+        charge.amount,
+      );
+    return Response.json({ retained: expected });
+  }
+  return (...args: Parameters<typeof run>) => {
+    const work = tail.then(() => run(...args));
+    tail = work.then(
+      () => {},
+      () => {},
+    );
+    return work;
+  };
+}

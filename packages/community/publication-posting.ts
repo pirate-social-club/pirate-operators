@@ -2,6 +2,7 @@ import {
   BaseError,
   ContractFunctionRevertedError,
   TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   keccak256,
   parseTransaction,
   recoverTransactionAddress,
@@ -9,6 +10,7 @@ import {
   type Hex,
   type TransactionSerializedLegacy,
 } from "viem";
+import { publisherNonce } from "./publisher-nonce.ts";
 import { catalogOwner } from "./owner-policy.ts";
 import type { PrivateKeyAccount } from "viem/accounts";
 import {
@@ -31,6 +33,8 @@ import {
 import { syncPublicPosts, indexedPublicPosts } from "./post-index.ts";
 import { configureBudget, reserveBudget, settleBudget, type ReservationCondition } from "./budgets.ts";
 import {
+  ownerBudgetKey,
+  requireOwnerGrantTime,
   reserveOwnerBudget,
   settleOwnerBudget,
   type OwnerBudgetGrant,
@@ -51,6 +55,9 @@ export interface PostingBounds {
   expiresAt: number;
 }
 export interface PostingPorts {
+  /** Only the video queue selects this. Song requests cannot select a kind. */
+  videoRevision?: 1 | 2;
+  hideSource?: { configurationRevision: number; manifest: { uri: string; sha256: string } };
   db: D1Database;
   client: PublicClient;
   publisher: PrivateKeyAccount;
@@ -67,10 +74,11 @@ export interface PostingPorts {
   ownerReservationCondition?(operation:ExternalOperation,requested:string):Promise<ReservationCondition>;
   beforeBroadcast?(operation:ExternalOperation):Promise<void>;
 }
-function intent(operation: ExternalOperation): FirstPublication {
+function intent(operation: ExternalOperation, ports: PostingPorts): FirstPublication {
   const request = object(JSON.parse(operation.request_json)),
     publication = object(request.publication);
   return {
+    ...(ports.videoRevision ? { videoRevision: ports.videoRevision } : {}),
     communityId: bytes32(publication.communityId),
     postId: bytes32(publication.postId),
     authorId: bytes32(publication.authorId),
@@ -81,6 +89,7 @@ function intent(operation: ExternalOperation): FirstPublication {
 }
 async function authorize(ports: PostingPorts) {
   const fresh = await ports.currentConfiguration();
+  if (ports.videoRevision && ports.ownerGrant) requireOwnerGrantTime(ports.ownerGrant);
   insist(
     canonical(fresh) === canonical(ports.config) &&
       ports.publisher.address.toLowerCase() === fresh.publisher,
@@ -93,12 +102,40 @@ async function authorize(ports: PostingPorts) {
     409,
   );
 }
+// Only Web2 owner Songs share a publisher with video. Historical and
+// registration-backed Songs keep their original preparation and replay rules.
+function sharesPublisher(ports: PostingPorts) {
+  return (
+    !!ports.videoRevision ||
+    (!!ports.ownerGrant && ports.config.schema === "pirate.community-config/4")
+  );
+}
+
+async function nonceOwner(ports: PostingPorts, nonce: number, claim?: Hex) {
+  const guard = publisherNonce(
+    ports.db.withSession("first-primary"),
+    ports.config.publisher,
+    nonce,
+  );
+  if (claim) await guard.claim(claim, "observe").run();
+  return guard.owner();
+}
+
+function publisherCounts(ports: PostingPorts) {
+  const address = ports.config.publisher;
+  return Promise.all([
+    ports.client.getTransactionCount({ address, blockTag: "latest" }),
+    ports.client.getTransactionCount({ address, blockTag: "pending" }),
+  ]);
+}
+
 export async function preparePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
+  beforeSign?: (maximumFee: string) => Promise<void>,
 ): Promise<PreparedOperation> {
   await authorize(ports);
-  const publication = intent(operation),
+  const publication = intent(operation, ports),
     head = await verifiedPostsHead(ports.client, ports.profile, ports.config);
   // A pre-existing exact stable post is observed, never purchased again.
   let exists = false;
@@ -110,18 +147,31 @@ export async function preparePosting(
       args: [publication.communityId, publication.postId],
       blockNumber: head,
     });
-    exists = true;
+    exists = ports.videoRevision !== 2;
+    if (ports.videoRevision === 2) {
+      const source = ports.hideSource;
+      insist(
+        source &&
+          row.configurationRevision === BigInt(source.configurationRevision) &&
+          row.manifestURI === source.manifest.uri &&
+          row.manifestSha256 === source.manifest.sha256,
+        "video_hide_source_changed",
+        409,
+      );
+    }
     insist(
+      row.kind === (ports.videoRevision ? 1 : 0) &&
       row.revision === 1n &&
         row.authorId === publication.authorId &&
-        row.configurationRevision ===
+        (ports.videoRevision === 2 || (row.configurationRevision ===
           BigInt(publication.configurationRevision) &&
         row.manifestSha256 === publication.manifestSha256 &&
-        row.manifestURI === publication.manifestURI,
+        row.manifestURI === publication.manifestURI)),
       "existing_post_conflict",
       409,
     );
   } catch (error) {
+    if (ports.videoRevision === 2) throw error;
     const cause =
       error instanceof BaseError
         ? error.walk((e) => e instanceof ContractFunctionRevertedError)
@@ -135,6 +185,9 @@ export async function preparePosting(
       throw error;
   }
   if (exists) {
+    // Video jobs persist their signed bytes before dispatch. An existing
+    // revision without that journal is never authority to buy another.
+    insist(!ports.videoRevision, "existing_post_conflict", 409);
     const scan = await syncPublicPosts(
       ports.db,
       ports.client,
@@ -159,13 +212,15 @@ export async function preparePosting(
     };
   }
   const address = ports.publisher.address,
-    [nonce, pending, gasPrice, balance] = await Promise.all([
-      ports.client.getTransactionCount({ address, blockTag: "latest" }),
-      ports.client.getTransactionCount({ address, blockTag: "pending" }),
+    [[nonce, pending], gasPrice, balance] = await Promise.all([
+      publisherCounts(ports),
       ports.client.getGasPrice(),
       ports.client.getBalance({ address }),
     ]);
   insist(nonce === pending, "publication_operator_not_quiescent", 409);
+  // Avoid journaling a loser while an accepted send is invisible to RPC.
+  if (sharesPublisher(ports))
+    insist(!(await nonceOwner(ports, nonce)), "publication_nonce_conflict", 409);
   const data = publicationData(publication),
     estimate = await ports.client.estimateGas({
       account: address,
@@ -185,6 +240,7 @@ export async function preparePosting(
     "publication_fee_exceeds_cap",
     409,
   );
+  await beforeSign?.(maximumFee.toString());
   const raw = await ports.publisher.signTransaction({
     type: "legacy",
     chainId: 6343,
@@ -201,7 +257,10 @@ export async function preparePosting(
       signedTransaction: raw,
       transactionHash: keccak256(raw),
     },
-    payload: { maximumFee: maximumFee.toString() },
+    payload: {
+      maximumFee: maximumFee.toString(),
+      ...(sharesPublisher(ports) ? { nonceGuard: true } : {}),
+    },
   };
 }
 async function signed(operation: ExternalOperation, ports: PostingPorts) {
@@ -213,7 +272,7 @@ async function signed(operation: ExternalOperation, ports: PostingPorts) {
   );
   const raw = prepared.replay.signedTransaction as TransactionSerializedLegacy,
     tx = parseTransaction(raw),
-    publication = intent(operation);
+    publication = intent(operation, ports);
   insist(
     tx.type === "legacy" &&
       tx.gas !== undefined &&
@@ -239,6 +298,25 @@ async function signed(operation: ExternalOperation, ports: PostingPorts) {
     maximumFee: String(prepared.payload.maximumFee),
   };
 }
+// Revert recovery can observe the original claim, never acquire or release it.
+export async function signedVideoPosting(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  insist(
+    ports.videoRevision && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  const tx = await signed(operation, ports);
+  insist(
+    (await nonceOwner(ports, tx.nonce)) === tx.hash,
+    "publication_nonce_conflict",
+    409,
+  );
+  return tx;
+}
+
 const budgetKeys = (ports: PostingPorts, asset: string) => [
   {
     scope: `publication:${ports.config.communityId}`,
@@ -246,6 +324,116 @@ const budgetKeys = (ports: PostingPorts, asset: string) => [
     asset,
   },
 ];
+// A hide may be mined or retried after the owner renews. Its signed bytes
+// and fee hold still belong to the first window. Never guess between holds.
+async function videoFee(operation: ExternalOperation, ports: PostingPorts) {
+  insist(
+    ports.videoRevision && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  const key = ownerBudgetKey(ports.ownerGrant, "post_fee_wei");
+  const { results } = await ports.db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT scope,period,request_hash,amount,status FROM spending_reservations
+       WHERE reservation_id=? AND asset='post_fee_wei' LIMIT 2`,
+    )
+    .bind(operation.operation_id + ":fee")
+    .all<{
+      scope: string;
+      period: string;
+      request_hash: string;
+      amount: string;
+      status: string;
+    }>();
+  const row = results[0];
+  if (!row) return;
+  const [start, end] = row.period.split("-").map(Number);
+  insist(
+    results.length === 1 &&
+      row.scope === key.scope &&
+      (row.period === key.period ||
+        (start !== undefined &&
+          end !== undefined &&
+          Number.isSafeInteger(start) &&
+          start > 0 &&
+          start < end &&
+          end <= ports.ownerGrant.validFrom &&
+          row.period === `${start}-${end}`)) &&
+      row.request_hash === operation.request_hash &&
+      row.amount === preparedOperation(operation).payload.maximumFee,
+    "video_fee_reservation_conflict",
+    409,
+  );
+  return { key: { ...key, period: row.period }, status: row.status };
+}
+
+export async function settleVideoFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  actual: string,
+) {
+  const held = await videoFee(operation, ports);
+  insist(held, "reservation_missing", 409);
+  await settleBudget(
+    ports.db,
+    operation.operation_id + ":fee",
+    [held.key],
+    actual,
+  );
+}
+
+async function reserveVideoFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  maximumFee: string,
+) {
+  const held = await videoFee(operation, ports);
+  if (held) {
+    insist(held.status === "reserved", "video_fee_already_settled", 409);
+    return;
+  }
+  const id = operation.operation_id + ":fee";
+  // An older worker may still be reserving in the preceding window. The
+  // predicate and the owner admission check commit with the new reservation.
+  const grant = ports.ownerGrant!;
+  const key = ownerBudgetKey(grant, "post_fee_wei");
+  await reserveOwnerBudget(
+    ports.db,
+    grant,
+    "post_fee_wei",
+    id,
+    operation.request_hash,
+    maximumFee,
+    undefined,
+    async () => {
+      const extra = await ports.ownerReservationCondition?.(
+        operation,
+        maximumFee,
+      );
+      const distinct = `NOT EXISTS(SELECT 1 FROM spending_reservations
+        WHERE reservation_id=? AND asset='post_fee_wei' AND (scope<>? OR period<>?))`;
+      const live =
+        ports.videoRevision === 2
+          ? distinct +
+            " AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)"
+          : distinct;
+      return {
+        clause: extra ? `(${extra.clause}) AND ${live}` : live,
+        binds: [
+          ...(extra?.binds ?? []),
+          id,
+          key.scope,
+          key.period,
+          ...(ports.videoRevision === 2 ? [retiredHideId(operation)] : []),
+        ],
+        code: extra?.code ?? "video_fee_reservation_conflict",
+      };
+    },
+  );
+}
+
 async function observed(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -261,7 +449,7 @@ async function observed(
       ports.config,
       hash,
       ports.config.publisher,
-      intent(operation),
+      intent(operation, ports),
     );
   if (!value) return null;
   if (prepared.replay.kind === "same_signed_transaction") {
@@ -277,7 +465,9 @@ async function observed(
       "publication_actual_fee_exceeds_cap",
       503,
     );
-    if (ports.ownerGrant)
+    if (ports.videoRevision)
+      await settleVideoFee(operation, ports, cost.toString());
+    else if (ports.ownerGrant)
       // Needs only the reservation, so it also settles after the window ends.
       await settleOwnerBudget(
         ports.db,
@@ -326,6 +516,128 @@ async function feeReserved(operation: ExternalOperation, ports: PostingPorts) {
       .first(),
   );
 }
+
+async function settleUnsentFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  if (ports.videoRevision) {
+    const held = await videoFee(operation, ports);
+    if (held) await settleBudget(ports.db, operation.operation_id + ":fee", [held.key], "0");
+    return;
+  }
+  if (ports.ownerGrant && (await feeReserved(operation, ports)))
+    await settleOwnerBudget(
+      ports.db,
+      ports.ownerGrant,
+      "post_fee_wei",
+      operation.operation_id + ":fee",
+      "0",
+    );
+}
+
+async function requireUnseenHash(ports: PostingPorts, hash: Hex) {
+  // A competing claim proves a lost send only in the absence of
+  // contradictory inclusion evidence for the original signed hash.
+  try {
+    await ports.client.getTransactionReceipt({ hash: hash });
+    throw new CommunityError("publication_nonce_conflict", 409);
+  } catch (error) {
+    if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
+  }
+  // A receipt can be absent while the original transaction is pending.
+  // Any sighting contradicts the local claim, even on a mixed-version host.
+  try {
+    await ports.client.getTransaction({ hash: hash });
+    throw new CommunityError("publication_nonce_conflict", 409);
+  } catch (error) {
+    if (!(error instanceof TransactionNotFoundError)) throw error;
+  }
+}
+
+// Retry only a hide known to have lost the send race. Counts and absence
+// alone cannot establish this. For a claimed attempt, the permanent owner
+// must be a different hash. A null marker means the media CAS never won.
+export async function unsentHideNonce(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  retryAt: number | null | undefined,
+) {
+  insist(
+    ports.videoRevision === 2 &&
+      ports.ownerGrant &&
+      preparedOperation(operation).payload.nonceGuard === true,
+    "video_hide_unproven",
+    503,
+  );
+  const tx = await signed(operation, ports);
+  const winner = await nonceOwner(ports, tx.nonce);
+  insist(
+    winner !== tx.hash &&
+      (retryAt === null || (winner && Number.isSafeInteger(retryAt))),
+    "video_hide_unproven",
+    503,
+  );
+  const [latest, pending] = await publisherCounts(ports);
+  insist(
+    latest === pending && latest > tx.nonce,
+    "video_transaction_pending",
+    503,
+  );
+  await requireUnseenHash(ports, tx.hash);
+  return tx.nonce;
+}
+
+const retiredHideId = (operation: ExternalOperation) =>
+  "retired-video-hide:" + bytes32(operation.operation_id);
+
+// Only after the media CAS archives the unsent operation. Fence a worker
+// paused inside fee admission before reading and zero-settling its hold.
+// On restart both writes can be repeated without releasing a nonce guard.
+export async function retireUnsentHideFee(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+) {
+  insist(
+    ports.videoRevision === 2 && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  await ports.db
+    .withSession("first-primary")
+    .prepare(
+      "INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING",
+    )
+    .bind(retiredHideId(operation))
+    .run();
+  await settleUnsentFee(operation, ports);
+}
+
+// Called only after withdrawal has fenced the media revision. An explicit
+// null means the send CAS never won. Otherwise only a different permanent
+// holder can prove a newly guarded create lost, even if its worker crashed
+// before settling the fee. Older signed journals remain ambiguous.
+export async function closeUnsentVideoCreate(
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  retryAt: number | null | undefined,
+) {
+  insist(
+    ports.videoRevision === 1 && ports.ownerGrant,
+    "video_publisher_unavailable",
+    503,
+  );
+  if (retryAt !== null) {
+    if (preparedOperation(operation).payload.nonceGuard !== true) return false;
+    const tx = await signed(operation, ports);
+    const winner = await nonceOwner(ports, tx.nonce);
+    if (!winner || winner === tx.hash) return false;
+    await requireUnseenHash(ports, tx.hash);
+  }
+  await settleUnsentFee(operation, ports);
+  return true;
+}
+
 export async function executePosting(
   operation: ExternalOperation,
   ports: PostingPorts,
@@ -337,13 +649,19 @@ export async function executePosting(
     return result;
   }
   const tx = await signed(operation, ports);
+  const guarded = sharesPublisher(ports);
+  if (guarded) {
+    const owner = await nonceOwner(ports, tx.nonce);
+    insist(!owner || owner === tx.hash, "publication_nonce_conflict", 409);
+  }
   if (ports.ownerGrant) {
     // A replayed reservation returns before any grant check, so an operation
     // that may have broadcast keeps its reconciliation path. A refusal means
     // no reservation exists for this operation, and none is ever made before
     // broadcast: the transaction was never sent, so the job holds.
     try {
-      await reserveOwnerBudget(
+      if (ports.videoRevision) await reserveVideoFee(operation, ports, tx.maximumFee);
+      else await reserveOwnerBudget(
         ports.db,
         ports.ownerGrant,
         "post_fee_wei",
@@ -390,12 +708,32 @@ export async function executePosting(
   }
   const already = await observed(operation, ports);
   if (already) return already;
+  if (guarded) {
+    const [latest, pending] = await publisherCounts(ports);
+    insist(
+      latest === tx.nonce && pending === tx.nonce,
+      "publication_operator_not_quiescent",
+      409,
+    );
+  }
   await authorize(ports);
   if (catalogOwner(ports.config.policies.admission)) {
     insist(ports.catalogBeforeBroadcast,"catalog_pending",503);
     await ports.catalogBeforeBroadcast();
   }
   await ports.beforeBroadcast?.(operation);
+  if (guarded) {
+    const winner = await nonceOwner(ports, tx.nonce, tx.hash);
+    insist(winner, "publication_nonce_unavailable", 503);
+    if (winner !== tx.hash) {
+      // A different permanent winner proves a newly guarded operation
+      // never sent. Neither RPC absence nor a failed write proves this.
+      if (prepared.payload.nonceGuard === true)
+        await settleUnsentFee(operation, ports);
+      throw new CommunityError("publication_nonce_conflict", 409);
+    }
+  }
+  if (ports.videoRevision && ports.ownerGrant) requireOwnerGrantTime(ports.ownerGrant);
   try {
     const hash = await ports.client.sendRawTransaction({
       serializedTransaction: tx.raw,
@@ -424,17 +762,16 @@ export async function reconcilePosting(
   } catch (error) {
     if (!(error instanceof TransactionNotFoundError)) throw error;
   }
-  const [latest, pending] = await Promise.all([
-    ports.client.getTransactionCount({
-      address: ports.config.publisher,
-      blockTag: "latest",
-    }),
-    ports.client.getTransactionCount({
-      address: ports.config.publisher,
-      blockTag: "pending",
-    }),
-  ]);
-  if (latest > tx.nonce || pending > tx.nonce) return { kind: "unknown" };
+  const [latest, pending] = await publisherCounts(ports);
+  if (sharesPublisher(ports)) {
+    if (latest !== tx.nonce || pending !== tx.nonce) return { kind: "unknown" };
+    // Guarded videos claim only at dispatch. A sweep after a lost media
+    // write reply must not create a claim for an attempt that never sent.
+    // Older video journals may have sent without first claiming the nonce.
+    const claim = ports.videoRevision && prepared.payload.nonceGuard !== true;
+    const owner = await nonceOwner(ports, tx.nonce, claim ? tx.hash : undefined);
+    if (owner && owner !== tx.hash) return { kind: "unknown" };
+  } else if (latest > tx.nonce || pending > tx.nonce) return { kind: "unknown" };
   return {
     kind: "absent",
     proof: canonical({

@@ -7,7 +7,14 @@ import { danceCaptureV2Fixture } from "../../../test/fixtures/dance-capture-v2.t
 export function privateV2SettledReview(options: {
   verdict: "pass" | "not_passed";
   showPubliclyIfPassed: boolean;
-  releaseState: "private_kept" | "released" | "not_permitted" | "not_applicable";
+  releaseState:
+    | "pending"
+    | "private_kept"
+    | "released"
+    | "not_permitted"
+    | "not_applicable"
+    | "failed";
+  reason?: string;
   releasedMediaId?: string | null;
 }) {
   const f = danceCaptureV2Fixture();
@@ -157,7 +164,7 @@ export function privateV2SettledReview(options: {
       closed: true,
       releaseState: options.releaseState,
       releasedMediaId: options.releasedMediaId ?? null,
-      reason: null,
+      reason: options.reason ?? null,
     },
   };
   return { review, scope: captureTarget(capture), capture };

@@ -1,9 +1,44 @@
+import { removeVideo } from "./community-video-publication.ts";
 import type { CommunityMedia } from "./community-media.ts";
-import type { MediaRecord } from "../packages/community-media/contracts.ts";
+import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
+import {
+  VIDEO_CONSENT,
+  type MediaRecord,
+} from "../packages/community-media/contracts.ts";
 import {
   MAX_ATTEMPTS,
+  MediaError,
+  PUBLIC_RETENTION_MS,
   terminal,
 } from "../packages/community-media/validation.ts";
+
+// Existing playback cache entries live outside the media prefix. Match
+// publicIpfsCache's validated v1 key exactly. The cache is disposable even
+// when multiple posts share a CID. Each still owns its rendition and pin.
+function legacyVideoKey(record: MediaRecord) {
+  const intent = record.videoPost!.video;
+  return publicIpfsCacheKey(intent.uri, intent.sha256);
+}
+
+async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
+  let cursor: string | undefined;
+  do {
+    const page = await service.ports.bucket.list({
+      prefix: service.prefix(record.id),
+      cursor,
+    });
+    if (page.objects.length)
+      await service.ports.bucket.delete(page.objects.map((o) => o.key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  if (record.videoPost) {
+    const { manifest } = record.videoPost;
+    await service.ports.bucket.delete([
+      legacyVideoKey(record),
+      publicIpfsCacheKey(manifest.uri, manifest.sha256),
+    ]);
+  }
+}
 
 export async function eraseCommunityMedia(
   service: CommunityMedia,
@@ -21,16 +56,15 @@ export async function eraseCommunityMedia(
     record = await service.ports.repository.save(record, {
       erasePending: true,
     });
-    let cursor: string | undefined;
-    do {
-      const page = await service.ports.bucket.list({
-        prefix: service.prefix(record.id),
-        cursor,
-      });
-      if (page.objects.length)
-        await service.ports.bucket.delete(page.objects.map((o) => o.key));
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor);
+    // A storage failure must not postpone hiding the post, or vice versa.
+    // Both operations must settle before this revision can release capacity.
+    const [local, publication] = await Promise.allSettled([
+      eraseLocalMedia(service, record),
+      removeVideo(service, record),
+    ]);
+    if (local.status === "rejected" || publication.status === "rejected")
+      return;
+    record = publication.value;
     if (record.erasePending || record.sourceKey || record.renditionKey)
       await service.ports.repository.save(record, {
         erasePending: false,
@@ -42,12 +76,32 @@ export async function eraseCommunityMedia(
   }
 }
 
+// A concurrent writer owns the newer revision. Leave it for the next sweep.
+async function saveRecovery(
+  service: CommunityMedia,
+  record: MediaRecord,
+  changes: Partial<MediaRecord>,
+) {
+  try {
+    return await service.ports.repository.save(record, changes);
+  } catch (error) {
+    if (
+      error instanceof MediaError &&
+      error.status === 409 &&
+      error.code === "media_state_changed"
+    )
+      return null;
+    throw error;
+  }
+}
+
 export async function recoverCommunityMedia(
   service: CommunityMedia,
   after = "",
 ) {
   const records = await service.ports.repository.records(100, after);
   const wakes: string[] = [];
+  const disposable = new Set<string>();
   for (let record of records) {
     if (
       !terminal(record) &&
@@ -55,20 +109,40 @@ export async function recoverCommunityMedia(
         (["uploading", "receiving"].includes(record.state) &&
           service.ports.now() >= record.uploadExpiresAt))
     ) {
-      record = await service.ports.repository.save(record, {
+      const saved = await saveRecovery(service, record, {
         state: "expired",
         erasePending: true,
       });
+      if (!saved) continue;
+      record = saved;
     }
     if (terminal(record)) {
       await service.erase(record);
       continue;
     }
     if (
+      record.state === "ready" &&
+      record.purpose === "public-feed" &&
+      record.publicationConsent === VIDEO_CONSENT &&
+      record.videoPost?.transactionHash
+    ) {
+      // The publication and its immutable rendition facts outlive local
+      // storage. Keep routine dependencies and never change their revisions.
+      disposable.add(legacyVideoKey(record));
+      if (
+        record.danceIntent !== "new_choreography" &&
+        !record.videoPost.routinePending &&
+        record.readyAt !== undefined &&
+        service.ports.now() - record.readyAt >= PUBLIC_RETENTION_MS &&
+        record.renditionKey?.startsWith(service.prefix(record.id))
+      )
+        disposable.add(record.renditionKey);
+    }
+    if (
       ["receiving", "processing"].includes(record.state) &&
       (record.leaseUntil ?? 0) <= service.ports.now()
     ) {
-      record = await service.ports.repository.save(record, {
+      const saved = await saveRecovery(service, record, {
         state:
           record.state === "receiving"
             ? "uploading"
@@ -79,9 +153,19 @@ export async function recoverCommunityMedia(
         leaseUntil: undefined,
         error: "media_worker_interrupted",
       });
+      if (!saved) continue;
+      record = saved;
     }
-    if (record.state === "queued") wakes.push(record.id);
+    if (
+      record.state === "queued" ||
+      record.state === "publishing" ||
+      (record.state === "ready" && record.videoPost?.routinePending)
+    )
+      wakes.push(record.id);
   }
+  // At most two keys per row. A failed trim remains eligible next sweep.
+  if (disposable.size)
+    await service.ports.bucket.delete([...disposable]).catch(() => {});
   // Retention is independent of the transport. Queued rows are already the
   // durable wake intent, so failure leaves them eligible on the next sweep.
   for (const id of wakes) {

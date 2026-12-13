@@ -3,7 +3,7 @@
 // No centralized session, persona, API, review journal or routing runtime.
 import type { JSX } from "@solidjs/web";
 import { Show } from "solid-js";
-import { ActionFooterShell, Button, MobilePageHeader } from "./reference-ui.ts";
+import { ActionFooterShell, Button, MobilePageHeader } from "../design-system.ts";
 
 export function DanceRecordingReviewSurface(props: {
   preview: JSX.Element;

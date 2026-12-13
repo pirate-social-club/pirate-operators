@@ -9,6 +9,7 @@ import {
   Type,
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
+import { CommunityProfileEditor } from "./editor.tsx";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -21,6 +22,7 @@ export function CommunityAccountSettings(
   const [pending, setPending] = createSignal(false),
     [error, setError] = createSignal("");
   const [pendingAction, setPendingAction] = createSignal("");
+  const [editing, setEditing] = createSignal(false);
   let generation = 0,
     active = true;
   createEffect(
@@ -30,6 +32,7 @@ export function CommunityAccountSettings(
       setPending(false);
       setPendingAction("");
       setError("");
+      setEditing(false);
     },
   );
   onCleanup(() => {
@@ -202,6 +205,28 @@ export function CommunityAccountSettings(
                     class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                   />
                 </button>
+                <Show when={value().capabilities.metadata}>
+                  <button
+                    type="button"
+                    class={settingsRowClass}
+                    aria-expanded={editing() ? "true" : "false"}
+                    onClick={() => setEditing((open) => !open)}
+                  >
+                    <span>Edit profile</span>
+                    <IconCaretRight
+                      aria-hidden="true"
+                      class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
+                    />
+                  </button>
+                  <Show when={editing()}>
+                    <CommunityProfileEditor
+                      integration={props.integration}
+                      owner={value()}
+                      onClose={() => setEditing(false)}
+                      onSaved={props.onProfileSaved}
+                    />
+                  </Show>
+                </Show>
                 <button
                   type="button"
                   class={settingsRowClass}

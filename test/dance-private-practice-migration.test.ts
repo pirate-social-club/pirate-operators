@@ -2,6 +2,12 @@
 // production capture/source3 stores and guards. Offline configuration/proof
 // fixtures are explicit; this does not qualify Directory, account or media access.
 import test from "node:test";
+import { createPublicClient, custom } from "viem";
+import {
+  MEDIA_VERSION,
+  VIDEO_CONSENT,
+  type MediaRecord,
+} from "../packages/community-media/contracts.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readdir } from "node:fs/promises";
@@ -822,3 +828,106 @@ test(
     }
   },
 );
+
+test("public video removal checks the current controller before any Dance selection", async (t) => {
+  const f = await privatePracticeFixture();
+  t.after(() => f.dispose());
+  await f.apply(23);
+  await f.seedVerifiedConfiguration();
+  const { db, config } = f;
+  const controller = { accountId: "controller" };
+  const member = { accountId: "member" };
+  const author = { accountId: "author" };
+  for (const [i, actor] of [controller, member, author].entries()) {
+    await db.batch([
+      db
+        .prepare("INSERT INTO community_accounts VALUES(?,?,10)")
+        .bind(actor.accountId, hashText(actor.accountId)),
+      db
+        .prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,10)")
+        .bind(
+          "binding-" + i,
+          actor.accountId,
+          i === 0 ? config.controller : "0x" + String(i).repeat(40),
+        ),
+    ]);
+  }
+  let current = config;
+  const runtime = createPrivatePracticeDance({
+    db,
+    config,
+    policy: f.policy,
+    currentConfiguration: async () => current,
+    bucket: {} as R2Bucket,
+    renderer: {
+      fetch: async () => {
+        throw Error("unexpected_render");
+      },
+    },
+    enqueue: async () => {
+      throw Error("unexpected_job");
+    },
+    reads: {
+      client: createPublicClient({
+        transport: custom({
+          request: async () => {
+            throw Error("unexpected_rpc");
+          },
+        }),
+      }),
+      profile: {
+        address: config.postsContract,
+        runtimeCodeHash: hashText("offline"),
+        deploymentBlock: 1n,
+      },
+    },
+  });
+  const record: MediaRecord = {
+    id: crypto.randomUUID(),
+    communityId: config.communityId,
+    accountId: author.accountId,
+    requestId: "ordinary_video",
+    version: MEDIA_VERSION,
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: VIDEO_CONSENT,
+    state: "ready",
+    songKey: hashText("song"),
+    audioSha256: "a".repeat(64),
+    recordingSha256: "b".repeat(64),
+    songRevision: 1,
+    revision: 1,
+    mediaPolicyVersion: "1",
+    durationSamples: 240000,
+    startSample: 0,
+    sourceBytes: 1,
+    attempts: 1,
+    createdAt: 1,
+    uploadExpiresAt: 2,
+    expiresAt: Date.now() + 60000,
+  };
+  const canReview = runtime.media.ports.reviewAuthority;
+  assert.equal(await canReview(member, record), false);
+  assert.equal(await canReview(author, record), false);
+  assert.equal(
+    await canReview(controller, { ...record, purpose: "private-review" }),
+    false,
+  );
+  assert.equal(
+    await canReview(controller, { ...record, communityId: hashText("other") }),
+    false,
+  );
+  assert.equal(await canReview(controller, record), true);
+  assert.equal(
+    await db.prepare("SELECT count(*) n FROM dance_host_context").first("n"),
+    0,
+  );
+  current = {
+    ...config,
+    controller: "0x1111111111111111111111111111111111111111",
+  };
+  assert.equal(await canReview(controller, record), false);
+  current = config;
+  await f.seedLaterConfiguration();
+  assert.equal(await canReview(controller, record), false);
+});

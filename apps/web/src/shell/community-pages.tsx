@@ -42,6 +42,8 @@ export interface CommunityPagesProps {
   hash: string;
   name: string;
   description?: string;
+  avatarSrc?: string;
+  bannerSrc?: string;
   communityId: string;
   feed: CommunityFeed | null;
   session: CommunitySessionView | null;
@@ -96,6 +98,8 @@ export function CommunityPages(props: CommunityPagesProps) {
   const community = () => ({
     id: props.communityId,
     name: props.name,
+    avatarSrc: props.avatarSrc,
+    bannerSrc: props.bannerSrc,
     description: props.description?.trim() || undefined,
     posts: posts(),
   });

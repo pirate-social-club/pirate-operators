@@ -1,8 +1,9 @@
 import { captureNativeBusiness } from "../community/native-business-binding.ts";
-import type {
-  MediaQuota,
-  MediaRecord,
-  MediaReviewWitness,
+import {
+  VIDEO_CONSENT,
+  type MediaQuota,
+  type MediaRecord,
+  type MediaReviewWitness,
 } from "./contracts.ts";
 import { requireMedia } from "./validation.ts";
 
@@ -11,6 +12,61 @@ export interface MediaReservationFence {
   sql: string;
   values: (string | number | null)[];
 }
+const defaultQuota = {
+  perAccount: 5,
+  perCommunity: 100,
+  bytesPerCommunity: 1024 * 1024 * 1024,
+};
+const active =
+  "(state NOT IN ('withdrawn','revoked','expired') OR json_extract(body,'$.erasePending')=1)";
+const publication = `purpose='public-feed' AND json_extract(body,'$.publicationConsent') IS '${VIDEO_CONSENT}'`;
+const confirmed = `${publication} AND state IN ('ready','withdrawn','revoked','expired')
+  AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL`;
+
+/** Uploads and Dance releases reserve publication capacity before any worker
+ * can publish. They also occupy temporary capacity until confirmation. Both
+ * limits use reserved source bytes and hold pending erasures in their pool. */
+export function mediaCapacity(
+  record: MediaRecord,
+  quota: MediaQuota = defaultQuota,
+) {
+  const { perAccount, perCommunity, bytesPerCommunity } = quota;
+  for (const value of [perAccount, perCommunity, bytesPerCommunity])
+    requireMedia(
+      Number.isSafeInteger(value) && value > 0,
+      "media_quota_unconfigured",
+      503,
+    );
+
+  const pools = [`NOT (${confirmed})`];
+  if (
+    record.purpose === "public-feed" &&
+    record.publicationConsent === VIDEO_CONSENT
+  )
+    pools.push(publication);
+
+  return {
+    sql: pools
+      .map(
+        (pool) => `EXISTS (
+      SELECT count(*) FROM community_media
+      WHERE community_id=? AND ${active} AND (${pool})
+      HAVING count(*) < ? AND count(CASE WHEN account_id=? THEN 1 END) < ?
+        AND coalesce(sum(json_extract(body,'$.sourceBytes')),0) + ? <= ?
+    )`,
+      )
+      .join(" AND "),
+    values: pools.flatMap(() => [
+      record.communityId,
+      perCommunity,
+      record.accountId,
+      perAccount,
+      record.sourceBytes,
+      bytesPerCommunity,
+    ]),
+  };
+}
+
 export class MediaRepository {
   readonly db: D1Database;
   readonly communityId: string;
@@ -28,23 +84,12 @@ export class MediaRepository {
   }
   async reserve(
     record: MediaRecord,
-    quota: MediaQuota = {
-      perAccount: 5,
-      perCommunity: 100,
-      bytesPerCommunity: 1024 * 1024 * 1024,
-    },
+    quota?: MediaQuota,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
-    for (const value of Object.values(quota))
-      requireMedia(
-        Number.isSafeInteger(value) && value > 0,
-        "media_quota_unconfigured",
-        503,
-      );
+    const capacity = mediaCapacity(record, quota);
     // Capacity is reserved in the same statement as intent. Uncollected and
     // pending-erasure bytes retain capacity until the recovery sweep removes them.
-    const active =
-      "(state NOT IN ('withdrawn','revoked','expired') OR json_extract(body,'$.erasePending')=1)";
     const guard = fence ? `AND (${fence.sql})` : "";
     if (fence)
       requireMedia(
@@ -55,10 +100,7 @@ export class MediaRepository {
     const insert = this.db
       .prepare(
         `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,body)
-      SELECT ?,?,?,?,?,?,?,?,? WHERE
-      (SELECT count(*) FROM community_media WHERE community_id=? AND account_id=? AND ${active}) < ? AND
-      (SELECT count(*) FROM community_media WHERE community_id=? AND ${active}) < ? AND
-      (SELECT coalesce(sum(json_extract(body,'$.sourceBytes')),0) FROM community_media WHERE community_id=? AND ${active}) + ? <= ?
+      SELECT ?,?,?,?,?,?,?,?,? WHERE ${capacity.sql}
       ${guard} ON CONFLICT(community_id,account_id,request_id) DO NOTHING`,
       )
       .bind(
@@ -71,19 +113,17 @@ export class MediaRepository {
         record.purpose,
         record.expiresAt,
         JSON.stringify(record),
-        this.communityId,
-        record.accountId,
-        quota.perAccount,
-        this.communityId,
-        quota.perCommunity,
-        this.communityId,
-        record.sourceBytes,
-        quota.bytesPerCommunity,
+        ...capacity.values,
         ...(fence?.values ?? []),
-      )
-;
-    const native=await captureNativeBusiness(this.db,"media",record.id,record.accountId,record.requestId);
-    await this.db.batch([insert,...native]);
+      );
+    const native = await captureNativeBusiness(
+      this.db,
+      "media",
+      record.id,
+      record.accountId,
+      record.requestId,
+    );
+    await this.db.batch([insert, ...native]);
     const row = await this.db
       .prepare(
         `SELECT body FROM community_media WHERE community_id=? AND account_id=? AND request_id=? ${guard}`,
@@ -139,6 +179,29 @@ export class MediaRepository {
         "SELECT body FROM community_media WHERE community_id=? AND id>? ORDER BY id LIMIT ?",
       )
       .bind(this.communityId, after, limit)
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
+  async ownerVideos(
+    accountId: string,
+    limit: number,
+    cursor?: { readyAt: number; id: string },
+  ): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND account_id=? AND purpose='public-feed'
+           AND state NOT IN ('withdrawn','revoked','expired')
+           AND (ready_at, id) < (?, ?)
+         ORDER BY ready_at DESC, id DESC LIMIT ?`,
+      )
+      .bind(
+        this.communityId,
+        accountId,
+        cursor?.readyAt ?? Number.MAX_SAFE_INTEGER,
+        cursor?.id ?? "~",
+        limit,
+      )
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }

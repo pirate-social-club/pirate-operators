@@ -3,10 +3,31 @@ import {
   digest,
   isRetryableMediaRenderError,
   MediaError,
+  publicSongBinding,
   requireMedia,
   sha256,
 } from "../packages/community-media/validation.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+
+import {
+  publishVideo,
+  projectVideoRoutine,
+} from "./community-video-publication.ts";
+import type { MediaRecord } from "../packages/community-media/contracts.ts";
+
+async function publish(service: CommunityMedia, record: MediaRecord) {
+  try {
+    await publishVideo(service, record);
+  } catch {
+    // A durable publishing row is retried by the same scheduled sweep as
+    // queued renders. Never re-render or replace a prepared transaction.
+    const saved = await service.ports.repository.get(record.id);
+    if (saved.state === "publishing" && !saved.error)
+      await service.ports.repository
+        .save(saved, { error: "media_publication_pending" })
+        .catch(() => {});
+  }
+}
 
 export const MEDIA_LEASE_MS = 120_000;
 export async function processCommunityMedia(
@@ -14,6 +35,9 @@ export async function processCommunityMedia(
   id: string,
 ) {
   let record = await service.ports.repository.get(id);
+  if (record.state === "publishing") return publish(service, record);
+  if (record.state === "ready" && record.videoPost?.routinePending)
+    return projectVideoRoutine(service, record);
   if (record.state !== "queued") return;
   const claim = crypto.randomUUID();
   try {
@@ -37,6 +61,39 @@ export async function processCommunityMedia(
         "media_public_posting_not_permitted",
         403,
       );
+    }
+    // A queued upload can predate publication locators. Use the current
+    // verified song before this attempt reaches the renderer. The revision
+    // check protects the claim if the job was reclaimed or withdrawn.
+    if (!record.publicSong) {
+      const binding = publicSongBinding(record, song);
+      if (binding.publicSong) {
+        requireMedia(
+          service.ports.now() < record.leaseUntil!,
+          "media_processing_lease_expired",
+          409,
+        );
+        try {
+          record = await service.ports.repository.save(record, binding);
+        } catch (error) {
+          // D1 can commit and lose the reply. MediaRepository stores the
+          // exact JSON body. Only resume our own complete next revision.
+          const current = await service.ports.repository.get(id);
+          const expected = {
+            ...record,
+            ...binding,
+            revision: record.revision + 1,
+          };
+          if (JSON.stringify(current) !== JSON.stringify(expected)) throw error;
+          record = current;
+        }
+        const now = service.ports.now();
+        requireMedia(
+          now < record.leaseUntil! && now < record.expiresAt,
+          "media_processing_lease_expired",
+          409,
+        );
+      }
     }
     requireMedia(service.ports.processor, "media_processor_unavailable", 503);
     requireMedia(record.sourceKey, "media_source_missing", 422);
@@ -84,13 +141,15 @@ export async function processCommunityMedia(
       409,
     );
     const readyRecord = await service.ports.repository.save(record, {
-      state: "ready",
+      state: record.publicationConsent ? "publishing" : "ready",
       renditionKey: outputKey,
       rendition: output.facts,
       readyAt: service.ports.now(),
       claim: undefined,
       leaseUntil: undefined,
     });
+    if (readyRecord.state === "publishing")
+      return await publish(service, readyRecord);
     if (
       readyRecord.purpose === "public-feed" &&
       readyRecord.danceIntent === "new_choreography"

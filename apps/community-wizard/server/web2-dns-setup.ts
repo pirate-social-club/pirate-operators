@@ -292,7 +292,30 @@ export async function createWeb2DnsSetup(input: {
     return snapshot();
   }
 
-  return { snapshot, select, check };
+  // Remove only the Wizard selection. No DNS records are changed. A second
+  // tab may have verified the same hostname with a different challenge.
+  async function clear(hostname: unknown, challenge: unknown) {
+    insist(
+      control() === "verified" &&
+        state.selection?.hostname === hostname &&
+        state.challenge?.value === challenge,
+      "web2_revision_changed",
+      409,
+    );
+    const next: DnsJournal = {
+      schema: state.schema,
+      revision: state.revision + 1,
+      selection: null,
+      challenge: null,
+      proof: null,
+      controlObservation: null,
+      routingObservation: null,
+    };
+    await persist(next);
+    state = next;
+  }
+
+  return { snapshot, select, check, clear };
 }
 
 export type Web2DnsSetup = Awaited<ReturnType<typeof createWeb2DnsSetup>>;

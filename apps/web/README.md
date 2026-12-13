@@ -111,23 +111,58 @@ canonical origin with any leading slashes or backslashes collapsed, so a
 cookie sessions belong to the community service, which this slice does not
 change.
 
+## Components and Storybook
+
+Import kit components and their types from `src/design-system.ts`. It selects
+individual modules to keep unused assets out of initial JavaScript. Import
+app-owned compositions directly from `src/ui` so the kit adapter never imports
+its own consumers.
+
+Run `npm run storybook` for the catalog. Product stories belong under the
+feature's Screens, Flows or Parts group. Shared components and patterns come
+from the vendored kit. Use a real route component in each story and keep
+fixtures in the explicit support list in
+`scripts/storybook/check-production-imports.mjs`. The check traverses the
+fixture imports as well as the story.
+
+Run `npm run check:storybook:imports`, then `npm run build-storybook` and
+`npm run check:storybook:interactions`. The last command checks a focused
+set of browser interactions and axe reports from the built catalog. It accepts
+a custom output directory after `--`. The full catalog audit has its own
+source and browser evidence requirements.
+
+Avatar fallbacks keep their accessible image name. Their decorative initials
+are drawn with CSS so that they do not add words to profile buttons. The
+interaction check verifies the rendered initials, button names and a minimum
+4.5 to 1 contrast ratio in both themes. Keep these checks when changing the
+palette, since axe does not measure generated text directly.
+
 ## Design-system packaging
 
-The UI source is vendored from pirate-web-solid at c7cb8783. The consumer
-package adds one type-only patch for Solid rc.21's native data attributes on
-shared dialog close controls and declares the pinned rc.21 peers. The original
-patched Kobalte archive is retained. A derived archive registers dismissable
-layers when their DOM refs arrive, preserving Escape dismissal and focus return
-on rc.21. Both JSX and compiled JS exports carry the same fix. [vendor/PROVENANCE.json](vendor/PROVENANCE.json)
-records source, patch and package digests and every transformation.
-`scripts/vendor-solid-ui.sh` rebuilds the packages byte for byte.
+The shared UI source lives in `pirate-web-solid` at `c7cb8783`. Both apps
+consume the same source archive through their own `src/design-system.ts`.
+Import individual modules there to keep initial web JavaScript within the
+100,000 byte gzip limit. Keep shared component changes in the source repo
+when possible. This repo owns the packaging and compatibility fixes.
 
-This application owns its Solid runtime and compiler pins independently of the
-imported UI source. Solid, the web renderer, signals and compiler are rc.21;
-`@solidjs/vite-plugin` is next.57. The old `vite-plugin-solid` dependency name
-is an npm alias for that same implementation and version, required by the
-Storybook peer. The original lock-alignment helper is a source comparison
-diagnostic; its write mode must not replace these reviewed consumer pins.
+Both apps pin Solid, its web renderer and signals to 2.0.5, the compiler
+to 2.0.4 and `@solidjs/vite-plugin` to 3.0.1. The `vite-plugin-solid` alias
+satisfies the Storybook integration. Keep these versions and the shared
+kit peers aligned in both lockfiles. The lock alignment helper is for
+comparison only. Its write mode would replace the reviewed consumer pins.
+
+[Provenance](vendor/PROVENANCE.json) lists the source digests, patches and
+archive digests. To reproduce both packages, run
+`scripts/vendor-solid-ui.sh <pirate-web-solid checkout> c7cb8783`.
+An optional third argument supplies the original npm archive for
+`@kobalte/core@2.1.0` for offline builds. Both outputs must match the
+recorded digests before the script copies them into `vendor/`.
+
+The Kobalte transform keeps modal dialog and menu backgrounds inert, restores
+focus after a dialog trigger unmounts and prevents an invalid initial slider
+position while the thumb registers. Test changes with `npm run test:components`,
+`npm run build-storybook`, `npm run check:storybook:interactions` and the
+wallet browser suite. Recheck each fix against stock Kobalte on upgrade.
 
 ## Document versions
 

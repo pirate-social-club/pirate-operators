@@ -41,7 +41,7 @@ import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 
-/** Every song is available for member videos. The only gate before this port is
+/** Account authority is separate from the song and consent checks. This port uses
  * a signed-in community account (an account row with a MOSS 6343 binding, made
  * at sign-in). There is no join or palm gate. The dancer's opt-in and the
  * owner's Pass gate Dance release. */
@@ -91,6 +91,7 @@ export class CommunityPrivateDance {
     /** Explicit public-video port override for harnesses. The installed private-v2
      * runtime needs none: it admits every signed-in account (no join gate) with
      * no per-member grant. Other runtimes stay undecided without an override. */
+    video?: CommunityMediaPorts["video"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
     enqueue(job: PrivateMediaJob): Promise<void>;
@@ -141,6 +142,7 @@ export class CommunityPrivateDance {
         );
         return fence;
       },
+      video: input.video,
       publicPosting:
         input.publicPosting ??
         (input.privateV2
@@ -156,7 +158,7 @@ export class CommunityPrivateDance {
           mediaId,
         }),
       async reviewAuthority(actor, media) {
-        if (!media.submissionId || actor.accountId === media.accountId)
+        if ((!media.submissionId && media.purpose !== "public-feed") || actor.accountId === media.accountId)
           return false;
         if (input.privateV2) {
           return DancePrivateReviewService.reviewAuthority({
@@ -168,6 +170,7 @@ export class CommunityPrivateDance {
             now: input.now,
           });
         }
+        if (!media.submissionId) return false;
         try {
           const review = await store.review(media.submissionId);
           if (!dance || review.receipt.mediaId !== media.id || review.localDenied)
@@ -357,6 +360,7 @@ export class CommunityPrivateDance {
 export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;config:CommunityConfig;reads:PublicReadPorts;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
+  video?:CommunityMediaPorts["video"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   verdictPublisher?:DancePrivateVerdictPublisher;
@@ -374,7 +378,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
+    video:input.video,publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
     allowLocalSimulatedVerdictPublisher:input.allowLocalSimulatedVerdictPublisher,
     onRoutineReady:async media=>{
       await input.current?.();

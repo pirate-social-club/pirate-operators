@@ -1417,7 +1417,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
   const names = (await chain(COMMUNITY)).map((path) => path.split("/").at(-1)!);
   assert.deepEqual(
     names.map((name) => Number(name.slice(0, 4))),
-    Array.from({ length: 28 }, (_, index) => index + 1),
+    Array.from({ length: 29 }, (_, index) => index + 1),
   );
   const profiles = [
     { rewards: false, ownerPublishing: false, v4: false },
@@ -1440,6 +1440,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       dance: true,
     },
     { rewards: false, ownerPublishing: false, v4: false, liveSwarm: true },
+    { rewards: true, ownerPublishing: true, v4: true, liveSwarm: true, studyGraderV5: true },
   ];
   for (const selected of profiles) {
     const runtime = new Miniflare({

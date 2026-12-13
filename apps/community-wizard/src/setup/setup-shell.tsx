@@ -3,22 +3,29 @@
 // sheet "Proposed · Simple setup". Components take plain props and own no
 // server state, so Storybook and the installed Wizard render the same markup.
 import type { JSX } from "@solidjs/web";
-import { createContext, createSignal, For, onCleanup, Show, useContext, type ParentProps } from "solid-js";
-import { Button } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
+import { createContext, createEffect, createSignal, For, Show, useContext, type ParentProps } from "solid-js";
 import {
+  Button,
+  IconArrowLeft,
+  IconCheck,
+  IconCheckCircle,
+  IconCopy,
+  PirateBrandMark,
   TextField,
   TextFieldErrorMessage,
   TextFieldInput,
   TextFieldLabel,
-} from "@/components/forms/text-field/text-field";
-import { IconArrowLeft, IconCheck, IconCheckCircle, IconCopy } from "@/components/media/icons";
-import { PirateBrandMark } from "@/patterns/identity/pirate-brand-mark/pirate-brand-mark";
-import { cn } from "@/lib/cn";
+  Type,
+  cn,
+} from "../design-system.ts";
 
 export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
 
-const LABELS: Record<SetupStep, string> = {
+export type RailStep = SetupStep | "usernames" | "telegram";
+
+const LABELS: Record<RailStep, string> = {
+  usernames: "Usernames",
+  telegram: "Telegram",
   name: "Name",
   addresses: "Addresses",
   storage: "Storage",
@@ -26,23 +33,21 @@ const LABELS: Record<SetupStep, string> = {
   approve: "Approve",
 };
 
-/** The proposed steps (Paper). */
+/** The steps supported by the installed Web2 controller. */
 const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
-/** Lets the installed Wizard reopen a finished step from the step list.
- * Stories provide nothing, so the list stays plain text there. */
+/** Only finished steps allowed by the current journey can be reopened. */
 export const SetupNav = createContext<{
   open?: (step: SetupStep) => void;
   canOpen?: (step: SetupStep) => boolean;
-  /** The steps this Wizard really has, when fewer than the proposed ones.
-   * The installed Wizard leaves out Speech until its verified step is wired,
-   * so the list never shows Speech done before a key is verified. */
-  steps?: SetupStep[];
+  steps?: readonly RailStep[];
+  labels?: Partial<Record<RailStep, string>>;
+  revisit?: (step: RailStep) => void;
 }>({});
 
 export interface SetupShellProps {
   /** Current step in the left list. Omit for centred pages (code, waits, status). */
-  step?: SetupStep;
+  step?: RailStep;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
 }
@@ -66,7 +71,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
           // From lg (1024 px): the step rail beside the page, whose column can
           // shrink (min-w-0) where rail, padding and 560 px content exceed the
           // width. Narrower: the same steps wrap across two compact rows above
-          // the page, so five steps keep full content width and tall recovery
+          // the page, so forms keep full content width and tall recovery
           // actions stay inside a 390x844 phone view.
           <div class="flex flex-1 flex-col lg:flex-row">
             <SetupRail step={step()} />
@@ -81,10 +86,15 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
   );
 }
 
-function SetupRail(props: { step: SetupStep }) {
+export function SetupRail(props: { step: RailStep }) {
   const nav = useContext(SetupNav);
   const steps = () => nav.steps ?? STEPS;
   const current = () => steps().indexOf(props.step);
+  const reopen = (step: RailStep) => {
+    if (nav.revisit) return () => nav.revisit?.(step);
+    if (step === "usernames" || step === "telegram") return;
+    if (nav.open && nav.canOpen?.(step)) return () => nav.open?.(step);
+  };
   return (
     <nav
       aria-label="Setup steps"
@@ -118,16 +128,14 @@ function SetupRail(props: { step: SetupStep }) {
                   </Show>
                 </span>
                 <Show
-                  when={state() === "done" && nav.open && nav.canOpen?.(step)}
-                  fallback={<span>{LABELS[step]}</span>}
+                  when={state() === "done" && reopen(step)}
+                  fallback={<span>{nav.labels?.[step] ?? LABELS[step]}</span>}
                 >
-                  <button
-                    class="cursor-pointer text-start hover:underline underline-offset-4"
-                    onClick={() => nav.open?.(step)}
-                    type="button"
-                  >
-                    {LABELS[step]}
-                  </button>
+                  {(open) => (
+                    <button class="cursor-pointer text-start hover:underline underline-offset-4" onClick={open()} type="button">
+                      {nav.labels?.[step] ?? LABELS[step]}
+                    </button>
+                  )}
                 </Show>
               </li>
             );
@@ -369,6 +377,7 @@ export interface SetupFieldProps {
   inputmode?: string;
   autocomplete?: string;
   placeholder?: string;
+  suffix?: string;
   disabled?: boolean;
 }
 
@@ -390,16 +399,23 @@ export function SetupField(props: SetupFieldProps) {
           </span>
         </Show>
       </TextFieldLabel>
-      <TextFieldInput
-        autocomplete={props.autocomplete ?? "off"}
-        class="px-3 data-[invalid]:border-destructive"
-        disabled={props.disabled}
-        inputmode={props.inputmode}
-        placeholder={props.placeholder}
-        spellcheck={false}
-        // Kobalte forwards type to the input; the kit's props type omits it.
-        {...({ type: props.type ?? "text" } as object)}
-      />
+      <div class={props.suffix ? "relative" : "contents"}>
+        <TextFieldInput
+          autocomplete={props.autocomplete ?? "off"}
+          class={cn("px-3 data-[invalid]:border-destructive", props.suffix && "pe-32")}
+          disabled={props.disabled}
+          inputmode={props.inputmode}
+          placeholder={props.placeholder}
+          spellcheck={false}
+          // Kobalte forwards type to the input; the kit's props type omits it.
+          {...({ type: props.type ?? "text" } as object)}
+        />
+        <Show when={props.suffix}>
+          <span class="pointer-events-none absolute inset-y-0 end-3 flex max-w-28 items-center text-muted-foreground">
+            <span class="truncate">{props.suffix}</span>
+          </span>
+        </Show>
+      </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
         <p class="text-sm leading-5 text-destructive-text" role="alert">
@@ -410,27 +426,63 @@ export function SetupField(props: SetupFieldProps) {
   );
 }
 
-export function CopyButton(props: { value: string; label: string }) {
-  const [copied, setCopied] = createSignal(false);
+export type CopyStatus = "idle" | "pending" | "copied" | "failed";
+
+export function createClipboardCopy(value: () => string) {
+  const [status, setStatus] = createSignal<CopyStatus>("idle");
   let timer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(timer));
-  const copy = () => {
-    void navigator.clipboard?.writeText(props.value);
-    setCopied(true);
+  let generation = 0;
+  createEffect(
+    value,
+    () => {
+      setStatus("idle");
+      return () => {
+        // A pending clipboard write can finish after replacement or unmount.
+        generation++;
+        clearTimeout(timer);
+      };
+    },
+  );
+  const copy = async () => {
+    if (status() === "pending") return;
+    const current = generation;
     clearTimeout(timer);
-    timer = setTimeout(() => setCopied(false), 2000);
+    setStatus("pending");
+    try {
+      await navigator.clipboard.writeText(value());
+      if (current !== generation) return;
+      setStatus("copied");
+      timer = setTimeout(() => setStatus("idle"), 2000);
+    } catch {
+      if (current === generation) setStatus("failed");
+    }
   };
+  return { status, copy };
+}
+
+/** Standalone feedback stacks under the button. A grid row can use
+ * class="contents" to span the feedback across all of its columns. */
+export function CopyButton(props: { value: string; label: string; class?: string }) {
+  const { status, copy } = createClipboardCopy(() => props.value);
   return (
-    <Button
-      aria-label={copied() ? `${props.label} copied` : `Copy ${props.label}`}
-      class="size-9 text-muted-foreground"
-      onClick={copy}
-      size="icon"
-      variant="ghost"
-    >
-      <Show when={copied()} fallback={<IconCopy class="size-[18px]" />}>
-        <IconCheck class="size-[18px] text-success" />
+    <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
+      <Button
+        aria-label={status() === "copied" ? `${props.label} copied` : `Copy ${props.label}`}
+        class="size-9 text-muted-foreground"
+        disabled={status() === "pending"}
+        onClick={copy}
+        size="icon"
+        variant="ghost"
+      >
+        <Show when={status() === "copied"} fallback={<IconCopy class="size-[18px]" />}>
+          <IconCheck class="size-[18px] text-success" />
+        </Show>
+      </Button>
+      <Show when={status() === "failed"}>
+        <span class="col-span-full block text-sm text-destructive-text" role="alert">
+          Couldn’t copy. Copy the {props.label} manually.
+        </span>
       </Show>
-    </Button>
+    </span>
   );
 }

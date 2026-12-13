@@ -191,7 +191,14 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const SignedIn: Story = {};
+export const SignedIn: Story = {
+  play: async ({ canvasElement }) => {
+    const main = within(canvasElement).getByRole("main");
+    const form = within(main).getByRole("form", { name: "Comment on this song" });
+    await expect(within(form).getByRole("textbox", { name: "Add a comment" })).toBeVisible();
+    await expect(within(form).getByRole("button", { name: "Send comment" })).toBeDisabled();
+  },
+};
 
 export const Visitor: Story = {
   args: {
@@ -229,6 +236,10 @@ export const AnonymousSongOnlyLongTitle: Story = {
 };
 
 export const Loading: Story = {
+  play: async ({ canvasElement }) => {
+    const status = within(canvasElement).getByRole("status");
+    await expect(within(status).getByRole("heading", { level: 1, name: "Loading song…" })).toBeVisible();
+  },
   args: {
     loading: true,
     post: undefined,

@@ -1,8 +1,12 @@
 import { Show, createUniqueId } from "solid-js";
 import {
-  Modal, ModalContent, ModalHeader, ModalTitle,
-} from "@/patterns/overlays/modal/modal";
-import { Button, Input } from "../design-system.ts";
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
+  Button,
+  Input,
+} from "../design-system.ts";
 import { canCloseHandle, type HandleStepState } from "./handle-step.ts";
 
 export interface ChooseHandleProps {
@@ -28,6 +32,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
   const confirming = () => phase() === "getting" && props.state.confirming;
   const hint = () => {
     switch (phase()) {
+      case "quote-retry": return "Couldn't check availability. Try again or edit the handle.";
       case "checking": return "Checking…";
       case "getting": return confirming()
         ? "Still confirming your handle on testnet…" : "Available.";
@@ -94,9 +99,15 @@ export function ChooseHandle(props: ChooseHandleProps) {
                 <Show when={phase() === "failed"} fallback={
                   <div class="flex flex-col gap-3">
                     <Button class="w-full" type="submit" loading={phase() === "getting"}
-                      disabled={phase() !== "available"}>
-                      {phase() === "getting" ? "Getting your handle…" : "Get handle"}
+                      disabled={phase() !== "available" && phase() !== "quote-retry"}>
+                      {phase() === "quote-retry" ? "Try again"
+                        : phase() === "getting" ? "Getting your handle…" : "Get handle"}
                     </Button>
+                    <Show when={phase() === "quote-retry" && props.state.mode === "required"}>
+                      <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
+                        Continue without a handle
+                      </Button>
+                    </Show>
                     <Show when={confirming() && closable()}>
                       <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
                         Continue without waiting

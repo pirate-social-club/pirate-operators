@@ -7,6 +7,7 @@ export type MediaState =
   | "receiving"
   | "queued"
   | "processing"
+  | "publishing"
   | "ready"
   | "failed"
   | "withdrawn"
@@ -14,6 +15,10 @@ export type MediaState =
   | "expired";
 export interface MediaActor {
   accountId: string;
+}
+interface SongPublication {
+  postId: string;
+  manifestSha256: string;
 }
 export interface PublishedMediaSong {
   communityId: string;
@@ -23,6 +28,8 @@ export interface PublishedMediaSong {
   /** Server-probed canonical sample count at 48 kHz. */
   durationSamples: number;
   title: string;
+  /** Server-owned locator from the verified Posts reader. */
+  publication?: SongPublication;
   /** Catalog derivative-use permission; false blocks derivative video posts. */
   allowsDerivatives?: boolean;
 }
@@ -76,7 +83,9 @@ export interface MediaDurationPolicy {
   minSamples: number;
   maxSamples: number;
 }
+export const VIDEO_CONSENT = "pirate.public-video/1" as const;
 export interface MediaIntent {
+  publicationConsent?: typeof VIDEO_CONSENT;
   requestId: string;
   songKey: string;
   songRevision: number;
@@ -97,6 +106,30 @@ export interface RenditionFacts {
   videoCodec: "h264";
   audioCodec: "aac";
 }
+/** Only the immutable fields of a prepared posting operation are retained.
+ * These are private storage fields and never part of status or ready facts. */
+export interface VideoOperation {
+  operation_id: string;
+  job_id: string;
+  request_json: string;
+  request_hash: string;
+  prepared_json: string;
+}
+export interface VideoJournal {
+  postId: `0x${string}`;
+  authorId: `0x${string}`;
+  configurationRevision: number;
+  video: import("../community/ipfs.ts").PinIntent;
+  manifest: import("../community/ipfs.ts").PinIntent;
+  operation?: VideoOperation;
+  transactionHash?: `0x${string}`;
+  hide?: VideoOperation;
+  /** Superseded private operations retained for fee and dispatch recovery. */
+  hideHistory?: { operation: VideoOperation; reason: "unsent" | "reverted" }[];
+  removed?: boolean;
+  routinePending?: boolean;
+}
+
 export interface MediaRecord extends MediaBinding {
   version: typeof MEDIA_VERSION;
   id: string;
@@ -105,6 +138,12 @@ export interface MediaRecord extends MediaBinding {
   state: MediaState;
   purpose: MediaPurpose;
   publicConsent: boolean;
+  publicationConsent?: typeof VIDEO_CONSENT;
+  videoPost?: VideoJournal;
+  /** Copied public performances may link to the routine, never the private take. */
+  performance?: { referenceId: string | null };
+  /** Canonical public song locator. Kept in D1, outside intent and ready facts. */
+  publicSong?: SongPublication & { durationSamples: number };
   sourceBytes: number;
   createdAt: number;
   uploadExpiresAt: number;
@@ -183,6 +222,7 @@ export interface MediaStatus {
   ready?: ReadyMedia;
 }
 export interface MediaFeedItem {
+  postId?: string;
   id: string;
   songKey: string;
   songRevision: number;
@@ -190,6 +230,18 @@ export interface MediaFeedItem {
   readyAt: number;
   playbackUrl: string;
   durationMs: number;
+}
+export interface OwnerVideoPage {
+  version: typeof MEDIA_VERSION;
+  items: Array<{
+    id: string;
+    title: string | null;
+    state: MediaState;
+    createdAt: number;
+    readyAt: number | null;
+    durationMs: number | null;
+  }>;
+  cursor: string | null;
 }
 export interface MediaFeedPage {
   version: typeof MEDIA_VERSION;

@@ -145,6 +145,18 @@ export function validateIntent(
     "media_song_interval_uncovered",
   );
 }
+export function publicSongBinding(
+  intent: Pick<MediaIntent, "purpose" | "danceIntent">,
+  song: PublishedMediaSong,
+): Pick<MediaRecord, "publicSong"> {
+  if (
+    intent.purpose !== "public-feed" ||
+    (intent.danceIntent ?? "none") !== "none" ||
+    !song.publication
+  ) return {};
+  return { publicSong: { ...song.publication, durationSamples: song.durationSamples } };
+}
+
 export function sameBinding(a: MediaBinding, b: MediaBinding): boolean {
   return (
     (

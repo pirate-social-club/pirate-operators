@@ -9,7 +9,7 @@ import {
 export type HandleSheetMode = "offer" | "profile" | "required";
 export type HandlePhase =
   | "suggesting" | "editing" | "checking" | "available" | "taken" | "invalid"
-  | "getting" | "done" | "failed";
+  | "quote-retry" | "getting" | "done" | "failed";
 export type HandleInvalid = "characters" | "hyphens";
 
 export interface HandleStepState {
@@ -35,7 +35,7 @@ export const emptyHandleStep = (owner: string | null): HandleStepState => ({
 });
 /** Whether the sheet offers a way out. */
 export const canCloseHandle = (state: HandleStepState): boolean =>
-  state.mode !== "required" || state.phase === "failed";
+  state.mode !== "required" || state.phase === "failed" || state.phase === "quote-retry";
 export const hasHandle = (state: HandleStepState): boolean => state.claim?.state === "consumed";
 export const canGetHandle = (state: HandleStepState): boolean =>
   state.owner !== null && state.service === "on" && !hasHandle(state);
@@ -232,12 +232,18 @@ export function createHandleStep(options: {
         if (!sheetCurrent(g, s) || state.label !== value) return;
         if (error instanceof PirateNamesError && error.code === "invalid_label")
           update({ phase: "invalid", invalid: "characters" });
-        else update({ phase: "failed" });
+        else update({ phase: refusedRead(error) ? "failed" : "quote-retry" });
       }
     }, options.quoteDelayMs ?? 300);
   }
   async function submit() {
-    if (state.mode === null || state.phase !== "available") return;
+    if (state.mode === null) return;
+    if (state.phase === "quote-retry") {
+      // Recheck only. Claiming still takes a separate confirmation.
+      input(state.label);
+      return;
+    }
+    if (state.phase !== "available") return;
     const label = state.label, g = generation, s = sheet;
     // A retry of the same label reuses the original idempotency key.
     if (attempt?.label !== label) attempt = { label, key: options.newKey() };

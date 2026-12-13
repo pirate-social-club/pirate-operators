@@ -84,7 +84,8 @@ export function useKaraokeCapture(
   construction: KaraokeCaptureConstruction = browserConstruction,
 ): UseKaraokeCaptureResult {
   const [state, setState] = createSignal<KaraokeCaptureState | null>(null);
-  const [playbackInterrupted, setPlaybackInterrupted] = createSignal(false);
+  // The child audio element can detach while its capture owner stays mounted.
+  const [playbackInterrupted, setPlaybackInterrupted] = createSignal(false, { ownedWrite: true });
   let recoveryGeneration = 0;
   const onInterrupted: KaraokePlaybackInterruption = (
     songMs,

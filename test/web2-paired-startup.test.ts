@@ -6,35 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
-import type { Web2SetupInputs } from "../apps/community-wizard/server/web2-setup.ts";
+import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
 import { startPairedOperator, PairedOperatorStartupFailure } from "../deploy/linux/bootstrap-local-target.ts";
 import { resumeWithWeb2Journal } from "../deploy/linux/web2-service.ts";
-import { hashText } from "../packages/community/common.ts";
 import { availablePort } from "./fixtures/linux-web2-installation.ts";
-import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
-
-async function wizardInputs(): Promise<Web2SetupInputs> {
-  const { config, profile } = await web2DirectoryFixture();
-  const { communityKey, communityId, installationId, ...deployment } = profile;
-  const notice = "Local startup test";
-  return {
-    notice, hostInstallationId: "test-host",
-    policy: {
-      schema: "pirate.hosted-enrollment-policy/1", pilotId: "startup", serviceOrigin: "https://hosted.example",
-      deployment: { ...deployment, chainId: 6343 }, registrar: a("1"), funder: a("2"), registrarRevision: "3",
-      noticeSha256: hashText(notice), inviteMaxSeconds: 900, challengeSeconds: 900, maxSafeBlockAgeSeconds: 600,
-      broadcastRetrySeconds: 10, maxBroadcastAttempts: 3, registrationGas: "100000", topupGas: "21000",
-      maxFeePerGas: "1", maxPriorityFeePerGas: "0", extraFeeCeiling: "0", extraFeeField: "none",
-      globalCeiling: "0", communityCeiling: "0", recipientCeiling: "0", controllerInitialWei: "0", publisherInitialWei: "0",
-    },
-    deployment: { postingPeriod: "60", rpcUrl: "https://rpc.example", ipfsGateways: ["https://ipfs.example"],
-      managedOrigin: "https://hosted.example", posts: { address: a("3"), runtimeCodeHash: h("4"), deploymentBlock: "1" },
-      freshness: { maxSafeBlockAgeSeconds: "600" } },
-    configuration: { operatorPayments: config.operatorPayments, signingKeyId: config.feed.signingKeyId, policies: config.policies },
-    async pinConfiguration() { assert.fail("unexpected pin"); },
-    async transport() { assert.fail("unexpected hosted request"); },
-  };
-}
+import { h } from "./fixtures/web2-directory.ts";
 
 test("Web2 validates the retained Wizard, resumes under lease, then starts the pairing window", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "web2-start-order-"));

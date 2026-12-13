@@ -2,6 +2,14 @@ import { createEffect, createSignal, Match, onSettled, Show, Switch } from "soli
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
+import {
+  AddCommunityAddressPage,
+  CommunityDomainsPage,
+  addressCorrection,
+  entrance,
+  type CommunityAddress,
+  type NameKind,
+} from "./setup/community-address.tsx";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
@@ -25,10 +33,10 @@ import {
   ApprovalPage,
   ConnectDomainPage,
   ConnectWalletPage,
-  NamePage,
   StoragePage,
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
+import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
@@ -69,7 +77,7 @@ import "./setup/setup.css";
  * once on their own. A failed step stops on "Setup stopped" with Try again,
  * which re-derives the page from a fresh snapshot. */
 
-type Screen = "name" | "addresses" | "add-domain" | "records" | "storage" | "speech" | "wallet";
+type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
@@ -106,12 +114,12 @@ export function Web2Wizard() {
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
-  const [nameDraft, setNameDraft] = createSignal("");
-  const [nameError, setNameError] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal(false);
   const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
   const [token, setToken] = createSignal("");
+  const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
+  const [addressError, setAddressError] = createSignal<string>();
   const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
@@ -131,7 +139,7 @@ export function Web2Wizard() {
   const view = () => snapshot()?.view;
   const dns = () => view()?.dns ?? null;
   const hostname = () => dns()?.selection?.hostname ?? "";
-  const communityName = () => nameDraft().trim() || dns()?.selection?.name || view()?.selection?.name || "";
+  const communityName = () => view()?.identity?.name || dns()?.selection?.name || view()?.selection?.name || "";
   const dnsVerified = () => dns()?.control === "verified";
   const media = () => view()?.mediaStorage;
   /** The last reply's outcome when it came from a storage action. */
@@ -148,7 +156,7 @@ export function Web2Wizard() {
     act: speechAct,
     onDone: () => {
       if (continuation()) {
-        attempted.clear();
+        resetAttempts();
         setFailure(null);
         setSpeechDetour(false);
       } else {
@@ -157,7 +165,22 @@ export function Web2Wizard() {
     },
   });
   const telegram = () => view()?.telegram ?? null;
-  const continuation = () => Boolean(view()?.selection);
+  const supportedNames = () => {
+    const v = view();
+    const kinds = v?.supportedCommunityAddresses;
+    if (!v?.signingOrigin || !v.serverPublisher || !Array.isArray(kinds)) return [];
+    return (["hns", "ens"] as const).filter((kind) => kinds.includes(kind));
+  };
+  const supportedDraft = () => {
+    const draft = addressDraft();
+    return !dnsVerified() && draft && supportedNames().includes(draft.kind) ? draft : undefined;
+  };
+  const editingKind = () => {
+    const current = activeScreen();
+    if (current === "ens" || current === "hns") return current;
+  };
+  // A retained reservation owns the next step even before an origin is issued.
+  const continuation = () => Boolean(view()?.selection || view()?.communityAddress);
   const installRunning = () => view()?.observation?.state === "running";
   const operations = (kind: "registration" | "topup") =>
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
@@ -200,21 +223,21 @@ export function Web2Wizard() {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
+      const correction = addressCorrection(stopped.code);
+      if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required";
-      if (e instanceof WalletError) setFailure({ kind: "approval", error: e.kind });
-      else if (!speechBlocked) {
-        setFailure({
-          ...stopped,
-          recovery,
-        });
-      }
+      // Do not offer a retry while the state read can still resolve the failure.
+      const nextFailure: Failure | null = e instanceof WalletError
+        ? { kind: "approval", error: e.kind }
+        : speechBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
-        if (recovery?.action === "install" && failure()?.kind === "stopped" && nextStage().page === "live") {
+        if (recovery?.action === "install" && nextFailure?.kind === "stopped" && nextStage().page === "live") {
           resetAttempts();
           setFailure(null);
           return true;
         }
+        setFailure(nextFailure);
       } catch (lost) {
         setFailure({ kind: isWeb2SessionEnded(lost) ? "session-ended" : "connection-lost" });
       }
@@ -313,14 +336,17 @@ export function Web2Wizard() {
   };
   function go(next: Screen) {
     setFailure(null);
-    setNameError(false);
     setDomainError(false);
     setDnsNotice(undefined);
+    if (addressDraft() && !supportedDraft()) {
+      setAddressDraft(undefined);
+      if (next === "wallet" || next === "storage" || next === "speech") next = "addresses";
+    }
+    setAddressError(undefined);
     setStorageError(undefined);
     speechKey.clear();
     setConnectError(undefined);
     if (next === "add-domain") setDomainDraft(hostname());
-    if (next === "name") setNameDraft(communityName());
     setScreen(next);
     window.scrollTo(0, 0);
   }
@@ -332,7 +358,7 @@ export function Web2Wizard() {
   };
   const nav = {
     open: (step: SetupStep) => {
-      if (step === "approve") return;
+      if (step === "approve" || busy() || view()?.busy) return;
       if (continuation()) {
         speechKey.clear();
         if (step === "storage") {
@@ -385,13 +411,30 @@ export function Web2Wizard() {
     setDnsNotice(undefined);
     if (!(await perform(() => send("dns-check")))) return;
     const control = dns()?.control;
-    if (control === "verified") go("addresses");
-    else if (control === "unanswered") setDnsNotice("not-found");
+    if (control === "verified") {
+      setAddressDraft(undefined);
+      go("addresses");
+    } else if (control === "unanswered") setDnsNotice("not-found");
     else if (control === "unavailable") setDnsNotice("check-failed");
   }
+  async function removeDomain() {
+    const challenge = dns()?.challenge?.value;
+    if (busy() || !dnsVerified() || !challenge) return;
+    if (await perform(() => send("dns-clear", { hostname: hostname(), challenge }))) {
+      setAddressDraft(undefined);
+      go("addresses");
+    }
+  }
+  function chooseDomain(kind: NameKind | "web") {
+    if (kind === "web") {
+      go(dns()?.selection && !dnsVerified() ? "records" : "add-domain");
+    } else if (supportedNames().includes(kind)) go(kind);
+  }
   async function leaveAddresses() {
-    // The name stays a draft until dns-select stores it with the hostname.
+    // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
+    if (supportedDraft()) return go("storage");
+    if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
         return;
@@ -401,6 +444,7 @@ export function Web2Wizard() {
   // Media storage --------------------------------------------------------
   const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechKey.accepted() ? "wallet" : "speech"));
   async function saveStorage() {
+    if (busy() || view()?.busy) return;
     setStorageError(undefined);
     const entered = token().trim();
     if (!entered) {
@@ -420,12 +464,17 @@ export function Web2Wizard() {
     setPending(requestId);
     setToken("");
     const baseGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
-    if (!(await perform(() => send("storage-save", { token: entered, requestId, baseGeneration })))) {
-      // The reply is unknown: ask the server about the original request.
-      if (failure()?.kind === "stopped") {
-        setFailure(null);
-        await reconcileStorage(requestId);
-      }
+    // A lost save reply is still in progress until we have checked its id.
+    let needsReconcile = false;
+    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration }), {
+      transient: (error) => {
+        if (stoppedFailureFromError(error).code === "web2_speech_credential_required") return false;
+        needsReconcile = true;
+        return true;
+      },
+    });
+    if (!saved) {
+      if (needsReconcile && !failure()) await reconcileStorage(requestId);
       return;
     }
     const outcome = storageOutcome();
@@ -436,9 +485,12 @@ export function Web2Wizard() {
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
-    if (!(await perform(() => send("storage-reconcile", { requestId }), {
-      recovery: { action: "storage-reconcile", requestId },
-    }))) return;
+    const recovery: Recovery = { action: "storage-reconcile", requestId };
+    if (view()?.busy) {
+      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery });
+      return;
+    }
+    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery }))) return;
     if (pending() === requestId) {
       clearPendingRequest();
       setPending(null);
@@ -574,6 +626,8 @@ export function Web2Wizard() {
     staged: Boolean(telegram()?.state === "pending" || telegram()?.pendingReplacement),
     error: telegramError(),
   });
+  const telegramPending = () => telegramSave().requested || telegramSave().staged;
+
   /** The runner answered this save: it keeps the token, not yet connected. */
   function confirmTelegram(requestId: string) {
     retainConfirmedTelegramRequest(requestId);
@@ -697,7 +751,11 @@ export function Web2Wizard() {
 
   // Wallet and enrollment ------------------------------------------------
   async function connectAndPrepare() {
+    if (continuation() || busy() || view()?.busy) return;
+    const draft = supportedDraft();
+    if (addressDraft() ? !draft : !dnsVerified()) return go("addresses");
     setConnectError(undefined);
+    setAddressError(undefined);
     await perform(async () => {
       const account = await wallet()
         .connect()
@@ -708,9 +766,18 @@ export function Web2Wizard() {
         controller: account.address,
         publisher: view()!.serverPublisher?.address ?? "",
         noticeAccepted: true,
+        ...(draft && { communityAddress: draft }),
       });
     });
     const f = failure();
+    // perform has reread the host. A retained choice must resume in place.
+    const correction = f?.kind === "stopped" && addressCorrection(f.code);
+    if (draft && correction && !continuation()) {
+      setFailure(null);
+      if (!supportedDraft()) go("addresses");
+      setAddressError(correction);
+      return;
+    }
     if (f?.kind === "approval" && f.error !== "wrong-wallet" && f.error !== "expired") {
       setFailure(null);
       setConnectError(f.error);
@@ -778,7 +845,7 @@ export function Web2Wizard() {
           string,
           () => Promise<Web2Snapshot>,
           then?:
-            | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; recovery?: typeof installRecovery }
+            | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery }
             | { unsettled: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery },
         ];
       }
@@ -813,12 +880,23 @@ export function Web2Wizard() {
   const nextStage = (): Stage => {
     const v = view()!;
     const publishing = v.publishing;
-    if (!v.challenge) return { page: "wait", kind: "resuming", auto: ["resume", () => send("resume-prepare")] };
-    if (!v.controllerAuthorized)
+    if (v.enrollmentStep === "prepare" || (v.communityAddress && !v.selection))
+      return {
+        page: "wait",
+        kind: "resuming",
+        auto: ["resume", () => send("resume-prepare"), { unsettled: "Setup couldn’t finish preparing your community." }],
+      };
+    if (v.enrollmentStep === "approve")
       return {
         page: "approve",
         kind: "register",
-        approve: async () => send("authorize", { signature: await sign(v.challenge) }),
+        expired: v.approvalExpired,
+        approve: async () => {
+          const next = await send("authorize", { signature: await sign(v.challenge) });
+          // A new approval starts the steps after it again.
+          resetAttempts();
+          return next;
+        },
       };
     if (!v.installationAvailable) return { page: "cant-continue" };
     const registration = operations("registration")[0];
@@ -937,7 +1015,22 @@ export function Web2Wizard() {
         auto: ["register-send", () => sendChecked("redeem"), { unsettled: "Registration was not sent." }],
       };
     if (!registrationConsumed())
-      return { page: "wait", kind: "registering", auto: ["register-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
+      // Sent, and waiting for a safe block. If it never arrives, Try again has
+      // the service send the same transaction.
+      return {
+        page: "wait",
+        kind: "registering",
+        auto: [
+          "register-confirm",
+          () => send("reconcile"),
+          {
+            every: OBSERVE_MS,
+            budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+            unsettled: "Registration was not confirmed.",
+            retry: () => sendChecked("redeem"),
+          },
+        ],
+      };
     if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
       return {
         page: "wait",
@@ -1127,7 +1220,7 @@ export function Web2Wizard() {
       if (then.budget !== undefined) {
         if (Date.now() - observedSince.get(key)! >= then.budget) {
           const message = then.unsettled ?? "Setup did not finish.";
-          setFailure({ kind: "stopped", message, detail: message, code: then.unsettledCode, recovery });
+          setFailure({ kind: "stopped", message, detail: message, code: then.unsettledCode, retry: then.retry, recovery });
           return;
         }
       }
@@ -1199,7 +1292,12 @@ export function Web2Wizard() {
     }
     const rows = [
       { label: "Community", value: v.selection!.name },
-      { label: "Address", value: new URL(v.selection!.origin).host },
+      ...(v.communityAddress
+        ? [
+            { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
+            { label: "Sign-in and posting", value: v.selection!.origin },
+          ]
+        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (f?.kind === "approval" && f.error === "wrong-wallet")
@@ -1276,15 +1374,43 @@ export function Web2Wizard() {
                 />
               </Match>
               <Match when={activeScreen() === "name"}>
-                <NamePage
-                  error={nameError() ? "empty" : undefined}
-                  onContinue={() => (nameDraft().trim() ? go("addresses") : setNameError(true))}
-                  onInput={(value) => {
-                    setNameDraft(value);
-                    setNameError(false);
+                <CommunityNameStep
+                  saved={view()?.identity}
+                  previousName={communityName()}
+                  busy={busy() || Boolean(view()?.busy)}
+                  onSave={async (identity) => {
+                    if (await perform(() => send("identity-save", { ...identity }))) go("addresses");
                   }}
-                  value={nameDraft()}
                 />
+              </Match>
+              <Match when={activeScreen() === "addresses" && supportedNames().length > 0}>
+                <CommunityDomainsPage
+                  kinds={supportedNames()}
+                  dns={Boolean(dns())}
+                  verifiedDomain={dnsVerified() ? hostname() : undefined}
+                  draft={supportedDraft()}
+                  busy={busy() || Boolean(view()?.busy)}
+                  notice={addressError()}
+                  removeDomain={() => void removeDomain()}
+                  add={chooseDomain}
+                  next={() => void leaveAddresses()}
+                />
+              </Match>
+              <Match when={editingKind()}>
+                {(kind) => (
+                  <AddCommunityAddressPage
+                    kind={kind()}
+                    initial={supportedDraft()?.kind === kind() ? supportedDraft()?.name : undefined}
+                    back={() => go("addresses")}
+                    save={(address) => {
+                      setAddressDraft(address);
+                      go("addresses");
+                    }}
+                  />
+                )}
+              </Match>
+              <Match when={activeScreen() === "addresses" && !dns()}>
+                <StatusPage kind="cant-continue" />
               </Match>
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
@@ -1324,7 +1450,9 @@ export function Web2Wizard() {
                   </Match>
                   <Match when={true}>
                     <ConnectWalletPage
-                      connecting={busy()}
+                      connecting={busy() || Boolean(view()?.busy)}
+                      address={supportedDraft() && entrance(supportedDraft()!)}
+                      addressError={addressError()}
                       error={connectError()}
                       onBack={() => go("speech")}
                       onConnect={() => void connectAndPrepare()}
@@ -1339,10 +1467,10 @@ export function Web2Wizard() {
               <ApprovalPage
                 approving={busy()}
                 error={
-                  s().expired
-                    ? "expired"
-                    : failure()?.kind === "approval"
-                      ? (failure() as { error: ApprovalError }).error
+                  failure()?.kind === "approval"
+                    ? (failure() as { error: ApprovalError }).error
+                    : s().expired
+                      ? "expired"
                       : undefined
                 }
                 kind={s().kind}
@@ -1382,6 +1510,9 @@ export function Web2Wizard() {
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
+                          deliveryOff={tg().state === "disconnecting"}
+                          pending={telegramPending()}
+                          cleanupPending={tg().cleanupPending}
                           onAdd={() => {
                             setTelegramToken("");
                             setTelegramError(undefined);
@@ -1394,9 +1525,7 @@ export function Web2Wizard() {
                             setTelegramReplacing(false);
                             setTelegramScreen("bot");
                           }}
-                          username={
-                            tg().state === "connected" || tg().state === "disconnecting" ? tg().username : undefined
-                          }
+                          username={tg().state === "connected" ? tg().username : undefined}
                         />
                       )}
                     </Show>
@@ -1422,6 +1551,7 @@ export function Web2Wizard() {
                 </Match>
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
+                    community={view()?.selection ?? undefined}
                     busy={telegramBusy()}
                     confirming={confirmsTelegramSave(telegramSave())}
                     error={telegramShownError(telegramSave())}
@@ -1453,6 +1583,8 @@ export function Web2Wizard() {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      deliveryOff={telegram()?.state === "disconnecting"}
+                      pending={telegramPending()}
                       cleanupMessage={
                         telegram()?.cleanupCustodyMissing
                           ? "A previous bot’s token file is missing on this server, so its webhook couldn’t be removed automatically. Restore it to retry, or revoke that bot in @BotFather."

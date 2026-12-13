@@ -1,4 +1,4 @@
-import { Button } from "./ui.ts";
+import { Button } from "../design-system.ts";
 
 type KaraokePublication = {
   state: string;

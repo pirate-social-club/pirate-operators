@@ -416,7 +416,7 @@ export function SongPlaybackProvider(props: {
       if (previous !== undefined) stop();
     },
   );
-  onCleanup(stop);
+  onCleanup(() => currentDispose?.());
 
   const value: SongPlaybackContextValue = {
     active,

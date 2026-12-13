@@ -4,7 +4,7 @@
  * the song facts. The first supported audio shape is an exact 48 kHz MP3
  * frame stream. */
 import { sha256, type Hex } from "viem";
-import { canonical, bytes32, insist } from "../packages/community/common.ts";
+import { canonical, bytes32, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
@@ -83,7 +83,10 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     503,
   );
   const probe = input.probe ?? probeDanceSongAudio;
-  async function verifiedSongs(postId?: string) {
+  async function verifiedSongs(
+    postId?: string,
+    head?: import("../packages/community-media/video-post.ts").VideoHead,
+  ) {
     const fresh = await input.currentConfiguration();
     insist(
       canonical(fresh) === canonical(config),
@@ -104,7 +107,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       ...input.reads,
       configurationHistory: async () => history,
     };
-    return publicSongs(input.db, fresh, reads, postId);
+    return publicSongs(input.db, fresh, reads, postId, head);
   }
   async function measurePost(post: Awaited<ReturnType<typeof publicSongs>>[number]["post"]) {
     insist(
@@ -159,10 +162,10 @@ export function createDancePublishedSongProjection(
   input: DancePublishedSongProjectionInput,
 ): CommunityMediaPorts["song"] {
   const { config, verifiedSongs, measurePost } = validatedProjectionScope(input);
-  return async (songKey, songRevision) => {
+  return async (songKey, songRevision, head) => {
     bytes32(songKey);
     insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
-    const records = await verifiedSongs();
+    const records = await verifiedSongs(undefined, head);
     const matches = records.filter(({ post }) =>
       songKeyOf({
         chainId: config.chainId,
@@ -174,7 +177,10 @@ export function createDancePublishedSongProjection(
     insist(matches.length === 1, "dance_song_not_found", 404);
     const post = matches[0]!.post;
     insist(post.revision === songRevision, "dance_song_revision_changed", 409);
-    return measurePost(post);
+    return {
+      ...await measurePost(post),
+      publication: { postId: post.postId, manifestSha256: hashJson(post) },
+    };
   };
 }
 

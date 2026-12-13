@@ -80,6 +80,7 @@ export interface MediaRenderAuthority {
     communityId: string,
     key: string,
     revision: number,
+    record: Readonly<MediaRecord>,
   ): Promise<PublishedMediaSong>;
   now(): number;
 }
@@ -118,6 +119,10 @@ export async function communityMediaRender(
     );
     requireMedia(
       record.state === "processing" &&
+        record.id === input.media.id &&
+        record.purpose === input.media.purpose &&
+        record.publicConsent === input.media.publicConsent &&
+        !!record.claim &&
         record.claim === input.media.claim &&
         record.revision === input.media.revision &&
         (record.leaseUntil ?? 0) > authority.now() &&
@@ -130,6 +135,7 @@ export async function communityMediaRender(
       record.communityId,
       record.songKey,
       record.songRevision,
+      record,
     );
     requireMedia(
       song.communityId === record.communityId &&

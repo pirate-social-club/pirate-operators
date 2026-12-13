@@ -25,7 +25,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { decodeEventLog, type Hex } from "viem";
-import { hashText } from "../packages/community/common.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
 import { sha256 as mediaSha256 } from "../packages/community-media/validation.ts";
 import type {
   DancePublicVerdictsPage,
@@ -125,6 +127,7 @@ async function postNewDanceRoutine(input: {
       durationSamples: 7 * 48_000,
       purpose: "public-feed",
       publicConsent: true,
+      publicationConsent: VIDEO_CONSENT,
       danceIntent: "new_choreography",
     }),
   });
@@ -158,6 +161,32 @@ async function postNewDanceRoutine(input: {
   }
   assert.equal(state, "ready", `routine media state=${state} error=${failure}`);
 
+  const postId = hashJson({
+    schema: "pirate.video-id/1",
+    communityId: community.communityId,
+    mediaId,
+  });
+  const post = await community.anvilClient.readContract({
+    address: community.postsContract,
+    abi: postsAbi,
+    functionName: "getPost",
+    args: [community.communityId, postId],
+  });
+  assert.equal(post.kind, 1);
+  assert.equal(post.revision, 1n);
+  assert.equal(post.authorId, actor.authorId);
+  const manifest = community.pinnedBytes(post.manifestURI);
+  assert.ok(manifest, "routine manifest must be pinned");
+  assert.equal("0x" + (await mediaSha256(manifest)), post.manifestSha256);
+  const routine = JSON.parse(new TextDecoder().decode(manifest));
+  assert.equal(routine.postId, postId);
+  assert.equal(routine.visibility, "public");
+  assert.equal(routine.clip, "routine");
+  assert.equal(routine.song.postId, community.songPostId);
+  const rendition = community.pinnedBytes(routine.video.uri);
+  assert.ok(rendition, "routine video must be pinned");
+  assert.equal("0x" + (await mediaSha256(rendition)), routine.video.sha256);
+
   // Wait for onRoutineReady projection and on-chain setReference completion.
   let projRow:
     | { reference_id: string; body_json: string }
@@ -186,6 +215,7 @@ async function postNewDanceRoutine(input: {
     await new Promise((r) => setTimeout(r, 250));
   }
   assert.ok(projRow, `routine ${mediaId} was not projected into dance_host_selections`);
+  assert.equal(routine.referenceId, projRow.reference_id);
   const parsed = JSON.parse(projRow.body_json) as {
     reference: {
       id: string;
@@ -538,7 +568,9 @@ test(
       // 2. Controller creates a short-window open reward offer and attaches it
       //    to the owner's named routine (idempotent; non-controller refused).
       const routineOfferId = "offer_owner_routine_v2_01";
-      const offerOpensAt = Date.now() + 1_000;
+      // Creation must reach the installed service before the offer opens.
+      // Allow for the round trip without changing the 30-second verdict window.
+      const offerOpensAt = Date.now() + 5_000;
       const offerCutoffAt = offerOpensAt + 30_000;
       const createOfferRes = await community.call("/api/operator/rewards/offers", {
         method: "POST",

@@ -729,6 +729,10 @@ export async function serveCommunity(
         },
       });
     }
+    if (path === "/api/live/active") {
+      expect(method).toBe("GET");
+      return json({ active: null });
+    }
     if (path === "/api/live/setup") {
       csrf();
       expect(method).toBe("POST");
@@ -781,6 +785,12 @@ export async function serveCommunity(
       if (!body?.byteLength) return json({ error: "live_media_body_missing" }, 400);
       broadcast!.files.set(decodeURIComponent(liveFile[2]!), Buffer.from(body));
       return json({ stored: true }, 201);
+    }
+    if (/^\/api\/live\/broadcast\/[a-f0-9-]{36}\/heartbeat$/.test(path)) {
+      csrf();
+      expect(method).toBe("POST");
+      expect(liveStore.broadcasts.has(path.split("/")[4]!)).toBe(true);
+      return json({ received: true });
     }
     const liveBroadcast = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end)?$/.exec(path);
     if (liveBroadcast) {

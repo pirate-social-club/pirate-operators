@@ -1,5 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-states.tsx; imports and Learning frame ownership changed.
-import { Spinner, Type } from "../ui.ts";
+import { Spinner, Type } from "../../design-system.ts";
 import { ActivityProgressHeader } from "../../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../../ui/learning-activity-frame.tsx";
@@ -30,11 +30,13 @@ export function StudyRouteLoadingState(props: StudyRouteLoadingStateProps) {
       contentClass="items-center justify-center"
     >
       <div
+        class="flex flex-col items-center gap-3"
         aria-busy="true"
         aria-label={props.label ?? "Loading"}
         role="status"
       >
         <Spinner class="size-6 text-muted-foreground" decorative />
+        <Type as="p" variant="body">{props.label ?? "Loading"}</Type>
       </div>
     </LearningActivityFrame>
   );

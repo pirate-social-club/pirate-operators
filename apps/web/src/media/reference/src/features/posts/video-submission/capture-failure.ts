@@ -4,6 +4,8 @@ export type VideoCaptureFailure =
   | "orientation_lost"
   | "encoder_failed"
   | "invalid_media"
+  /** The detached crop video did not begin playing before the startup deadline. */
+  | "startup_timeout"
   /** The page was hidden while a take depended on page-driven frames. */
   | "interrupted";
 export class VideoCaptureError extends Error {

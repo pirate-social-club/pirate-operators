@@ -833,6 +833,8 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
       await fallbackCtx.close();
     }
   } finally {
+    // A feed refresh can still be awaiting route.fetch() at teardown.
+    await page.unrouteAll({ behavior: "wait" });
     await srv.close();
   }
 });
@@ -897,6 +899,8 @@ test("a song keeps playing under its own controls while the feed is read again",
       .poll(() => audio.evaluate((el: HTMLAudioElement) => el.paused))
       .toBe(true);
   } finally {
+    // A feed refresh can still be awaiting route.fetch() at teardown.
+    await page.unrouteAll({ behavior: "wait" });
     await srv.close();
   }
 });

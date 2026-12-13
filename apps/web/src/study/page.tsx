@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show, untrack } from "solid-js";
 import type {
   StudyLesson,
   StudySong,
@@ -70,7 +70,8 @@ export function StudyPage(props: StudyPageProps) {
 }
 
 function OwnedStudyPage(props: StudyPageProps & { account: string }) {
-  const owner = {
+  // Capture the keyed route identity once. Late work compares it with live props.
+  const owner = untrack(() => ({
     account: props.account,
     postId: props.postId,
     lessonId: props.lessonId,
@@ -78,8 +79,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     studyRuntime: props.studyRuntime,
     startHandoff: props.startHandoff,
     signInPermission: props.signInPermission,
-  };
-  const actions = props.onLearningActions;
+  }));
+  const actions = untrack(() => props.onLearningActions);
   const [client, setClient] = createSignal<StudyClient>();
   const [error, setError] = createSignal("");
   const [auth, setAuth] = createSignal(false);

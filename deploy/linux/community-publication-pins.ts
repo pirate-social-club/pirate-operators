@@ -1,3 +1,5 @@
+import type { VideoRole } from "../../packages/community-media/video-pin.ts";
+import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -45,6 +47,7 @@ export interface CommunityPinExecutorInputs {
 }
 
 const SCHEMA = `
+${videoPinSchema}
 CREATE TABLE IF NOT EXISTS pin_credentials (
   operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
 );
@@ -112,6 +115,7 @@ export interface CommunityPinJournalView {
 }
 
 export interface CommunityPinExecutor {
+  video: ReturnType<typeof videoPins>;
   /** Execute or reconcile one immutable pin operation. Execute mode journals
    * and submits; reconcile mode never submits and reports absent for an
    * unknown operation. Both modes confirm through the same retention and
@@ -176,18 +180,8 @@ export async function openCommunityPinExecutor(
   }
   const send = input.send ?? ((request: Request) => fetch(request));
   let closed = false;
-  const executor: CommunityPinExecutor = {
-    async release(request, authority, beforePurchase) {
-      await input.lease.assertHeld();
-      // Catalog releases read the sealed audio from the authenticated community source.
-      return ownerReleaseFetch(request, db as unknown as D1Database, null, {
-        ...authority,
-        acrEndpoint: "",
-        beforeLocalPurchase: beforePurchase,
-        localPin: executor.pin,
-      });
-    },
-    async pin(operationId, grant, intent, bytes, mode, beforeAdd) {
+  const pinFor = (role?: VideoRole): CommunityPinExecutor["pin"] =>
+    async (operationId, grant, intent, bytes, mode, beforeAdd) => {
       await input.lease.assertHeld();
       assert(!closed, "community_pin_executor_closed");
       assert(bytes.length > 0, "community_pin_bytes_required");
@@ -303,16 +297,37 @@ export async function openCommunityPinExecutor(
         );
         if (refusal) {
           // This caller owned the claim and never invoked the provider transport.
-          await db
-            .prepare(
-              "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state='uncertain' AND provider_receipt_json IS NULL",
-            )
-            .bind(operationId)
-            .run();
+          const restore = `UPDATE funded_pins SET state='prepared' WHERE operation_id=?
+            AND state='uncertain' AND provider_receipt_json IS NULL`;
+          if (role === "hidden" && storedGeneration === null) {
+            // Only release this call's new credential if the preceding update
+            // restored the unsent add in this same SQLite transaction.
+            await db.batch([
+              db.prepare(restore + " AND result_json IS NULL").bind(operationId),
+              db
+                .prepare(
+                  "DELETE FROM pin_credentials WHERE operation_id=? AND generation=? AND changes()=1",
+                )
+                .bind(operationId, generation),
+            ]);
+          } else await db.prepare(restore).bind(operationId).run();
           throw refusal.error;
         }
         return result;
       }, generation);
+    };
+  const executor: CommunityPinExecutor = {
+    video: videoPins(db as unknown as D1Database, input, send, pinFor),
+    pin: pinFor(),
+    async release(request, authority, beforePurchase) {
+      await input.lease.assertHeld();
+      // Catalog releases read the sealed audio from the authenticated community source.
+      return ownerReleaseFetch(request, db as unknown as D1Database, null, {
+        ...authority,
+        acrEndpoint: "",
+        beforeLocalPurchase: beforePurchase,
+        localPin: executor.pin,
+      });
     },
     async journal(operationId) {
       await input.lease.assertHeld();

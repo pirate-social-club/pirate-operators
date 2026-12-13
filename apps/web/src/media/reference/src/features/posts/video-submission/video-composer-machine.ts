@@ -468,6 +468,7 @@ export function createVideoComposerMachine(
               issue: ({ event }) => event.issue,
               session: null,
               prepared: null,
+              progress: "",
             }),
           },
         },
@@ -609,17 +610,39 @@ export function createVideoComposerMachine(
                   error: ({ event }) =>
                     message(event.error, "The camera could not start"),
                   prepared: null,
+                  progress: "",
                 }),
               },
             },
             on: {
               SELECTION: {
                 target: "idle",
-                actions: assign({ selection: ({ event }) => event.selection }),
+                actions: [
+                  () => operations.discardPrepared(),
+                  assign({
+                    selection: ({ event }) => event.selection,
+                    prepared: null,
+                    progress: "",
+                  }),
+                ],
               },
               VISIBILITY: {
                 target: "idle",
-                actions: assign({ visible: ({ event }) => event.visible }),
+                actions: [
+                  () => operations.discardPrepared(),
+                  assign({
+                    visible: ({ event }) => event.visible,
+                    prepared: null,
+                    progress: "",
+                  }),
+                ],
+              },
+              INTERRUPT: {
+                target: "idle",
+                actions: [
+                  () => operations.discardPrepared(),
+                  assign({ prepared: null, progress: "" }),
+                ],
               },
             },
           },

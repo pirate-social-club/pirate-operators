@@ -20,6 +20,17 @@ export const WEB2_LIVE_REQUIRED_MIGRATIONS = [
   "0027_live_ingest_identity.sql",
 ] as const;
 
+export function validateLiveMigrations(files: Record<string, unknown>) {
+  const has = (name: string) => Object.hasOwn(files, "sql/" + name);
+  if (has("0029_live.sql")) {
+    assert(has("0028_study_grader_v5.sql"), "web2_live_migration_requires_study");
+    assert(!WEB2_LIVE_REQUIRED_MIGRATIONS.some(has), "web2_live_migration_mixed");
+    return;
+  }
+  for (const name of WEB2_LIVE_REQUIRED_MIGRATIONS)
+    assert(has(name), "web2_live_migration_missing:" + name);
+}
+
 export type Web2LivePolicySelection =
   | {
       schema: "pirate.web2-live-policy/1";

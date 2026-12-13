@@ -1,10 +1,13 @@
 // Independently adapted c7 review controller/machine on Paper media-first layout:
 // explicit submission, retained preview, bounded GET observation and cancel
 // dialog. Public visibility/publication is held; canonical receipt truth differs.
+import { DancePublicationAvailable } from "../publication-context.ts";
+import { RecordingVideo } from "../recording-video.tsx";
 import { isServer } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  useContext,
   For,
   onCleanup,
   onSettled,
@@ -13,16 +16,14 @@ import {
 } from "solid-js";
 import {
   Button,
-  ErrorState,
   Modal,
   ModalContent,
   ModalHeader,
   ModalTitle,
-  StatusGlyph,
-  type StatusGlyphKind,
   Type,
   IconPlay,
-} from "../design-system.ts";
+} from "../../design-system.ts";
+import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { privateAccessLost } from "../client.ts";
@@ -36,6 +37,7 @@ import {
   type DanceReviewView,
 } from "./dance-review-controller.ts";
 import {
+  dancePublicationPending,
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
@@ -93,6 +95,7 @@ export function DanceReviewPage(props: {
   readonly assertFreshPosting?: () => void;
 }) {
   const postingAllowed = createDancePostingViewport();
+  const publicationAvailable = useContext(DancePublicationAvailable);
   const [playing, setPlaying] = createSignal(false);
   const provided = untrack(() => ({ ...props }));
   const journey =
@@ -104,7 +107,7 @@ export function DanceReviewPage(props: {
     "loading" | "ready" | "anonymous" | "error"
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
-  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(true);
+  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   // True only when a failed first read found a request whose answer never
   // arrived. Nothing else gives "Resume submission" anything to resume.
@@ -139,7 +142,7 @@ export function DanceReviewPage(props: {
     phase() === "ready" ? (snapshot().context.review ?? undefined) : undefined;
   const busy = () => snapshot().matches({ review: "submitting" });
   const writeBlocked = () => busy() || snapshot().matches({ review: "error" });
-  const stopPreview = () => {
+  const releasePreview = () => {
     previewRequest?.abort();
     previewRequest = undefined;
     clearTimeout(previewTimer);
@@ -148,10 +151,13 @@ export function DanceReviewPage(props: {
       video.removeAttribute("src");
       video.load();
     }
-    setPlaying(false);
-    setPreview(undefined);
     if (ownedPreview) URL.revokeObjectURL(ownedPreview);
     ownedPreview = undefined;
+  };
+  const stopPreview = () => {
+    releasePreview();
+    setPlaying(false);
+    setPreview(undefined);
     setPreviewStatus("idle");
   };
   const stopObservation = () => {
@@ -214,7 +220,8 @@ export function DanceReviewPage(props: {
     stopObservation();
     if (
       !active ||
-      !danceReviewPending(view.result) ||
+      (!danceReviewPending(view.result) &&
+        !dancePublicationPending(view.result)) ||
       journey.getSnapshot().matches({ review: "error" }) ||
       document.visibilityState === "hidden"
     )
@@ -344,7 +351,7 @@ export function DanceReviewPage(props: {
           ? {
               operation: "submit",
               ...(privatePractice()
-                ? { showPubliclyIfPassed: showPubliclyIfPassed() }
+                ? { showPubliclyIfPassed: publicationAvailable() && showPubliclyIfPassed() }
                 : {}),
             }
           : operation === "visibility"
@@ -486,7 +493,9 @@ export function DanceReviewPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    reset();
+    request?.abort();
+    stopObservation();
+    releasePreview();
     controller.dispose();
     subscription.unsubscribe();
     if (!provided.journey) journey.stop();
@@ -697,10 +706,7 @@ export function DanceReviewPage(props: {
                     <IconPlay aria-hidden="true" class="size-[26px]" /><span class="sr-only">{previewStatus() === "loading" ? "Loading recording…" : "Preview recording"}</span>
                   </button>
                 }>{(url) => <>
-                  <video ref={(element) => {
-                    video = element;
-                    onCleanup(() => { element.pause(); element.removeAttribute("src"); element.load(); });
-                  }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
+                  <RecordingVideo bind={(element) => { video = element; }} class="absolute inset-0 h-full w-full bg-[#171B1F] object-cover" src={url()} playsinline preload="metadata" aria-label="Your private recording"
                     onPlay={() => { if (ready()) setPlaying(true); else video?.pause(); }} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
                     onError={() => { setFailedLocalPreview(props.localPreview); stopPreview(); setPreviewStatus("unavailable"); }} />
                   <button type="button" class="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white focus-visible:outline-2 focus-visible:outline-white" onClick={() => void togglePlayback()}>
@@ -722,9 +728,11 @@ export function DanceReviewPage(props: {
         >
           <Show when={notice() && phase() !== "error"}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
           <Show when={ready()}>{(view) => <>
-            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice()}>
+            <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
-                <span>Post if it passes</span>
+                <span>Post if it passes
+                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
+                  </span>
                 <button
                   type="button"
                   role="switch"
@@ -766,14 +774,16 @@ export function DanceReviewPage(props: {
                   Boolean(pendingReview().receipt.showPubliclyIfPassed);
                 return (
                   <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
-                    <span>Post if it passes</span>
+                    <span>Post if it passes
+                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
+                  </span>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={currentChoice() ? "true" : "false"}
                       aria-label="Post if it passes"
                       data-dance-pending-video-switch
-                      disabled={writeBlocked()}
+                      disabled={writeBlocked() || (!currentChoice() && !publicationAvailable())}
                       onClick={() => void act("visibility", !currentChoice())}
                       class={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border border-border transition-colors ${currentChoice() ? "bg-primary" : "bg-muted"}`}
                     >

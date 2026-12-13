@@ -20,6 +20,17 @@ export type DanceResult =
       readonly state: DanceReceipt["state"];
       readonly receipt: DanceReceipt;
     };
+export function dancePublicationPending(result: DanceResult) {
+  if (result.kind !== "review") return false;
+  const { canonical, publicationChoice } = result.review;
+  return (
+    canonical?.canonical === true &&
+    canonical.finality === "safe" &&
+    canonical.verdict === "pass" &&
+    publicationChoice?.showPubliclyIfPassed === true &&
+    publicationChoice.releaseState === "pending"
+  );
+}
 export function danceReviewPending(result: DanceResult) {
   return (
     ["awaiting_review", "decision_pending", "withdrawal_pending"].includes(
@@ -189,7 +200,9 @@ export function danceResultPresentation(result: DanceResult): {
                     ? "Your dance passed review. Your video stays private."
                     : r.publicationChoice?.releaseState === "not_permitted"
                       ? "Your dance passed review. Your video stays private because public video posting is not currently permitted."
-                      : "Your dance passed review.",
+                      : dancePublicationPending(result)
+                        ? "Your dance passed review. Your video is being posted to the community feed."
+                        : "Your dance passed review.",
           }
         : {
             title: "Not passed",

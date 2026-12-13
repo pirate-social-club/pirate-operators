@@ -1,3 +1,4 @@
+import { VIDEO_PIN_PATH } from "../../packages/community-media/video-pin.ts";
 import {
   canonical,
   CommunityError,
@@ -98,9 +99,11 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         request.method === "POST" &&
           url.origin === d.origin &&
           !url.search &&
-          ["/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
-            url.pathname,
-          ),
+          [
+            VIDEO_PIN_PATH,
+            "/v1/owner-releases/pin",
+            "/v1/owner-releases/pin/status",
+          ].includes(url.pathname),
         "not_found",
         404,
       );
@@ -210,6 +213,27 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           beforePurchaseMs += Date.now() - t0;
         }
       };
+      const checkClosingConfiguration = async () => {
+        const closing = await readFreshConfiguration();
+        insist(
+          canonical(closing) === canonical(openingConfig),
+          "community_authority_changed",
+          403,
+        );
+      };
+      if (url.pathname === VIDEO_PIN_PATH) {
+        const response = await input.pins.video(
+          request,
+          openingConfig,
+          grant,
+          beforePurchase,
+        );
+        // Match Song pins. A confirmed, freshly authorized purchase has
+        // already committed. Never conceal its receipt behind a later drift.
+        if (response.status !== 200 || !beforePurchaseCompleted)
+          await checkClosingConfiguration();
+        return response;
+      }
       const baseTransport = input.source.transport;
       const timedCanonicalTransport = async (canonicalRequest: Request) => {
         const t0 = Date.now();
@@ -271,12 +295,7 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         response.status === 202 ||
         (response.status === 200 && !beforePurchaseCompleted)
       ) {
-        const closing = await readFreshConfiguration();
-        insist(
-          canonical(closing) === canonical(openingConfig),
-          "community_authority_changed",
-          403,
-        );
+        await checkClosingConfiguration();
       }
       let outcome: CommunityPinTimingEvent["outcome"] = "error";
       let code: string | undefined;

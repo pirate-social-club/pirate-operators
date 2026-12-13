@@ -2,6 +2,7 @@
 // Exact source and dependency differences: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 import { Show } from "solid-js";
 import { CommunityNavigation } from "./community-navigation.tsx";
+import { ComingSoonRow, IconStorefront } from "./coming-soon.tsx";
 import {
   notificationsNavigation,
   type CommunityNavigationState,
@@ -17,6 +18,8 @@ export interface NavigationDrawerProps {
   readonly onNavigate: (href: string) => void;
   readonly onRetry: () => void;
   readonly notificationsHref?: string;
+  /** List the Store as Coming soon until it opens. */
+  readonly storeComingSoon?: boolean;
 }
 
 /** Phone tabs carry For You, Your Songs, Wallet, Notifications, and Profile; this drawer carries communities. */
@@ -26,6 +29,13 @@ export function NavigationDrawer(props: NavigationDrawerProps) {
       aria-label="Community navigation"
       class="flex h-full min-h-0 flex-col gap-6 overflow-y-auto p-4 pt-[calc(env(safe-area-inset-top)+3.5rem)]"
     >
+      <Show when={props.storeComingSoon}>
+        <ComingSoonRow
+          class="min-h-11"
+          icon={<IconStorefront class="size-5" />}
+          label="Store"
+        />
+      </Show>
       <Show when={props.notificationsHref}>
         <a
           class="flex min-h-11 items-center rounded-lg px-3 py-2 text-sidebar-foreground hover:bg-sidebar-accent"

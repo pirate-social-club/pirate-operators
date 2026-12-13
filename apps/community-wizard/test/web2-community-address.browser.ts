@@ -1,0 +1,321 @@
+import { expect, test as base, type Page } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+import { hostedOriginFixture, origin, roles } from "../../../test/fixtures/web2-hosted-origin.ts";
+import { createWizardServer } from "../server/http.ts";
+import { createWeb2DnsSetup } from "../server/web2-dns-setup.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
+
+type Kind = "hns" | "ens";
+const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+const signingOrigin = "https://127.0.0.1:9443";
+
+async function runner(
+  page: Page,
+  kinds: Kind[],
+  dns: boolean,
+  after: (cleanup: () => Promise<void>) => void,
+) {
+  const f = await hostedOriginFixture({ after });
+  if (kinds.length) f.inputs.hostedOrigin!.verifier.kinds = kinds;
+  else delete f.inputs.hostedOrigin;
+  if (dns) {
+    f.inputs.dns = await createWeb2DnsSetup({
+      directory: f.directory,
+      resolver: {
+        resolveTxt: async () => [[f.inputs.dns!.snapshot().challenge!.value]],
+        resolve4: async () => [],
+        resolve6: async () => [],
+      },
+    });
+  }
+  // Already accepted storage and speech. No provider calls or wallet signatures.
+  const unused = async (): Promise<never> => {
+    throw Error("unexpected storage effect");
+  };
+  f.inputs.mediaStorage = {
+    status: async () => ({
+      generation: 1,
+      savedAt: f.state.now,
+      check: { pinCount: 0, responseSha256: "a".repeat(64), checkedAt: f.state.now },
+      observation: { outcome: "ok", checkedAt: f.state.now },
+    }),
+    activeGeneration: unused,
+    checkAndSave: unused,
+    reconcile: unused,
+    recheckActive: unused,
+    useToken: unused,
+    dispose() {},
+  };
+  f.inputs.signingOrigin = signingOrigin;
+  const web2 = await f.open();
+  const server = createWizardServer(
+    undefined,
+    fileURLToPath(new URL("../dist", import.meta.url)),
+    { infisical: false, cloudflare: false },
+    { web2, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const target = server.address();
+  if (!target || typeof target === "string") throw Error("missing fixture port");
+  const local = "http://127.0.0.1:" + target.port;
+  // Simulate only the connect reply in the owned window. The installed client
+  // and the mounted handler still exchange their actual requests and views.
+  await page.context().route(signingOrigin + "/operator-signing?*", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<script>
+      const parentOrigin = ${JSON.stringify(local)};
+      addEventListener("message", ({origin, data}) => {
+        if (origin !== parentOrigin || data.purpose !== "connect") return;
+        const {protocol, channel, purpose, network, requestDigest} = data;
+        opener.postMessage({protocol, channel, purpose, network, requestDigest,
+          kind:"response", status:"connected", address:${JSON.stringify(roles.controller)}}, parentOrigin);
+      });
+      opener.postMessage({protocol:"pirate.web2-moss-window/1", kind:"ready"}, parentOrigin);
+    </script>`,
+    }),
+  );
+  const writes: { action: string; body: unknown }[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().startsWith(local + "/api/web2/"))
+      writes.push({
+        action: new URL(request.url()).pathname.split("/").pop()!,
+        body: request.postDataJSON(),
+      });
+  });
+  await page.goto(local + "/?setup=linux-web2");
+  await page.getByLabel("Community name").fill("Sound club");
+  await button(page, "Continue").click();
+  await expect(page.getByRole("heading", { name: kinds.length ? "Domains" : "Addresses" })).toBeVisible();
+  return { ...f, web2, writes };
+}
+
+const test = base.extend<{ start: (kinds: Kind[], dns?: boolean) => ReturnType<typeof runner> }>({
+  start: async ({ page }, use) => {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      await use((kinds, dns = false) => runner(page, kinds, dns, (cleanup) => cleanups.unshift(cleanup)));
+    } finally {
+      for (const cleanup of cleanups) await cleanup();
+    }
+  },
+});
+
+for (const kind of ["ens", "hns"] as const) {
+  test(
+    kind + " alone verifies control and reviews the issued HTTPS origin",
+    async ({ page, start }, info) => {
+      const f = await start([kind]);
+      const ens = kind === "ens";
+      const label = ens ? "ENS name" : "Handshake TLD";
+      const address = { kind, name: ens ? "sound.eth" : "sound" };
+      const entrance = address.name;
+      await expect(button(page, "Add Web2 domain")).toHaveCount(0);
+      await expect(button(page, ens ? "Add Handshake TLD" : "Add ENS name")).toHaveCount(0);
+      await expect(button(page, "Continue")).toBeDisabled();
+      await button(page, "Add " + label).click();
+      for (const invalid of ens
+        ? ["sound", "sound.eth.limo", "a".repeat(60) + ".eth"]
+        : ["club.sound", "ab--cd", "a".repeat(64)]) {
+        await page.getByLabel(label).fill(invalid);
+        await button(page, "Continue").click();
+        await expect(page.getByLabel(label)).toHaveAttribute("aria-invalid", "true");
+      }
+      await page.getByLabel(label).fill(ens ? " SOUND.ETH " : "Sound");
+      await button(page, "Continue").click();
+      await expect(page.getByText(entrance, { exact: true })).toBeVisible();
+      await expect(page.getByText("Connected")).toHaveCount(0);
+      await expect(page.getByText("Not verified yet")).toBeVisible();
+      await button(page, "Continue").click();
+      await button(page, "Save").click();
+      const revision = f.web2.snapshot().revision;
+      f.state.invalidName = ens;
+      f.state.dropAllocation = !ens;
+      await button(page, "Connect wallet").click();
+      if (ens) {
+        await expect(page.getByRole("alert")).toContainText("Couldn’t verify");
+        expect(f.attempts).toHaveLength(0);
+        expect(f.web2.snapshot().communityAddress).toBeNull();
+        f.state.invalidName = false;
+        await button(page, "Connect wallet").click();
+      } else {
+        await expect(page.getByText(/Couldn’t reserve/)).toBeVisible();
+        expect(f.web2.snapshot().selection).toBeNull();
+        expect(f.web2.snapshot().communityAddress).toEqual(address);
+        await expect(button(page, "Addresses")).toHaveCount(0);
+        const retained = f.web2.snapshot().revision;
+        f.state.dropAllocation = false;
+        await page.reload();
+        await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+        expect(f.writes.at(-1)).toEqual({ action: "resume-prepare", body: { revision: retained } });
+        expect(f.attempts[1]).toEqual(f.attempts[0]);
+      }
+      await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+      await expect(page.getByText(entrance, { exact: true }).first()).toBeVisible();
+      await expect(page.getByText(origin, { exact: true })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
+      expect(f.writes.filter((w) => w.action.startsWith("dns-"))).toEqual([]);
+      const prepares = f.writes.filter((w) => w.action === "prepare");
+      expect(prepares).toHaveLength(ens ? 2 : 1);
+      expect(prepares[0].body).toEqual({ revision, ...roles, communityAddress: address });
+      expect(f.preparations).toHaveLength(1);
+      await page.setViewportSize({ width: 390, height: 844 });
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      await page.screenshot({ path: info.outputPath(kind + "-approval.png") });
+    },
+  );
+}
+
+test("DNS-only setup still requires proof and omits communityAddress", async ({ page, start }) => {
+  const f = await start([], true);
+  await expect(page.getByText(/Handshake|ENS name/)).toHaveCount(0);
+  await button(page, "Add domain").click();
+  await page.getByLabel("Domain").fill("audio.example");
+  await button(page, "Continue").click();
+  await button(page, "Check").click();
+  await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  const revision = f.web2.snapshot().revision;
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  expect(f.writes.at(-1)).toEqual({ action: "prepare", body: { revision, ...roles } });
+  expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
+  expect(f.attempts).toHaveLength(0);
+});
+
+test("explicitly removing the verified domain allows a named choice and a lost reply resumes the original reservation", async ({
+  page,
+  start,
+}, info) => {
+  const f = await start(["ens", "hns"], true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+  await page.screenshot({ path: info.outputPath("domains.png") });
+  await button(page, "Add Web2 domain").click();
+  await page.getByLabel("Domain").fill("audio.example");
+  await button(page, "Continue").click();
+  await button(page, "Check").click();
+  await expect(page.getByText("Domain control verified")).toBeVisible();
+  await expect(button(page, "Add Handshake TLD")).toHaveCount(0);
+  await expect(button(page, "Add ENS name")).toHaveCount(0);
+  const challenge = f.web2.snapshot().dns!.challenge!.value;
+  await button(page, "Remove domain from setup").click();
+  await expect(page.getByText("audio.example")).toHaveCount(0);
+  expect(f.web2.snapshot().dns?.selection).toBeNull();
+  expect(f.attempts).toHaveLength(0);
+  await button(page, "Add Handshake TLD").click();
+  await page.getByLabel("Handshake TLD").fill("sound");
+  await expect(page.getByText(/club\.sound/)).toBeVisible();
+  await button(page, "Continue").click();
+  await button(page, "Change sound").click();
+  await expect(page.getByLabel("Handshake TLD")).toHaveValue("sound");
+  await button(page, "Back").click();
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("Sound.eth");
+  await button(page, "Continue").click();
+  await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
+  await expect(page.getByText("audio.example")).toHaveCount(0);
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  const revision = f.web2.snapshot().revision;
+  f.state.dropAllocation = true;
+  await page.route(
+    "**/api/web2/prepare",
+    async (route) => {
+      await route.fetch();
+      await route.abort();
+    },
+    { times: 1 },
+  );
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("heading", { name: "Setup stopped" })).toBeVisible();
+  const retained = f.web2.snapshot().revision;
+  f.state.dropAllocation = false;
+  await button(page, "Try again").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  expect(f.writes.filter((w) => w.action !== "identity-save")).toEqual([
+    { action: "dns-select", body: expect.objectContaining({ hostname: "audio.example" }) },
+    { action: "dns-check", body: expect.any(Object) },
+    { action: "dns-clear", body: expect.objectContaining({ hostname: "audio.example", challenge }) },
+    { action: "prepare", body: { revision, ...roles, communityAddress: { kind: "ens", name: "sound.eth" } } },
+    { action: "resume-prepare", body: { revision: retained } },
+  ]);
+  expect(f.attempts[1]).toEqual(f.attempts[0]);
+  expect(f.web2.snapshot().selection?.origin).toBe(origin);
+});
+
+test("a rejected allocation never enables approval, and an expired proof needs a fresh check", async ({
+  page,
+  start,
+}) => {
+  const f = await start(["ens"]);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  f.state.wrongAllocation = true;
+  await button(page, "Connect wallet").click();
+  await expect(page.getByText(/couldn’t authenticate the reserved HTTPS address/)).toBeVisible();
+  expect(f.web2.snapshot().selection).toBeNull();
+  f.state.wrongAllocation = false;
+  f.state.now += 61;
+  f.state.expired = true;
+  await button(page, "Try again").click();
+  await expect(page.getByText(/Couldn’t verify/)).toBeVisible();
+  expect(f.attempts).toHaveLength(1);
+  expect(f.preparations).toHaveLength(0);
+  await expect(button(page, "Approve")).toHaveCount(0);
+  await expect(button(page, "Connect wallet")).toHaveCount(0);
+  f.state.expired = false;
+  await button(page, "Try again").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  expect(f.attempts[1]).toEqual(f.attempts[0]);
+  expect(f.writes.filter((w) => w.action === "prepare")).toHaveLength(1);
+  expect(f.writes.filter((w) => w.action === "resume-prepare")).toHaveLength(2);
+});
+
+test("a conflicting reservation allows a different name without repeating the original", async ({ page, start }) => {
+  const f = await start(["ens"]);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("taken.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  f.state.reserved = true;
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("alert")).toContainText("already reserved");
+  await button(page, "Addresses").click();
+  await button(page, "Change taken.eth").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  expect(f.attempts).toHaveLength(1);
+  await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
+});
+
+test("a verified domain in another tab displaces a stale ENS draft before reservation", async ({ page, start }) => {
+  const f = await start(["ens"], true);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  await f.web2.send("dns-select", { name: "Sound club", hostname: "audio.example" });
+  await f.web2.send("dns-check", {});
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("alert")).toContainText("A domain was verified in another window");
+  await expect(page.getByText("audio.example", { exact: true })).toBeVisible();
+  expect(f.attempts).toHaveLength(0);
+  expect(f.preparations).toHaveLength(0);
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
+  expect(f.attempts).toHaveLength(0);
+});

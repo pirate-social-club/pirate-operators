@@ -43,10 +43,12 @@ import type { InstalledTarget } from "../deploy/linux/local-target-controller.ts
 import type { Web2PublishingActivation } from "../packages/community/web2-publishing-activation.ts";
 import { ownerGrantDigest } from "../packages/release/owner-grant.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
+import { pairedNamedOrigin } from "./fixtures/paired-named-origin.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 import { elevenLabsAccepts } from "./fixtures/elevenlabs.ts";
 
-test("production paired setup recovers the registrar's original after a lost prepare reply", async (t) => {
+for (const mode of ["DNS", "ENS", "HNS"] as const)
+test("production paired setup " + mode + " recovers the registrar's original after a lost prepare reply", async (t) => {
   // Miniflare's optional Request.cf metadata download has no role in this local proof.
   const previous = process.env.CLOUDFLARE_CF_FETCH_ENABLED;
   process.env.CLOUDFLARE_CF_FETCH_ENABLED = "false";
@@ -62,7 +64,9 @@ test("production paired setup recovers the registrar's original after a lost pre
   });
   const installed = await services.linuxInputs();
   const policy = parsePolicyDocument(installed.record.body.publisherPolicy);
-  const hostname = "wizard-community.example", ipv4 = "203.0.113.10";
+  const named = mode === "DNS" ? undefined
+    : await pairedNamedOrigin(evidence, policy, installed.installationId, mode === "ENS" ? "ens" : "hns");
+  const hostname = named ? new URL(named.origin).hostname : "wizard-community.example", ipv4 = "203.0.113.10";
   const socket = createSocket("udp4");
   const resolver = new Resolver({ timeout: 1000, tries: 1 });
   const txtName = "_pirate-challenge." + hostname;
@@ -150,7 +154,8 @@ test("production paired setup recovers the registrar's original after a lost pre
           }), { mode: 0o600, flag: "wx" });
         }
         return createProductionWeb2BootstrapInputs(configPath, {
-          hostedTransport: transport, managedTransport: installed.transport, dnsResolver: resolver,
+          hostedTransport: transport, managedTransport: installed.transport,
+          ...(named ? { hostedOrigin: named.ports } : { dnsResolver: resolver }),
           pinTransport, contentTransport: pinTransport, speechTransport,
         });
       },
@@ -163,37 +168,53 @@ test("production paired setup recovers the registrar's original after a lost pre
   assert.equal((await f.raw("POST", "/api/web2/dns-select", {}, { csrf: "incorrect" })).status, 403);
   const initial = await f.state();
   assert.equal(initial.phase, "empty");
-  assert.equal(initial.dns?.control, "unstarted");
+  const preparedInput = { ...f.prepareInput, ...(named ? { communityAddress: named.address } : {}) };
   assert.deepEqual(initial.serverPublisher, {
     address: services.registration.scope.publisher, custodyBindingDigest: services.registration.custody.custodyBindingDigest,
   });
-  const selected = await f.send("dns-select", { name: f.communityName, hostname });
-  const challenge = selected.dns?.challenge;
-  assert(challenge && challenge.expiresAt > Date.now());
-  assert.equal(challenge.txtName, txtName);
-  assert.equal((await f.send("dns-check", {})).dns?.control, "mismatch");
-  const refused = await f.prepareResponse();
-  assert.equal(refused.status, 409);
-  assert.equal(refused.body.code, "web2_dns_control_required");
-  assert.equal(await f.preparationCount(), 0);
-  txtValue = challenge.value;
-  const verified = (await f.send("dns-check", {})).dns;
-  assert.equal(verified?.control, "verified");
-  assert.equal(verified.verifiedHostname, hostname);
-  assert.deepEqual(verified.routingAddresses, [ipv4]);
-  for (const question of ["A " + hostname, "AAAA " + hostname, "TXT " + txtName]) assert(questions.includes(question));
-
+  let verified = initial.dns;
+  let challenge = initial.dns?.challenge;
+  if (named) {
+    assert.equal(initial.dns, null);
+    assert.deepEqual(initial.supportedCommunityAddresses, [named.address.kind]);
+    assert.equal((await f.post("dns-select", { name: f.communityName, hostname })).status, 503);
+    assert.equal((await f.post("prepare", { ...preparedInput, origin: named.origin })).status, 400);
+    await f.send("identity-save", { name: f.communityName });
+    assert.equal(named.count(), 0);
+  } else {
+    assert.equal(initial.dns?.control, "unstarted");
+    assert.deepEqual(initial.supportedCommunityAddresses, []);
+    const unsupported = await f.post("prepare", { ...preparedInput, communityAddress: { kind: "ens", name: "sound.eth" } });
+    assert.equal(unsupported.status, 503);
+    assert.equal(unsupported.body.code, "web2_origin_issuer_unavailable");
+    const selected = await f.send("dns-select", { name: f.communityName, hostname });
+    challenge = selected.dns?.challenge;
+    assert(challenge && challenge.expiresAt > Date.now());
+    assert.equal(challenge.txtName, txtName);
+    assert.equal((await f.send("dns-check", {})).dns?.control, "mismatch");
+    const refused = await f.prepareResponse();
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, "web2_dns_control_required");
+    assert.equal(await f.preparationCount(), 0);
+    txtValue = challenge.value;
+    verified = (await f.send("dns-check", {})).dns;
+    assert.equal(verified?.control, "verified");
+    assert.equal(verified.verifiedHostname, hostname);
+    assert.deepEqual(verified.routingAddresses, [ipv4]);
+    for (const question of ["A " + hostname, "AAAA " + hostname, "TXT " + txtName]) assert(questions.includes(question));
+  }
   const saved = await f.send("storage-save", { requestId: randomBytes(16).toString("hex"), token, baseGeneration: null });
   assert.equal(saved.mediaStorage?.state, "saved");
-  const noSpeech = await f.prepareResponse();
+  const noSpeech = await f.post("prepare", preparedInput);
   assert.equal(noSpeech.status, 409);
   assert.equal(noSpeech.body.code, "web2_speech_credential_required");
   assert.equal(await f.preparationCount(), 0);
   const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: speechKey, baseGeneration: null });
   assert.equal(savedSpeech.speechCredential?.state, "saved");
-  assert(challenge.expiresAt > Date.now());
+  if (named) assert.equal(named.count(), 0);
+  else assert(challenge && challenge.expiresAt > Date.now());
   f.dropPrepareReply();
-  const lost = await f.prepare();
+  const lost = await f.send("prepare", preparedInput);
   assert.equal(lost.phase, "unknown");
   assert.equal(lost.challenge, null);
   assert(lost.selection);
@@ -211,7 +232,12 @@ test("production paired setup recovers the registrar's original after a lost pre
   assert.equal(reopened.phase, "unknown");
   assert.deepEqual(reopened.dns, verified);
   assert.deepEqual(reopened.selection, lost.selection);
-  assert(challenge.expiresAt > Date.now());
+  if (named) {
+    assert.equal(named.count(), 1);
+    assert.deepEqual(reopened.communityAddress, named.address);
+    assert.equal(reopened.selection?.name, f.communityName);
+    assert.deepEqual(questions, []);
+  } else assert(challenge && challenge.expiresAt > Date.now());
   const recovered = await f.send("resume-prepare", {});
   assert.equal(recovered.phase, "prepared");
   assert.deepEqual(recovered.selection, lost.selection);
@@ -232,7 +258,7 @@ test("production paired setup recovers the registrar's original after a lost pre
     scope: "Local paired setup through registrar preparation and restart", chainId: policy.deployment.chainId,
     revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
     diffSha256: hashText(execFileSync("git", ["diff", "--no-ext-diff", "HEAD"], { encoding: "utf8" })),
-    dnsQuestions: questions, verifiedHostname: verified.verifiedHostname, routingAnswers: verified.routingAddresses,
+    mode, dnsQuestions: questions, verifiedHostname: verified?.verifiedHostname, routingAnswers: verified?.routingAddresses,
     phases: [initial.phase, lost.phase, reopened.phase, recovered.phase], selection: recovered.selection,
     enrollmentId: durable.id, requestHash: durable.request_hash, enrollmentSha256: hashText(durable.body),
     planCommitment: before.plan.commitment, prepareRows: await f.preparationCount(), pinAdds: added.length,

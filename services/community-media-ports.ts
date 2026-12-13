@@ -15,16 +15,31 @@ import type {
 } from "../packages/community-media/repository.ts";
 
 export interface CommunityMediaPorts {
+  video?: {
+    /** Local publishing inputs. Existing public reads need no signing authority. */
+    publishingAvailable?(): boolean;
+    /** Verified Directory view. Reading never requires the signing key. */
+    currentConfiguration(): Promise<
+      import("../packages/community/config-manifest.ts").CommunityConfig
+    >;
+    posting(): import("../packages/community/publication-posting.ts").PostingPorts;
+    reads: import("./community-public.ts").PublicReadPorts;
+    pin(request: Request): Promise<Response>;
+  };
   repository: MediaRepository;
   bucket: R2Bucket;
   now(): number;
   active(actor: MediaActor): Promise<boolean>;
-  song(key: string, revision: number): Promise<PublishedMediaSong>;
+  song(
+    key: string,
+    revision: number,
+    head?: import("../packages/community-media/video-post.ts").VideoHead,
+  ): Promise<PublishedMediaSong>;
   /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
   songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
   /** Ordinary public-video authority for a signed-in community account (no join
-   * gate). There is no per-member grant and no song-level veto: every song is
-   * available for member videos. Opt-in and Pass gate Dance release. */
+   * gate). Durable posts additionally honor the verified song terms.
+   * Opt-in and Pass gate Dance release. */
   publicPosting(
     actor: MediaActor,
     song: PublishedMediaSong,

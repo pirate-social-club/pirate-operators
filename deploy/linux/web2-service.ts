@@ -309,10 +309,8 @@ export class Web2ServiceStartupFailure extends AggregateError {
     this.shutdownService = shutdownService;
   }
 }
-export async function launchWeb2LocalInstallation(
-  config: Web2LocalInstallationConfiguration,
-  signal?: AbortSignal,
-) {
+/** Acquire the verified foreground lease without starting any listeners or jobs. */
+export async function openWeb2ServiceInputs(config: Web2LocalInstallationConfiguration) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
     "release",
@@ -372,19 +370,32 @@ export async function launchWeb2LocalInstallation(
     "genuine_web2_installed_backend_required",
   );
   const inputs = await loaded.createWeb2BootstrapInputs();
-  assert(
-    canonicalDigest(inputs.binding.bootstrap) ===
-      canonicalDigest(config.release) &&
-      canonicalDigest(inputs.binding.trust) === canonicalDigest(config.trust) &&
-      inputs.binding.lease.installationId === runtime.installationId,
-    "installed_web2_backend_changed",
-  );
-  assert.deepEqual(
-    await readPrivateJSON(config.runtimeProfileFile),
-    selected,
-    "web2_launch_selection_changed",
-  );
-  await verifyWeb2BootstrapRelease(config.release, config.trust);
+  try {
+    assert(
+      canonicalDigest(inputs.binding.bootstrap) ===
+        canonicalDigest(config.release) &&
+        canonicalDigest(inputs.binding.trust) === canonicalDigest(config.trust) &&
+        inputs.binding.lease.installationId === runtime.installationId,
+      "installed_web2_backend_changed",
+    );
+    assert.deepEqual(
+      await readPrivateJSON(config.runtimeProfileFile),
+      selected,
+      "web2_launch_selection_changed",
+    );
+    await verifyWeb2BootstrapRelease(config.release, config.trust);
+    return { inputs, runtime, execution };
+  } catch (error) {
+    await inputs.closeControl();
+    throw error;
+  }
+}
+
+export async function launchWeb2LocalInstallation(
+  config: Web2LocalInstallationConfiguration,
+  signal?: AbortSignal,
+) {
+  const { inputs, runtime, execution } = await openWeb2ServiceInputs(config);
   const installation = await createWeb2BootstrapInstallation(
       inputs.binding,
       runtime.wizardDirectory,

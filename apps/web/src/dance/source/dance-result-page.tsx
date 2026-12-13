@@ -8,15 +8,8 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import {
-  Button,
-  ErrorState,
-  IconArrowLeft,
-  IconButton,
-  StatusGlyph,
-  type StatusGlyphKind,
-  Type,
-} from "../design-system.ts";
+import { Button, IconArrowLeft, IconButton, Type } from "../../design-system.ts";
+import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { privateAccessLost } from "../client.ts";
 import {
   assertCurrent,
@@ -132,7 +125,7 @@ export function DanceResultPage(props: {
   onCleanup(() => {
     active = false;
     unsubscribeDenial?.();
-    clear();
+    request?.abort();
     controller.dispose();
   });
   const review = () => {

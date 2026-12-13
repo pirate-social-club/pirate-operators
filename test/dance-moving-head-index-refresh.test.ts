@@ -1,3 +1,4 @@
+import { publicSongs } from "../services/community-public.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -33,6 +34,7 @@ import { MemorySqliteD1 } from "./dance-sqlite-fixture.ts";
 async function makeMovingHeadFixture(options: {
   seedCursor?: { nextBlock: string; checkpointHash: string | null } | null;
   seedPostRow?: boolean;
+  extraEvents?: { kind: 0 | 1; count: number };
   latestBlock?: bigint;
   registrationBlock?: bigint;
 } = {}) {
@@ -275,7 +277,14 @@ async function makeMovingHeadFixture(options: {
         toBlock: args.toBlock,
       });
       if (args.fromBlock <= postBlock && postBlock <= args.toBlock) {
-        return [publishedLog];
+        const extra = options.extraEvents;
+        if (!extra) return [publishedLog];
+        const events = Array.from({ length: extra.count }, (_, index) => ({
+          ...publishedLog,
+          logIndex: index + 1,
+          args: { ...publishedLog.args, kind: extra.kind, postId: dh(1000 + index) },
+        }));
+        return [publishedLog, ...events];
       }
       return [];
     },
@@ -316,27 +325,24 @@ async function makeMovingHeadFixture(options: {
     return new Response("not found", { status: 404 });
   };
 
-  const resources = createDanceSongResources({
-    db: db.asD1(),
-    config,
-    reads: {
-      client,
-      profile: {
-        address: postsContract,
-        runtimeCodeHash: keccak256(code),
-        deploymentBlock: 1n,
-      },
-      transport,
-      ...(options.registrationBlock !== undefined
-        ? {
-            registrationBlock: async () => {
-              state.registrationBlockCalls++;
-              return options.registrationBlock;
-            },
-          }
-        : {}),
+  const reads = {
+    client,
+    profile: {
+      address: postsContract,
+      runtimeCodeHash: keccak256(code),
+      deploymentBlock: 1n,
     },
-  });
+    transport,
+    ...(options.registrationBlock !== undefined
+      ? {
+          registrationBlock: async () => {
+            state.registrationBlockCalls++;
+            return options.registrationBlock;
+          },
+        }
+      : {}),
+  };
+  const resources = createDanceSongResources({ db: db.asD1(), config, reads });
 
   const readCursor = () =>
     db.sqlite
@@ -358,6 +364,7 @@ async function makeMovingHeadFixture(options: {
     blockHashes,
     hashForBlock,
     readCursor,
+    reads,
     close: () => db.close(),
   };
 }
@@ -559,4 +566,52 @@ test("reorg checkpoint mismatch and malformed cursor fail closed", async (t) => 
       checkpoint_hash: badCheckpoint,
     });
   }
+});
+
+test("a song remains discoverable among more than 100 video revisions", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 104n,
+    registrationBlock: 95n,
+    extraEvents: { kind: 1, count: 101 },
+  });
+  t.after(() => f.close());
+
+  const pub = await f.resources.publication(f.songKey, f.selected);
+  assert.equal(pub.title, "Moving Head Song");
+  assert.equal(f.readCursor()?.next_block, "104");
+  assert.equal(f.readCursor()?.checkpoint_hash, f.hashForBlock(103n));
+  const rows = f.db.sqlite.prepare("SELECT post_id FROM public_post_revisions").all();
+  assert.deepEqual(rows.map((row) => row.post_id), [f.post.postId]);
+});
+
+test("an oversized song page still fails before advancing the index", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 104n,
+    registrationBlock: 95n,
+    extraEvents: { kind: 0, count: 100 },
+  });
+  t.after(() => f.close());
+
+  await assert.rejects(
+    f.resources.publication(f.songKey, f.selected),
+    { message: "public_index_page_too_large", status: 503 },
+  );
+  assert.equal(f.readCursor(), undefined);
+});
+
+test("a caller-pinned Song read uses the historical height with a newer cursor", async (t) => {
+  const f = await makeMovingHeadFixture({ latestBlock: 104n });
+  t.after(() => f.close());
+  const read = (blockNumber: bigint, blockHash = f.hashForBlock(blockNumber)) =>
+    publicSongs(f.db.asD1(), f.config, f.reads, undefined, { blockNumber, blockHash });
+  assert.equal((await read(103n)).length, 1);
+  assert.deepEqual(await read(99n), []);
+  assert.equal((await read(100n))[0]!.post.postId, f.post.postId);
+  await assert.rejects(read(104n), /posts_not_confirmed/);
+  await assert.rejects(read(100n, f.hashForBlock(101n)), /video_head_changed/);
+  assert.equal(f.readCursor()?.next_block, "104");
 });

@@ -17,8 +17,8 @@ import {
   TokenUSDC,
   TokenUSDT,
   cn,
+  type Web3IconProps,
 } from "../../design-system.ts";
-import type { Web3IconProps } from "@/components/media/web3-icons";
 import type { WalletHubChainId, WalletHubToken } from "./wallet-hub.types";
 
 import cosmosIconUrl from "./assets/cosmos.png?no-inline";

@@ -20,7 +20,7 @@ import {
   Button,
   MobilePageHeader,
   Spinner,
-} from "./reference-ui.ts";
+} from "../design-system.ts";
 
 export interface MediaUploadProps {
   client: MediaClient;
@@ -146,6 +146,7 @@ export function MediaUpload(props: MediaUploadProps) {
             purpose: props.purpose,
             // Clicking the reference Post action is explicit public-release consent.
             publicConsent: props.purpose === "public-feed",
+            ...(props.purpose === "public-feed" ? { publicationConsent: "pirate.public-video/1" as const } : {}),
           });
     setStatus(reserved);
     controller = new AbortController();

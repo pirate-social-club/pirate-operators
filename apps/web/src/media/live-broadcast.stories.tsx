@@ -66,6 +66,7 @@ function ports(): LiveBroadcastPorts {
 function LiveBroadcastFixture() {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
+      <h1 class="sr-only">Broadcast studio</h1>
       <LiveBroadcastFlow onClose={() => undefined} ports={ports()} />
     </main>
   );
@@ -114,6 +115,11 @@ export const MobilePreview: Story = {
 };
 export const DesktopPreview: Story = {
   name: "Desktop preview",
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { level: 1, name: "Broadcast studio" })).toBeInTheDocument();
+    await expect(await canvas.findByRole("button", { name: "Go live" })).toBeDisabled();
+  },
   globals: { viewport: { value: "liveDesktop" } },
 };
 export const MobileLive: Story = {

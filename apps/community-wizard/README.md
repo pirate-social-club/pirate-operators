@@ -2,10 +2,12 @@
 
 ## Current delivery contract, 2026-11-14
 
-The browser uses Solid and `@solidjs/web` 2.0.0-rc.21, with the matching signals
-and compiler, `@solidjs/vite-plugin` 3.0.0-next.57 and Vite 8.3.6. Its independent
-manifest and lockfile pin this cohort explicitly. Keep those packages aligned
-when updating the runtime, and run both the package check and browser journey.
+The browser uses Solid, `@solidjs/web` and signals 2.0.5, the compiler 2.0.4,
+`@solidjs/vite-plugin` 3.0.1 and Vite 8.3.6. Keep the runtime and TypeScript
+versions aligned with web. Both apps use the [same UI kit and Kobalte
+archives](../web/README.md#design-system-packaging). Route kit imports through
+`src/design-system.ts`. Run `npm run check`, `npm run test:stories` and
+`npm run test:browser` after changes.
 
 The Wizard's v1 target is one fresh supported Linux installation with browser
 setup, a real ordinary HTTPS community, automatic community registration,

@@ -6,7 +6,6 @@ import {
   Card,
   CardContent,
   CommunityAvatar,
-  ErrorState,
   IconArrowDown,
   IconArrowLeft,
   IconArrowUp,
@@ -29,6 +28,7 @@ import {
   buttonVariants,
   cn,
 } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -202,6 +202,7 @@ function CommentComposerBar(props: {
       }
     >
       <form
+        aria-label="Comment on this song"
         class={cn("flex w-full items-center gap-2", props.class)}
         onSubmit={(event) => {
           event.preventDefault();
@@ -376,9 +377,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           fallback={
             <Card>
               <CardContent class="p-6">
-                <Type aria-live="polite" role="status" variant="body">
-                  Loading song…
-                </Type>
+                <div role="status">
+                  <Type as="h1" variant="body">Loading song…</Type>
+                </div>
               </CardContent>
             </Card>
           }
@@ -702,15 +703,15 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
             }}
           </Show>
         </Show>
-      </main>
 
-      <Show when={props.post && !props.loading ? props.commentComposer : undefined}>
-        {(composer) => (
-          <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:hidden">
-            <CommentComposerBar composer={composer()} />
-          </div>
-        )}
-      </Show>
+        <Show when={props.post && !props.loading ? props.commentComposer : undefined}>
+          {(composer) => (
+            <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:hidden">
+              <CommentComposerBar composer={composer()} />
+            </div>
+          )}
+        </Show>
+      </main>
 
       <Modal open={earnOpen()} onOpenChange={setEarnOpen}>
         <ModalContent

@@ -3,16 +3,16 @@
 // docs/v1-dance-owner-ui-comparison.json. No centralized runtime is retained.
 import { createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { Button } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
-import { ActionFooterShell } from "@/patterns/layout/action-footer-shell/action-footer-shell";
-import { MobilePageHeader } from "@/patterns/navigation/mobile-page-header/mobile-page-header";
 import {
+  Button,
+  Type,
+  ActionFooterShell,
+  MobilePageHeader,
   Modal,
   ModalContent,
   ModalHeader,
   ModalTitle,
-} from "@/patterns/overlays/modal/modal";
+} from "../design-system.ts";
 import type { DanceReview } from "../../../../packages/dance/contracts.ts";
 import { danceStatus } from "./presentation.ts";
 

@@ -1,0 +1,15 @@
+--- a/src/patterns/navigation/sidebar/sidebar.tsx
++++ b/src/patterns/navigation/sidebar/sidebar.tsx
+@@ -4,5 +4,4 @@
+   createSignal,
+   Show,
+-  onCleanup,
+   type ParentProps,
+ } from "solid-js";
+@@ -77,5 +76,5 @@
+       };
+       window.addEventListener("keydown", handleKeyDown);
+-      onCleanup(() => window.removeEventListener("keydown", handleKeyDown));
++      return () => window.removeEventListener("keydown", handleKeyDown);
+     },
+   );

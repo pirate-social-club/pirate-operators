@@ -3,8 +3,7 @@
 // Exact blob/line and adapter map: docs/v1-dance-ui-provenance.json.
 import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
-import { Button } from "@/components/actions/button/button";
-import { Type } from "@/components/data-display/type/type";
+import { Button, Type } from "../design-system.ts";
 import type { AnyDanceQueue, AnyDanceReview } from "./capture.ts";
 import type {
   DanceOperatorQueue,

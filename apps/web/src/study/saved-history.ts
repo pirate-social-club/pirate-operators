@@ -57,7 +57,6 @@ export function createSavedStudyHistory(
   );
   onCleanup(() => {
     active = false;
-    setSaved(null);
   });
   const available = () => {
     const value = saved(),

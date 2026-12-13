@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import type { LearningActions } from "../karaoke/page.tsx";
 
 /** One mounted activity owns the shell's private history action at a time. */
@@ -35,3 +36,9 @@ export function createLearningActionOwner(
 }
 
 export type LearningActionOwner = ReturnType<typeof createLearningActionOwner>;
+
+/** A keyed activity claims and releases shell actions during mount and disposal. */
+export function createLearningActionState() {
+  const [actions, setActions] = createSignal<LearningActions | null>(null, { ownedWrite: true });
+  return { actions, owner: createLearningActionOwner(setActions) };
+}

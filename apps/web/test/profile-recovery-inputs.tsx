@@ -12,6 +12,7 @@ import type {
 
 export function ProfileRecoveryInput(props: {
   failureAt: "owner" | "receipt";
+  onMount?: (integration: ReturnType<typeof createCommunityProfileIntegration>) => void;
   status: number;
   body: string;
 }) {
@@ -85,6 +86,7 @@ export function ProfileRecoveryInput(props: {
     ready: () => true,
     client: () => client,
   });
+  props.onMount?.(integration);
   const fields = {
     displayName: "Fixture profile",
     bio: null,

@@ -2,6 +2,12 @@
 
 This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema upgrades and bounded reviewed schema upgrades (`0022_dance_private_practice.sql`, `0023_dance_private_verdict_release.sql`, `0024_reward_claim_expiry.sql`, and `0028_study_grader_v5.sql`, where `0024` adds `reward_offers.settled_at` and stamps existing settled rows with the migration grace timestamp, and `0028` rebuilds `study_attempts` with every saved attempt so that it also accepts Study grader v5).
 
+### Enabling Live after Study v5
+
+For an installation whose migration ledger ends at the reviewed `0028_study_grader_v5.sql` and has no earlier Live migrations, a Live-enabled release appends `0029_live.sql`. It adds the Live tables and indexes without rebuilding existing tables. A fresh Web2 release with Study v5 and Live uses the same sequence. The operator must also enable Live in the signed policy and provision the required service settings.
+
+Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. To return to the earlier schema after applying `0029`, use the verified pre-migration backup and restore procedure below.
+
 ## Operator Boot Selector and Phone Configuration
 
 Always start the installed Web2 control service through `deploy/linux/web2-service-boot.ts` pointing at the single persisted private boot entry `web2-local-installation.json` (mode `0600` inside a mode `0700` directory, exact 4 keys: `schema`, `release`, `trust`, `runtimeProfileFile`). The selector verifies the signed release inventory and runtime profile, strips ambient Node loader variables, and executes the verified release's packaged `toolchain/node`, `tsx` loader, and `web2-service.ts`.
@@ -15,6 +21,14 @@ Phone-host configuration requirements:
 3. Keep `fixtureTransport` absent from every phone-host graph and signed policy.
 4. Keep `readback.timeoutMs` at `60000` or higher (bounded up to `120000` ms) for real upstream readiness, and supply `readback.sessionCookieFile` only as a runtime-only mode-`0600` file so session cookies are never written into persisted journals or receipts.
 5. Keep `service-secrets/backend.json` (exact 17 keys), `web2-runtime-profile.json`, `web2-local-installation.json`, and all control/backup directories mode `0700`/`0600`.
+
+## Inspect local pin purchases
+
+With the installation stopped, run the existing `--action status` command using the private operation file that includes `serviceConfigurationFile`. The `pinJournalState` field reports local Song and video purchases in four states. A prepared purchase has no recorded dispatch. A running or uncertain purchase may already have reached storage. A confirmed purchase has a locally recorded result. The check never contacts storage, so `providerPresenceChecked` is always false.
+
+Pending removals can overlap those counts. Completed removals are excluded from active purchases. The separate `reservedHolds` count measures outstanding budget rows. One purchase can reserve multiple rows and holds may remain after a removal.
+
+When `available` is false, the counts are unknown. The reasons `service_configuration_absent` and `journal_absent` indicate missing inputs. The reason `journal_not_quiescent` indicates SQLite sidecars or a change during inspection. Other unreadable or inconsistent state returns `journal_unavailable`. Preserve the journal and its sidecars together for recovery. This command never retries a purchase or releases a hold.
 
 ## Upgrading an Installation with Private Practice, Dance or `.pirate` Names
 

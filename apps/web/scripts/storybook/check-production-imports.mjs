@@ -29,6 +29,11 @@ const supportPaths = [
   // Repo-level pure DTO builder for real private v2 captures (shared with
   // the node tests); traversed like the other support modules.
   "../../test/fixtures/dance-capture-v2.ts",
+  // The capture builder hashes its DTO with these three pure wire modules.
+  // Keep the list exact so any new dependency is checked in turn.
+  "../../packages/dance-chain/v2/wire.ts",
+  "../../packages/dance-chain/v2/wire-shapes.ts",
+  "../../packages/dance-chain/v2/abi.ts",
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
 ];
@@ -154,9 +159,20 @@ export function checkApp(root) {
   if (config.errors.length) throw new Error("Cannot parse app tsconfig");
 
   const cache = new Map();
+  const kitViolations = [];
+  const source = path.join(root, "src") + path.sep;
+  const facade = path.join(root, "src/design-system.ts");
   const importsOf = (file) => {
     if (cache.has(file)) return cache.get(file);
-    const resolved = runtimeSpecifiers(readFileSync(file, "utf8"), file).flatMap(
+    const text = readFileSync(file, "utf8");
+    if (file.startsWith(source) && file !== facade) {
+      // Check type-only imports too, without making them runtime graph edges.
+      for (const { fileName } of ts.preProcessFile(text).importedFiles) {
+        if (fileName.startsWith("@/") || /^@pirate\/web-solid-ui(?:\/|$)/u.test(fileName))
+          kitViolations.push(`${path.relative(root, file)} must use src/design-system.ts for ${fileName}`);
+      }
+    }
+    const resolved = runtimeSpecifiers(text, file).flatMap(
       (specifier) => {
         const owned =
           specifier.startsWith(".") ||
@@ -204,7 +220,7 @@ export function checkApp(root) {
       "No interaction, accessibility, service or native acceptance",
     ],
     stories: stories.map((file) => path.relative(root, file)),
-    violations,
+    violations: [...violations, ...kitViolations],
   };
 }
 

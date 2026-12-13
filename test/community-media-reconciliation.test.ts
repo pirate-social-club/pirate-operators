@@ -158,3 +158,54 @@ test("late-object deletion failure restores persisted pending erasure and quota"
     "uploading",
   );
 });
+
+for (const failure of ["committed", "missing", "withdrawn", "reclaimed", "wrong-post", "expired"] as const) {
+  test(`older public job loses binding response on its last attempt: ${failure}`, async (t) => {
+    const f = await fixture(t);
+    f.allowPublic();
+    const { id } = await f.reserve({ purpose: "public-feed", publicConsent: true });
+    await f.service.upload(id, actor, f.source);
+    const queued = await f.repository.get(id);
+    assert.equal(queued.state, "queued");
+    assert.equal(queued.publicSong, undefined);
+    await f.repository.save(queued, { attempts: 2 });
+    f.song.publication = { postId: "post-one", manifestSha256: "0x" + "ac".repeat(32) };
+    const save = f.repository.save.bind(f.repository);
+    let faults = 0, renders = 0;
+    f.repository.save = async (before, changes) => {
+      if (!changes.publicSong) return save(before, changes);
+      faults++;
+      if (failure !== "missing") {
+        const saved = await save(before, failure === "wrong-post"
+          ? { publicSong: { ...changes.publicSong, postId: "post-two" } }
+          : changes);
+        if (failure === "withdrawn") await f.service.withdraw(id, actor);
+        if (failure === "reclaimed") await save(saved, { claim: "other-job" });
+        if (failure === "expired") f.setNow(saved.leaseUntil! + 1);
+      }
+      throw Error("lost D1 response");
+    };
+    const render = f.ports.processor!.render;
+    f.ports.processor!.render = async (...args) => {
+      renders++;
+      return render(...args);
+    };
+    await f.service.process(id);
+    assert.equal(faults, 1);
+    const current = await f.repository.get(id);
+    assert.equal(current.attempts, 3);
+    if (failure === "committed") {
+      assert.equal(current.state, "ready", current.error);
+      assert.equal(renders, 1);
+      assert.equal(current.sourceKey, queued.sourceKey);
+      assert.equal(current.publicSong?.postId, "post-one");
+      assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 200);
+    } else {
+      assert.equal(renders, 0);
+      assert.deepEqual((await f.service.feed()).items, []);
+      if (failure === "withdrawn") assert.equal(current.state, "withdrawn");
+      if (failure === "reclaimed") assert.equal(current.claim, "other-job");
+      if (failure === "wrong-post") assert.equal(current.publicSong?.postId, "post-two");
+    }
+  });
+}

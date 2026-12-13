@@ -12,6 +12,7 @@ export const LIVE_INGEST_IDENTITY_MIGRATION = "0027_live_ingest_identity.sql";
 /** Widens the saved Study grader CHECK. Every Web2 release carries it, because a
  * Web2 lesson starts under grader v5 unless the host chose otherwise. */
 export const STUDY_GRADER_V5_MIGRATION = "0028_study_grader_v5.sql";
+export const LIVE_AFTER_STUDY_MIGRATION = "0029_live.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
@@ -72,8 +73,12 @@ export function communityMigrations(
     "dance_media_reward_selection_required",
     409,
   );
+  // A Study v5 installation already ends at 0028. Keep the legacy sequence
+  // for non-Study packages and append once after Study everywhere else.
+  const legacyLive = selected.liveSwarm && !selected.studyGraderV5;
   return names
     .filter((p) => /^\d{4}_.+\.sql$/.test(p))
+    .filter((p) => p !== LIVE_AFTER_STUDY_MIGRATION || (selected.liveSwarm && selected.studyGraderV5))
     .filter((p) => p !== "0011_manual_rewards.sql" || selected.rewards)
     .filter((p) => p !== OWNER_PUBLISHING_MIGRATION || selected.ownerPublishing)
     .filter((p) => p !== LEARNING_AUTHORIZATION_MIGRATION || selected.v4)
@@ -98,9 +103,9 @@ export function communityMigrations(
       (p) => p !== DANCE_PRIVATE_VERDICT_MIGRATION || selected.privateDance,
     )
     .filter((p) => p !== REWARD_CLAIM_EXPIRY_MIGRATION || selected.rewards)
-    .filter((p) => p !== LIVE_SWARM_PUBLICATION_MIGRATION || selected.liveSwarm)
-    .filter((p) => p !== LIVE_BROADCAST_ADMISSION_MIGRATION || selected.liveSwarm)
-    .filter((p) => p !== LIVE_INGEST_IDENTITY_MIGRATION || selected.liveSwarm)
+    .filter((p) => p !== LIVE_SWARM_PUBLICATION_MIGRATION || legacyLive)
+    .filter((p) => p !== LIVE_BROADCAST_ADMISSION_MIGRATION || legacyLive)
+    .filter((p) => p !== LIVE_INGEST_IDENTITY_MIGRATION || legacyLive)
     .filter((p) => p !== STUDY_GRADER_V5_MIGRATION || selected.studyGraderV5)
     .filter((p) => p !== LEARNING_AUTHORITY_MIGRATION || selected.v4)
     .filter(

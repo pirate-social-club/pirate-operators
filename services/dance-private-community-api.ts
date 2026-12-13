@@ -259,7 +259,10 @@ export async function dancePrivateCommunityApi(
     if (reviewMatch[2] === "visibility") {
       insist(request.method === "POST", "method_not_allowed", 405);
       const body = object(await jsonBody(request));
-      exact(body, ["commandId", "revision", "showPubliclyIfPassed"]);
+      exact(body, ["commandId", "revision", "showPubliclyIfPassed",
+        ...(body.publicationConsent === "pirate.public-video/1" ? ["publicationConsent"] : [])]);
+      if (options.media?.ports.video && body.showPubliclyIfPassed === true)
+        insist(body.publicationConsent === "pirate.public-video/1", "dance_public_choice_required", 400);
       insist(
         typeof body.showPubliclyIfPassed === "boolean",
         "dance_public_choice_required",

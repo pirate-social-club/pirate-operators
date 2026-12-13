@@ -177,7 +177,8 @@ export function StudyCompletionFlow(props: StudyCompletionFlowProps) {
   });
   onCleanup(() => {
     disposed = true;
-    invalidate();
+    controller?.abort();
+    clearTimeout(timer);
   });
   onCleanup(
     bindLearningPageLifecycle(invalidate, () => {

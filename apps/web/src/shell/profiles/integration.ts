@@ -24,12 +24,14 @@ export function createCommunityProfileIntegration(options: {
     return `${options.communityId()}:${value ? `${value.scopeKey}:${value.authorId}:${value.csrf}` : "anonymous"}`;
   };
   const [stateKey, setStateKey] = createSignal("");
+  let disposed = false;
   const publish = (value: ProfileControllerState) => {
+    if (disposed) return;
     setStateKey(key());
     setState(value);
   };
   const safeState = (): ProfileControllerState =>
-    options.ready() && stateKey() === key()
+    !disposed && options.ready() && stateKey() === key()
       ? state()
       : { view: { kind: "loading" }, mutation: "idle" };
   let active: ReturnType<typeof createProfileController> | undefined;
@@ -76,13 +78,13 @@ export function createCommunityProfileIntegration(options: {
     },
   );
   onCleanup(() => {
+    disposed = true;
     active?.dispose();
     active = undefined;
-    setClient(undefined);
   });
   return {
     state: safeState,
-    client,
+    client: () => disposed ? undefined : client(),
     authorityKey: () => {
       const value = options.identity();
       return value ? `${value.scopeKey}:${value.authorId}` : "anonymous";

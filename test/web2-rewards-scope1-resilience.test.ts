@@ -137,15 +137,24 @@ async function splitSql(
   return JSON.parse(stdout) as SplitRow[];
 }
 
-async function createFreshWeb2Db(): Promise<{
-  db: D1Database;
-  dispose: () => Promise<void>;
-}> {
+async function withScope1Pilot(
+  run: (h: Awaited<ReturnType<typeof createScope1PilotHarness>>) => Promise<void>,
+) {
   const mf = new Miniflare({
     modules: true,
     script: "export default { fetch() { return new Response('ok'); } }",
     d1Databases: { DB: "web2-scope1-resilience" },
   });
+  // Setup can fail during migrations or operator sign-in, before the test runs.
+  try {
+    const db = await createFreshWeb2Db(mf);
+    await run(await createScope1PilotHarness(db));
+  } finally {
+    await mf.dispose();
+  }
+}
+
+async function createFreshWeb2Db(mf: Miniflare): Promise<D1Database> {
   const db = (await mf.getD1Database("DB")) as unknown as D1Database;
   const migrationDir = "apps/community-wizard/infra/migrations";
   const all = await readdir(migrationDir);
@@ -173,7 +182,7 @@ async function createFreshWeb2Db(): Promise<{
     overlays,
   };
   await initializeWeb2Schema(db, plan, "b".repeat(64));
-  return { db, dispose: () => mf.dispose() };
+  return db;
 }
 
 interface MegapotDrawingFixture {
@@ -609,8 +618,7 @@ interface SignedInUser {
   csrf: string;
 }
 
-async function createScope1PilotHarness() {
-  const { db, dispose } = await createFreshWeb2Db();
+async function createScope1PilotHarness(db: D1Database) {
   const origin = "https://scope1-resilience.web2.example";
   const communityKey = ("0x" + "91".repeat(32)) as Hex;
   const communityId = directoryInstanceId(6343, communityKey);
@@ -1514,7 +1522,6 @@ async function createScope1PilotHarness() {
 
   return {
     db,
-    dispose,
     operator,
     signIn,
     authed,
@@ -1588,9 +1595,8 @@ async function createScope1PilotHarness() {
 test(
   "Scope 1 qualification matrix, Study close-time repair retry, and exactly-once close under crash, replay, and concurrency",
   { timeout: 60_000 },
-  async () => {
-    const h = await createScope1PilotHarness();
-    try {
+  () =>
+    withScope1Pilot(async (h) => {
       const opensAt = h.getNow() + 60_000;
       const cutoffAt = opensAt + 300_000;
       h.megapotRpc.setDrawing(260n, {
@@ -1847,18 +1853,14 @@ test(
       assert.deepEqual(await replayClose.json(), closedBody1);
       assert.equal(h.getStudyOperatorCalls(), opCallsBeforeReplay);
       await h.assertBookkeepingInvariants(h.operator);
-    } finally {
-      await h.dispose();
-    }
-  },
+    }),
 );
 
 test(
   "Scope 1 attach and settle retries, crash/replay, single-ticket cap, indivisible remainder, and duplicate Megapot winnings deliveries",
   { timeout: 60_000 },
-  async () => {
-    const h = await createScope1PilotHarness();
-    try {
+  () =>
+    withScope1Pilot(async (h) => {
       const opensAt = h.getNow() + 60_000;
       const cutoffAt = opensAt + 300_000;
       h.megapotRpc.setDrawing(260n, {
@@ -2233,18 +2235,14 @@ test(
         3,
       );
       await h.assertBookkeepingInvariants(h.operator);
-    } finally {
-      await h.dispose();
-    }
-  },
+    }),
 );
 
 test(
   "Scope 1 conversion funding retries/duplicates, Very retries, duplicate Very callbacks (concurrent, serial, and Sybil), and claim replay",
   { timeout: 60_000 },
-  async () => {
-    const h = await createScope1PilotHarness();
-    try {
+  () =>
+    withScope1Pilot(async (h) => {
       const opensAt = h.getNow() + 60_000;
       const cutoffAt = opensAt + 300_000;
       h.megapotRpc.setDrawing(260n, {
@@ -2644,18 +2642,14 @@ test(
       assert.equal(dash.liabilities.held, "5000000");
       assert.equal(dash.liabilities.total, "10000000");
       await h.assertBookkeepingInvariants(h.operator);
-    } finally {
-      await h.dispose();
-    }
-  },
+    }),
 );
 
 test(
   "Scope 1 payout retries, crash/unknown recovery (on-chain cancel and on-chain confirm), unmatched outflow audit, and zero double-payment under duplicate storm",
   { timeout: 60_000 },
-  async () => {
-    const h = await createScope1PilotHarness();
-    try {
+  () =>
+    withScope1Pilot(async (h) => {
       const opensAt = h.getNow() + 60_000;
       const cutoffAt = opensAt + 300_000;
       h.megapotRpc.setDrawing(260n, {
@@ -3153,8 +3147,5 @@ test(
       assert.equal(finalDash.liabilities.unclaimed, "5000000");
       assert.equal(finalDash.liabilities.total, "5000000");
       await h.assertBookkeepingInvariants(h.operator);
-    } finally {
-      await h.dispose();
-    }
-  },
+    }),
 );

@@ -1,6 +1,7 @@
 // Full communityFetch/D1/session routes. Local SIWE keys and chain catalogue
 // are explicit fixtures; no provider, real MOSS or deployed data is contacted.
 import test from "node:test";
+import { crc32, inflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { privateKeyToAccount } from "viem/accounts";
@@ -11,9 +12,13 @@ import {
 } from "../services/community-application.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
-import type { OwnerProfile } from "../packages/community-profile/contracts.ts";
+import type {
+  OwnerProfile,
+  ProfileMutationReceipt,
+} from "../packages/community-profile/contracts.ts";
 import { firstSong } from "../services/first-song-profile.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
+import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
 const learner = privateKeyToAccount(`0x${"11".repeat(32)}`);
@@ -88,20 +93,48 @@ async function fixture() {
         },
         body: JSON.stringify(body),
       });
-    const challenge = (await (
-      await post("/api/auth/challenge", { address: learner.address })
-    ).json()) as { id: string; message: string };
-    const verified = await post("/api/auth/verify", {
-      id: challenge.id,
-      signature: await learner.signMessage({ message: challenge.message }),
-    });
-    assert.equal(verified.status, 200);
-    const session = (await verified.json()) as { csrf: string };
-    const auth = {
-      cookie: verified.headers.get("set-cookie")!.split(";")[0]!,
-      "x-csrf-token": session.csrf,
+    const login = async (account: typeof learner) => {
+      const challenge = (await (
+        await post("/api/auth/challenge", { address: account.address })
+      ).json()) as { id: string; message: string };
+      const verified = await post("/api/auth/verify", {
+        id: challenge.id,
+        signature: await account.signMessage({ message: challenge.message }),
+      });
+      assert.equal(verified.status, 200);
+      const session = (await verified.json()) as { csrf: string };
+      return {
+        cookie: verified.headers.get("set-cookie")!.split(";")[0]!,
+        "x-csrf-token": session.csrf,
+      };
     };
-    return { ...runtime, call, post, auth };
+    const auth = await login(learner);
+    const owner = async (headers = auth) =>
+      (await (
+        await call("/api/profile/owner", { headers })
+      ).json()) as OwnerProfile;
+    const save = (body: unknown, headers: Record<string, string> = auth) =>
+      call("/api/profile/owner", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          origin: firstSong.origin,
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      });
+    return {
+      ...runtime,
+      call,
+      post,
+      auth,
+      login,
+      owner,
+      save,
+      env,
+      ports,
+      config,
+    };
   } catch (error) {
     await runtime.dispose();
     throw error;
@@ -213,4 +246,521 @@ test("mounted profile access stops after real logout and public activity stays a
   } finally {
     await f.dispose();
   }
+});
+
+const avatar = {
+  publicConsent: true,
+  width: 1,
+  height: 2,
+  rgbaBase64: "AQID/wQFBv8=",
+};
+const cover = { ...avatar, width: 2, height: 1 };
+const upload = () => ({
+  mutationId: crypto.randomUUID(),
+  expectedRevision: 0,
+  displayName: "Public fixture",
+  bio: null,
+  avatarRef: null,
+  coverRef: null,
+  uploads: { avatar, cover },
+});
+
+// Independently check the PNG envelope, chunk integrity and decoded RGBA rows.
+async function checkImage(
+  response: Response,
+  width: number,
+  height: number,
+  pixels: Buffer,
+) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const png = Buffer.from(await response.arrayBuffer());
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  let offset = 8;
+  const chunk = (type: string) => {
+    const size = png.readUInt32BE(offset);
+    const body = png.subarray(offset + 4, offset + 8 + size);
+    offset += size + 12;
+    assert.equal(body.toString("ascii", 0, 4), type);
+    assert.equal(png.readUInt32BE(offset - 4), crc32(body));
+    return body.subarray(4);
+  };
+  const header = chunk("IHDR");
+  assert.equal(header.readUInt32BE(), width);
+  assert.equal(header.readUInt32BE(4), height);
+  assert.deepEqual([...header.subarray(8)], [8, 6, 0, 0, 0]);
+  const rows = inflateSync(chunk("IDAT"));
+  assert.equal(rows.length, (1 + width * 4) * height);
+  for (let y = 0; y < height; y++) {
+    const start = y * (1 + width * 4);
+    assert.equal(rows[start], 0);
+    assert.deepEqual(
+      rows.subarray(start + 1, start + 1 + width * 4),
+      pixels.subarray(y * width * 4, (y + 1) * width * 4),
+    );
+  }
+  assert.equal(chunk("IEND").length, 0);
+  assert.equal(offset, png.length);
+}
+
+test("mounted images follow only current owner slots, with atomic saves, replay and removal", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const owner = await f.owner();
+  assert.equal(owner.capabilities.publicMedia, true);
+  const command = upload();
+  const saved = await f.save(command);
+  assert.equal(saved.status, 200);
+  const receipt = (await saved.json()) as ProfileMutationReceipt;
+  const profile = (await f.owner()).profile;
+  const { authorId, avatarRef, coverRef } = profile;
+  assert.ok(avatarRef && coverRef);
+  assert.equal(profile.revision, 1);
+  assert.deepEqual(receipt.profile, profile);
+  assert.deepEqual(
+    await (await f.call("/api/public/authors/" + authorId)).json(),
+    profile,
+  );
+  assert.match(
+    avatarRef,
+    new RegExp(
+      "^/api/public/authors/" + authorId + "/media/avatar/[a-f0-9]{64}\\.png$",
+    ),
+  );
+  assert.match(
+    coverRef,
+    new RegExp(
+      "^/api/public/authors/" + authorId + "/media/cover/[a-f0-9]{64}\\.png$",
+    ),
+  );
+  const pixels = Buffer.from([1, 2, 3, 255, 4, 5, 6, 255]);
+  await checkImage(await f.call(avatarRef), 1, 2, pixels);
+  await checkImage(await f.call(coverRef), 2, 1, pixels);
+  const journal = await f.db
+    .prepare("SELECT * FROM community_profile_mutations")
+    .all();
+  assert.doesNotMatch(
+    JSON.stringify(journal.results),
+    /AQID|rgbaBase64|uploads/,
+  );
+  const other = await f.login(publisher);
+  const otherOwner = await f.owner(other);
+  assert.notEqual(otherOwner.profile.authorId, authorId);
+  assert.equal(
+    (await f.call(avatarRef.replace(authorId, otherOwner.profile.authorId)))
+      .status,
+    404,
+  );
+  assert.equal(
+    (await f.call(avatarRef.replace("/avatar/", "/cover/"))).status,
+    404,
+  );
+  assert.equal((await f.call(avatarRef + "?copy")).status, 400);
+  assert.equal((await f.call(avatarRef, { method: "POST" })).status, 405);
+  const metadata = { ...upload(), uploads: undefined, avatarRef, coverRef };
+  assert.equal((await f.save(metadata, other)).status, 409);
+  assert.equal(
+    (await f.save({ ...metadata, expectedRevision: 1, avatarRef: coverRef }))
+      .status,
+    409,
+  );
+  assert.equal(
+    (await f.save({ ...metadata, expectedRevision: 1, bio: "Keep both" }))
+      .status,
+    200,
+  );
+  const replace = {
+    ...upload(),
+    expectedRevision: 2,
+    coverRef,
+    uploads: { avatar: cover },
+  };
+  assert.equal((await f.save(replace)).status, 200);
+  const updated = (await f.owner()).profile;
+  assert.equal(updated.coverRef, coverRef);
+  assert.ok(updated.avatarRef && updated.avatarRef !== avatarRef);
+  assert.equal((await f.call(avatarRef)).status, 404);
+  await checkImage(await f.call(updated.avatarRef), 2, 1, pixels);
+  assert.equal(
+    (
+      await f.save({
+        ...metadata,
+        mutationId: crypto.randomUUID(),
+        expectedRevision: 3,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await f.save({ ...upload(), uploads: undefined, expectedRevision: 3 }))
+      .status,
+    200,
+  );
+  assert.equal((await f.call(updated.avatarRef)).status, 404);
+  assert.equal((await f.call(coverRef)).status, 404);
+  assert.deepEqual(await (await f.save(command)).json(), receipt);
+  const replay = await f.save({
+    ...metadata,
+    expectedRevision: 1,
+    bio: "Keep both",
+  });
+  assert.equal(
+    ((await replay.json()) as ProfileMutationReceipt).profile.revision,
+    2,
+  );
+  assert.equal(
+    (await f.save({ ...command, uploads: { avatar: cover, cover } })).status,
+    409,
+  );
+  assert.equal((await f.owner()).profile.revision, 4);
+  assert.equal((await f.media.list()).objects.length, 0);
+});
+
+test("mounted uploads reject unauthorised, ambiguous and noncanonical pixels before storage", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const command = upload();
+  assert.equal((await f.save(command, {})).status, 401);
+  assert.equal((await f.save(command, { cookie: f.auth.cookie })).status, 403);
+  assert.equal(
+    (await f.save(command, { ...f.auth, origin: "https://other.invalid" }))
+      .status,
+    403,
+  );
+  for (const change of [
+    { accountId: "other" },
+    { avatarRef: "https://other.invalid/file" },
+    { coverRef: "/api/public/posts/x/audio" },
+    { uploads: {} },
+    { uploads: { icon: avatar } },
+    { uploads: { avatar: null } },
+    { uploads: { cover: { ...cover, width: 1441 } } },
+    { uploads: { cover: { ...cover, height: 721 } } },
+    ...[
+      { publicConsent: undefined },
+      { publicConsent: false },
+      { publicConsent: "true" },
+      { url: "https://other.invalid" },
+      { width: 0 },
+      { height: 1.5 },
+      { width: 513 },
+      { height: 513 },
+      { rgbaBase64: "AQID/wQFBv9=" },
+      { rgbaBase64: "AQID/wQFBv8" },
+      { rgbaBase64: "AQID_wQFBv8=" },
+      { rgbaBase64: "data:image/png;base64,AQID/wQFBv8=" },
+      { rgbaBase64: "AAAA" },
+      { rgbaBase64: "<svg/onload>" },
+    ].map((change) => ({ uploads: { avatar: { ...avatar, ...change } } })),
+  ])
+    assert.equal(
+      (await f.save({ ...command, ...change })).status,
+      400,
+      JSON.stringify(change),
+    );
+  assert.equal(
+    (await f.save({ ...command, bio: "x".repeat(7 * 1024 * 1024) })).status,
+    413,
+  );
+  assert.equal((await f.owner()).profile.revision, 0);
+  assert.equal((await f.media.list()).objects.length, 0);
+});
+
+test("both maximum-sized images fit together and corruption fails closed", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const image = (width: number, height: number) => ({
+    ...avatar,
+    width,
+    height,
+    rgbaBase64: Buffer.alloc(width * height * 4, 255).toString("base64"),
+  });
+  const command = {
+    ...upload(),
+    uploads: { avatar: image(512, 512), cover: image(1440, 720) },
+  };
+  assert.equal((await f.save(command)).status, 200);
+  const { avatarRef, coverRef } = (await f.owner()).profile;
+  assert.ok(avatarRef && coverRef);
+  await checkImage(
+    await f.call(coverRef),
+    1440,
+    720,
+    Buffer.alloc(1440 * 720 * 4, 255),
+  );
+  for (const object of (await f.media.list()).objects) {
+    const original = (await f.media.get(object.key))!;
+    const bytes = Buffer.from(await original.arrayBuffer());
+    bytes[bytes.length - 1] ^= 1;
+    await f.media.put(object.key, bytes, {
+      customMetadata: original.customMetadata,
+    });
+  }
+  assert.equal((await f.call(avatarRef)).status, 503);
+  assert.equal((await f.call(coverRef)).status, 503);
+  assert.equal(
+    (
+      await f.save({
+        ...upload(),
+        expectedRevision: 1,
+        uploads: undefined,
+        avatarRef,
+        coverRef,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await f.save({ ...upload(), expectedRevision: 1, uploads: undefined }))
+      .status,
+    200,
+  );
+  assert.equal((await f.media.list()).objects.length, 0);
+});
+
+test("logout after staging prevents publication and retires only the uncommitted images", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  assert.equal((await f.save(upload())).status, 200);
+  const before = (await f.owner()).profile;
+  let staged = 0;
+  f.env.MEDIA = new Proxy(f.media, {
+    get(bucket, key) {
+      if (key === "put")
+        return async (...args: Parameters<R2Bucket["put"]>) => {
+          const saved = await bucket.put(...args);
+          if (++staged === 2)
+            assert.equal((await f.post("/api/logout", {}, f.auth)).status, 200);
+          return saved;
+        };
+      const value = Reflect.get(bucket, key);
+      return typeof value === "function" ? value.bind(bucket) : value;
+    },
+  });
+  assert.equal(
+    (await f.save({ ...upload(), expectedRevision: 1 })).status,
+    401,
+  );
+  assert.equal(staged, 2);
+  assert.deepEqual(
+    await (await f.call("/api/public/authors/" + before.authorId)).json(),
+    before,
+  );
+  assert.equal((await f.media.list()).objects.length, 2);
+  assert.equal((await f.call(before.avatarRef!)).status, 200);
+});
+
+test("simultaneous upload retries keep exactly the committed images", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const command = upload();
+  const [a, b] = await Promise.all([f.save(command), f.save(command)]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.deepEqual(await a.json(), await b.json());
+  const { avatarRef, coverRef } = (await f.owner()).profile;
+  assert.equal((await f.call(avatarRef!)).status, 200);
+  assert.equal((await f.call(coverRef!)).status, 200);
+  assert.equal((await f.media.list()).objects.length, 2);
+});
+
+test("a failed second R2 write cannot expose or strand a partial save", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const command = upload();
+  let writes = 0;
+  const bucket = f.env.MEDIA;
+  f.env.MEDIA = new Proxy(bucket, {
+    get(target, key) {
+      if (key === "put")
+        return async (...args: Parameters<R2Bucket["put"]>) => {
+          const saved = await target.put(...args);
+          if (++writes === 2) throw Error("lost storage acknowledgement");
+          return saved;
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal((await f.save(command)).status, 503);
+  assert.equal(writes, 2);
+  assert.equal((await f.owner()).profile.revision, 0);
+  assert.equal((await f.media.list()).objects.length, 0);
+  f.env.MEDIA = bucket;
+  assert.equal((await f.save(command)).status, 200);
+});
+
+test("a lost D1 batch acknowledgement cannot delete committed profile images", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  const command = upload();
+  const db = f.env.DB;
+  let interrupted = false;
+  f.env.DB = new Proxy(db, {
+    get(target, key) {
+      if (key === "batch")
+        return async (statements: D1PreparedStatement[]) => {
+          const results = await target.batch(statements);
+          if ((await f.media.list()).objects.length === 2) {
+            interrupted = true;
+            throw Error("lost database acknowledgement");
+          }
+          return results;
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.ok([200, 503].includes((await f.save(command)).status));
+  assert.ok(interrupted);
+  f.env.DB = db;
+  const { avatarRef, coverRef, revision } = (await f.owner()).profile;
+  assert.equal(revision, 1);
+  assert.equal((await f.call(avatarRef!)).status, 200);
+  assert.equal((await f.call(coverRef!)).status, 200);
+  assert.equal((await f.save(command)).status, 200);
+  assert.equal((await f.media.list()).objects.length, 2);
+});
+
+const removalPath = "/api/profile/operator/remove-media";
+async function removalFixture() {
+  const f = await fixture();
+  try {
+    const operator = await f.login(web2Controller);
+    const other = await f.login(publisher);
+    const current = { ...f.config, controller: web2Controller.address };
+    f.ports.freshConfiguration = async () => current;
+    const original = { ...upload(), bio: "Member biography" };
+    assert.equal((await f.save(original)).status, 200);
+    assert.equal((await f.save(upload(), other)).status, 200);
+    const before = (await f.owner()).profile;
+    const command = { mediaRef: before.avatarRef, expectedRevision: 1 };
+    return { ...f, operator, other, current, original, before, command };
+  } catch (error) {
+    await f.dispose();
+    throw error;
+  }
+}
+
+test("operator removal retires only the selected version, even if storage cleanup fails", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { before, command, operator } = f;
+  const other = (await f.owner(f.other)).profile;
+  const author = "/api/public/authors/" + before.authorId;
+  const remove = (body: unknown) => f.post(removalPath, body, operator);
+  assert.equal((await f.call(before.avatarRef!)).status, 200);
+  const removed = await remove(command);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.headers.get("cache-control"), "no-store");
+  assert.equal(removed.headers.get("vary"), "Cookie");
+  const after = { ...before, revision: 2, avatarRef: null };
+  assert.deepEqual(await (await f.call(author)).json(), after);
+  assert.equal((await f.call(before.avatarRef!)).status, 404);
+  assert.equal((await f.call(before.coverRef!)).status, 200);
+  assert.equal((await f.media.list()).objects.length, 3);
+  assert.equal((await remove(command)).status, 409);
+  assert.equal((await f.save(f.original)).status, 200);
+  assert.deepEqual((await f.owner()).profile, after);
+
+  f.env.MEDIA = new Proxy(f.media, {
+    get(target, key) {
+      if (key === "delete")
+        return async () => {
+          throw Error("offline");
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal(
+    (await remove({ mediaRef: before.coverRef, expectedRevision: 2 })).status,
+    200,
+  );
+  assert.equal((await f.media.list()).objects.length, 3);
+  assert.equal((await f.call(before.coverRef!)).status, 404);
+  const list = (await (
+    await f.call(
+      "/api/public/authors?ids=" + before.authorId + "," + other.authorId,
+    )
+  ).json()) as { profiles: unknown[] };
+  assert.deepEqual(list.profiles, [
+    { ...after, revision: 3, coverRef: null },
+    other,
+  ]);
+  assert.equal((await f.call(other.avatarRef!)).status, 200);
+  assert.equal((await f.call(other.coverRef!)).status, 200);
+});
+
+test("operator removal requires a current controller session and exact same-origin command", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { command, operator } = f;
+  assert.equal((await f.post(removalPath, command)).status, 401);
+  for (const headers of [
+    f.auth,
+    f.other,
+    { cookie: operator.cookie },
+    { ...operator, origin: "https://other.example" },
+    { ...operator, "sec-fetch-site": "cross-site" },
+  ])
+    assert.equal((await f.post(removalPath, command, headers)).status, 403);
+  assert.equal(
+    (await f.call(removalPath, { method: "POST", headers: operator })).status,
+    403,
+  );
+  for (const body of [
+    { ...command, expectedRevision: 1.5 },
+    { ...command, bio: null },
+    { mediaRef: command.mediaRef },
+    { ...command, mediaRef: "/api/public/posts" },
+  ])
+    assert.equal((await f.post(removalPath, body, operator)).status, 400);
+  f.ports.configuration = async () => f.current;
+  f.ports.freshConfiguration = async () => f.config;
+  assert.equal((await f.post(removalPath, command, operator)).status, 403);
+  f.ports.freshConfiguration = async () => ({
+    ...f.current,
+    communityId: `0x${"e".repeat(64)}` as const,
+  });
+  assert.equal((await f.post(removalPath, command, operator)).status, 503);
+  f.ports.freshConfiguration = async () => {
+    assert.equal((await f.post("/api/logout", {}, operator)).status, 200);
+    return f.current;
+  };
+  assert.equal((await f.post(removalPath, command, operator)).status, 401);
+  assert.deepEqual((await f.owner()).profile, f.before);
+  assert.equal((await f.call(f.before.avatarRef!)).status, 200);
+});
+
+test("operator removal cannot clear a replacement committed during the authority read", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const remove = (body: unknown) => f.post(removalPath, body, f.operator);
+  f.ports.freshConfiguration = async () => {
+    f.ports.freshConfiguration = async () => f.current;
+    const saved = await f.save({
+      ...upload(),
+      expectedRevision: 1,
+      coverRef: f.before.coverRef,
+      uploads: { avatar },
+    });
+    assert.equal(saved.status, 200);
+    return f.current;
+  };
+  assert.equal((await remove(f.command)).status, 409);
+  const replacement = (await f.owner()).profile;
+  assert.notEqual(replacement.avatarRef, f.before.avatarRef);
+  assert.equal(
+    (await remove({ ...f.command, expectedRevision: 2 })).status,
+    409,
+  );
+  assert.equal(
+    (await remove({ ...f.command, mediaRef: replacement.avatarRef })).status,
+    409,
+  );
+  assert.deepEqual((await f.owner()).profile, replacement);
+  assert.equal((await f.call(replacement.avatarRef!)).status, 200);
 });

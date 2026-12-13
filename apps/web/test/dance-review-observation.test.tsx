@@ -46,6 +46,7 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
+  vi.useRealTimers();
   disposers.splice(0).forEach((dispose) => dispose());
   vi.unstubAllGlobals();
   Reflect.deleteProperty(document, "visibilityState");
@@ -431,4 +432,166 @@ test("unmounting the page does not tell a shared journey that access was lost", 
   } finally {
     journey.stop();
   }
+});
+
+test("canonical safe pass with pending public release keeps observing until terminal without extra writes or review deadline", async () => {
+  vi.useFakeTimers();
+  const pending = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: true,
+    releaseState: "pending",
+  });
+  const released = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: true,
+    releaseState: "released",
+    releasedMediaId: "22222222-2222-4222-8222-222222222222",
+  });
+  let currentReview = pending.review;
+  let observeCalls = 0;
+  let writeCalls = 0;
+  const fixture = simulatedSource();
+  const scope = {
+    ...pending.scope,
+    sessionKey: fixture.ports.scope.sessionKey,
+    profileLabel: fixture.ports.scope.profileLabel,
+  };
+  const ports = {
+    ...fixture.ports,
+    scope,
+    currentScope: () => scope,
+    client: {
+      ...fixture.ports.client,
+      observe: async () => {
+        observeCalls++;
+        return currentReview;
+      },
+      submit: async () => {
+        writeCalls++;
+        throw Error("unexpected_write");
+      },
+      withdraw: async () => {
+        writeCalls++;
+        throw Error("unexpected_write");
+      },
+      updateVisibility: async () => {
+        writeCalls++;
+        throw Error("unexpected_write");
+      },
+    },
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(
+    render(
+      () => (
+        <DanceReviewPage
+          source={{ ...ports, nowMs: Date.now }}
+          reviewId={pending.review.reviewId}
+          songLabel="Fixture song"
+          rewards={[{ title: "Reward badge" }]}
+          onBack={() => {}}
+          onAccessLost={() => {}}
+        />
+      ),
+      host,
+    ),
+  );
+
+  await vi.waitFor(() => expect(observeCalls).toBe(1));
+  expect(host.textContent).toContain("Passed");
+  expect(host.textContent).toContain(
+    "Your dance passed review. Your video is being posted to the community feed.",
+  );
+  expect(host.textContent).not.toContain("Review deadline");
+  expect(host.textContent).not.toContain("If your dance passes, you get");
+  expect(writeCalls).toBe(0);
+
+  // Still pending on next poll; then reaches terminal released state.
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(observeCalls).toBe(2);
+  currentReview = released.review;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(observeCalls).toBe(3);
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain(
+      "Your dance passed review. Your video was posted to the community feed.",
+    ),
+  );
+
+  // Terminal releaseState must stop polling.
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(observeCalls).toBe(3);
+  expect(writeCalls).toBe(0);
+});
+
+test("pending public release observation respects visibility, teardown and the 90 observation limit", async () => {
+  vi.useFakeTimers();
+  const pending = privateV2SettledReview({
+    verdict: "pass",
+    showPubliclyIfPassed: true,
+    releaseState: "pending",
+  });
+  let observeCalls = 0;
+  const fixture = simulatedSource();
+  const scope = {
+    ...pending.scope,
+    sessionKey: fixture.ports.scope.sessionKey,
+    profileLabel: fixture.ports.scope.profileLabel,
+  };
+  const ports = {
+    ...fixture.ports,
+    scope,
+    currentScope: () => scope,
+    client: {
+      ...fixture.ports.client,
+      observe: async () => {
+        observeCalls++;
+        return pending.review;
+      },
+    },
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <DanceReviewPage
+        source={{ ...ports, nowMs: Date.now }}
+        reviewId={pending.review.reviewId}
+        songLabel="Fixture song"
+        onBack={() => {}}
+        onAccessLost={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+
+  await vi.waitFor(() => expect(observeCalls).toBe(1));
+
+  // Hidden tab pauses observation; visible tab resumes and resets the counter.
+  setVisibility("hidden");
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(observeCalls).toBe(1);
+
+  setVisibility("visible");
+  await vi.waitFor(() => expect(observeCalls).toBe(2));
+
+  // Hit the existing 90-observation limit (1 initial visible read + 90 scheduled polls).
+  for (let i = 0; i < 95; i++) {
+    await vi.advanceTimersByTimeAsync(2000);
+  }
+  expect(observeCalls).toBe(92);
+  expect(host.textContent).toContain(
+    "You can leave this screen. Check for updates when you return.",
+  );
+
+  // Teardown cancels any pending timers and prevents further reads.
+  setVisibility("visible");
+  await vi.waitFor(() => expect(observeCalls).toBe(93));
+  dispose();
+  disposers.pop();
+  host.remove();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(observeCalls).toBe(93);
 });

@@ -25,8 +25,8 @@ const tokens = [bot.token, otherBot.token, wrongToken];
 const tokenSaved = "Token saved. Couldn’t finish connecting. Check again.";
 const saveUnknown = "Couldn’t confirm the save. Check again.";
 
-async function wizard(page: Page, context: BrowserContext) {
-  const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true });
+async function wizard(page: Page, context: BrowserContext, telegram = true) {
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true, telegram });
   f.telegram.bots.set(bot.token, { id: bot.id, username: bot.username });
   f.telegram.bots.set(otherBot.token, { id: otherBot.id, username: otherBot.username });
   await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
@@ -68,6 +68,10 @@ async function wizard(page: Page, context: BrowserContext) {
   });
   // Everything the runner tells the page, and every action the page sends.
   const replies: string[] = [];
+  let tokenLogged = false;
+  page.on("console", (message) => {
+    if (tokens.some((token) => message.text().includes(token))) tokenLogged = true;
+  });
   const actions: string[] = [];
   /** The request each Telegram action was about. */
   const sent: Array<{ action: string; requestId?: string }> = [];
@@ -109,6 +113,7 @@ async function wizard(page: Page, context: BrowserContext) {
       await expect(heading("Setup session ended")).toHaveCount(0);
     },
     async expectNoTokenShown() {
+      expect(tokenLogged).toBe(false);
       const kept = await page.evaluate(() => JSON.stringify([{ ...sessionStorage }, { ...localStorage }]));
       const seen = [await page.content(), kept, JSON.stringify(await f.state()), ...replies].join("\n");
       for (const token of tokens) expect(seen.includes(token)).toBe(false);
@@ -128,6 +133,22 @@ test.describe("Telegram step", () => {
   const previous = process.cwd();
   test.beforeEach(() => process.chdir(fileURLToPath(new URL("../../../", import.meta.url))));
   test.afterEach(() => process.chdir(previous));
+
+  test("finishes without a Telegram step or row when the host has no bot setup", async ({ page, context }) => {
+    test.setTimeout(120_000);
+    const w = await wizard(page, context, false);
+    try {
+      await goLive(w.f);
+      await w.open();
+      await expect(w.heading("Your community is live")).toBeVisible();
+      await expect(page.getByText(/Telegram/)).toHaveCount(0);
+      await expect(page.getByLabel("Bot token")).toHaveCount(0);
+      expect(w.f.telegram.calls).toEqual([]);
+      expect(w.actions).toEqual([]);
+    } finally {
+      await w.f.close();
+    }
+  });
 
   test("is offered only once the community is live, connects a bot, then finishes", async ({ page, context }, info) => {
     test.setTimeout(120_000);
@@ -166,6 +187,14 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toHaveCount(0);
       await expect(button("Skip")).toBeVisible();
       await expect(button("Back")).toHaveCount(0);
+      await expect(page.getByText(/without a Pirate account/)).toBeVisible();
+      const profile = page.getByRole("region", { name: "Community profile" });
+      await expect(profile).toContainText((await f.state()).selection!.name);
+      // A missing avatar stylesheet collapses the initials to a border.
+      const avatar = await profile.getByRole("img", { includeHidden: true }).boundingBox();
+      expect(avatar?.width).toBeGreaterThanOrEqual(40);
+      await expect(page.getByText(/Set the bot name and photo in BotFather/)).toBeVisible();
+      await expect(page.getByLabel("Bot token")).toHaveAttribute("autocomplete", "off");
       await w.checkLayout("telegram-step", (name) => info.outputPath(name));
       const signed = [...w.signed];
       const broadcasts = f.broadcasts();
@@ -173,6 +202,7 @@ test.describe("Telegram step", () => {
       await w.save(bot.token);
       await expect(heading("Your community is live")).toBeVisible();
       await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
+      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook"]);
       expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
       expect((await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777).toBe(0o600);
       await w.expectNoTokenShown();
@@ -312,11 +342,11 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
-      await button("Add Telegram").click();
+      await button("Resume Telegram setup").click();
       await expectUnknown();
       await button("Back").click();
       await expect(heading("Your community is live")).toBeVisible();
-      await button("Add Telegram").click();
+      await button("Resume Telegram setup").click();
       await expectUnknown();
       await button("Check again").click();
       await w.expectStillConnecting("Not saved. Enter the token again.");
@@ -392,7 +422,7 @@ test.describe("Telegram step", () => {
     }
   });
 
-  test("skipping an unfinished bot stays skipped, and the finish page still finishes it", async ({ page, context }) => {
+  test("skipping an unfinished bot stays skipped, and the finish page still finishes it", async ({ page, context }, info) => {
     test.setTimeout(120_000);
     const w = await wizard(page, context);
     const { f, heading, button } = w;
@@ -414,8 +444,16 @@ test.describe("Telegram step", () => {
 
       // The finish page does not call it connected, and opens it again.
       await expect(button("Telegram bot @harborlightsbot")).toHaveCount(0);
-      await button("Add Telegram").click();
+      await page.setViewportSize({ width: 390, height: 844 });
+      const status = page.getByText("Telegram pending", { exact: true });
+      await expect(status).toBeVisible();
+      expect(await status.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await expect(button("Add Telegram")).toHaveCount(0);
+      await w.checkLayout("telegram-pending", (name) => info.outputPath(name));
+      await button("Resume Telegram setup").click();
       await w.expectStillConnecting(tokenSaved);
+      await expect(page.getByLabel("Bot token")).toHaveValue("");
+      await w.expectNoTokenShown();
       await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
       await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
@@ -483,9 +521,20 @@ test.describe("Telegram step", () => {
       // Changing the bot on a later visit needs no signature either.
       await page.reload();
       await button("Telegram bot @harbornightsbot").click();
+      await expect(page.getByText(/Send \/start/)).toBeVisible();
       await button("Replace").click();
+      f.telegram.setWebhookFailOnce = true;
       await w.save(bot.token);
+      await w.expectStillConnecting(tokenSaved);
+      await button("Back").click();
+      await expect(heading("Telegram")).toBeVisible();
+      await button("Back").click();
+      await expect(button("Telegram bot @harbornightsbot")).toBeVisible();
+      await button("Resume Telegram setup").click();
+      await w.expectStillConnecting(tokenSaved);
+      await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
+      expect(w.sent.at(-1)).toEqual({ action: "telegram-check", requestId: w.sent.at(-2)!.requestId });
       await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
       await w.expectNoTokenShown();
       expect(w.signed).toEqual([]);

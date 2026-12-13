@@ -108,13 +108,17 @@ export function ownerPostsFixture(
     readContract: async ({
       functionName,
       args,
+      blockNumber,
     }: {
+      blockNumber?: bigint;
       functionName: string;
       args?: readonly unknown[];
     }) => {
       if (functionName === "directory") return config.directory;
       const found = minedTx()
+        .filter((t) => blockNumber === undefined || t.block <= blockNumber)
         .map((t) => decode(t.raw))
+        .reverse()
         .find((p) => p.communityId === args?.[0] && p.postId === args?.[1]);
       if (!found)
         throw new ContractFunctionRevertedError({
@@ -164,6 +168,7 @@ export function ownerPostsFixture(
         from: signer.address,
         to: config.postsContract,
         value: 0n,
+        nonce: parseTransaction(t.raw).nonce,
         input: parseTransaction(t.raw).data,
         blockHash: t.mined ? blockHash(t.block) : null,
       };

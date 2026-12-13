@@ -24,6 +24,7 @@ import {
   type ComposerMediaOptions,
   type GuideAudio,
 } from "./reference/src/features/posts/video-submission/video-composer-media.ts";
+import { playCameraPreview } from "./reference/src/features/posts/video-submission/camera-preview.ts";
 import { useOwnedActor } from "./reference/src/features/posts/video-submission/solid-actor.ts";
 import { createMemoryExcerptDraftStore } from "./reference/src/features/posts/post-composer/song-excerpt-draft.ts";
 import type { SongSourceReader } from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
@@ -149,8 +150,12 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       };
     return { ...response, interval_policy: policy };
   };
-  const [preview, setPreview] = createSignal<string>();
-  const [originalPreview, setOriginalPreview] = createSignal<string>();
+  const [preview, setPreview] = createSignal<string | undefined>(undefined, {
+    ownedWrite: true,
+  });
+  const [originalPreview, setOriginalPreview] = createSignal<
+    string | undefined
+  >(undefined, { ownedWrite: true });
   const [stream, setStream] = createSignal<MediaStream | null>(null, {
     ownedWrite: true,
   });
@@ -211,6 +216,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const media = new VideoComposerMedia({
     ...props.ports.device,
     prepareGuideSource: props.ports.prepareGuideSource,
+    getPreviewElement: () =>
+      viewfinder && viewfinder.isConnected ? viewfinder : null,
     canCapture: () => operations.canCapture(actor.getSnapshot().context),
     onStream: (next) => {
       if (lifetime.current()) setStream(next);
@@ -432,29 +439,33 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !record()?.pending;
   const playLive = (element: HTMLVideoElement) => {
     const notify = lifetime.capture();
-    void element.play()?.then(
-      () => {
-        if (notify()) setViewfinderStalled(false);
-      },
-      () => {
-        if (notify()) setViewfinderStalled(true);
-      },
+    const source = element.srcObject;
+    const report = (stalled: boolean) => {
+      if (notify() && viewfinder === element && element.srcObject === source)
+        setViewfinderStalled(stalled);
+    };
+    void playCameraPreview(element).then(
+      () => report(false),
+      () => report(true),
     );
+  };
+  const syncViewfinder = (next: MediaStream | null) => {
+    if (disposed || !viewfinder?.isConnected) return;
+    const live = next?.getVideoTracks().some((t) => t.readyState === "live");
+    const source = live ? next : null;
+    if (viewfinder.srcObject === source) return;
+    setViewfinderStalled(false);
+    viewfinder.srcObject = source;
+    if (source) playLive(viewfinder);
   };
   const bindViewfinder = (element: HTMLVideoElement) => {
     viewfinder = element;
-    element.srcObject = untrack(stream);
-    if (element.srcObject) playLive(element);
+    // Solid sets the ref before insertion. Retakes can still see the ended take.
+    queueMicrotask(() => {
+      if (!disposed && viewfinder === element) syncViewfinder(untrack(stream));
+    });
   };
-  createEffect(
-    () => stream(),
-    (next) => {
-      if (viewfinder && viewfinder.isConnected) {
-        viewfinder.srcObject = next;
-        if (next) playLive(viewfinder);
-      }
-    },
-  );
+  createEffect(() => stream(), syncViewfinder);
   // Same preview-lifetime interaction as the pinned session controller.
   const previewWanted = () =>
     mobile &&
@@ -466,10 +477,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !record() &&
     !file() &&
     model().issue === null;
+  // An idle retry needs a fresh preview after the old stream was stopped.
+  // Ignore repeated machine snapshots while waiting for that stream.
+  let waitingForPreview = false;
   createEffect(
-    () => previewWanted(),
-    (wanted) => {
-      if (wanted === previewEligibility) return;
+    () => [previewWanted(), inCapture("idle") && stream() === null] as const,
+    ([wanted, idleWithoutStream]) => {
+      const waiting = wanted && idleWithoutStream;
+      const retry = waiting && !waitingForPreview;
+      waitingForPreview = waiting;
+      if (wanted === previewEligibility && !retry) return;
       previewEligibility = wanted;
       send({ type: "PREVIEW_CHECK" });
     },
@@ -546,7 +563,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         : record()?.pending === "withdraw"
           ? "This video is being withdrawn. Playback is unavailable."
           : record()?.pending
-            ? "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
+            ? snapshot().matches("submitting")
+              ? "Uploading video…"
+              : "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )

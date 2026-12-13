@@ -100,7 +100,7 @@ export function createSavedKaraokeHistory(
   );
   onCleanup(() => {
     active = false;
-    clear();
+    pending?.abort();
   });
   const available = () => {
     const selected = saved(),

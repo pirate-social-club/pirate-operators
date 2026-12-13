@@ -1,0 +1,51 @@
+import type { PrivateKeyAccount } from "viem/accounts";
+import { canonical, hashJson } from "../community/common.ts";
+import type { CommunityConfig } from "../community/config-manifest.ts";
+import type { PinIntent } from "../community/ipfs.ts";
+
+export const VIDEO_PIN_PATH = "/v1/owner-releases/video";
+export const VIDEO_PIN_LIMIT = 32 * 1024 * 1024 + 8196;
+export type VideoRole = "video" | "manifest" | "hidden";
+
+export function videoPinScope(
+  config: CommunityConfig,
+  postId: string,
+  role: VideoRole,
+) {
+  return {
+    schema: "pirate.video-pin/1",
+    communityId: config.communityId,
+    postsContract: config.postsContract,
+    origin: config.app.origin,
+    postId,
+    role,
+  };
+}
+
+export async function videoPinRequest(
+  config: CommunityConfig,
+  signer: PrivateKeyAccount,
+  postId: string,
+  role: VideoRole,
+  intent: PinIntent,
+  bytes?: Uint8Array,
+) {
+  const scope = videoPinScope(config, postId, role);
+  const message = {
+    scope,
+    intent,
+    action: bytes ? "pin" : "remove",
+    expiresAt: Date.now() + 120000,
+  };
+  const signature = await signer.signMessage({ message: hashJson(message) });
+  const header = new TextEncoder().encode(canonical({ message, signature }));
+  const body = new Uint8Array(4 + header.length + (bytes?.length ?? 0));
+  new DataView(body.buffer).setUint32(0, header.length);
+  body.set(header, 4);
+  if (bytes) body.set(bytes, header.length + 4);
+  return new Request(config.app.origin + VIDEO_PIN_PATH, {
+    method: "POST",
+    body,
+    redirect: "manual",
+  });
+}

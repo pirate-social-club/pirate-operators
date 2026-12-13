@@ -44,6 +44,7 @@ test("portable artifacts build the real application with explicit asset fixtures
     assert.ok(!result.migrations.includes("0025_live_swarm_publication.sql"));
     assert.ok(!result.migrations.includes("0026_live_broadcast_admission.sql"));
     assert.ok(!result.migrations.includes("0027_live_ingest_identity.sql"));
+    assert.ok(!result.migrations.includes("0029_live.sql"));
     assert.ok(result.sourceHashes["services/community-application.ts"]);
     assert.ok(result.sourceHashes["harness/community-artifacts.ts"]);
     assert.ok(result.sourceHashes["harness/package-migrations.ts"]);

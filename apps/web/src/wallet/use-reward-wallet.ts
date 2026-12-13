@@ -5,6 +5,7 @@ import {
   createSignal,
   onCleanup,
   onSettled,
+  untrack,
 } from "solid-js";
 import QRCode from "qrcode";
 import { rewardsData } from "../live/rewards-data.ts";
@@ -27,7 +28,8 @@ import type {
 import type { LiveRewardWalletProps } from "./wallet-page-ports.ts";
 
 export function useRewardWalletController(props: LiveRewardWalletProps) {
-  const capturedSession = props.csrf;
+  // Deliberate snapshot: later changes latch loss through the effect below.
+  const capturedSession = untrack(() => props.csrf);
   const data = props.data ?? rewardsData(capturedSession);
   const [view, setView] = createSignal<RewardWalletView | null>(null),
     [credits, setCredits] = createSignal<RewardCredit[]>([]),

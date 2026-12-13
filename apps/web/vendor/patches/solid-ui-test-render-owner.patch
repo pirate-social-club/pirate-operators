@@ -1,0 +1,23 @@
+--- a/src/test/test-utils.tsx
++++ b/src/test/test-utils.tsx
+@@ -1,7 +1,6 @@
+ import { render as solidRender } from "@solidjs/web";
+ import type { JSX } from "@solidjs/web";
+ import axe from "axe-core";
+-import { createRoot } from "solid-js";
+ import { afterEach, expect } from "vitest";
+
+ const disposers: Array<() => void> = [];
+@@ -10,11 +9,7 @@
+   const container = document.createElement("div");
+   document.body.appendChild(container);
+
+-  let dispose = () => {};
+-  createRoot((rootDispose) => {
+-    dispose = rootDispose;
+-    solidRender(ui, container);
+-  });
++  const dispose = solidRender(ui, container);
+
+   disposers.push(() => {
+     dispose();

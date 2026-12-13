@@ -14,7 +14,6 @@ import {
   Card,
   CardContent,
   CommunityAvatar,
-  ErrorState,
   FlatTabBar,
   FlatTabButton,
   IconArrowLeft,
@@ -22,6 +21,7 @@ import {
   Type,
   createMediaQuery,
 } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
 import {
   CommunityMoreMenu,
   shareCommunityLink,

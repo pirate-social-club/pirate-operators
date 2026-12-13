@@ -1,0 +1,44 @@
+import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { ApprovalSummary, RecordRow } from "./setup-pages.tsx";
+import { CopyButton, SetupAlert, SetupKeyForm, SetupRail, SetupShell } from "./setup-shell.tsx";
+import { installRows, records } from "./setup-story-fixtures.ts";
+
+const meta = {
+  title: "Wizard/Parts/Setup",
+  tags: ["part"],
+  parameters: { layout: "padded" },
+} satisfies Meta;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+export const Shell: Story = {
+  parameters: { layout: "fullscreen" },
+  render: () => <SetupShell step="name"><h1>Name your community</h1></SetupShell>,
+};
+export const StepNavigation: Story = { render: () => <SetupRail step="storage" /> };
+export const CopyRecord: StoryObj<typeof CopyButton> = {
+  args: { label: "value", value: records[0].value },
+  render: (args) => <CopyButton label={args.label} value={args.value} />,
+};
+export const DnsRecord: Story = {
+  render: () => <RecordRow copy label="Name" value={records[0].name} />,
+};
+export const Approval: Story = { render: () => <ApprovalSummary rows={installRows} /> };
+export const RecoveryAlert: Story = {
+  render: () => <SetupAlert>Not found yet. It can take a few minutes.</SetupAlert>,
+};
+export const CredentialForm: Story = {
+  render: () => (
+    <div class="flex max-w-[560px] flex-col gap-5">
+      <SetupKeyForm
+        title="Connect storage"
+        line="Create a bucket in Filebase, then copy its key from Access Keys."
+        link={{ href: "https://console.filebase.com/keys", label: "Open Filebase" }}
+        label="Filebase key"
+        value=""
+        action="Save"
+      />
+    </div>
+  ),
+};

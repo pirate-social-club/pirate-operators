@@ -1,0 +1,484 @@
+import {
+  bytes32,
+  canonical,
+  hashJson,
+  insist,
+} from "../packages/community/common.ts";
+import {
+  fetchPublicIpfs,
+  readBoundedStream,
+  preparePin,
+  type PinIntent,
+} from "../packages/community/ipfs.ts";
+import {
+  closeUnsentVideoCreate,
+  executePosting,
+  preparePosting,
+  reconcilePosting,
+  type PostingPorts,
+} from "../packages/community/publication-posting.ts";
+import type { ExternalOperation } from "../packages/community/publication-store.ts";
+import {
+  VIDEO_CONSENT,
+  type MediaRecord,
+  type VideoJournal,
+  type VideoOperation,
+} from "../packages/community-media/contracts.ts";
+import {
+  videoManifest,
+  verifiedVideo,
+} from "../packages/community-media/video-post.ts";
+import {
+  videoPinRequest,
+  type VideoRole,
+} from "../packages/community-media/video-pin.ts";
+import {
+  requireMedia,
+  terminal,
+} from "../packages/community-media/validation.ts";
+import {
+  finishHideRetirement,
+  replaceFailedHide,
+} from "./community-video-hide.ts";
+import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
+import type { CommunityMedia } from "./community-media.ts";
+
+const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
+
+async function current(service: CommunityMedia, record: MediaRecord) {
+  const song = await service.usable(record);
+  requireMedia(
+    record.purpose === "public-feed" &&
+      record.publicConsent &&
+      record.publicationConsent === VIDEO_CONSENT &&
+      song.allowsDerivatives !== false &&
+      (await service.capability({ accountId: record.accountId }, song)).allowed,
+    "media_public_posting_not_permitted",
+    403,
+  );
+  const fresh = await service.ports.repository.get(record.id);
+  requireMedia(
+    fresh.revision === record.revision && !terminal(fresh),
+    "media_state_changed",
+    409,
+  );
+}
+
+async function changePin(
+  service: CommunityMedia,
+  posting: PostingPorts,
+  journal: VideoJournal,
+  role: VideoRole,
+  intent: PinIntent,
+  bytes?: Uint8Array,
+) {
+  const port = service.ports.video!;
+  const request = await videoPinRequest(
+    posting.config,
+    posting.publisher,
+    journal.postId,
+    role,
+    intent,
+    bytes,
+  );
+  const response = await port.pin(request);
+  insist(response.status === 200, "video_pin_pending", 503);
+  const body = (await response.json()) as {
+    retained?: PinIntent;
+    removed?: boolean;
+  };
+  insist(
+    bytes
+      ? body.retained && canonical(body.retained) === canonical(intent)
+      : body.removed === true,
+    "video_pin_unverified",
+    503,
+  );
+}
+
+// Only an explicit null proves a new journal never crossed the send boundary.
+// Missing on older operations means dispatch is possible. A deadline throttles
+// identical retries, but its expiry never proves absence for a withdrawal.
+type DispatchOperation = VideoOperation & {
+  retryAt?: number | null;
+  revertedHash?: string;
+};
+const SEND_RETRY_MS = 120_000;
+
+async function prepare(
+  record: MediaRecord,
+  journal: VideoJournal,
+  manifest: PinIntent,
+  ports: PostingPorts,
+) {
+  const request = {
+    publication: {
+      communityId: record.communityId,
+      postId: journal.postId,
+      authorId: journal.authorId,
+      configurationRevision: ports.config.configurationRevision,
+      manifestURI: manifest.uri,
+      manifestSha256: manifest.sha256,
+    },
+  };
+  const operation: ExternalOperation = {
+    operation_id: hashJson({
+      postId: journal.postId,
+      revision: ports.videoRevision,
+    }),
+    job_id: record.id,
+    step: "publication",
+    request_json: canonical(request),
+    request_hash: hashJson(request),
+    prepared_json: null,
+    status: "planned",
+    provider_id: null,
+    result_json: null,
+  };
+  const { operation_id, job_id, request_json, request_hash } = operation;
+  return {
+    operation_id,
+    job_id,
+    request_json,
+    request_hash,
+    prepared_json: canonical(await preparePosting(operation, ports)),
+    retryAt: null,
+  };
+}
+
+/** Once an operation exists only the captured signed bytes may be sent.
+ * Reconcile an interrupted send before considering the same transaction. */
+function operation(input: VideoOperation): ExternalOperation {
+  return {
+    ...input,
+    step: "publication",
+    status: "running",
+    provider_id: null,
+    result_json: null,
+  };
+}
+
+async function dispatch(
+  service: CommunityMedia,
+  record: MediaRecord,
+  ports: PostingPorts,
+  onDispatchWrite?: () => void,
+) {
+  const key = ports.videoRevision === 1 ? "operation" : "hide";
+  const journal = record.videoPost!;
+  const input: DispatchOperation = journal[key]!;
+  const op = operation(input);
+  if (input.retryAt !== null) {
+    const prior = await reconcilePosting(op, ports);
+    if (prior.kind === "confirmed")
+      return { record, transactionHash: bytes32(prior.providerId) };
+    insist(
+      prior.kind === "absent" && (input.retryAt ?? 0) <= service.ports.now(),
+      "video_transaction_pending",
+      503,
+    );
+  }
+  const result = await executePosting(op, {
+    ...ports,
+    async beforeBroadcast(operation) {
+      await ports.beforeBroadcast?.(operation);
+      // Race withdrawal and other deliveries on this exact media revision.
+      // The winner records possible dispatch before transport can see bytes.
+      const retryAt = service.ports.now() + SEND_RETRY_MS;
+      onDispatchWrite?.();
+      record = await service.ports.repository.save(record, {
+        videoPost: { ...journal, [key]: { ...input, retryAt } },
+      });
+    },
+  });
+  insist(result.kind === "confirmed", "video_transaction_pending", 503);
+  return { record, transactionHash: bytes32(result.providerId) };
+}
+
+function videoPosting(
+  service: CommunityMedia,
+  record: () => MediaRecord,
+  revision: 1 | 2,
+): PostingPorts {
+  const base = service.ports.video!.posting();
+  insist(
+    base.ownerGrant && base.config.communityId === record().communityId,
+    "video_publisher_unavailable",
+    503,
+  );
+  return {
+    ...base,
+    videoRevision: revision,
+    hideSource: revision === 2 ? record().videoPost : undefined,
+    // The canonical backing song has already passed the catalogue. Every
+    // video send revalidates that exact song, active member and media CAS.
+    catalogBeforeBroadcast: async () => {
+      if (revision === 1) await current(service, record());
+      else insist(terminal(record()), "video_hide_not_authorized", 403);
+    },
+    beforeBroadcast: async (op) => {
+      await base.beforeBroadcast?.(op);
+      if (revision === 1) await current(service, record());
+      else
+        insist(
+          terminal(await service.ports.repository.get(record().id)),
+          "video_hide_not_authorized",
+          403,
+        );
+    },
+  };
+}
+
+export async function publishVideo(
+  service: CommunityMedia,
+  record: MediaRecord,
+) {
+  const { repository, video, bucket } = service.ports;
+  requireMedia(
+    video &&
+      record.state === "publishing" &&
+      record.renditionKey &&
+      record.rendition,
+    "media_publication_unavailable",
+    503,
+  );
+  const posting = videoPosting(service, () => record, 1),
+    config = posting.config;
+  await current(service, record);
+  let journal = record.videoPost;
+  if (!journal?.operation) {
+    const object = await bucket.get(record.renditionKey);
+    requireMedia(
+      object && object.size === record.rendition.bytes,
+      "media_rendition_missing",
+      503,
+    );
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    const intent = await preparePin(bytes, "video/mp4");
+    requireMedia(
+      intent.sha256 === "0x" + record.rendition.sha256,
+      "media_rendition_mismatch",
+      422,
+    );
+    const authorId = bytes32(
+      await repository.db
+        .prepare("SELECT author_id FROM community_accounts WHERE account_id=?")
+        .bind(record.accountId)
+        .first("author_id"),
+    );
+    const identity = {
+      authorId,
+      postId: hashJson({
+        schema: "pirate.video-id/1",
+        communityId: record.communityId,
+        mediaId: record.id,
+      }),
+      configurationRevision: config.configurationRevision,
+      video: intent,
+    };
+    const content = encode(videoManifest(record, config, identity));
+    const manifest = await preparePin(content, "application/json");
+    if (!journal) {
+      journal = { ...identity, manifest };
+      record = await repository.save(record, { videoPost: journal });
+    }
+    insist(
+      canonical(journal) === canonical({ ...identity, manifest }),
+      "video_intent_changed",
+      409,
+    );
+    await current(service, record);
+    await changePin(service, posting, journal, "video", intent, bytes);
+    await current(service, record);
+    await changePin(service, posting, journal, "manifest", manifest, content);
+    await current(service, record);
+    journal = {
+      ...journal,
+      operation: await prepare(record, journal, manifest, posting),
+    };
+    record = await repository.save(record, { videoPost: journal });
+  }
+  const sent = await dispatch(service, record, posting);
+  record = sent.record;
+  journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
+  await verifiedVideo(
+    { ...record, videoPost: journal },
+    config,
+    video.reads,
+    service.ports.song,
+  );
+  await current(service, record);
+  // A signed, confirmed publication can resume without the source. Never
+  // retain the original recording for the life of a public post.
+  if (record.sourceKey) await bucket.delete(record.sourceKey);
+  if (record.danceIntent === "new_choreography")
+    journal = { ...journal, routinePending: true };
+  const ready = await repository.save(record, {
+    state: "ready",
+    sourceKey: undefined,
+    videoPost: journal,
+    readyAt: service.ports.now(),
+    expiresAt: Number.MAX_SAFE_INTEGER,
+    error: undefined,
+  });
+  if (journal.routinePending) await projectVideoRoutine(service, ready);
+}
+
+// A failed selection or reference registration must not publish a second post.
+export async function projectVideoRoutine(
+  service: CommunityMedia,
+  ready: MediaRecord,
+) {
+  const { video, onRoutineReady, repository, song } = service.ports;
+  requireMedia(
+    video &&
+      onRoutineReady &&
+      ready.state === "ready" &&
+      ready.videoPost?.routinePending &&
+      ready.danceIntent === "new_choreography",
+    "dance_routine_projection_unavailable",
+    503,
+  );
+  await verifiedVideo(
+    ready,
+    await video.currentConfiguration(),
+    video.reads,
+    song,
+  );
+  await current(service, ready);
+  await onRoutineReady(ready);
+  await repository.save(ready, {
+    videoPost: { ...ready.videoPost, routinePending: false },
+  });
+}
+
+/** Withdrawal immediately closes local access. Never broadcast an unseen
+ * creation to remove it. Observe any in-flight transaction before hiding. */
+export async function removeVideo(
+  service: CommunityMedia,
+  record: MediaRecord,
+) {
+  const { repository, video } = service.ports;
+  let journal = record.videoPost;
+  if (!journal) return record;
+  const create: DispatchOperation | undefined = journal.operation;
+  const mayHaveSent = create && create.retryAt !== null;
+  if (journal.removed && (!mayHaveSent || journal.hide || create.revertedHash))
+    return record;
+  requireMedia(video && terminal(record), "media_publication_unavailable", 503);
+  // Older sweeps could close erasure on a temporarily absent signed create.
+  if (journal.removed) {
+    journal = { ...journal, removed: false };
+    record = await repository.save(record, { videoPost: journal });
+  }
+  const posting = videoPosting(service, () => record, 2);
+  // Close pin access even if confirmation or funding for the hide is delayed.
+  const removals = await Promise.allSettled([
+    changePin(service, posting, journal, "video", journal.video),
+    changePin(service, posting, journal, "manifest", journal.manifest),
+  ]);
+  if (!journal.transactionHash && create) {
+    const op = operation(create);
+    const createPorts = { ...posting, videoRevision: 1 as const };
+    if (await closeUnsentVideoCreate(op, createPorts, create.retryAt)) {
+      // Keep the original signed identity. Only the dispatch evidence changes.
+      const unsent: DispatchOperation = { ...create, retryAt: null };
+      journal = { ...journal, operation: unsent };
+    } else {
+      const result = await reconcileWithdrawnVideoCreate(
+        record,
+        op,
+        createPorts,
+      );
+      if (result.revertedHash) {
+        const failed: DispatchOperation = {
+          ...create,
+          revertedHash: result.revertedHash,
+        };
+        journal = { ...journal, operation: failed };
+      } else {
+        journal = { ...journal, transactionHash: result.transactionHash };
+      }
+    }
+  }
+  if (journal.transactionHash) {
+    let mayReplace = !!journal.hide;
+    if (!journal.hide) {
+      const bytes = encode(
+        videoManifest(record, posting.config, journal, true),
+      );
+      const hidden = await preparePin(bytes, "application/json");
+      await changePin(service, posting, journal, "hidden", hidden, bytes);
+      journal = {
+        ...journal,
+        hide: await prepare(record, journal, hidden, posting),
+      };
+      record = await repository.save(record, { videoPost: journal });
+    }
+    await finishHideRetirement(record, posting);
+    try {
+      const sent = await dispatch(service, record, posting, () => {
+        // The retry marker may commit even if its reply is lost. Only a
+        // later sweep may inspect the new revision and replace that attempt.
+        mayReplace = false;
+      });
+      record = sent.record;
+    } catch (error) {
+      if (!record.videoPost?.hide || !create || !mayReplace) throw error;
+      record = await replaceFailedHide(
+        service,
+        record,
+        operation(record.videoPost.hide),
+        posting,
+        error,
+      );
+      await finishHideRetirement(record, posting);
+      record = (await dispatch(service, record, posting)).record;
+    }
+    journal = record.videoPost!;
+  }
+  insist(
+    removals.every((result) => result.status === "fulfilled"),
+    "video_unpin_pending",
+    503,
+  );
+  return repository.save(record, { videoPost: { ...journal, removed: true } });
+}
+
+export async function publicVideoBytes(
+  service: CommunityMedia,
+  record: MediaRecord,
+) {
+  const video = service.ports.video;
+  requireMedia(video, "media_publication_unavailable", 503);
+  const key = record.renditionKey;
+  requireMedia(key, "media_not_ready", 409);
+  const intent = await verifiedVideo(
+    record,
+    await video.currentConfiguration(),
+    video.reads,
+    service.ports.song,
+  );
+  const { bytes } = await fetchPublicIpfs(
+    intent.uri,
+    intent.sha256,
+    intent.byteLength,
+    video.reads.transport,
+    // The rendition is a read-only cache for this MP4 only. Manifest reads
+    // keep their own cache. A late playback cannot recreate withdrawn bytes.
+    {
+      async read(_uri, _digest, maximum) {
+        const object = await service.ports.bucket.get(key);
+        if (!object) return;
+        return readBoundedStream(object.body, maximum);
+      },
+      async write() {},
+    },
+  );
+  requireMedia(
+    bytes.length === intent.byteLength,
+    "media_rendition_mismatch",
+    503,
+  );
+  return bytes;
+}

@@ -27,7 +27,9 @@ export interface LearningPageMountProps {
   artworkSrc?: string;
   onExit(): void;
   onConnect(): void;
-  onLessonOpened(lessonId: string): void;
+  /** Read the acknowledged URL again when a new owner is mounted. */
+  studyLessonAtMount?(postId: string): string | undefined;
+  onLessonOpened(lessonId: string, runtime?: "private-v5"): void;
   historyGeneration?: number;
   onKaraokeHistory?: (
     ticket: KaraokeHistoryTicket | null,
@@ -52,7 +54,12 @@ export function LearningPageMount(props: LearningPageMountProps) {
     const route = props.route;
     return route && props.communityId
       ? {
-          route: { ...route },
+          route: {
+            ...route,
+            lessonId: route.kind === "study"
+              ? props.studyLessonAtMount?.(route.postId) ?? route.lessonId
+              : undefined,
+          },
           communityId: props.communityId,
           account: props.account,
           csrf: props.csrf,
@@ -71,7 +78,9 @@ export function LearningPageMount(props: LearningPageMountProps) {
         const lease = props.actions.claim();
         onCleanup(lease.release);
         const onLessonOpened = (lessonId: string) => {
-          if (lease.current()) props.onLessonOpened(lessonId);
+          if (!lease.current()) return;
+          if (owner.studyRuntime === "private-v5") props.onLessonOpened(lessonId, owner.studyRuntime);
+          else props.onLessonOpened(lessonId);
         };
         return (
           <div

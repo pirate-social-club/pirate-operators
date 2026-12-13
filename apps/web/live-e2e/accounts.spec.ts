@@ -131,7 +131,7 @@ test("signing out and back in resumes the same lesson; signing in as another acc
   expect(state.lessonsOf("first")).toEqual([state.firstLesson]);
 });
 
-test("a temporary session-check failure keeps the current lesson and its link", async ({
+test("a temporary sign-out response keeps the current lesson and its link", async ({
   page,
 }) => {
   const state = await serveAccounts(page);
@@ -139,9 +139,14 @@ test("a temporary session-check failure keeps the current lesson and its link", 
   const link = state.lessonUrl(state.firstLesson.lessonId);
   await page.goto(link);
   await expect(heading(page)).toHaveText("Stay with me");
-  // One failed session read on reload: the page looks signed out, but the
+  let reads = 0;
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/study/") || path === "/api/profile/owner") reads++;
+  });
+  // A confirmed 401 on reload shows sign-in, but the
   // lesson link survives and nothing is abandoned or restarted.
-  state.failSessionChecks(1);
+  state.signedInAs(null);
   await page.reload();
   await expect(
     page.getByRole("button", { name: "Sign in", exact: true }).first(),
@@ -156,13 +161,15 @@ test("a temporary session-check failure keeps the current lesson and its link", 
     studyOverlay(page).getByRole("button", { name: "Record", exact: true }),
   ).toHaveCount(0);
   expect(page.url()).toBe(link);
+  expect(reads).toBe(0);
   // Recovering in place by signing in resumes the same lesson.
   state.walletIs("first");
   await signIn(page);
   await expect(heading(page)).toHaveText("Stay with me");
   expect(lessonParam(page)).toBe(state.firstLesson.lessonId);
-  // A later failed read followed by a plain reload also resumes it.
-  state.failSessionChecks(1);
+  const before = reads;
+  // A later 401 followed by a plain reload also resumes it.
+  state.signedInAs(null);
   await page.reload();
   await expect(
     studyOverlay(page).getByRole("heading", {
@@ -173,6 +180,9 @@ test("a temporary session-check failure keeps the current lesson and its link", 
   await expect(
     studyOverlay(page).getByRole("button", { name: "Record", exact: true }),
   ).toHaveCount(0);
+  expect(reads).toBe(before);
+  await expect(page).toHaveURL(link);
+  state.signedInAs("first");
   await page.reload();
   await expect(heading(page)).toHaveText("Stay with me");
   expect(lessonParam(page)).toBe(state.firstLesson.lessonId);
@@ -180,6 +190,45 @@ test("a temporary session-check failure keeps the current lesson and its link", 
   expect(state.counts.abandons).toBe(0);
   expect(state.counts.foreign).toBe(0);
   expect(state.lessonsOf("second")).toHaveLength(0);
+});
+
+test("an unavailable session holds a linked lesson until Retry or reload confirms the account", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const link = state.lessonUrl(state.firstLesson.lessonId);
+  await page.goto(link);
+  await expect(heading(page)).toHaveText("Stay with me");
+
+  let privateReads = 0, signIns = 0;
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/study/") || path === "/api/profile/owner") privateReads++;
+    if (path.startsWith("/api/auth/")) signIns++;
+  });
+  for (const action of ["retry", "reload"] as const) {
+    const previousReads = privateReads;
+    state.failSessionChecks(1);
+    await page.reload();
+    const retry = page.getByRole("button", { name: /^try again$/i });
+    await expect(retry).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Couldn’t open Study" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Sign in to study" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
+    await expect(page).toHaveURL(link);
+    expect(privateReads).toBe(previousReads);
+    if (action === "retry") await retry.click();
+    else await page.reload();
+    await expect(heading(page)).toHaveText("Stay with me");
+    await expect(page).toHaveURL(link);
+    expect(privateReads).toBeGreaterThan(previousReads);
+    expect(signIns).toBe(0);
+    expect(state.counts.starts).toBe(0);
+    expect(state.counts.abandons).toBe(0);
+    expect(state.counts.foreign).toBe(0);
+    expect(state.lessonsOf("first")).toEqual([state.firstLesson]);
+    expect(state.lessonsOf("second")).toHaveLength(0);
+  }
 });
 
 test("a link to an ended lesson opens a new lesson instead", async ({

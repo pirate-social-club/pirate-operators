@@ -58,6 +58,7 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
+  approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
   readWeb2HostAdmission,
   type Web2InstallPlan,
@@ -123,7 +124,7 @@ async function privateReady(socketPath: string) {
             res.once("error", reject);
             res.once("end", () => {
               try {
-                assert(res.statusCode === 200);
+                assert(res.statusCode === 200, "web2_initialize_http_non_200");
                 resolve(JSON.parse(body));
               } catch (e) {
                 reject(e);
@@ -149,7 +150,75 @@ async function privateReady(socketPath: string) {
   }
 }
 
+// Exact labels only. Even a short code or assertion message can contain input.
+const launchErrors = new Set([
+  "ENOENT", "EACCES", "EPERM", "EEXIST", "ENOSPC", "EIO",
+  "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE",
+  "web2_pirate_names_signing_key_lost_public_key_exists",
+  "exact_web2_launch_configuration_required", "backend_private_file_required",
+  "record_issuer_mismatch", "record_signature_invalid", "web2_release_required",
+  "application_release_identity_changed", "web2_upgrade_digest_invalid",
+  "web2_launch_upgrade_binding_changed", "web2_launch_upgrade_release_mismatch",
+  "web2_launch_private_practice_learning_contract_mismatch",
+  "web2_launch_private_practice_learning_contract_required",
+  "deployment_in_maintenance_reconcile_original_operation",
+  "web2_host_admission_binding_changed", "web2_host_admission_expired",
+  "web2_install_plan_revoked", "install_safe_view_unavailable",
+  "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
+  "web2_telegram_bot_token_invalid", "web2_telegram_webhook_secret_invalid",
+  "community_dance_renderer_socket_required", "unconfigured_native_fixture_origin",
+  "community_dance_renderer_unhealthy", "community_dance_renderer_ffmpeg_unpinned",
+  "web2_native_binary_changed", "web2_native_cancelled", "native_child_pid_unavailable",
+  "native_birth_unavailable_custody_retained", "native_process_identity_changed",
+  "native_spawn_unknown_custody_retained", "native_terminal_unknown_custody_retained",
+  "web2_native_lifetime_remains", "web2_native_unclean_exit", "actual_native_process_unavailable",
+  "web2_initialize_response_limit", "web2_initialize_request_timeout",
+  "web2_initialize_http_non_200", "actual_web2_startup_required",
+  "web2_upgrade_initialize_receipt_mismatch", "unexpected_web2_native_exit",
+]);
+
+function launchDiagnostics() {
+  const started = performance.now();
+  return {
+    phase: "preflight",
+    step: "configuration",
+    reported: false,
+    failure(error: unknown) {
+      this.reported = true;
+      let reason = "unknown";
+      try {
+        const { code, message } = (error ?? {}) as NodeJS.ErrnoException;
+        if (code && launchErrors.has(code)) reason = code;
+        else if (launchErrors.has(message)) reason = message;
+      } catch {
+        // A thrown value can have throwing accessors.
+      }
+      try {
+        console.error(JSON.stringify({
+          event: "web2-launch-failed",
+          phase: this.phase,
+          step: this.step,
+          elapsedMs: Math.min(2_147_483_647, Math.floor(performance.now() - started)),
+          error: reason,
+        }));
+      } catch {
+        // Diagnostics must never interfere with ownership or replace the failure.
+      }
+    },
+  };
+}
+
 export async function runWeb2Native(configPath: string) {
+  const progress = launchDiagnostics();
+  try {
+    await launch(configPath, progress);
+  } catch (error) {
+    if (!progress.reported) progress.failure(error);
+    throw error;
+  }
+}
+
+async function launch(configPath: string, progress: ReturnType<typeof launchDiagnostics>) {
   const config = await readPrivateJSON<Web2LaunchConfiguration>(
     configPath,
     16 * 1024 ** 2,
@@ -166,6 +235,7 @@ export async function runWeb2Native(configPath: string) {
     "trust",
     ...(Object.hasOwn(config, "upgradeDigest") ? ["upgradeDigest"] : []),
   ]);
+  progress.step = "release";
   const release = await verifyInstalledRelease(config.release, config.trust);
   assert(
     release.schema === "pirate.complete-linux-web2-release/1",
@@ -176,6 +246,7 @@ export async function runWeb2Native(configPath: string) {
       canonicalDigest(web2ApplicationReleaseBody(release)),
     "application_release_identity_changed",
   );
+  progress.step = "original";
   const signed = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
     join(release.graph.stateRoots.configuration!, "web2-original.json"),
   );
@@ -183,6 +254,7 @@ export async function runWeb2Native(configPath: string) {
   let upgradeRaw: string | undefined;
   let activePlan: Web2InstallPlan;
   if (config.upgradeDigest !== undefined) {
+    progress.step = "upgrade";
     assert(/^[a-f0-9]{64}$/.test(config.upgradeDigest), "web2_upgrade_digest_invalid");
     const originalRecord = await readPrivateJSON<Web2NativeOriginal>(
       join(release.graph.stateRoots.configuration!, "web2-original-native.json"),
@@ -255,6 +327,7 @@ export async function runWeb2Native(configPath: string) {
         original.record.body,
       );
     };
+  progress.step = "private-practice";
   const activePrivatePractice = await readPrivatePracticeActivation();
   let graph = release.graph;
   if (activePrivatePractice) {
@@ -302,12 +375,16 @@ export async function runWeb2Native(configPath: string) {
       { redirect: "manual" },
     );
   };
+  progress.step = "rpc-client";
   const client = createPublicClient({
     transport: http(deployment.rpcUrl, { retryCount: 0, fetchFn: send }),
   });
-  const current = async () => {
+  const current = async (stage: "preflight" | "pre-config" | "pre-spawn" | "post-ready") => {
+    progress.step = stage + "-maintenance";
     await assertStartAllowed(config.maintenanceDirectory);
+    progress.step = stage + "-release";
     await verifyInstalledRelease(config.release, config.trust);
+    progress.step = stage + "-admission";
     const admission = () =>
       readWeb2HostAdmission({
         path: config.currentAdmissionFile,
@@ -322,6 +399,7 @@ export async function runWeb2Native(configPath: string) {
         planId: plan.planId,
       });
     await admission();
+    progress.step = stage + "-practice-binding";
     const privatePracticeBinding = (() => {
       const hasProfile = graph.applicationBindings.some(
         (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
@@ -370,6 +448,7 @@ export async function runWeb2Native(configPath: string) {
           : {}),
       };
     })();
+    progress.step = stage + "-enrollment";
     await authenticateWeb2InstallEnrollment(
       {
         client,
@@ -386,14 +465,21 @@ export async function runWeb2Native(configPath: string) {
           : {}),
       },
       plan.draft,
+      undefined,
+      approvalAcceptedAt(plan),
     );
+    progress.step = stage + "-admission-recheck";
     await admission();
   };
-  await current();
+  await current("preflight");
+  progress.step = "state-roots";
   for (const root of Object.values(graph.stateRoots))
     await privateDirectory(root);
+  progress.step = "telegram-custody";
   await verifyWeb2TelegramSecretCustody(graph);
+  progress.step = "live-custody";
   await verifyWeb2LiveSecretCustody(graph);
+  progress.step = "names-custody";
   await verifyWeb2PirateNamesSecretCustody(
     graph,
     deployment.directoryProfile.communityId,
@@ -403,6 +489,7 @@ export async function runWeb2Native(configPath: string) {
     actor.bindings.some((b) => b.service === "community-dance-renderer"),
   );
   if (communityDanceRenderer) {
+    progress.step = "dance-renderer";
     const rendererSocket = await verifyCommunityDanceRendererSocket(
       graph.readbackKeyFile,
     );
@@ -442,6 +529,7 @@ export async function runWeb2Native(configPath: string) {
       }) + "\n",
     );
   }
+  progress.step = "boot-directory";
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
   await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
@@ -451,6 +539,7 @@ export async function runWeb2Native(configPath: string) {
     await writeExclusive(nativeUpgradeFile, upgradeRaw + "\n");
   }
   await syncDirectory(scratch);
+  progress.step = "native-binary";
   const executable = join(release.root, "workerd");
   assert(
     (await realpath(executable)) === executable &&
@@ -480,8 +569,11 @@ export async function runWeb2Native(configPath: string) {
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   async function phase(mode: "initialize" | "serve") {
+    progress.phase = mode;
+    progress.step = "start";
     assert(!stopped, "web2_native_cancelled");
-    await current();
+    await current("pre-config");
+    progress.step = "native-config";
     const bootId = randomBytes(32).toString("hex"),
       socket = join(scratch, mode + ".sock");
     const file = join(scratch, mode + ".capnp");
@@ -511,7 +603,8 @@ export async function runWeb2Native(configPath: string) {
       ),
     );
     await syncDirectory(scratch);
-    await current();
+    await current("pre-spawn");
+    progress.step = "spawn";
     assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
     // leading-slash imports against an explicit import root, not the host root.
@@ -611,8 +704,10 @@ export async function runWeb2Native(configPath: string) {
     };
     // Ownership is reachable before any asynchronous identity or disk read.
     active = owner;
+    let primaryFailed = false;
     try {
       await spawned;
+      progress.step = "identity";
       const identity = await processIdentity(child.pid!);
       assert(identity && birth, "actual_native_process_unavailable");
       assert.equal(identity.hostStartTicks, birth.start);
@@ -621,7 +716,9 @@ export async function runWeb2Native(configPath: string) {
         join(scratch, mode + "-process.json"),
         JSON.stringify(identity) + "\n",
       );
+      progress.step = "initialize-request";
       const reply = await privateReady(socket);
+      progress.step = "initialize-reply";
       assert(
         reply.initialized === true &&
           (mode === "initialize" || reply.bootId === bootId),
@@ -635,7 +732,8 @@ export async function runWeb2Native(configPath: string) {
           "web2_upgrade_initialize_receipt_mismatch",
         );
       }
-      await current();
+      await current("post-ready");
+      progress.step = "readback";
       await writeExclusive(
         join(scratch, mode + "-readback.json"),
         JSON.stringify({
@@ -666,6 +764,7 @@ export async function runWeb2Native(configPath: string) {
         }) + "\n",
       );
       if (mode === "initialize" && graph.stateRoots.readiness) {
+        progress.step = "receipt";
         const receiptPath = join(
           graph.stateRoots.readiness,
           "web2-initialize-receipt.json",
@@ -693,15 +792,25 @@ export async function runWeb2Native(configPath: string) {
       }
       await syncDirectory(scratch);
       if (mode === "serve") {
+        progress.step = "terminal";
         const result = await terminal;
         assert(
           stopped && result.code === 0 && result.signal === null,
           "unexpected_web2_native_exit",
         );
       }
+    } catch (error) {
+      primaryFailed = true;
+      progress.failure(error);
+      throw error;
     } finally {
       try {
         await owner.stop();
+      } catch (error) {
+        // Report both before a possible custody hold. Keep the first rejection.
+        progress.step = "cleanup";
+        progress.failure(error);
+        if (!primaryFailed) throw error;
       } finally {
         if (custodyAbsent) active = undefined;
       }
@@ -739,6 +848,15 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  assert(process.argv.length === 3, "exact_web2_launch_configuration_required");
-  await runWeb2Native(process.argv[2]!);
+  if (process.argv.length !== 3) {
+    launchDiagnostics().failure(Error("exact_web2_launch_configuration_required"));
+    process.exitCode = 1;
+  } else {
+    // The CLI must not let Node print the raw rejection, its stack or its cause.
+    try {
+      await runWeb2Native(process.argv[2]!);
+    } catch {
+      process.exitCode = 1;
+    }
+  }
 }

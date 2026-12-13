@@ -3,7 +3,7 @@ import type { AnyDanceReview } from "../dance/capture.ts";
 import { DanceProductionMount } from "../dance/production.tsx";
 import type { DanceSessionProducer } from "../dance/source/production-account.ts";
 import type { DanceRoute } from "../shell/routing.ts";
-import { Button, Type } from "../dance/design-system.ts";
+import { Button, Type } from "../design-system.ts";
 import type { CommunityDanceCapability } from "./api.ts";
 
 /** The default App reaches this real composition. There is no producer override.

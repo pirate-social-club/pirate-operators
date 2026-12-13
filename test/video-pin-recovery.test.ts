@@ -1,0 +1,1008 @@
+import assert from "node:assert/strict";
+import {
+  encodeDeployData, erc6492SignatureValidatorAbi,
+  erc6492SignatureValidatorByteCode, hashTypedData,
+} from "viem";
+import { dirname, join } from "node:path";
+import { readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { hashJson, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import {
+  CATALOG_OWNER_POLICY_HASH,
+  CATALOG_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
+import {
+  videoPinRequest,
+  videoPinScope,
+} from "../packages/community-media/video-pin.ts";
+import {
+  ownerGrantDigest,
+  type OwnerBudgetGrant,
+} from "../packages/release/owner-grant.ts";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
+import { communityReleaseService } from "../deploy/linux/community-release-service.ts";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import {
+  configuration,
+  publisher,
+  evaluator,
+} from "./fixtures/release-admission.ts";
+
+const policy = {
+  version: CATALOG_OWNER_POLICY_VERSION,
+  sha256: CATALOG_OWNER_POLICY_HASH,
+};
+const config = {
+  ...configuration,
+  schema: "pirate.community-config/4" as const,
+  chainId: 6343 as const,
+  installationId: hashText("video-install"),
+  communityKey: hashText("video-key"),
+  policies: { ...configuration.policies, admission: policy },
+};
+const installationId = "fixture-video-pin-recovery";
+const post = hashText("post");
+const second = hashText("other-post");
+const bytes = new TextEncoder().encode("processed fixture");
+const intent = await preparePin(bytes, "video/mp4");
+const cid = intent.uri.slice(7);
+const ownerWallet = evaluator.address.toLowerCase() as `0x${string}`;
+function windowGrant(validFrom: number, expiresAt: number): OwnerBudgetGrant {
+  const grant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom,
+    expiresAt,
+    limits: {
+      songs: 2,
+      pinAdds: 6,
+      pinBytes: "2000",
+      recognitionRequests: 2,
+      postFeeWei: "1",
+    },
+  };
+  grant.sha256 = ownerGrantDigest(grant);
+  return grant;
+}
+const request = (id: string, remove = false) =>
+  videoPinRequest(
+    config,
+    publisher,
+    id,
+    "video",
+    intent,
+    remove ? undefined : bytes,
+  );
+const missing = (key = cid) =>
+  Response.json(
+    {
+      Message: `path '/ipfs/${key}' is not pinned`,
+      Type: "error",
+      Code: 0,
+    },
+    { status: 500 },
+  );
+
+// Only the storage provider and gateways are simulated. Reopen the same
+// SQLite journal and encrypted fixture vault across interrupted calls.
+async function setup(t: TestContext, content = bytes) {
+  const cid = (
+    content === bytes ? intent : await preparePin(content, "application/json")
+  ).uri.slice(7);
+  const host = await communityStorageHost(installationId);
+  const now = Math.floor(Date.now() / 1000);
+  const grant = windowGrant(now - 60, now + 60);
+  const provider = {
+    retained: false,
+    corrupt: false,
+    reads: 0,
+    lookups: 0,
+    adds: 0,
+    removals: 0,
+    offline: false,
+    loseAdd: false,
+    loseRemove: false,
+    list: undefined as undefined | (() => Response),
+    remove: undefined as undefined | (() => Response),
+  };
+  const send = async (req: Request) => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/add") {
+      provider.adds++;
+      provider.retained = true;
+      if (provider.loseAdd) throw Error("lost add");
+      return Response.json({ Hash: cid });
+    }
+    if (url.pathname === "/api/v0/pin/ls") {
+      if (url.searchParams.has("arg")) {
+        provider.lookups++;
+        if (req.headers.get("authorization") !== "Bearer offline-fixture")
+          return new Response(null, { status: 403 });
+      }
+      if (provider.offline) return new Response(null, { status: 503 });
+      if (url.searchParams.has("arg") && provider.list) return provider.list();
+      return Response.json({
+        Keys: provider.retained ? { [cid]: { Type: "recursive" } } : {},
+      });
+    }
+    if (url.pathname === "/api/v0/pin/rm") {
+      assert.equal(url.searchParams.get("arg"), cid);
+      provider.removals++;
+      if (provider.remove) return provider.remove();
+      provider.retained = false;
+      if (provider.loseRemove) throw Error("lost remove");
+      return Response.json({ Pins: [cid] });
+    }
+    assert.equal(url.pathname, "/ipfs/" + cid);
+    provider.reads++;
+    return new Response(provider.corrupt ? new Uint8Array(content.length) : content);
+  };
+  const { lease, channel } = host;
+  const vault = await openCommunityMediaVault({
+    stateRoot: join(host.root, "pins"),
+    lease,
+    channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  await vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "offline-fixture",
+    baseGeneration: null,
+  });
+  const stateRoot = join(host.root, "pins");
+  const journalPath = join(
+    stateRoot,
+    "community-pin-journal",
+    "pin-journal.sqlite",
+  );
+  const open = () =>
+    openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  let pins = await open();
+  t.after(async () => {
+    await pins.close();
+    await host.close();
+  });
+  return {
+    grant,
+    provider,
+    get pins() {
+      return pins;
+    },
+    async restart() {
+      await pins.close();
+      pins = await open();
+    },
+    async run(
+      id = post,
+      remove = false,
+      budget = grant,
+      authorize = async () => {},
+    ) {
+      return pins.video(await request(id, remove), config, budget, authorize);
+    },
+    async hidden(budget = grant, authorize = async () => {}, body = content) {
+      const expected = await preparePin(body, "application/json");
+      const req = await videoPinRequest(
+        config,
+        publisher,
+        post,
+        "hidden",
+        expected,
+        body,
+      );
+      return pins.video(req, config, budget, authorize);
+    },
+    async state(id = post) {
+      return (await pins.journal(hashJson(videoPinScope(config, id, "video"))))
+        ?.state;
+    },
+    journalPath,
+    lease, channel, send, vault,
+    reservations(budgets = false) {
+      const db = new DatabaseSync(journalPath, { readOnly: true });
+      try {
+        return db
+          .prepare(
+            budgets
+              ? "SELECT period,asset,reserved,spent FROM spending_budgets WHERE asset IN ('pin_adds','pin_bytes','ipfs_add_attempts') ORDER BY period,asset"
+              : "SELECT period,asset,status,amount,actual FROM spending_reservations ORDER BY asset",
+          )
+          .all();
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+test("a prepared copy cannot keep the last dispatched root pinned", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.run()).status, 200);
+  f.provider.offline = true;
+  await assert.rejects(f.run(second), /community_storage_access_unconfirmed/);
+  assert.equal(await f.state(second), "prepared");
+  f.provider.offline = false;
+  const requests = await Promise.all([
+    request(post, true),
+    request(second, true),
+  ]);
+  await Promise.all(
+    requests.map((req) => f.pins.video(req, config, f.grant, async () => {})),
+  );
+  assert.equal(f.provider.removals, 1);
+  assert.equal(f.provider.retained, false);
+  await assert.rejects(f.run(second), /video_pin_withdrawn/);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("an unseen uncertain add stays pending until visible, then survives a lost rm and restart", async (t) => {
+  const f = await setup(t);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await assert.rejects(f.run(), /video_pin_withdrawn/);
+  f.provider.retained = true;
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  assert.equal(f.provider.retained, false);
+  await f.restart();
+  assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("a lost removal reply can be reconciled against a nonempty bucket after restart", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  await f.restart();
+  const other = (await preparePin(new Uint8Array([7]), "video/mp4")).uri.slice(7);
+  f.provider.list = () => Response.json({ Keys: { [other]: { Type: "direct" } } });
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("only a specific missing root can complete withdrawal after a lost reply", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseRemove = true;
+  await assert.rejects(f.run(post, true));
+  for (const response of [
+    () => Response.json({ Keys: {} }, { status: 500 }),
+    () =>
+      Response.json(
+        { Type: "error", Code: 0, Message: "backend unavailable" },
+        { status: 500 },
+      ),
+    () => missing(cid + "x"),
+    () => Response.json({ Keys: {}, error: "lookup failed" }),
+    () => Response.json({ Keys: { other: { Type: "recursive" } } }),
+    () => Response.json({ Keys: {} }, { status: 202 }),
+    () => Response.json({ Keys: { [cid]: { Type: "indirect" } } }),
+    () => new Response("x".repeat(65537)),
+  ]) {
+    f.provider.list = response;
+    await assert.rejects(f.run(post, true));
+  }
+  f.provider.list = missing;
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("wrong removal acknowledgment and continued retention both keep cleanup retryable", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.remove = () => Response.json({ Pins: [cid] });
+  await assert.rejects(f.run(post, true));
+  f.provider.remove = () => {
+    f.provider.retained = false;
+    return Response.json({ Pins: ["wrong"] });
+  };
+  await assert.rejects(f.run(post, true));
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 2);
+});
+
+test("lost add reconciles after rollover using only the original budget and no new purchase", async (t) => {
+  const f = await setup(t);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.restart();
+  const { validFrom, expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  const noBuy = async () => {
+    assert.fail("unexpected purchase authorization");
+  };
+  f.provider.retained = false;
+  assert.equal((await f.run(post, false, next, noBuy)).status, 202);
+  f.provider.retained = true;
+  assert.equal((await f.run(post, false, next, noBuy)).status, 200);
+  assert.equal((await f.run(post, false, f.grant, noBuy)).status, 200);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(await f.state(), "confirmed");
+  const rows = f.reservations();
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.period, `${validFrom}-${expiresAt}`);
+    assert.equal(row.status, "settled");
+    assert.equal(row.actual, row.amount);
+  }
+});
+
+test("prepared retries require a live original window even after reservations exist", async (t) => {
+  const f = await setup(t);
+  f.provider.offline = true;
+  await assert.rejects(f.run(), /community_storage_access_unconfirmed/);
+  f.provider.offline = false;
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  await assert.rejects(f.run(), /owner_grant_outside_window/);
+  await assert.rejects(
+    f.run(post, false, windowGrant(expiresAt, expiresAt + 3600)),
+  );
+  assert.equal(f.reservations().length, 3);
+  assert.equal(f.provider.adds, 0);
+});
+
+const hidden = new TextEncoder().encode('{"revision":2,"visibility":"hidden"}');
+const hiddenId = hashJson(videoPinScope(config, post, "hidden"));
+
+function checkPurchase(
+  f: Awaited<ReturnType<typeof setup>>,
+  grant: OwnerBudgetGrant,
+) {
+  const period = `${grant.validFrom}-${grant.expiresAt}`;
+  const costs = ["1", "1", String(hidden.length)];
+  const rows = f.reservations();
+  assert.deepEqual(
+    rows.filter((r) => r.period === period).map((r) => r.actual),
+    costs,
+  );
+  for (const row of rows) {
+    assert.equal(row.status, "settled");
+    assert.equal(row.actual, row.period === period ? row.amount : "0");
+  }
+  const budgets = f.reservations(true);
+  assert.deepEqual(
+    budgets.filter((r) => r.period === period).map((r) => r.spent),
+    costs,
+  );
+  for (const row of budgets) {
+    assert.equal(row.reserved, "0");
+    if (row.period !== period) assert.equal(row.spent, "0");
+  }
+  assert.equal(f.provider.adds, 1);
+}
+
+test("an unclaimed hidden manifest resumes once under an authorized successor", async (t) => {
+  const f = await setup(t, hidden);
+  f.provider.offline = true;
+  await assert.rejects(f.hidden(), /community_storage_access_unconfirmed/);
+  const original = await f.pins.journal(hiddenId);
+  assert.equal(original?.state, "prepared");
+  await f.restart();
+  f.provider.offline = false;
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  await assert.rejects(f.hidden(), /owner_grant_outside_window/);
+  await assert.rejects(
+    f.hidden(next, async () => {
+      throw Error("inactive");
+    }),
+    /inactive/,
+  );
+  await assert.rejects(f.hidden(next, undefined, hidden.slice(1)));
+  assert.deepEqual(await f.pins.journal(hiddenId), original);
+  assert.equal(f.provider.adds, 0);
+  assert.equal(f.reservations().length, 3);
+
+  const limited = windowGrant(expiresAt, expiresAt + 60);
+  limited.limits.pinBytes = "1";
+  limited.sha256 = ownerGrantDigest(limited);
+  await assert.rejects(f.hidden(limited), /funding_cap_exhausted/);
+  assert.deepEqual(await f.pins.journal(hiddenId), original);
+  assert.equal(f.provider.adds, 0);
+  await f.restart();
+  t.mock.timers.tick(60000);
+  const successor = windowGrant(limited.expiresAt, limited.expiresAt + 3600);
+  let checks = 0;
+  const buy = () =>
+    f.hidden(successor, async () => {
+      checks++;
+    });
+  const replies = await Promise.all([buy(), buy()]);
+  assert.deepEqual(
+    replies.map((r) => r.status),
+    [200, 200],
+  );
+  assert.equal(checks, 2);
+  const confirmed = await f.pins.journal(hiddenId);
+  assert.equal(confirmed?.state, "confirmed");
+  assert.deepEqual(confirmed?.intent, original?.intent);
+  assert.equal(confirmed?.grantHash, original?.grantHash);
+  await f.restart();
+  assert.equal((await f.hidden(successor)).status, 200);
+  checkPurchase(f, successor);
+});
+
+test("a partial reservation binds the hidden bytes and owner across expired budgets", async (t) => {
+  const f = await setup(t, hidden);
+  f.grant.limits.pinBytes = "1";
+  f.grant.sha256 = ownerGrantDigest(f.grant);
+  await assert.rejects(f.hidden(), /funding_cap_exhausted/);
+  assert.equal(await f.pins.journal(hiddenId), null);
+  assert.deepEqual(
+    f.reservations().map((r) => r.asset),
+    ["pin_adds"],
+  );
+  await f.restart();
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  const other = { ...next, ownerWallet: config.controller };
+  other.sha256 = ownerGrantDigest(other);
+  await assert.rejects(f.hidden(other));
+  await assert.rejects(f.hidden(next, undefined, hidden.slice().reverse()));
+  assert.equal(f.reservations().length, 1);
+  assert.equal(f.provider.adds, 0);
+  f.provider.loseAdd = true;
+  assert.equal((await f.hidden(next)).status, 202);
+  const pending = f.reservations();
+  await f.restart();
+  t.mock.timers.tick(3600 * 1000);
+  const later = windowGrant(next.expiresAt, next.expiresAt + 3600);
+  const noBuy = async () => assert.fail("unexpected purchase authorization");
+  f.provider.retained = false;
+  assert.equal((await f.hidden(later, noBuy)).status, 202);
+  assert.deepEqual(f.reservations(), pending);
+  f.provider.retained = true;
+  assert.equal((await f.hidden(later, noBuy)).status, 200);
+  checkPurchase(f, next);
+});
+
+test("expiry after claiming a hidden add leaves an unsent purchase retryable after restart", async (t) => {
+  const f = await setup(t, hidden);
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 - 500 });
+  let checks = 0;
+  await assert.rejects(
+    f.hidden(f.grant, async () => {
+      if (++checks === 2) t.mock.timers.tick(500);
+    }),
+    /owner_grant_outside_window/,
+  );
+  assert.equal(checks, 2);
+  assert.equal(f.provider.adds, 0);
+  assert.equal((await f.pins.journal(hiddenId))?.state, "prepared");
+  await f.restart();
+  const next = windowGrant(expiresAt, expiresAt + 3600);
+  assert.equal((await f.hidden(next)).status, 200);
+  checkPurchase(f, next);
+});
+
+test("a hidden preparation with a recorded claim cannot move to a new window", async (t) => {
+  const f = await setup(t, hidden);
+  f.provider.offline = true;
+  await assert.rejects(f.hidden(), /community_storage_access_unconfirmed/);
+  f.provider.offline = false;
+  assert.equal((await f.pins.journal(hiddenId))?.state, "prepared");
+  // A legacy journal can retain a claim without proof of a transport refusal.
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.prepare(
+      "INSERT INTO pin_credentials(operation_id,generation) VALUES(?,1)",
+    ).run(hiddenId);
+  } finally {
+    db.close();
+  }
+  const prior = f.reservations();
+  await f.restart();
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 });
+  await assert.rejects(f.hidden(windowGrant(expiresAt, expiresAt + 3600)));
+  assert.deepEqual(f.reservations(), prior);
+  assert.equal(f.provider.adds, 0);
+});
+
+test("expiry during the final authority check prevents dispatch", async (t) => {
+  const f = await setup(t);
+  const { expiresAt } = f.grant;
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt * 1000 - 500 });
+  let checks = 0;
+  await assert.rejects(
+    f.run(post, false, f.grant, async () => {
+      if (++checks === 2) t.mock.timers.tick(500);
+    }),
+    /owner_grant_outside_window/,
+  );
+  assert.equal(f.provider.adds, 0);
+  assert.equal(await f.state(), "prepared");
+});
+
+async function mountedRelease(f: Awaited<ReturnType<typeof setup>>, stable = false) {
+  const { grant, provider } = f;
+  const {
+    communityId,
+    controller,
+    chainId,
+    postsContract,
+    publisher: address,
+    communityKey,
+    directory,
+  } = config;
+  const origin = config.app.origin;
+  const deployment = {
+    origin,
+    directoryProfile: {
+      communityId,
+      installationId: config.installationId,
+      communityKey,
+      directory,
+    },
+  };
+  const scope = {
+    schema: "pirate.web2-owner-grant-scope/1" as const,
+    enrollmentId: hashText("enrollment"),
+    installationId: config.installationId,
+    hostInstallationId: installationId,
+    deploymentDigest: hashJson(deployment),
+    communityId,
+    origin,
+    controller,
+    ownerWallet,
+    policy,
+    chainId,
+    postsContract,
+    publisher: address,
+  };
+  const selection = {
+    schema: "pirate.web2-configured-owner-grant/1" as const,
+    scope,
+    grant,
+    admissionReference: "fixture",
+  };
+  const authorization = {
+    schema: "pirate.owner-publishing-authorization/2" as const,
+    communityId,
+    ownerWallet,
+    policy,
+    validFrom: grant.validFrom,
+    expiresAt: grant.expiresAt,
+  };
+  const body = {
+    schema: "pirate.web2-publishing-attachment/1" as const,
+    selection: { ...selection, selectionDigest: hashJson(selection) },
+    authorization: {
+      authorization,
+      signature: await evaluator.signTypedData(
+        ownerAuthorizationTypedData(authorization, config),
+      ),
+    },
+    custodyBindingDigest: hashText("fixture-custody"),
+  };
+  let revision = 0;
+  let purchase = false;
+  const expected = encodeDeployData({
+    abi: erc6492SignatureValidatorAbi,
+    bytecode: erc6492SignatureValidatorByteCode,
+    args: [config.controller, hashTypedData(ownerAuthorizationTypedData(authorization, config)), body.authorization.signature],
+  });
+  const client = {
+    getChainId: async () => 6343,
+    getBlock: async () => ({
+      hash: hashText("safe"), number: 1n, timestamp: BigInt(Math.floor(Date.now() / 1000)),
+    }),
+    call: async ({ data }: {data: string}) => ({ data: data === expected ? "0x01" : "0x00" }),
+  };
+  const service = communityReleaseService({
+    installationId,
+    get pins() { return f.pins; },
+    deployment: deployment as never,
+    currentAttachment: async () => ({ ...body, digest: hashJson(body) }),
+    currentConfiguration: async () => {
+      revision++;
+      return { ...config, configurationRevision: stable || (purchase && !provider.adds) ? 1 : revision };
+    },
+    managedGrant: { reconcile: async () => {
+      assert(stable || purchase);
+      return {
+        selectionDigest: body.selection.selectionDigest,
+        grantDigest: grant.sha256,
+        admissionReference: selection.admissionReference,
+        state: "attached" as const,
+      };
+    } },
+    source: { signer: publisher, chain: {
+      ownerVerification: { client, now: () => Math.floor(Date.now() / 1000), maxSafeBlockAgeSeconds: 180n },
+    } as never },
+  });
+  return {
+    service, deployment, attachment: { ...body, digest: hashJson(body) },
+    setPurchase(value: boolean) { purchase = value; revision = 0; },
+  };
+}
+
+test("the service checks closing configuration even for a signed no-cost removal", async (t) => {
+  const f = await setup(t);
+  const { pins, grant, provider } = f;
+  const { service, setPurchase } = await mountedRelease(f);
+  const response = await service(await request(post, true));
+  assert.deepEqual(await response.json(), {
+    error: "community_authority_changed",
+  });
+  assert.equal(response.status, 403);
+  await assert.rejects(
+    pins.video(await request(post), config, grant, async () => {}),
+    /video_pin_withdrawn/,
+  );
+
+  // Opening and both purchase checks see one configuration. A later change
+  // must not mask a paid result. A no-cost replay still checks on return.
+  setPurchase(true);
+  const paid = await service(await request(second));
+  assert.equal(paid.status, 200, JSON.stringify(await paid.json()));
+  assert.equal(provider.adds, 1);
+  setPurchase(false);
+  const replay = await service(await request(second));
+  assert.equal(replay.status, 403);
+  assert.deepEqual(await replay.json(), { error: "community_authority_changed" });
+});
+
+test("a failed add cannot be charged to another owner or exclude a live shared reference", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.loseAdd = true;
+  assert.equal((await f.run(second)).status, 202);
+  const other = { ...f.grant, ownerWallet: config.controller };
+  other.sha256 = ownerGrantDigest(other);
+  await assert.rejects(f.run(second, false, other));
+  assert.equal(f.reservations().length, 6);
+  await f.run(post, true);
+  assert.equal(f.provider.removals, 0);
+  await f.run(second, true);
+  assert.equal(f.provider.removals, 1);
+  assert.equal(f.provider.adds, 2);
+});
+
+test("no dispatch without both reservations and current authorization", async (t) => {
+  const f = await setup(t);
+  await assert.rejects(
+    f.run(post, false, f.grant, async () => {
+      throw Error("inactive");
+    }),
+    /inactive/,
+  );
+  assert.equal(f.reservations().length, 0);
+  f.grant.limits.pinBytes = "1";
+  f.grant.sha256 = ownerGrantDigest(f.grant);
+  await assert.rejects(f.run(), /funding_cap_exhausted/);
+  assert.equal(f.provider.adds, 0);
+});
+
+test("a missing rm reply needs an independent negative lookup", async (t) => {
+  const f = await setup(t);
+  await f.run();
+  f.provider.remove = () => missing();
+  await assert.rejects(f.run(post, true));
+  f.provider.remove = () => {
+    f.provider.retained = false;
+    return missing();
+  };
+  assert.equal((await f.run(post, true)).status, 200);
+  assert.equal(f.provider.removals, 2);
+});
+
+// Exercise the same signed status operation used by the installed CLI. The
+// disposable host owns the only journal and the provider has no network.
+async function statusReader(f: Awaited<ReturnType<typeof setup>>) {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { signRecord } = await import("../deploy/linux/installed-records.ts");
+  const { runWeb2UpgradeOperation } = await import("../deploy/linux/web2-upgrade-cli.ts");
+  const root = dirname(dirname(f.journalPath));
+  const keys = generateKeyPairSync("ed25519");
+  const trust = {
+    keyId: "test-status",
+    spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const priorPolicy = signRecord({
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId,
+    bindingDirectory: root,
+    graph: { stateRoots: { readiness: root, jobs: join(root, "jobs") } },
+  }, trust, keys.privateKey.export({ type: "pkcs8", format: "der" }));
+  const save = async (name: string, data: unknown) => {
+    const path = join(root, name);
+    await writeFile(path, JSON.stringify(data), { mode: 0o600 });
+    return path;
+  };
+  const runtimeProfileFile = await save("profile.json", {
+    installationId, backendConfigurationFile: join(root, "unused"),
+    wizardDirectory: root, pairingNonceDirectory: join(root, "unused"),
+    frontPort: 12340, innerPort: 12341,
+  });
+  const serviceConfigurationFile = await save("service.json", {
+    schema: "pirate.web2-local-installation/1", runtimeProfileFile, trust,
+  });
+  return async (service = true) => {
+    const path = await save("operation.json", {
+      schema: "pirate.linux-web2-upgrade-operation/1", controlDirectory: root,
+      priorPolicy, trust, installationId, ...(service ? { serviceConfigurationFile } : {}),
+    });
+    const result = await runWeb2UpgradeOperation(path, "status");
+    assert.ok("offline" in result && result.offline && result.state === "idle");
+    assert.ok("pinJournalState" in result, "missing local pin status");
+    return result.pinJournalState;
+  };
+}
+
+const emptyJournal = {
+  available: true, providerPresenceChecked: false, prepared: 0, running: 0,
+  uncertain: 0, confirmed: 0, completedRemovals: 0, pendingRemovals: 0, reservedHolds: 0,
+};
+
+test("offline pin status distinguishes a lost purchase from a completed removal without touching storage", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.deepEqual(await read(false), {
+    available: false, providerPresenceChecked: false, reason: "service_configuration_absent",
+  });
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  f.provider.retained = false;
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  // The service is still using SQLite. A main-file-only read could miss
+  // the entire purchase. Status must refuse rather than report zero.
+  assert.deepEqual(await read(), {
+    available: false, providerPresenceChecked: false, reason: "journal_not_quiescent",
+  });
+  await f.pins.close();
+  const dir = dirname(f.journalPath);
+  const snapshot = async () => ({
+    files: await readdir(dir), body: await readFile(f.journalPath),
+    modified: (await stat(f.journalPath, { bigint: true })).mtimeNs,
+    directory: (await stat(dir, { bigint: true })).mtimeNs,
+  });
+  const before = await snapshot();
+  assert.deepEqual(await read(), {
+    ...emptyJournal, uncertain: 1, pendingRemovals: 1, reservedHolds: 3,
+  });
+  assert.deepEqual(await snapshot(), before);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
+  await f.restart();
+  f.provider.retained = true;
+  assert.equal((await f.run(post, true)).status, 200);
+  await f.pins.close();
+  assert.deepEqual(await read(), {
+    ...emptyJournal, completedRemovals: 1, reservedHolds: 3,
+  });
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 1);
+});
+
+test("offline pin status separates confirmed and prepared pins and refuses a mismatched or damaged journal", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.equal((await f.run()).status, 200);
+  f.provider.offline = true;
+  await assert.rejects(f.run(second), /community_storage_access_unconfirmed/);
+  await f.pins.close();
+  assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1, prepared: 1, reservedHolds: 3 });
+  const invalid = { available: false, providerPresenceChecked: false, reason: "journal_unavailable" };
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("UPDATE pin_installation SET installation_id='unrelated-private-value'");
+  } finally { db.close(); }
+  assert.deepEqual(await read(), invalid);
+  await writeFile(f.journalPath, "invalid-private-data");
+  assert.deepEqual(await read(), invalid);
+  const moved = f.journalPath + ".old";
+  await rename(f.journalPath, moved);
+  await symlink(moved, f.journalPath);
+  assert.deepEqual(await read(), invalid);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("offline pin status reports claimed pins after shutdown and never treats missing or invalid state as zero", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  assert.equal((await f.run()).status, 200);
+  await f.pins.close();
+  const change = (sql: string) => {
+    const db = new DatabaseSync(f.journalPath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  change("UPDATE funded_pins SET state='running', provider_receipt_json=NULL, result_json=NULL");
+  assert.deepEqual(await read(), { ...emptyJournal, running: 1 });
+  change("UPDATE funded_pins SET state='confirmed'");
+  const invalid = { available: false, providerPresenceChecked: false, reason: "journal_unavailable" };
+  assert.deepEqual(await read(), invalid);
+  await rename(f.journalPath, f.journalPath + ".old");
+  assert.deepEqual(await read(), invalid);
+  await rename(dirname(f.journalPath), dirname(f.journalPath) + ".old");
+  assert.deepEqual(await read(), {
+    available: false, providerPresenceChecked: false, reason: "journal_absent",
+  });
+  await assert.rejects(stat(dirname(f.journalPath)), { code: "ENOENT" });
+});
+
+test("offline pin status reads a pre-video Song journal without migrating it", async t => {
+  const f = await setup(t);
+  const read = await statusReader(f);
+  const result = await f.pins.pin(
+    hashText("song-pin"),
+    { sha256: hashText("song-grant"), period: "test", maximumAdds: 2 },
+    await preparePin(bytes, "audio/mpeg"), bytes, "execute",
+  );
+  assert.equal(result.state, "confirmed");
+  await f.pins.close();
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("DROP TABLE video_pin_removals; DROP TABLE video_pin_removal_attempts");
+  } finally { db.close(); }
+  const before = await readFile(f.journalPath);
+  assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1 });
+  assert.deepEqual(await readFile(f.journalPath), before);
+});
+
+test("operator reconciles one mounted 202 across restart without another buy", async t => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+  const f = await setup(t);
+  const { service, attachment, deployment } = await mountedRelease(f, true);
+  const root = dirname(dirname(f.journalPath));
+  const key = join(root, "readback");
+  const dispatch = async () => {
+    const socket = await listenCommunityRelease(key, config.app.origin, service);
+    try {
+      return await socketFetch(communityPinSocket(key), await request(post));
+    } finally {
+      await socket.close();
+    }
+  };
+  const status = await statusReader(f);
+  f.provider.loseAdd = true;
+  assert.equal((await dispatch()).status, 202);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.retained, true);
+  await f.pins.close();
+  assert.deepEqual(await status(), { ...emptyJournal, uncertain: 1, reservedHolds: 3 });
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  const pending = f.reservations();
+  const rotated = await f.vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "next-offline-fixture",
+    baseGeneration: 1,
+  });
+  assert.equal(rotated.state, "saved");
+  t.mock.timers.enable({ apis: ["Date"], now: f.grant.expiresAt * 1000 });
+  assert.deepEqual(await check(second), { state: "absent" });
+  f.provider.retained = false;
+  assert.deepEqual(await check(), { state: "pending" });
+  assert.equal(f.provider.reads, 0);
+  f.provider.retained = true;
+  f.provider.list = () => Response.json({ Keys: { [cid]: { Type: "recursive" } } }, {status: 202});
+  assert.deepEqual(await check(), { state: "pending" });
+  f.provider.list = undefined;
+  f.provider.corrupt = true;
+  assert.deepEqual(await check(), { state: "pending" });
+  assert.deepEqual(f.reservations(), pending);
+  f.provider.corrupt = false;
+  const reads = f.provider.reads;
+  assert.deepEqual(await check(), { state: "confirmed" });
+  assert.equal(f.provider.reads, reads + 1);
+  assert.deepEqual(await status(), { ...emptyJournal, confirmed: 1 });
+  const settled = f.reservations();
+  assert.equal(settled.length, 3);
+  assert.deepEqual(settled.map(r => r.actual), ["1", "1", String(bytes.length)]);
+  const lookups = f.provider.lookups;
+  assert.deepEqual(await check(), { state: "already_confirmed" });
+  assert.equal(f.provider.lookups, lookups);
+  await f.restart();
+  assert.equal((await dispatch()).status, 200);
+  assert.deepEqual(f.reservations(), settled);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
+  t.diagnostic("Mounted 202, three holds, confirmed after readback, mounted 200 after restart, one add and zero removals.");
+});
+
+test("operator leaves prepared, shared and withdrawing purchases alone", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const root = dirname(dirname(f.journalPath));
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.offline = true;
+  await assert.rejects(f.run(), /community_storage_access_unconfirmed/);
+  await f.pins.close();
+  assert.deepEqual(await check(), { state: "prepared" });
+  f.provider.offline = false;
+  await f.restart();
+  await f.run(second);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const holds = f.reservations();
+  assert.deepEqual(await check(), { state: "shared_root" });
+  await f.restart();
+  f.provider.retained = false;
+  await f.run(second, true);
+  await assert.rejects(f.run(post, true), /video_pin_outcome_unknown/);
+  await f.pins.close();
+  f.provider.retained = true;
+  assert.deepEqual(await check(), { state: "withdrawn" });
+  assert.deepEqual(f.reservations(), holds);
+  assert.equal(f.provider.adds, 2);
+  assert.equal(f.provider.removals, 0);
+});
+
+test("operator refuses a changed hold before contacting the provider", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const root = dirname(dirname(f.journalPath));
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const db = new DatabaseSync(f.journalPath);
+  try {
+    db.exec("UPDATE spending_reservations SET amount='1' WHERE asset='pin_bytes'");
+  } finally { db.close(); }
+  const holds = f.reservations();
+  const lookups = f.provider.lookups;
+  await assert.rejects(check(), /pin_hold_changed/);
+  assert.equal(f.provider.lookups, lookups);
+  assert.deepEqual(f.reservations(), holds);
+  assert.equal(f.provider.reads, 0);
+  assert.equal(f.provider.adds, 1);
+});
+
+test("operator completes only outstanding settlements after an interrupted confirmation", async t => {
+  const f = await setup(t);
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const root = dirname(dirname(f.journalPath));
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const check = await operatorCheck(root, f, installationId, { configuration: config, deployment }, attachment, post);
+  f.provider.loseAdd = true;
+  assert.equal((await f.run()).status, 202);
+  await f.pins.close();
+  const change = (sql: string) => {
+    const db = new DatabaseSync(f.journalPath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  change(`UPDATE funded_pins SET state='running';
+    CREATE TRIGGER interrupt BEFORE UPDATE ON spending_reservations
+    WHEN OLD.asset='pin_bytes' BEGIN SELECT RAISE(ABORT,'fixture_interruption'); END;`);
+  await assert.rejects(check(), /fixture_interruption/);
+  assert.deepEqual(f.reservations().map(r => r.actual), ["1", "1", null]);
+  change("DROP TRIGGER interrupt");
+  assert.deepEqual(await check(), { state: "confirmed" });
+  const expected = ["1", "1", String(bytes.length)];
+  assert.deepEqual(f.reservations().map(r => r.actual), expected);
+  assert.deepEqual(f.reservations(true).map(r => r.spent), expected);
+  assert.equal(f.provider.adds, 1);
+  assert.equal(f.provider.removals, 0);
+});

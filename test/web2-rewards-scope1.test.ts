@@ -796,12 +796,7 @@ async function splitSql(
   return JSON.parse(stdout) as SplitRow[];
 }
 
-async function createFreshWeb2Db() {
-  const mf = new Miniflare({
-    modules: true,
-    script: "export default { fetch() { return new Response('ok'); } }",
-    d1Databases: { DB: "web2-scope1-rewards" },
-  });
+async function createFreshWeb2Db(mf: Miniflare) {
   const db = (await mf.getD1Database("DB")) as unknown as D1Database;
   const migrationDir = "apps/community-wizard/infra/migrations";
   const all = await readdir(migrationDir);
@@ -829,7 +824,7 @@ async function createFreshWeb2Db() {
     overlays,
   };
   await initializeWeb2Schema(db, plan, "b".repeat(64));
-  return { db, dispose: () => mf.dispose() };
+  return db;
 }
 
 test("golden digest proof: reward-free and simulated-rewards Web2 installs stay byte-for-byte unchanged", () => {
@@ -1371,8 +1366,13 @@ test(
   "full Scope 1 Web2 manual-pilot journey over communityFetch (Study + Karaoke qualifiers, Base 8453 single-ticket cap, production Very claim, MegaETH 6343 payout, and read-only probe)",
   { timeout: 60_000 },
   async () => {
-    const { db, dispose } = await createFreshWeb2Db();
+    const mf = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('ok'); } }",
+      d1Databases: { DB: "web2-scope1-rewards" },
+    });
     try {
+      const db = await createFreshWeb2Db(mf);
       const origin = "https://scope1-pilot.web2.example";
       const communityKey = ("0x" + "71".repeat(32)) as Hex;
       const communityId = directoryInstanceId(6343, communityKey);
@@ -2240,7 +2240,7 @@ test(
         false,
       );
     } finally {
-      await dispose();
+      await mf.dispose();
     }
   },
 );

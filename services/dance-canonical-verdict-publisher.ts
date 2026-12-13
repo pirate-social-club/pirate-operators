@@ -1,24 +1,21 @@
 /** Real canonical-chain DanceVerdictsV2 verdict publisher ("canonical-chain/1").
  *
  * Publishes private-v2 Dance verdicts directly to a deployed DanceVerdictsV2
- * contract via Viem PublicClient + WalletClient (local anvil or MegaETH),
+ * contract via a journaled local signer (local anvil or MegaETH),
  * verifies the committed VerdictCommittedV2 event against a canonical block at
  * or below the safe head using verifyCanonicalDanceVerdictV2Log, refuses policy
  * hash mismatches, preserves the exact seal-anchored review deadline and
  * recorded reviewer decision timestamp across retries, and returns
  * DanceCanonicalEvidence verified by the canonical V2 reader. */
 import {
-  createWalletClient,
   decodeEventLog,
-  http,
   zeroHash,
-  type Account,
   type Address,
   type Hex,
   type PublicClient,
-  type WalletClient,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { sendDanceCommand } from "./dance-publisher-transaction.ts";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import {
   bytes32,
   hashJson,
@@ -75,8 +72,8 @@ export interface CanonicalChainVerdictPublisherInputs {
   source: DancePublicationSourceV2;
   sourcePin: DanceSourcePin;
   client: PublicClient;
-  walletClient: WalletClient;
-  publisherAccount: Account;
+  db?: D1Database;
+  publisherAccount: PrivateKeyAccount;
   songPostIdForKey(songKey: string): Promise<Hex | null> | Hex | null;
 }
 
@@ -166,11 +163,11 @@ export function parseCanonicalDanceSourceV2(rawJson: string): {
 }
 
 /** Creates a canonical-chain verdict publisher from Worker bindings (D1,
- * PublicClient, RPC URL, publisher private key, and serialized source JSON). */
+ * PublicClient, publisher private key, and serialized source JSON). */
 export function createCanonicalChainVerdictPublisherFromEnv(input: {
   sourceJson: string;
   publisherPrivateKey: Hex;
-  rpcUrl: string;
+  publisher: Address;
   client: PublicClient;
   db: D1Database;
   communityId: string;
@@ -182,15 +179,17 @@ export function createCanonicalChainVerdictPublisherFromEnv(input: {
     503,
   );
   const publisherAccount = privateKeyToAccount(input.publisherPrivateKey);
-  const walletClient = createWalletClient({
-    account: publisherAccount,
-    transport: http(input.rpcUrl, { retryCount: 0 }),
-  });
+  insist(
+    source.domain.chainId === 6343n &&
+      same(publisherAccount.address, input.publisher),
+    "dance_canonical_source_invalid",
+    503,
+  );
   return createCanonicalChainVerdictPublisher({
     source,
     sourcePin,
     client: input.client,
-    walletClient,
+    db: input.db,
     publisherAccount,
     songPostIdForKey: async (songKey) => {
       const row = await input.db
@@ -361,7 +360,7 @@ export function createCanonicalChainVerdictPublisher(
     source,
     sourcePin,
     client,
-    walletClient,
+    db,
     publisherAccount,
     songPostIdForKey,
   } = input;
@@ -369,18 +368,15 @@ export function createCanonicalChainVerdictPublisher(
   const verifier = domain.verifier;
 
   async function sendCommand(data: Hex) {
-    const txHash = await walletClient.sendTransaction({
-      account: publisherAccount,
-      chain: walletClient.chain ?? null,
-      to: verifier,
+    insist(db && domain.chainId === 6343n, "dance_canonical_source_invalid", 503);
+    return sendDanceCommand({
+      db,
+      client,
+      publisher: publisherAccount,
+      verifier,
+      communityId: domain.communityId,
       data,
     });
-    const receipt = await client.waitForTransactionReceipt({
-      hash: txHash,
-      pollingInterval: 50,
-    });
-    insist(receipt.status === "success", "dance_canonical_tx_reverted", 503);
-    return receipt;
   }
 
   async function ensureIdentityBound(
@@ -388,6 +384,7 @@ export function createCanonicalChainVerdictPublisher(
     wallet: Address,
     ownerEpoch: bigint,
     configRevision: bigint,
+    requireReviewer: () => Promise<bigint>,
   ): Promise<{ identityEpoch: bigint; groupId: Hex; groupEpoch: bigint }> {
     const existing = await client.readContract({
       address: verifier,
@@ -409,6 +406,8 @@ export function createCanonicalChainVerdictPublisher(
         groupEpoch: boundGroupEpoch,
       };
     }
+    // Binding either identity spends a publisher nonce, even before the verdict.
+    await requireReviewer();
     const groupId = danceSingletonId(domain, accountCommitment);
     const commandId = hashJson({
       schema: "pirate.dance-v2-bind-identity/1",
@@ -702,9 +701,11 @@ export function createCanonicalChainVerdictPublisher(
         functionName: "verdicts",
         args: [submissionId],
       });
+      let decisionBlockTime: bigint | undefined;
       if (priorVerdict[5] === 0) {
         const latestBlock = await client.getBlock({ blockTag: "latest" });
-        const chainNowMs = latestBlock.timestamp * 1000n;
+        decisionBlockTime = latestBlock.timestamp;
+        const chainNowMs = decisionBlockTime * 1000n;
         insist(
           chainNowMs >= baseCapture.reservedAtMs &&
             chainNowMs >= trustedSubmittedAtMs &&
@@ -714,14 +715,34 @@ export function createCanonicalChainVerdictPublisher(
         );
       }
 
+      const reviewerWallet = reviewer.wallet.toLowerCase() as Address;
+      async function readReviewerRoleEpoch() {
+        if (same(ownerWallet, reviewerWallet)) return ownerEpoch;
+        const [roleEpoch, roleOwnerEpoch, expiresAt, roleActive] =
+          await client.readContract({
+            address: verifier,
+            abi: danceVerdictsAbi,
+            functionName: "reviewerRoles",
+            args: [reviewerWallet],
+          });
+        insist(
+          roleActive && roleOwnerEpoch === ownerEpoch && roleEpoch > 0n &&
+            // Expiry blocks new decisions. An existing receipt can outlive the role.
+            (decisionBlockTime === undefined || expiresAt > decisionBlockTime),
+          "dance_canonical_reviewer_unauthorized",
+          403,
+        );
+        return roleEpoch;
+      }
+
       const learnerIdentity = await ensureIdentityBound(
         baseCapture.accountCommitment,
         baseCapture.learner,
         ownerEpoch,
         configRevision,
+        readReviewerRoleEpoch,
       );
 
-      const reviewerWallet = reviewer.wallet.toLowerCase() as Address;
       const reviewerAccountCommitment = danceAccountCommitment(
         domain,
         reviewer.accountId,
@@ -732,6 +753,7 @@ export function createCanonicalChainVerdictPublisher(
         reviewerWallet,
         ownerEpoch,
         configRevision,
+        readReviewerRoleEpoch,
       );
 
       const wireCapture = {
@@ -775,22 +797,8 @@ export function createCanonicalChainVerdictPublisher(
       // Build the immutable verdict command from the recorded decision timestamp
       // (never clamping intentAcceptedAtMs to chain time).
       const category = verdict === "pass" ? 1 : 2;
-      let reviewerRoleEpoch = ownerEpoch;
-      if (!same(ownerWallet, reviewerWallet)) {
-        const [roleEpoch, roleOwnerEpoch, , roleActive] =
-          await client.readContract({
-            address: verifier,
-            abi: danceVerdictsAbi,
-            functionName: "reviewerRoles",
-            args: [reviewerWallet],
-          });
-        insist(
-          roleActive && roleOwnerEpoch === ownerEpoch && roleEpoch > 0n,
-          "dance_canonical_reviewer_unauthorized",
-          403,
-        );
-        reviewerRoleEpoch = roleEpoch;
-      }
+      // Recheck the current role after any identity writes.
+      const reviewerRoleEpoch = await readReviewerRoleEpoch();
 
       const commitCommandId = hashJson({
         schema: "pirate.dance-v2-command-id/1",

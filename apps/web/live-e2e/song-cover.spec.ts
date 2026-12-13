@@ -194,7 +194,7 @@ for (const [width, height] of [[390, 844], [1280, 900]] as const)
     await page.getByRole("button", { name: "Back", exact: true }).click();
     expect((await shown(page, preview)).color).toBe("blue");
     await expect(page.getByRole("button", { name: "Remove cover art", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Replace cover art", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "harbor.jpg Replace cover art", exact: true })).toBeDisabled();
   });
 
 test("a song without a cover is posted without one", async ({ page }) => {

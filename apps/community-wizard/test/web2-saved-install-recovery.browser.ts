@@ -21,7 +21,6 @@ import { skipTelegramStep } from "./telegram-step.ts";
 interface RecordedPost {
   action: string;
   status: number;
-  code?: string;
   body: Record<string, unknown> | null;
 }
 
@@ -143,7 +142,7 @@ async function prepareGen2InstallApproval(
   });
 
   const posts: RecordedPost[] = [];
-  page.on("response", async (res) => {
+  page.on("response", (res) => {
     const url = new URL(res.url());
     if (!url.pathname.startsWith("/api/web2/") || res.request().method() !== "POST") return;
     const rawBody = res.request().postData();
@@ -155,14 +154,11 @@ async function prepareGen2InstallApproval(
         parsedBody = null;
       }
     }
-    const entry: RecordedPost = {
+    posts.push({
       action: url.pathname.slice("/api/web2/".length),
       status: res.status(),
       body: parsedBody,
-    };
-    posts.push(entry);
-    const json = (await res.json().catch(() => ({}))) as { code?: string };
-    if (json.code) entry.code = json.code;
+    });
   });
 
   const initiateWindow = async (label: string) => {
@@ -198,6 +194,14 @@ async function prepareGen2SavedInstallDeadline(
   // leaving status unavailable before public ingress starts.
   f.timeoutNextApply(options.timeoutShape ?? "abort-timeout");
   const appliesBeforeGen2 = f.applies();
+  // Capture the first install reply before delivering it. Waiting for the
+  // stopped screen does not ensure Chromium still retains its response body.
+  let installReply: unknown;
+  await page.route("**/api/web2/install", async (route) => {
+    const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+    installReply = await response.json();
+    await route.fulfill({ response });
+  }, { times: 1 });
   await initiateWindow("Approve");
 
   await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
@@ -229,7 +233,9 @@ async function prepareGen2SavedInstallDeadline(
   ]);
   const firstInstallPost = posts.find((p) => p.action === "install");
   expect(firstInstallPost?.status).toBe(503);
-  expect(firstInstallPost?.code).toBe("web2_installation_start_timeout");
+  expect(installReply).toMatchObject({
+    code: "web2_installation_start_timeout",
+  });
 
   return {
     ...approval,
@@ -506,8 +512,24 @@ test("a lost storage save still reconciles its original request when install fin
       await route.abort("failed");
     }, { times: 1 });
     await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
+    // Hold the state refresh after the lost reply. The operator must not be
+    // offered a retry before the original request has even been reconciled.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const refreshing = page.waitForRequest("**/api/web2/state");
+    await page.route("**/api/web2/state", async (route) => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
     await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
     await page.getByRole("button", { name: "Save", exact: true }).click();
+    try {
+      await refreshing;
+      await expect(heading("Connect storage")).toBeVisible();
+      await expect(heading("Setup stopped")).toHaveCount(0);
+    } finally {
+      release();
+    }
     await expect(heading("Setup stopped")).toBeVisible();
     expect(requestIds).toHaveLength(2);
     expect(requestIds[0]).toMatch(/^[0-9a-f]{32}$/);
@@ -553,21 +575,26 @@ test("an unconfirmed install completing elsewhere leaves failed storage reconcil
       expect((await route.fetch()).status()).toBe(200);
       await route.abort("failed");
     }, { times: 1 });
+    let stoppedView: unknown;
     await page.route("**/api/web2/storage-reconcile", async (route) => {
       f.timeoutNextApply();
       const timeout = await f.post("install", { ...approvedPlan, installationSignature: installSignature });
       expect(timeout.status).toBe(503);
       expect(timeout.body.code).toBe("web2_installation_start_timeout");
+      // Observe only the browser refresh caused by the lost reconciliation.
+      // Read its real body once, before forwarding it unchanged to the page.
+      await page.route("**/api/web2/state", async (refresh) => {
+        const response = await refresh.fetch();
+        expect(response.status()).toBe(200);
+        stoppedView = (await response.json()).view;
+        await refresh.fulfill({ response });
+      }, { times: 1 });
       await route.abort("failed");
     }, { times: 1 });
-    const stoppedState = page.waitForResponse(async (response) => {
-      if (!response.url().endsWith("/api/web2/state") || !response.ok()) return false;
-      return (await response.json()).view.installationUnconfirmed === true;
-    }, { timeout: 10_000 });
     await page.getByLabel("Filebase key").fill("fixture-storage-replacement");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    expect((await (await stoppedState).json()).view.installationApproved).toBe(true);
-    await expect(heading("Setup stopped")).toBeVisible();
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 10_000 });
+    expect(stoppedView).toMatchObject({ installationUnconfirmed: true, installationApproved: true });
     const requestId = storageRequests[0]?.requestId;
     expect(requestId).toMatch(/^[0-9a-f]{32}$/);
     expect(storageRequests).toEqual([
@@ -592,8 +619,15 @@ test("an unconfirmed install completing elsewhere leaves failed storage reconcil
     expect(installRequests).toBe(0);
     expect((await f.state()).mediaStorage?.pinCount).toBe(4);
   } finally {
-    await f.close();
-    process.chdir(previous);
+    try {
+      await page.unrouteAll({ behavior: "wait" });
+    } finally {
+      try {
+        await f.close();
+      } finally {
+        process.chdir(previous);
+      }
+    }
   }
 });
 

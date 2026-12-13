@@ -229,7 +229,8 @@ async function restoreWritable(root: string) {
     )) {
       const target = join(directory, entry.name);
       if (entry.isDirectory()) await walk(target);
-      else await chmod(target, 0o600).catch(() => {});
+      // chmod follows links, and some lead out of the test directory.
+      else if (!entry.isSymbolicLink()) await chmod(target, 0o600).catch(() => {});
     }
   }
   await walk(root);
@@ -2498,6 +2499,60 @@ test(
       () => binderRestart.retained(undefined, { allowPendingActivation: true }),
       /install_current_authority_changed/,
     );
+
+    await t.test("a host keeps an approval it accepted before the deadline", async () => {
+      const { privatePracticeTemplate: _template, ...plain } = policyBody;
+      let chainNow = BigInt(Math.floor(Date.now() / 1000));
+      const open = async (name: string) => {
+        const bindingDirectory = join(stateBase, name),
+          admission = join(stateBase, name + "-admission");
+        for (const directory of [bindingDirectory, admission])
+          await mkdir(directory, { recursive: true, mode: 0o700 });
+        return createWeb2RuntimeBinder(
+          {
+            bootstrap: bootstrap.signed,
+            trust,
+            policy: signRecord(
+              {
+                ...plain,
+                bindingDirectory,
+                currentAdmissionFile: join(admission, "web2-host-admission.json"),
+                graph: {
+                  ...plain.graph,
+                  stateRoots: { ...plain.graph.stateRoots, configuration: bindingDirectory },
+                },
+              },
+              trust,
+              pkcs8,
+            ),
+            lease,
+            // The same community before its registration reached the chain.
+            chain: {
+              ...ctx.chain,
+              client: { ...ctx.client, getLogs: async () => [] } as unknown as typeof ctx.client,
+              now: () => chainNow,
+              maxSafeBlockAgeSeconds: 100_000n,
+            },
+            now: Date.now,
+            signRelease: async (body) => signRecord(body, trust, pkcs8),
+            signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+            signAdmission: async (body) => signRecord(body, trust, pkcs8),
+            signProfile: async (body) => signRecord(body, trust, pkcs8),
+          },
+          wizardDir,
+        );
+      };
+      await (await open("accepted")).bind(ctx.draftInstallFirst);
+      chainNow = BigInt(ctx.enrollmentRecord.expiresAt) + 1n;
+      const restarted = await open("accepted");
+      assert(await restarted.retained());
+      assert(await restarted.bind(ctx.draftInstallFirst));
+      const late = await open("late");
+      await assert.rejects(
+        late.bind(ctx.draftInstallFirst),
+        /install_enrollment_authorization_expired/,
+      );
+    });
   },
 );
 
