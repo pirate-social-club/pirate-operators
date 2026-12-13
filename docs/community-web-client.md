@@ -104,7 +104,13 @@ sponsorship or wallet authority by itself.
   When `Sec-Fetch-Site` is present it must be `same-origin`. SameSite=Lax is a
   second layer, not the CSRF defence.
 - The API never answers credentialed cross-origin requests:
-  `Access-Control-Allow-Credentials` is never sent.
+  `Access-Control-Allow-Credentials` is never sent. Unauthenticated public
+  `GET` reads (`/.well-known/pirate-client.json`, `/api/public/community`,
+  `/api/feed` and `/api/public/authors`) and `GET` or `HEAD` song resources
+  (`/api/public/posts/<postId>/audio` and `/api/public/posts/<postId>/proof`)
+  send `Access-Control-Allow-Origin: *`. Routes `/api/session`, `/api/capabilities`,
+  `/api/profile/*` and unsafe methods send no CORS header. Guest Study retains
+  its separate exact-origin bearer policy.
 - No credential is kept in browser storage: no session value, token or wallet
   secret goes into localStorage, sessionStorage, IndexedDB or the Cache API.
   The karaoke attempt key in section 2 is a non-extractable WebCrypto key held
@@ -134,10 +140,11 @@ hosted deployment replaces both. Its session currently stores only a wallet
 address; the account model requires the separately reviewed migration in the
 account specification.
 
-A mirror (section 6) never offers sign-in. Each authenticated action is a link
-to the same path on the canonical origin, which it reads from the community
-configuration. Authenticated mirrors would need their own design covering
-accepted origins, session audience, refresh, revocation and wallet behaviour.
+A mirror (section 6) sends the visitor to the configured canonical HTTPS
+origin for sign-in. Only the canonical site handles wallets, sessions and
+writes. A listener carries a valid song ID in `/#song-<postId>` or opens
+`/#/`. It discards the gateway path and query. Author links open
+`/#profile-<authorId>` on the same canonical site.
 
 ## 2. Karaoke attempt connection
 
@@ -408,7 +415,8 @@ benchmark suite.
 |---|---|---|---|---|
 | Primary community deployment | the community, or Pirate for a community it hosts | the community's canonical HTTPS origin | community cookie session | the community's API, storage and keys |
 | Independent installation | another operator, from the same release format | its own canonical origin | that community's own boundary | its own API, storage, keys and configuration |
-| IPFS mirror | anyone pinning a release | a gateway origin | none; links to the canonical origin | a snapshot of public pages |
+| IPFS snapshot mirror | anyone pinning a release | a gateway origin | canonical link only | a snapshot of public pages |
+| IPFS listener mirror | the community, or anyone pinning its listener release | a subdomain or DNSLink gateway origin | canonical link only | live unauthenticated public reads and audio from the fixed canonical HTTPS origin |
 
 An application release consists of:
 
@@ -481,18 +489,34 @@ The primary deployment sends these security headers:
 
 A mirror that cannot set headers carries the policy in a meta element. Meta
 policies cannot express `frame-ancestors`, which is another reason mirrors
-stay read-only.
+stay read-only. A snapshot mirror restricts `connect-src` to `'self'`. A
+listener permits the configured HTTPS origin in `connect-src` and `media-src`.
+It verifies the bootstrap origin and community ID, checks the community and
+feed against that ID, and omits credentials on public reads and audio. Author
+images stay on the canonical profile because a cross-site image load could
+send cookies. The listener never requests `/api/session` or `/api/capabilities`.
 
-An IPFS mirror contains one immutable release plus a snapshot of the public
-pages. Path gateways put every site on one shared origin, so mirrors are
-published for subdomain or DNSLink gateways. Even so, an ordinary HTTPS
-gateway is trusted to serve the right bytes unless the reader verifies the
-content. A stable DNSLink name keeps one origin across releases. It does not
-let different gateway hostnames share storage or credentials. A CID guarantees
-integrity, not availability. A mirror counts as published only when two
-independent pinning services or nodes hold it and two different gateways
-retrieve it. Its CID is recorded in the community configuration's mirror list,
-because a release cannot contain its own CID.
+For an HNS-only or ENS-only operator, the installation can supply the HTTPS
+origin. The listener requires no additional domain from the operator. From
+`apps/web`, run `npm run build:listener -- --canonical-origin <https-origin> --expected-community-id <community-id>`
+using the verified installation values. The builder writes a static `site/`
+and `car/site.car`. Use the same release at `club.<tld>`, a native ENS origin
+or `https://<name>.eth.limo`. Each needs its own origin with the site at its
+root. This read-only entrance does not provision a hostname, establish name
+control or qualify installed sign-in and posting.
+
+An IPFS mirror contains either one immutable release plus a snapshot of the
+public pages, or one immutable listener release configured for a fixed
+canonical HTTPS origin. Path gateways put every site on one shared origin, so
+mirrors are published for subdomain or DNSLink gateways. Even so, an ordinary
+HTTPS gateway is trusted to serve the right bytes unless the reader verifies
+the content. A stable DNSLink or ENS gateway name keeps one origin across
+releases. It does not let different gateway hostnames share storage or
+credentials. A CID guarantees integrity, not availability. A mirror counts as
+published only when two independent pinning services or nodes hold it and two
+different gateways retrieve it. Its immutable CID is recorded in the canonical
+client configuration's `mirrors` list, because a release cannot contain its own
+CID.
 
 An independent installation needs more than these static files. Remaining
 work:
@@ -573,7 +597,7 @@ song's registration is not evidence for the new sponsored-registration boundary.
 | A3 | Logout ends the session in every tab and clears the cookie with `Max-Age=0`; an expired session shows public content signed out | automated browser |
 | A4 | After sign-in, no credential appears in localStorage, sessionStorage, IndexedDB or the Cache API | automated browser |
 | A5 | A sign-in message whose `domain` or `uri` differs from the canonical origin is refused, and the nonce is single-use | automated |
-| A6 | A mirror shows no sign-in and links authenticated actions to the canonical origin | automated against a mirror build |
+| A6 | A mirror makes no session, capability or mutation request, offers no local sign-in, links authenticated actions to the canonical origin, and in live-reading mode omits credentials, verifies bootstrap identity and resolves public reads, audio and song links against the fixed canonical HTTPS origin | automated against snapshot and listener mirror builds |
 | K1 | The handshake reaches `ready`, and a reconnect with the same key resumes | automated, real WebSocket |
 | K2 | A missing `hello`, a replayed challenge signature, a wrong key, an expired ticket or a conflicting ticket closes with the listed code | automated |
 | K3 | An Origin outside the allowlist gets 403 before upgrade. An allowed Origin without a valid ticket is refused. An Origin allowed only for community A that presents community B's ticket closes with `origin_mismatch` | automated |
