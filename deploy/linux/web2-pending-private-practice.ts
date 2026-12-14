@@ -19,7 +19,6 @@ import {
   directoryV3Abi,
   parseWeb2ProfileDocument,
 } from "../../packages/community/web2-directory.ts";
-import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
 import { MAX_OWNER_CONTEXT_EXPIRES_AT_SECONDS } from "../../packages/community/web2-private-practice-activation.ts";
 import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
@@ -27,6 +26,7 @@ import { learningResultsV5Abi } from "../../packages/protocol/generated/learning
 import { readPrivateText } from "./installed-records.ts";
 import {
   ownWeb2ChainAuthority,
+  readWeb2InstallationDirectory,
   type Web2ChainAuthority,
   type Web2PrivatePracticeRevisionBinding,
 } from "./web2-profile-authority.ts";
@@ -207,16 +207,7 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     }
     if (!matchedConfigEvent) return null;
 
-    const read = await readWeb2Community(
-      chain.client,
-      profile,
-      {
-        now: chain.now,
-        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-      },
-      chain.send,
-      chain.cache,
-    );
+    const read = await readWeb2InstallationDirectory(chain, profile);
     if (
       read.eligibility.status !== "available" ||
       read.blockNumber < receipt.blockNumber ||

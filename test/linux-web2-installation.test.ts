@@ -473,7 +473,7 @@ test("paired native installation replies can exceed thirty seconds without exten
   assert.equal(linked.status, 303);
   const cookie = linked.headers.get("set-cookie")!.split(";")[0]!;
   const state = await fixture.raw("GET", "/api/web2/state");
-  const nativePaths = ["/api/web2/installation-prepare", "/api/web2/install", "/api/web2/installation-status"];
+  const nativePaths = ["/api/web2/installation-prepare", "/api/web2/install", "/api/web2/installation-status", "/api/web2/installation-observe"];
   const request = async (method: string, path: string, revision = identity.revision) => {
     const started = performance.now();
     const response = await fetch(paired.origin + path, { method, headers: { Cookie: cookie, Origin: paired.origin, "content-type": "application/json", "x-wizard-token": String(state.body.csrf) },
@@ -493,14 +493,14 @@ test("paired native installation replies can exceed thirty seconds without exten
     ...nativeRequests,
     request("POST", "/api/web2/state"), request("GET", nativePaths[0]!), request("POST", nativePaths[0] + "?extra=1"),
   ]);
-  for (const outcome of outcomes.slice(0, 3)) {
+  for (const outcome of outcomes.slice(0, nativePaths.length)) {
     assert.equal(outcome.status, "fulfilled", "the actual paired native reply must survive thirty seconds");
     assert.equal(outcome.value.response.status, 503);
     assert(outcome.value.body && typeof outcome.value.body === "object" && "code" in outcome.value.body);
     assert.equal(outcome.value.body.code, "web2_installation_unavailable");
     assert(outcome.value.elapsedMs >= 31000);
   }
-  for (const outcome of outcomes.slice(3)) assert.equal(outcome.status, "rejected", "only the three exact POST routes receive the longer bound");
+  for (const outcome of outcomes.slice(nativePaths.length)) assert.equal(outcome.status, "rejected", "only the exact POST routes receive the longer bound");
   assert.equal(fixture.broadcasts(), originalBroadcasts);
   assert.deepEqual((await fixture.state()).selection, identity.selection);
   await mkdir(".local/linux-web2-installation", { recursive: true });

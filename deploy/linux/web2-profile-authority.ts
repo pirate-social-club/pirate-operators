@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import {
+  BaseError,
+  ContractFunctionRevertedError,
   keccak256,
+  parseEventLogs,
   serializeTransaction,
+  toFunctionSelector,
   type Address,
   type Hex,
   type PublicClient,
@@ -17,6 +21,7 @@ import { address } from "../../packages/community/manifest-core.ts";
 import {
   directoryV3Abi,
   parseWeb2ProfileDocument,
+  web2Binding,
   web2ProfileDocument,
 } from "../../packages/community/web2-directory.ts";
 import {
@@ -25,6 +30,7 @@ import {
   type ChunkedLogScanOptions,
 } from "../../packages/community/directory-log-pages.ts";
 import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
+import { memoryWeb2HistoryCheckpoints } from "../../packages/community/web2-directory-checkpoint.ts";
 import {
   bindWeb2RegistrationTransaction,
   observeWeb2Registration,
@@ -36,7 +42,10 @@ import {
   parseEnrollment,
 } from "../../packages/community/hosted-enrollment.ts";
 import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";
-import type { IpfsTransport, PublicIpfsCache } from "../../packages/community/ipfs.ts";
+import type {
+  IpfsTransport,
+  PublicIpfsCache,
+} from "../../packages/community/ipfs.ts";
 import {
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
@@ -180,7 +189,9 @@ export function ownWeb2ChainAuthority(
         });
       })()
     : undefined;
-  const logScan = input.logScan ? Object.freeze({ ...input.logScan }) : undefined;
+  const logScan = input.logScan
+    ? Object.freeze({ ...input.logScan })
+    : undefined;
   const result = {
     ...input,
     deployment: structuredClone(input.deployment),
@@ -204,16 +215,7 @@ export function ownWeb2ChainAuthority(
   return Object.freeze(result);
 }
 
-/** Reconstruct the genuine signed chain transaction using its signature fields.
- * This reuses the owning registration authenticator, not the JSON status receipt. */
-export async function authenticateWeb2Enrollment(
-  input: Web2ChainAuthority,
-  value: unknown,
-  onRegistration?: (raw: Hex) => void,
-): Promise<Web2EnrollmentEvidence> {
-  const authority = ownWeb2ChainAuthority(input),
-    draft = linuxWeb2DraftFrom(value);
-  const p = parseWeb2ProfileDocument(draft.enrollment.profile);
+function admittedProfile(authority: Web2ChainAuthority, draft: LinuxWeb2Draft) {
   const {
     communityId: _community,
     communityKey: _key,
@@ -225,6 +227,50 @@ export async function authenticateWeb2Enrollment(
     "unadmitted_install_deployment",
     503,
   );
+  return parseWeb2ProfileDocument(draft.enrollment.profile);
+}
+
+// A launch can construct a new authority for every command. Keep only verified
+// event history with its RPC client, never a decision to grant authority.
+const histories = new WeakMap<
+  PublicClient,
+  ReturnType<typeof memoryWeb2HistoryCheckpoints>
+>();
+function historyFor(client: PublicClient) {
+  let history = histories.get(client);
+  if (!history) {
+    history = memoryWeb2HistoryCheckpoints(8);
+    histories.set(client, history);
+  }
+  return history;
+}
+
+/** Activation and publication use the same verified history as the installer.
+ * The reader authenticates retained events and queries the live head again. */
+export function readWeb2InstallationDirectory(
+  chain: Web2ChainAuthority,
+  profile: ReturnType<typeof parseWeb2ProfileDocument>,
+) {
+  return readWeb2Community(
+    chain.client,
+    profile,
+    chain,
+    chain.send,
+    chain.cache,
+    historyFor(chain.client),
+  );
+}
+
+/** Reconstruct the genuine signed chain transaction using its signature fields.
+ * This reuses the owning registration authenticator, not the JSON status receipt. */
+export async function authenticateWeb2Enrollment(
+  input: Web2ChainAuthority,
+  value: unknown,
+  onRegistration?: (raw: Hex) => void,
+): Promise<Web2EnrollmentEvidence> {
+  const authority = ownWeb2ChainAuthority(input),
+    draft = linuxWeb2DraftFrom(value);
+  const p = admittedProfile(authority, draft);
   const original = draft.enrollment.operations.find(
     (op) => op.kind === "registration",
   );
@@ -283,28 +329,60 @@ export async function authenticateWeb2Enrollment(
     maxFeePerGas: tx.maxFeePerGas,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
-  const [observedOutcome, currentOutcome] = await Promise.allSettled([
-    observeWeb2Registration(authority.client, operation),
-    readWeb2Community(
-      authority.client,
-      p,
-      {
-        now: authority.now,
-        maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds,
-      },
-      authority.send,
-      authority.cache,
-    ),
-  ]);
-  if (observedOutcome.status === "rejected") throw observedOutcome.reason;
-  const observed = observedOutcome.value;
+  const observed = await observeWeb2Registration(authority.client, operation);
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
     503,
   );
-  if (currentOutcome.status === "rejected") throw currentOutcome.reason;
-  const current = currentOutcome.value;
+  // V3 emits revision one in the verified registration transaction. Use it
+  // to start the normal history reader, which rechecks the checkpoint block,
+  // all receipts, the overlapping log range and the current configuration.
+  const history = historyFor(authority.client);
+  const { blockNumber, blockHash } = observed.receipt;
+  if (!history.load(p)) {
+    const published = parseEventLogs({
+      abi: directoryV3Abi,
+      eventName: "ConfigurationPublished",
+      logs: observed.receipt.logs,
+      strict: true,
+    }).filter(
+      (log) =>
+        log.address.toLowerCase() === p.directory &&
+        log.args.communityId === p.communityId &&
+        log.args.revision === 1n &&
+        log.blockNumber === blockNumber &&
+        log.blockHash === blockHash &&
+        log.transactionHash === expectedHash &&
+        log.removed !== true,
+    );
+    insist(published.length === 1, "directory_registration_event_missing", 503);
+    const { args, logIndex } = published[0]!;
+    history.save(p, {
+      through: blockNumber,
+      blockHash,
+      logs: [
+        {
+          args,
+          blockNumber,
+          blockHash,
+          transactionHash: expectedHash,
+          logIndex,
+        },
+      ],
+    });
+  }
+  const current = await readWeb2InstallationDirectory(authority, p);
+  const first = history.load(p)?.logs[0];
+  if (
+    current.blockNumber < blockNumber ||
+    first?.blockNumber !== blockNumber ||
+    first.blockHash !== blockHash ||
+    first.transactionHash !== expectedHash
+  ) {
+    history.discard(p);
+    throw new CommunityError("directory_registration_event_mismatch", 503);
+  }
   // An unlisted community is installable. Unavailable evidence is not authority.
   insist(
     current.eligibility.status === "available",
@@ -384,6 +462,29 @@ export async function authenticateWeb2Enrollment(
   };
 }
 
+async function safeInstallBlock(
+  authority: Web2ChainAuthority,
+  profile: ReturnType<typeof parseWeb2ProfileDocument>,
+) {
+  insist(
+    (await authority.client.getChainId()) === profile.chainId,
+    "wrong_application_chain",
+    503,
+  );
+  const block = await authority.client.getBlock({ blockTag: "safe" });
+  const now = authority.now();
+  insist(
+    block.number !== null &&
+      block.number >= profile.deploymentBlock &&
+      block.hash !== null &&
+      block.timestamp <= now &&
+      now - block.timestamp <= authority.maxSafeBlockAgeSeconds,
+    "install_safe_view_unavailable",
+    503,
+  );
+  return block;
+}
+
 /** Pre-registration installation authority: the controller's genuine signature
  * over the exact enrollment the operator approved. The enrollment commits to
  * the same registration plan the draft carries, so installing before the
@@ -399,19 +500,24 @@ export async function authenticateWeb2InstallationAuthorization(
   const authority = ownWeb2ChainAuthority(input),
     draft = linuxWeb2DraftFrom(value);
   insist(draft.authorization !== undefined, "registration_not_confirmed");
+  const profile = admittedProfile(authority, draft);
+  return authorizeAt(
+    authority,
+    draft,
+    await safeInstallBlock(authority, profile),
+    acceptedAt,
+  );
+}
+
+async function authorizeAt(
+  authority: Web2ChainAuthority,
+  draft: LinuxWeb2Draft,
+  block: Awaited<ReturnType<typeof safeInstallBlock>>,
+  acceptedAt?: bigint,
+): Promise<Web2InstallationAuthorizationEvidence> {
+  insist(draft.authorization !== undefined, "registration_not_confirmed");
   const enrollment = parseEnrollment(draft.authorization.enrollment);
   const p = parseWeb2ProfileDocument(draft.enrollment.profile);
-  const {
-    communityId: _community,
-    communityKey: _key,
-    installationId: _install,
-    ...deployment
-  } = draft.enrollment.profile;
-  insist(
-    canonical(deployment) === canonical(authority.deployment),
-    "unadmitted_install_deployment",
-    503,
-  );
   const plan = prepareWeb2Registration(
     p,
     draft.configuration,
@@ -435,17 +541,9 @@ export async function authenticateWeb2InstallationAuthorization(
     "install_enrollment_authorization_changed",
     409,
   );
-  insist(
-    (await authority.client.getChainId()) === p.chainId,
-    "wrong_application_chain",
-    503,
-  );
-  const block = await authority.client.getBlock({ blockTag: "safe" });
   const now = authority.now();
   insist(
-    block.number !== null &&
-      block.hash !== null &&
-      block.timestamp <= now &&
+    block.timestamp <= now &&
       now - block.timestamp <= authority.maxSafeBlockAgeSeconds,
     "install_safe_view_unavailable",
     503,
@@ -540,6 +638,81 @@ export async function readCommunityBoundLogs(
   return logs;
 }
 
+// V3 creates the binding and revision one atomically and never deletes them.
+// A failed lookup, a missing log or an empty return is not evidence of absence.
+async function bindingPresent(
+  client: PublicClient,
+  profile: ReturnType<typeof parseWeb2ProfileDocument>,
+  blockNumber: bigint,
+) {
+  const code = await client.getCode({
+    address: profile.directory,
+    blockNumber,
+  });
+  insist(
+    code && keccak256(code) === profile.directoryCodeHash,
+    "directory_code_changed",
+    503,
+  );
+  try {
+    const binding = await client.readContract({
+      address: profile.directory,
+      abi: directoryV3Abi,
+      functionName: "getBinding",
+      args: [profile.communityId],
+      blockNumber,
+    });
+    insist(
+      canonical(binding) === canonical(web2Binding(profile)),
+      "directory_binding_changed",
+      503,
+    );
+    return true;
+  } catch (error) {
+    const revert =
+      error instanceof BaseError
+        ? error.walk((cause) => cause instanceof ContractFunctionRevertedError)
+        : undefined;
+    if (
+      revert instanceof ContractFunctionRevertedError &&
+      revert.data?.errorName === "UnknownCommunity" &&
+      revert.raw === toFunctionSelector("UnknownCommunity()")
+    )
+      return false;
+    throw error;
+  }
+}
+
+// Search newest first on a cold process. There can be only one registration
+// for this binding in the pinned V3 runtime. The event is only a transaction
+// locator. The receipt and full configuration history still have to verify.
+async function locateRegistration(
+  authority: Web2ChainAuthority,
+  profile: ReturnType<typeof parseWeb2ProfileDocument>,
+  through: bigint,
+) {
+  const width = authority.logScan?.chunkBlocks ?? DEFAULT_LOG_CHUNK_BLOCKS;
+  insist(width >= 1n, "invalid_log_chunk_size", 500);
+  for (let end = through; end >= profile.deploymentBlock; end -= width) {
+    const start = end - width + 1n;
+    const [event] = await readCommunityBoundLogs(
+      authority.client,
+      {
+        ...profile,
+        deploymentBlock:
+          start > profile.deploymentBlock ? start : profile.deploymentBlock,
+      },
+      end,
+      authority.logScan,
+    );
+    if (event) {
+      insist(event.transactionHash, "install_registration_event_missing", 503);
+      return event.transactionHash;
+    }
+  }
+  throw new CommunityError("install_registration_event_missing", 503);
+}
+
 /** Select the authority evidence appropriate to this exact draft. A consumed
  * registration keeps the stronger chain-transaction path; before that receipt
  * exists the controller-signed enrollment is the only admitted authority. */
@@ -566,44 +739,50 @@ export async function authenticateWeb2InstallEnrollment(
   // safe chain view, then use its transaction hash only as a lookup: the normal
   // enrollment authenticator still reconstructs and validates the transaction,
   // receipt, registration events, safe block and current Directory binding.
-  if (draft.authorization !== undefined) {
-    const authority = ownWeb2ChainAuthority(input),
-      profile = parseWeb2ProfileDocument(draft.enrollment.profile);
-    const safe = await authority.client.getBlock({ blockTag: "safe" });
-    insist(
-      safe.number !== null && safe.hash !== null,
-      "install_safe_view_unavailable",
-      503,
-    );
-    const logs = await readCommunityBoundLogs(
-      authority.client,
-      profile,
-      safe.number,
-      authority.logScan,
-    );
-    const discovered = logs[0]?.transactionHash;
-    if (discovered) {
-      const recovered = linuxWeb2DraftFrom({
-        ...draft,
-        enrollment: {
-          ...draft.enrollment,
-          operations: [
-            ...draft.enrollment.operations.filter(
-              (op) => op.kind !== "registration",
-            ),
-            {
-              kind: "registration",
-              state: "consumed",
-              transactionHash: discovered,
-              receipt: { discovered: true },
-            },
-          ],
+  insist(draft.authorization !== undefined, "registration_not_confirmed");
+  const authority = ownWeb2ChainAuthority(input),
+    profile = admittedProfile(authority, draft),
+    safe = await safeInstallBlock(authority, profile);
+  if (!(await bindingPresent(authority.client, profile, safe.number)))
+    return authorizeAt(authority, draft, safe, acceptedAt);
+  const history = historyFor(authority.client);
+  const hint = history.load(profile)?.logs[0]?.transactionHash;
+  const transactionHash =
+    hint ?? (await locateRegistration(authority, profile, safe.number));
+  insist(
+    (await authority.client.getBlock({ blockNumber: safe.number })).hash ===
+      safe.hash,
+    "install_chain_reorganized",
+    503,
+  );
+  const recovered = linuxWeb2DraftFrom({
+    ...draft,
+    enrollment: {
+      ...draft.enrollment,
+      operations: [
+        ...draft.enrollment.operations.filter(
+          (op) => op.kind !== "registration",
+        ),
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash,
+          receipt: { discovered: true },
         },
-      });
-      return authenticateWeb2Enrollment(input, recovered, onRegistration);
-    }
+      ],
+    },
+  });
+  try {
+    return await authenticateWeb2Enrollment(
+      authority,
+      recovered,
+      onRegistration,
+    );
+  } catch (error) {
+    // A stale hint cannot confer authority or trap the next recovery attempt.
+    if (hint) history.discard(profile);
+    throw error;
   }
-  return authenticateWeb2InstallationAuthorization(input, draft, acceptedAt);
 }
 
 /** An approval has to be valid when the host signs an install plan for it.
