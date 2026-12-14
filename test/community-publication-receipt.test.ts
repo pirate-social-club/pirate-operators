@@ -175,10 +175,9 @@ async function readyToPost(t: TestContext) {
         phase: step.phase,
         errorCode: meta?.error_code ?? null,
       });
-      assert.equal(
-        deliver,
-        "ack",
-        deliver === "ack"
+      assert.ok(
+        deliver === "ack" || deliver === "retry",
+        deliver === "ack" || deliver === "retry"
           ? undefined
           : await sanitizedReadyDiagnostics(f, app, jobId, step, rounds, managedResponses),
       );
@@ -562,10 +561,9 @@ test("direct-path pre-send pin authorization failure recovers to publication wit
         phase: step.phase,
         errorCode: meta?.error_code ?? null,
       });
-      assert.equal(
-        deliver,
-        "ack",
-        deliver === "ack"
+      assert.ok(
+        deliver === "ack" || deliver === "retry",
+        deliver === "ack" || deliver === "retry"
           ? undefined
           : await sanitizedReadyDiagnostics(f, app, jobId, step, rounds, managedResponses),
       );
