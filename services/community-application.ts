@@ -1168,11 +1168,46 @@ async function communityFetchBusiness(
       return { config, ports: runtime };
     };
     const ready = () => checkReleaseReady();
+    const resolveDanceRuntime = async (knownConfig: CommunityConfig) => {
+      if (
+        !ports.privateDance ||
+        (web2 &&
+          !hasProvidedDance &&
+          env.DANCE_PRODUCTION_INPUTS === undefined &&
+          (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
+      )
+        return null;
+      try {
+        const runtime = await ports.privateDance(knownConfig);
+        if (
+          web2 &&
+          privatePractice?.activities.dance &&
+          !env.DANCE_PRODUCTION_INPUTS
+        ) {
+          insist(
+            runtime.privateV2 &&
+              runtime.privateV2.policyHash ===
+                privatePractice.activities.dance.policyHash,
+            "dance_private_v2_runtime_required",
+            503,
+          );
+        }
+        return runtime;
+      } catch {
+        return null;
+      }
+    };
     // Display only: whether this account sees release controls. The release
     // API checks the same authority again before every reservation and seal.
-    const sessionPublisher = async (accountId: string, wallet: string) => {
+    const sessionPublisher = async (
+      accountId: string,
+      wallet: string,
+      knownConfig?: CommunityConfig | null,
+    ) => {
       try {
-        const config = await configuration(true);
+        const config =
+          knownConfig === undefined ? await configuration(true) : knownConfig;
+        if (!config) return false;
         if (ownerOnly(config.policies.admission)) {
           const runtime =
             ports.releaseRuntime?.(config) ??
@@ -1195,6 +1230,34 @@ async function communityFetchBusiness(
         )
           .bind(accountId)
           .first());
+      } catch {
+        return false;
+      }
+    };
+    // Display only: whether this account sees the controller Dance bootstrap
+    // action on published songs. POST /api/dance/songs/:postId enforces
+    // controller authority and runtime policy on every write.
+    const sessionDanceBootstrap = async (
+      wallet: string,
+      knownConfig?: CommunityConfig | null,
+    ) => {
+      try {
+        const config =
+          knownConfig === undefined ? await configuration(true) : knownConfig;
+        if (
+          !config ||
+          typeof config.controller !== "string" ||
+          wallet.toLowerCase() !== config.controller.toLowerCase()
+        )
+          return false;
+        if (
+          web2 &&
+          (!privatePractice?.activities.dance ||
+            env.DANCE_PRODUCTION_INPUTS !== undefined)
+        )
+          return false;
+        const runtime = await resolveDanceRuntime(config);
+        return Boolean(runtime?.privateV2);
       } catch {
         return false;
       }
@@ -1651,6 +1714,7 @@ async function communityFetchBusiness(
         )
           .bind(session.account_id)
           .first<{ evm_address: string; verified_at: number }>();
+      const sessionConfig = await configuration(true).catch(() => null);
       const view: CommunitySessionView = {
         authenticated: true,
         authorId: session.author_id,
@@ -1674,8 +1738,16 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: await sessionPublisher(session.account_id, session.wallet),
+        publisher: await sessionPublisher(
+          session.account_id,
+          session.wallet,
+          sessionConfig,
+        ),
         liveHost: isLiveHost(env, session.wallet),
+        danceBootstrap: await sessionDanceBootstrap(
+          session.wallet,
+          sessionConfig,
+        ),
       };
       return reply(view);
     }
@@ -1935,35 +2007,7 @@ async function communityFetchBusiness(
     const config = await configuration();
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
-    const danceRuntime = async () => {
-      if (
-        !ports.privateDance ||
-        (web2 &&
-          !hasProvidedDance &&
-          env.DANCE_PRODUCTION_INPUTS === undefined &&
-          (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
-      )
-        return null;
-      try {
-        const runtime = await ports.privateDance(config);
-        if (
-          web2 &&
-          privatePractice?.activities.dance &&
-          !env.DANCE_PRODUCTION_INPUTS
-        ) {
-          insist(
-            runtime.privateV2 &&
-              runtime.privateV2.policyHash ===
-                privatePractice.activities.dance.policyHash,
-            "dance_private_v2_runtime_required",
-            503,
-          );
-        }
-        return runtime;
-      } catch {
-        return null;
-      }
-    };
+    const danceRuntime = () => resolveDanceRuntime(config);
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"

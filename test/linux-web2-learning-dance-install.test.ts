@@ -3479,6 +3479,7 @@ if (cmd[0] === "info") {
       const me = (await meRes.json()) as {
         authenticated: boolean;
         authorId: string;
+        danceBootstrap?: boolean;
       };
       assert.equal(me.authenticated, true);
       const acctRow = await readSqliteRow<{ account_id: string }>(
@@ -3493,6 +3494,7 @@ if (cmd[0] === "info") {
         accountId: acctRow.account_id,
         cookie,
         csrf,
+        danceBootstrap: me.danceBootstrap,
       };
     }
 
@@ -3502,6 +3504,43 @@ if (cmd[0] === "info") {
     );
     const singer2 = await signIn(singer2Account);
     const reviewer = await signIn(controllerAccount);
+
+    // Pre-bootstrap: /api/capabilities must omit dance (no access widening),
+    // while /api/session exposes danceBootstrap only to the controller.
+    const preCapRes = await rt.call("/api/capabilities");
+    assert.equal(preCapRes.status, 200, await preCapRes.clone().text());
+    const preCap = (await preCapRes.json()) as { dance?: unknown };
+    assert.equal(preCap.dance, undefined);
+    assert.equal(learner.danceBootstrap, false);
+    assert.equal(singer2.danceBootstrap, false);
+    assert.equal(reviewer.danceBootstrap, true);
+
+    // Signed-out and missing-CSRF writes to POST /api/dance/songs/:postId fail closed.
+    const signedOutSelectRes = await rt.call(
+      `/api/dance/songs/${chain.songPostId}`,
+      {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json" },
+        body: "{}",
+      },
+    );
+    assert.equal(signedOutSelectRes.status, 401);
+    const missingCsrfSelectRes = await rt.call(
+      `/api/dance/songs/${chain.songPostId}`,
+      {
+        method: "POST",
+        headers: {
+          origin: ORIGIN,
+          cookie: reviewer.cookie,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    assert.equal(missingCsrfSelectRes.status, 403);
+    assert.deepEqual(await missingCsrfSelectRes.json(), {
+      error: "csrf_required",
+    });
 
     // 7b. Prepare Dance policy context and select the prepublished song strictly
     //     through the normal authorized HTTP endpoint (no manual Dance SQL):
@@ -3563,6 +3602,36 @@ if (cmd[0] === "info") {
     };
     assert.equal(repeatedSong.selectionRevision, selectedSong.selectionRevision);
     assert.equal(repeatedSong.contextRevision, selectedSong.contextRevision);
+
+    // Browser-style bootstrap request (cookie + CSRF + {} without x-dance-account)
+    // matches the default 7-second selection idempotently.
+    const browserSelectRes = await rt.call(`/api/dance/songs/${chain.songPostId}`, {
+      method: "POST",
+      headers: {
+        origin: ORIGIN,
+        cookie: reviewer.cookie,
+        "x-csrf-token": reviewer.csrf,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    assert.equal(
+      browserSelectRes.status,
+      200,
+      await browserSelectRes.clone().text(),
+    );
+    const browserSelectedSong = (await browserSelectRes.json()) as {
+      contextRevision: number;
+      selectionRevision: number;
+    };
+    assert.equal(
+      browserSelectedSong.selectionRevision,
+      selectedSong.selectionRevision,
+    );
+    assert.equal(
+      browserSelectedSong.contextRevision,
+      selectedSong.contextRevision,
+    );
 
     const conflictSelectRes = await rt.call(
       `/api/dance/songs/${chain.songPostId}`,

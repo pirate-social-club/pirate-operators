@@ -15,9 +15,11 @@ import { firstSong } from "../services/first-song-profile.ts";
 import { validateConfig } from "../packages/community/config-manifest.ts";
 import { authorizeCreatorRequest } from "../packages/community/creator-service.ts";
 import { creatorServiceOrigin } from "../packages/community/creator-receipt.ts";
-import { hashJson } from "../packages/community/common.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
 import {
   CommunityPrivateDance,
+  createPrivatePracticeDance,
   type CommunityQueueJob,
   type PrivateMediaJob,
 } from "../services/community-private-dance.ts";
@@ -138,6 +140,8 @@ test("application signs in with real SIWE verification, host cookie and CSRF; pu
     assert.ok(!("accountId" in session));
     // Live is off until all five Live settings are present and valid.
     assert.equal(session.liveHost, false);
+    // Dance bootstrap is off when private-v2 Dance is not configured.
+    assert.equal(session.danceBootstrap, false);
     const liveEnv = f.env as {
       LIVE_HOST_WALLET?: string;
       LIVE_SWARM_NODE_URL?: string;
@@ -527,6 +531,107 @@ test("application serializes rejected input capabilities before reading private 
       assert.deepEqual(await response.json(), { error: code });
       assert.equal(mediaReads, 0);
     }
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("private-v2 Dance exposes danceBootstrap only to controller while keeping pre-bootstrap capabilities.dance absent", async () => {
+  const f = await fixture();
+  const controller = privateKeyToAccount(`0x${"13".repeat(32)}`);
+  const postId = `0x${"44".repeat(32)}` as const;
+  const danceConfig = validateConfig({
+    ...config,
+    controller: controller.address.toLowerCase(),
+  });
+  try {
+    f.ports.configuration = async () => structuredClone(danceConfig);
+    const runtime = createPrivatePracticeDance({
+      db: f.db,
+      bucket: f.media,
+      config: danceConfig,
+      reads: {
+        client: {} as import("viem").PublicClient,
+        profile: {
+          address: danceConfig.postsContract,
+          runtimeCodeHash: `0x${"55".repeat(32)}`,
+          deploymentBlock: 0n,
+        },
+        transport: async () => new Response("not_found", { status: 404 }),
+      },
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: danceConfig.configurationRevision,
+        rulesEpoch: 1,
+        mediaEpoch: 1,
+        captureTtlMs: 300_000,
+        consent: {
+          version: "pirate.dance-consent/2",
+          termsHash: hashText("fixture-consent"),
+          publicityPolicyHash: `0x${"22".repeat(32)}`,
+          text: "fixture-consent",
+          admission: "admitted",
+        },
+        rulesDocument: "fixture-rules",
+        rubricText: "fixture-rubric",
+        mediaPolicyDocument: JSON.stringify(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      renderer: {
+        fetch: async () => new Response("unused", { status: 503 }),
+      },
+      enqueue: async () => {},
+    });
+    f.ports.privateDance = () => runtime;
+
+    // Pre-bootstrap: /api/capabilities omits dance (does not widen access).
+    const preCap = (await (await f.call("/api/capabilities")).json()) as {
+      dance?: unknown;
+    };
+    assert.equal(preCap.dance, undefined);
+
+    const loginAs = async (acct: typeof signer) => {
+      const challenge = (await (
+        await f.post("/api/auth/challenge", { address: acct.address })
+      ).json()) as { id: string; message: string };
+      const verified = await f.post("/api/auth/verify", {
+        id: challenge.id,
+        signature: await acct.signMessage({ message: challenge.message }),
+      });
+      assert.equal(verified.status, 200);
+      const cookie = verified.headers.get("set-cookie")!.split(";")[0]!;
+      const session = (await (
+        await f.call("/api/session", { headers: { cookie } })
+      ).json()) as { csrf: string; danceBootstrap?: boolean };
+      return { cookie, csrf: session.csrf, danceBootstrap: session.danceBootstrap };
+    };
+
+    const member = await loginAs(signer);
+    const ctrl = await loginAs(controller);
+    assert.equal(member.danceBootstrap, false);
+    assert.equal(ctrl.danceBootstrap, true);
+
+    // Signed-out POST is 401; missing CSRF is 403 csrf_required; non-controller is 403 dance_song_selection_forbidden.
+    assert.equal((await f.post(`/api/dance/songs/${postId}`, {})).status, 401);
+    const noCsrf = await f.post(`/api/dance/songs/${postId}`, {}, { cookie: ctrl.cookie });
+    assert.equal(noCsrf.status, 403);
+    assert.deepEqual(await noCsrf.json(), { error: "csrf_required" });
+
+    const nonController = await f.post(
+      `/api/dance/songs/${postId}`,
+      {},
+      { cookie: member.cookie, "x-csrf-token": member.csrf },
+    );
+    assert.equal(nonController.status, 403);
+    assert.deepEqual(await nonController.json(), {
+      error: "dance_song_selection_forbidden",
+    });
+
+    // Disabled policy (no privateDance runtime): even controller gets danceBootstrap: false.
+    f.ports.privateDance = undefined;
+    const disabledCtrl = (await (
+      await f.call("/api/session", { headers: { cookie: ctrl.cookie } })
+    ).json()) as { danceBootstrap?: boolean };
+    assert.equal(disabledCtrl.danceBootstrap, false);
   } finally {
     await f.dispose();
   }
