@@ -20,6 +20,11 @@ test("hosted schema accepts only the live D1 internal table definition with or w
         await sqlite.prepare("INSERT INTO __alchemy_migrations VALUES (1, ?, NULL, ?, datetime('now'))").bind(migration.hash, migration.name).run();
       }
       const check = () => assertHostedSchema(database, selected);
+      if (selected) {
+        await assert.rejects(check, /hosted_schema_mismatch/);
+      } else {
+        await check();
+      }
       await sqlite.exec("CREATE TABLE _cf_KV ( key TEXT PRIMARY KEY, value BLOB ) WITHOUT ROWID");
       await check();
       await sqlite.exec("CREATE TABLE _cf_METADATA ( key INTEGER PRIMARY KEY, value BLOB )");
@@ -28,6 +33,9 @@ test("hosted schema accepts only the live D1 internal table definition with or w
       await sqlite.exec("CREATE TABLE _cf_KV ( key TEXT PRIMARY KEY, value BLOB )");
       await assert.rejects(check, /hosted_schema_mismatch/);
       await sqlite.exec("DROP TABLE _cf_KV");
+      await sqlite.exec("CREATE TABLE _cf_METADATA ( key TEXT PRIMARY KEY, value BLOB )");
+      await assert.rejects(check, /hosted_schema_mismatch/);
+      await sqlite.exec("DROP TABLE _cf_METADATA");
     }
   } finally { sqlite.close(); }
 });

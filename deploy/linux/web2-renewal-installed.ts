@@ -185,14 +185,26 @@ export async function inspectAppliedActivation(
         containers,
       }) + "\n";
     if (bytes !== receipt(running)) {
-      const rows = object(JSON.parse(bytes)).containers;
+      insist(!staged, unsettled, 409);
+      let rows: unknown;
+      try {
+        const parsed = JSON.parse(bytes);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          rows = (parsed as Record<string, unknown>).containers;
+        }
+      } catch {
+        insist(false, unsettled, 409);
+      }
       insist(
-        !staged && Array.isArray(rows) &&
+        Array.isArray(rows) &&
           recordedLifetime(rows, running) === "earlier" &&
-          bytes === receipt(running.map((row, i) => ({
-            ...row,
-            startedAt: rows[i].startedAt,
-          }))),
+          bytes ===
+            receipt(
+              running.map((row, i) => ({
+                ...row,
+                startedAt: (rows[i] as { startedAt: string }).startedAt,
+              })),
+            ),
         unsettled,
         409,
       );

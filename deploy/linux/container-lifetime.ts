@@ -34,7 +34,11 @@ export function recordedLifetime(
   recorded: unknown,
   observed: readonly ContainerInstance[],
 ): "same" | "earlier" | null {
-  if (!Array.isArray(recorded) || recorded.length !== observed.length)
+  if (
+    observed.length === 0 ||
+    !Array.isArray(recorded) ||
+    recorded.length !== observed.length
+  )
     return null;
   let earlier = false;
   for (const [i, now] of observed.entries()) {

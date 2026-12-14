@@ -3,6 +3,7 @@ import { unlink, symlink, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { hashJson } from "../packages/community/common.ts";
+import { recordedLifetime } from "../deploy/linux/container-lifetime.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import {
   inspectInstalledWeb2RenewalHost,
@@ -32,7 +33,19 @@ test("applied receipt never replaces live instance identity for every signed res
   assert.deepEqual(await inspect(later), settled);
   await put(file, { ...applied, privatePracticeActivationDigest: "a".repeat(64) });
   await assert.rejects(inspect(later));
+  for (const broken of ["not-json\n", "null\n", "[]\n"]) {
+    await writeFile(file, broken, { mode: 0o600 });
+    await assert.rejects(inspect(later), { code: "web2_renewal_host_unsettled" });
+  }
   await put(file, applied);
+  assert.equal(recordedLifetime([], []), null);
+  const c = (startedAt: string) => [{ key: "app", id: "a".repeat(64), startedAt }];
+  assert.equal(recordedLifetime(c("2026-12-10T12:00:00.099999999Z"), c("2026-12-10T12:00:00.1Z")), "earlier");
+  assert.equal(recordedLifetime(c("2026-12-10T12:00:00.1Z"), c("2026-12-10T12:00:00.100000001Z")), "earlier");
+  assert.equal(recordedLifetime(c("2026-12-10T14:00:00+02:00"), c("2026-12-10T12:00:00Z")), "same");
+  for (const bad of ["2026-02-29T12:00:00Z", "2026-12-10T24:00:00Z", "2026-12-10T12:00:00+24:00", "2026-12-10T12:00:00Z\n"]) {
+    assert.equal(recordedLifetime(c(bad), c("2026-12-10T12:00:01Z")), null);
+  }
   for (const rows of [
     [],
     [app],
