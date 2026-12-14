@@ -1,0 +1,618 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Miniflare, Response as MiniflareResponse } from "miniflare";
+import { privateKeyToAccount } from "viem/accounts";
+import {
+  canonical,
+  CommunityError,
+  hashJson,
+  hashText,
+} from "../packages/community/common.ts";
+import {
+  managedWeb2ServicesPackage,
+  writeManagedWeb2ServicesPackage,
+} from "../harness/managed-package.ts";
+import {
+  executeManagedWeb2Deploy,
+  loadManagedWeb2Package,
+  provisionManagedWeb2Journals,
+  recoverManagedWeb2Deployment,
+  validateManagedWeb2Plan,
+  verifyManagedWeb2DeploymentReadback,
+  verifyManagedWeb2ProvisionedReadiness,
+  verifyManagedWeb2PublishingReady,
+  type ManagedWeb2DeploymentReadback,
+  type ManagedWeb2PlanSummary,
+} from "../harness/managed-web2-operations.ts";
+import {
+  LAUNCH1_ADMISSION_MIGRATION_NAME,
+  LAUNCH1_RECOGNITION_MIGRATION_NAME,
+  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+  runAlchemyD1Migrations,
+} from "./fixtures/alchemy-d1-migrations.ts";
+import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
+import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
+
+const WORKSPACE_EVIDENCE_DIR =
+  process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ??
+  ".local/managed-web2-operations-tests";
+
+function validPlanFor(prefix: string): ManagedWeb2PlanSummary {
+  return {
+    stack: prefix,
+    resources: [
+      { id: "Database", type: "Cloudflare.D1.Database", name: `${prefix}-db`, action: "create" },
+      {
+        id: "Media",
+        type: "Cloudflare.R2.Bucket",
+        name: `${prefix}-media`,
+        action: "create",
+        publicAccess: false,
+      },
+      { id: "Jobs", type: "Cloudflare.Queues.Queue", name: `${prefix}-jobs`, action: "create" },
+      { id: "App", type: "Cloudflare.Worker", name: prefix, action: "create" },
+      { id: "Consumer", type: "Cloudflare.Queues.Consumer", name: prefix, action: "create" },
+      {
+        id: "RecognitionDatabase",
+        type: "Cloudflare.D1.Database",
+        name: `${prefix}-recognition-db`,
+        action: "create",
+      },
+      {
+        id: "RecognitionJobs",
+        type: "Cloudflare.Queues.Queue",
+        name: `${prefix}-recognition-jobs`,
+        action: "create",
+      },
+      {
+        id: "RecognitionApp",
+        type: "Cloudflare.Worker",
+        name: `${prefix}-recognition`,
+        action: "create",
+      },
+      {
+        id: "RecognitionConsumer",
+        type: "Cloudflare.Queues.Consumer",
+        name: `${prefix}-recognition`,
+        action: "create",
+      },
+    ],
+  };
+}
+
+function validReadbackFor(
+  prefix: string,
+  publishingBundleSha256: `0x${string}`,
+  recognitionBundleSha256: `0x${string}`,
+  publishingMigrations: readonly string[],
+): ManagedWeb2DeploymentReadback {
+  return {
+    publishingWorker: {
+      name: prefix,
+      versionId: "ver-pub-001",
+      bundleSha256: publishingBundleSha256,
+      bindings: ["DB", "MEDIA", "JOBS"],
+    },
+    recognitionWorker: {
+      name: `${prefix}-recognition`,
+      versionId: "ver-rec-001",
+      bundleSha256: recognitionBundleSha256,
+      bindings: ["DB", "ADMISSION_DB", "JOBS"],
+    },
+    publishingDatabase: {
+      id: "d1-pub-001",
+      name: `${prefix}-db`,
+      migrationsApplied: [
+        ...publishingMigrations,
+        LAUNCH1_ADMISSION_MIGRATION_NAME,
+        LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+      ],
+    },
+    recognitionDatabase: {
+      id: "d1-rec-001",
+      name: `${prefix}-recognition-db`,
+      migrationsApplied: [LAUNCH1_RECOGNITION_MIGRATION_NAME],
+    },
+    mediaBucket: {
+      name: `${prefix}-media`,
+      publicAccess: false,
+    },
+  };
+}
+
+test("managed Web2 operations: plan validation, truthful deploy recovery, combined D1 provisioning, and 3-stage health on real Workers", async () => {
+  const fixture = await managedServicesFixture({ deferredOriginal: true });
+  const workDir = await mkdtemp(join(tmpdir(), "pirate-managed-ops-"));
+  let runtime: Miniflare | undefined;
+  let brokenRecognitionRuntime: Miniflare | undefined;
+  try {
+    const { publishing, recognition, trust } = fixture.packageInputs();
+    const prefix = "pirate-stage-ops-test";
+    const planId = hashText("managed-web2-operations-integration-plan");
+    const deps = await ownedManagedPackageDependencies();
+    const pkg = await managedWeb2ServicesPackage(
+      {
+        prefix,
+        planId,
+        publishing,
+        recognition,
+        trust,
+        admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
+        admissionWindowRotationMigrationName:
+          LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
+        recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
+      },
+      deps,
+    );
+    const packageDir = await writeManagedWeb2ServicesPackage(
+      join(workDir, "pkg"),
+      pkg,
+    );
+    const stateDir = join(workDir, "state");
+
+    // 1. Package loading verifies profileHash and trust signatures.
+    const loaded = await loadManagedWeb2Package(packageDir, pkg.profileHash);
+    assert.equal(loaded.profileHash, pkg.profileHash);
+    assert.equal(loaded.profile.prefix, prefix);
+    await assert.rejects(
+      () => loadManagedWeb2Package(packageDir, hashText("wrong-profile-hash")),
+      (err: unknown) =>
+        err instanceof CommunityError && err.code === "managed_web2_package_changed",
+    );
+
+    // 2. Plan validation rejects incomplete plans, destructive actions, and missing/true R2 publicAccess.
+    const plan = validPlanFor(prefix);
+    const validatedPlan = validateManagedWeb2Plan(loaded, plan);
+    assert.equal(validatedPlan.resourceCount, 9);
+    assert.equal(validatedPlan.mediaPublicAccessFalse, true);
+
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.filter((r) => r.id !== "RecognitionDatabase"),
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError && err.code === "managed_web2_plan_incomplete",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.map((r) =>
+            r.id === "Database" ? { ...r, action: "replace" } : r,
+          ),
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError && err.code === "managed_web2_plan_destructive",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.map((r) =>
+            r.id === "Media"
+              ? { id: r.id, type: r.type, name: r.name, action: r.action }
+              : r,
+          ),
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_media_privacy_unverified",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.map((r) =>
+            r.id === "Media" ? { ...r, publicAccess: true } : r,
+          ),
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_media_privacy_unverified",
+    );
+
+    // 3. Deploy intent durability: post-deploy failure MUST report liveDeployExecuted: true
+    // and refuse blind second dispatch until readback-only recovery settles it.
+    let deployCalls = 0;
+    const readback = validReadbackFor(
+      prefix,
+      loaded.profile.bundles[0]!.sha256,
+      loaded.profile.bundles[1]!.sha256,
+      loaded.profile.migrations,
+    );
+
+    const interrupted = await executeManagedWeb2Deploy({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      stateDir,
+      plan,
+      dispatchDeploy: async () => {
+        deployCalls++;
+        return { stackUrl: publishing.origin };
+      },
+      readbackDeployment: async () => {
+        throw new Error("simulated_post_deploy_readback_timeout");
+      },
+    });
+    assert.equal(deployCalls, 1);
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.liveDeployExecuted, true);
+    assert.equal(interrupted.recoveryRequired, true);
+    assert.equal(interrupted.phase, "dispatched");
+
+    // Blind retry MUST refuse without invoking dispatchDeploy again.
+    await assert.rejects(
+      () =>
+        executeManagedWeb2Deploy({
+          packageDir,
+          expectedProfileHash: pkg.profileHash,
+          stateDir,
+          plan,
+          dispatchDeploy: async () => {
+            deployCalls++;
+            return { stackUrl: publishing.origin };
+          },
+          readbackDeployment: async () => readback,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_deploy_recovery_required",
+    );
+    assert.equal(deployCalls, 1);
+
+    // Readback-only recovery refuses mismatched bundle or absent R2 publicAccess.
+    assert.throws(
+      () =>
+        verifyManagedWeb2DeploymentReadback(loaded, {
+          ...readback,
+          mediaBucket: { name: `${prefix}-media` },
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_media_privacy_unverified",
+    );
+    await assert.rejects(
+      () =>
+        recoverManagedWeb2Deployment({
+          packageDir,
+          expectedProfileHash: pkg.profileHash,
+          stateDir,
+          readbackDeployment: async () => ({
+            ...readback,
+            publishingWorker: {
+              ...readback.publishingWorker,
+              bundleSha256: hashText("wrong-bundle"),
+            },
+          }),
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_deployment_readback_mismatch",
+    );
+
+    // Readback-only recovery succeeds with exact readback and emits DeploymentVerifiedReceipt.
+    const recovered = await recoverManagedWeb2Deployment({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      stateDir,
+      readbackDeployment: async () => readback,
+    });
+    assert.equal(recovered.schema, "pirate.managed-web2-deployment-verified/1");
+    assert.equal(recovered.profileHash, pkg.profileHash);
+    assert.equal(recovered.recoveredFromInterruptedDeploy, true);
+    assert.equal(deployCalls, 1);
+
+    // 4. Mount the actual packaged Worker bundles in Miniflare with fresh migrated D1 databases.
+    const pubScript = await readFile(join(packageDir, "worker/worker.mjs"), "utf8");
+    const recScript = await readFile(join(packageDir, "worker/recognition.mjs"), "utf8");
+    const serviceProfileHash = hashText("managed-web2-ops-service-profile");
+    const moderationSignerKey = `0x${"41".repeat(32)}` as const;
+    const recognitionSignerKey = `0x${"73".repeat(32)}` as const;
+    assert.equal(
+      privateKeyToAccount(recognitionSignerKey).address.toLowerCase(),
+      recognition.body.profile.signer,
+    );
+
+    const outbound = async (request: {
+      url: string;
+      method: string;
+      headers: Iterable<[string, string]>;
+      arrayBuffer(): Promise<ArrayBuffer>;
+    }) => {
+      const url = new URL(request.url);
+      if (url.origin === new URL(fixture.chain.deployment.rpcUrl).origin) {
+        const res = await fetch(request.url, {
+          method: request.method,
+          headers: Object.fromEntries(request.headers),
+          ...(!["GET", "HEAD"].includes(request.method)
+            ? { body: await request.arrayBuffer() }
+            : {}),
+          redirect: "manual",
+        });
+        return new MiniflareResponse(
+          [204, 205, 304].includes(res.status) ? null : await res.arrayBuffer(),
+          {
+            status: res.status,
+            statusText: res.statusText,
+            headers: Object.fromEntries(res.headers),
+          },
+        );
+      }
+      return new MiniflareResponse(null, { status: 404 });
+    };
+
+    const pubEnv = {
+      MANAGED_PUBLISHING_PROFILE: "managed-web2",
+      MANAGED_CONFIGURATION_DIGEST: loaded.profile.configurationDelivery.publishing,
+      SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
+      SERVICE_ORIGIN: publishing.origin,
+      SERVICE_PROFILE_HASH: serviceProfileHash,
+      PAIRINGS_JSON: "[]",
+      DIRECTORY_PROFILES_JSON: "[]",
+      SERVICE_BUDGET_PERIOD: "managed-fixture",
+      SERVICE_REQUEST_CAP: "8",
+      ACRCLOUD_HOST: "identify-eu-west-1.acrcloud.com",
+      ACRCLOUD_ACCESS_KEY: "explicit-fixture-key",
+      ACRCLOUD_ACCESS_SECRET: "explicit-fixture-secret",
+      MODERATION_SIGNER_PRIVATE_KEY: moderationSignerKey,
+    };
+    const recEnv = {
+      MANAGED_CONFIGURATION_DIGEST: loaded.profile.configurationDelivery.recognition,
+      SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
+      RECOGNITION_SIGNER_PRIVATE_KEY: recognitionSignerKey,
+      ACRCLOUD_HOST: "identify-eu-west-1.acrcloud.com",
+      ACRCLOUD_ACCESS_KEY: "explicit-fixture-key",
+      ACRCLOUD_ACCESS_SECRET: "explicit-fixture-secret",
+      ACRCLOUD_CATALOG_TOKEN: "explicit-outside-provider-fixture-token",
+    };
+
+    runtime = new Miniflare({
+      d1Persist: join(workDir, "d1"),
+      workers: [
+        {
+          name: "managed",
+          modules: true,
+          script: pubScript,
+          compatibilityDate: "2026-08-06",
+          compatibilityFlags: ["nodejs_compat"],
+          d1Databases: { DB: "managed-db" },
+          r2Buckets: ["MEDIA"],
+          queueProducers: { JOBS: "managed" },
+          bindings: pubEnv,
+          outboundService: outbound,
+        },
+        {
+          name: "recognition",
+          modules: true,
+          script: recScript,
+          compatibilityDate: "2026-08-06",
+          compatibilityFlags: ["nodejs_compat"],
+          d1Databases: { DB: "recognition-db", ADMISSION_DB: "managed-db" },
+          queueProducers: { JOBS: "recognition" },
+          bindings: recEnv,
+          outboundService: outbound,
+        },
+      ],
+    });
+
+    const pubDb = await runtime.getD1Database("DB", "managed");
+    const recDb = await runtime.getD1Database("DB", "recognition");
+    await runAlchemyD1Migrations(pubDb, join(packageDir, "migrations"));
+    await runAlchemyD1Migrations(recDb, join(packageDir, "recognition-migrations"));
+
+    const dispatch = async (request: Request): Promise<Response> => {
+      const target =
+        new URL(request.url).origin === recognition.body.profile.origin
+          ? "recognition"
+          : "managed";
+      const worker = await runtime!.getWorker(target);
+      const res = await worker.fetch(request.url, {
+        method: request.method,
+        headers: Object.fromEntries(request.headers),
+        redirect: "manual",
+        ...(!["GET", "HEAD"].includes(request.method)
+          ? { body: await request.arrayBuffer() }
+          : {}),
+      });
+      return new Response(
+        [204, 205, 304].includes(res.status) ? null : await res.arrayBuffer(),
+        {
+          status: res.status,
+          statusText: res.statusText,
+          headers: Object.fromEntries(res.headers),
+        },
+      );
+    };
+
+    // Before D1 provisioning, Stage 2 readiness MUST fail (503 installation unqualified).
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2ProvisionedReadiness({
+          loaded,
+          publishingDb: pubDb,
+          recognitionDb: recDb,
+          transport: dispatch,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_publishing_not_provisioned",
+    );
+
+    // Provision BOTH D1 journals directly from the authenticated package artifact.
+    const initialized = await provisionManagedWeb2Journals({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      stateDir,
+      publishingDb: pubDb,
+      recognitionDb: recDb,
+      soleWriterVerified: true,
+    });
+    assert.equal(initialized.schema, "pirate.managed-web2-services-initialized/1");
+    assert.equal(initialized.publishingOrigin, publishing.origin);
+    assert.equal(initialized.recognitionNamespace, recognition.body.profile.namespace);
+    assert.equal(initialized.registrationCount, 1);
+
+    // Repeat provisioning is idempotent and preserves rows without error.
+    const initializedAgain = await provisionManagedWeb2Journals({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      stateDir,
+      publishingDb: pubDb,
+      recognitionDb: recDb,
+      soleWriterVerified: true,
+    });
+    assert.equal(initializedAgain.profileHash, initialized.profileHash);
+
+    // Stage 2 readiness PASSES on provisioned, unattached Workers:
+    // publishing returns 403 managed_scoped_health_required; recognition returns 404.
+    const stage2 = await verifyManagedWeb2ProvisionedReadiness({
+      loaded,
+      publishingDb: pubDb,
+      recognitionDb: recDb,
+      transport: dispatch,
+    });
+    assert.equal(stage2.publishingUnscopedStatus, 403);
+    assert.equal(stage2.publishingUnscopedError, "managed_scoped_health_required");
+    assert.equal(stage2.recognitionProbeStatus, 404);
+    assert.equal(stage2.journalsVerified, true);
+
+    // Misconfigured recognition Worker (returns 503 recognition_configuration_unavailable) MUST fail Stage 2.
+    brokenRecognitionRuntime = new Miniflare({
+      d1Persist: join(workDir, "d1-broken"),
+      workers: [
+        {
+          name: "recognition",
+          modules: true,
+          script: recScript,
+          compatibilityDate: "2026-08-06",
+          compatibilityFlags: ["nodejs_compat"],
+          d1Databases: { DB: "recognition-db", ADMISSION_DB: "managed-db" },
+          queueProducers: { JOBS: "recognition" },
+          bindings: {
+            ...recEnv,
+            RECOGNITION_SIGNER_PRIVATE_KEY: `0x${"99".repeat(32)}`,
+          },
+          outboundService: outbound,
+        },
+      ],
+    });
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2ProvisionedReadiness({
+          loaded,
+          publishingDb: pubDb,
+          recognitionDb: recDb,
+          transport: async (req) => {
+            if (new URL(req.url).origin === recognition.body.profile.origin) {
+              const worker = await brokenRecognitionRuntime!.getWorker("recognition");
+              const res = await worker.fetch(req.url, { method: req.method });
+              return new Response(await res.arrayBuffer(), {
+                status: res.status,
+                headers: Object.fromEntries(res.headers),
+              });
+            }
+            return dispatch(req);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_recognition_unhealthy",
+    );
+
+    // Before grant attachment, Stage 3 scoped health MUST fail closed (403).
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2PublishingReady({
+          loaded,
+          stateDir,
+          expectedServiceProfileHash: serviceProfileHash,
+          communityId: fixture.registration.scope.communityId,
+          grantSha256: fixture.registration.grant.sha256,
+          expectedSelectionDigest: fixture.selection.selectionDigest,
+          expectedAdmissionReference: fixture.registration.admissionReference,
+          pinCustody: "community",
+          transport: dispatch,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_scoped_health_failed",
+    );
+
+    // Perform Wizard-owned grant prepare + attach against the real publishing Worker.
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${fixture.credential}`,
+      "x-pirate-installation": fixture.registration.scope.hostInstallationId,
+      "x-pirate-admission": fixture.registration.admissionReference,
+    };
+    const prepRes = await dispatch(
+      new Request(`${publishing.origin}/v1/managed-publishing/prepare`, {
+        method: "POST",
+        headers: authHeaders,
+        body: canonical({ scope: fixture.registration.scope }),
+      }),
+    );
+    assert.equal(prepRes.status, 200);
+    const attachRes = await dispatch(
+      new Request(`${publishing.origin}/v1/managed-publishing/attach`, {
+        method: "POST",
+        headers: authHeaders,
+        body: canonical({ selectionDigest: fixture.selection.selectionDigest }),
+      }),
+    );
+    assert.equal(attachRes.status, 200);
+
+    // Stage 3 scoped health PASSES with community pin custody and writes PublishingReadyReceipt.
+    const stage3 = await verifyManagedWeb2PublishingReady({
+      loaded,
+      stateDir,
+      expectedServiceProfileHash: serviceProfileHash,
+      communityId: fixture.registration.scope.communityId,
+      grantSha256: fixture.registration.grant.sha256,
+      expectedSelectionDigest: fixture.selection.selectionDigest,
+      expectedAdmissionReference: fixture.registration.admissionReference,
+      pinCustody: "community",
+      transport: dispatch,
+    });
+    assert.equal(stage3.schema, "pirate.managed-web2-publishing-ready/1");
+    assert.equal(stage3.profileHash, pkg.profileHash);
+    assert.equal(stage3.serviceProfileHash, serviceProfileHash);
+    assert.equal(stage3.selectionDigest, fixture.selection.selectionDigest);
+    assert.equal(stage3.admissionReference, fixture.registration.admissionReference);
+
+    // Persist verifiable integration test artifact.
+    await writeFile(
+      join(workDir, "managed-web2-operations-evidence.json"),
+      JSON.stringify(
+        {
+          schema: "pirate.managed-web2-operations-evidence/1",
+          packageProfileHash: pkg.profileHash,
+          deployCalls,
+          recovered,
+          initialized,
+          stage2,
+          stage3,
+          evidenceRoot: WORKSPACE_EVIDENCE_DIR,
+        },
+        null,
+        2,
+      ) + "\n",
+      { mode: 0o600 },
+    );
+    const saved = JSON.parse(
+      await readFile(join(workDir, "managed-web2-operations-evidence.json"), "utf8"),
+    ) as { packageProfileHash: string; deployCalls: number };
+    assert.equal(saved.packageProfileHash, pkg.profileHash);
+    assert.equal(saved.deployCalls, 1);
+  } finally {
+    await brokenRecognitionRuntime?.dispose();
+    await runtime?.dispose();
+    await fixture.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
