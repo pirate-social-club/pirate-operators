@@ -16,7 +16,8 @@ import {
   type EnrollmentStep,
 } from "./web2-enrollment.ts";
 import {
-  assertWeb2RecoveryActionAllowed,
+  assertWeb2InstallActionAllowed,
+  assertWeb2RegistrationActionAllowed,
   isRenewableApprovalFailure,
   resolveInstallObservationTransition,
   resolveRegistrationStatusTransition,
@@ -647,14 +648,14 @@ export async function createWeb2Setup(
       }
       return snapshot();
     }
-    // Enforce fail-closed recovery fences for ambiguous registration and
-    // unconfirmed installation before dispatching any external action.
+    // Enforce fail-closed recovery fences for ambiguous registration first,
+    // allow read-only re-display of an already-saved install plan, and then
+    // fence any other action while an install apply remains unconfirmed.
+    assertWeb2RegistrationActionAllowed(journal, action);
     if (
       action === "installation-prepare" &&
-      !registrationAmbiguous() &&
       journal.installPlan &&
-      journal.pending !== "installation-prepare" &&
-      journal.pending !== "install"
+      journal.pending !== "installation-prepare"
     ) {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
@@ -662,7 +663,7 @@ export async function createWeb2Setup(
       checkInstallationPlan(journal.installPlan, journal.installDraft);
       return snapshot();
     }
-    assertWeb2RecoveryActionAllowed(journal, action);
+    assertWeb2InstallActionAllowed(journal, action);
     let renewalReply: RenewalConsentView | Web2ActionView["renewalRetry"];
     let uncertainInstall = false;
     let observeOnly = false;

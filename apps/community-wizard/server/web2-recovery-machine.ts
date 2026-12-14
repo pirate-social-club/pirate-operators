@@ -135,7 +135,7 @@ export function deriveWeb2RecoveryState(
  * Enforces the fail-closed recovery fences on the durable journal before any
  * external side effect can execute.
  */
-export function assertWeb2RecoveryActionAllowed(
+export function assertWeb2RegistrationActionAllowed(
   journal: Readonly<Journal>,
   action: string,
 ): void {
@@ -145,12 +145,26 @@ export function assertWeb2RecoveryActionAllowed(
     "web2_registration_retry_required",
     409,
   );
+}
+
+export function assertWeb2InstallActionAllowed(
+  journal: Readonly<Journal>,
+  action: string,
+): void {
   insist(
     journal.pending !== "install" ||
       (INSTALL_UNCERTAIN_ACTIONS as readonly string[]).includes(action),
     "web2_installation_status_required",
     409,
   );
+}
+
+export function assertWeb2RecoveryActionAllowed(
+  journal: Readonly<Journal>,
+  action: string,
+): void {
+  assertWeb2RegistrationActionAllowed(journal, action);
+  assertWeb2InstallActionAllowed(journal, action);
 }
 
 export function resolveInstallObservationTransition(input: {

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 import {
   assertWeb2RecoveryActionAllowed,
   deriveWeb2RecoveryState,
-} from "../server/web2-recovery-machine.ts";
-import type { Journal } from "../server/web2-journal.ts";
+} from "../apps/community-wizard/server/web2-recovery-machine.ts";
+import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 
 async function readJournal(path: string): Promise<Journal> {
   return JSON.parse(await readFile(path, "utf8")) as Journal;
