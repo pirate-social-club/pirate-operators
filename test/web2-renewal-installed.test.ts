@@ -13,7 +13,8 @@ import { populatedHost } from "./fixtures/web2-renewal-host.ts";
 import { h } from "./fixtures/web2-directory.ts";
 
 test("applied receipt never replaces live instance identity for every signed resource", async (t) => {
-  const { inputs, draft, observation, controller } = await activatedHost(t);
+  const { inputs, draft, observation, controller, applied, put, file } =
+    await activatedHost(t);
   const inspect = (view: unknown) =>
     inspectInstalledWeb2RenewalHost(inputs, draft, {
       inspect: async () => view as typeof observation,
@@ -24,7 +25,14 @@ test("applied receipt never replaces live instance identity for every signed res
     ...jobs,
     actual: { ...jobs.actual, State: { ...jobs.actual.State, ...state } },
   });
-  await inspect(observation);
+  const settled = await inspect(observation);
+  const later = { ...observation, resources: [app, changed({
+    StartedAt: "2026-12-10T12:00:01.000000002Z",
+  })] };
+  assert.deepEqual(await inspect(later), settled);
+  await put(file, { ...applied, privatePracticeActivationDigest: "a".repeat(64) });
+  await assert.rejects(inspect(later));
+  await put(file, applied);
   for (const rows of [
     [],
     [app],
@@ -40,7 +48,8 @@ test("applied receipt never replaces live instance identity for every signed res
       { Paused: true },
       { Status: "exited" },
       { StartedAt: "" },
-      { StartedAt: "2026-12-11T01:00:00Z" },
+      { StartedAt: "2026-12-10T12:00:01Z" },
+      { StartedAt: "unreadable" },
     ].map((state) => [app, changed(state)]),
   ]) {
     await assert.rejects(inspect({ ...observation, resources: rows }));
