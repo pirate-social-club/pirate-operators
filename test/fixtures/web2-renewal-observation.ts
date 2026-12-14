@@ -146,7 +146,10 @@ export async function activatedPractice(
   const receipt = join(dir, "web2-private-practice-activation-applied.json");
   const approval = join(inputs.wizardDirectory, "web2-activation-sidecar.json");
   const roll = () => {
-    for (const row of observation.resources) row.actual.State.StartedAt += "1";
+    for (const row of observation.resources) {
+      const state = row.actual.State;
+      state.StartedAt = new Date(Date.parse(state.StartedAt) + 1000).toISOString();
+    }
     return observation.resources.map(({ spec, actual }) => ({
       key: spec.key,
       id: actual.Id,

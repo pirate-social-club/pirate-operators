@@ -46,13 +46,21 @@ export async function assertHostedSchema(db: D1Database, context?: HostedSchemaC
   const selected = context === undefined ? undefined : ownHostedSchemaContext(context);
   const rows = await db
     .prepare(
-      "SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND name <> '_cf_METADATA' ORDER BY name",
+      "SELECT name,type,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name",
     )
     .all<{ name: string; type: string; sql: string }>();
+  const isInternal = (row: { name: string }) =>
+    row.name === "_cf_METADATA" || row.name === "_cf_KV";
+  const internal = rows.results.filter(isInternal);
+  if (selected || internal.length) {
+    const entry = internal[0];
+    insist(internal.length === 1 && entry?.type === "table" &&
+      typeof entry.sql === "string" && entry.sql.replace(/\s+/g, " ").trim() === (entry.name === "_cf_METADATA"
+        ? "CREATE TABLE _cf_METADATA ( key INTEGER PRIMARY KEY, value BLOB )"
+        : "CREATE TABLE _cf_KV ( key TEXT PRIMARY KEY, value BLOB ) WITHOUT ROWID"),
+      "hosted_schema_mismatch", 503);
+  }
   if (selected) {
-    const internal = await db.prepare("SELECT type,sql FROM sqlite_master WHERE name='_cf_METADATA'").first<{ type: string; sql: string }>();
-    insist(internal?.type === "table" && internal.sql.replace(/\s+/g, " ").trim() ===
-      "CREATE TABLE _cf_METADATA ( key INTEGER PRIMARY KEY, value BLOB )", "hosted_schema_mismatch", 503);
     const metadata = rows.results.find(row => row.name === selected.table);
     // Installed @alchemy.run/sql SQLite createTableSql, pinned with the package.
     // SQLite removes IF NOT EXISTS on storage; the early real migrator gate
@@ -67,7 +75,7 @@ export async function assertHostedSchema(db: D1Database, context?: HostedSchemaC
         typeof row.applied_at === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?![\s\S])/.test(row.applied_at);
     }), "hosted_schema_mismatch", 503);
   }
-  const shape = rows.results.filter(row => !selected || row.name !== selected.table).map((r) => ({
+  const shape = rows.results.filter(row => !isInternal(row) && (!selected || row.name !== selected.table)).map((r) => ({
     name: r.name,
     type: r.type,
     sql: r.sql.replace(/\s+/g, " ").trim(),

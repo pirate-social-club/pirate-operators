@@ -2505,6 +2505,41 @@ test(
     );
     assert.equal((await h.docker.readState()).startCount, after.startCount);
     await verifyInstalledPair(b);
+    for (const feature of ["publishing", "private-practice"] as const) {
+      const previous = await h.docker.readState();
+      const ordinary = {
+        ...previous,
+        startedAt: new Date(Date.parse(previous.startedAt) + 1).toISOString(),
+      };
+      await h.docker.writeState(ordinary);
+      await verifyInstalledPair(b);
+      const activate = () => feature === "publishing"
+        ? service.activatePublishing!(h.selection, b)
+        : service.activatePrivatePractice!(h.selection, pp);
+      await h.docker.writeState({ ...ordinary, containerId: "e".repeat(64) });
+      await assert.rejects(verifyInstalledPair(b));
+      await assert.rejects(activate);
+      await h.docker.writeState(ordinary);
+      assert.equal((await activate()).state, "running");
+      const fresh = await h.docker.readState();
+      assert.equal(fresh.stopCount, previous.stopCount + 1);
+      assert.equal(fresh.startCount, previous.startCount + 1);
+      assert.notEqual(fresh.startedAt, ordinary.startedAt);
+      const saved = await receipt(feature);
+      assert.equal(saved.containers[0].startedAt, fresh.startedAt);
+      if (feature === "private-practice") {
+        await rm(join(h.planDir, "wizard", "web2-activation-sidecar.json"));
+        await h.retainPracticeApproval(saved.restartElapsedMs);
+      }
+      await verifyInstalledPair(b);
+    }
+    const stopped = await h.docker.readState();
+    await h.docker.writeState({ ...stopped, running: false, pid: 0 });
+    assert.equal((await service.activatePublishing!(h.selection, b)).state, "running");
+    const resumed = await h.docker.readState();
+    assert.equal(resumed.stopCount, stopped.stopCount);
+    assert.equal(resumed.startCount, stopped.startCount + 1);
+    await verifyInstalledPair(b);
     assert.equal(offline.providerCalls, 0);
   },
 );

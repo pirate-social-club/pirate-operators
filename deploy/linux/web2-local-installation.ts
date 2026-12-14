@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { dirname, join } from "node:path";
 import { open, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -611,10 +612,19 @@ export async function createWeb2Installation(
       primary.planId === plan.planId &&
       primary.planDigest === planDigest &&
       Array.isArray(primary.containers);
+    // After an ordinary stop, start or restart neither receipt names the
+    // present lifetime. The companion was still applied to these containers,
+    // so the installer's own restart may attest both again. Nothing is
+    // certified here: the caller sees an activation that is not yet covered.
+    const restartedSince =
+      !intent &&
+      !(saved && running(primary)) &&
+      recordedLifetime(other.containers, containers) !== null;
     insist(
       current ||
         (saved && running(primary) && pin(primary, field) === companion) ||
-        (intent && intent.activationDigest === activationDigest),
+        (intent && intent.activationDigest === activationDigest) ||
+        restartedSince,
       changed,
       409,
     );
