@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 import {
-  assertWeb2RecoveryActionAllowed,
+  assertWeb2InstallActionAllowed,
   deriveWeb2RecoveryState,
 } from "../apps/community-wizard/server/web2-recovery-machine.ts";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
@@ -33,6 +33,14 @@ test("lost install reply recovers via read-only observe after restart with zero 
     const plan = view.installPlan!;
     assert.ok(plan);
 
+    // Read-only installation-observe with pending === null must preserve journal.phase.
+    const preparedBeforeObserve = await readJournal(f.journal);
+    assert.equal(preparedBeforeObserve.pending, null);
+    await f.send("installation-observe", {});
+    const preparedAfterObserve = await readJournal(f.journal);
+    assert.equal(preparedAfterObserve.phase, preparedBeforeObserve.phase);
+    assert.equal(preparedAfterObserve.pending, null);
+
     // Lose reply after apply actually succeeded on the host.
     f.loseNextApplyReply();
     const lostRes = await f.post("install", {
@@ -52,12 +60,16 @@ test("lost install reply recovers via read-only observe after restart with zero 
     assert.equal(derived.state, "install_uncertain");
     assert.equal(derived.recoveryMode, "reconcile_install");
 
-    // Non-observation/non-install actions MUST fail closed with 409 web2_installation_status_required.
+    // Non-observation/non-install actions MUST fail closed with 409 web2_installation_status_required,
+    // while read-only installation-prepare re-display of the already-saved plan remains allowed.
     assert.throws(
-      () => assertWeb2RecoveryActionAllowed(afterRestartJournal, "redeem"),
+      () => assertWeb2InstallActionAllowed(afterRestartJournal, "redeem"),
       (err: unknown) =>
         err instanceof Error && "code" in err && err.code === "web2_installation_status_required",
     );
+    const redisplayed = await f.send("installation-prepare", {});
+    assert.equal(redisplayed.installPlan?.planDigest, plan.planDigest);
+    assert.equal(f.applies(), 1);
     const refusedRedeem = await f.post("redeem", {});
     assert.equal(refusedRedeem.status, 409);
     assert.equal((refusedRedeem.body as { code?: string }).code, "web2_installation_status_required");
@@ -87,12 +99,20 @@ test("lost install reply recovers via read-only observe after restart with zero 
       deriveWeb2RecoveryState(finalJournal, Math.floor(Date.now() / 1000), false).state,
       "registered_running",
     );
+    // Read-only installation-observe on a registered running installation preserves phase.
+    const phaseBeforeObserve = finalJournal.phase;
+    await f.send("installation-observe", {});
+    const afterObserveJournal = await readJournal(f.journal);
+    assert.equal(afterObserveJournal.phase, phaseBeforeObserve);
+    assert.equal(afterObserveJournal.pending, null);
+    assert.equal(f.applies(), 1);
+    assert.equal(f.broadcasts(), 1);
   } finally {
     await f.close();
   }
 });
 
-test("lost registration reply stays ambiguous across restart and status reads until explicit settle, with zero duplicate registrations", async () => {
+test("dropped registration request before delivery stays ambiguous across restart and status reads until explicit settle, with zero duplicate registrations", async () => {
   const f = await hostedWizardFixture({
     scriptedInstallation: true,
   });
@@ -185,11 +205,24 @@ test("expired approval during installation-prepare renews cleanly and completes 
     assert.equal(derived.state, "approval_required");
     assert.equal(derived.recoveryMode, "renew_approval");
 
+    // Restart after approval renewal to verify the renewed approval persists cleanly on disk.
+    await f.restart();
+    const afterRestartView = await f.state();
+    assert.equal(afterRestartView.controllerAuthorized, false);
+
     // Re-authorize with the renewed challenge, then prepare + install + register once.
-    view = await f.send("authorize", { signature: await f.sign(renewed.challenge) });
+    view = await f.send("authorize", { signature: await f.sign(afterRestartView.challenge) });
     view = await f.send("installation-prepare", {});
     const plan = view.installPlan!;
     assert.ok(plan);
+
+    // Read-only installation-observe with pending === null must preserve journal.phase.
+    const preparedBeforeObserve = await readJournal(f.journal);
+    assert.equal(preparedBeforeObserve.pending, null);
+    await f.send("installation-observe", {});
+    const preparedAfterObserve = await readJournal(f.journal);
+    assert.equal(preparedAfterObserve.phase, preparedBeforeObserve.phase);
+    assert.equal(preparedAfterObserve.pending, null);
     view = await f.send("install", {
       planId: plan.planId,
       planDigest: plan.planDigest,

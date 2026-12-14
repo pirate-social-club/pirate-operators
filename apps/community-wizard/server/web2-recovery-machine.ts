@@ -8,9 +8,9 @@ import {
 import type { Journal, Phase } from "./web2-journal.ts";
 
 /**
- * Plain-typed onboarding recovery state machine over the existing durable
- * `Journal`. Keeps durability in `web2-journal.ts` while centralizing the
- * recovery states, permitted actions, and post-observation transitions for
+ * Plain-typed onboarding recovery transitions over the existing durable
+ * `Journal`. Keeps durability in `web2-journal.ts` while centralizing recovery
+ * state derivation, fail-closed fences, and post-observation transitions for
  * installation, expired approvals, registration, and lost replies.
  */
 export type Web2RecoveryState =
@@ -22,6 +22,8 @@ export type Web2RecoveryState =
   | "install_ready"
   | "install_uncertain"
   | "registration_ambiguous"
+  | "registration_dispatched"
+  | "registration_reverted"
   | "registration_pending"
   | "registered_running"
   | "registered_stopped";
@@ -52,18 +54,30 @@ export const REGISTRATION_AMBIGUOUS_ACTIONS = [
   "redeem",
 ] as const;
 
+export function canRedisplaySavedInstallPlan(
+  journal: Readonly<Journal>,
+  action: string,
+): boolean {
+  return (
+    action === "installation-prepare" &&
+    journal.installPlan !== null &&
+    journal.pending !== "installation-prepare"
+  );
+}
+
 export function deriveWeb2RecoveryState(
   journal: Readonly<Journal>,
   nowSeconds: number,
   approvalExpiredFlag: boolean,
 ): Web2RecoverySnapshot {
   const reg = registrationOf(journal);
-  const consumed = reg?.state === "consumed";
   if (journal.pending === "install") {
     return {
       state: "install_uncertain",
       recoveryMode: "reconcile_install",
-      allowedRecoveryActions: INSTALL_UNCERTAIN_ACTIONS,
+      allowedRecoveryActions: journal.installPlan
+        ? [...INSTALL_UNCERTAIN_ACTIONS, "installation-prepare"]
+        : INSTALL_UNCERTAIN_ACTIONS,
     };
   }
   if (registrationUnconfirmed(journal)) {
@@ -73,7 +87,7 @@ export function deriveWeb2RecoveryState(
       allowedRecoveryActions: REGISTRATION_AMBIGUOUS_ACTIONS,
     };
   }
-  if (consumed) {
+  if (reg?.state === "consumed") {
     return {
       state:
         journal.observation?.state === "running"
@@ -83,11 +97,33 @@ export function deriveWeb2RecoveryState(
       allowedRecoveryActions: [],
     };
   }
+  if (reg?.state === "reverted") {
+    return {
+      state: "registration_reverted",
+      recoveryMode: "normal",
+      allowedRecoveryActions: [],
+    };
+  }
+  if (reg?.state === "dispatched") {
+    return {
+      state: "registration_dispatched",
+      recoveryMode: "reconcile_registration",
+      allowedRecoveryActions: [
+        "registration-status",
+        "reconcile",
+        "installation-status",
+        "installation-observe",
+      ],
+    };
+  }
   if (!journal.prepared) {
     return {
       state: journal.pending === "prepare" ? "prepare_uncertain" : "empty",
       recoveryMode: "normal",
-      allowedRecoveryActions: journal.pending === "prepare" ? ["resume-prepare", "prepare"] : ["prepare"],
+      allowedRecoveryActions:
+        journal.pending === "prepare"
+          ? ["resume-prepare", "prepare"]
+          : ["prepare"],
     };
   }
   if (!journal.controllerSignature) {
@@ -97,15 +133,13 @@ export function deriveWeb2RecoveryState(
       allowedRecoveryActions: ["authorize"],
     };
   }
-  if (
-    approvalRenewable(journal) &&
-    journal.prepared.expiresAt <= nowSeconds &&
-    !journal.installPlan
-  ) {
+  if (approvalRenewable(journal) && journal.prepared.expiresAt <= nowSeconds) {
     return {
       state: "approval_expired",
       recoveryMode: "renew_approval",
-      allowedRecoveryActions: ["installation-prepare", "authorize"],
+      allowedRecoveryActions: journal.installPlan
+        ? ["redeem", "reconcile", "registration-status"]
+        : ["installation-prepare", "reconcile", "registration-status"],
     };
   }
   if (journal.pending === "installation-prepare" && !journal.installPlan) {
@@ -131,10 +165,6 @@ export function deriveWeb2RecoveryState(
   };
 }
 
-/**
- * Enforces the fail-closed recovery fences on the durable journal before any
- * external side effect can execute.
- */
 export function assertWeb2RegistrationActionAllowed(
   journal: Readonly<Journal>,
   action: string,
@@ -159,14 +189,6 @@ export function assertWeb2InstallActionAllowed(
   );
 }
 
-export function assertWeb2RecoveryActionAllowed(
-  journal: Readonly<Journal>,
-  action: string,
-): void {
-  assertWeb2RegistrationActionAllowed(journal, action);
-  assertWeb2InstallActionAllowed(journal, action);
-}
-
 export function resolveInstallObservationTransition(input: {
   action: "install" | "installation-status" | "installation-observe";
   pending: string | null;
@@ -177,7 +199,7 @@ export function resolveInstallObservationTransition(input: {
   observeOnly: boolean;
   uncertainInstall: boolean;
   nextPending: string | null;
-  nextPhase: Phase;
+  nextPhase: Phase | null;
   eligibleForInlineRedeem: boolean;
 } {
   if (input.action === "installation-observe") {
@@ -194,16 +216,21 @@ export function resolveInstallObservationTransition(input: {
       observeOnly: true,
       uncertainInstall: false,
       nextPending: input.pending,
-      nextPhase: input.pending ? "unknown" : input.observationState === "running" ? "running" : "pending",
+      nextPhase: input.pending ? "unknown" : null,
       eligibleForInlineRedeem: false,
     };
   }
   const uncertainInstall =
     input.pending === "install" && input.observationState !== "running";
+  const nextPending = uncertainInstall
+    ? "install"
+    : input.ambiguousBefore && !input.hasRegistration
+      ? input.pending
+      : null;
   return {
     observeOnly: false,
     uncertainInstall,
-    nextPending: uncertainInstall ? "install" : input.pending,
+    nextPending,
     nextPhase: uncertainInstall
       ? "unknown"
       : input.observationState === "running"

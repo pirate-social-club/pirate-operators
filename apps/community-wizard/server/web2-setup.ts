@@ -18,6 +18,7 @@ import {
 import {
   assertWeb2InstallActionAllowed,
   assertWeb2RegistrationActionAllowed,
+  canRedisplaySavedInstallPlan,
   isRenewableApprovalFailure,
   resolveInstallObservationTransition,
   resolveRegistrationStatusTransition,
@@ -652,15 +653,11 @@ export async function createWeb2Setup(
     // allow read-only re-display of an already-saved install plan, and then
     // fence any other action while an install apply remains unconfirmed.
     assertWeb2RegistrationActionAllowed(journal, action);
-    if (
-      action === "installation-prepare" &&
-      journal.installPlan &&
-      journal.pending !== "installation-prepare"
-    ) {
+    if (canRedisplaySavedInstallPlan(journal, action)) {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
       await requireVerifiedSpeech();
-      checkInstallationPlan(journal.installPlan, journal.installDraft);
+      checkInstallationPlan(journal.installPlan!, journal.installDraft);
       return snapshot();
     }
     assertWeb2InstallActionAllowed(journal, action);
@@ -1216,11 +1213,9 @@ export async function createWeb2Setup(
           uncertainInstall = transition.uncertainInstall;
           if (transition.observeOnly) {
             journal.pending = transition.nextPending;
-            if (transition.nextPending === null || transition.nextPhase === "unknown") {
-              journal.phase = transition.nextPhase;
-            }
+            if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
           } else {
-            journal.phase = transition.nextPhase;
+            if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
             if (
               transition.eligibleForInlineRedeem &&
               (action === "install" || (await hasVerifiedSpeech()))
