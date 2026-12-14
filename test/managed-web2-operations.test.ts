@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { Miniflare, Response as MiniflareResponse } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -36,9 +38,17 @@ import {
 import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
 
-const WORKSPACE_EVIDENCE_DIR =
-  process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ??
-  ".local/managed-web2-operations-tests";
+const execFileAsync = promisify(execFile);
+
+async function runCli(args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, ["harness/managed-web2-cli.ts", ...args]);
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const err = error as { code?: number; stdout?: string; stderr?: string };
+    return { code: typeof err.code === "number" ? err.code : 1, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
+  }
+}
 
 function validPlanFor(prefix: string): ManagedWeb2PlanSummary {
   return {
@@ -163,11 +173,42 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
         err instanceof CommunityError && err.code === "managed_web2_package_changed",
     );
 
-    // 2. Plan validation rejects incomplete plans, destructive actions, and missing/true R2 publicAccess.
+    // 2. Plan validation rejects incomplete plans, destructive/unknown actions, wrong stack, and missing/true R2 publicAccess.
     const plan = validPlanFor(prefix);
     const validatedPlan = validateManagedWeb2Plan(loaded, plan);
     assert.equal(validatedPlan.resourceCount, 9);
     assert.equal(validatedPlan.mediaPublicAccessFalse, true);
+
+    assert.throws(
+      () => validateManagedWeb2Plan(loaded, { ...plan, stack: "wrong-stack" }),
+      (err: unknown) => err instanceof CommunityError && err.code === "managed_web2_plan_stack_mismatch",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.map((r) => (r.id === "App" ? { ...r, action: "delete" } : r)),
+        }),
+      (err: unknown) => err instanceof CommunityError && err.code === "managed_web2_plan_destructive",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: plan.resources.map((r) =>
+            r.id === "App" ? ({ ...r, action: "destroy" } as unknown as (typeof plan.resources)[number]) : r,
+          ),
+        }),
+      (err: unknown) => err instanceof CommunityError && err.code === "managed_web2_plan_destructive",
+    );
+    assert.throws(
+      () =>
+        validateManagedWeb2Plan(loaded, {
+          ...plan,
+          resources: [...plan.resources, plan.resources[0]!],
+        }),
+      (err: unknown) => err instanceof CommunityError && err.code === "managed_web2_plan_incomplete",
+    );
 
     assert.throws(
       () =>
@@ -295,7 +336,8 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
         err.code === "managed_web2_deployment_readback_mismatch",
     );
 
-    // Readback-only recovery succeeds with exact readback and emits DeploymentVerifiedReceipt.
+    // Readback-only recovery succeeds with exact readback and emits DeploymentVerifiedReceipt,
+    // and repeating recovery preserves recoveredFromInterruptedDeploy: true.
     const recovered = await recoverManagedWeb2Deployment({
       packageDir,
       expectedProfileHash: pkg.profileHash,
@@ -306,6 +348,115 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     assert.equal(recovered.profileHash, pkg.profileHash);
     assert.equal(recovered.recoveredFromInterruptedDeploy, true);
     assert.equal(deployCalls, 1);
+    const recoveredAgain = await recoverManagedWeb2Deployment({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      stateDir,
+      readbackDeployment: async () => readback,
+    });
+    assert.equal(recoveredAgain.recoveredFromInterruptedDeploy, true);
+
+    // Dispatch failure itself must also record liveDeployExecuted: true and sanitized errorCode.
+    const failDispatchDir = join(workDir, "state-fail-dispatch");
+    const dispatchFailed = await executeManagedWeb2Deploy({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      plan,
+      stateDir: failDispatchDir,
+      dispatchDeploy: async () => {
+        throw new Error("secret_token_should_not_persist_in_intent");
+      },
+      readbackDeployment: async () => readback,
+    });
+    assert.equal(dispatchFailed.ok, false);
+    assert.equal(dispatchFailed.liveDeployExecuted, true);
+    assert.equal(dispatchFailed.phase, "dispatching");
+    assert.equal(dispatchFailed.errorCode, "managed_web2_external_error");
+    const savedFailIntent = await readFile(join(failDispatchDir, "deploy-intent.json"), "utf8");
+    assert.equal(savedFailIntent.includes("secret_token"), false);
+
+    // Clean first-try deploy succeeds in a fresh stateDir.
+    const cleanStateDir = join(workDir, "state-clean");
+    const cleanDeploy = await executeManagedWeb2Deploy({
+      packageDir,
+      expectedProfileHash: pkg.profileHash,
+      plan,
+      stateDir: cleanStateDir,
+      dispatchDeploy: async () => {},
+      readbackDeployment: async () => readback,
+    });
+    assert.equal(cleanDeploy.ok, true);
+    assert.equal(cleanDeploy.receipt?.recoveredFromInterruptedDeploy, false);
+
+    // CLI subprocess tests: verify-package, validate-plan, recover-readback, and negative guards.
+    const cliVerify = await runCli(["verify-package", "--package-dir", packageDir, "--profile-hash", pkg.profileHash]);
+    assert.equal(cliVerify.code, 0, cliVerify.stderr);
+    assert.equal(JSON.parse(cliVerify.stdout).profileHash, pkg.profileHash);
+
+    const planFile = join(workDir, "plan.json");
+    const readbackFile = join(workDir, "readback.json");
+    await writeFile(planFile, JSON.stringify(plan), { mode: 0o600 });
+    await writeFile(readbackFile, JSON.stringify(readback), { mode: 0o600 });
+    const cliPlan = await runCli([
+      "validate-plan",
+      "--package-dir",
+      packageDir,
+      "--profile-hash",
+      pkg.profileHash,
+      "--plan-file",
+      planFile,
+    ]);
+    assert.equal(cliPlan.code, 0, cliPlan.stderr);
+    assert.equal(JSON.parse(cliPlan.stdout).resourceCount, 9);
+
+    const cliRecover = await runCli([
+      "recover-readback",
+      "--package-dir",
+      packageDir,
+      "--profile-hash",
+      pkg.profileHash,
+      "--state-dir",
+      failDispatchDir,
+      "--readback-file",
+      readbackFile,
+    ]);
+    assert.equal(cliRecover.code, 0, cliRecover.stderr);
+    assert.equal(JSON.parse(cliRecover.stdout).receipt.recoveredFromInterruptedDeploy, true);
+
+    const badCustody = await runCli([
+      "verify-scoped-health",
+      "--package-dir",
+      packageDir,
+      "--profile-hash",
+      pkg.profileHash,
+      "--community-id",
+      fixture.registration.scope.communityId,
+      "--grant-sha256",
+      fixture.registration.grant.sha256,
+      "--pin-custody",
+      "managd",
+    ]);
+    assert.equal(badCustody.code, 1);
+    assert.equal(JSON.parse(badCustody.stderr).error, "invalid_pin_custody");
+
+    const extraPositional = await runCli(["verify-package", "extra-arg", "--package-dir", packageDir]);
+    assert.equal(extraPositional.code, 1);
+    assert.equal(JSON.parse(extraPositional.stderr).error, "managed_web2_cli_command_required");
+
+    const badJsonFile = join(workDir, "bad.json");
+    await writeFile(badJsonFile, "NOT_JSON_SENSITIVE_MARKER", { mode: 0o600 });
+    const badJsonCli = await runCli([
+      "validate-plan",
+      "--package-dir",
+      packageDir,
+      "--profile-hash",
+      pkg.profileHash,
+      "--plan-file",
+      badJsonFile,
+    ]);
+    assert.equal(badJsonCli.code, 1);
+    assert.equal(badJsonCli.stderr.includes("SENSITIVE_MARKER"), false);
+    assert.equal(JSON.parse(badJsonCli.stderr).error, "managed_web2_cli_invalid_json");
 
     // 4. Mount the actual packaged Worker bundles in Miniflare with fresh migrated D1 databases.
     const pubScript = await readFile(join(packageDir, "worker/worker.mjs"), "utf8");
@@ -443,6 +594,22 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
         err.code === "managed_web2_publishing_not_provisioned",
     );
 
+    // Provisioning MUST refuse when soleWriterVerified is false.
+    await assert.rejects(
+      () =>
+        provisionManagedWeb2Journals({
+          packageDir,
+          expectedProfileHash: pkg.profileHash,
+          stateDir,
+          publishingDb: pubDb,
+          recognitionDb: recDb,
+          soleWriterVerified: false,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_recognition_sole_writer_unverified",
+    );
+
     // Provision BOTH D1 journals directly from the authenticated package artifact.
     const initialized = await provisionManagedWeb2Journals({
       packageDir,
@@ -479,7 +646,27 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     assert.equal(stage2.publishingUnscopedStatus, 403);
     assert.equal(stage2.publishingUnscopedError, "managed_scoped_health_required");
     assert.equal(stage2.recognitionProbeStatus, 404);
+    assert.equal(stage2.recognitionProbeError, "not_found");
     assert.equal(stage2.journalsVerified, true);
+
+    // Generic HTML/empty 404 from recognition origin MUST fail Stage 2 (cannot spoof provisioned Worker).
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2ProvisionedReadiness({
+          loaded,
+          publishingDb: pubDb,
+          recognitionDb: recDb,
+          transport: async (req) => {
+            if (new URL(req.url).origin === recognition.body.profile.origin) {
+              return new Response("<html>404 Not Found</html>", { status: 404 });
+            }
+            return dispatch(req);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_recognition_unhealthy",
+    );
 
     // Misconfigured recognition Worker (returns 503 recognition_configuration_unavailable) MUST fail Stage 2.
     brokenRecognitionRuntime = new Miniflare({
@@ -584,31 +771,46 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     assert.equal(stage3.serviceProfileHash, serviceProfileHash);
     assert.equal(stage3.selectionDigest, fixture.selection.selectionDigest);
     assert.equal(stage3.admissionReference, fixture.registration.admissionReference);
+    assert.equal(stage3.releaseConfigured, false);
 
-    // Persist verifiable integration test artifact.
-    await writeFile(
-      join(workDir, "managed-web2-operations-evidence.json"),
-      JSON.stringify(
-        {
-          schema: "pirate.managed-web2-operations-evidence/1",
-          packageProfileHash: pkg.profileHash,
-          deployCalls,
-          recovered,
-          initialized,
-          stage2,
-          stage3,
-          evidenceRoot: WORKSPACE_EVIDENCE_DIR,
-        },
-        null,
-        2,
-      ) + "\n",
-      { mode: 0o600 },
+    // Stage 3 fails closed for managed pinCustody without FILEBASE_IPFS_TOKEN and for mismatched profile hash.
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2PublishingReady({
+          loaded,
+          expectedServiceProfileHash: serviceProfileHash,
+          communityId: fixture.registration.scope.communityId,
+          grantSha256: fixture.registration.grant.sha256,
+          pinCustody: "managed",
+          transport: dispatch,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_scoped_health_failed",
     );
-    const saved = JSON.parse(
-      await readFile(join(workDir, "managed-web2-operations-evidence.json"), "utf8"),
-    ) as { packageProfileHash: string; deployCalls: number };
-    assert.equal(saved.packageProfileHash, pkg.profileHash);
-    assert.equal(saved.deployCalls, 1);
+    await assert.rejects(
+      () =>
+        verifyManagedWeb2PublishingReady({
+          loaded,
+          expectedServiceProfileHash: hashText("wrong-service-profile"),
+          communityId: fixture.registration.scope.communityId,
+          grantSha256: fixture.registration.grant.sha256,
+          pinCustody: "community",
+          transport: dispatch,
+        }),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_scoped_health_mismatch",
+    );
+
+    // Tampering with on-disk worker bundle MUST fail loadManagedWeb2Package.
+    await writeFile(join(packageDir, "worker/worker.mjs"), "// tampered\n", { mode: 0o600 });
+    await assert.rejects(
+      () => loadManagedWeb2Package(packageDir, pkg.profileHash),
+      (err: unknown) =>
+        err instanceof CommunityError &&
+        err.code === "managed_web2_bundle_digest_mismatch",
+    );
   } finally {
     await brokenRecognitionRuntime?.dispose();
     await runtime?.dispose();

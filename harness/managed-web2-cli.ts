@@ -1,9 +1,11 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { bytes32, insist } from "../packages/community/common.ts";
+import type { Hex } from "viem";
+import { insist, object } from "../packages/community/common.ts";
 import {
   loadManagedWeb2Package,
   recoverManagedWeb2Deployment,
+  sanitizeErrorCode,
   validateManagedWeb2Plan,
   verifyManagedWeb2PublishingReady,
   type ManagedWeb2DeploymentReadback,
@@ -11,108 +13,138 @@ import {
 } from "./managed-web2-operations.ts";
 
 /**
- * Offline/readback product CLI for managed Web2 publishing & recognition services.
- * Supports verifying packages, validating Alchemy plans, readback-only deploy
- * recovery, and post-attachment scoped health checks without deploying or mutating
- * cloud resources directly.
+ * Operator CLI for offline package verification, Alchemy plan validation,
+ * readback-only deploy recovery, and live Stage 3 scoped publishing health.
+ * Remote Cloudflare D1 HTTP provisioning adapters remain a separate tracked
+ * follow-up; combined D1 provisioning and Stage 2 readiness are exported from
+ * `harness/managed-web2-operations.ts` for D1-bound execution.
  */
+const MAX_CLI_JSON_BYTES = 1024 * 1024;
+
+function requireHex(value: string | undefined, name: string): Hex {
+  insist(
+    typeof value === "string" && /^0x[0-9a-f]{64}$/.test(value),
+    `invalid_${name}`,
+    400,
+  );
+  return value as Hex;
+}
+
+function requireString(value: string | undefined, name: string): string {
+  insist(typeof value === "string" && value.length > 0, `missing_${name}`, 400);
+  return value;
+}
+
+function parsePinCustody(value: string | undefined): "community" | "managed" {
+  const selected = value ?? "community";
+  insist(
+    selected === "community" || selected === "managed",
+    "invalid_pin_custody",
+    400,
+  );
+  return selected;
+}
+
+async function readBoundedJsonObject(filePath: string): Promise<Record<string, unknown>> {
+  const st = await lstat(filePath);
+  insist(
+    st.isFile() && !st.isSymbolicLink() && st.size <= MAX_CLI_JSON_BYTES,
+    "managed_web2_cli_file_invalid",
+    400,
+  );
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(filePath, "utf8"));
+  } catch {
+    insist(false, "managed_web2_cli_invalid_json", 400);
+  }
+  return object(raw);
+}
+
 async function main() {
-  process.umask(0o077);
   const { positionals, values } = parseArgs({
     allowPositionals: true,
     options: {
       "package-dir": { type: "string" },
       "profile-hash": { type: "string" },
-      "state-dir": { type: "string" },
       "plan-file": { type: "string" },
       "readback-file": { type: "string" },
-      "service-profile-hash": { type: "string" },
+      "state-dir": { type: "string" },
+      "publishing-origin": { type: "string" },
       "community-id": { type: "string" },
       "grant-sha256": { type: "string" },
-      "selection-digest": { type: "string" },
-      "admission-reference": { type: "string" },
       "pin-custody": { type: "string" },
     },
   });
-  const command = positionals[0];
-  insist(
-    command && ["verify-package", "validate-plan", "recover-readback", "verify-scoped-health"].includes(command),
-    "usage: managed-web2-cli <verify-package|validate-plan|recover-readback|verify-scoped-health>",
-  );
-  const packageDir = values["package-dir"];
-  insist(packageDir, "package_dir_required");
-  const expectedProfileHash = values["profile-hash"]
-    ? bytes32(values["profile-hash"])
-    : undefined;
-  const loaded = await loadManagedWeb2Package(packageDir, expectedProfileHash);
+  insist(positionals.length === 1, "managed_web2_cli_command_required", 400);
+  const command = positionals[0]!;
 
   if (command === "verify-package") {
-    console.log(
-      JSON.stringify(
-        {
-          prefix: loaded.profile.prefix,
-          profileHash: loaded.profileHash,
-          publishingOrigin: loaded.publishing.origin,
-          recognitionOrigin: loaded.recognition.profile.origin,
-          registrations: loaded.publishing.registrations.length,
-        },
-        null,
-        2,
-      ),
+    const loaded = await loadManagedWeb2Package(
+      requireString(values["package-dir"], "package_dir"),
+      values["profile-hash"]
+        ? requireHex(values["profile-hash"], "profile_hash")
+        : undefined,
+    );
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        profileHash: loaded.profileHash,
+        prefix: loaded.profile.prefix,
+        publishingOrigin: loaded.publishing.origin,
+        recognitionNamespace: loaded.recognition.profile.namespace,
+      })}\n`,
     );
     return;
   }
 
   if (command === "validate-plan") {
-    insist(values["plan-file"], "plan_file_required");
-    const plan = JSON.parse(await readFile(values["plan-file"], "utf8")) as ManagedWeb2PlanSummary;
+    const loaded = await loadManagedWeb2Package(
+      requireString(values["package-dir"], "package_dir"),
+      requireHex(values["profile-hash"], "profile_hash"),
+    );
+    const plan = (await readBoundedJsonObject(
+      requireString(values["plan-file"], "plan_file"),
+    )) as unknown as ManagedWeb2PlanSummary;
     const validated = validateManagedWeb2Plan(loaded, plan);
-    console.log(JSON.stringify(validated, null, 2));
+    process.stdout.write(`${JSON.stringify({ ok: true, ...validated })}\n`);
     return;
   }
 
   if (command === "recover-readback") {
-    insist(values["state-dir"] && values["readback-file"] && expectedProfileHash, "recover_inputs_required");
-    const readback = JSON.parse(
-      await readFile(values["readback-file"], "utf8"),
-    ) as ManagedWeb2DeploymentReadback;
+    const readback = (await readBoundedJsonObject(
+      requireString(values["readback-file"], "readback_file"),
+    )) as unknown as ManagedWeb2DeploymentReadback;
     const receipt = await recoverManagedWeb2Deployment({
-      packageDir,
-      expectedProfileHash,
-      stateDir: values["state-dir"],
+      packageDir: requireString(values["package-dir"], "package_dir"),
+      expectedProfileHash: requireHex(values["profile-hash"], "profile_hash"),
+      stateDir: requireString(values["state-dir"], "state_dir"),
       readbackDeployment: async () => readback,
     });
-    console.log(JSON.stringify(receipt, null, 2));
+    process.stdout.write(`${JSON.stringify({ ok: true, receipt })}\n`);
     return;
   }
 
-  insist(
-    values["state-dir"] &&
-      values["service-profile-hash"] &&
-      values["community-id"] &&
-      values["grant-sha256"] &&
-      values["selection-digest"] &&
-      values["admission-reference"],
-    "scoped_health_inputs_required",
-  );
-  const pinCustody = values["pin-custody"] === "managed" ? "managed" : "community";
-  const receipt = await verifyManagedWeb2PublishingReady({
-    loaded,
-    stateDir: values["state-dir"],
-    expectedServiceProfileHash: bytes32(values["service-profile-hash"]),
-    communityId: bytes32(values["community-id"]),
-    grantSha256: bytes32(values["grant-sha256"]),
-    expectedSelectionDigest: bytes32(values["selection-digest"]),
-    expectedAdmissionReference: values["admission-reference"],
-    pinCustody,
-  });
-  console.log(JSON.stringify(receipt, null, 2));
+  if (command === "verify-scoped-health") {
+    const loaded = await loadManagedWeb2Package(
+      requireString(values["package-dir"], "package_dir"),
+      requireHex(values["profile-hash"], "profile_hash"),
+    );
+    const receipt = await verifyManagedWeb2PublishingReady({
+      loaded,
+      communityId: requireHex(values["community-id"], "community_id"),
+      grantSha256: requireHex(values["grant-sha256"], "grant_sha256"),
+      pinCustody: parsePinCustody(values["pin-custody"]),
+      stateDir: values["state-dir"],
+    });
+    process.stdout.write(`${JSON.stringify({ ok: true, receipt })}\n`);
+    return;
+  }
+
+  insist(false, "managed_web2_cli_command_unknown", 400);
 }
 
-if (import.meta.main) {
-  main().catch((error) => {
-    const code = error instanceof Error && "code" in error ? String(error.code) : String(error);
-    console.error(JSON.stringify({ ok: false, error: code }));
-    process.exitCode = 1;
-  });
-}
+main().catch((error) => {
+  process.stderr.write(`${JSON.stringify({ ok: false, error: sanitizeErrorCode(error) })}\n`);
+  process.exitCode = 1;
+});
