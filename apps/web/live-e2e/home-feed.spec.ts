@@ -45,6 +45,8 @@ interface Home {
   /** The feed, a page at a time. */
   pages?: (typeof VIDEOS)[];
   signedIn?: boolean;
+  sessionWallet?: string;
+  controller?: string;
   capabilities?: Record<string, unknown>;
   /** Answer this path only once its promise is kept. */
   hold?: { path: string; until: Promise<void> };
@@ -52,11 +54,24 @@ interface Home {
   down?: Set<string>;
   /** Never answer these paths. */
   silent?: Set<string>;
+  /** Optional handler for POST /api/media/:id/revoke. */
+  revoke?: (
+    id: string,
+    req: http.IncomingMessage,
+  ) => { status: number; body?: unknown } | undefined;
 }
 
 async function home(options: Home = {}) {
   const clip = await readFile(CLIP);
   const requests: string[] = [];
+  const revokes: {
+    id: string;
+    csrf: string | undefined;
+    origin: string | undefined;
+  }[] = [];
+  const pages = options.pages
+    ? options.pages.map((page) => [...page])
+    : [VIDEOS.slice(0, 3), VIDEOS.slice(3)];
   let origin = "";
   const json = (res: http.ServerResponse, body: unknown, status = 200) => {
     res.writeHead(status, {
@@ -87,9 +102,12 @@ async function home(options: Home = {}) {
       });
     if (path === "/.well-known/pirate-community.json")
       return json(res, {
+        schema: "pirate.community-config/4",
         chainId: 6343,
         communityId: COMMUNITY,
         postsContract: POSTS,
+        app: { origin },
+        ...(options.controller ? { controller: options.controller } : {}),
       });
     if (path === "/api/public/community")
       return json(res, {
@@ -125,7 +143,7 @@ async function home(options: Home = {}) {
         ? json(res, {
             authenticated: true,
             authorId: `0x${"d".repeat(64)}`,
-            mossAddress: `0x${"1".repeat(40)}`,
+            mossAddress: options.sessionWallet ?? `0x${"1".repeat(40)}`,
             csrf: "fixture",
             creator: null,
             pendingConnection: null,
@@ -134,13 +152,39 @@ async function home(options: Home = {}) {
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
-      const pages = options.pages ?? [VIDEOS.slice(0, 3), VIDEOS.slice(3)];
       const at = Number(url.searchParams.get("cursor"));
       return json(res, {
         version: MEDIA_VERSION,
-        items: pages[at],
+        items: pages[at] ?? [],
         cursor: at + 1 < pages.length ? String(at + 1) : null,
       });
+    }
+    const revokeMatch = /^\/api\/media\/([0-9a-f-]{36})\/revoke$/.exec(path);
+    if (revokeMatch && req.method === "POST") {
+      const id = revokeMatch[1]!;
+      revokes.push({
+        id,
+        csrf:
+          typeof req.headers["x-csrf-token"] === "string"
+            ? req.headers["x-csrf-token"]
+            : undefined,
+        origin:
+          typeof req.headers.origin === "string"
+            ? req.headers.origin
+            : undefined,
+      });
+      const custom = options.revoke?.(id, req);
+      if (custom) {
+        if (custom.status === 204) {
+          res.writeHead(204, { "cache-control": "no-store" });
+          return res.end();
+        }
+        return json(res, custom.body ?? { error: "media_review_forbidden" }, custom.status);
+      }
+      for (let i = 0; i < pages.length; i++)
+        pages[i] = pages[i]!.filter((video) => video.id !== id);
+      res.writeHead(204, { "cache-control": "no-store" });
+      return res.end();
     }
     if (/^\/api\/media\/[0-9a-f-]{36}\/playback$/.test(path)) {
       res.writeHead(200, {
@@ -166,6 +210,7 @@ async function home(options: Home = {}) {
   return {
     origin,
     requests,
+    revokes,
     async [Symbol.asyncDispose]() {
       server.closeAllConnections();
       await new Promise((closed) => server.close(closed));
@@ -637,6 +682,143 @@ for (const [screen, viewport] of Object.entries(screens)) {
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();
       await plays(page, 1).toBe(true);
+    });
+
+    test("non-controller member never sees a video revoke action on Home or Community", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        sessionWallet: `0x${"1".repeat(40)}`,
+        controller: `0x${"9".repeat(40)}`,
+        capabilities: { publicVideo: true },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      await expect(page.locator('[data-media-more-row="mute"]').filter({ visible: true })).toBeVisible();
+      await expect(page.locator('[data-media-more-row="revoke"]')).toHaveCount(0);
+      await page.keyboard.press("Escape");
+
+      await page.goto(`${site.origin}/#/community`);
+      await expect(page.locator('[data-public-video-feed="ready"]')).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Remove video" }),
+      ).toHaveCount(0);
+      expect(site.revokes).toEqual([]);
+    });
+
+    test("controller confirms video revoke in Home feed and sees refreshed feed", async ({
+      page,
+    }) => {
+      const controllerWallet = `0x${"a".repeat(40)}`;
+      await using site = await home({
+        signedIn: true,
+        sessionWallet: controllerWallet,
+        controller: controllerWallet,
+        pages: [[VIDEOS[0]!, VIDEOS[1]!]],
+        capabilities: { publicVideo: true },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+
+      // Open More options -> Remove video -> Cancel (no POST).
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      const removeRow = page
+        .locator('[data-media-more-row="revoke"]')
+        .filter({ visible: true });
+      await expect(removeRow).toBeVisible();
+      await removeRow.click();
+
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText(VIDEOS[0]!.title);
+      await expect(dialog).toContainText(/disappear|no longer/i);
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(dialog).toBeHidden();
+      expect(site.revokes).toEqual([]);
+
+      // Reopen -> Confirm removal -> POST /api/media/:id/revoke -> refreshed feed without video 1.
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      await page
+        .locator('[data-media-more-row="revoke"]')
+        .filter({ visible: true })
+        .click();
+      await expect(dialog).toBeVisible();
+      await dialog
+        .getByRole("button", { name: "Confirm removal", exact: true })
+        .click();
+      await expect(dialog).toBeHidden();
+      await expect(post(page, 1)).toHaveCount(0);
+      await expect(post(page, 2)).toBeVisible();
+      expect(site.revokes).toEqual([
+        { id: VIDEOS[0]!.id, csrf: "fixture", origin: site.origin },
+      ]);
+    });
+
+    test("controller sees safe error on 403 ownership refusal and succeeds on revoking another member's video in Community", async ({
+      page,
+    }) => {
+      const controllerWallet = `0x${"a".repeat(40)}`;
+      await using site = await home({
+        signedIn: true,
+        sessionWallet: controllerWallet,
+        controller: controllerWallet,
+        pages: [[VIDEOS[0]!, VIDEOS[1]!]],
+        capabilities: { publicVideo: true },
+        revoke: (id) =>
+          id === VIDEOS[0]!.id
+            ? { status: 403, body: { error: "media_review_forbidden" } }
+            : undefined,
+      });
+      await page.goto(`${site.origin}/#/community`);
+      const section = page.locator('[data-public-video-feed="ready"]');
+      await expect(section).toBeVisible();
+
+      // Own-video refusal (403) shows safe error without raw code and keeps video visible.
+      await section
+        .locator(`[data-media-post="${VIDEOS[0]!.id}"]`)
+        .getByRole("button", { name: "Remove video", exact: true })
+        .click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+      await dialog
+        .getByRole("button", { name: "Confirm removal", exact: true })
+        .click();
+      const alert = dialog.getByRole("alert");
+      await expect(alert).toBeVisible();
+      await expect(alert).toContainText(/another member/i);
+      await expect(alert).not.toContainText("media_review_forbidden");
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(
+        section.locator(`[data-media-post="${VIDEOS[0]!.id}"]`),
+      ).toBeVisible();
+
+      // Another member's video succeeds with 204 and disappears after refresh.
+      await section
+        .locator(`[data-media-post="${VIDEOS[1]!.id}"]`)
+        .getByRole("button", { name: "Remove video", exact: true })
+        .click();
+      await expect(dialog).toBeVisible();
+      await dialog
+        .getByRole("button", { name: "Confirm removal", exact: true })
+        .click();
+      await expect(dialog).toBeHidden();
+      await expect(
+        section.locator(`[data-media-post="${VIDEOS[1]!.id}"]`),
+      ).toHaveCount(0);
+      await expect(
+        section.locator(`[data-media-post="${VIDEOS[0]!.id}"]`),
+      ).toBeVisible();
     });
   });
 }

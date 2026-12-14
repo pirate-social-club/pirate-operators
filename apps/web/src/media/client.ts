@@ -24,6 +24,7 @@ export interface MediaClient {
   status(id: string): Promise<MediaStatus>;
   retry(id: string): Promise<MediaStatus>;
   withdraw(id: string, signal?: AbortSignal): Promise<MediaStatus>;
+  revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
 export class MediaHttpError extends Error {
@@ -81,6 +82,7 @@ export function mediaClient(
   transport: typeof fetch = fetch,
 ): MediaClient & {
   videos(accountId: string, cursor?: string, signal?: AbortSignal): Promise<OwnerVideoPage>;
+  revoke(id: string, signal?: AbortSignal): Promise<void>;
 } {
   async function call<T>(
     path: string,
@@ -142,7 +144,7 @@ export function mediaClient(
     feed: (cursor) =>
       call(
         `/api/media/feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        {},
+        { cache: "no-store" },
         // The feed is the public signed-out readback. Never spend or depend on
         // the author's session to decide whether media is publicly posted.
         "omit",
@@ -162,5 +164,43 @@ export function mediaClient(
     status: (id) => call(`/api/media/${id}`),
     retry: (id) => call(`/api/media/${id}/retry`, { method: "POST" }),
     withdraw: (id, signal) => call(`/api/media/${id}`, { method: "DELETE", signal }),
+    revoke: async (id, signal) => {
+      if (!/^[a-f0-9-]{36}$/.test(id))
+        throw new MediaHttpError(400, "media_not_found");
+      const response = await transport(`/api/media/${id}/revoke`, {
+        method: "POST",
+        headers: { "x-csrf-token": csrf() },
+        credentials: "same-origin",
+        redirect: "error",
+        signal,
+      });
+      if (response.status === 204) return;
+      const authenticationStatus =
+        response.status === 401 || response.status === 403;
+      if (!response.ok) {
+        if (
+          authenticationStatus &&
+          !response.headers
+            .get("content-type")
+            ?.toLowerCase()
+            .includes("application/json")
+        )
+          throw new MediaHttpError(
+            response.status,
+            "media_authentication_required",
+          );
+        let code = authenticationStatus
+          ? "media_authentication_required"
+          : "media_service_unavailable";
+        try {
+          const body = (await response.json()) as { error?: unknown } | null;
+          if (typeof body?.error === "string") code = body.error;
+        } catch {
+          /* Keep safe fallback code when error body is empty or non-JSON. */
+        }
+        throw new MediaHttpError(response.status, code);
+      }
+      throw new MediaHttpError(response.status, "media_revoke_unconfirmed");
+    },
   };
 }
