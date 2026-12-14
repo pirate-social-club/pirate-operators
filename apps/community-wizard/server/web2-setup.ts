@@ -16,6 +16,12 @@ import {
   type EnrollmentStep,
 } from "./web2-enrollment.ts";
 import {
+  assertWeb2RecoveryActionAllowed,
+  isRenewableApprovalFailure,
+  resolveInstallObservationTransition,
+  resolveRegistrationStatusTransition,
+} from "./web2-recovery-machine.ts";
+import {
   createWeb2PublishingSetup,
   prepareWeb2WizardRegistration,
   type Web2PublishingInputs,
@@ -482,17 +488,13 @@ export async function createWeb2Setup(
    * registration that got through before the deadline, or renew the approval.
    * False leaves the refusal as it was. */
   async function recoverApproval(error: unknown, action: string): Promise<boolean> {
-    if (!(error instanceof CommunityError) || !approvalRenewable(journal)) return false;
-    const replaced = error.code === "hosted_authorization_refused";
-    const expired =
-      error.code === "enrollment_inactive" ||
-      (error.code === "install_enrollment_authorization_expired" &&
-        action === "installation-prepare") ||
-      // A registrar that cannot renew does not say why it refused, so ask it.
-      (error.code === "hosted_request_refused" &&
-        journal.pending === "redeem" &&
-        journal.prepared!.expiresAt <= clock());
-    if (!replaced && !expired) return false;
+    const { renewable, expired } = isRenewableApprovalFailure(
+      error,
+      journal,
+      action,
+      clock(),
+    );
+    if (!renewable) return false;
     const sentBefore = registrationOf(journal)?.state === "dispatched";
     if (expired && journal.controllerSignature) {
       const status = await client
@@ -645,28 +647,22 @@ export async function createWeb2Setup(
       }
       return snapshot();
     }
-    // An ambiguous first registration admits only status reads over the
-    // existing running installation and the explicit redeem (Try again).
-    insist(
-      !registrationAmbiguous() ||
-        ["registration-status", "reconcile", "installation-status", "installation-observe", "redeem"].includes(action),
-      "web2_registration_retry_required",
-      409,
-    );
-    if (action === "installation-prepare" && journal.installPlan && journal.pending !== "installation-prepare") {
+    // Enforce fail-closed recovery fences for ambiguous registration and
+    // unconfirmed installation before dispatching any external action.
+    if (
+      action === "installation-prepare" &&
+      !registrationAmbiguous() &&
+      journal.installPlan &&
+      journal.pending !== "installation-prepare" &&
+      journal.pending !== "install"
+    ) {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
       await requireVerifiedSpeech();
       checkInstallationPlan(journal.installPlan, journal.installDraft);
       return snapshot();
     }
-    // Only the selected host can settle an unknown installation effect.
-    insist(
-      journal.pending !== "install" ||
-        action === "install" ||
-        action === "installation-status" ||
-        action === "installation-observe",
-      "web2_installation_status_required", 409);
+    assertWeb2RecoveryActionAllowed(journal, action);
     let renewalReply: RenewalConsentView | Web2ActionView["renewalRetry"];
     let uncertainInstall = false;
     let observeOnly = false;
@@ -886,14 +882,16 @@ export async function createWeb2Setup(
         exact(body, []);
         insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
         journal.enrollment = await client.status(journal.prepared, journal.controllerSignature);
-        keepPending = ambiguousBefore && !hasRegistration();
-        if (!keepPending)
-          journal.phase =
-            journal.observation?.state === "running"
-              ? "running"
-              : journal.enrollment.operations.some((o) => o.kind === "registration" && o.state === "consumed")
-                ? "registered"
-                : "pending";
+        const transition = resolveRegistrationStatusTransition({
+          ambiguousBefore,
+          hasRegistration: hasRegistration(),
+          hasConsumedRegistration: journal.enrollment.operations.some(
+            (o) => o.kind === "registration" && o.state === "consumed",
+          ),
+          observationState: journal.observation?.state,
+        });
+        keepPending = transition.keepPending;
+        if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
       } else if (
         action === "redeem" ||
         action === "topup" ||
@@ -1206,33 +1204,24 @@ export async function createWeb2Setup(
           if (action !== "install" && observation.state === "unavailable")
             insist(!canReselectInstallation(journal), "web2_installation_readback_unavailable", 503);
           journal.observation = observation;
-          if (action === "installation-observe") {
-            // Observation only: it records what the host reports and settles
-            // nothing but an install the host now shows running. It never
-            // applies, redeems, tops up or restarts, and it keeps every other
-            // pending marker, including an unknown prior apply that the host
-            // still shows as prepared.
-            observeOnly = true;
-            if (journal.pending === "install" && observation.state === "running") {
-              journal.pending = null;
-              journal.phase = "running";
-            } else if (journal.pending) journal.phase = "unknown";
+          const transition = resolveInstallObservationTransition({
+            action,
+            pending: journal.pending,
+            observationState: observation.state,
+            ambiguousBefore,
+            hasRegistration: hasRegistration(),
+          });
+          observeOnly = transition.observeOnly;
+          uncertainInstall = transition.uncertainInstall;
+          if (transition.observeOnly) {
+            journal.pending = transition.nextPending;
+            if (transition.nextPending === null || transition.nextPhase === "unknown") {
+              journal.phase = transition.nextPhase;
+            }
           } else {
-            // Any non-running host observation (prepared, starting, unavailable)
-            // leaves an unconfirmed install pending so reloading or another
-            // paired client cannot silently re-send apply without Try again.
-            // Once the host reports running, direct callers keep their
-            // established settlement and inline redeem behavior.
-            uncertainInstall =
-              journal.pending === "install" && observation.state !== "running";
-            journal.phase = uncertainInstall ? "unknown" :
-              observation.state === "running" ? "running" : "pending";
+            journal.phase = transition.nextPhase;
             if (
-              observation.state === "running" &&
-              !ambiguousBefore &&
-              !journal.enrollment?.operations.some(
-                (op) => op.kind === "registration",
-              ) &&
+              transition.eligibleForInlineRedeem &&
               (action === "install" || (await hasVerifiedSpeech()))
             ) {
               insist(
