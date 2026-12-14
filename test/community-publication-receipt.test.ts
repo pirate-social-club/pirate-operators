@@ -10,8 +10,114 @@ import {
   type PublicationWakeQueue,
 } from "../services/community-jobs.ts";
 import { journalFault } from "./recognition-journal-fault.ts";
-import { reservationFixture } from "./recognition-reservation-fixture.ts";
-import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
+import { reservationFixture, type ReservationFixture } from "./recognition-reservation-fixture.ts";
+import { rows, submit } from "./recognition-reservation-helpers.ts";
+
+interface ManagedResponseTrace {
+  path: string;
+  status: number;
+  error: string | null;
+  resultState: string | null;
+}
+
+interface ReadyRoundTrace {
+  round: number;
+  deliver: string;
+  phase: string;
+  errorCode: string | null;
+}
+
+async function sanitizedReadyDiagnostics(
+  f: ReservationFixture,
+  app: ReservationFixture["apps"][number],
+  jobId: string,
+  ready: Awaited<ReturnType<typeof loadJob>>,
+  rounds: ReadyRoundTrace[],
+  managedResponses: ManagedResponseTrace[],
+) {
+  const {
+    community: { db },
+    managed,
+  } = app.f;
+  let progress: Record<string, unknown> = {};
+  try {
+    progress = JSON.parse(ready.progress_json) as Record<string, unknown>;
+  } catch {
+    progress = { parseError: true };
+  }
+  const jobMeta = await db
+    .withSession("first-primary")
+    .prepare("SELECT error_code,attempts,due_at,lease_until FROM publication_jobs WHERE job_id=?")
+    .bind(jobId)
+    .first<{ error_code: string | null; attempts: number; due_at: number; lease_until: number }>();
+  const operations = (await rows(db, "external_operations"))
+    .filter((row) => row.job_id === jobId)
+    .map((row) => ({
+      step: row.step,
+      status: row.status,
+      errorCode: row.error_code ?? null,
+      hasPrepared: row.prepared_json !== null,
+      hasResult: row.result_json !== null,
+      hasProviderId: row.provider_id !== null,
+    }));
+  const fundedPins = (
+    await managed.db
+      .prepare(
+        "SELECT operation_id,state,provider_receipt_json IS NOT NULL AS has_receipt,result_json IS NOT NULL AS has_result FROM funded_pins ORDER BY rowid",
+      )
+      .all<Record<string, unknown>>()
+  ).results.map((row) => ({
+    operationId: String(row.operation_id).slice(0, 14),
+    state: row.state,
+    hasProviderReceipt: Boolean(row.has_receipt),
+    hasResult: Boolean(row.has_result),
+  }));
+  const ownerReleases = await managed.db
+    .prepare("SELECT COUNT(*) AS n FROM owner_releases WHERE job_id=?")
+    .bind(jobId)
+    .first<{ n: number }>();
+  const spendingReservations = (
+    await managed.db
+      .prepare("SELECT asset,status FROM spending_reservations ORDER BY rowid")
+      .all<Record<string, unknown>>()
+  ).results;
+  const reservations = (
+    await f.db
+      .prepare("SELECT state,recording_id IS NOT NULL AS has_recording FROM shared_recognition_reservations WHERE job_id=?")
+      .bind(jobId)
+      .all<Record<string, unknown>>()
+  ).results;
+  const recordings = (
+    await f.db
+      .prepare("SELECT state,attempt,lease_until FROM shared_recognition_recordings ORDER BY rowid")
+      .all<Record<string, unknown>>()
+  ).results.map((row) => ({
+    state: row.state,
+    attempt: row.attempt,
+    leaseActive: Number(row.lease_until) > Date.now(),
+  }));
+  return JSON.stringify({
+    job: {
+      phase: ready.phase,
+      revision: ready.revision,
+      errorCode: jobMeta?.error_code ?? null,
+      attempts: jobMeta?.attempts ?? null,
+      resumePhase: typeof progress.resumePhase === "string" ? progress.resumePhase : null,
+      progressKeys: Object.keys(progress).sort(),
+    },
+    rounds,
+    operations,
+    fundedPins,
+    ownerReleaseCount: ownerReleases?.n ?? 0,
+    spendingReservations,
+    managedResponses,
+    recognition: {
+      reservations,
+      recordings,
+      responses: f.responses.map(({ path, status }) => ({ path, status })),
+    },
+  });
+}
 
 // Enter through login, upload, seal, shared recognition and pinning. Only the
 // queue clock and the fixture chain's visibility are controlled below.
@@ -24,11 +130,71 @@ async function readyToPost(t: TestContext) {
     posts,
     community: { db },
   } = app.f;
-  for (let i = 0; i < 18; i++) {
-    if ((await drive(f, jobId, 0, 1)).phase === "publication") break;
+  const managedResponses: ManagedResponseTrace[] = [];
+  const originalManagedTransport = ports.managed.transport!;
+  ports.managed.transport = async (request) => {
+    const response = await originalManagedTransport(request);
+    let error: string | null = null;
+    let resultState: string | null = null;
+    try {
+      const parsed = (await response.clone().json()) as {
+        error?: unknown;
+        state?: unknown;
+        result?: { state?: unknown };
+      };
+      if (typeof parsed.error === "string") error = parsed.error;
+      if (typeof parsed.result?.state === "string") resultState = parsed.result.state;
+      else if (typeof parsed.state === "string") resultState = parsed.state;
+    } catch {
+      // Ignore non-JSON body in diagnostic probe.
+    }
+    managedResponses.push({
+      path: new URL(request.url).pathname,
+      status: response.status,
+      error,
+      resultState,
+    });
+    return response;
+  };
+  const rounds: ReadyRoundTrace[] = [];
+  try {
+    for (let i = 0; i < 18; i++) {
+      await f.recoverShared();
+      for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+      posts.mine();
+      const deliver = await app.deliver(jobId);
+      const step = await loadJob(db, jobId);
+      const meta = await db
+        .withSession("first-primary")
+        .prepare("SELECT error_code FROM publication_jobs WHERE job_id=?")
+        .bind(jobId)
+        .first<{ error_code: string | null }>();
+      rounds.push({
+        round: i + 1,
+        deliver,
+        phase: step.phase,
+        errorCode: meta?.error_code ?? null,
+      });
+      assert.equal(
+        deliver,
+        "ack",
+        deliver === "ack"
+          ? undefined
+          : await sanitizedReadyDiagnostics(f, app, jobId, step, rounds, managedResponses),
+      );
+      if (step.phase === "publication") break;
+    }
+  } finally {
+    ports.managed.transport = originalManagedTransport;
   }
   const ready = await loadJob(db, jobId);
-  assert.equal(ready.phase, "publication");
+  assert.equal(
+    ready.phase,
+    "publication",
+    ready.phase === "publication"
+      ? undefined
+      : await sanitizedReadyDiagnostics(f, app, jobId, ready, rounds, managedResponses),
+  );
   assert.equal(posts.broadcasts(), 0);
   app.queue.length = 0;
   let now = Date.now() + 1000;
@@ -320,4 +486,156 @@ test("cron still recovers an unsent original operation after proof of absence", 
   s.advance(2000);
   assert.equal(await s.deliver(s.pending.shift()!), "catalog_confirm");
   assert.equal(s.posts.broadcasts(), 1);
+});
+
+test("direct-path pre-send pin authorization failure recovers to publication without duplicate adds", async (t) => {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId } = await submit(f);
+  const {
+    ports,
+    posts,
+    managed,
+    canonicalPorts,
+    community: { db },
+  } = app.f;
+  const originalPinTransport = managed.service.pinTransport!;
+  let ipfsAdds = 0;
+  managed.service.pinTransport = async (request) => {
+    if (new URL(request.url).pathname === "/api/v0/add") ipfsAdds++;
+    return originalPinTransport(request);
+  };
+  const originalCanonicalConfig = canonicalPorts.currentConfiguration;
+  let injectedAuthorizationFailure = false;
+  canonicalPorts.currentConfiguration = async () => {
+    const runningPin = await managed.db
+      .prepare("SELECT operation_id FROM funded_pins WHERE state='running' LIMIT 1")
+      .first<{ operation_id: string }>();
+    if (runningPin && !injectedAuthorizationFailure) {
+      injectedAuthorizationFailure = true;
+      throw new Error("simulated_pre_send_canonical_outage");
+    }
+    return originalCanonicalConfig();
+  };
+  const managedResponses: ManagedResponseTrace[] = [];
+  const originalManagedTransport = ports.managed.transport!;
+  ports.managed.transport = async (request) => {
+    const response = await originalManagedTransport(request);
+    let error: string | null = null;
+    let resultState: string | null = null;
+    try {
+      const parsed = (await response.clone().json()) as {
+        error?: unknown;
+        state?: unknown;
+        result?: { state?: unknown };
+      };
+      if (typeof parsed.error === "string") error = parsed.error;
+      if (typeof parsed.result?.state === "string") resultState = parsed.result.state;
+      else if (typeof parsed.state === "string") resultState = parsed.state;
+    } catch {
+      // Ignore non-JSON body in diagnostic probe.
+    }
+    managedResponses.push({
+      path: new URL(request.url).pathname,
+      status: response.status,
+      error,
+      resultState,
+    });
+    return response;
+  };
+  const rounds: ReadyRoundTrace[] = [];
+  try {
+    for (let i = 0; i < 18; i++) {
+      await f.recoverShared();
+      for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+      posts.mine();
+      const deliver = await app.deliver(jobId);
+      const step = await loadJob(db, jobId);
+      const meta = await db
+        .withSession("first-primary")
+        .prepare("SELECT error_code FROM publication_jobs WHERE job_id=?")
+        .bind(jobId)
+        .first<{ error_code: string | null }>();
+      rounds.push({
+        round: i + 1,
+        deliver,
+        phase: step.phase,
+        errorCode: meta?.error_code ?? null,
+      });
+      assert.equal(
+        deliver,
+        "ack",
+        deliver === "ack"
+          ? undefined
+          : await sanitizedReadyDiagnostics(f, app, jobId, step, rounds, managedResponses),
+      );
+      if (step.phase === "publication") break;
+    }
+  } finally {
+    ports.managed.transport = originalManagedTransport;
+    canonicalPorts.currentConfiguration = originalCanonicalConfig;
+  }
+  assert.equal(injectedAuthorizationFailure, true);
+  const ready = await loadJob(db, jobId);
+  assert.equal(
+    ready.phase,
+    "publication",
+    ready.phase === "publication"
+      ? undefined
+      : await sanitizedReadyDiagnostics(f, app, jobId, ready, rounds, managedResponses),
+  );
+  assert.equal(posts.broadcasts(), 0);
+  assert.equal(ipfsAdds, 3);
+  assert.ok(
+    (await rows(db, "external_operation_reconciliations")).length >= 1,
+    "expected absence reconciliation proof before recovering pre-send pin failure",
+  );
+});
+
+test("direct-path ambiguous failure after /api/v0/add dispatch never restores prepared or duplicates adds", async (t) => {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId } = await submit(f);
+  const {
+    posts,
+    managed,
+    community: { db },
+  } = app.f;
+  const originalPinTransport = managed.service.pinTransport!;
+  let audioAddAttempts = 0;
+  managed.service.pinTransport = async (request) => {
+    if (new URL(request.url).pathname === "/api/v0/add") {
+      audioAddAttempts++;
+      if (audioAddAttempts === 1) {
+        throw new Error("simulated_ambiguous_post_dispatch_loss");
+      }
+    }
+    return originalPinTransport(request);
+  };
+  for (let i = 0; i < 6; i++) {
+    await f.recoverShared();
+    for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+    posts.mine();
+    assert.equal(await app.deliver(jobId), "ack");
+  }
+  const job = await loadJob(db, jobId);
+  assert.equal(job.phase, "uncertain");
+  const pinStates = (
+    await managed.db
+      .prepare("SELECT state FROM funded_pins ORDER BY rowid")
+      .all<{ state: string }>()
+  ).results.map((r) => r.state);
+  assert.ok(pinStates.includes("uncertain"));
+  assert.equal(pinStates.includes("prepared"), false);
+  // First add failed ambiguously and was never re-attempted; companion lyrics
+  // may have sent its own single add, so total adds across all roles stay <= 2.
+  assert.ok(audioAddAttempts >= 1 && audioAddAttempts <= 2, `unexpected adds=${audioAddAttempts}`);
+  const addsBeforeRetry = audioAddAttempts;
+  for (let i = 0; i < 3; i++) {
+    await f.recoverShared();
+    for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+    posts.mine();
+    assert.equal(await app.deliver(jobId), "ack");
+  }
+  assert.equal(audioAddAttempts, addsBeforeRetry);
 });
