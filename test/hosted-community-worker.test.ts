@@ -1,9 +1,36 @@
+import { readFileSync } from "node:fs";
+import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { keccak256, parseTransaction } from "viem";
 import { allOperations, assertHostedSchema } from "../packages/community/hosted-enrollment-store.ts";
 import { createHostedEnrollmentService } from "../services/hosted-community-enrollment.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+
+test("hosted schema accepts only the live D1 internal table definition with or without the migration ledger", async () => {
+  const sqlite = openSqliteD1(":memory:");
+  const database = sqlite as unknown as D1Database;
+  try {
+    await sqlite.exec(readFileSync("packages/community/schema/hosted-enrollment.sql", "utf8"));
+    const migration = { name: "0001_hosted_enrollment.sql", hash: "c78eaa3599c8601ca0170b4b7566a54bb62149db4e9e7a1668014440099b74c7" };
+    const context = { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations: [migration] } as const;
+    for (const selected of [undefined, context]) {
+      if (selected) {
+        await sqlite.exec('CREATE TABLE "__alchemy_migrations" ( id INTEGER PRIMARY KEY, hash text NOT NULL, created_at numeric, name text, applied_at TEXT )');
+        await sqlite.prepare("INSERT INTO __alchemy_migrations VALUES (1, ?, NULL, ?, datetime('now'))").bind(migration.hash, migration.name).run();
+      }
+      const check = () => assertHostedSchema(database, selected);
+      await sqlite.exec("CREATE TABLE _cf_KV ( key TEXT PRIMARY KEY, value BLOB ) WITHOUT ROWID");
+      await check();
+      await sqlite.exec("CREATE TABLE _cf_METADATA ( key INTEGER PRIMARY KEY, value BLOB )");
+      await assert.rejects(check, /hosted_schema_mismatch/);
+      await sqlite.exec("DROP TABLE _cf_METADATA; DROP TABLE _cf_KV");
+      await sqlite.exec("CREATE TABLE _cf_KV ( key TEXT PRIMARY KEY, value BLOB )");
+      await assert.rejects(check, /hosted_schema_mismatch/);
+      await sqlite.exec("DROP TABLE _cf_KV");
+    }
+  } finally { sqlite.close(); }
+});
 
 // Integration failure matrix is retained in the admitted composition packet.
 // Existing business tests remain intact; these cover the real packaging boundary.
