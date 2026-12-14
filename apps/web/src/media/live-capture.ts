@@ -3,10 +3,11 @@ import {
   CmafOutputFormat,
   HlsOutputFormat,
   MediaStreamAudioTrackSource,
-  MediaStreamVideoTrackSource,
   Output,
   PathedTarget,
   Quality,
+  VideoSample,
+  VideoSampleSource,
   canEncodeAudio,
   canEncodeVideo,
   type AudioEncodingConfig,
@@ -20,6 +21,7 @@ export interface LiveCaptureSession {
   readonly stop: () => Promise<void>;
   readonly encoderStoppedAtMs: () => number | undefined;
   readonly cancel: () => Promise<void>;
+  readonly replaceVideoTrack: (track: MediaStreamTrack) => Promise<void>;
 }
 export interface LiveUploadMetadata {
   captureCompletedAtMs: number;
@@ -227,28 +229,163 @@ export async function startLiveCapture(
     fullCodecString: profile,
     keyFrameInterval: options.targetDurationSeconds ?? 2,
     latencyMode: "realtime",
+    sizeChangeBehavior: "cover",
   };
   const audioConfig: AudioEncodingConfig = {
     codec: "opus",
     quality: audioQuality,
   };
-  const videoSource = new MediaStreamVideoTrackSource(video, videoConfig, {
-    frameRate: 30,
-    timestampBase: "unix",
-  });
+  const videoSource = new VideoSampleSource(videoConfig);
   const audioSource = new MediaStreamAudioTrackSource(audio, audioConfig, {
     timestampBase: "unix",
   });
-  videoSource.errorPromise.catch(sourceFailed);
   audioSource.errorPromise.catch(sourceFailed);
   output.addVideoTrack(videoSource, { isRelativeToUnixEpoch: true });
   output.addAudioTrack(audioSource, { isRelativeToUnixEpoch: true });
   await output.start();
+
+  const frameRate = 30;
+  const frameDurationSeconds = 1 / frameRate;
+  const maxInFlightFrames = 8;
+  let clockBaseUnixSeconds: number | undefined;
+  let clockBasePerfMs: number | undefined;
+  let lastTimestampSeconds = -Infinity;
+  let inFlightFrames = 0;
+  let videoClosed = false;
+  let activeTrack: MediaStreamTrack = video;
+  let activeReader: { detach: () => void } | undefined;
+
+  const nextTimestampSeconds = (nowPerfMs: number) => {
+    if (clockBaseUnixSeconds === undefined || clockBasePerfMs === undefined) {
+      clockBaseUnixSeconds = Date.now() / 1000;
+      clockBasePerfMs = nowPerfMs;
+    }
+    const candidate = clockBaseUnixSeconds + (nowPerfMs - clockBasePerfMs) / 1000;
+    const timestamp = candidate > lastTimestampSeconds
+      ? candidate
+      : lastTimestampSeconds + frameDurationSeconds;
+    lastTimestampSeconds = timestamp;
+    return timestamp;
+  };
+  const submitVideoSample = (sample: VideoSample) => {
+    inFlightFrames++;
+    void videoSource.add(sample)
+      .catch((error) => {
+        sourceFailed(error);
+      })
+      .finally(() => {
+        inFlightFrames--;
+        sample.close();
+      });
+  };
+  type TrackProcessorCtor = new (init: { track: MediaStreamTrack }) => {
+    readable: ReadableStream<VideoFrame>;
+  };
+  const attachVideoTrack = async (track: MediaStreamTrack): Promise<{ detach: () => void }> => {
+    const Processor = (globalThis as { MediaStreamTrackProcessor?: TrackProcessorCtor }).MediaStreamTrackProcessor;
+    if (typeof Processor === "function") {
+      const abort = new AbortController();
+      let detached = false;
+      const processor = new Processor({ track });
+      const consumer = new WritableStream<VideoFrame>({
+        write(frame) {
+          if (detached || videoClosed || canceled || finalized || inFlightFrames >= maxInFlightFrames) {
+            frame.close();
+            return;
+          }
+          let sample: VideoSample;
+          try {
+            sample = new VideoSample(frame, {
+              timestamp: nextTimestampSeconds(performance.now()),
+              duration: frameDurationSeconds,
+            });
+          } catch (error) {
+            frame.close();
+            throw error;
+          }
+          submitVideoSample(sample);
+        },
+      });
+      void processor.readable.pipeTo(consumer, { signal: abort.signal }).catch((error) => {
+        if (detached || videoClosed || canceled || finalized) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        sourceFailed(error);
+      });
+      return {
+        detach() {
+          if (detached) return;
+          detached = true;
+          abort.abort();
+        },
+      };
+    }
+    if (typeof MediaStream === "function" && typeof document !== "undefined") {
+      let detached = false;
+      const element = document.createElement("video");
+      element.style.position = "fixed";
+      element.style.left = "-10000px";
+      element.style.top = "-10000px";
+      element.style.width = "1px";
+      element.style.height = "1px";
+      element.style.opacity = "0";
+      element.style.pointerEvents = "none";
+      element.muted = true;
+      element.playsInline = true;
+      element.srcObject = new MediaStream([track]);
+      document.body.appendChild(element);
+      let timer: ReturnType<typeof setInterval> | undefined;
+      const cleanup = () => {
+        if (detached) return;
+        detached = true;
+        if (timer !== undefined) clearInterval(timer);
+        element.pause();
+        element.srcObject = null;
+        element.remove();
+      };
+      try {
+        await element.play();
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+      if (videoClosed || canceled || finalized) {
+        cleanup();
+        throw new Error("live_capture_closed");
+      }
+      timer = setInterval(() => {
+        if (detached || videoClosed || canceled || finalized || inFlightFrames >= maxInFlightFrames) return;
+        if (element.readyState < 2 || element.videoWidth <= 0 || element.videoHeight <= 0) return;
+        try {
+          const sample = new VideoSample(element, {
+            timestamp: nextTimestampSeconds(performance.now()),
+            duration: frameDurationSeconds,
+          });
+          submitVideoSample(sample);
+        } catch (error) {
+          cleanup();
+          sourceFailed(error);
+        }
+      }, Math.round(1000 / frameRate));
+      return { detach: cleanup };
+    }
+    return { detach() {} };
+  };
+  try {
+    activeReader = await attachVideoTrack(video);
+  } catch (error) {
+    videoClosed = true;
+    await output.cancel().catch(() => {});
+    throw error;
+  }
+
   let stopping: Promise<void> | undefined;
   let canceling: Promise<void> | undefined;
   const stop = async () => {
     if (!finalized) {
       encoderStoppedAtMs = Date.now();
+      videoClosed = true;
+      activeReader?.detach();
+      activeReader = undefined;
       for (const release of writers) release();
       try {
         videoSource.close();
@@ -265,11 +402,30 @@ export async function startLiveCapture(
     if (captureFailure) throw captureFailure;
     if (closingSourceError) throw closingSourceError;
   };
+  const replaceVideoTrack = async (nextTrack: MediaStreamTrack) => {
+    if (videoClosed || canceled || finalized || encoderStoppedAtMs !== undefined || captureFailure) {
+      throw new Error("live_capture_closed");
+    }
+    if (!nextTrack || nextTrack.kind !== "video" || nextTrack.readyState === "ended") {
+      throw new Error("live_capture_invalid_video_track");
+    }
+    if (nextTrack === activeTrack) return;
+    const nextReader = await attachVideoTrack(nextTrack);
+    if (videoClosed || canceled || finalized || encoderStoppedAtMs !== undefined || captureFailure) {
+      nextReader.detach();
+      throw new Error("live_capture_closed");
+    }
+    const previousReader = activeReader;
+    activeReader = nextReader;
+    activeTrack = nextTrack;
+    previousReader?.detach();
+  };
   return {
     error: errorPromise,
     encoderStoppedAtMs: () => encoderStoppedAtMs,
     uploadedPaths: () => uploaded,
     bytesUploaded: () => bytes,
+    replaceVideoTrack,
     stop() {
       if (canceling) return canceling;
       // Concurrent callers share the drain. A later End may retry unacked files.
@@ -278,6 +434,9 @@ export async function startLiveCapture(
     async cancel() {
       if (stopping) return stopping.catch(() => {});
       canceled = true;
+      videoClosed = true;
+      activeReader?.detach();
+      activeReader = undefined;
       held = undefined;
       pending.clear();
       canceling ??= (async () => {

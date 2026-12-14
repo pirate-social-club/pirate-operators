@@ -58,6 +58,7 @@ function ports(): LiveBroadcastPorts {
       encoderStoppedAtMs: () => undefined,
       stop: async () => undefined,
       cancel: async () => undefined,
+      replaceVideoTrack: async () => undefined,
     }),
     copyAddress: async () => true,
   };
