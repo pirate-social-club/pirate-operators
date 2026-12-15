@@ -366,6 +366,7 @@ interface SyntheticFixtureOptions {
   originalGeneration?: number;
   writePriorUpgradeLineage?: boolean;
   writeCurrentAdmission?: boolean;
+  priorAdmissionOverrides?: Partial<Web2HostAdmission>;
   appendMigration?: boolean;
   includeSpeechInBackend?: boolean;
   gzipArchive?: boolean;
@@ -818,6 +819,7 @@ async function createSyntheticFixture(
       targetDigest: priorTargetDigest,
       draftDigest: canonicalDigest(originalPlanBody.draft),
       revokedPlanIds: [],
+      ...(opts.priorAdmissionOverrides ?? {}),
     };
     const signedPriorAdmission = signRecord(
       priorHostAdmission,
@@ -1968,6 +1970,52 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
           now: () => BASE_TIME,
         }),
       /web2_prepare_prior_upgrade_lineage_missing/,
+    );
+  });
+
+  it("allows an expired historical prior host admission while rejecting mismatched or revoked prior admissions", async (t) => {
+    // Expired historical prior admission (issuedAt < expiresAt < BASE_TIME) must still prepare.
+    const expiredPriorFx = await createSyntheticFixture({
+      priorAdmissionOverrides: {
+        issuedAt: BASE_TIME - 7_200_000,
+        expiresAt: BASE_TIME - 60_000,
+      },
+    });
+    t.after(() => expiredPriorFx.cleanup());
+    const outcome = await prepareWeb2UpgradeCandidate(expiredPriorFx.configFile, {
+      now: () => BASE_TIME,
+    });
+    assert.equal(outcome.allSignaturesSupplied, false);
+    assert.match(outcome.planDigest, /^[a-f0-9]{64}$/);
+
+    // Mismatched targetDigest in prior admission must be rejected.
+    const mismatchedPriorFx = await createSyntheticFixture({
+      priorAdmissionOverrides: {
+        targetDigest: "ff".repeat(32),
+      },
+    });
+    t.after(() => mismatchedPriorFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(mismatchedPriorFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_prepare_prior_admission_binding_mismatch/,
+    );
+
+    // Revoked original plan in prior admission must be rejected.
+    const revokedPriorFx = await createSyntheticFixture({
+      priorAdmissionOverrides: {
+        revokedPlanIds: ["web2-" + ENROLLMENT_ID.slice(2)],
+      },
+    });
+    t.after(() => revokedPriorFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(revokedPriorFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_prepare_prior_admission_plan_revoked/,
     );
   });
 });

@@ -54,9 +54,9 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
-import {
-  readWeb2HostAdmission,
-  type Web2InstallPlan,
+import type {
+  Web2HostAdmission,
+  Web2InstallPlan,
 } from "./web2-profile-authority.ts";
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
 import {
@@ -557,8 +557,7 @@ async function inspectTarArchiveWithoutExtraction(
   const file = await privateFile(archivePath, MAX_ARCHIVE_BYTES);
   const rawHash = createHash("sha256");
   const rawEntries = new Map<string, { sha256: string; mode: string }>();
-  let migrationPlanBytes: Buffer | undefined;
-  let migrationPlanRawPath: string | undefined;
+  const migrationPlanCandidates = new Map<string, Buffer>();
 
   try {
     const stBefore = await file.stat({ bigint: true });
@@ -698,10 +697,11 @@ async function inspectTarArchiveWithoutExtraction(
           currentPath = entryPath;
           currentMode = (mode & 0o7777).toString(8).padStart(4, "0");
           currentHash = createHash("sha256");
-          const isMigrationPlan =
-            entryPath === "migration-plan.json" ||
-            entryPath.endsWith("/migration-plan.json");
-          currentCapture = isMigrationPlan ? [] : undefined;
+          const segments = entryPath.split("/");
+          const isTopLevelMigrationPlan =
+            (segments.length === 1 && segments[0] === "migration-plan.json") ||
+            (segments.length === 2 && segments[1] === "migration-plan.json");
+          currentCapture = isTopLevelMigrationPlan ? [] : undefined;
           currentCaptureBytes = 0;
           remaining = size;
           padRemaining = (512 - (size % 512)) % 512;
@@ -712,8 +712,7 @@ async function inspectTarArchiveWithoutExtraction(
               mode: currentMode,
             });
             if (currentCapture) {
-              migrationPlanBytes = Buffer.alloc(0);
-              migrationPlanRawPath = currentPath;
+              migrationPlanCandidates.set(currentPath, Buffer.alloc(0));
             }
             state = padRemaining > 0 ? "pad" : "header";
           } else {
@@ -749,8 +748,10 @@ async function inspectTarArchiveWithoutExtraction(
                 mode: currentMode,
               });
               if (currentCapture) {
-                migrationPlanBytes = Buffer.concat(currentCapture);
-                migrationPlanRawPath = currentPath;
+                migrationPlanCandidates.set(
+                  currentPath,
+                  Buffer.concat(currentCapture),
+                );
               }
             } else if (currentType === "x") {
               pendingPax = parsePaxRecords(Buffer.concat(currentCapture!));
@@ -850,9 +851,9 @@ async function inspectTarArchiveWithoutExtraction(
   const expectedMigrationRaw = topPrefix
     ? `${topPrefix}migration-plan.json`
     : "migration-plan.json";
+  const migrationPlanBytes = migrationPlanCandidates.get(expectedMigrationRaw);
   insist(
-    migrationPlanBytes !== undefined &&
-      migrationPlanRawPath === expectedMigrationRaw,
+    migrationPlanBytes !== undefined,
     "web2_prepare_archive_migration_plan_missing",
     400,
   );
@@ -1962,29 +1963,18 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_controller_address_invalid",
   );
 
-  // Reject never-bound predecessors whose currentAdmissionFile is absent or invalid.
+  // Verify predecessor host admission as historical lineage (not live authority,
+  // so an expired signed predecessor can still prepare a successor upgrade).
+  // Reject never-bound, mismatched, future-issued, or revoked predecessors.
   const priorTargetDigest = web2TargetDigest(
     priorPolicy.target,
     publicIngressFrom(priorPolicy.ingress),
     priorPolicy.nativeRuntimeDirectory,
   );
+  let signedPriorAdmission: SignedRecord<Web2HostAdmission>;
   try {
-    const priorAdmission = await readWeb2HostAdmission({
-      path: priorPolicy.currentAdmissionFile,
-      trust,
-      now: () => nowMs,
-      draft: originalPlan.draft,
-      planId: originalPlan.planId,
-      installationId: boot.installationId,
-      releaseArtifactDigest: priorPolicy.bootstrapArtifactDigest,
-      targetDigest: priorTargetDigest,
-      hostFingerprint: priorPolicy.hostFingerprint,
-      minimumGeneration: priorPolicy.generation,
-    });
-    insist(
-      priorAdmission.generation === priorPolicy.generation,
-      "web2_prepare_predecessor_admission_generation_mismatch",
-      409,
+    signedPriorAdmission = await readPrivateJSON<SignedRecord<Web2HostAdmission>>(
+      priorPolicy.currentAdmissionFile,
     );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -1992,6 +1982,57 @@ export async function prepareWeb2UpgradeCandidate(
     }
     throw error;
   }
+  const priorAdmission = verifyRecord(signedPriorAdmission, trust);
+  exact(object(priorAdmission), [
+    "schema",
+    "installationId",
+    "directoryInstallationId",
+    "communityId",
+    "generation",
+    "issuedAt",
+    "expiresAt",
+    "hostFingerprint",
+    "releaseArtifactDigest",
+    "targetDigest",
+    "draftDigest",
+    "revokedPlanIds",
+  ]);
+  insist(
+    priorAdmission.schema === "pirate.linux-web2-host-admission/1" &&
+      priorAdmission.installationId === boot.installationId &&
+      priorAdmission.directoryInstallationId ===
+        originalPlan.draft.enrollment.installationId &&
+      priorAdmission.communityId === originalPlan.draft.enrollment.communityId &&
+      priorAdmission.draftDigest === canonicalDigest(originalPlan.draft) &&
+      priorAdmission.releaseArtifactDigest === priorPolicy.bootstrapArtifactDigest &&
+      priorAdmission.targetDigest === priorTargetDigest &&
+      priorAdmission.hostFingerprint === priorPolicy.hostFingerprint,
+    "web2_prepare_prior_admission_binding_mismatch",
+    409,
+  );
+  insist(
+    Number.isSafeInteger(priorAdmission.generation) &&
+      priorAdmission.generation === priorPolicy.generation &&
+      priorAdmission.generation > 0,
+    "web2_prepare_prior_admission_generation_mismatch",
+    409,
+  );
+  insist(
+    Number.isSafeInteger(priorAdmission.issuedAt) &&
+      Number.isSafeInteger(priorAdmission.expiresAt) &&
+      priorAdmission.issuedAt <= nowMs &&
+      priorAdmission.issuedAt < priorAdmission.expiresAt,
+    "web2_prepare_prior_admission_window_invalid",
+    409,
+  );
+  insist(
+    Array.isArray(priorAdmission.revokedPlanIds) &&
+      priorAdmission.revokedPlanIds.every((x) => typeof x === "string") &&
+      !priorAdmission.revokedPlanIds.includes(originalPlan.planId),
+    "web2_prepare_prior_admission_plan_revoked",
+    409,
+  );
+  const priorAdmissionDigest = canonicalDigest(signedPriorAdmission);
 
   // Prove multi-generation lineage whenever priorPolicy.generation > originalPlan.generation.
   const verifiedCompletedUpgrade = await readVerifiedCompletedWeb2Upgrade({
@@ -2649,6 +2690,7 @@ export async function prepareWeb2UpgradeCandidate(
     originalPlanDigest: canonicalDigest(originalPlan),
     priorPolicyDigest: canonicalDigest(signedPriorPolicy),
     priorBootstrapDigest: canonicalDigest(localConfig.release),
+    priorAdmissionDigest,
     unsignedOperationDigest: canonicalDigest(unsignedOperationBase),
     approvalRecordDigest: canonicalDigest(signedApproval),
     approvalTrustPublicKeySha256,
