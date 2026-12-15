@@ -59,6 +59,7 @@ import {
   type SignedRecord,
 } from "../deploy/linux/installed-records.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
+import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
 import {
   executeWeb2StatePreservingUpgrade,
   type CompletedWeb2UpgradeReceipt,
@@ -536,13 +537,19 @@ async function createParkedFirstSongHarness(
     sidecar: await readFile(dual.sidecarPath, "utf8"),
   };
 
+  const successorPolicyFile = join(f.dirs.secrets, "dual-successor-policy.json");
+  await writeFile(successorPolicyFile, canonical(dual.successorPolicy) + "\n", {
+    mode: 0o600,
+  });
+  let verifiedPlanSignCalls = 0;
+
   const runDualUpgrade = async (): Promise<Web2StatePreservingUpgradeOutcome> => {
     const control = await acquireWeb2ServiceControl(
       f.dirs.control,
       f.installationId,
     );
     try {
-      return await executeWeb2StatePreservingUpgrade({
+      const outcome = await executeWeb2StatePreservingUpgrade({
         lease: control.lease,
         trust: f.trust,
         chain: f.chain,
@@ -563,8 +570,44 @@ async function createParkedFirstSongHarness(
         signApplicationRelease: async (body) =>
           signRecord(body, f.trust, f.signingKey),
         signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
-        signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+        signProfile: async (body, generation, registrationWitness) => {
+          assert.equal(registrationWitness, undefined);
+          await verifyWeb2PlanForSigning(
+            body as unknown as Record<string, unknown>,
+            {
+              purpose: "install-plan",
+              generation,
+              durableScope: dual.successorPolicyBody.graph.durableScope,
+              hostFingerprint: dual.successorPolicyBody.hostFingerprint,
+              releaseArtifactDigest: dual.gen2BootstrapBody.artifactDigest,
+              releaseSourceDigest: dual.gen2BootstrapBody.sourceDigest,
+              targetDigest: f.gen2TargetDigest,
+              registeredPlan: {
+                currentAdmissionFile: join(
+                  f.dirs.plan,
+                  "web2-upgrade-admission.json",
+                ),
+                boundRuntimeFile: join(
+                  f.dirs.plan,
+                  "web2-upgrade-bound-runtime.json",
+                ),
+                registrationAuthority:
+                  f.gen1OriginalPlanBody.registrationAuthority,
+                bindingPolicyFile: successorPolicyFile,
+              },
+            },
+            f.trust,
+            f.dirs.web2Signing,
+          );
+          verifiedPlanSignCalls++;
+          return signRecord(body, f.trust, f.signingKey);
+        },
       });
+      assert(
+        verifiedPlanSignCalls >= 1,
+        "real_web2_plan_verifier_must_run_before_signing",
+      );
+      return outcome;
     } finally {
       await control.closeControl();
     }
