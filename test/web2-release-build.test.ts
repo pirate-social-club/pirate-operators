@@ -679,7 +679,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
             log: badSmokeLog,
           }),
         }),
-      /^web2_release_build_oci_smoke_start_failed$/,
+      { message: "web2_release_build_oci_smoke_start_failed" },
     );
     assert(
       badSmokeLog.some(
