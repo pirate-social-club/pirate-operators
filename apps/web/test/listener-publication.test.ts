@@ -85,7 +85,7 @@ test("repacked listener documents must still match the independently pinned iden
   const boot = "/app/boot.js";
   const entry = "/app/assets/entry.js";
   await mkdir(join(site, "app/assets"));
-  const assets = [];
+  const assets: { path: string; bytes: number; sha256: string }[] = [];
   for (const [path, content] of [
     [entry, 'document.title="Music";'],
     [boot, 'import("/app/assets/entry.js");'],
