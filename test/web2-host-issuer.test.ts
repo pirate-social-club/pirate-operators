@@ -381,6 +381,7 @@ test("init and public enforce private 0700/0600 custody, root disjointness, no o
   // Refuse non-0700 existing directory (both 0755 and 0500)
   const looseDir = join(root, "loose");
   await mkdir(looseDir, { mode: 0o755 });
+  await chmod(looseDir, 0o755);
   await assert.rejects(
     () => initWeb2HostIssuer({ issuerDir: looseDir, keyId: "loose-id", excludeRoots: [captured] }),
     /backend_private_directory_required/,
@@ -801,4 +802,71 @@ test("CLI rejects duplicate/incompatible flags and redacts top-level errors", as
   });
   assert.equal(res.ok, false);
   assert(!errLines.join("").includes("/nonexistent/secret-issuer"));
+});
+
+test("sign refuses output files colliding with enabled telegram.stateRoot", async (t) => {
+  const f = await createIssuerAndHostFixture(t);
+  const telegramStateRoot = join(f.hostRoot, "sr", "telegram");
+  f.config.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+  };
+  await writeFile(f.configPath, canonical(f.config) + "\n", { mode: 0o600 });
+
+  const fixedNowMs = Date.now() - 1_000;
+  const prep = (await runWeb2HostProvision(f.configPath, "prepare", {
+    attemptId: "attempt-tg-issuer-1",
+    now: () => fixedNowMs,
+  })) as { commitmentDigest: string };
+
+  const bootOut = join(f.outDir, "boot.json");
+  const bpOut = join(f.outDir, "bp.json");
+  const collidingBoot = join(telegramStateRoot, "boot.json");
+  const collidingBp = join(telegramStateRoot, "bp.json");
+
+  await assert.rejects(
+    () =>
+      signWeb2HostProvisionAttempt({
+        issuerDir: f.issuerDir,
+        provisionConfigFile: f.configPath,
+        attemptId: "attempt-tg-issuer-1",
+        expectedCommitmentDigest: prep.commitmentDigest,
+        bootstrapOutFile: collidingBoot,
+        bindingPolicyOutFile: bpOut,
+        now: () => fixedNowMs + 500,
+      }),
+    /web2_issuer_output_location_invalid/,
+  );
+  await assert.rejects(
+    () =>
+      signWeb2HostProvisionAttempt({
+        issuerDir: f.issuerDir,
+        provisionConfigFile: f.configPath,
+        attemptId: "attempt-tg-issuer-1",
+        expectedCommitmentDigest: prep.commitmentDigest,
+        bootstrapOutFile: bootOut,
+        bindingPolicyOutFile: collidingBp,
+        now: () => fixedNowMs + 500,
+      }),
+    /web2_issuer_output_location_invalid/,
+  );
+  await assert.rejects(() => lstat(collidingBoot), /ENOENT/);
+  await assert.rejects(() => lstat(collidingBp), /ENOENT/);
+  await assert.rejects(() => lstat(bootOut), /ENOENT/);
+  await assert.rejects(() => lstat(bpOut), /ENOENT/);
+
+  // Disjoint external outputs succeed with enabled telegram.stateRoot
+  const signed = await signWeb2HostProvisionAttempt({
+    issuerDir: f.issuerDir,
+    provisionConfigFile: f.configPath,
+    attemptId: "attempt-tg-issuer-1",
+    expectedCommitmentDigest: prep.commitmentDigest,
+    bootstrapOutFile: bootOut,
+    bindingPolicyOutFile: bpOut,
+    now: () => fixedNowMs + 500,
+  });
+  assert.equal(signed.files.bootstrap, "created");
+  assert.equal(signed.files.bindingPolicy, "created");
 });

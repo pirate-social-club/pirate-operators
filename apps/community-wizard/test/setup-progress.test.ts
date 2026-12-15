@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type ProgressFacts, waitProgress } from "../src/setup/setup-progress.ts";
+import { formatWaitElapsed, type ProgressFacts, waitProgress } from "../src/setup/setup-progress.ts";
 
 const reg = (state: string) => ({ kind: "registration" as const, state });
 const topup = (state: string) => ({ kind: "topup" as const, state });
@@ -41,4 +41,24 @@ test("setup waits list only steps a recorded runner fact places", () => {
     ["resuming", "resuming", {}, undefined],
   ];
   for (const [name, kind, facts, expected] of cases) assert.deepEqual(waitProgress(kind, facts), expected, name);
+});
+
+test("formatWaitElapsed formats non-negative seconds as m:ss and clamps invalid values", () => {
+  const cases: Array<[string, number, string]> = [
+    ["zero", 0, "0:00"],
+    ["negative zero", -0, "0:00"],
+    ["negative", -12, "0:00"],
+    ["NaN", Number.NaN, "0:00"],
+    ["positive infinity", Number.POSITIVE_INFINITY, "0:00"],
+    ["negative infinity", Number.NEGATIVE_INFINITY, "0:00"],
+    ["sub-second", 0.9, "0:00"],
+    ["single-digit seconds", 5, "0:05"],
+    ["fifty-nine seconds", 59, "0:59"],
+    ["one minute", 60, "1:00"],
+    ["minutes and seconds", 83, "1:23"],
+    ["fractional seconds floor", 83.9, "1:23"],
+    ["double-digit minutes", 724, "12:04"],
+    ["over one hour stays m:ss", 3661, "61:01"],
+  ];
+  for (const [name, input, expected] of cases) assert.equal(formatWaitElapsed(input), expected, name);
 });

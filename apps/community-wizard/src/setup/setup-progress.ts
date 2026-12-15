@@ -71,3 +71,11 @@ export function waitProgress(kind: WaitKind, facts: ProgressFacts): WaitProgress
   const funded = topups.length >= recipients && topups.every((op) => op.state === "consumed");
   return { steps, current: recipients > 0 && !funded ? 2 : steps.length };
 }
+
+/** Formats non-negative elapsed wait seconds as m:ss; clamps negative or non-finite values to 0:00. */
+export function formatWaitElapsed(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const minutes = Math.floor(safe / 60);
+  const remainder = safe % 60;
+  return `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
