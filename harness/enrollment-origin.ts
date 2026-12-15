@@ -1,0 +1,172 @@
+// A review selects one registration to follow. Authority belongs to the
+// entire stock service, including other eligible communities.
+import { join } from "node:path";
+import type { Hex } from "viem";
+import { createJSON, installationReference, privateDirectory } from "../deploy/linux/backend-state.ts";
+import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { canonical, exact, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { assertDeployment, policyHash } from "../packages/community/hosted-enrollment.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { ledger, preflight, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
+
+export interface WorkerState { versionId: string; armed: boolean }
+export interface OriginPorts extends LedgerPorts {
+  target: { prefix: string; accountId: string; databaseId: string; workerId: string; packageDigest: Hex };
+  inspect(): Promise<WorkerState>;
+  change(armed: boolean, before: WorkerState, authorize: () => Promise<void>): Promise<void>;
+}
+
+async function selection(value: unknown, io: OriginPorts) {
+  const v = object(value), body = object(v.preparation), p = io.policy;
+  exact(v, ["hostInstallationId", "hostPolicy", "trust", "preparation"]);
+  exact(body, ["profile", "config", "uri", "noticeSha256"]);
+  exact(object(v.trust), ["keyId", "spki"]);
+  const host = object(verifyRecord(v.hostPolicy as SignedRecord<unknown>, v.trust as TrustAnchor));
+  const hostId = v.hostInstallationId;
+  insist(typeof hostId === "string" && installationReference(hostId) && host.installationId === hostId &&
+    host.schema === "pirate.web2-runtime-binding-policy/1" && object(host.graph).installationId === hostId &&
+    object(host.target).installationId === hostId, "host_identity_changed");
+  insist(typeof body.uri === "string" && body.noticeSha256 === p.noticeSha256 && p.maxBroadcastAttempts === 1,
+    "registration_policy_changed");
+  const plan = prepareWeb2Registration(parseWeb2ProfileDocument(body.profile), body.config, body.uri,
+    p.registrar, BigInt(p.registrarRevision));
+  assertDeployment(p, plan);
+  const { config, profile } = plan;
+  insist(config.app.origin === host.origin && (host.preassignedCommunityKey === undefined ||
+    host.preassignedCommunityKey === profile.communityKey) && (host.publisherCustody === undefined ||
+    object(host.publisherCustody).publisher === config.publisher), "host_selection_changed");
+  const pin = await preparePin(new TextEncoder().encode(canonical(config)), "application/json");
+  insist(pin.uri === plan.uri, "configuration_cid_mismatch");
+  const enrollmentId = hashText("hosted-enrollment:" + plan.commitment);
+  const binding = {
+    scope: "service-wide", target: io.target, serviceOrigin: p.serviceOrigin,
+    hostInstallationId: hostId, hostPolicyHash: hashJson(v.hostPolicy), issuerHash: hashJson(v.trust),
+    origin: config.app.origin, communityId: profile.communityId, communityKey: profile.communityKey,
+    directoryInstallationId: profile.installationId, directory: profile.directory, chainId: profile.chainId,
+    controller: config.controller, publisher: config.publisher, configUri: plan.uri, configurationSha256: pin.sha256,
+    registrar: p.registrar, registrarRevision: p.registrarRevision, policyHash: policyHash(p),
+    noticeSha256: p.noticeSha256, commitment: plan.commitment, enrollmentId,
+  };
+  function live() {
+    const now = io.now() * 1000;
+    insist(typeof host.issuedAt === "number" && Number.isSafeInteger(host.issuedAt) && host.issuedAt <= now &&
+      typeof host.expiresAt === "number" && Number.isSafeInteger(host.expiresAt) && host.expiresAt > now,
+      "host_policy_inactive");
+  }
+  return { binding, plan, enrollmentId, live };
+}
+
+type Binding = Awaited<ReturnType<typeof selection>>["binding"];
+type Pending = { nonce: number; requestHash: Hex };
+type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number };
+type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
+type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; registration?: Safe };
+
+export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
+  action: string, reviewed?: string): Promise<Report> {
+  await privateDirectory(directory);
+  insist(["plan","arm-service","observe","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
+    "origin_action_invalid");
+  const selected = await selection(input, io), { binding } = selected;
+  async function read<T>(name: string) {
+    try { return await readPrivateJSON<T>(join(directory, name + ".json")); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+  async function remember(name: string, value: unknown) {
+    const saved = await read(name);
+    if (saved === null) await createJSON(directory, name, value);
+    else insist(canonical(saved) === canonical(value), "origin_evidence_changed");
+  }
+  let preview = await read<Preview>("preview");
+  if (action === "plan" && !preview) {
+    selected.live();
+    const before = await io.inspect();
+    insist(!before.armed, "service_already_armed");
+    const state = await ledger(io, selected);
+    const nonce = await preflight(io, selected, state);
+    preview = { before, binding, pending: state.pending, nonce };
+    await remember("preview", preview);
+  }
+  insist(preview && canonical(preview.binding) === canonical(binding) && !preview.before.armed, "origin_preview_changed");
+  const review = hashJson(preview);
+  insist(action === "plan" || review === reviewed, "origin_review_required");
+  const { before, pending, nonce } = preview;
+  const report = (phase: string): Report => ({ binding, review, pending, phase });
+  const check = async (expected: WorkerState) =>
+    insist(canonical(await io.inspect()) === canonical(expected), "enrollment_worker_changed");
+  const started = await read<{ review: string }>("arm-intent");
+  const closing = await read<{ review: string }>("disarm-intent");
+  const closed = await read<WorkerState>("disarmed");
+  if (action === "plan") {
+    insist(!started && !closing && !closed, "existing_operation_requires_observation");
+    await check(before);
+    return report("disarmed");
+  }
+  if (action === "arm-service") {
+    insist(!closing && !closed, "registration_window_closed");
+    if (!started) {
+      await check(before);
+      await io.change(true, before, async () => {
+        selected.live();
+        const current = await ledger(io, selected);
+        insist(await preflight(io, selected, current) === nonce &&
+          canonical(current.pending) === canonical(pending), "registrar_original_changed");
+        await check(before);
+        // This durable boundary is immediately before the only apply.
+        await createJSON(directory, "arm-intent", { review });
+      });
+    }
+  }
+  insist((await read<{ review: string }>("arm-intent"))?.review === review, "missing_arm_intent");
+  let armed = await read<WorkerState>("armed");
+  if (!armed) {
+    armed = await io.inspect();
+    insist(armed.armed && armed.versionId !== before.versionId, "arm_outcome_unknown_do_not_retry");
+    await remember("armed", armed);
+  }
+  insist(armed.armed && armed.versionId !== before.versionId, "armed_version_invalid");
+  if (action === "arm-service") {
+    await check(armed);
+    return report("armed");
+  }
+  const registration = await read<Safe & { review: Hex }>("registration");
+  if (action === "disarm") {
+    // Containment must remain available even with no RPC, no D1 or an
+    // expired installation. Never report registration merely from removal.
+    if (!closing) {
+      await check(armed);
+      await io.change(false, armed, async () => {
+        await check(armed!);
+        await createJSON(directory, "disarm-intent", { review });
+      });
+    }
+    insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");
+    const after = await io.inspect();
+    insist(!after.armed && after.versionId !== armed.versionId && after.versionId !== before.versionId,
+      "disarm_outcome_unknown_do_not_retry");
+    await remember("disarmed", after);
+    return report(registration?.review === review ? "closed" : "contained");
+  }
+  await check(closed ?? armed);
+  const state = await ledger(io, selected);
+  if (pending) insist(canonical(state.pending) === canonical(pending), "planned_original_changed");
+  if (state.pending) await remember("pending", { review, ...state.pending });
+  else insist(!await read("pending"), "registration_original_missing");
+  if (state.original) await remember("original", { review, transactionHash: state.original.transactionHash });
+  else insist(!await read("original"), "registration_original_missing");
+  const safe = await safeRegistration(io, state);
+  if (!safe) {
+    insist(!registration, "safe_registration_no_longer_confirmed");
+    return { ...report(state.state === "consumed" ? "confirming" : state.state), pending: state.pending };
+  }
+  if (registration) {
+    insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
+      registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
+  } else await remember("registration", { review, ...safe });
+  return { ...report(closed ? "closed" : "safe"), pending: state.pending, registration: safe };
+}
