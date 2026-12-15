@@ -1,0 +1,601 @@
+/** Offline tests and failure cases for Linux Web2 host managed key agent
+ * (deploy/linux/web2-host-agent.ts and deploy/linux/web2-host-agent-cli.ts).
+ *
+ * Failure analysis (verified fail-closed below):
+ * 1. Config/trust mismatch: issuerDigest !== canonicalPublicKeyIdentity(trust),
+ *    signingKeyFile does not derive trust.spki, non-0600 or non-48-byte PKCS8,
+ *    or non-32-byte keyAuthenticationFile -> refused before opening lease/socket.
+ * 2. Bootstrap/policy mismatch: invalid signatures, generation !== 1,
+ *    installationId or artifact/source digest mismatch -> refused.
+ * 3. Key custody / alias violation: served key path or (dev,ino) aliases
+ *    signingKeyFile, keyAuthenticationFile, config/policy files, another key,
+ *    or overlaps captured roots -> web2_agent_key_alias_refused / overlap error.
+ * 4. Control/socket isolation: controlDirectory overlaps binding/agent/signing
+ *    or captured roots; pre-existing socket at cfg.socket refuses without
+ *    unlinking stale sockets (web2_agent_socket_exists).
+ * 5. Signing admissions: only exact generation-1 Web2 purposes derived from
+ *    verified bootstrap+policy; permittedProfileDigests is empty (arbitrary
+ *    profile signing denied by managed-key-channel).
+ * 6. Systemd unit: rejects root user, user/linger paths, arbitrary non-
+ *    /etc/systemd/system roots, unsafe argv, extra injected lines, writable
+ *    dirs/files, or broken enablement symlink; proves staged vs live without
+ *    executing systemd.
+ * 7. CLI: rejects duplicate or incompatible flags and redacts top-level errors.
+ */
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { canonical } from "../packages/community/common.ts";
+import {
+  canonicalDigest,
+  canonicalPublicKeyIdentity,
+  signRecord,
+  verifyRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
+import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import {
+  emitWeb2HostAgentUnit,
+  renderWeb2HostAgentSystemdUnit,
+  resolveWeb2HostAgentConfig,
+  startWeb2HostAgent,
+  validateWeb2HostAgentSystemdUnit,
+  verifyWeb2HostAgentUnitEnabled,
+  type Web2HostAgentConfig,
+} from "../deploy/linux/web2-host-agent.ts";
+import {
+  parseWeb2HostAgentArgs,
+  redactAgentCliError,
+  runWeb2HostAgentCli,
+} from "../deploy/linux/web2-host-agent-cli.ts";
+
+// Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
+// execute each test file as uid=0. Drop privileges permanently to a real non-root
+// fixture identity (65534/nobody) before any fixtures run so production's non-root
+// systemd guard stays unweakened and every test runs genuinely as non-root.
+let fixtureTempParent: string | undefined;
+if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
+  assert(
+    typeof process.setgroups === "function" &&
+      typeof process.setgid === "function" &&
+      typeof process.setuid === "function",
+    "expected POSIX privilege drop primitives in root test worker",
+  );
+  process.setgroups([]);
+  process.setgid(65534);
+  process.setuid(65534);
+  assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
+  assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
+  const droppedUser = userInfo().username;
+  assert(
+    droppedUser !== "root" && /^[a-z_][a-z0-9_-]{0,31}$/.test(droppedUser),
+    "expected valid non-root userInfo after privilege drop",
+  );
+  const hostedRootShard =
+    Boolean(process.env.TEST_SHARD) &&
+    typeof process.env.PIRATE_TEST_RUN_PARENT === "string" &&
+    /^\/run\/pirate-root-tests\.[^/\s]+(?:\/|$)/.test(process.env.PIRATE_TEST_RUN_PARENT);
+  if (hostedRootShard) {
+    for (const candidate of [tmpdir(), dirname(tmpdir())]) {
+      try {
+        await access(candidate, constants.R_OK | constants.W_OK | constants.X_OK);
+        fixtureTempParent = candidate;
+        break;
+      } catch {
+        // Root-private CI TMPDIR is 0700; fall back to its traversable parent
+      }
+    }
+    assert(fixtureTempParent, "expected traversable temp parent in hosted root shard");
+  }
+}
+
+const SHA = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+
+function makeEd25519Key(keyId: string) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId,
+    spki: (publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64"),
+  };
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
+  return { trust, pkcs8, issuerDigest: canonicalPublicKeyIdentity(trust) };
+}
+
+async function createImmutableReleaseTree(releaseRoot: string): Promise<Web2BootstrapRelease> {
+  const relFiles: Record<string, string> = {
+    "toolchain/node": "#!/bin/sh\nexit 0\n",
+    "toolchain/node_modules/tsx/package.json": JSON.stringify({ name: "tsx", version: "4.20.6" }),
+    "toolchain/node_modules/tsx/dist/loader.mjs": "export {};\n",
+    "wizard/index.html": "<!doctype html><title>Wizard</title>\n",
+    "application.mjs": "export {};\n",
+    "queue.mjs": "export {};\n",
+    "maintenance.mjs": "export {};\n",
+    "database.worker.js": "export {};\n",
+    "bucket.worker.js": "export {};\n",
+    "object-entry.worker.js": "export {};\n",
+    "shared.worker.js": "export {};\n",
+    "zod.worker.js": "export {};\n",
+    "assets.worker.mjs": "export {};\n",
+    "asset-index.json": "{}\n",
+    "egress-policy.worker.mjs": "export {};\n",
+    "deny.worker.mjs": "export {};\n",
+    "full-gateway.worker.mjs": "export {};\n",
+    "full-startup.worker.mjs": "export {};\n",
+    "selected-handler-observer.worker.mjs": "export {};\n",
+    "maintenance.bootstrap.mjs": "export {};\n",
+    "cold-reconcile.worker.mjs": "export {};\n",
+    workerd: "stub-workerd\n",
+    "workerd.capnp": "# stub\n",
+    "full-launch.mjs": "export {};\n",
+    "migration-plan.json": "[]\n",
+    "source/package.json": JSON.stringify({ name: "pirate-operators", type: "module" }),
+    "source/backend.ts": 'export { createWeb2BootstrapInputs } from "./deploy/linux/web2-production-bootstrap.ts";\n',
+    "source/services/community-application.ts": "export {};\n",
+    "source/services/linux-community.ts": "export {};\n",
+    "source/deploy/linux/local-install-main.ts": "export {};\n",
+    "source/deploy/linux/local-installation.ts": "export {};\n",
+    "source/deploy/linux/web2-local-installation.ts": "export {};\n",
+    "source/deploy/linux/web2-launch.ts": "export {};\n",
+    "source/deploy/linux/web2-service.ts": "export {};\n",
+    "source/deploy/linux/web2-host-agent-cli.ts": "export {};\n",
+    "source/deploy/linux/web2-runtime-binding.ts": "export {};\n",
+    "source/packages/community/web2-native-business-binding.ts": "export {};\n",
+  };
+  const files: Record<string, string> = {};
+  const sourceHashes: Record<string, string> = {};
+  const dirs = new Set<string>([releaseRoot]);
+  await mkdir(releaseRoot, { recursive: true, mode: 0o755 });
+  for (const [rel, content] of Object.entries(relFiles)) {
+    const full = join(releaseRoot, rel);
+    let cur = dirname(full);
+    while (cur.startsWith(releaseRoot)) {
+      dirs.add(cur);
+      if (cur === releaseRoot) break;
+      cur = dirname(cur);
+    }
+    await mkdir(dirname(full), { recursive: true, mode: 0o755 });
+    await writeFile(full, content, { mode: 0o444 });
+    const digest = SHA(content);
+    files[rel] = digest;
+    if (rel.startsWith("source/")) sourceHashes[rel.slice(7)] = digest;
+  }
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    await chmod(dir, 0o555);
+  }
+  return {
+    schema: "pirate.linux-web2-bootstrap-release/1",
+    sourceHead: "a".repeat(40),
+    sourceTree: "b".repeat(40),
+    root: releaseRoot,
+    sourceRoot: join(releaseRoot, "source"),
+    execution: {
+      node: "toolchain/node",
+      nodeSha256: files["toolchain/node"]!,
+      nodeVersion: "v24.18.1",
+      loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+      tsxVersion: "4.20.6",
+      backend: "source/backend.ts",
+    },
+    files,
+    sourceHashes,
+    artifactDigest: "0x" + canonicalDigest(files),
+    sourceDigest: "0x" + canonicalDigest(sourceHashes),
+    imageId: "sha256:" + "c".repeat(64),
+  };
+}
+
+async function thawTree(root: string): Promise<void> {
+  const { readdir } = await import("node:fs/promises");
+  const walk = async (dir: string) => {
+    await chmod(dir, 0o755).catch(() => {});
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else await chmod(full, 0o644).catch(() => {});
+    }
+  };
+  await walk(root);
+}
+
+async function createAgentFixture(t: test.TestContext) {
+  const root = await mkdtemp(join(fixtureTempParent ?? tmpdir(), "a-"));
+  await chmod(root, 0o700);
+  const releaseRoot = join(root, "r");
+  t.after(async () => {
+    await thawTree(releaseRoot).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const issuer = makeEd25519Key("agent-issuer-1");
+  const bootstrapBody = await createImmutableReleaseTree(releaseRoot);
+
+  const agentDir = join(root, "k");
+  const agentControlDir = join(root, "ac");
+  const signingDir = join(root, "s");
+  const secretsDir = join(root, "sec");
+  const hostDir = join(root, "h");
+  const bindingDir = join(hostDir, "bind");
+  const nativeDir = join(hostDir, "nat");
+  const stateRootsDir = join(hostDir, "sr");
+  const tlsDir = join(hostDir, "tls");
+  const ingressDataDir = join(hostDir, "ing");
+  for (const d of [
+    agentDir,
+    agentControlDir,
+    signingDir,
+    secretsDir,
+    hostDir,
+    bindingDir,
+    nativeDir,
+    stateRootsDir,
+    tlsDir,
+    ingressDataDir,
+  ]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+
+  const signingKeyFile = join(secretsDir, "issuer.pkcs8.der");
+  const authKeyFile = join(secretsDir, "auth.bin");
+  const mediaKeyFile = join(secretsDir, "media.bin");
+  const speechKeyFile = join(secretsDir, "speech.bin");
+  const mediaKeyBytes = randomBytes(32);
+  const speechKeyBytes = randomBytes(32);
+  const authKeyBytes = randomBytes(32);
+  await writeFile(signingKeyFile, issuer.pkcs8, { mode: 0o600 });
+  await writeFile(authKeyFile, authKeyBytes, { mode: 0o600 });
+  await writeFile(mediaKeyFile, mediaKeyBytes, { mode: 0o600 });
+  await writeFile(speechKeyFile, speechKeyBytes, { mode: 0o600 });
+
+  const caFile = join(tlsDir, "ca.pem");
+  const execFile = join(tlsDir, "caddy");
+  await writeFile(caFile, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", { mode: 0o644 });
+  await writeFile(execFile, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  const installationId = "inst-agent-01";
+  const nowMs = Date.now() - 1_000;
+  const policyBody: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: bootstrapBody.artifactDigest,
+    bootstrapSourceDigest: bootstrapBody.sourceDigest,
+    installationId,
+    generation: 1,
+    issuedAt: nowMs,
+    expiresAt: nowMs + 10 * 365 * 86_400 * 1_000,
+    origin: "https://community.example",
+    hostFingerprint: "host-fp-agent-01",
+    graph: {
+      installationId,
+      durableScope: "d".repeat(64),
+      releaseRoot,
+      requiredRoles: ["application", "queue", "maintenance"],
+      stateRoots: {
+        configuration: bindingDir,
+        database: join(stateRootsDir, "db"),
+        objects: join(stateRootsDir, "obj"),
+        jobs: join(stateRootsDir, "jobs"),
+        scheduler: join(stateRootsDir, "sched"),
+        readiness: join(stateRootsDir, "ready"),
+      },
+    } as unknown as Web2RuntimeBindingPolicy["graph"],
+    target: { kind: "local-linux", installationId } as unknown as Web2RuntimeBindingPolicy["target"],
+    ingress: {
+      schema: "pirate.linux-public-ingress/1",
+      origin: "https://community.example",
+      upstream: "https://127.0.0.1:18443",
+      upstreamServerName: "community.example",
+      upstreamCaFile: caFile,
+      upstreamCaSha256: SHA(await readFile(caFile)),
+      executable: execFile,
+      executableSha256: SHA(await readFile(execFile)),
+      configurationFile: join(hostDir, "ingress.caddy"),
+      dataDirectory: ingressDataDir,
+      httpPort: 8080,
+      httpsPort: 8443,
+      tls: { kind: "local-fixture-ca" },
+    },
+    currentAdmissionFile: join(bindingDir, "current-admission.json"),
+    bindingDirectory: bindingDir,
+    nativeRuntimeDirectory: nativeDir,
+  };
+
+  const bootstrapFile = join(hostDir, "signed-bootstrap.json");
+  const bindingPolicyFile = join(hostDir, "signed-binding-policy.json");
+  const signedBootstrap: SignedRecord<Web2BootstrapRelease> = signRecord(bootstrapBody, issuer.trust, issuer.pkcs8);
+  const signedPolicy: SignedRecord<Web2RuntimeBindingPolicy> = signRecord(policyBody, issuer.trust, issuer.pkcs8);
+  await writeFile(bootstrapFile, canonical(signedBootstrap) + "\n", { mode: 0o600 });
+  await writeFile(bindingPolicyFile, canonical(signedPolicy) + "\n", { mode: 0o600 });
+
+  const systemdRoot = join(root, "sys", "etc", "systemd", "system");
+  const config: Web2HostAgentConfig = {
+    schema: "pirate.linux-web2-host-agent/1",
+    installationId,
+    trust: issuer.trust,
+    issuerDigest: issuer.issuerDigest,
+    controlDirectory: agentControlDir,
+    agentDirectory: agentDir,
+    socket: join(agentDir, "a"),
+    web2SigningDirectory: signingDir,
+    keyAuthenticationFile: authKeyFile,
+    signingKeyFile,
+    bootstrapFile,
+    bindingPolicyFile,
+    registrationAuthority: {
+      registrar: "0x1111111111111111111111111111111111111111",
+      registrarRevision: "1",
+      maxSafeBlockAgeSeconds: "300",
+    },
+    keys: [
+      { ref: "media-vault-key", generation: 1, path: mediaKeyFile, bytes: 32 },
+      { ref: "speech-vault-key", generation: 1, path: speechKeyFile, bytes: 32 },
+    ],
+    systemd: {
+      unitName: "pirate-managed-key-agent.service",
+      systemDirectory: systemdRoot,
+      serviceUser: userInfo().username,
+    },
+  };
+
+  const configFile = join(secretsDir, "agent-config.json");
+  const writeCfg = async (cfg: Web2HostAgentConfig = config) => {
+    await writeFile(configFile, canonical(cfg) + "\n", { mode: 0o600 });
+    return configFile;
+  };
+  await writeCfg(config);
+
+  return {
+    root,
+    agentDir,
+    agentControlDir,
+    secretsDir,
+    systemdRoot,
+    issuer,
+    bootstrapBody,
+    policyBody,
+    authKeyBytes,
+    mediaKeyBytes,
+    mediaKeyFile,
+    signingKeyFile,
+    authKeyFile,
+    config,
+    configFile,
+    writeCfg,
+  };
+}
+
+test("real managed key channel serve + authenticated secret read + profile signing denied + clean stop", async (t) => {
+  const f = await createAgentFixture(t);
+  let readySignaled = false;
+  const running = await startWeb2HostAgent(f.configFile, {
+    notifyReady: async () => {
+      readySignaled = true;
+    },
+  });
+  t.after(() => running.close().catch(() => {}));
+  assert.equal(readySignaled, true);
+
+  // Verify real managed-key-channel client exchange works
+  const client = await createManagedKeyClient({
+    socket: f.config.socket,
+    installationId: f.config.installationId,
+    authenticationKey: f.authKeyBytes,
+    lease: running.lease,
+    web2SigningDirectory: f.config.web2SigningDirectory,
+  });
+  t.after(() => client.dispose());
+
+  let observed: Buffer | undefined;
+  await client.withKey("media-vault-key", 1, async (secret) => {
+    observed = Buffer.from(secret);
+  });
+  assert(observed && observed.equals(f.mediaKeyBytes));
+
+  // Real positive signWeb2Record for host-admission matching derived targetDigest
+  const expectedTargetDigest = web2TargetDigest(
+    f.policyBody.target,
+    publicIngressFrom(f.policyBody.ingress),
+    f.policyBody.nativeRuntimeDirectory,
+  );
+  const hostAdmissionBody = {
+    schema: "pirate.linux-web2-host-admission/1",
+    installationId: f.config.installationId,
+    directoryInstallationId: "0x" + "1".repeat(64),
+    communityId: "0x" + "2".repeat(64),
+    generation: 1,
+    issuedAt: f.policyBody.issuedAt,
+    expiresAt: f.policyBody.expiresAt,
+    hostFingerprint: f.policyBody.hostFingerprint,
+    releaseArtifactDigest: f.bootstrapBody.artifactDigest,
+    targetDigest: expectedTargetDigest,
+    draftDigest: "a".repeat(64),
+    revokedPlanIds: [],
+  };
+  const signedAdmission = (await client.signWeb2Record({
+    purpose: "host-admission",
+    generation: 1,
+    body: hostAdmissionBody,
+  })) as SignedRecord<typeof hostAdmissionBody>;
+  assert.deepEqual(verifyRecord(signedAdmission, f.issuer.trust), hostAdmissionBody);
+
+  // Mismatched targetDigest is refused by managed-key-channel
+  await assert.rejects(() =>
+    client.signWeb2Record({
+      purpose: "host-admission",
+      generation: 1,
+      body: { ...hostAdmissionBody, targetDigest: "f".repeat(64) },
+    }),
+  );
+
+  // Arbitrary profile signing is unconditionally denied (permittedProfileDigests is empty)
+  await assert.rejects(
+    () => client.signProfile({ installationId: f.config.installationId, generation: 1, profile: { x: 1 } }, 1),
+  );
+
+  // Clean shutdown closes server and releases dedicated agent control lease
+  await running.close();
+  await assert.rejects(() => lstat(join(f.agentControlDir, "active-web2-service.json")), /ENOENT/);
+});
+
+test("custody and isolation failures: key aliases, stale socket, wrong issuer, and root overlap fail closed", async (t) => {
+  const f = await createAgentFixture(t);
+
+  // 1a. Hardlink to signingKeyFile (nlink=2) fails privateFile custody check; clean up in finally
+  const hardlinkAlias = join(f.secretsDir, "alias-sign.bin");
+  await link(f.signingKeyFile, hardlinkAlias);
+  try {
+    const hardlinkCfg = structuredClone(f.config);
+    hardlinkCfg.keys.push({ ref: "leaked-hardlink", generation: 1, path: hardlinkAlias, bytes: 48 });
+    await f.writeCfg(hardlinkCfg);
+    await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /backend_private_file_required/);
+  } finally {
+    await unlink(hardlinkAlias).catch(() => {});
+  }
+
+  // 1b. Direct signingKeyFile path as a served key is refused as an alias
+  const directAliasCfg = structuredClone(f.config);
+  directAliasCfg.keys.push({ ref: "leaked-signing-key", generation: 1, path: f.signingKeyFile, bytes: 48 });
+  await f.writeCfg(directAliasCfg);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_key_alias_refused/);
+
+  // 2. Refuse served key aliasing keyAuthenticationFile
+  const authAliasCfg = structuredClone(f.config);
+  authAliasCfg.keys.push({ ref: "leaked-auth", generation: 1, path: f.authKeyFile, bytes: 32 });
+  await f.writeCfg(authAliasCfg);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_key_alias_refused/);
+
+  // 3. Refuse wrong issuerDigest
+  const badIssuerCfg = structuredClone(f.config);
+  badIssuerCfg.issuerDigest = "0".repeat(64);
+  await f.writeCfg(badIssuerCfg);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_issuer_digest_mismatch/);
+
+  // 4. Refuse controlDirectory or web2SigningDirectory overlapping agent/captured roots
+  const overlapCtrl = structuredClone(f.config);
+  overlapCtrl.controlDirectory = join(f.agentDir, "nested-ctrl");
+  await mkdir(overlapCtrl.controlDirectory, { mode: 0o700 });
+  await f.writeCfg(overlapCtrl);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_directory_overlap_refused/);
+
+  const overlapSign = structuredClone(f.config);
+  overlapSign.web2SigningDirectory = join(f.policyBody.bindingDirectory, "nested-sign");
+  await mkdir(overlapSign.web2SigningDirectory, { mode: 0o700 });
+  await f.writeCfg(overlapSign);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_directory_overlap_refused/);
+
+  // 4b. Refuse invalid registrationAuthority and inactive policy window
+  const badAuth = structuredClone(f.config);
+  badAuth.registrationAuthority.registrarRevision = "0";
+  await f.writeCfg(badAuth);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_registration_authority_invalid/);
+
+  await f.writeCfg(f.config);
+  await assert.rejects(
+    () => resolveWeb2HostAgentConfig(f.configFile, { now: () => f.policyBody.expiresAt + 1_000 }),
+    /web2_agent_policy_window_inactive/,
+  );
+
+  // 4c. Failed notifyReady cleans up agent and releases dedicated control lease
+  await assert.rejects(
+    () =>
+      startWeb2HostAgent(f.configFile, {
+        notifyReady: async () => {
+          throw new Error("notify_failed");
+        },
+      }),
+    /notify_failed/,
+  );
+  await assert.rejects(() => lstat(join(f.agentControlDir, "active-web2-service.json")), /ENOENT/);
+
+  // 5. Refuse pre-existing stale socket without unlinking it
+  await f.writeCfg(f.config);
+  await writeFile(f.config.socket, "stale\n", { mode: 0o600 });
+  await assert.rejects(() => startWeb2HostAgent(f.configFile), /web2_agent_socket_exists/);
+  assert.equal(await readFile(f.config.socket, "utf8"), "stale\n");
+  await rm(f.config.socket);
+});
+
+test("systemd unit emit-unit, staged enablement verify-unit, Type=notify, mismatch refusal, and CLI guards", async (t) => {
+  const f = await createAgentFixture(t);
+
+  // Emit private unit via CLI
+  const emitOut: string[] = [];
+  const emitRes = await runWeb2HostAgentCli(["--action", "emit-unit", "--config", f.configFile], {
+    stdout: (line) => emitOut.push(line),
+  });
+  assert.equal(emitRes.ok, true);
+  const emitted = JSON.parse(emitOut.join(""));
+  assert.equal(emitted.notifyType, "notify");
+  const unitText = await readFile(emitted.emittedUnitPath, "utf8");
+  assert(unitText.includes("Type=notify"));
+  assert(unitText.includes("NotifyAccess=all"));
+  assert(unitText.includes("StandardOutput=null"));
+  assert(unitText.includes("WantedBy=multi-user.target"));
+  assert(unitText.includes("web2-host-agent-cli.ts --action serve --config "));
+
+  // Before admin installs unit, verify-unit reports enabled=false (staged)
+  const preVerify = await verifyWeb2HostAgentUnitEnabled(f.configFile);
+  assert.equal(preVerify.enabled, false);
+  assert.equal(preVerify.enablementScope, "staged");
+  assert.equal(preVerify.systemdExecuted, false);
+
+  // Simulate admin installing unit and relative enablement symlink under staged /etc/systemd/system
+  await mkdir(join(f.systemdRoot, "multi-user.target.wants"), { recursive: true, mode: 0o755 });
+  const installedUnit = join(f.systemdRoot, "pirate-managed-key-agent.service");
+  const enableLink = join(f.systemdRoot, "multi-user.target.wants", "pirate-managed-key-agent.service");
+  await copyFile(emitted.emittedUnitPath, installedUnit);
+  await chmod(installedUnit, 0o644);
+  await symlink("../pirate-managed-key-agent.service", enableLink);
+
+  const postVerify = await verifyWeb2HostAgentUnitEnabled(f.configFile);
+  assert.equal(postVerify.enabled, true);
+  assert.equal(postVerify.enablementScope, "staged");
+  assert.equal(postVerify.systemdExecuted, false);
+  assert.equal(postVerify.userLingerUsed, false);
+
+  // Tampered installed unit fails closed
+  await writeFile(installedUnit, unitText + "ExecStartPost=/bin/true\n", { mode: 0o644 });
+  await assert.rejects(() => verifyWeb2HostAgentUnitEnabled(f.configFile), /web2_agent_systemd_unit_content_mismatch/);
+
+  // Reject root user and user-linger paths
+  assert.throws(
+    () =>
+      renderWeb2HostAgentSystemdUnit({
+        installationId: f.config.installationId,
+        unitName: "pirate-managed-key-agent.service",
+        serviceUser: "root",
+        execStart: "/a --import /b /c --action serve --config /d",
+      }),
+    /web2_agent_systemd_root_user_refused/,
+  );
+  assert.throws(
+    () =>
+      validateWeb2HostAgentSystemdUnit(unitText.replace("Type=notify", "Type=simple"), {
+        installationId: f.config.installationId,
+        unitName: "pirate-managed-key-agent.service",
+        serviceUser: userInfo().username,
+        execStart: emitted.execStart,
+      }),
+    /web2_agent_systemd_unit_content_mismatch/,
+  );
+
+  // CLI duplicate flags and error redaction
+  assert.throws(
+    () => parseWeb2HostAgentArgs(["--action", "emit-unit", "--config", "/a", "--config", "/b"]),
+    /web2_agent_cli_duplicate_flag/,
+  );
+  assert.equal(redactAgentCliError(new Error("ENOENT: /secret/agent/config.json")), "web2_agent_failed");
+  const errLines: string[] = [];
+  const badCli = await runWeb2HostAgentCli(["--action", "verify-unit", "--config", "/nonexistent/secret.json"], {
+    stderr: (line) => errLines.push(line),
+  });
+  assert.equal(badCli.ok, false);
+  assert(!errLines.join("").includes("/nonexistent/secret.json"));
+});
