@@ -201,10 +201,16 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("hosted_authorization_refused", 409);
         if (response.status === 409 && code === "enrollment_inactive")
           throw new CommunityError("enrollment_inactive", 409);
-        // A 5xx or 408 JSON reply on an active /redeem or a /status read
-        // leaves the outcome unknown (the service may already have dispatched
-        // registration), never a refusal; keep expired-at-start /redeem 5xx
-        // on hosted_request_refused so approval-expiry recovery still runs.
+        // Transient /status read failures (5xx or 408) stay failed as HTTP 503
+        // hosted_status_unavailable so callers preserve the ambiguous journal
+        // and retry reads without misclassifying the read as a refusal or an
+        // unsettled 200. Active /redeem 5xx or 408 stays unknown; expired-at-
+        // start /redeem 5xx stays hosted_request_refused for expiry recovery.
+        if (
+          path === "/status" &&
+          (response.status >= 500 || response.status === 408)
+        )
+          throw new CommunityError("hosted_status_unavailable", 503);
         if (
           uncertainServerError &&
           (response.status >= 500 || response.status === 408)
@@ -218,7 +224,12 @@ export function createHostedEnrollmentClient(
       return value;
     } catch (error) {
       if (error instanceof CommunityError) throw error;
-      throw new CommunityError("hosted_acknowledgement_unknown", 503);
+      throw new CommunityError(
+        path === "/status"
+          ? "hosted_status_unavailable"
+          : "hosted_acknowledgement_unknown",
+        503,
+      );
     }
   }
   function original(prepared: PreparedHostedEnrollment) {
@@ -274,8 +285,7 @@ export function createHostedEnrollmentClient(
         : { installationCommitment }),
     };
     const startedAt = clock();
-    const uncertainServerError =
-      path === "/status" || (path === "/redeem" && e.expiresAt > startedAt);
+    const uncertainServerError = path === "/redeem" && e.expiresAt > startedAt;
     const value = await post(
       path,
       proofs === undefined ? auth : { ...auth, recipientProofs: proofs },

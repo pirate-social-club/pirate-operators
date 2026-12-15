@@ -24,7 +24,7 @@ async function approve(f: Fixture) {
   return f.send("authorize", { signature: await f.sign(view.challenge) });
 }
 
-test("503 JSON on /redeem after dispatch and 5xx/408/timeout on /status settle via status read without refusal or second redeem", async () => {
+test("503 JSON on /redeem stays unknown, transient /status reads fail with HTTP 503 hosted_status_unavailable preserving journal, and read settles without second redeem", async () => {
   const f = await hostedWizardFixture({ scriptedInstallation: true });
   try {
     await approve(f);
@@ -55,6 +55,7 @@ test("503 JSON on /redeem after dispatch and 5xx/408/timeout on /status settle v
             "The operation was aborted due to timeout",
             "TimeoutError",
           );
+        if (statusFailures === 5) throw new TypeError("fetch failed");
       }
       return forward();
     });
@@ -75,14 +76,22 @@ test("503 JSON on /redeem after dispatch and 5xx/408/timeout on /status settle v
     assert.equal(journalAfterRedeem.phase, "unknown");
     assert.equal(journalAfterRedeem.enrollment, null);
 
-    // Four transient /status read failures (503, 504, 408, TimeoutError) must
-    // keep the ambiguous registration unknown without surfacing refusal and
-    // without issuing a second /redeem.
-    for (let i = 1; i <= 4; i++) {
-      view = await f.send("registration-status", {});
-      assert.equal(view.phase, "unknown");
-      assert.equal(view.registrationRetryRequired, true);
-      assert.equal(view.enrollmentStep, "confirm");
+    // Five transient /status read failures (503, 504, 408, TimeoutError,
+    // transport loss) must fail with HTTP 503 hosted_status_unavailable,
+    // preserve the ambiguous journal, and issue no second /redeem.
+    for (let i = 1; i <= 5; i++) {
+      const failed = await f.post("registration-status", {});
+      assert.equal(failed.status, 503);
+      assert.equal(failed.body.code, "hosted_status_unavailable");
+      assert.match(String(failed.body.error), /enrollment status/i);
+      const state = await f.state();
+      assert.equal(state.phase, "unknown");
+      assert.equal(state.registrationRetryRequired, true);
+      assert.equal(state.enrollmentStep, "confirm");
+      const journalDuringFailure = await saved(f.journal);
+      assert.equal(journalDuringFailure.pending, "redeem");
+      assert.equal(journalDuringFailure.phase, "unknown");
+      assert.equal(journalDuringFailure.enrollment, null);
       assert.equal(statusCalls, i);
       assert.equal(redeemCalls, 1);
       assert.equal(redeemForwards, 1);
@@ -90,9 +99,9 @@ test("503 JSON on /redeem after dispatch and 5xx/408/timeout on /status settle v
       assert.equal(f.broadcasts(), 1);
     }
 
-    // The fifth /status read succeeds and settles the dispatched registration.
+    // The sixth /status read succeeds and settles the dispatched registration.
     view = await f.send("registration-status", {});
-    assert.equal(statusCalls, 5);
+    assert.equal(statusCalls, 6);
     assert.equal(redeemCalls, 1);
     assert.equal(redeemForwards, 1);
     assert.equal(f.redeemDeliveries(), 1);
@@ -116,6 +125,49 @@ test("503 JSON on /redeem after dispatch and 5xx/408/timeout on /status settle v
     assert.equal(redeemForwards, 1);
     assert.equal(f.redeemDeliveries(), 1);
     assert.equal(f.broadcasts(), 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("408 JSON directly on /redeem after dispatch stays unknown and settles via status read without refusal or second redeem", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    await approve(f);
+
+    let redeemCalls = 0;
+    let redeemForwards = 0;
+    let statusCalls = 0;
+    f.interceptHosted(async (path, forward) => {
+      if (path === "/redeem") {
+        redeemCalls++;
+        redeemForwards++;
+        const real = await forward();
+        assert.equal(real.status, 200);
+        return Response.json({ error: "request_timeout" }, { status: 408 });
+      }
+      if (path === "/status") statusCalls++;
+      return forward();
+    });
+
+    let view = await f.install();
+    assert.equal(view.phase, "unknown");
+    assert.equal(view.registrationRetryRequired, true);
+    assert.equal(view.enrollmentStep, "confirm");
+    assert.equal(redeemCalls, 1);
+    assert.equal(redeemForwards, 1);
+    assert.equal(statusCalls, 0);
+    assert.equal(f.broadcasts(), 1);
+
+    view = await f.send("registration-status", {});
+    assert.equal(statusCalls, 1);
+    assert.equal(redeemCalls, 1);
+    assert.equal(redeemForwards, 1);
+    assert.equal(f.broadcasts(), 1);
+    assert.equal(view.registrationRetryRequired, false);
+    assert.equal(view.phase, "running");
+    assert.equal(view.enrollment?.operations[0]?.kind, "registration");
+    assert.equal(view.enrollment?.operations[0]?.state, "dispatched");
   } finally {
     await f.close();
   }
