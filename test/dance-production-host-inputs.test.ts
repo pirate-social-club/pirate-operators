@@ -161,7 +161,8 @@ function hostSimulation() {
     store: new DanceStore(db.asD1()), close: () => db.close() };
 }
 
-async function catalogueSimulation(options: { d1?: boolean; prepare?: (fixture: ReturnType<typeof hostSimulation>, selected: DanceSelectedSong, key: string) => void } = {}) {
+async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: number;
+  prepare?: (fixture: ReturnType<typeof hostSimulation>, selected: DanceSelectedSong, key: string) => void } = {}) {
   const f = hostSimulation(), { db, config, source } = f;
   db.sqlite.exec(readFileSync(new URL("../apps/community-wizard/infra/migrations/0011_manual_rewards.sql", import.meta.url), "utf8"));
   db.sqlite.exec("CREATE TABLE host_fixture_reference(resource_id TEXT PRIMARY KEY,revision INTEGER,active INTEGER)");
@@ -235,8 +236,9 @@ async function catalogueSimulation(options: { d1?: boolean; prepare?: (fixture: 
       assert.equal(request.interval.durationSamples, selected.durationSamples);
       const active = db.sqlite.prepare("SELECT * FROM host_fixture_reference WHERE resource_id=?").get(request.resourceId);
       assert.equal(active?.active, 1);
+      const now = Date.now(), leaseMs = options.referenceLeaseMs ?? 60_000;
       return { url: config.app.origin + "/api/media/" + request.resourceId + "/playback",
-        renewAt: Date.now()+30000, expiresAt: Date.now()+60000,
+        renewAt: now + leaseMs / 2, expiresAt: now + leaseMs,
         fence: { sql: "EXISTS(SELECT 1 FROM host_fixture_reference WHERE resource_id=? AND revision=? AND active=1)",
           values: [request.resourceId, Number(active!.revision)] } };
     } });
@@ -458,7 +460,8 @@ test("recursive_triggers OFF still refuses every REPLACE/INSERT OR REPLACE colli
 });
 
 test("genuine D1 ordinary select plus maximum aliases and complete pagination retain all guards below the 100-bind engine limit", async () => {
-  const f = await catalogueSimulation({ d1: true, prepare(model, selected, key) {
+  // Model media with the full default playback lease across both pages and the rollback check.
+  const f = await catalogueSimulation({ d1: true, referenceLeaseMs: 15 * 60_000, prepare(model, selected, key) {
     const aliases = Array.from({ length: 127 }, (_, i) => "page_alias_" + String(i).padStart(3, "0"));
     for (const [i, id] of aliases.entries()) model.db.sqlite.prepare("INSERT INTO community_accounts VALUES(?,?,?)").run(id, dh(6000+i), Date.now());
     model.change("dance_host_accounts", "actor", body => { body.knownAliases = ["actor", ...aliases].sort(); });
@@ -479,9 +482,16 @@ test("genuine D1 ordinary select plus maximum aliases and complete pagination re
     await f.store.atomic([page.fence], [f.engine!.db.prepare("INSERT INTO host_fixture_acceptance VALUES('page')").bind()]);
     const next = await f.catalogue.list(f.source.domain.communityId, "actor", f.key, page.page.cursor);
     assert.equal(next.page.choices.length, 1); assert.equal(next.page.cursor, null);
+    // The ordinary guard writes first. The inactive page must roll that write back.
+    const fences = [admitted.fence, page.fence];
     await f.engine!.db.prepare("UPDATE host_fixture_reference SET active=0").run();
-    await assert.rejects(f.store.atomic([page.fence], [f.engine!.db.prepare("INSERT INTO host_fixture_acceptance VALUES('must-refuse')").bind()]));
+    await assert.rejects(f.store.atomic(fences, [f.engine!.db.prepare("INSERT INTO host_fixture_acceptance VALUES('must-refuse')").bind()]),
+      { code: "dance_fence_changed", status: 409 });
     assert.equal(await f.engine!.db.prepare("SELECT id FROM host_fixture_acceptance WHERE id='must-refuse'").first(), null);
+    assert.equal(await f.engine!.db.prepare("SELECT count(*) AS n FROM dance_transaction_guards").first("n"), 0);
+    // Restoring only the reference must suffice with the original leases.
+    await f.engine!.db.prepare("UPDATE host_fixture_reference SET active=1").run();
+    await f.store.assert(fences);
     assert.ok(f.engine!.binds.every(n => n <= 100));
   } finally { await f.engine?.dispose(); f.close(); }
 });

@@ -1,0 +1,247 @@
+import { join } from "node:path";
+import { open, unlink } from "node:fs/promises";
+import type { Hex } from "viem";
+import { privateDirectory, rawDigest } from "../deploy/linux/backend-state.ts";
+import { readPrivateJSON, type TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import { parsePlan, parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
+import { managedDigest, ManagedPublishingJournal, selectionFor } from "../packages/release/managed-publishing-admission.ts";
+import { ownerBudgetCeiling, ownerBudgetKey, ownerLimitsDigest, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
+import { executeManagedWeb2Deploy, loadManagedWeb2Package, provisionManagedWeb2Journals, recoverManagedWeb2Deployment,
+  validateManagedWeb2Plan, verifyManagedWeb2DeploymentReadback, verifyManagedWeb2ProvisionedReadiness, verifyManagedWeb2PublishingReady,
+  type LoadedManagedWeb2Package, type ManagedHttpTransport, type ManagedWeb2DeploymentReadback, type ManagedWeb2PlanSummary,
+  type ManagedWeb2DeployIntent, type DeploymentVerifiedReceipt } from "./managed-web2-operations.ts";
+import { observeApproval, optional, remember, seal } from "./managed-install-host.ts";
+
+export interface InstallConfig {
+  packageDir: string;
+  stateDir: string;
+  profileHash: Hex;
+  accountId: string;
+  cloudTokenId: string;
+  bootstrapTokenId: string;
+  installationId: string;
+  registrationDigest: Hex;
+  serviceTrust: TrustAnchor;
+  hostTrust: TrustAnchor;
+  inputsTrust: TrustAnchor;
+  publisherPolicy: unknown;
+  planId: string;
+  planDigest: string;
+  draftDigest: Hex;
+  custody: { bindingDigest: Hex; writers: string[]; inventoryDigest: Hex };
+}
+
+export interface InstallPorts {
+  preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex): Promise<void>;
+  deploy(loaded: LoadedManagedWeb2Package, plan: ManagedWeb2PlanSummary): Promise<void>;
+  inspect(loaded: LoadedManagedWeb2Package): Promise<{
+    readback: ManagedWeb2DeploymentReadback; publishingDb: D1Database; recognitionDb: D1Database;
+  }>;
+  transport?: ManagedHttpTransport;
+}
+
+function freshPlan(prefix: string): ManagedWeb2PlanSummary {
+  return { stack: prefix, resources: [
+    { id: "Media", name: prefix + "-media", type: "Cloudflare.R2.Bucket", action: "create", publicAccess: false },
+    ...["", "Recognition"].flatMap(id => {
+      const name = id ? prefix + "-recognition" : prefix;
+      return [["Database", "D1.Database", "-db"], ["Jobs", "Queues.Queue", "-jobs"],
+        ["App", "Worker", ""], ["Consumer", "Queues.Consumer", ""]].map(([suffix, type, tail]) =>
+        ({ id: id + suffix, type: "Cloudflare." + type, name: name + tail, action: "create" as const }));
+    }),
+  ] };
+}
+
+function qualify(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
+  const { profile, publishing, recognition } = loaded, { custody } = config;
+  const signed = publishing.registrations[0];
+  insist(profile.prefix === profile.identity.prefix && profile.identity.packageProfile === "managed-web2" &&
+    /^[a-f0-9]{32}$/.test(config.accountId) && config.accountId.length === 32 && config.planId && rawDigest(config.planDigest) &&
+    canonical(config.serviceTrust) === canonical(profile.trust) && signed && publishing.registrations.length === 1 &&
+    !publishing.disabledAdmissionReferences.length && hashJson(signed) === config.registrationDigest &&
+    signed.body.scope.hostInstallationId === config.installationId &&
+    recognition.communities.length === 1 && canonical(recognition.communities[0]) === canonical(signed),
+    "install_registration_changed", 409);
+  managedDigest(config.draftDigest);
+  managedDigest(custody.inventoryDigest);
+  const r = signed.body, original = parsePlan(r.registrationOriginal.plan);
+  const policy = parsePolicyDocument(config.publisherPolicy);
+  insist(original.config.communityId === r.scope.communityId && hashJson(original.config) === r.configurationSha256 &&
+    policy.deployment.directory === r.deployment.directoryProfile.directory &&
+    canonical(original.config.policies.recognition) === canonical(recognition.profile) &&
+    recognition.binding.namespace === recognition.profile.namespace &&
+    hashJson(recognition.binding) === recognition.profile.providerBindingSha256 &&
+    custody.bindingDigest === recognition.profile.providerBindingSha256 &&
+    canonical(custody.writers) === canonical([profile.prefix + "-recognition"]), "install_catalog_custody_changed", 409);
+  requireOwnerGrantTime(r.grant);
+  return signed;
+}
+
+async function custodyProof(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
+  const proof = await readPrivateJSON<{evidenceDigest: Hex}>(join(config.stateDir, "catalog-custody.json"));
+  const expected = {
+    schema: "pirate.managed-catalog-custody/1", accountId: config.accountId, installationId: config.installationId,
+    profileHash: loaded.profileHash, binding: loaded.recognition.binding, writer: loaded.profile.prefix + "-recognition",
+    httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [],
+    evidenceDigest: managedDigest(proof.evidenceDigest),
+  };
+  insist(hashJson(proof) === config.custody.inventoryDigest && canonical(proof) === canonical(expected),
+    "install_sole_writer_unproved", 409);
+  return true;
+}
+
+// Only the exact prefixes of this fresh initialization can resume. In
+// particular no partial budget set or revoked registration can be healed.
+async function checkInitialState(pub: D1Database, rec: D1Database, loaded: LoadedManagedWeb2Package, resume: boolean) {
+  async function rows(db: D1Database, table: string) {
+    return (await db.withSession("first-primary").prepare("SELECT * FROM " + table + " LIMIT 6").all()).results;
+  }
+  const publishing = await rows(pub, "managed_publishing_installation");
+  const registrations = await rows(pub, "managed_publishing_registrations");
+  const windows = await rows(pub, "owner_budget_windows");
+  const counters = await rows(pub, "spending_budgets");
+  const admissions = await rows(pub, "managed_publishing_admissions");
+  const recognition = await rows(rec, "shared_recognition_installation");
+  const count = publishing.length + registrations.length + windows.length + counters.length + admissions.length + recognition.length;
+  if (!count) return;
+  const r = loaded.publishing.registrations[0]!;
+  insist(resume && publishing.length === 1 && !admissions.length && recognition.length <= 1 &&
+    registrations.length <= 1 && windows.length === registrations.length && counters.length === 5 * registrations.length &&
+    (!registrations.length || (registrations[0]!.record_json === canonical(r) &&
+      ["provisioning", "active"].includes(String(registrations[0]!.state)))) &&
+    (!recognition.length || (registrations[0]?.state === "active" &&
+      recognition[0]?.namespace === loaded.recognition.profile.namespace &&
+      recognition[0]?.profile_sha256 === loaded.recognition.profile.sha256 &&
+      recognition[0]?.journal_epoch === loaded.recognition.journal.epoch &&
+      recognition[0]?.restore_anchor_sha256 === loaded.recognition.journal.restoreAnchorSha256)),
+    "install_nonempty_database", 409);
+  await new ManagedPublishingJournal(pub, loaded.publishing).installation();
+}
+
+// The first statement uses the exact signed installation. A duplicate must
+// fail the whole native batch and leave the previously empty table untouched.
+async function proveRollback(db: D1Database, table: string, column: string, values: string[]) {
+  const insert = db.prepare("INSERT INTO " + table + " VALUES(" + values.map(() => "?").join(",") + ")").bind(...values);
+  let rejected = false;
+  try { await db.batch([insert, db.prepare("INSERT INTO " + table + " SELECT * FROM " + table)]); }
+  catch (error) {
+    rejected = error instanceof Error && error.message.includes("UNIQUE constraint failed: " + table + "." + column);
+  }
+  insist(rejected && (await db.withSession("first-primary").prepare("SELECT count(*) n FROM " + table)
+    .first<{n: number}>())?.n === 0, "install_rollback_unproved", 409);
+}
+
+async function budgets(db: D1Database, loaded: LoadedManagedWeb2Package) {
+  const signed = loaded.publishing.registrations[0]!, r = signed.body, g = r.grant;
+  await new ManagedPublishingJournal(db, loaded.publishing).registration(r);
+  const { scope, period } = ownerBudgetKey(g, "songs");
+  const session = db.withSession("first-primary");
+  const row = await session.prepare("SELECT record_json FROM managed_publishing_registrations WHERE admission_reference=? AND original_id=? AND state='active'")
+    .bind(r.admissionReference, r.scope.enrollmentId).first<{record_json: string}>();
+  const { results } = await session.prepare(`SELECT b.asset,b.ceiling FROM spending_budgets b JOIN owner_budget_windows w ON b.scope=w.scope
+    WHERE b.scope=? AND b.period=? AND w.valid_from=? AND w.expires_at=? AND w.limits_sha256=?`)
+    .bind(scope, period, g.validFrom, g.expiresAt, ownerLimitsDigest(g)).all<{asset: string; ceiling: string}>();
+  const assets = ["songs", "pin_adds", "pin_bytes", "recognition_requests", "post_fee_wei"] as const;
+  insist(row?.record_json === canonical(signed) && results.length === assets.length &&
+    assets.every(asset => results.some(b => b.asset === asset && b.ceiling === ownerBudgetCeiling(g, asset))),
+    "install_budget_changed", 409);
+}
+
+export async function runInstallation(action: string, config: InstallConfig, expected: Hex | undefined,
+  ports: InstallPorts, signer?: string): Promise<{action: string; commitment: Hex; sealDigest?: Hex; planDigest?: Hex; replayed?: true}> {
+  const { packageDir, stateDir, profileHash } = config, commitment = hashJson(config);
+  insist(["intent", "deploy", "recover", "init", "seal", "attach", "health"].includes(action) &&
+    (action === "intent" || expected === commitment), "install_intent_changed", 409);
+  await privateDirectory(stateDir);
+  const path = (key: string) => join(stateDir, key + ".json");
+  const lock = await open(path("install-lock"), "wx", 0o600);
+  try {
+    await lock.writeFile(JSON.stringify({ pid: process.pid, action, commitment }));
+    const loaded = await loadManagedWeb2Package(packageDir, managedDigest(profileHash));
+    const signed = qualify(config, loaded), r = signed.body;
+    const soleWriterVerified = await custodyProof(config, loaded);
+    const plan = freshPlan(loaded.profile.prefix);
+    const { planDigest } = validateManagedWeb2Plan(loaded, plan);
+    const intent = { commitment, planDigest, plan };
+    const result = { action, commitment };
+    if (action === "intent") {
+      await remember(path("installation"), intent);
+      return {...result, planDigest};
+    }
+    insist(canonical(await readPrivateJSON(path("installation"))) === canonical(intent), "install_intent_changed", 409);
+    const inspect = async () => {
+      const live = await ports.inspect(loaded), rb = live.readback;
+      verifyManagedWeb2DeploymentReadback(loaded, rb);
+      insist(rb.queues && rb.publishingDatabase.id !== rb.recognitionDatabase.id, "install_readback_incomplete", 409);
+      return live;
+    };
+    const options = { packageDir, expectedProfileHash: profileHash, stateDir, plan,
+      readbackDeployment: async () => (await inspect()).readback };
+    const prior = await optional<ManagedWeb2DeployIntent>(path("deploy-intent"));
+    const receipt = await optional<DeploymentVerifiedReceipt>(path("deployment-verified"));
+    if (!prior) {
+      insist(action === "deploy" && !receipt, "install_deployment_required", 409);
+      await ports.preflight?.(loaded, planDigest);
+      const outcome = await executeManagedWeb2Deploy({ ...options, dispatchDeploy: () => ports.deploy(loaded, plan) });
+      insist(outcome.ok, "install_recover_by_readback", 409);
+      return result;
+    }
+    insist(prior.profileHash === profileHash && prior.planDigest === planDigest && prior.liveDeployExecuted === true,
+      "install_deployment_changed", 409);
+    if (prior.phase !== "verified") {
+      insist(action === "recover", "install_recover_by_readback", 409);
+      await recoverManagedWeb2Deployment(options);
+      return result;
+    }
+    insist(receipt?.profileHash === profileHash && receipt.planDigest === planDigest, "install_receipt_changed", 409);
+    if (action === "deploy") {
+      verifyManagedWeb2DeploymentReadback(loaded, receipt);
+      return { ...result, replayed: true };
+    }
+    const { readback, publishingDb, recognitionDb } = await inspect();
+    for (const k of ["publishingWorker", "recognitionWorker", "publishingDatabase", "recognitionDatabase", "mediaBucket"] as const)
+      insist(canonical(receipt[k]) === canonical(readback[k]), "install_deployment_changed", 409);
+    if (action === "recover") return result;
+    const binding = { commitment, deployment: hashJson(receipt), inventory: config.custody.inventoryDigest,
+      rollback: ["managed_publishing_installation", "shared_recognition_installation"] };
+    const initialized = await optional(path("initialized"));
+    if (!initialized) {
+      insist(action === "init", "install_initialization_required", 409);
+      const progress = await optional(path("initializing"));
+      insist(progress === undefined || canonical(progress) === canonical(binding), "install_initialization_changed", 409);
+      await checkInitialState(publishingDb, recognitionDb, loaded, progress !== undefined);
+      if (progress === undefined) {
+        const { publishing: p, recognition: q } = loaded;
+        await proveRollback(publishingDb, binding.rollback[0]!, "origin", [p.origin, p.journal.epoch, p.journal.restoreAnchorSha256]);
+        await proveRollback(recognitionDb, binding.rollback[1]!, "namespace",
+          [q.profile.namespace, q.profile.sha256, q.journal.epoch, q.journal.restoreAnchorSha256]);
+        await remember(path("initializing"), binding);
+      }
+      await provisionManagedWeb2Journals({ ...options, publishingDb, recognitionDb, soleWriterVerified });
+    } else insist(canonical(initialized) === canonical(binding), "install_initialization_changed", 409);
+    await budgets(publishingDb, loaded);
+    await verifyManagedWeb2ProvisionedReadiness({ loaded, publishingDb, recognitionDb, transport: ports.transport });
+    if (!initialized) await remember(path("initialized"), binding);
+    if (action === "init") return result;
+    const sealDigest = await seal(config, hashJson(binding), {
+      schema: "pirate.linux-web2-managed-service-inputs/1", installationId: config.installationId,
+      serviceTrust: config.serviceTrust, registration: signed, publisherPolicy: config.publisherPolicy,
+      managedProfileHash: profileHash, managedProfileGeneration: 1,
+    }, action === "seal" ? signer : undefined);
+    if (action === "seal") return { ...result, sealDigest };
+    const evidence = await observeApproval(config, r, sealDigest);
+    const selection = selectionFor(r);
+    const observed = await new ManagedPublishingJournal(publishingDb, loaded.publishing).observation(r, selection.selectionDigest);
+    insist(observed.state === "attached", "install_approval_three_pending", 409);
+    if (action === "attach") {
+      await remember(path("attached"), evidence);
+      return result;
+    }
+    insist(canonical(await readPrivateJSON(path("attached"))) === canonical(evidence), "install_attachment_changed", 409);
+    await verifyManagedWeb2PublishingReady({ loaded, stateDir, expectedServiceProfileHash: profileHash,
+      communityId: r.scope.communityId, grantSha256: r.grant.sha256, expectedSelectionDigest: selection.selectionDigest,
+      expectedAdmissionReference: r.admissionReference, pinCustody: "community", transport: ports.transport });
+    return result;
+  } finally { await lock.close(); await unlink(path("install-lock")); }
+}

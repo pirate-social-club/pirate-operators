@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Miniflare } from "miniflare";
+import { createPublicClient, http } from "viem";
+import { seal, unseal } from "../apps/managed-moderation/protected-data.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { bootstrapCommand, type BootstrapTransport } from "../harness/enrollment-bootstrap.ts";
+import { requireCreatePlan } from "../harness/enrollment-bootstrap-alchemy.ts";
+import { verifyStockPackage, type StockPackage } from "../harness/enrollment-origin-package.ts";
+import { runOrigin } from "../harness/enrollment-origin.ts";
+import { hashJson, hashText, publicId } from "../packages/community/common.ts";
+import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
+import { directoryV3Abi } from "../packages/community/web2-directory.ts";
+import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
+import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
+
+// Collect the installed stock program using the real Alchemy context and empty
+// role config, as in fixtures/hosted-community-enrollment.ts. Only planning
+// metadata and provider effects below are simulated.
+async function collect(directory: string, pkg: StockPackage, adopt: boolean | undefined) {
+  const require = createRequire(join(directory, "package.json"));
+  const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
+  const outer = process.env;
+  try {
+    process.env = { PATH: outer.PATH, TMPDIR: tmpdir(), MANAGED_SERVICE_PACKAGE_PROFILE: "hosted-enrollment",
+      MANAGED_WEB2_PREFIX: pkg.prefix, MANAGED_WEB2_PLAN_ID: pkg.identity.planId,
+      MANAGED_WEB2_PACKAGE_DIGEST: hashJson(pkg) };
+    const E = await load("effect/Effect"), C = await load("effect/ConfigProvider");
+    const { StackContext } = await load("alchemy/StackContext");
+    const { AdoptPolicy } = await load("alchemy/AdoptPolicy");
+    const Output = await load("alchemy/Output");
+    const module = await import(pathToFileURL(join(directory, "alchemy.run.ts")).href);
+    const resources: Record<string, any> = {};
+    const bindings: Record<string, any[]> = {};
+    const stack = { name: module.default.stackName, stage: "managed", resources, bindings, actions: {} };
+    const program = module.selectedManagedResources.pipe(
+      E.provideService(StackContext, stack), E.provideService(C.ConfigProvider, C.fromUnknown({})));
+    await E.runPromise(adopt === undefined ? program : E.provideService(program, AdoptPolicy, adopt));
+    assert(Array.isArray(bindings.HostedService), "stock binding collection missing");
+    const database = resources.HostedDatabase, service = resources.HostedService;
+    const dbPlan = { resource: database, mode: "live", action: "create", props: { ...database.Props }, bindings: [] };
+    const env = { ...service.Props.env, DB: Output.of(service.Props.env.DB) };
+    const app = { resource: service, mode: "live", action: "create", props: { ...service.Props, env },
+      bindings: bindings.HostedService.map(({ sid, data }) => ({ sid, data, action: "create" })) };
+    const snapshot = { stack: { stack: pkg.prefix, stage: "managed" },
+      summary: { create: 2, update: 0, replace: 0, delete: 0, run: 0, noop: 0, orphaned: 0, adopted: 0 },
+      native: { defaultMode: "live", actions: {}, actionDeletions: {}, deletions: {}, cycleMembers: new Set(),
+        resources: { HostedDatabase: dbPlan, HostedService: app } } };
+    return { resources, Output, snapshot };
+  } finally { process.env = outer; }
+}
+
+// A declared binding can carry a second effect in its metadata. The SDK
+// also emits absent options as explicit undefined keys. Exercise both cases
+// on the native rows before the slower command and recovery scenarios.
+async function checkBindingMetadata(directory: string, pkg: StockPackage) {
+  const { snapshot, Output } = await collect(directory, pkg, false);
+  const validate = () => requireCreatePlan(snapshot, pkg, Output);
+  validate();
+  const items = snapshot.native.resources.HostedService.bindings;
+  for (const name of ["DB", "HOSTED_COMMUNITY_PROFILE"]) {
+    const item = items.find(entry => entry.sid === name)!;
+    const original = item.data;
+    item.data = { ...original, containers: undefined, hyperdrives: undefined, devRemote: undefined };
+    validate();
+    for (const [field, value] of Object.entries({ containers: [], hyperdrives: [], devRemote: false, unexpected: undefined })) {
+      item.data = { ...original, [field]: value };
+      assert.throws(validate, { message: "bootstrap_binding_metadata" }, name + " " + field);
+    }
+    item.data = original;
+  }
+}
+
+test("only the reviewed fresh pair can reach the disarmed registration plan after a lost reply", async () => {
+  const prefix = "pirate-bootstrap-fixture", serviceOrigin = "https://" + prefix + ".fixture.workers.dev";
+  const f = await hostedFixture({ serviceOrigin, registrarRevision: "9", maxBroadcastAttempts: 1,
+    controllerInitialWei: "0", publisherInitialWei: "0" }, { chainId: 6343 });
+  const mf = new Miniflare({ modules: true, script: "export default { fetch() { return new Response() } }", d1Databases: { DB: "bootstrap" },
+    compatibilityDate: "2026-08-06" });
+  try {
+    const configure = async (revision: bigint) => {
+      const hash = await f.wallet.writeContract({ address: f.directory, abi: directoryV3Abi,
+        functionName: "configureRegistrar", args: [f.policy.registrar, BigInt(f.state.clock + 86400), 32n, revision] });
+      await f.local.waitForTransactionReceipt({ hash });
+    };
+    for (let i = 1n; i < 8n; i++) await configure(i);
+    await f.mine();
+    const root = await mkdtemp(join(process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ?? tmpdir(), "bootstrap-"));
+    const directory = await mkdtemp(join(root, "operation-"));
+    const file = join(root, "request.json");
+    const accountId = "a".repeat(32), workerId = "b".repeat(32), databaseId = randomUUID(), versionId = randomUUID();
+    const request = { directory, prefix, accountId, projectId: randomUUID(), registrarReference: "FIXTURE_REFERENCE",
+      rpcUrl: "https://rpc.example/", configurationGateway: "https://gateway.example/ipfs/",
+      policy: policyDocument(f.policy) };
+    const save = (body: unknown) => writeFile(file, JSON.stringify(body), { mode: 0o600 });
+    await save(request);
+    const db = await mf.getD1Database("DB");
+    const state = publicId();
+    const dependencies = await ownedManagedPackageDependencies();
+    let fault = "", applies = 0, observedVersion: string = versionId;
+    let finish: () => Promise<void>;
+    const readback = {
+      async inspect() { return { versionId: observedVersion, armed: fault === "armed" }; },
+      async query(sql: string, params: string[]) {
+        assert.match(sql, /^SELECT /);
+        const statement = db.prepare(sql);
+        return (await (params.length ? statement.bind(...params) : statement).all()).results;
+      },
+    };
+    // The new Worker fills the final slot on the only supported page.
+    const unrelated = Array.from({ length: 99 }, (_, index) => ({ id: "other-" + index, tag: publicId().slice(2, 34) }));
+    const transport: BootstrapTransport = {
+      state, client: createPublicClient({ cacheTime: 0, transport: http(f.proxyUrl, { retryCount: 0 }) }), now: f.runtime.now,
+      async get(path) {
+        if (path === "/workers/subdomain") return { result: { subdomain: "fixture" } };
+        const scripts = path.startsWith("/workers/scripts?");
+        assert(scripts || path.startsWith("/d1/database?"));
+        const workers = [...unrelated];
+        if (fault === "full") workers.push({ id: "other-99", tag: "c".repeat(32) });
+        if (fault === "worker") workers.pop();
+        if (fault === "worker" || applies) workers.push({ id: prefix, tag: workerId });
+        const result = scripts ? workers :
+          (fault === "database" || applies ? [{ name: prefix + "-hosted-db", uuid: databaseId }] : []);
+        return { result, result_info: { page: 1, count: result.length, total_count: result.length,
+          total_pages: scripts && fault === "truncated" ? 2 : 1 } };
+      },
+      async create(deployment, pkg, authorize) {
+        // Simulate only the plan nodes. Keep the stock binding data, resource
+        // references and SDK expressions intact through the admission check.
+        const { resources, Output, snapshot } = await collect(deployment, pkg,
+          fault === "no-policy" ? undefined : fault === "adopt");
+        const database = resources.HostedDatabase, service = resources.HostedService;
+        const { HostedDatabase: dbPlan, HostedService: app } = snapshot.native.resources;
+        const env = app.props.env, bindings = app.bindings;
+        if (fault === "update") app.action = "update";
+        if (fault === "adopting") Object.assign(dbPlan, { adopting: true });
+        if (fault === "extra") app.bindings.push({ sid: "UNEXPECTED", action: "create", data: { bindings: [] } });
+        if (fault === "name") dbPlan.props.name = "other-db";
+        if (fault === "worker-name") app.props.name = "other-worker";
+        if (fault === "db-ref") env.DB = { databaseId: randomUUID() };
+        if (fault === "wrong-resource") env.DB = Output.of(service);
+        if (fault === "raw") env.DB = database;
+        function replaceBinding(name: string, change: Record<string, unknown>) {
+          const item = bindings.find(b => b.sid === name)!;
+          item.data = { bindings: [{ ...item.data.bindings[0], ...change }] };
+        }
+        if (fault === "payload") replaceBinding("HOSTED_COMMUNITY_PROFILE", { type: "secret_text" });
+        if (fault === "db-id") replaceBinding("DB", { databaseId: randomUUID() });
+        if (fault === "wrong-source") replaceBinding("DB", { databaseId: service.databaseId });
+        if (fault === "wrong-property") replaceBinding("DB", { databaseId: database.databaseName });
+        if (fault === "late") fault = "database";
+        if (fault === "late-full") fault = "full";
+        await authorize(snapshot, Output);
+        applies++;
+        assert.equal(applies, 1);
+        await runAlchemyD1Migrations(db as unknown as D1Database, join(deployment, "migrations"));
+        const relative = prefix + "/managed/", store = join(deployment, ".alchemy/state", relative);
+        await mkdir(store, { recursive: true, mode: 0o700 });
+        async function record(id: string, data: unknown) {
+          const name = id + ".json";
+          await writeFile(join(store, name), seal(JSON.stringify(data), state, "alchemy-state:" + relative + name),
+            { mode: 0o600, flag: "wx" });
+        }
+        const row = (resource: any) => ({ status: "created", providerMode: "live", instanceId: randomUUID(),
+          logicalId: resource.FQN, fqn: resource.FQN, resourceType: resource.Type, props: resource.Props });
+        const attr = { accountId, databaseId, databaseName: prefix + "-hosted-db" };
+        await record("HostedDatabase", { ...row(database), attr, bindings: [] });
+        finish = async () => {
+          const props = { ...service.Props, env: { ...service.Props.env, DB: attr } };
+          const bindings = Object.entries(props.env).map(([sid, text]) => ({ sid, data: { bindings: [
+            sid === "DB" ? { name: sid, type: "d1", databaseId } : { name: sid, type: "plain_text", text },
+          ] } }));
+          const bundle = hashText(JSON.stringify([{ hash: pkg.bundleSha256.slice(2), path: "worker.mjs" }])).slice(2);
+          await record("HostedService", { ...row(service), props, bindings, attr: { accountId, workerId, workerName: prefix,
+            versionId, url: serviceOrigin, hash: { bundle } } });
+          await record("__stack_output__", { profile: "hosted-enrollment", database: databaseId,
+            origin: serviceOrigin, planId: pkg.identity.planId });
+        };
+        throw Error("disconnected");
+      },
+      async origin() { return readback; },
+    };
+    const invoke = (...args: string[]) => bootstrapCommand(args, { dependencies, transport });
+    const plan = () => invoke("plan", file);
+    await assert.rejects(plan(), /permission/);
+    await configure(8n);
+    await f.mine();
+    for (const collision of ["worker", "database", "truncated", "full"]) {
+      fault = collision;
+      await assert.rejects(plan(), /inventory|collision/);
+    }
+    fault = "";
+    await save({ ...request, policy: { ...request.policy, registrarRevision: "8" } });
+    await assert.rejects(plan());
+    await save(request);
+    const preview = await plan();
+    assert.equal(preview.phase, "planned");
+    const manifest = await readFile(join(preview.deployment, "managed-web2-package.json"), "utf8");
+    await checkBindingMetadata(preview.deployment, JSON.parse(manifest));
+    const create = () => invoke("create", file, preview.review);
+    await assert.rejects(invoke("create", file, publicId()), /review/);
+    await save({ ...request, projectId: randomUUID() });
+    await assert.rejects(create(), /review/);
+    await save(request);
+    const refusals = {
+      "late-full": "inventory_full", late: "resource_collision",
+      update: "alchemy_resource", adopt: "alchemy_resource", "no-policy": "alchemy_resource",
+      adopting: "alchemy_resource", extra: "binding_changed", name: "alchemy_database",
+      "worker-name": "alchemy_profile", "db-ref": "binding_reference", payload: "binding_payload",
+      "db-id": "binding_expression", "wrong-source": "binding_source", "wrong-property": "binding_property",
+      "wrong-resource": "binding_reference", raw: "binding_reference",
+    };
+    for (const [operation, code] of Object.entries(refusals)) {
+      fault = operation;
+      await assert.rejects(create(), { message: "bootstrap_" + code }, operation);
+      assert(!(await readdir(directory)).includes("intent.json"));
+    }
+    assert.equal(applies, 0);
+    fault = "";
+    await assert.rejects(create(), /disconnected/);
+    await assert.rejects(create(), /unconfirmed/);
+    await assert.rejects(plan());
+    assert.equal(applies, 1);
+    assert(!(await readdir(directory)).includes("complete.json"));
+    // The original simulated apply finishes independently after disconnect.
+    await finish!();
+    const dbFile = prefix + "/managed/HostedDatabase.json", context = "alchemy-state:" + dbFile;
+    const path = join(preview.deployment, ".alchemy/state", dbFile);
+    const encrypted = await readFile(path, "utf8");
+    const adopting = { ...JSON.parse(unseal(encrypted, state, context)), adopting: true };
+    try {
+      await writeFile(path, seal(JSON.stringify(adopting), state, context));
+      await assert.rejects(create(), /unconfirmed/);
+    } finally { await writeFile(path, encrypted); }
+    fault = "truncated";
+    await assert.rejects(create(), /inventory/);
+    fault = "";
+    observedVersion = randomUUID();
+    await assert.rejects(create(), /bootstrap_worker_changed/);
+    observedVersion = versionId;
+    fault = "armed";
+    await assert.rejects(create(), /bootstrap_worker_changed/);
+    fault = "";
+    const result = await create();
+    assert(result.phase === "disarmed");
+    assert.deepEqual(await create(), result);
+    assert.deepEqual(result.target, { accountId, workerId, databaseId, projectId: request.projectId,
+      registrarReference: request.registrarReference, packageDigest: preview.packageDigest });
+    const pkg = await verifyStockPackage(result.deployment, result.target.packageDigest, true, dependencies);
+    assert.equal(pkg.dependencies.verifier, "owned-committed-lock");
+    await assert.rejects(verifyStockPackage(result.deployment, result.target.packageDigest, false), /stock_dependencies_changed/);
+    const selected = await f.permissionless();
+    const keys = generateKeyPairSync("ed25519"), installationId = "bootstrap-host";
+    const trust = { keyId: "issuer", spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+    const hostPolicy = signRecord({ schema: "pirate.web2-runtime-binding-policy/1", installationId,
+      graph: { installationId }, target: { installationId }, origin: selected.config.app.origin,
+      issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
+    const registration = await runOrigin(await mkdtemp(join(root, "origin-")), {
+      hostInstallationId: installationId, trust, hostPolicy, preparation: selected.body,
+    }, { ...readback, client: transport.client, now: transport.now, policy: parsePolicyDocument(pkg.configuration.policy),
+      target: { ...result.target, prefix }, async change() { assert.fail("no change permitted"); } }, "plan");
+    assert.equal(registration.phase, "disarmed");
+    assert.equal(registration.binding.registrarRevision, "9");
+    assert.equal(registration.binding.serviceOrigin, serviceOrigin);
+    assert.equal(registration.binding.target.databaseId, databaseId);
+    assert.equal(f.state.sendCount, 0);
+    await db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES('fixture',1)").run();
+    await assert.rejects(create(), /history/);
+    assert.equal(await db.prepare("SELECT count(*) FROM transaction_guards").first("count(*)"), 1);
+    await configure(9n);
+    await f.mine();
+    await assert.rejects(create(), /permission/);
+    const bundle = join(result.deployment, "worker/worker.mjs");
+    const original = await readFile(bundle);
+    try {
+      await writeFile(bundle, "export default {}");
+      await assert.rejects(create(), /stock_bundle_changed/);
+    } finally { await writeFile(bundle, original); }
+    assert.equal(applies, 1);
+    const evidence = { simulation: true, applies, preview, result, registration };
+    assert(!JSON.stringify(evidence).includes(state));
+    await writeFile(join(root, "evidence.json"), JSON.stringify(evidence), { mode: 0o600, flag: "wx" });
+    assert.deepEqual(JSON.parse(await readFile(join(root, "evidence.json"), "utf8")), evidence);
+  } finally {
+    await mf.dispose();
+    await f.close();
+  }
+});
+
+test("the executable has no arm, dependency override or unreviewed create mode", () => {
+  for (const args of [["arm-service", "/absent"], ["create", "/absent"], ["plan", "/absent", "--fixture"]]) {
+    const result = spawnSync(process.execPath, ["harness/enrollment-bootstrap.ts", ...args], { encoding: "utf8" });
+    assert.equal(result.status, 2);
+    assert.deepEqual(JSON.parse(result.stdout), { error: "bootstrap_arguments_invalid" });
+  }
+});

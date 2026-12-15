@@ -150,6 +150,7 @@ import {
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import linuxApplication from "../services/linux-community.ts";
 import { Miniflare } from "miniflare";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import {
   DISPOSABLE_CONTAINER_SCRIPT,
@@ -3417,6 +3418,17 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
     { mode: 0o600 },
   );
 
+  // Keep the same pair outside Linux's automatic port range through recovery
+  // and every stop/rebind gap. The claims leave TCP free for the real listeners.
+  const controlPorts = await leaseDistinctLoopbackPorts(2);
+  t.after(() => controlPorts.release());
+  const [frontPort, innerPort] = controlPorts.ports;
+  const [low, high] = (await readFile("/proc/sys/net/ipv4/ip_local_port_range", "utf8"))
+    .trim().split(/\s+/).map(Number);
+  for (const port of [frontPort, innerPort]) {
+    assert(port < low || port > high, `control port ${port} in Linux automatic range ${low}-${high}`);
+  }
+
   // Helper that boots an actual foreground control service (lease + createWeb2BootstrapInstallation
   // + startPairedOperator with beforeListen: resumeOriginal), matching web2-service.ts!
   const startControlService = async (
@@ -3448,7 +3460,6 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
       },
       wizardDir,
     );
-    const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
     try {
       const paired = await startPairedOperator({
         installationId: f.installationId,
@@ -3759,6 +3770,28 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
     }),
   );
   await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+
+  // With both TCP listeners down, a sibling fixture still cannot take either port.
+  await assert.rejects(async () => {
+    const competing = await leaseDistinctLoopbackPorts(1, { candidatePorts: [frontPort, innerPort] });
+    await competing.release();
+  }, /distinct_loopback_ports_exhausted/);
+
+  // An unrelated TCP listener can still take the front port. Startup must refuse
+  // that exact conflict and close the already-bound inner server.
+  const blocker = createNetServer();
+  blocker.listen(frontPort, "127.0.0.1");
+  await once(blocker, "listening");
+  try {
+    await assert.rejects(async () => {
+      const unexpected = await startControlService(f.gen2Bootstrap, f.successorPolicy);
+      await unexpected.shutdown();
+    }, { code: "EADDRINUSE", syscall: "listen", address: "127.0.0.1", port: frontPort });
+    assert(blocker.listening);
+    await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
+  } finally {
+    await new Promise<void>((resolve, reject) => blocker.close((err) => err ? reject(err) : resolve()));
+  }
 
   // 6. Repeat restart (control service restarted while gen-2 container is ALREADY running):
   //    restores public ingress cleanly without recreating or disrupting the running gen-2 container!

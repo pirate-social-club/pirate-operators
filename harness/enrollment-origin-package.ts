@@ -1,0 +1,66 @@
+import { readFile, readdir, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { build } from "esbuild";
+import { sha256, type Hex } from "viem";
+import { privateDirectory } from "../deploy/linux/backend-state.ts";
+import { readPrivateText } from "../deploy/linux/installed-records.ts";
+import { canonical, hashText, insist, object } from "../packages/community/common.ts";
+import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
+import { managedDependencyModules, verifyManagedDependencies } from "./community-dependencies.ts";
+import { managedFreshStackIdentity, type hostedCommunityPackage, type ManagedPackageDependencyInput } from "./managed-package.ts";
+
+export type StockPackage = Awaited<ReturnType<typeof hostedCommunityPackage>>["profile"];
+
+// Require the operator's reviewed, already installed stock package. Never
+// adopt another stack or run an entrypoint supplied by a previous deployment.
+export async function verifyStockPackage(directory: string, digest: Hex, rebuild: boolean, dependencies?: ManagedPackageDependencyInput) {
+  await privateDirectory(directory);
+  const file = async (name: string) => {
+    const path = join(directory, name);
+    insist(await realpath(path) === path, "stock_source_path_changed");
+    return readFile(path);
+  };
+  const raw = await readPrivateText(join(directory, "managed-web2-package.json"), 2 ** 21);
+  insist(hashText(raw) === digest, "stock_package_changed");
+  const pkg = JSON.parse(raw) as StockPackage;
+  const identity = managedFreshStackIdentity(pkg.identity);
+  const config = hostedCommunityConfiguration(pkg.configuration);
+  insist(raw === canonical(pkg) && pkg.schema === "pirate.hosted-community-package/1" &&
+    pkg.packageProfile === "hosted-enrollment" && identity.packageProfile === pkg.packageProfile &&
+    identity.prefix === pkg.prefix && !Object.hasOwn(pkg, "operatorSigning") &&
+    canonical(config) === canonical(pkg.configuration) && pkg.compatibilityDate === "2026-08-06",
+    "stock_profile_changed");
+  const selection = object(pkg.dependencies.selection);
+  const modules = dependencies?.modules ?? managedDependencyModules;
+  insist(selection.modules === modules && await realpath(join(directory, "node_modules")) === await realpath(modules) &&
+    (dependencies ? canonical(selection) === canonical(dependencies.provenance) :
+      selection.kind === "historical-retained" && pkg.dependencies.verifier === selection.kind),
+    "stock_dependencies_changed");
+  if (dependencies) await dependencies.verify();
+  else await verifyManagedDependencies();
+  const allowed = ["worker", "migrations", "package.json", "managed-web2-package.json",
+    "node_modules", "alchemy.run.ts", "protected-data.ts", "encrypted-state.ts", ".alchemy"];
+  insist((await readdir(directory)).every(name => allowed.includes(name)) &&
+    String(await file("package.json")) === '{"private":true,"type":"module"}\n', "stock_package_files_changed");
+  for (const name of ["alchemy.run.ts", "protected-data.ts", "encrypted-state.ts"]) {
+    const expected = await readFile(join("apps/managed-moderation", name));
+    insist((await file(name)).equals(expected), "stock_stack_changed");
+  }
+  const [migration] = config.schemaContext.migrations;
+  const sql = await file("migrations/0001_hosted_enrollment.sql");
+  insist(sql.equals(await readFile("packages/community/schema/hosted-enrollment.sql")) &&
+    sha256(sql).slice(2) === migration!.hash && (await readdir(join(directory, "migrations"))).length === 1,
+    "stock_migration_changed");
+  const worker = await file("worker/worker.mjs");
+  insist(sha256(worker) === pkg.bundleSha256 && (await readdir(join(directory, "worker"))).length === 1,
+    "stock_bundle_changed");
+  if (rebuild) {
+    // Same build as hostedCommunityPackage. Comparing the bytes rules out
+    // admission of a staging wrapper with otherwise identical bindings.
+    const bundle = await build({ entryPoints: ["services/hosted-community-worker.ts"], bundle: true, write: false,
+      platform: "browser", format: "esm", target: "es2024", external: ["node:*"], minify: true,
+      metafile: true, logLevel: "silent", legalComments: "none" });
+    insist(worker.equals(bundle.outputFiles[0]!.contents), "stock_worker_required");
+  }
+  return pkg;
+}

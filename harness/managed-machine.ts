@@ -1,0 +1,219 @@
+import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { parseArgs, promisify } from "node:util";
+import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import { bytes32, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { managedDigest } from "../packages/release/managed-publishing-admission.ts";
+import { assertManagedInfisicalLifetime, preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
+import { loadManagedWeb2Package } from "./managed-web2-operations.ts";
+
+interface Request {
+  operation: string;
+  config: string;
+  commitment: string;
+  projectId: string;
+  signer?: string;
+}
+
+interface Locator {
+  projectId: string;
+  environment: "staging";
+  secretPath: string;
+  secretName: string;
+  includeImports: false;
+  expandSecretReferences: false;
+}
+
+export interface MachinePorts {
+  now(): number;
+  login(): Promise<{
+    check(deadline: number): void;
+    read(locator: Locator): Promise<string>;
+  }>;
+  verify(url: string, options: RequestInit): Promise<Response>;
+  dispatch(request: Request, env: Record<string, string>): Promise<string>;
+}
+
+const existing = "machine_existing_operation_required";
+const changed = "machine_target_changed";
+const unverified = "machine_account_unverified";
+const unavailable = "machine_custody_unavailable";
+const approval = "machine_approval_required";
+const unknown = "machine_outcome_unknown";
+const expired = "machine_deadline_elapsed";
+const id = /^[a-f0-9]{32}(?![\s\S])/;
+
+function operationAllowed(action: unknown): asserts action is string {
+  // Creation requires a separate authorization. Only the install CLI opens the signer.
+  insist(typeof action === "string" && ["recover", "init", "seal", "attach", "health"].includes(action), existing);
+}
+
+async function protectedStep<T>(code: string, run: () => Promise<T>) {
+  try {
+    return await run();
+  } catch {
+    throw new CommunityError(code, 409);
+  }
+}
+
+async function targetFor(request: Request) {
+  const { operation, projectId, config, commitment } = request;
+  insist(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/.test(projectId), changed);
+  insist((await realpath(config)) === config, changed);
+  const input = object(await readPrivateJSON(config));
+  insist(hashJson(input) === bytes32(commitment), changed);
+  const { accountId, cloudTokenId, bootstrapTokenId, packageDir } = input;
+  insist(typeof accountId === "string" && id.test(accountId) &&
+    typeof cloudTokenId === "string" && id.test(cloudTokenId) &&
+    typeof bootstrapTokenId === "string" && id.test(bootstrapTokenId) && bootstrapTokenId !== cloudTokenId &&
+    typeof packageDir === "string" && (await realpath(packageDir)) === packageDir, changed);
+  const profileHash = bytes32(input.profileHash);
+  const loaded = await loadManagedWeb2Package(packageDir, profileHash);
+  const { prefix, identity } = loaded.profile;
+  const bindingDigest = bytes32(object(input.custody).bindingDigest);
+  insist(prefix === identity.prefix && identity.packageProfile === "managed-web2" &&
+    hashJson(loaded.recognition.binding) === bindingDigest, changed);
+  const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation});
+  return { accountId, cloudTokenId, prefix, targetDigest };
+}
+
+export async function launchManagedMachine(request: Request, ports: MachinePorts) {
+  const { projectId, operation, commitment } = request;
+  operationAllowed(operation);
+  if (operation === "seal") {
+    const signer = request.signer;
+    insist(signer && (await protectedStep(changed, () => realpath(signer))) === signer, changed);
+  } else insist(request.signer === undefined, changed);
+  const { accountId, cloudTokenId, prefix, targetDigest } = await protectedStep(changed, () => targetFor(request));
+  const session = await protectedStep(unavailable, () => ports.login());
+  const start = ports.now(), deadline = start + 900_000;
+  function check() {
+    const now = ports.now();
+    insist(now >= start && now < deadline, expired);
+    try {
+      session.check(deadline);
+    } catch {
+      throw new CommunityError(unavailable, 409);
+    }
+  }
+  async function read(secretName: string) {
+    check();
+    return protectedStep(unavailable, async () => {
+      const value = await session.read({
+        projectId, environment: "staging", secretPath: "/services/" + prefix + "/automation",
+        secretName, includeImports: false, expandSecretReferences: false,
+      });
+      insist(typeof value === "string" && value.length > 0 && value.length <= 16384 &&
+        value.trim() === value && !/[\x00-\x1f]/.test(value), unavailable);
+      return value;
+    });
+  }
+
+  // An administrator records the reviewed scope in a read-only installation folder.
+  // The verification endpoint only attests identity and lifetime.
+  const review = await read("MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase());
+  await protectedStep(approval, async () => {
+    const grant = object(JSON.parse(review));
+    exact(grant, ["scope", "commitment", "targetDigest", "projectId", "cloudTokenId", "validUntilMs"]);
+    insist(grant.scope === "existing-only" && grant.commitment === commitment &&
+      grant.targetDigest === targetDigest && grant.projectId === projectId && grant.cloudTokenId === cloudTokenId &&
+      typeof grant.validUntilMs === "number" && Number.isSafeInteger(grant.validUntilMs) &&
+      grant.validUntilMs > deadline + 30000, approval);
+  });
+
+  const auth = await read("CLOUDFLARE_API_TOKEN");
+  check();
+  await protectedStep(unverified, async () => {
+    const response = await ports.verify("https://api.cloudflare.com/client/v4/accounts/" + accountId + "/tokens/verify", {
+      method: "GET", headers: { authorization: "Bearer " + auth, accept: "application/json" },
+      redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000),
+    });
+    insist(response.status === 200 && !response.redirected, unverified);
+    const body = object(await response.json()), item = object(body.result);
+    insist(body.success === true && Array.isArray(body.errors) && !body.errors.length &&
+      item.status === "active" && item.id === cloudTokenId &&
+      (item.not_before === undefined || item.not_before === null || (typeof item.not_before === "string" && Date.parse(item.not_before) <= ports.now())) &&
+      typeof item.expires_on === "string" && Date.parse(item.expires_on) > deadline + 30000, unverified);
+  });
+
+  const env: Record<string, string> = {
+    CLOUDFLARE_ACCOUNT_ID: accountId,
+    CLOUDFLARE_API_TOKEN: auth,
+    PIRATE_M4_OPERATION: operation,
+    PIRATE_M4_SCOPE: "existing-only",
+    PIRATE_M4_TARGET_DIGEST: targetDigest,
+    PIRATE_M4_TOKEN_ID: cloudTokenId,
+    PIRATE_M4_DEADLINE_MS: String(deadline),
+  };
+  // Every existing M3b operation runs inspect(): check() reads catalog membership
+  // and stack() authenticates encrypted Alchemy state. Neither role is a signer.
+  for (const key of ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"]) {
+    env[key] = await read(key);
+  }
+  check();
+  return protectedStep(unknown, async () => {
+    const receipt = object(JSON.parse(await ports.dispatch(request, env)));
+    const sealing = operation === "seal";
+    exact(receipt, sealing ? ["action", "commitment", "sealDigest"] : ["action", "commitment"]);
+    insist(receipt.action === operation && receipt.commitment === commitment, unknown);
+    return { operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };
+  });
+}
+
+async function main() {
+  process.umask(0o077);
+  const { values } = parseArgs({ options: {
+    action: { type: "string" }, config: { type: "string" },
+    signer: { type: "string" }, commitment: { type: "string" }, project: { type: "string" },
+  }});
+  const { action, config, commitment, project } = values;
+  operationAllowed(action);
+  insist(config && commitment && project, changed);
+  const cli = fileURLToPath(new URL("./managed-install-cli.ts", import.meta.url));
+  insist((await realpath(cli)) === cli, changed);
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const credentials = process.env;
+  return launchManagedMachine({ operation: action, config, commitment, projectId: project, signer: values.signer }, {
+    now: Date.now,
+    async login() {
+      const sdk = await preflightManagedInfisicalGate({ env: {
+        INFISICAL_AUTH_MODE: "machine",
+        INFISICAL_CLIENT_ID: credentials.INFISICAL_CLIENT_ID,
+        INFISICAL_CLIENT_SECRET: credentials.INFISICAL_CLIENT_SECRET,
+      }});
+      return {
+        check(end) { assertManagedInfisicalLifetime(sdk, end); },
+        async read(locator) {
+          const item = await sdk.secrets().getSecret(locator);
+          insist(item.secretKey === locator.secretName && item.environment === locator.environment &&
+            item.secretPath === locator.secretPath && item.workspaceId === locator.projectId &&
+            !item.secretValueHidden, unavailable);
+          return item.secretValue;
+        },
+      };
+    },
+    verify: (url, options) => fetch(url, options),
+    async dispatch(req, env) {
+      const timeout = Number(env.PIRATE_M4_DEADLINE_MS) - Date.now();
+      insist(timeout > 0 && timeout <= 900000, expired);
+      const result = await promisify(execFile)(process.execPath,
+        [cli, "--action", req.operation, "--config", req.config, "--commitment", req.commitment,
+          ...(req.signer ? ["--signer", req.signer] : [])],
+        { cwd: root, env: { ...env, PATH: "/usr/bin:/bin",
+          ...(credentials.TMPDIR?.trim() ? { TMPDIR: credentials.TMPDIR } : {}) },
+          timeout, maxBuffer: 16384 });
+      insist(!result.stderr, unknown);
+      return result.stdout;
+    },
+  });
+}
+
+if (import.meta.main) {
+  main().then(receipt => process.stdout.write(JSON.stringify(receipt) + "\n")).catch(error => {
+    const codes = [existing, changed, unverified, unavailable, approval, unknown, expired];
+    const code = error instanceof CommunityError && codes.includes(error.code) ? error.code : changed;
+    process.stderr.write(JSON.stringify({error: code}) + "\n");
+    process.exitCode = 1;
+  });
+}

@@ -4,6 +4,17 @@
  * Pipe private JSON with pairingCode and mode. Never use command arguments or shell history for inputs.
  * Fresh mode takes communityName, domain, filebaseKey, elevenLabsKey and optional telegram.skip or
  * telegram.botToken. The operating agent manages DNS externally. The owner approves native prompts.
+ * Use a new private 0700 handoffDirectory. At each hold inspect STEP.json
+ * there and atomically supply STEP-ready.json (0600) with the event checkpoint.
+ * dns confirms the requested TXT and A records. enrollment and registration
+ * add report from arm-service and disarm respectively. Reconcile and disarm on
+ * interruption. Only delivery (exit 5) permits managed deploy. Stop both host
+ * processes, verify lease release, deliver, then start agent before service.
+ * Resume with a new pairingCode, mode resume, the same handoffDirectory, the
+ * delivery checkpoint and reviewed managed commitment. delivery-ready.json
+ * carries the stop handback, seal and delivery outputs, verified restart and
+ * scope. health-ready.json echoes scope with the attach and health outputs.
+ * See wizard-driver-handoff.ts for the operator attestations and field checks.
  * Returning mode takes only upgradeHandoff with confirmed=true and expectedCommunityId following
  * independent boot, identity, activation, session and post checks. Only a verified host without
  * practice support may use upgradeHandoff.expectPractice=false. It makes no setup changes.
@@ -28,6 +39,7 @@ import {
   type DriverInput,
   type PairedStateSnapshot,
 } from "./wizard-driver-protocol.ts";
+import { createDriverPostGate } from "./wizard-driver-post.ts";
 import { runWizardDriverFlow, type DriverBrowserSession } from "./wizard-driver-flow.ts";
 import { sendSanitizedNotification, type NotificationPayload } from "./wizard-driver-notify.ts";
 
@@ -83,7 +95,11 @@ interface PwContext {
   pages(): PwPage[];
   newPage(): Promise<PwPage>;
   route(url: string, handler: (route: PwRoute) => Promise<void>): Promise<void>;
-  request: { get(url: string, options?: { timeout?: number; maxRedirects: number }): Promise<PwApiResponse> };
+  request: {
+    get(url: string, options?: { timeout?: number; maxRedirects: number }): Promise<PwApiResponse>;
+    post(url: string, options: { timeout: number; maxRedirects: number; headers: Record<string, string>;
+      data: Record<string, unknown> }): Promise<PwApiResponse>;
+  };
   close(): Promise<void>;
 }
 
@@ -125,22 +141,6 @@ function loadWizardPlaywright(): PwChromium {
   }
 }
 
-async function registrationRecorded(context: PwContext, origin: string) {
-  const res = await context.request.get(origin + "/api/web2/state", { timeout: 10000, maxRedirects: 0 });
-  try {
-    if (!res.ok()) return false;
-    const { view } = (await res.json()) as {
-      view?: { registrationRetryRequired?: boolean; enrollment?: { operations: { kind: string }[] } };
-    };
-    return (
-      view?.registrationRetryRequired === false &&
-      view.enrollment?.operations.some((op) => op.kind === "registration")
-    );
-  } finally {
-    await res.dispose();
-  }
-}
-
 async function openIsolatedPlaywrightSession(
   origin: string,
   externalTmpdir: string,
@@ -149,7 +149,8 @@ async function openIsolatedPlaywrightSession(
   const profileDir = await mkdtemp(join(externalTmpdir, "pirate-wizard-driver-profile-"));
   let context: PwContext | undefined;
   let allowPairOnce = true;
-  let allowFreshMutations = false;
+  const gate = createDriverPostGate();
+  let verify: ((view: Record<string, any>, action: string) => boolean) | undefined;
 
   try {
     context = await chromium.launchPersistentContext(profileDir, {
@@ -165,8 +166,7 @@ async function openIsolatedPlaywrightSession(
       viewport: { width: 1280, height: 860 },
     });
     // Block all mutating POSTs (including mount auto-effects during /pair redirect)
-    // except a single POST /pair, until fresh state is explicitly confirmed.
-    const dispatched = new Set<string>();
+    // except a single POST /pair, until the current checkpoint is verified.
     await context.route(`${origin}/**`, async (route) => {
       const method = route.request().method();
       const pathname = new URL(route.request().url()).pathname;
@@ -179,47 +179,20 @@ async function openIsolatedPlaywrightSession(
         await route.continue();
         return;
       }
-      if (allowFreshMutations && method === "POST" && pathname.startsWith("/api/web2/")) {
+      if (method === "POST" && pathname.startsWith("/api/web2/") && route.request().url() === origin + pathname) {
         const action = pathname.slice("/api/web2/".length);
-        // The page can initiate work by itself. Never dispatch a second effect
-        // or a funding, renewal or recovery command from this session.
-        // The first reconcile may register the community. Later polls require
-        // a recorded operation so an uncertain first attempt cannot be replayed.
-        if (action === "reconcile" && dispatched.has(action)) {
-          const confirmed = await registrationRecorded(context!, origin).catch(() => false);
-          if (!confirmed || !allowFreshMutations) return route.abort("blockedbyclient");
-        }
-        const reads = [
-          "dns-check",
-          "storage-check",
-          "speech-check",
-          "installation-observe",
-          "reconcile",
-          "publishing-reconcile",
-          "activation-reconcile",
-        ];
-        const effects = [
-          "identity-save",
-          "dns-select",
-          "storage-save",
-          "speech-save",
-          "prepare",
-          "authorize",
-          "installation-prepare",
-          "install",
-          "redeem",
-          "publishing-prepare",
-          "publishing-authorize",
-          "publishing-attach",
-          "activation-prepare",
-          "activation-confirm",
-          "telegram-connect",
-        ];
-        if (reads.includes(action) || (effects.includes(action) && !dispatched.has(action))) {
-          dispatched.add(action);
-          await route.continue();
-          return;
-        }
+        const allowed = await gate.permit(action, async () => {
+          const state = await session.readState();
+          if (!state.ok) return false;
+          const view = state.snapshot.view as Record<string, any>;
+          if (view.busy !== false || view.registrationRetryRequired !== false ||
+              view.installationUnconfirmed !== false || !verify?.(view, action)) return false;
+          if (action !== "reconcile") return true;
+          const ops = view.enrollment?.operations;
+          return view.enrollmentStep === "settle" && Array.isArray(ops) && ops.length === 1 &&
+            ops[0].kind === "registration" && ops[0].state === "dispatched" && !!ops[0].transactionHash;
+        }).catch(() => false);
+        if (allowed) return route.continue();
       }
       await route.abort("blockedbyclient");
     });
@@ -231,10 +204,29 @@ async function openIsolatedPlaywrightSession(
     };
     let signingOrigin: string | null = null;
     let prompt: PwPage | null = null;
-    return {
-      allowMutations(allowed: boolean) {
-        allowFreshMutations = allowed;
+    async function postCheckpoint(action: "installation-observe" | "publishing-prepare", snapshot: PairedStateSnapshot) {
+      assertPageOrigin();
+      const { revision, selection } = snapshot.view;
+      if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+          !/^[a-f0-9]{64}$/.test(snapshot.csrf)) return false;
+      const data = action === "installation-observe" ? { revision } :
+        { revision, ownerWallet: (selection as { controller: string }).controller, rolesReviewed: true };
+      const response = await context!.request.post(origin + "/api/web2/" + action, {
+        timeout: 180_000, maxRedirects: 0, data,
+        headers: { Origin: origin, "Content-Type": "application/json", "X-Wizard-Token": snapshot.csrf },
+      });
+      try { return response.ok(); }
+      finally { await response.dispose(); }
+    }
+
+    const session: DriverBrowserSession = {
+      allowMutations(scope, check) {
+        gate.set(scope);
+        verify = check;
       },
+      activationHeld: gate.activationHeld,
+      observeInstallation: snapshot => postCheckpoint("installation-observe", snapshot),
+      preparePublishing: snapshot => postCheckpoint("publishing-prepare", snapshot),
       async goto(url: string) {
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
       },
@@ -337,6 +329,7 @@ async function openIsolatedPlaywrightSession(
         }
       },
     };
+    return session;
   } catch (error) {
     try {
       await context?.close();

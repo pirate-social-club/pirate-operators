@@ -67,6 +67,34 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(page.getByText("Enter a key.", { exact: true })).toBeVisible();
     await expect(heading("Connect your wallet")).toHaveCount(0);
 
+    // The runner rejects whitespace before probing. The refusal already
+    // answers the save, even if the state read has not returned yet.
+    const beforeInvalid = f.elevenlabs.calls.length;
+    const stateUrl = f.origin + "/api/web2/state";
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(stateUrl, async (route) => {
+      await held;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await key.fill("invalid fixture");
+      await Promise.all([page.waitForRequest(stateUrl), save.click()]);
+      await expect(page.getByText("That doesn’t look like an ElevenLabs key. Copy it again.", { exact: true })).toBeVisible();
+      await expect(page.locator('[data-error-code="speech_credential_key_invalid"]')).toBeVisible();
+      await expect(save).toBeDisabled();
+      await expect(key).toHaveValue("");
+      expect(await page.evaluate(() => sessionStorage.getItem("pirate.web2-speech-save-request"))).toBeNull();
+      expect((await page.content()).includes("invalid fixture")).toBe(false);
+    } finally {
+      release();
+    }
+    await expect(save).toBeEnabled();
+    await expect(page.locator('[data-error-code="speech_credential_key_invalid"]')).toBeVisible();
+    expect(f.elevenlabs.calls.length).toBe(beforeInvalid);
+    expect((await f.state()).speechCredential).toEqual({ state: "empty" });
+
     await key.fill("declined-key");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();

@@ -66,7 +66,6 @@ async function startJourney2Fixture(state: {
   audioGate: Promise<void> | null;
   instrumentalGate: Promise<void> | null;
   vocalsGate: Promise<void> | null;
-  dropCurrentInstrumental?: boolean;
   jobPhase: string;
   publishedInFeed: boolean;
   verifiedChallengeIds: string[];
@@ -74,6 +73,7 @@ async function startJourney2Fixture(state: {
 }) {
   let origin = "";
   let reserved = false;
+  const media: string[] = [];
   let masterUploaded = false;
   let sealed = false;
   let challengeCounter = 0;
@@ -82,7 +82,6 @@ async function startJourney2Fixture(state: {
     { slot: string; sha256: string; byteLength: number; state: string }
   >();
   const mp3 = tinyMp3Bytes();
-  const mp3Sha = createHash("sha256").update(mp3).digest("hex");
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -217,6 +216,7 @@ async function startJourney2Fixture(state: {
     }
     if (p === "/api/uploads" && m === "POST") {
       await readBody(req);
+      media.push("reserve");
       reserved = true;
       return json(res, 200, {
         submissionId: SUBMISSION_ID,
@@ -249,9 +249,11 @@ async function startJourney2Fixture(state: {
         if (!res.writableEnded) aborted = true;
       });
       await readBody(req);
+      media.push("PUT audio");
       if (state.audioGate) await state.audioGate;
       if (aborted || res.destroyed) return;
       masterUploaded = true;
+      media.push("uploaded audio");
       return json(res, 200, { uploaded: true });
     }
     if (p === `/api/uploads/${SUBMISSION_ID}/stems` && m === "GET") {
@@ -267,10 +269,21 @@ async function startJourney2Fixture(state: {
           sha256?: string;
           byteLength?: number;
         };
+        if (!body.sha256 || !body.byteLength)
+          return json(res, 400, { error: "invalid_request" });
+        const existing = stems.get(slot);
+        if (existing) {
+          if (
+            existing.sha256 !== body.sha256 ||
+            existing.byteLength !== body.byteLength
+          )
+            return json(res, 409, { error: "stem_slot_conflict" });
+          return json(res, 200, { stem: existing });
+        }
         const record = {
           slot,
-          sha256: body.sha256 ?? mp3Sha,
-          byteLength: body.byteLength ?? mp3.length,
+          sha256: body.sha256,
+          byteLength: body.byteLength,
           state: "reserved",
         };
         stems.set(slot, record);
@@ -279,16 +292,15 @@ async function startJourney2Fixture(state: {
       if (m === "PUT") {
         let aborted = false;
         res.on("close", () => {
-          if (!res.writableEnded) aborted = true;
+          if (!res.writableEnded) {
+            aborted = true;
+            media.push(`cancel ${slot}`);
+          }
         });
         await readBody(req);
+        media.push(`PUT ${slot}`);
         if (slot === "instrumental" && state.instrumentalGate) {
           await state.instrumentalGate;
-          if (state.dropCurrentInstrumental) {
-            state.dropCurrentInstrumental = false;
-            if (!res.writableEnded) res.destroy();
-            return;
-          }
         }
         if (slot === "vocals" && state.vocalsGate) {
           await state.vocalsGate;
@@ -297,12 +309,14 @@ async function startJourney2Fixture(state: {
         const existing = stems.get(slot);
         if (existing) {
           stems.set(slot, { ...existing, state: "sealed" });
+          media.push(`sealed ${slot}`);
         }
         return json(res, 200, { sealed: true });
       }
     }
     if (p === `/api/uploads/${SUBMISSION_ID}/seal` && m === "POST") {
       await readBody(req);
+      media.push("seal");
       sealed = true;
       return json(res, 200, { jobId: JOB_ID, postId: POST_ID });
     }
@@ -348,6 +362,8 @@ async function startJourney2Fixture(state: {
 
   return {
     origin,
+    media,
+    stems,
     mp3,
     close: () => new Promise<void>((r) => server.close(() => r())),
   };
@@ -395,7 +411,6 @@ for (const viewport of [
       audioGate: null as Promise<void> | null,
       instrumentalGate: null as Promise<void> | null,
       vocalsGate: null as Promise<void> | null,
-      dropCurrentInstrumental: false,
       jobPhase: "admission",
       publishedInFeed: false,
       verifiedChallengeIds: [] as string[],
@@ -556,33 +571,53 @@ for (const viewport of [
 
       const stopButton = page.getByRole("button", { name: "Stop", exact: true });
       await expect(stopButton).toBeVisible();
+      // Progress precedes stem reservation. Stop only once the PUT body is
+      // complete and its response is held, then require a client disconnect.
+      const held = ["reserve", "PUT audio", "uploaded audio", "PUT instrumental"];
+      const instrumental = {
+        slot: "instrumental",
+        sha256: "0x" + createHash("sha256").update(srv.mp3).digest("hex"),
+        byteLength: srv.mp3.length,
+        state: "reserved",
+      };
+      await expect.poll(() => srv.media).toEqual(held);
+      expect(srv.stems.get("instrumental")).toEqual(instrumental);
       await stopButton.click();
+      const stopped = [...held, "cancel instrumental"];
+      await Promise.all([
+        expect(page.locator("#song-track-title")).toBeVisible({ timeout: 5000 }),
+        expect.poll(() => srv.media).toEqual(stopped),
+      ]);
+      releaseInstrumental1();
 
-      // Stopping returns cleanly to Song; holding instrumental and vocals on
-      // resume proves recovered progress starts from the 1 already-confirmed file and
-      // advances to 2 of 3 files after instrumental completes.
-      await expect(page.locator("#song-track-title")).toBeVisible({
-        timeout: 5000,
-      });
+      // Resume with the same unsealed reservation and one confirmed file.
+      expect(srv.stems.get("instrumental")).toEqual(instrumental);
       let releaseInstrumental2!: () => void;
       let releaseVocals!: () => void;
-      state.dropCurrentInstrumental = true;
       state.instrumentalGate = new Promise<void>((resolvePromise) => {
         releaseInstrumental2 = resolvePromise;
       });
       state.vocalsGate = new Promise<void>((resolvePromise) => {
         releaseVocals = resolvePromise;
       });
-      releaseInstrumental1();
 
       await page.getByRole("button", { name: "Next", exact: true }).click();
+      const resumed = [...stopped, "PUT instrumental"];
       await expect(uploadingEl).toBeVisible({ timeout: 5000 });
       await expect(uploadingEl).toContainText("1 of 3 files");
+      await expect.poll(() => srv.media).toEqual(resumed);
+      expect(srv.stems.get("instrumental")).toEqual(instrumental);
       await expect(uploadingEl).not.toContainText("%");
       releaseInstrumental2();
       state.instrumentalGate = null;
 
+      const finalUpload = [...resumed, "sealed instrumental", "PUT vocals"];
       await expect(uploadingEl).toContainText("2 of 3 files", { timeout: 5000 });
+      await expect.poll(() => srv.media).toEqual(finalUpload);
+      expect(srv.stems.get("instrumental")).toEqual({
+        ...instrumental,
+        state: "sealed",
+      });
       await expect(uploadingEl).not.toContainText("%");
       releaseVocals();
       state.vocalsGate = null;
@@ -602,6 +637,9 @@ for (const viewport of [
       expect(reviewText.toLowerCase()).not.toContain("pirate");
       expect(reviewText).not.toContain("Nothing is published until");
 
+      const uploaded = [...finalUpload, "sealed vocals"];
+      expect(srv.media).toEqual(uploaded);
+
       // Post -> Processing -> Published -> survives reload.
       await page.getByRole("button", { name: "Post", exact: true }).click();
       await expect(
@@ -616,6 +654,7 @@ for (const viewport of [
       await expect(
         page.getByRole("link", { name: "View song", exact: true }),
       ).toHaveAttribute("href", `/#song-${POST_ID}`);
+      expect(srv.media).toEqual([...uploaded, "seal"]);
     } finally {
       await srv.close();
     }
@@ -635,7 +674,6 @@ for (const viewport of [
       audioGate: null as Promise<void> | null,
       instrumentalGate: null as Promise<void> | null,
       vocalsGate: null as Promise<void> | null,
-      dropCurrentInstrumental: false,
       jobPhase: "admission",
       publishedInFeed: false,
       verifiedChallengeIds: [] as string[],

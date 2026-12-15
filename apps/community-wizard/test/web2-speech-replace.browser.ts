@@ -236,7 +236,22 @@ test.describe("ElevenLabs key replacement", () => {
     };
     // Hold the fallback read, and any polls after a busy reply. Only an idle
     // runner may enable the next check.
-    const expectPendingRead = async (submit: () => Promise<void>, reply: "idle" | "busy" | "expired" = "idle") => {
+    const expectPendingRead = async (
+      submit: () => Promise<void>,
+      reply: "idle" | "busy" | "dropped" | "expired" = "idle",
+      refusal?: { code: string; error: string },
+    ) => {
+      const expectBlocked = async () => {
+        if (refusal) {
+          await w.expectStillReplacing(refusal.error);
+          await expect(page.locator(`[data-error-code="${refusal.code}"]`)).toBeVisible();
+          await expect(button("Save")).toHaveCount(0);
+          await expect(button("Check saved key")).toHaveCount(0);
+          await expect(page.getByLabel("ElevenLabs key")).toHaveValue("");
+          await w.expectNoKeyShown();
+        } else await expectUnconfirmed();
+        await expect(button("Check again")).toBeDisabled();
+      };
       const stateUrl = f.origin + "/api/web2/state";
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
@@ -250,6 +265,7 @@ test.describe("ElevenLabs key replacement", () => {
           return route.continue();
         }
         await held;
+        if (reply === "dropped") return route.abort("failed");
         if (reply === "expired") {
           return route.fulfill({ status: 403, json: { error: "operator_authorization_required" } });
         }
@@ -265,13 +281,12 @@ test.describe("ElevenLabs key replacement", () => {
       }, reply === "busy" ? {} : { times: 1 });
       try {
         await Promise.all([page.waitForRequest(stateUrl), submit()]);
-        await expectUnconfirmed();
-        await expect(button("Check again")).toBeDisabled();
+        await expectBlocked();
+        expect(reads).toBe(1);
         if (reply === "busy") {
           release();
           await expect.poll(() => reads).toBeGreaterThan(1);
-          await expectUnconfirmed();
-          await expect(button("Check again")).toBeDisabled();
+          await expectBlocked();
         }
       } finally {
         release();
@@ -365,6 +380,44 @@ test.describe("ElevenLabs key replacement", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await w.expectNoKeyShown();
 
+      // A whole 503 can follow a committed save. Even a coded 403 on the
+      // next check cannot answer it. Only the original request can.
+      await button(replaceHeading).click();
+      const beforeFailure = w.sent.length;
+      const unavailable = { code: "speech_credential_unavailable", error: "This server can’t keep an ElevenLabs key." };
+      await page.route("**/api/web2/speech-save", async (route) => {
+        const response = await route.fetch();
+        expect((await response.json()).view.outcome.state).toBe("saved");
+        await route.fulfill({ status: 503, json: unavailable });
+      }, { times: 1 });
+      await expectPendingRead(() => w.save(newKey), "busy", unavailable);
+      await expect(button("Check again")).toBeEnabled();
+      await w.expectStillReplacing(unavailable.error);
+      await page.unroute(f.origin + "/api/web2/state");
+      const original = w.sent[beforeFailure]!.requestId;
+      expect(original).toMatch(/^[0-9a-f]{32}$/);
+      const afterSave = f.elevenlabs.calls.length;
+      expect(await w.generation()).toBe(3);
+      const denied = { code: "origin_not_admitted", error: "The service refused this address." };
+      const refuseCheck = async (reply: "dropped" | "expired") => {
+        await page.route("**/api/web2/speech-reconcile", (route) =>
+          route.fulfill({ status: 403, json: denied }), { times: 1 });
+        await expectPendingRead(() => button("Check again").click(), reply, denied);
+      };
+      await refuseCheck("dropped");
+      await expect(button("Check again")).toBeEnabled();
+      await w.expectStillReplacing(denied.error);
+      await button("Check again").click();
+      await expect(heading("Your community is live")).toBeVisible();
+      expect(w.sent.slice(beforeFailure)).toEqual([
+        { action: "speech-save", requestId: original },
+        { action: "speech-reconcile", requestId: original },
+        { action: "speech-reconcile", requestId: original },
+      ]);
+      expect(f.elevenlabs.calls.length).toBe(afterSave);
+      expect(await w.generation()).toBe(3);
+      await w.expectNoKeyShown();
+
       // An expired pairing on the recovery read supersedes the warning.
       await button(replaceHeading).click();
       const beforeExpiry = w.sent.length;
@@ -374,8 +427,19 @@ test.describe("ElevenLabs key replacement", () => {
       await expect(button("Check again")).toHaveCount(0);
       await expect(page.getByText(unconfirmed, { exact: true })).toHaveCount(0);
       expect(w.sent.slice(beforeExpiry).map(({ action }) => action)).toEqual(["speech-save"]);
-      expect(f.elevenlabs.calls.length).toBe(probes);
-      expect(await w.generation()).toBe(2);
+      // Pairing again still finds that pending save. A new session expiry
+      // during recovery must also supersede a whole refusal.
+      await page.reload();
+      await expectUnconfirmed();
+      await refuseCheck("expired");
+      await expect(heading("Setup session ended")).toBeVisible();
+      await expect(page.getByText(denied.error, { exact: true })).toHaveCount(0);
+      await expect(button("Check again")).toHaveCount(0);
+      expect(w.sent.slice(beforeExpiry + 1)).toEqual([
+        { action: "speech-reconcile", requestId: w.sent[beforeExpiry]!.requestId },
+      ]);
+      expect(f.elevenlabs.calls.length).toBe(afterSave);
+      expect(await w.generation()).toBe(3);
       await w.expectNoKeyShown();
     } finally {
       await f.close();
