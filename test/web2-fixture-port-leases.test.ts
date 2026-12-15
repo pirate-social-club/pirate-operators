@@ -1,9 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
+import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 import {
   leaseDistinctLoopbackPorts,
@@ -233,6 +234,145 @@ describe("Linux Web2 fixture port leases", () => {
       );
     } finally {
       await parentLease.release();
+    }
+  });
+
+  it("skips ports with an existing IPv6 ::1 listener when IPv6 loopback is available", async (t) => {
+    const pool = await deriveFreeCandidatePool(4);
+    const occupiedPort = pool[0]!;
+    const blocker = createServer();
+    try {
+      blocker.listen({ host: "::1", port: occupiedPort, exclusive: true });
+      await once(blocker, "listening");
+    } catch (error) {
+      await closeServer(blocker).catch(() => {});
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EADDRNOTAVAIL" || code === "EAFNOSUPPORT") {
+        t.skip("ipv6_loopback_unavailable");
+        return;
+      }
+      throw error;
+    }
+
+    try {
+      const lease = await leaseDistinctLoopbackPorts(3, {
+        candidatePorts: pool,
+      });
+      try {
+        assert.equal(lease.ports.includes(occupiedPort), false);
+        assert.deepEqual(
+          [...lease.ports].sort((a, b) => a - b),
+          pool.slice(1).sort((a, b) => a - b),
+        );
+      } finally {
+        await lease.release();
+      }
+    } finally {
+      await closeServer(blocker);
+    }
+  });
+
+  it("coordinates simultaneous two-worker contention over a shared 6-port pool via stdin barrier", async () => {
+    const pool = await deriveFreeCandidatePool(6);
+    const workerScript = `
+      import { leaseDistinctLoopbackPorts } from ${JSON.stringify(
+        new URL("./fixtures/distinct-loopback-ports.ts", import.meta.url).href,
+      )};
+      const pool = JSON.parse(process.argv[1]);
+      const lease = await leaseDistinctLoopbackPorts(3, { candidatePorts: pool });
+      try {
+        process.stdout.write(JSON.stringify(lease.ports) + "\\n");
+        await new Promise((resolve) => {
+          process.stdin.resume();
+          process.stdin.once("end", resolve);
+        });
+      } finally {
+        await lease.release();
+      }
+    `;
+
+    const spawnWorker = (): ChildProcessByStdio<Writable, Readable, Readable> =>
+      spawn(
+        process.execPath,
+        ["--input-type=module", "-e", workerScript, JSON.stringify(pool)],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+    const readLine = (
+      child: ChildProcessByStdio<Writable, Readable, Readable>,
+      timeoutMs: number,
+    ): Promise<string> =>
+      new Promise((resolve, reject) => {
+        let out = "";
+        let err = "";
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`worker_timeout: stderr=${err}`));
+        }, timeoutMs);
+        const onData = (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          const nl = out.indexOf("\n");
+          if (nl >= 0) {
+            cleanup();
+            resolve(out.slice(0, nl));
+          }
+        };
+        const onErr = (chunk: Buffer) => {
+          err += chunk.toString("utf8");
+        };
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `worker_exited_early: code=${code} signal=${signal} stderr=${err}`,
+            ),
+          );
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.stdout.off("data", onData);
+          child.stderr.off("data", onErr);
+          child.off("exit", onExit);
+        };
+        child.stdout.on("data", onData);
+        child.stderr.on("data", onErr);
+        child.once("exit", onExit);
+      });
+
+    const childA = spawnWorker();
+    const childB = spawnWorker();
+    try {
+      const [lineA, lineB] = await Promise.all([
+        readLine(childA, 10_000),
+        readLine(childB, 10_000),
+      ]);
+      const portsA = JSON.parse(lineA) as number[];
+      const portsB = JSON.parse(lineB) as number[];
+      assert.equal(portsA.length, 3);
+      assert.equal(portsB.length, 3);
+      const combined = new Set([...portsA, ...portsB]);
+      assert.equal(
+        combined.size,
+        6,
+        `simultaneous worker leases overlapped: A=${JSON.stringify(portsA)} B=${JSON.stringify(portsB)}`,
+      );
+      assert.deepEqual(
+        [...combined].sort((a, b) => a - b),
+        [...pool].sort((a, b) => a - b),
+      );
+
+      // Release both workers cleanly via stdin EOF and verify exit 0.
+      childA.stdin.end();
+      childB.stdin.end();
+      const [[codeA], [codeB]] = await Promise.all([
+        once(childA, "exit") as Promise<[number | null, NodeJS.Signals | null]>,
+        once(childB, "exit") as Promise<[number | null, NodeJS.Signals | null]>,
+      ]);
+      assert.equal(codeA, 0);
+      assert.equal(codeB, 0);
+    } finally {
+      if (childA.exitCode === null && childA.signalCode === null) childA.kill("SIGKILL");
+      if (childB.exitCode === null && childB.signalCode === null) childB.kill("SIGKILL");
     }
   });
 });

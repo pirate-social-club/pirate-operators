@@ -124,19 +124,31 @@ async function acquireAbstractPortClaim(
   }
 }
 
-async function probeLoopbackTcpBind(port: number): Promise<boolean> {
+async function probeTcpHostBind(
+  host: "127.0.0.1" | "::1",
+  port: number,
+  ignoreUnavailable: boolean,
+): Promise<boolean> {
   const probe = createServer();
   try {
-    probe.listen({ host: "127.0.0.1", port, exclusive: true });
+    probe.listen({ host, port, exclusive: true });
     await once(probe, "listening");
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
+    if (ignoreUnavailable && (code === "EADDRNOTAVAIL" || code === "EAFNOSUPPORT")) {
+      return true;
+    }
     if (code === "EADDRINUSE" || code === "EACCES") return false;
     throw error;
   } finally {
     await closeServer(probe).catch(() => {});
   }
+}
+
+async function probeLoopbackTcpBind(port: number): Promise<boolean> {
+  if (!(await probeTcpHostBind("127.0.0.1", port, false))) return false;
+  return probeTcpHostBind("::1", port, true);
 }
 
 /** Lease `count` distinct unprivileged non-ephemeral Linux loopback ports using

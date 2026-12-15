@@ -1301,11 +1301,14 @@ export async function createDisposableCommunityHost(
   const root = await mkdtemp(join(baseTmp, rootPrefix));
   await chmod(root, 0o700);
 
-  const leasedPorts = await leaseDistinctLoopbackPortTriplet();
-  const [upstreamPort, ingressHttpPort, ingressHttpsPort] = leasedPorts.ports;
-  const releasePorts = leasedPorts.release;
+  let leasedPorts:
+    | Awaited<ReturnType<typeof leaseDistinctLoopbackPortTriplet>>
+    | undefined;
   let hosted: Awaited<ReturnType<typeof hostedFixture>> | undefined;
   try {
+  leasedPorts = await leaseDistinctLoopbackPortTriplet();
+  const [upstreamPort, ingressHttpPort, ingressHttpsPort] = leasedPorts.ports;
+  const releasePorts = leasedPorts.release;
   hosted = await hostedFixture(
     { challengeSeconds: 20 },
     {
@@ -1575,7 +1578,7 @@ process.on("SIGINT", stop);
   };
   } catch (error) {
     await hosted?.close().catch(() => {});
-    await releasePorts().catch(() => {});
+    await leasedPorts?.release().catch(() => {});
     await rm(root, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
