@@ -10,7 +10,7 @@ import { build } from "esbuild";
 import { privateDirectory } from "../apps/community-wizard/server/state.ts";
 import { bytes32, canonical, exact, hashJson, hashText, insist, object, text } from "../packages/community/common.ts";
 import { SUPPORTED_SIGNING_PURPOSES } from "../packages/community-setup/operator-signing-preflight.ts";
-
+export const MANAGED_GATE_EXECUTION_SECONDS = 900;
 export const managedPrefix = "pirate-managed-firstsong-20261105";
 export const managedOrigin = `https://${managedPrefix}.piratesocialclub.workers.dev`;
 import { MANAGED_MIGRATIONS, managedMigrations } from "./package-migrations.ts";
@@ -216,7 +216,7 @@ export async function managedPackage(
       "REGISTRATION_OPERATOR_PRIVATE_KEY",
     ],
     bounds: {
-      executionSeconds: 900,
+      executionSeconds: MANAGED_GATE_EXECUTION_SECONDS,
       healthSeconds: 60,
       providerRequests: 24,
       registrationTransactions: 1,
