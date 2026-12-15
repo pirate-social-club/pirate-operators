@@ -234,6 +234,58 @@ test.describe("ElevenLabs key replacement", () => {
       await w.expectStillReplacing(unconfirmed);
       await expect(button("Save")).toHaveCount(0);
     };
+    // Hold the fallback read, and any polls after a busy reply. Only an idle
+    // runner may enable the next check.
+    const expectPendingRead = async (submit: () => Promise<void>, reply: "idle" | "busy" | "expired" = "idle") => {
+      const stateUrl = f.origin + "/api/web2/state";
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let releasePoll!: () => void;
+      const polling = new Promise<void>((resolve) => { releasePoll = resolve; });
+      let reads = 0;
+      await page.route(stateUrl, async (route) => {
+        expect(route.request().method()).toBe("GET");
+        if (++reads > 1) {
+          await polling;
+          return route.continue();
+        }
+        await held;
+        if (reply === "expired") {
+          return route.fulfill({ status: 403, json: { error: "operator_authorization_required" } });
+        }
+        if (reply === "busy") {
+          // Change only the busy flag on the first response. Polls read the real idle state.
+          const response = await route.fetch();
+          expect(response.status()).toBe(200);
+          const state = await response.json();
+          state.view.busy = true;
+          return route.fulfill({ response, json: state });
+        }
+        await route.continue();
+      }, reply === "busy" ? {} : { times: 1 });
+      try {
+        await Promise.all([page.waitForRequest(stateUrl), submit()]);
+        await expectUnconfirmed();
+        await expect(button("Check again")).toBeDisabled();
+        if (reply === "busy") {
+          release();
+          await expect.poll(() => reads).toBeGreaterThan(1);
+          await expectUnconfirmed();
+          await expect(button("Check again")).toBeDisabled();
+        }
+      } finally {
+        release();
+        releasePoll();
+      }
+    };
+    const abortPost = async (action: "speech-save" | "speech-reconcile", submit: () => Promise<void>) => {
+      const url = f.origin + "/api/web2/" + action;
+      await page.route(url, (route) => route.abort(action === "speech-save" ? "timedout" : "failed"));
+      await Promise.all([
+        page.waitForEvent("requestfailed", (request) => request.url() === url && request.method() === "POST"),
+        submit(),
+      ]);
+    };
     try {
       await goLive(f);
       f.elevenlabs.accepted.add(newKey);
@@ -242,9 +294,11 @@ test.describe("ElevenLabs key replacement", () => {
 
       // The save times out before the runner sees it: the key saved during
       // setup is not mistaken for it.
-      await page.route("**/api/web2/speech-save", (route) => route.abort("timedout"), { times: 1 });
-      await w.save(newKey);
+      const timeOutSave = () => abortPost("speech-save", () => w.save(newKey));
+      await expectPendingRead(timeOutSave);
+      await expect(button("Check again")).toBeEnabled();
       await expectUnconfirmed();
+      await page.unroute(f.origin + "/api/web2/speech-save");
       await w.checkLayout("replace-key-unconfirmed", (name) => info.outputPath(name));
       await page.reload();
       await expectUnconfirmed();
@@ -263,18 +317,21 @@ test.describe("ElevenLabs key replacement", () => {
       expect(w.sent[1]!.requestId).toBe(w.sent[0]!.requestId);
 
       // The runner keeps the key, but its 200 reply is cut off.
+      const revision = (await f.state()).revision;
       let interceptedSaveReply = false;
       await page.route(
         "**/api/web2/speech-save",
         async (route) => {
           const reply = await (await route.fetch()).text();
-          expect(JSON.parse(reply).view.outcome.state).toBe("saved");
+          const { view } = JSON.parse(reply);
+          expect(view.outcome.state).toBe("saved");
+          expect(view.revision).toBe(revision);
           interceptedSaveReply = true;
           await route.fulfill({ status: 200, contentType: "application/json", body: reply.slice(0, -1) });
         },
         { times: 1 },
       );
-      await w.save(newKey);
+      await expectPendingRead(() => w.save(newKey));
       // The Wizard enables Check again after the save and its recovery read.
       // A failed read can settle the UI without a requestfinished event.
       const lostReplyTimeoutMs =
@@ -286,11 +343,15 @@ test.describe("ElevenLabs key replacement", () => {
       expect(await w.generation()).toBe(2);
       await page.reload();
       await expectUnconfirmed();
+      expect((await f.state()).revision).toBe(revision);
       // A check that fails leaves the save to check again.
-      await page.route("**/api/web2/speech-reconcile", (route) => route.abort("failed"), { times: 1 });
-      await button("Check again").click();
-      await expectUnconfirmed();
       const probes = f.elevenlabs.calls.length;
+      await expectPendingRead(() => abortPost("speech-reconcile", () => button("Check again").click()), "busy");
+      await expect(button("Check again")).toBeEnabled();
+      await expectUnconfirmed();
+      await page.unroute(f.origin + "/api/web2/state");
+      await page.unroute(f.origin + "/api/web2/speech-reconcile");
+      expect(f.elevenlabs.calls.length).toBe(probes);
       await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
       expect(f.elevenlabs.calls.length).toBe(probes);
@@ -302,6 +363,19 @@ test.describe("ElevenLabs key replacement", () => {
       // Answered, so a reload finishes.
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
+      await w.expectNoKeyShown();
+
+      // An expired pairing on the recovery read supersedes the warning.
+      await button(replaceHeading).click();
+      const beforeExpiry = w.sent.length;
+      await expectPendingRead(timeOutSave, "expired");
+      await expect(heading("Setup session ended")).toBeVisible();
+      await page.unroute(f.origin + "/api/web2/speech-save");
+      await expect(button("Check again")).toHaveCount(0);
+      await expect(page.getByText(unconfirmed, { exact: true })).toHaveCount(0);
+      expect(w.sent.slice(beforeExpiry).map(({ action }) => action)).toEqual(["speech-save"]);
+      expect(f.elevenlabs.calls.length).toBe(probes);
+      expect(await w.generation()).toBe(2);
       await w.expectNoKeyShown();
     } finally {
       await f.close();
