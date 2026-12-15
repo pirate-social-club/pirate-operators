@@ -200,17 +200,26 @@ const eventIdentity = (log: ConfigurationLog) =>
   `${log.blockHash}:${log.transactionHash}:${log.logIndex}`;
 
 /** Retained events first, then every block from the checkpoint to the head. The
- * checkpoint block is searched again so the two parts overlap. The caller
- * authenticates each event, and their order, whichever part it came from. */
+ * checkpoint block is searched again so the two parts overlap. On a cold read,
+ * the first log page may already be in flight; on a warm read, log queries
+ * wait until checkpoint validity and every retained event have been proven. */
 async function* historyPages(
   client: PublicClient,
   p: Web2DirectoryProfile,
   through: bigint,
   resume: Web2HistoryCheckpoint | undefined,
+  retained: readonly ConfigurationLog[],
+  cold?: {
+    first: Promise<IteratorResult<ConfigurationLog[]>>;
+    rest: AsyncGenerator<ConfigurationLog[]>;
+  },
 ): AsyncGenerator<readonly ConfigurationLog[]> {
-  const retained = (resume?.logs ?? []).filter(
-    (log) => log.blockNumber <= through,
-  );
+  if (cold) {
+    const first = await cold.first;
+    if (!first.done) yield first.value;
+    for await (const page of cold.rest) yield page;
+    return;
+  }
   yield retained;
   const known = new Set(retained.map(eventIdentity));
   const from = !resume
@@ -238,12 +247,14 @@ async function readDirectory(
   maximumSafeAge(maxSafeBlockAgeSeconds);
   const startedAt = now();
   queryTime(startedAt);
-  insist(
-    (await client.getChainId()) === p.chainId,
-    "wrong_application_chain",
-    503,
-  );
-  const safe = await client.getBlock({ blockTag: "safe" });
+  const [chainIdResult, safeResult] = await Promise.allSettled([
+    client.getChainId(),
+    client.getBlock({ blockTag: "safe" }),
+  ]);
+  if (chainIdResult.status === "rejected") throw chainIdResult.reason;
+  insist(chainIdResult.value === p.chainId, "wrong_application_chain", 503);
+  if (safeResult.status === "rejected") throw safeResult.reason;
+  const safe = safeResult.value;
   insist(
     typeof safe.number === "bigint" &&
       safe.number >= p.deploymentBlock &&
@@ -255,6 +266,60 @@ async function readDirectory(
   const through = safe.number,
     safeHash = sharedBytes32(safe.hash),
     blockTimestamp = safe.timestamp;
+  const cleanup = {
+    background: [] as Promise<unknown>[],
+    pinnedReads: undefined as readonly unknown[] | undefined,
+    pinnedSettled: false,
+    coldRest: !resume
+      ? configurationLogPages(client, p, p.deploymentBlock, through)
+      : undefined,
+  };
+  try {
+    return await readDirectoryAtSafeHead(
+      client,
+      p,
+      now,
+      maxSafeBlockAgeSeconds,
+      startedAt,
+      through,
+      safeHash,
+      blockTimestamp,
+      cleanup,
+      send,
+      cache,
+      checkpoints,
+      resume,
+    );
+  } finally {
+    if (!cleanup.pinnedSettled && cleanup.pinnedReads)
+      await Promise.allSettled(cleanup.pinnedReads);
+    if (cleanup.background.length > 0)
+      await Promise.allSettled(cleanup.background);
+    if (cleanup.coldRest)
+      await cleanup.coldRest.return(undefined).catch(() => {});
+  }
+}
+
+async function readDirectoryAtSafeHead(
+  client: PublicClient,
+  p: Web2DirectoryProfile,
+  now: () => bigint,
+  maxSafeBlockAgeSeconds: bigint,
+  startedAt: bigint,
+  through: bigint,
+  safeHash: Hex,
+  blockTimestamp: bigint,
+  cleanup: {
+    background: Promise<unknown>[];
+    pinnedReads: readonly unknown[] | undefined;
+    pinnedSettled: boolean;
+    coldRest: AsyncGenerator<ConfigurationLog[]> | undefined;
+  },
+  send?: IpfsTransport,
+  cache?: PublicIpfsCache,
+  checkpoints?: Web2HistoryCheckpoints,
+  resume?: Web2HistoryCheckpoint,
+) {
   const request = {
     address: p.directory,
     abi: directoryV3Abi,
@@ -269,22 +334,93 @@ async function readDirectory(
   // A load-balanced node may answer from behind the checkpoint. Its own state
   // and receipts still bound every retained event at or below its head.
   const anchor = resume && resume.through <= through ? resume : undefined;
-  const [
-    code,
-    row,
-    binding,
-    origin,
-    discoverable,
-    web2Verified,
-    hnsVerified,
-    web2Lease,
-    hnsLease,
-    web2AuthorityRow,
-    hnsAuthorityRow,
-    web2AcceptedGeneration,
-    hnsAcceptedGeneration,
-    anchorBlock,
-  ] = await Promise.all([
+  const retained = (resume?.logs ?? []).filter(
+    (log) => log.blockNumber <= through,
+  );
+  // Single-attempt slot for the previous historical block, keyed by height and
+  // hash. Valid events are sorted, so one slot captures adjacent same-block
+  // sharing without retaining history. Never used for safe head, final head
+  // confirmation, repeat reads, or cold retries.
+  let previousHistorical:
+    | {
+        blockNumber: bigint;
+        blockHash: Hex;
+        block: ReturnType<PublicClient["getBlock"]>;
+        code: ReturnType<PublicClient["getCode"]>;
+      }
+    | undefined;
+  const proveConfigurationLog = async (log: ConfigurationLog) => {
+    const receiptPromise = client.getTransactionReceipt({
+      hash: log.transactionHash,
+    });
+    const sameSlot =
+      previousHistorical &&
+      previousHistorical.blockNumber === log.blockNumber &&
+      previousHistorical.blockHash === log.blockHash;
+    const blockPromise = sameSlot
+      ? previousHistorical!.block
+      : client.getBlock({ blockNumber: log.blockNumber });
+    const codePromise = sameSlot
+      ? previousHistorical!.code
+      : client.getCode({ address: p.directory, blockNumber: log.blockNumber });
+    if (!sameSlot) {
+      previousHistorical = {
+        blockNumber: log.blockNumber,
+        blockHash: log.blockHash,
+        block: blockPromise,
+        code: codePromise,
+      };
+    }
+    const [receiptResult, blockResult, codeResult] = await Promise.allSettled([
+      receiptPromise,
+      blockPromise,
+      codePromise,
+    ]);
+    if (receiptResult.status === "rejected") throw receiptResult.reason;
+    if (blockResult.status === "rejected") throw blockResult.reason;
+    if (codeResult.status === "rejected") throw codeResult.reason;
+    const settledClient = Object.create(client, {
+      getTransactionReceipt: {
+        enumerable: true,
+        value: (args?: { hash?: Hex }) =>
+          args?.hash === log.transactionHash
+            ? Promise.resolve(receiptResult.value)
+            : client.getTransactionReceipt(
+                args as Parameters<PublicClient["getTransactionReceipt"]>[0],
+              ),
+      },
+      getBlock: {
+        enumerable: true,
+        value: (args?: { blockNumber?: bigint }) =>
+          args?.blockNumber === log.blockNumber
+            ? Promise.resolve(blockResult.value)
+            : client.getBlock(args as Parameters<PublicClient["getBlock"]>[0]),
+      },
+    }) as PublicClient;
+    const receipt = await authenticateConfigurationLog(settledClient, p, log);
+    return [receipt, codeResult.value] as const;
+  };
+  const track = <T>(promise: Promise<T>): Promise<T> => {
+    promise.catch(() => {});
+    cleanup.background.push(promise);
+    return promise;
+  };
+  const cold = cleanup.coldRest
+    ? { first: track(cleanup.coldRest.next()), rest: cleanup.coldRest }
+    : undefined;
+  const firstRetained =
+    resume &&
+    retained.length > 0 &&
+    retained[0]!.args.communityId === p.communityId &&
+    retained[0]!.args.revision === 1n &&
+    retained[0]!.blockNumber >= p.deploymentBlock &&
+    retained[0]!.blockNumber <= through
+      ? retained[0]!
+      : undefined;
+  let firstRetainedProof = firstRetained
+    ? track(proveConfigurationLog(firstRetained))
+    : undefined;
+  const pinned = [
     client.getCode({ address: p.directory, blockNumber: through }),
     client.readContract({ ...request, functionName: "getCommunity" }),
     client.readContract({ ...request, functionName: "getBinding" }),
@@ -305,7 +441,25 @@ async function readDirectory(
     client.readContract({ ...request, functionName: "getWeb2ProofGeneration" }),
     client.readContract({ ...request, functionName: "getHnsProofGeneration" }),
     anchor && client.getBlock({ blockNumber: anchor.through }),
-  ]);
+  ] as const;
+  cleanup.pinnedReads = pinned;
+  const [
+    code,
+    row,
+    binding,
+    origin,
+    discoverable,
+    web2Verified,
+    hnsVerified,
+    web2Lease,
+    hnsLease,
+    web2AuthorityRow,
+    hnsAuthorityRow,
+    web2AcceptedGeneration,
+    hnsAcceptedGeneration,
+    anchorBlock,
+  ] = await Promise.all(pinned);
+  cleanup.pinnedSettled = true;
   const web2Authority = Object.freeze({
     verifier: web2AuthorityRow[0],
     generation: web2AuthorityRow[1],
@@ -369,7 +523,14 @@ async function readDirectory(
   const verified: ConfigurationLog[] = [];
   let last: ConfigurationLog | undefined;
   let configurationEvidence: ConfigurationEvidence | undefined;
-  for await (const page of historyPages(client, p, through, resume))
+  for await (const page of historyPages(
+    client,
+    p,
+    through,
+    resume,
+    retained,
+    cold,
+  ))
     for (const log of page) {
       insist(
         log.args.communityId === p.communityId &&
@@ -384,10 +545,12 @@ async function readDirectory(
         "configuration_history_conflict",
         503,
       );
-      const [receipt, historicalCode] = await Promise.all([
-        authenticateConfigurationLog(client, p, log),
-        client.getCode({ address: p.directory, blockNumber: log.blockNumber }),
-      ]);
+      const proof =
+        firstRetainedProof && log === firstRetained
+          ? firstRetainedProof
+          : proveConfigurationLog(log);
+      if (log === firstRetained) firstRetainedProof = undefined;
+      const [receipt, historicalCode] = await proof;
       insist(
         historicalCode && keccak256(historicalCode) === p.directoryCodeHash,
         "directory_code_changed",
