@@ -489,7 +489,11 @@ export async function createWeb2Setup(
   /** Recover from a refusal caused by an expired approval: record a
    * registration that got through before the deadline, or renew the approval.
    * False leaves the refusal as it was. */
-  async function recoverApproval(error: unknown, action: string): Promise<boolean> {
+  async function recoverApproval(
+    error: unknown,
+    action: string,
+    options: { skipStatusRead?: boolean } = {},
+  ): Promise<boolean> {
     const { renewable, expired } = isRenewableApprovalFailure(
       error,
       journal,
@@ -498,7 +502,7 @@ export async function createWeb2Setup(
     );
     if (!renewable) return false;
     const sentBefore = registrationOf(journal)?.state === "dispatched";
-    if (expired && journal.controllerSignature) {
+    if (expired && journal.controllerSignature && !options.skipStatusRead) {
       const status = await client
         .status(journal.prepared!, journal.controllerSignature)
         .catch((refused) => {
@@ -669,6 +673,9 @@ export async function createWeb2Setup(
     // reload or another tab cannot redeem on its own.
     const ambiguousBefore = registrationAmbiguous();
     let keepPending = false;
+    let statusRecheckFailed = false;
+    let recheckedNoRegistration = false;
+    let alreadyExpiredBeforeRedeem = false;
     busy = true;
     try {
       if (action === "resume-prepare") {
@@ -1027,35 +1034,62 @@ export async function createWeb2Setup(
         ) {
           await requireVerifiedSpeech();
         }
-        if (action === "redeem" || reconcileFirstRegistration)
-          await hosted.requireCurrent();
-        journal.revision++;
-        // A failed status read cannot settle or hide an earlier unknown effect.
-        if (action !== "reconcile" || !journal.pending) journal.pending = action;
-        journal.phase = "pending";
-        await save();
-        if (reconcileFirstRegistration) {
-          // This reconcile redeems: store the registration marker first.
-          journal.pending = "redeem";
-          await save();
+        let statusResult: HostedEnrollmentStatus | null = null;
+        if (action === "redeem" && ambiguousBefore) {
+          let currentStatus: HostedEnrollmentStatus;
+          try {
+            currentStatus = await client.status(
+              journal.prepared,
+              journal.controllerSignature,
+            );
+          } catch (error) {
+            statusRecheckFailed = true;
+            throw error;
+          }
+          if (
+            registrationOf({ enrollment: currentStatus }) !== undefined ||
+            currentStatus.operations.length > 0
+          ) {
+            statusResult = currentStatus;
+          } else {
+            recheckedNoRegistration = true;
+            alreadyExpiredBeforeRedeem = journal.prepared.expiresAt <= clock();
+          }
         }
-        journal.enrollment =
-          action === "redeem" || reconcileFirstRegistration
-            ? await client.redeem(
-                journal.prepared,
-                journal.controllerSignature,
-                journal.installationCommitment ?? undefined,
-              )
-            : action === "topup"
-              ? await client.topup(
+        if (statusResult !== null) {
+          journal.enrollment = statusResult;
+          if (!hasRegistration()) keepPending = true;
+        } else {
+          if (action === "redeem" || reconcileFirstRegistration)
+            await hosted.requireCurrent();
+          journal.revision++;
+          // A failed status read cannot settle or hide an earlier unknown effect.
+          if (action !== "reconcile" || !journal.pending) journal.pending = action;
+          journal.phase = "pending";
+          await save();
+          if (reconcileFirstRegistration) {
+            // This reconcile redeems: store the registration marker first.
+            journal.pending = "redeem";
+            await save();
+          }
+          journal.enrollment =
+            action === "redeem" || reconcileFirstRegistration
+              ? await client.redeem(
                   journal.prepared,
                   journal.controllerSignature,
-                  journal.recipientProofs,
+                  journal.installationCommitment ?? undefined,
                 )
-              : await client.status(
-                  journal.prepared,
-                  journal.controllerSignature,
-                );
+              : action === "topup"
+                ? await client.topup(
+                    journal.prepared,
+                    journal.controllerSignature,
+                    journal.recipientProofs,
+                  )
+                : await client.status(
+                    journal.prepared,
+                    journal.controllerSignature,
+                  );
+        }
         journal.phase =
           journal.observation?.state === "running"
             ? "running"
@@ -1253,10 +1287,21 @@ export async function createWeb2Setup(
     } catch (refused) {
       let error = refused,
         recovered = false;
-      try {
-        recovered = await recoverApproval(refused, action);
-      } catch (unrecovered) {
-        error = unrecovered;
+      const statusAuthorizationRefused =
+        refused instanceof CommunityError &&
+        refused.code === "hosted_authorization_refused";
+      if (!statusRecheckFailed || statusAuthorizationRefused) {
+        try {
+          recovered = await recoverApproval(refused, action, {
+            skipStatusRead:
+              recheckedNoRegistration &&
+              (alreadyExpiredBeforeRedeem ||
+                (refused instanceof CommunityError &&
+                  refused.code === "enrollment_inactive")),
+          });
+        } catch (unrecovered) {
+          error = unrecovered;
+        }
       }
       if (
         !recovered &&
@@ -1279,10 +1324,11 @@ export async function createWeb2Setup(
       await save();
       if (
         !recovered &&
-        !(
-          error instanceof CommunityError &&
-          error.code === "hosted_acknowledgement_unknown"
-        )
+        ((statusRecheckFailed && !statusAuthorizationRefused) ||
+          !(
+            error instanceof CommunityError &&
+            error.code === "hosted_acknowledgement_unknown"
+          ))
       )
         throw error;
     } finally {
