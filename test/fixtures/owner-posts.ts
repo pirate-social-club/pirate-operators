@@ -21,11 +21,12 @@ import { postsAbi } from "../../packages/community/post-chain.ts";
 export function ownerPostsFixture(
   signer: PrivateKeyAccount,
   config: CommunityConfig,
+  now: () => number = Date.now,
 ) {
   const code = "0x6000",
     blockHash = (number: bigint) =>
       keccak256(stringToHex(`owner fixture block ${number}`));
-  const sent: { raw: Hex; mined: boolean; block: bigint }[] = [];
+  const sent: { raw: Hex; mined: boolean; block: bigint; timestamp?: bigint }[] = [];
   let broadcasts = 0;
   const decode = (raw: Hex) => {
     const call = decodeFunctionData({
@@ -105,9 +106,12 @@ export function ownerPostsFixture(
       includeTransactions?: boolean;
     }) => {
       const inBlock = minedTx().filter((t) => t.block === blockNumber);
+      const blockTimestamp =
+        inBlock[0]?.timestamp ?? BigInt(Math.floor(now() / 1000));
       return {
         number: blockNumber,
         hash: blockHash(blockNumber),
+        timestamp: blockTimestamp,
         transactions: includeTransactions
           ? inBlock.map((t, transactionIndex) => ({
               hash: keccak256(t.raw),
@@ -217,7 +221,13 @@ export function ownerPostsFixture(
       deploymentBlock: 1n,
     },
     mine: () => {
-      for (const t of sent) t.mined = true;
+      const ts = BigInt(Math.floor(now() / 1000));
+      for (const t of sent) {
+        if (!t.mined) {
+          t.mined = true;
+          t.timestamp = ts;
+        }
+      }
     },
     broadcasts: () => broadcasts,
   };

@@ -97,7 +97,7 @@ Names](https://filebase.com/blog/unveiling-names-a-dive-into-ipns-on-filebase/).
 The RPC documentation makes no such promise for bucket keys.
 
 The running Web2 service renews the same IPNS record after 24 hours with
-`validity=48h`. Closing the Wizard or letting pairing expire leaves renewal
+`validity=168h`. Closing the Wizard or letting pairing expire leaves renewal
 running. The host checks for overdue work on startup, backs off after failures
 and drains any active refresh before closing storage.
 
@@ -105,8 +105,9 @@ Each renewal requires the service lease, matching signed admission, the
 canonical site's active mirror entry, the original key and a recursive pin.
 A conflicting target stops the refresh. The host requires a successful
 publish reply and an uncached readback before recording success. It never
-creates keys, uploads archives or edits ENS during renewal. After 48 hours
-without confirmation, the Wizard shows “Refresh overdue”. Check again only
+creates keys, uploads archives or edits ENS during renewal. After 168 hours
+without confirmation (or 48 hours for pre-upgrade entries before their first
+168-hour refresh), the Wizard shows “Refresh overdue”. Check again only
 reads ENS and the site's mirror configuration.
 
 The Wizard never modifies signed releases. To enable the immutable `rootCid` in

@@ -43,7 +43,7 @@ export interface PublishEnsListenerResult {
   rootCid: string;
 }
 
-export const FILEBASE_IPNS_VALIDITY = "48h";
+export const FILEBASE_IPNS_VALIDITY = "168h";
 
 export interface CheckEnsContentInput {
   ens: string;

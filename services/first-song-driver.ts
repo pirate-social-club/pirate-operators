@@ -1,8 +1,15 @@
 import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/community/owner-authorization.ts";
+import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import { catalogOwner } from "../packages/community/owner-policy.ts";
 import { catalogPublication, type CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
-import { sharedIntentAuthority } from "../packages/recognition/canonical-intent.ts";
+import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import {
+  canonicalPosting,
+  canonicalPublication,
+  readCanonicalIntent,
+  sharedIntentAuthority,
+} from "../packages/recognition/canonical-intent.ts";
 import { requireExecutionProfile } from "../packages/community/publication-profile.ts";
 import { requireStems } from "../packages/community/stems.ts";
 import {
@@ -118,6 +125,65 @@ const releaseBinding = (ports: FirstSongDriverPorts) => {
   const key = ownerBudgetKey(grant, "songs");
   return hashJson({ ownerScope: key.scope, ownerWindow: key.period });
 };
+/** Proves a confirmed publication transaction was mined within the original
+ * owner authorization and budget grant window before allowing catalog_confirm
+ * settlement after window expiry. */
+export async function verifyMinedCatalogConfirmWithinOwnerWindow(input: {
+  catalog: CatalogPublicationPorts;
+  jobId: string;
+  owner: { validFrom: number; expiresAt: number };
+  grant: { validFrom: number; expiresAt: number };
+}): Promise<void> {
+  const windowStart = Math.max(input.owner.validFrom, input.grant.validFrom);
+  const windowEnd = Math.min(input.owner.expiresAt, input.grant.expiresAt);
+  insist(windowStart < windowEnd, "owner_authorization_outside_window", 403);
+  const attempt = sharedIntentAuthority(input.catalog);
+  const obligation = await catalogObligation(attempt.db, input.jobId);
+  insist(obligation.posting_json, "owner_authorization_outside_window", 403);
+  const { intent } = await readCanonicalIntent(attempt, input.jobId);
+  const posting = await canonicalPosting(
+    attempt,
+    intent,
+    JSON.parse(obligation.posting_json),
+  );
+  const publication = await canonicalPublication(attempt, intent, posting);
+  const pubOp = await attempt.db
+    .withSession("first-primary")
+    .prepare(
+      "SELECT result_json FROM external_operations WHERE operation_id=? AND job_id=? AND step='publication' AND status='confirmed'",
+    )
+    .bind(posting.operationId, input.jobId)
+    .first<{ result_json: string | null }>();
+  insist(pubOp?.result_json, "owner_authorization_outside_window", 403);
+  const receipt = object(JSON.parse(pubOp.result_json));
+  insist(
+    hashJson(receipt) === publication.publicationEvidenceSha256 &&
+      typeof receipt.blockNumber === "string" &&
+      /^\d+$/.test(receipt.blockNumber) &&
+      typeof receipt.blockHash === "string",
+    "owner_authorization_outside_window",
+    403,
+  );
+  const expectedBlockNumber = BigInt(receipt.blockNumber);
+  const block = await attempt.posting.client.getBlock({
+    blockNumber: expectedBlockNumber,
+  });
+  insist(
+    block.number === expectedBlockNumber &&
+      block.hash === receipt.blockHash &&
+      typeof block.timestamp === "bigint" &&
+      block.timestamp >= 0n &&
+      block.timestamp <= BigInt(Number.MAX_SAFE_INTEGER),
+    "owner_authorization_outside_window",
+    403,
+  );
+  const minedAt = Number(block.timestamp);
+  insist(
+    minedAt >= windowStart && minedAt < windowEnd,
+    "owner_authorization_outside_window",
+    403,
+  );
+}
 export function firstSongDriver(
   ports: FirstSongDriverPorts,
 ): PublicationDriver {
@@ -155,6 +221,34 @@ export function firstSongDriver(
     if (!ports.release.ownerGrant) return;
     return requireAuthorizedOwner(ports.ownerAuthorization, ports.managed.configuration,
       ports.release.ownerGrant.ownerWallet, undefined, ports.ownerVerification);
+  }
+  async function authorizeExpiredCatalogConfirm(operation: ExternalOperation) {
+    if (!ports.release.ownerGrant) return false;
+    const now = ports.ownerVerification?.now() ?? Math.floor(Date.now() / 1000);
+    let authExpiresAt = ports.release.ownerGrant.expiresAt;
+    try {
+      authExpiresAt = ownerAuthorizationRecord(ports.ownerAuthorization).authorization.expiresAt;
+    } catch {
+      return false;
+    }
+    const windowEnd = Math.min(authExpiresAt, ports.release.ownerGrant.expiresAt);
+    if (now < windowEnd) return false;
+    const owner = await requireOwnerIdentity(
+      ports.ownerAuthorization,
+      ports.managed.configuration,
+      ports.release.ownerGrant.ownerWallet,
+      ports.ownerVerification,
+    );
+    const attestedWindowEnd = Math.min(owner.expiresAt, ports.release.ownerGrant.expiresAt);
+    insist(now >= attestedWindowEnd, "owner_authorization_outside_window", 403);
+    insist(ports.catalog, "recognition_runtime_unconfigured", 503);
+    await verifyMinedCatalogConfirmWithinOwnerWindow({
+      catalog: ports.catalog,
+      jobId: operation.job_id,
+      owner,
+      grant: ports.release.ownerGrant,
+    });
+    return true;
   }
   const load = async (operation: ExternalOperation) => {
     const input = await publicationInput(
@@ -241,12 +335,17 @@ export function firstSongDriver(
     },
     async prepare(operation,job) {
       const input = await load(operation);
-      if (sharesReadiness(operation.step)) {
-        await servicesReady(job);
-        await ownerReady(job);
-      } else {
-        await ports.checkServices();
-        await authorizeOwner();
+      const settledAfterExpiry =
+        operation.step === "catalog_confirm" &&
+        (await authorizeExpiredCatalogConfirm(operation));
+      if (!settledAfterExpiry) {
+        if (sharesReadiness(operation.step)) {
+          await servicesReady(job);
+          await ownerReady(job);
+        } else {
+          await ports.checkServices();
+          await authorizeOwner();
+        }
       }
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         insist(ports.catalog, "recognition_runtime_unconfigured",503);
@@ -271,9 +370,14 @@ export function firstSongDriver(
     },
     async execute(operation,job) {
       const input = await load(operation);
-      if (sharesReadiness(operation.step)) await servicesReady(job);
-      else await ports.checkServices();
-      await authorizeOwner();
+      const settledAfterExpiry =
+        operation.step === "catalog_confirm" &&
+        (await authorizeExpiredCatalogConfirm(operation));
+      if (!settledAfterExpiry) {
+        if (sharesReadiness(operation.step)) await servicesReady(job);
+        else await ports.checkServices();
+        await authorizeOwner();
+      }
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
         return confirmed(await (operation.step === "catalog_reserve" ? c.reserve("execute") : c.commit("execute")));
@@ -322,6 +426,8 @@ export function firstSongDriver(
     },
     async reconcile(operation,job) {
       const input = await load(operation);
+      if (operation.step === "catalog_confirm")
+        await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
         return operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile");
@@ -341,6 +447,8 @@ export function firstSongDriver(
     },
     async validate(operation, result,job) {
       const input = await load(operation);
+      if (operation.step === "catalog_confirm")
+        await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job),fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
         insist(canonical(fresh)===canonical(result),"catalog_receipt_changed",503);return;

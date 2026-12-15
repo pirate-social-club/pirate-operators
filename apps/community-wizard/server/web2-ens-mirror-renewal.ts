@@ -1,7 +1,8 @@
 import { exact, insist, object } from "../../../packages/community/common.ts";
 import type { EnsPublishOutageCode } from "./web2-ens-mirror-admission.ts";
 
-export const IPNS_PUBLISH_TTL_SECONDS = 48 * 60 * 60;
+export const IPNS_PUBLISH_TTL_SECONDS = 168 * 60 * 60;
+export const LEGACY_IPNS_PUBLISH_TTL_SECONDS = 48 * 60 * 60;
 export const IPNS_REFRESH_INTERVAL_SECONDS = 24 * 60 * 60;
 export const IPNS_RENEWAL_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 export const IPNS_RENEWAL_MIN_DELAY_MS = 1_000;
