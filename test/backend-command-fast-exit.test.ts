@@ -66,7 +66,7 @@ async function createFixture(t: TestContext, name: string) {
 function hookChildRun(
   t: TestContext,
   makeError: () => unknown,
-  options: { awaitExit?: boolean } = {},
+  options: { awaitExit?: boolean; onIntercept?: () => void } = {},
 ) {
   const spawnSpy = t.mock.method(childProcess, "spawn");
   const originalReadFile = fs.promises.readFile;
@@ -87,6 +87,7 @@ function hookChildRun(
     if (readFileActive && match && Number(match[1]) !== process.pid) {
       intercepted = true;
       restoreReadFile();
+      options.onIntercept?.();
       if (options.awaitExit) {
         const child = spawnedChild();
         if (child && child.exitCode === null && child.signalCode === null) {
@@ -221,6 +222,163 @@ test("permission, key handoff, and changed-lifetime errors fail closed even afte
         await hook.cleanup();
       }
     }
+  } finally {
+    key.fill(0);
+  }
+});
+
+function assertUnprovedDiagnostics(
+  error: unknown,
+  expectedReason: string,
+  expectedTerminal: boolean,
+  forbidden?: string,
+): boolean {
+  assert(error instanceof Error);
+  assert.match(error.message, /^backend_live_child_identity_unproved\b/);
+  assert.match(error.message, new RegExp(`\\breason=${expectedReason}\\b`));
+  assert.match(error.message, new RegExp(`\\bterminal=${expectedTerminal}\\b`));
+  if (forbidden) assert(!error.message.includes(forbidden));
+  return true;
+}
+
+test("completedArtifactChild confirms delayed exit beyond 250ms within remaining command deadline", async (t) => {
+  const f = await createFixture(t, "artifact-delayed-exit");
+  const hook = hookChildRun(t, () => errno("ENOENT"));
+  try {
+    const result = await runOwnedCommand(
+      await f.input("/bin/sleep", "artifact-delayed-ok", ["0.45"], {
+        completedArtifactChild: true,
+        seconds: 5,
+      }),
+    );
+    assert.equal(hook.wasIntercepted(), true);
+    assert.equal(result.facts.code, 0);
+    assert.equal(result.facts.signal, null);
+    assert.equal(result.facts.owned, null);
+    assert.equal(result.facts.completedBeforeNativeObservation, true);
+    assert.equal(result.facts.custodyUncertain, false);
+  } finally {
+    await hook.cleanup();
+  }
+});
+
+test("non-artifact child keeps 250ms confirmation cap with sanitized diagnostics", async (t) => {
+  const f = await createFixture(t, "non-artifact-250ms-cap");
+  const hook = hookChildRun(t, () => errno("ENOENT"));
+  try {
+    await assert.rejects(
+      runOwnedCommand(await f.input("/bin/sleep", "non-artifact-delayed", ["30"], { seconds: 5 })),
+      (err) => assertUnprovedDiagnostics(err, "wait_timeout", false),
+    );
+    assert.equal(hook.wasIntercepted(), true);
+  } finally {
+    await hook.cleanup();
+  }
+});
+
+test("completedArtifactChild enforces monotonic command deadline timeout and responds to abort", async (t) => {
+  const f = await createFixture(t, "artifact-timeout-and-abort");
+
+  const timeoutHook = hookChildRun(t, () => errno("ENOENT"));
+  const t0 = performance.now();
+  try {
+    await assert.rejects(
+      runOwnedCommand(
+        await f.input("/bin/sleep", "artifact-timeout", ["30"], {
+          completedArtifactChild: true,
+          seconds: 1,
+        }),
+      ),
+      (err) => assertUnprovedDiagnostics(err, "wait_timeout", false),
+    );
+    assert.equal(timeoutHook.wasIntercepted(), true);
+    assert(performance.now() - t0 >= 700, "timeout must wait past 250ms cap up to 1s budget");
+  } finally {
+    await timeoutHook.cleanup();
+  }
+
+  const abortController = new AbortController();
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
+  const abortHook = hookChildRun(t, () => errno("ESRCH"), {
+    onIntercept: () => {
+      abortTimer = setTimeout(() => abortController.abort(), 120);
+    },
+  });
+  try {
+    await assert.rejects(
+      runOwnedCommand(
+        await f.input("/bin/sleep", "artifact-abort", ["30"], {
+          completedArtifactChild: true,
+          seconds: 10,
+          signal: abortController.signal,
+        }),
+      ),
+      (err) => assertUnprovedDiagnostics(err, "cancelled", false),
+    );
+    assert.equal(abortHook.wasIntercepted(), true);
+  } finally {
+    if (abortTimer) clearTimeout(abortTimer);
+    await abortHook.cleanup();
+  }
+});
+
+test("completedArtifactChild keeps nonzero exit, permission, lifetime, key, and authority checks strict", async (t) => {
+  const f = await createFixture(t, "artifact-strict-checks");
+
+  const nonzeroHook = hookChildRun(t, () => errno("ENOENT"), { awaitExit: true });
+  try {
+    await assert.rejects(
+      runOwnedCommand(
+        await f.input("/bin/false", "artifact-nonzero", [], { completedArtifactChild: true }),
+      ),
+      /backend_command_failed_or_custody_uncertain/,
+    );
+    assert.equal(nonzeroHook.wasIntercepted(), true);
+  } finally {
+    await nonzeroHook.cleanup();
+  }
+
+  const secretToken = "SECRET_SHOULD_NOT_APPEAR_IN_DIAGNOSTICS";
+  for (const c of [
+    { name: "artifact-perm", error: () => Object.assign(new Error(secretToken), { code: "EACCES" }) },
+    {
+      name: "artifact-lifetime",
+      error: () =>
+        new assert.AssertionError({
+          message: `backend_process_lifetime_changed_during_observation ${secretToken}`,
+        }),
+    },
+  ]) {
+    const hook = hookChildRun(t, c.error, { awaitExit: true });
+    try {
+      await assert.rejects(
+        runOwnedCommand(await f.input("/bin/true", c.name, [], { completedArtifactChild: true })),
+        (err) => assertUnprovedDiagnostics(err, "observation_error", true, secretToken),
+      );
+      assert.equal(hook.wasIntercepted(), true);
+    } finally {
+      await hook.cleanup();
+    }
+  }
+
+  const key = randomBytes(32);
+  try {
+    await assert.rejects(
+      runOwnedCommand(
+        await f.input("/bin/true", "artifact-key-refused", [], {
+          completedArtifactChild: true,
+          keyMaterial: key,
+        }),
+      ),
+      /artifact_completion_cannot_authorize_mutation_or_keys/,
+    );
+    await assert.rejects(
+      runCurrentAuthorityCommand(
+        await f.input("/bin/true", "artifact-auth-refused", [], { completedArtifactChild: true }),
+        async () => {},
+      ),
+      /artifact_completion_cannot_authorize_mutation_or_keys/,
+    );
   } finally {
     key.fill(0);
   }
