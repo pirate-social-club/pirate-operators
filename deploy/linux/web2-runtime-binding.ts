@@ -29,9 +29,11 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import {
+  createInstalledArtifactVerificationScope,
   verifyInstalledRelease,
   verifyWeb2BootstrapRelease,
   type FullRelease,
+  type InstalledArtifactVerificationScope,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
 import {
@@ -517,10 +519,15 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     expectTemplateRevision = false,
     allowPendingActivation = false,
     acceptedAt?: bigint,
+    verificationScope?: InstalledArtifactVerificationScope,
   ) {
     live();
     await lease.assertHeld();
-    await verifyWeb2BootstrapRelease(captured.bootstrap, captured.trust);
+    await verifyWeb2BootstrapRelease(
+      captured.bootstrap,
+      captured.trust,
+      verificationScope,
+    );
     insist(draft.origin === policy.origin, "web2_binding_origin_changed", 409);
     if (policy.preassignedCommunityKey !== undefined) {
       const expectedCommunityId = directoryInstanceId(
@@ -707,6 +714,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     reselection?: LinuxWeb2Reselection | null,
     expectTemplateRevision = false,
     allowPendingActivation = false,
+    verificationScope?: InstalledArtifactVerificationScope,
   ): Promise<Web2InstallationHostInputs> {
     insist(bound.schema === "pirate.web2-bound-runtime/1", "original_runtime_binding_changed", 409);
     const draft = validateIntent(bound.intent);
@@ -718,7 +726,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       "runtime_issuer_changed_body",
       503,
     );
-    await verifyInstalledRelease(bound.release, captured.trust);
+    await verifyInstalledRelease(bound.release, captured.trust, verificationScope);
     insist(
       canonicalDigest(
         verifyRecord(bound.applicationRelease, captured.trust),
@@ -732,6 +740,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       expectTemplateRevision,
       allowPendingActivation,
       BigInt(Math.floor(bound.intent.admission.issuedAt / 1000)),
+      verificationScope,
     );
     if (bound.intent.publishingAttachment) {
       insist(publishing,"web2_publishing_authority_unavailable",503);
@@ -877,10 +886,17 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
     reselection?: LinuxWeb2Reselection | null,
     expectTemplateRevision = false,
     allowPendingActivation = false,
+    verificationScope?: InstalledArtifactVerificationScope,
   ): Promise<Web2InstallationHostInputs> {
     const draft = linuxWeb2DraftFrom(upgraded.originalPlan.draft);
     const originalIntent = await checkUpgradedSuccessor(upgraded, draft, reselection);
-    await authenticate(draft, expectTemplateRevision, allowPendingActivation);
+    await authenticate(
+      draft,
+      expectTemplateRevision,
+      allowPendingActivation,
+      undefined,
+      verificationScope,
+    );
     // The release embeds the attachment the original binding was prepared with.
     // A later change to the retained attachment needs a new reviewed release.
     if (originalIntent?.publishingAttachment) {
@@ -965,6 +981,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       reselection?: LinuxWeb2Reselection | null,
       options?: { expectTemplateRevision?: boolean; allowPendingActivation?: boolean },
     ) {
+      const verificationScope = createInstalledArtifactVerificationScope();
       const upgraded = await readVerifiedCompletedWeb2Upgrade({
         policy: captured.policy,
         bootstrap: captured.bootstrap,
@@ -976,6 +993,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           reselection,
           Boolean(options?.expectTemplateRevision),
           Boolean(options?.allowPendingActivation),
+          verificationScope,
         );
       const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
       if (bound) checkSuccessor(bound.intent.draft, reselection);
@@ -985,6 +1003,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
             reselection,
             Boolean(options?.expectTemplateRevision),
             Boolean(options?.allowPendingActivation),
+            verificationScope,
           )
         : null;
     },
@@ -992,6 +1011,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
       insist(!busy, "web2_binding_in_progress", 409);
       busy = true;
       try {
+        const verificationScope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
         const upgraded = await readVerifiedCompletedWeb2Upgrade({
           policy: captured.policy,
@@ -1005,16 +1025,28 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
             "original_web2_draft_changed",
             409,
           );
-          return hostInputsFromCompletedUpgrade(upgraded, reselection);
+          return hostInputsFromCompletedUpgrade(
+            upgraded,
+            reselection,
+            false,
+            false,
+            verificationScope,
+          );
         }
         if (requiresWeb2RecoveryOriginal(policy)) await checkSavedWeb2RecoverySelection(wizardDirectory, draft, reselection);
         checkSuccessor(draft, reselection);
         const bound = await optionalWeb2Record<BoundRuntime>(boundPath);
         if (bound) {
           validateIntent(bound.intent, draft);
-          return hostInputs(bound, reselection);
+          return hostInputs(bound, reselection, false, false, verificationScope);
         }
-        const enrollment = await authenticate(draft);
+        const enrollment = await authenticate(
+          draft,
+          false,
+          false,
+          undefined,
+          verificationScope,
+        );
         let intent = await optionalWeb2Record<BindingIntent>(intentPath);
         if (intent) validateIntent(intent, draft);
         const hadIntent = intent !== null;
@@ -1060,7 +1092,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
         );
         await ensurePublishingActivationFile();
         await ensurePirateNamesSigningKey();
-        await authenticate(draft);
+        await authenticate(draft, false, false, undefined, verificationScope);
         const release = await signRelease(structuredClone(intent.release)),
           applicationRelease = await signApplicationRelease(
             web2ApplicationReleaseBody(intent.release),
@@ -1077,8 +1109,8 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           "runtime_issuer_changed_body",
           503,
         );
-        await authenticate(draft);
-        await verifyInstalledRelease(release, captured.trust);
+        await authenticate(draft, false, false, undefined, verificationScope);
+        await verifyInstalledRelease(release, captured.trust, verificationScope);
         const result: BoundRuntime = {
           schema: "pirate.web2-bound-runtime/1",
           intent,
@@ -1091,7 +1123,7 @@ export async function createWeb2RuntimeBinder(input: Web2RuntimeBindingInputs, w
           "web2-bound-runtime",
           result,
         );
-        return hostInputs(result, reselection);
+        return hostInputs(result, reselection, false, false, verificationScope);
       } finally {
         busy = false;
       }

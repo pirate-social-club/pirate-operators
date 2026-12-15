@@ -22,9 +22,11 @@ import {
   type LinuxWeb2PlanSummary,
 } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
+  createInstalledArtifactVerificationScope,
   verifyInstalledRelease,
   installedExecutionPaths,
   type FullRelease,
+  type InstalledArtifactVerificationScope,
 } from "./installed-release.ts";
 import {
   canonicalDigest,
@@ -673,6 +675,7 @@ export async function createWeb2Installation(
     planId?: string,
     retainedGeneration = selected.minimumGeneration,
     expectTemplateRevision = false,
+    verificationScope?: InstalledArtifactVerificationScope,
   ) {
     await open();
     assert(
@@ -681,7 +684,11 @@ export async function createWeb2Installation(
           canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)),
       "installed_web2_deployment_changed",
     );
-    await verifyInstalledRelease(selected.release, selected.trust);
+    await verifyInstalledRelease(
+      selected.release,
+      selected.trust,
+      verificationScope,
+    );
     const host = () =>
       readWeb2HostAdmission({
         path: selected.currentAdmissionFile,
@@ -982,11 +989,12 @@ export async function createWeb2Installation(
   }
   async function observation(
     selection: LinuxWeb2PlanSelection,
+    verificationScope = createInstalledArtifactVerificationScope(),
   ): Promise<LinuxWeb2Observation> {
     const { body, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
-      await authorize(body.draft, body.planId, body.generation);
+      await authorize(body.draft, body.planId, body.generation, false, verificationScope);
       const state = await controller.inspect(AbortSignal.timeout(45000));
       if (!selected.activeUpgrade) {
         const intent = await optionalRecord(
@@ -1021,7 +1029,7 @@ export async function createWeb2Installation(
         undefined,
         await installationProbe(body),
       );
-      await authorize(body.draft, body.planId, body.generation);
+      await authorize(body.draft, body.planId, body.generation, false, verificationScope);
       assert(
         sameProcess(
           edge.identity,
@@ -1089,9 +1097,16 @@ export async function createWeb2Installation(
       }),
     prepare: (value) =>
       exclusive(async () => {
+        const verificationScope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value),
           planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
-        const current = await authorize(draft, planId);
+        const current = await authorize(
+          draft,
+          planId,
+          selected.minimumGeneration,
+          false,
+          verificationScope,
+        );
         const old =
           await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
         if (old) {
@@ -1101,7 +1116,7 @@ export async function createWeb2Installation(
             "original_web2_draft_changed",
           );
           await load(selectionFor(prior));
-          await authorize(draft, prior.planId, prior.generation);
+          await authorize(draft, prior.planId, prior.generation, false, verificationScope);
           await retain(selected.planDirectory, "web2-original", old);
           return summary(prior);
         }
@@ -1134,18 +1149,19 @@ export async function createWeb2Installation(
             canonicalDigest(plan),
           "web2_profile_signer_changed_body",
         );
-        await authorize(draft, planId, plan.generation);
+        await authorize(draft, planId, plan.generation, false, verificationScope);
         await retain(selected.planDirectory, "web2-original", signed);
         await lease.record("web2-original-profile-retained", summary(plan));
         return summary(plan);
       }),
     apply: (selection) =>
       exclusive(async () => {
+        const verificationScope = createInstalledArtifactVerificationScope();
         const owned = structuredClone(selection),
           { body } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         const current = async () => {
-          await authorize(body.draft, body.planId, body.generation);
+          await authorize(body.draft, body.planId, body.generation, false, verificationScope);
         };
         await current();
         let neverStarted = false;
@@ -1226,7 +1242,7 @@ export async function createWeb2Installation(
         await waitForUpstreamReadiness(body, current);
         await current();
         await ensurePublicIngress(current);
-        return observation(owned);
+        return observation(owned, verificationScope);
       }),
     checkPublishingActivation: (selection) =>
       exclusive(async () => {
@@ -1284,13 +1300,14 @@ export async function createWeb2Installation(
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
       const run = exclusive(async () => {
+        const verificationScope = createInstalledArtifactVerificationScope();
         const { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         if (!selected.activeUpgrade) {
           const startIntent = await optionalRecord(
             join(selected.planDirectory, "web2-start-intent.json"),
           );
-          if (!startIntent) return observation(owned);
+          if (!startIntent) return observation(owned, verificationScope);
         }
         const signedActivation =
           await readSignedPublishingActivation(originalBody);
@@ -1309,7 +1326,15 @@ export async function createWeb2Installation(
           : {};
         const probe = await installationProbe(body);
         const checkCurrent = async () =>
-          (await authorize(body.draft, body.planId, body.generation)).admission;
+          (
+            await authorize(
+              body.draft,
+              body.planId,
+              body.generation,
+              false,
+              verificationScope,
+            )
+          ).admission;
         const current = async () => {
           await checkCurrent();
         };
@@ -1572,7 +1597,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned);
+        const result = await observation(owned, verificationScope);
         insist(
           result.state === "running",
           "web2_publishing_capabilities_inactive",
@@ -1672,6 +1697,7 @@ export async function createWeb2Installation(
       )
         return inFlightPrivatePracticeActivation.promise;
       const run = exclusive(async () => {
+        const verificationScope = createInstalledArtifactVerificationScope();
         insist(
           selected.privatePracticeTemplate,
           "web2_private_practice_template_unavailable",
@@ -1682,7 +1708,7 @@ export async function createWeb2Installation(
         const startIntent = await optionalRecord(
           join(selected.planDirectory, "web2-start-intent.json"),
         );
-        if (!startIntent) return observation(owned);
+        if (!startIntent) return observation(owned, verificationScope);
         const signedActivation =
           await readSignedPrivatePracticeActivation(originalBody);
         insist(
@@ -1700,7 +1726,15 @@ export async function createWeb2Installation(
           : {};
         const probe = await installationProbe(body);
         const checkCurrent = async () =>
-          (await authorize(body.draft, body.planId, body.generation)).admission;
+          (
+            await authorize(
+              body.draft,
+              body.planId,
+              body.generation,
+              false,
+              verificationScope,
+            )
+          ).admission;
         const current = async () => {
           await checkCurrent();
         };
@@ -1957,7 +1991,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned);
+        const result = await observation(owned, verificationScope);
         insist(
           result.state === "running",
           "web2_private_practice_capabilities_inactive",
@@ -2049,8 +2083,15 @@ export async function createWeb2Installation(
         // strand the operator out of the Wizard: preserve running ingress if
         // already up and let explicit reconciliation apply verified B.
         return exclusive(async () => {
+          const verificationScope = createInstalledArtifactVerificationScope();
           const current = async () => {
-            await authorize(active.draft, active.planId, active.generation);
+            await authorize(
+              active.draft,
+              active.planId,
+              active.generation,
+              false,
+              verificationScope,
+            );
           };
           await current();
           const state = await controller.inspect(
@@ -2065,7 +2106,7 @@ export async function createWeb2Installation(
             staleActivationDigest: restartIntent.activationDigest,
             currentActivationDigest: signedActivation.digest,
           });
-          return observation(selection);
+          return observation(selection, verificationScope);
         });
       }
       const ppRestartIntent =
@@ -2085,8 +2126,15 @@ export async function createWeb2Installation(
           );
         }
         return exclusive(async () => {
+          const verificationScope = createInstalledArtifactVerificationScope();
           const current = async () => {
-            await authorize(active.draft, active.planId, active.generation);
+            await authorize(
+              active.draft,
+              active.planId,
+              active.generation,
+              false,
+              verificationScope,
+            );
           };
           await current();
           const state = await controller.inspect(
@@ -2104,7 +2152,7 @@ export async function createWeb2Installation(
               currentActivationDigest: signedPrivatePractice.digest,
             },
           );
-          return observation(selection);
+          return observation(selection, verificationScope);
         });
       }
       return service.apply(selection);
