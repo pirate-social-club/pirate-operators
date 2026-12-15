@@ -289,8 +289,8 @@ export async function verifyEarlySupersessionHostDb(
     : undefined;
   let identity: { community_id: string; community_origin: string } | null;
   let hostWindow: { valid_from: number; expires_at: number; limits_sha256: string } | null;
-  let hostSuccessorBudgets: D1Result<{ asset: string; ceiling: string }> | null = null;
-  let jobs: D1Result<{ job_id: string; phase: string; lease_token: string | null; lease_until: number }>;
+  let hostSuccessorBudgets: { results: { asset: string; ceiling: string }[] } | null = null;
+  let jobs: { results: { job_id: string; phase: string; lease_token: string | null; lease_until: number }[] };
   let activeOps: { n: number } | null;
   let activeObligations: { n: number } | null;
   let pendingHostHolds: { n: number } | null;
@@ -444,7 +444,7 @@ async function verifyAndOptionallyAdvancePinJournal(input: {
   );
   let pinInst: { installation_id: string } | null;
   let pinWindow: { valid_from: number; expires_at: number; limits_sha256: string } | null;
-  let pinSuccessorBudgets: D1Result<{ asset: string; ceiling: string }>;
+  let pinSuccessorBudgets: { results: { asset: string; ceiling: string }[] };
   let pinPendingHolds: { n: number } | null;
   let pinPendingOps: { n: number } | null;
   try {

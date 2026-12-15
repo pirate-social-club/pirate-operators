@@ -331,16 +331,33 @@ export function isPriorBudgetPeriod(
   );
 }
 
-/** True when an owner window was retired by a strictly later active window. */
+export interface ActiveGrantWindow {
+  validFrom: number;
+  expiresAt: number;
+  /** Trusted predecessor window from a verified early-supersession permit on
+   * the active managed registration, never learned from an external reply. */
+  earlySupersedes?: { validFrom: number; expiresAt: number };
+}
+
+/** True when an owner window was retired by an active non-overlapping window
+ * or by an active window whose trusted early-supersession permit binds that
+ * exact predecessor window. */
 export function isWindowRetiredByActive(
   owner: { validFrom: number; expiresAt: number },
-  active: { validFrom: number; expiresAt: number },
+  active: ActiveGrantWindow,
   nowSeconds: number,
 ): boolean {
+  if (!(active.validFrom <= nowSeconds && nowSeconds < active.expiresAt)) {
+    return false;
+  }
+  if (owner.expiresAt <= active.validFrom) return true;
+  const prior = active.earlySupersedes;
   return (
-    owner.validFrom < active.validFrom &&
-    active.validFrom <= nowSeconds &&
-    nowSeconds < active.expiresAt
+    !!prior &&
+    prior.validFrom < active.validFrom &&
+    active.validFrom < prior.expiresAt &&
+    owner.validFrom === prior.validFrom &&
+    owner.expiresAt === prior.expiresAt
   );
 }
 

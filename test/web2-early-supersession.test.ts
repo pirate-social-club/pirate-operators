@@ -583,10 +583,46 @@ test("early supersession permit validation, browser-safe ordering predicates, ho
     ),
     false,
   );
+  // Non-overlapping window is retired.
+  assert.equal(
+    isWindowRetiredByActive(
+      { validFrom: 1000, expiresAt: 1400 },
+      { validFrom: 1400, expiresAt: 2400 },
+      1500,
+    ),
+    true,
+  );
+  // Unrelated overlapping window WITHOUT matching earlySupersedes MUST NOT be retired.
   assert.equal(
     isWindowRetiredByActive(
       { validFrom: 1000, expiresAt: 2000 },
       { validFrom: 1400, expiresAt: 2400 },
+      1500,
+    ),
+    false,
+  );
+  // A different predecessor expiry keeps the window active.
+  assert.equal(
+    isWindowRetiredByActive(
+      { validFrom: 1000, expiresAt: 2000 },
+      {
+        validFrom: 1400,
+        expiresAt: 2400,
+        earlySupersedes: { validFrom: 1000, expiresAt: 2001 },
+      },
+      1500,
+    ),
+    false,
+  );
+  // Overlapping window matching the active registration's signed earlySupersedes IS retired.
+  assert.equal(
+    isWindowRetiredByActive(
+      { validFrom: 1000, expiresAt: 2000 },
+      {
+        validFrom: 1400,
+        expiresAt: 2400,
+        earlySupersedes: { validFrom: 1000, expiresAt: 2000 },
+      },
       1500,
     ),
     true,
