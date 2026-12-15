@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
-import type { Hex } from "viem";
+import { decodeFunctionData, type Hex } from "viem";
 import { canonical, hashText } from "../packages/community/common.ts";
 import { installationReadbackMessage, installationReadbackTypedData } from "../packages/community/web2-installation-readback.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
-import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { directoryV3Abi, web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { authenticateWeb2InstallEnrollment, authenticateWeb2InstallationAuthorization, readWeb2InstallationDirectory } from "../deploy/linux/web2-profile-authority.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import {
@@ -124,11 +124,11 @@ test(
     const installEvidence = await authenticateWeb2InstallationAuthorization(authority, draft);
     // Authority checks recur at the Docker boundary. An empty Directory must
     // cost the same number of history requests regardless of its age.
-    const before = hosted.state.logStarts.length;
+    const before = hosted.state.logRanges.length;
     for (let pass = 0; pass < 2; pass++) {
       const observed = await authenticateWeb2InstallEnrollment(authority, draft);
       assert.equal(observed.schema, "pirate.linux-web2-installation-authorization/1");
-      assert.equal(hosted.state.logStarts.length, before, "empty Directory must not scan historical logs");
+      assert.equal(hosted.state.logRanges.length, before, "empty Directory must not scan historical logs");
     }
     for (const fault of ["failContractReads", "corruptRevert", "changeBlockHash"] as const) {
       hosted.state[fault] = true;
@@ -438,19 +438,58 @@ test(
     const restartEvidence = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
     assert.equal(restartEvidence.schema, "pirate.linux-web2-enrollment-evidence/1");
     assert.equal(restartEvidence.transactionHash, transactionHash);
-    const afterDiscovery = hosted.state.logStarts.length;
+    // A saved checkpoint must never serve the current configuration without
+    // consulting the chain. Count the actual getters and receipts on each read.
+    const head = BigInt(restartEvidence.safeBlock);
+    assert(head >= BigInt(restartEvidence.registrationBlock));
+    const reads: NonNullable<typeof hosted.state.directoryReads> = { calls: [], receipts: [] };
+    hosted.state.directoryReads = reads;
+    hosted.state.logRanges.length = 0;
+    const checkLive = (block: bigint, enrollment: boolean) => {
+      const names = reads.calls.splice(0).map(({ to, data, block: tag }) => {
+        assert.equal(to.toLowerCase(), input.profile.directory);
+        assert.equal(tag, "0x" + block.toString(16));
+        const { functionName, args } = decodeFunctionData({ abi: directoryV3Abi, data });
+        const global = functionName === "getWeb2ProofAuthority" || functionName === "getHnsProofAuthority";
+        assert.deepEqual(args ?? [], global ? [] : [input.profile.communityId]);
+        return functionName;
+      });
+      assert.deepEqual(names.sort(), [
+        "getCommunity", "getBinding", "getOrigin", "isDiscoverable", "isWeb2Verified", "isHnsVerified",
+        "getWeb2Verification", "getHnsAttachment", "getWeb2ProofAuthority", "getHnsProofAuthority",
+        "getWeb2ProofGeneration", "getHnsProofGeneration",
+        ...(enrollment ? ["getBinding"] : []),
+      ].sort());
+      // Enrollment also reconstructs and observes the registration transaction.
+      assert.deepEqual(reads.receipts.splice(0), enrollment
+        ? [transactionHash, transactionHash, transactionHash] : [transactionHash]);
+    };
     const repeated = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
     assert.equal(repeated.schema, "pirate.linux-web2-enrollment-evidence/1");
     assert.equal(repeated.transactionHash, transactionHash);
+    assert.equal(repeated.safeBlock, restartEvidence.safeBlock);
+    assert.equal(repeated.safeBlockHash, restartEvidence.safeBlockHash);
+    checkLive(head, true);
+    assert.deepEqual(hosted.state.logRanges, []);
     // The activation and first publication checks run on the same host RPC
     // client. Both need fresh state without rereading the pre-install period.
     const directory = await readWeb2InstallationDirectory({ ...restartAuthority }, input.profile);
     assert.equal(directory.configurationEvidence.log.transactionHash, transactionHash);
     assert.equal(directory.config.configurationRevision, 1);
-    const readback = hosted.state.logStarts.slice(afterDiscovery);
-    assert(readback.length > 0, "current configuration still requires live readback");
-    assert(readback.every(start => start >= BigInt(restartEvidence.registrationBlock)),
-      "repeat checks must not scan pre-registration history");
+    assert.equal(directory.blockNumber, head);
+    assert.equal(directory.blockHash, restartEvidence.safeBlockHash);
+    checkLive(head, false);
+    assert.deepEqual(hosted.state.logRanges, []);
+
+    await hosted.rpc("anvil_mine", ["0x1", "0x0"]);
+    const advanced = await readWeb2InstallationDirectory(restartAuthority, input.profile);
+    assert.equal(advanced.blockNumber, head + 1n);
+    assert.equal(advanced.configurationEvidence.log.transactionHash, transactionHash);
+    assert.equal(advanced.config.configurationRevision, 1);
+    checkLive(head + 1n, false);
+    assert.deepEqual(hosted.state.logRanges, [["0x" + head.toString(16), "0x" + (head + 1n).toString(16)]],
+      "an advanced head must search from the previous safe block, never before registration");
+    hosted.state.directoryReads = undefined;
     assert.equal(hosted.state.sendCount, 1);
     hosted.state.failContractReads = true;
     try {

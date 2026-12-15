@@ -374,20 +374,37 @@ test("a complete checkpoint at the same safe height and hash skips only the over
   const read = () => readWeb2Community(spy.client, f.profile, f.policy, f.transport, undefined, checkpoints);
   const cold = await read();
   assert.deepEqual(f.state.logRanges, [[f.profile.deploymentBlock, cold.blockNumber]]);
+  const retained = checkpoints.load(f.profile)!.logs.map(log => log.transactionHash);
+  assert.equal(retained.length, 2);
   const live = spy.calls.filter(({ method }) => method !== "eth_getLogs");
   spy.calls.length = 0;
+  f.state.queries.length = 0;
   f.state.listed = false;
   const warm = await read();
   assert.equal(warm.verificationSnapshot.listedAtBlock, false);
   assert.deepEqual(warm.history, cold.history);
   assert.deepEqual(warm.configurationEvidence, cold.configurationEvidence);
   assert.equal(spy.count("eth_getLogs"), 0);
+  assert.deepEqual(f.state.queries, retained, "each saved event requires its own fresh receipt");
+  assert.equal(spy.count("eth_call"), 12);
   // Every cold RPC except discovery, plus the independent numeric anchor.
   const numericHead = "0x" + cold.blockNumber.toString(16);
   const signatures = (calls: typeof live) => calls.map((call) => JSON.stringify(call)).sort();
   assert.deepEqual(signatures(spy.calls), signatures([
     ...live, { method: "eth_getBlockByNumber", params: [numericHead, false] },
   ]));
+});
+
+test("one new safe block requires an inclusive search from the checkpoint", async () => {
+  const f = await web2DirectoryFixture(2), checkpoints = memoryWeb2HistoryCheckpoints();
+  const read = () => readWeb2Community(f.client, f.profile, f.policy, f.transport, undefined, checkpoints);
+  const first = await read();
+  f.state.safe = first.blockNumber + 1n;
+  f.state.logRanges.length = 0;
+  const next = await read();
+  assert.equal(next.blockNumber, first.blockNumber + 1n);
+  assert.deepEqual(next.history, first.history);
+  assert.deepEqual(f.state.logRanges, [[first.blockNumber, next.blockNumber]]);
 });
 
 test("a replacement at the same height above every event discards the checkpoint and retries cold", async () => {
@@ -435,7 +452,8 @@ test("a new revision at the exact checkpoint requires an overlap search", async 
   const second = await read();
   assert.equal(second.config.configurationRevision, 2);
   assert.equal(second.configurationEvidence.log.blockNumber, first.blockNumber);
-  assert.deepEqual(f.state.logRanges, [[first.blockNumber, first.blockNumber]]);
+  assert.deepEqual(f.state.logRanges, [[first.blockNumber, first.blockNumber]],
+    "a higher live revision requires the checkpoint overlap before any cold retry");
 });
 
 test("matching checkpoint still refuses invalid historical code and a reorg at final confirmation", async () => {
@@ -481,7 +499,7 @@ test("the checkpoint anchor must report the requested height even if the hash ma
   assert.equal(spy.count("eth_getBlockByNumber", p => p[0] === "safe"), 2);
 });
 
-test("truncated history and a checkpoint containing a filtered event still require discovery", async () => {
+test("truncated history requires overlap and cold discovery for the missing event", async () => {
   const f = await web2DirectoryFixture(2), checkpoints = memoryWeb2HistoryCheckpoints();
   const read = () => readWeb2Community(f.client, f.profile, f.policy, f.transport, undefined, checkpoints);
   const first = await read();
@@ -493,8 +511,14 @@ test("truncated history and a checkpoint containing a filtered event still requi
   assert.deepEqual((await read()).history, first.history);
   assert.deepEqual(f.state.logRanges, [[head, head], [f.profile.deploymentBlock, head]],
     "a missing event below the overlap requires a full retry");
+});
 
-  // Filtering out a future event leaves the right count but not the complete checkpoint.
+test("a filtered event requires overlap even when the remaining count matches", async () => {
+  const f = await web2DirectoryFixture(2), checkpoints = memoryWeb2HistoryCheckpoints();
+  const read = () => readWeb2Community(f.client, f.profile, f.policy, f.transport, undefined, checkpoints);
+  const first = await read();
+  const saved = checkpoints.load(f.profile)!;
+  const head = first.blockNumber;
   checkpoints.discard(f.profile);
   checkpoints.save(f.profile, {
     ...saved, logs: [...saved.logs, { ...saved.logs[1]!, blockNumber: head + 1n }],

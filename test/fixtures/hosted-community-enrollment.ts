@@ -467,7 +467,11 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       dropSend: 0,
       dropBeforeSend: 0,
       sendCount: 0,
-      logStarts: [] as bigint[],
+      logRanges: [] as [string | undefined, string | undefined][],
+      directoryReads: undefined as {
+        calls: { to: string; data: Hex; block: string }[];
+        receipts: Hex[];
+      } | undefined,
       failContractReads: false,
       corruptRevert: false,
       omitLogs: false,
@@ -502,11 +506,17 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       return;
     }
     const body = Buffer.concat(chunks),
-      parsed = JSON.parse(body.toString()) as { method?: string };
+      parsed = JSON.parse(body.toString());
     if (parsed.method === "eth_getLogs") {
-      const [{ fromBlock }] = JSON.parse(body.toString()).params;
-      if (typeof fromBlock === "string" && /^0x[0-9a-f]+$/i.test(fromBlock))
-        state.logStarts.push(BigInt(fromBlock));
+      const filter = parsed.params?.[0];
+      state.logRanges.push([filter?.fromBlock, filter?.toBlock]);
+    }
+    if (state.directoryReads && parsed.method === "eth_call") {
+      const [{ to, data }, block] = parsed.params;
+      state.directoryReads.calls.push({ to, data, block });
+    }
+    if (state.directoryReads && parsed.method === "eth_getTransactionReceipt") {
+      state.directoryReads.receipts.push(parsed.params[0]);
     }
     if (parsed.method === "eth_call" && state.failContractReads) {
       res.writeHead(503);
