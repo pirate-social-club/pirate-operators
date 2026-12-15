@@ -89,7 +89,8 @@ export async function renewalInstallation(joined = false) {
     ...deployment
   } = draft.enrollment.profile;
   const tx = parseTransaction(a.registrationOriginal.rawTransaction);
-  const registeredBlock = directoryState.safe;
+  const safeHead = directoryState.safe;
+  const registeredBlock = f.directoryRecords[0]!.block;
   directoryState.safe = 50n;
   directoryState.blockHashes.set(50n, hashText("before registration"));
   let registered = false;
@@ -310,7 +311,7 @@ export async function renewalInstallation(joined = false) {
     second: await attachment(b),
     register() {
       registered = true;
-      directoryState.safe = registeredBlock;
+      directoryState.safe = safeHead;
     },
     setNow(value: bigint) {
       clock.now = Number(value);

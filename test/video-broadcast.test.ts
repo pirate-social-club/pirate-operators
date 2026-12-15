@@ -1107,7 +1107,15 @@ async function withdrawnCreate(t: TestContext) {
   const rpc = { receipt, tx, block: canonicalBlock, head: 101n };
   client.getBlockNumber = async () => rpc.head;
   client.getTransactionCount = async () => 4;
-  client.getBlock = (async () => rpc.block) as typeof client.getBlock;
+  client.getBlock = (async (input?: { includeTransactions?: boolean }) =>
+    input?.includeTransactions
+      ? {
+          ...rpc.block,
+          transactions: rpc.block.transactions.map((entry) =>
+            entry === hash ? rpc.tx : entry,
+          ),
+        }
+      : rpc.block) as typeof client.getBlock;
   client.getTransaction = (async () => rpc.tx) as typeof client.getTransaction;
   client.getTransactionReceipt = async () => rpc.receipt;
   const fee = () =>
