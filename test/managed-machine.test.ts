@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { hashJson, hashText } from "../packages/community/common.ts";
+import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { launchManagedMachine, type MachinePorts } from "../harness/managed-machine.ts";
 import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
@@ -50,6 +50,8 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const operation = "health";
   const projectId = "12345678-1234-1234-1234-123456789012";
   const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation});
+  const sanitized = (code: string) => (error: unknown) =>
+    error instanceof CommunityError && error.code === code && error.message === code && error.cause === undefined;
   const args = { operation, projectId, config, commitment };
   const now = Date.now(), deadline = now + 900000;
   const grant = { scope: "existing-only", commitment, targetDigest, projectId, cloudTokenId, validUntilMs: deadline+60000 };
@@ -116,18 +118,18 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   assert(!reads.includes("ACRCLOUD_CATALOG_TOKEN"));
   await assert.rejects(launchManagedMachine(args, {...ports, verify: async () => {
     throw Error("fixture-sensitive");
-  }}), /^CommunityError: machine_account_unverified$/);
+  }}), sanitized("machine_account_unverified"));
   assert.equal(launches, 0);
   await assert.rejects(launchManagedMachine(args, {...ports, login: async () => {
     throw Error("fixture-sensitive");
-  }}), /^CommunityError: machine_custody_unavailable$/);
+  }}), sanitized("machine_custody_unavailable"));
   const receipt = await launchManagedMachine(args, ports);
   assert.deepEqual(receipt, { operation, commitment, targetDigest });
   assert.equal(launches, 1);
   await assert.rejects(launchManagedMachine(args, {...ports, dispatch: async () => {
     launches++;
     throw Error("fixture-sensitive");
-  }}), /^CommunityError: machine_outcome_unknown$/);
+  }}), sanitized("machine_outcome_unknown"));
   assert.equal(launches, 2);
   await assert.rejects(launchManagedMachine(args, {...ports, verify: async (...a) => {
     clock = deadline;
