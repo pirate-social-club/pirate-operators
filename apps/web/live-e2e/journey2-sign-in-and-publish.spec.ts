@@ -1002,7 +1002,7 @@ test("Journey 2 fixture close resolves promptly with keep-alive socket and held 
     verifyGate: null as Promise<void> | null,
     audioGate: new Promise<void>((resolvePromise) => {
       releaseAudio = resolvePromise;
-    }),
+    }) as Promise<void> | null,
     instrumentalGate: null as Promise<void> | null,
     vocalsGate: null as Promise<void> | null,
     jobPhase: "admission",
