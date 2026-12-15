@@ -548,7 +548,7 @@ export async function createWeb2Installation(
       record?.[key];
     const changed = "web2_activation_companion_changed";
     if (intent) insist(pin(intent, field) === companion, changed, 409);
-    if (!selected.privatePracticeTemplate || selected.activeUpgrade) {
+    if (!selected.privatePracticeTemplate) {
       insist(!companion && pin(primary, field) === undefined, changed, 409);
       return false;
     }
@@ -1249,10 +1249,12 @@ export async function createWeb2Installation(
         const owned = structuredClone(selection),
           { body } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
-        const startIntent = await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        );
-        if (!startIntent) return;
+        if (!selected.activeUpgrade) {
+          const startIntent = await optionalRecord(
+            join(selected.planDirectory, "web2-start-intent.json"),
+          );
+          if (!startIntent) return;
+        }
         const probe = await installationProbe(body);
         const { admission } = await authorize(
           body.draft,
@@ -1317,10 +1319,9 @@ export async function createWeb2Installation(
           "web2_publishing_activation_changed",
           409,
         );
-        const companion =
-          selected.privatePracticeTemplate && !selected.activeUpgrade
-            ? await readSignedPrivatePracticeActivation(originalBody)
-            : null;
+        const companion = selected.privatePracticeTemplate
+          ? await readSignedPrivatePracticeActivation(originalBody)
+          : null;
         const pair = companion
           ? { privatePracticeActivationDigest: companion.digest }
           : {};
@@ -1352,8 +1353,8 @@ export async function createWeb2Installation(
             409,
           );
         }
-        const planDigest = canonicalDigest(body);
-        const rawIntent = await readStrictRestartIntent(body);
+        const planDigest = canonicalDigest(originalBody);
+        const rawIntent = await readStrictRestartIntent(originalBody);
         const rawApplied =
           await optionalRecord<PublishingActivationAppliedReceipt>(
             appliedReceiptPath,
@@ -1380,7 +1381,7 @@ export async function createWeb2Installation(
         // service already loaded this activation without needing a restart.
         const covered = await companionApplied(
           "publishing",
-          body,
+          originalBody,
           before,
           rawApplied,
           rawIntent,
@@ -1568,7 +1569,7 @@ export async function createWeb2Installation(
           "web2_publishing_activation_changed",
           409,
         );
-        if (selected.privatePracticeTemplate && !selected.activeUpgrade)
+        if (selected.privatePracticeTemplate)
           insist(
             (await readSignedPrivatePracticeActivation(originalBody))
               ?.digest === companion?.digest,
@@ -1641,10 +1642,12 @@ export async function createWeb2Installation(
         const owned = structuredClone(selection),
           { body } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
-        const startIntent = await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        );
-        if (!startIntent) return;
+        if (!selected.activeUpgrade) {
+          const startIntent = await optionalRecord(
+            join(selected.planDirectory, "web2-start-intent.json"),
+          );
+          if (!startIntent) return;
+        }
         const probe = await installationProbe(body);
         const { admission } = await authorize(
           body.draft,
@@ -1705,10 +1708,12 @@ export async function createWeb2Installation(
         );
         const { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
-        const startIntent = await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        );
-        if (!startIntent) return observation(owned, verificationScope);
+        if (!selected.activeUpgrade) {
+          const startIntent = await optionalRecord(
+            join(selected.planDirectory, "web2-start-intent.json"),
+          );
+          if (!startIntent) return observation(owned, verificationScope);
+        }
         const signedActivation =
           await readSignedPrivatePracticeActivation(originalBody);
         insist(
@@ -1717,10 +1722,9 @@ export async function createWeb2Installation(
           "web2_private_practice_activation_changed",
           409,
         );
-        const companion =
-          selected.privatePracticeTemplate && !selected.activeUpgrade
-            ? await readSignedPublishingActivation(originalBody)
-            : null;
+        const companion = selected.privatePracticeTemplate
+          ? await readSignedPublishingActivation(originalBody)
+          : null;
         const pair = companion
           ? { publishingActivationDigest: companion.digest }
           : {};
@@ -1752,8 +1756,9 @@ export async function createWeb2Installation(
             409,
           );
         }
-        const planDigest = canonicalDigest(body);
-        const rawIntent = await readStrictPrivatePracticeRestartIntent(body);
+        const planDigest = canonicalDigest(originalBody);
+        const rawIntent =
+          await readStrictPrivatePracticeRestartIntent(originalBody);
         const rawApplied =
           await optionalRecord<PrivatePracticeActivationAppliedReceipt>(
             privatePracticeAppliedReceiptPath,
@@ -1777,7 +1782,7 @@ export async function createWeb2Installation(
             : null;
         const covered = await companionApplied(
           "practice",
-          body,
+          originalBody,
           before,
           rawApplied,
           rawIntent,
@@ -1962,7 +1967,7 @@ export async function createWeb2Installation(
           "web2_private_practice_activation_changed",
           409,
         );
-        if (selected.privatePracticeTemplate && !selected.activeUpgrade)
+        if (selected.privatePracticeTemplate)
           insist(
             (await readSignedPublishingActivation(originalBody))?.digest ===
               companion?.digest,
@@ -2066,7 +2071,7 @@ export async function createWeb2Installation(
         return observation(selection);
       // A present malformed or wrong-plan restart intent must fail closed
       // rather than falling through to generic apply().
-      const restartIntent = await readStrictRestartIntent(active);
+      const restartIntent = await readStrictRestartIntent(original);
       if (restartIntent) {
         const signedActivation = await readSignedPublishingActivation(original);
         insist(
@@ -2110,7 +2115,7 @@ export async function createWeb2Installation(
         });
       }
       const ppRestartIntent =
-        await readStrictPrivatePracticeRestartIntent(active);
+        await readStrictPrivatePracticeRestartIntent(original);
       if (ppRestartIntent) {
         const signedPrivatePractice =
           await readSignedPrivatePracticeActivation(original);
