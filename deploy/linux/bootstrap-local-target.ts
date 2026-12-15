@@ -1,12 +1,17 @@
 import {web2RequestTimeoutMs} from "../../packages/community-setup/web2-request-timeout.ts";
 import assert from "node:assert/strict";
 import {createServer,request as httpRequest,type IncomingMessage,type Server} from "node:http";
-import {randomBytes,createHash,timingSafeEqual} from "node:crypto";
+import {randomBytes,timingSafeEqual} from "node:crypto";
 import {createLinuxWizardRuntime} from "../../apps/community-wizard/server/linux-runtime.ts";
 import {createLocalTargetImplementation,type LocalTargetInputs,type LocalTargetCreateInputs,type LocalTargetFullInputs} from "./local-target-services.ts";
 import {startManagedKeyAgent} from "./managed-key-channel.ts";
 import {releaseClearedOperation,type readWholeClearance} from "./independent-clearance.ts";
-import {createJSON,hash} from "./backend-state.ts";
+import {createJSON} from "./backend-state.ts";
+import {
+  createPairedOperatorSession,
+  defaultPairedOperatorClock,
+  type PairedOperatorClock,
+} from "./paired-operator-session.ts";
 /** Ordinary browser -> authenticated loopback proxy -> existing W6 journal
  * runtime. No new wizard HTTP API, bypass of its CSRF/journal or public bind. */
 export interface LocalTargetBootstrapInputs {
@@ -24,6 +29,7 @@ export interface PairedOperatorRuntime {
 export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
   setup?:"linux"|"linux-web2";
+  clock?:PairedOperatorClock;
   assertHeld():Promise<void>;
   /** Run host recovery after the Wizard validates its state, before either listener opens. */
   beforeListen?():Promise<void>;
@@ -43,15 +49,16 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   const input={...value,pairingSecret:Buffer.from(value.pairingSecret)};
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
   assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2");
+  const clock=input.clock??defaultPairedOperatorClock;
   let activeRuntime:PairedOperatorRuntime|undefined;
   let activeProxy:ReturnType<typeof createServer>|undefined;
-  let activeTimer:ReturnType<typeof setTimeout>|undefined;
+  const sessionState=createPairedOperatorSession(input.pairingSecret,clock);
+  input.pairingSecret.fill(0);
   const transient:Buffer[]=[input.pairingSecret];
   try {
   await input.assertHeld();
-  const internal=randomBytes(32),pairing=Buffer.from(input.pairingSecret),session=randomBytes(32),origin="http://127.0.0.1:"+input.frontPort;
-  const sessionHash=createHash("sha256").update(session).digest();let paired=false,attempts=0,closed=false;
-  transient.push(internal,pairing,session,sessionHash);
+  const internal=randomBytes(32),origin="http://127.0.0.1:"+input.frontPort;
+  transient.push(internal);
   const runtime=await input.createRuntime({async authorize(req:IncomingMessage){
       await input.assertHeld();
       const value=req.headers["x-pirate-private-forwarder"];assert(typeof value==="string" && /^[a-f0-9]{64}$/.test(value) &&
@@ -67,53 +74,65 @@ export async function startPairedOperator(value:PairedOperatorInputs){
   await runtime.listen(input.innerPort);
   const proxy=createServer((req,res)=>{void(async()=>{
     await input.assertHeld();
-    assert(!closed && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
+    assert(!sessionState.isClosed() && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
     assert(req.headers.host==="127.0.0.1:"+input.frontPort && (!req.headers.origin || req.headers.origin===origin));
     assert(req.headers["sec-fetch-site"]!=="cross-site");
     // Ordinary same-origin form navigation needs a non-opaque Origin. With
     // no-referrer Chrome sends Origin:null and the exact-origin guard refuses.
     // same-origin still withholds referrers from every cross-origin destination.
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
-    if(!paired && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
+    if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>');return;
     }
     if(req.method==="POST" && req.url==="/pair"){
-      assert(!paired && ++attempts<=10 && Date.now()<expires && req.headers.origin===origin);
+      assert(req.headers.origin===origin);
+      const {generation}=sessionState.beginPairingAttempt();
       let text="";for await(const b of req){text+=b;if(text.length>512)throw new Error("pairing_body_limit");}
-      const encoded=new URLSearchParams(text).get("code")??"",candidate=Buffer.from(encoded,"base64url");
-      try{assert(candidate.length===32 && candidate.toString("base64url")===encoded && timingSafeEqual(candidate,pairing),"pairing_denied");}
-      finally{candidate.fill(0);text="";}
-      await createJSON(input.pairingNonceDirectory,"paired-"+hash(pairing),{installationId:input.installationId,pairedAt:Date.now()});
-      paired=true;pairing.fill(0);
-      res.setHeader("Set-Cookie","pirate_operator_session="+session.toString("hex")+"; HttpOnly; SameSite=Strict; Path=/; Max-Age=1800");
-      res.writeHead(303,{Location:"/?setup="+(input.setup??"linux")}).end();return;
+      const encoded=new URLSearchParams(text).get("code")??"";text="";
+      await input.assertHeld();
+      const {nonceKey}=sessionState.verifyPairingCandidate(generation,encoded);
+      await createJSON(input.pairingNonceDirectory,nonceKey,{installationId:input.installationId,pairedAt:clock.now()});
+      await input.assertHeld();
+      const completed=sessionState.completePairing(generation);
+      res.setHeader("Set-Cookie",completed.cookieHeader);
+      res.writeHead(303,{Location:"/?setup="+(input.setup??"linux"),...completed.headers}).end();return;
     }
-    assert(paired,"operator_pairing_required");
-    const supplied=req.headers.cookie?.split(";").map(x=>x.trim()).find(x=>x.startsWith("pirate_operator_session="))?.slice("pirate_operator_session=".length);
-    assert(supplied && /^[a-f0-9]{64}$/.test(supplied) &&
-      timingSafeEqual(createHash("sha256").update(Buffer.from(supplied,"hex")).digest(),sessionHash),"operator_session_denied");
+    const auth=sessionState.authenticateCookie(req.headers.cookie);
     if(req.method!=="GET" && req.method!=="HEAD")assert(req.headers.origin===origin);
     // The browser cannot select the private origin or internal credential.
     const forward=httpRequest({hostname:"127.0.0.1",port:input.innerPort,path:req.url,method:req.method,
       headers:{...req.headers,host:"127.0.0.1:"+input.innerPort,origin:"http://127.0.0.1:"+input.innerPort,
         "x-pirate-private-forwarder":internal.toString("hex")}},reply=>{
-      res.writeHead(reply.statusCode!,reply.headers);reply.pipe(res);
+      const headers=sessionState.sessionResponseHeaders(auth.generation);
+      if(!headers){
+        // Keep the inner operation running to completion, but never leak a late
+        // reply back to an expired or replaced browser session.
+        reply.resume();
+        if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');
+        else res.destroy();
+        return;
+      }
+      res.writeHead(reply.statusCode!,{...reply.headers,...headers});reply.pipe(res);
     });
     forward.setTimeout(web2RequestTimeoutMs(req.method??"",req.url??""),()=>forward.destroy(new Error("operator_forward_timeout")));
-    forward.on("error",()=>res.destroy());req.on("error",()=>forward.destroy());req.pipe(forward);
+    forward.on("error",()=>res.destroy());
+    req.on("error",()=>forward.destroy());req.pipe(forward);
   })().catch(()=>{if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');else res.destroy();});});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
-  const expires=Date.now()+5*60000;
-  const timer=setTimeout(()=>{closed=true;session.fill(0);},30*60000);activeTimer=timer;
+  sessionState.activateInitialPairing();
   let closeWork:Promise<void>|undefined,closeRequested=false,proxyClosed=false,runtimeClosed=false,beforeClosed=false;
   let beforeClose:(()=>Promise<void>)|undefined;
   return {origin,
+    async reissuePairing(){
+      await input.assertHeld();
+      return sessionState.reissuePairing();
+    },
     close(beforeRuntimeClose?:()=>Promise<void>){
       if(!closeRequested){closeRequested=true;beforeClose=beforeRuntimeClose;}
       if(closeWork)return closeWork;
       closeWork=(async()=>{
-      closed=true;clearTimeout(timer);proxy.closeAllConnections();
+      sessionState.close();proxy.closeAllConnections();
       const errors:unknown[]=[];
       if(!proxyClosed)try{await new Promise<void>((resolve,reject)=>proxy.close(e=>e?reject(e):resolve()));proxyClosed=true;}catch(e){errors.push(e);}
       if(!beforeClosed)try{await beforeClose?.();beforeClosed=true;}catch(e){errors.push(e);}
@@ -125,7 +144,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     },
   };
   }catch(error){
-    if(activeTimer)clearTimeout(activeTimer);
+    sessionState.close();
     for(const bytes of transient)bytes.fill(0);
     let proxyClosed=!activeProxy,runtimeClosed=!activeRuntime,work:Promise<void>|undefined;
     const close=()=>work??=(async()=>{
