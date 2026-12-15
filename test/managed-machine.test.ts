@@ -44,7 +44,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const bindingDigest = hashJson(recognition.body.binding);
   const profileHash = pkg.profileHash;
   const config = join(dir, "config.json");
-  const input = { accountId, cloudTokenId, packageDir, profileHash, custody: { bindingDigest } };
+  const input = { accountId, cloudTokenId, bootstrapTokenId: "d".repeat(32), packageDir, profileHash, custody: { bindingDigest } };
   await writeFile(config, JSON.stringify(input), { mode: 0o600 });
   const commitment = hashJson(input);
   const operation = "health";
@@ -56,6 +56,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   const now = Date.now(), deadline = now + 900000;
   const grant = { scope: "existing-only", commitment, targetDigest, projectId, cloudTokenId, validUntilMs: deadline+60000 };
   let review = JSON.stringify(grant);
+  let activation: string | null = null;
   let identity = cloudTokenId, expiration = deadline + 60000;
   let logins = 0, launches = 0, clock = now;
   const reads: string[] = [];
@@ -81,7 +82,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
       assert.equal(options.redirect, "error");
       assert.equal(options.method, "GET");
       return Response.json({ success: true, errors: [], result: {
-        status: "active", id: identity, expires_on: new Date(expiration).toISOString(),
+        status: "active", id: identity, not_before: activation, expires_on: new Date(expiration).toISOString(),
       }});
     },
     async dispatch(request, env) {
@@ -115,6 +116,9 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   expiration = deadline + 30000;
   await assert.rejects(launchManagedMachine(args, ports), /machine_account_unverified/);
   expiration++;
+  activation = new Date(now + 60000).toISOString();
+  await assert.rejects(launchManagedMachine(args, ports), sanitized("machine_account_unverified"));
+  activation = null;
   assert(!reads.includes("ACRCLOUD_CATALOG_TOKEN"));
   await assert.rejects(launchManagedMachine(args, {...ports, verify: async () => {
     throw Error("fixture-sensitive");

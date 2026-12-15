@@ -62,9 +62,10 @@ async function targetFor(request: Request) {
   insist((await realpath(config)) === config, changed);
   const input = object(await readPrivateJSON(config));
   insist(hashJson(input) === bytes32(commitment), changed);
-  const { accountId, cloudTokenId, packageDir } = input;
+  const { accountId, cloudTokenId, bootstrapTokenId, packageDir } = input;
   insist(typeof accountId === "string" && id.test(accountId) &&
     typeof cloudTokenId === "string" && id.test(cloudTokenId) &&
+    typeof bootstrapTokenId === "string" && id.test(bootstrapTokenId) && bootstrapTokenId !== cloudTokenId &&
     typeof packageDir === "string" && (await realpath(packageDir)) === packageDir, changed);
   const profileHash = bytes32(input.profileHash);
   const loaded = await loadManagedWeb2Package(packageDir, profileHash);
@@ -131,7 +132,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     const body = object(await response.json()), item = object(body.result);
     insist(body.success === true && Array.isArray(body.errors) && !body.errors.length &&
       item.status === "active" && item.id === cloudTokenId &&
-      (item.not_before === undefined || (typeof item.not_before === "string" && Date.parse(item.not_before) <= ports.now())) &&
+      (item.not_before === undefined || item.not_before === null || (typeof item.not_before === "string" && Date.parse(item.not_before) <= ports.now())) &&
       typeof item.expires_on === "string" && Date.parse(item.expires_on) > deadline + 30000, unverified);
   });
 
@@ -144,6 +145,8 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     PIRATE_M4_TOKEN_ID: cloudTokenId,
     PIRATE_M4_DEADLINE_MS: String(deadline),
   };
+  // Every existing M3b operation runs inspect(): check() reads catalog membership
+  // and stack() authenticates encrypted Alchemy state. Neither role is a signer.
   for (const key of ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"]) {
     env[key] = await read(key);
   }
@@ -191,7 +194,9 @@ async function main() {
       const result = await promisify(execFile)(process.execPath,
         [cli, "--action", req.operation, "--config", req.config, "--commitment", req.commitment,
           ...(req.signer ? ["--signer", req.signer] : [])],
-        { cwd: root, env: { ...env, TMPDIR: credentials.TMPDIR }, timeout, maxBuffer: 16384 });
+        { cwd: root, env: { ...env, PATH: "/usr/bin:/bin",
+          ...(credentials.TMPDIR?.trim() ? { TMPDIR: credentials.TMPDIR } : {}) },
+          timeout, maxBuffer: 16384 });
       const receipt = object(JSON.parse(result.stdout));
       insist(!result.stderr && receipt.action === req.operation && receipt.commitment === req.commitment, unknown);
     },
