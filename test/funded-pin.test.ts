@@ -168,3 +168,65 @@ test("read-only pin status never creates an intent, reserves quota or sends an a
     await f.dispose();
   }
 });
+
+test("a concurrent non-claimer failing reconcile cannot clobber an active running claim or duplicate adds", async () => {
+  const f = await fixture();
+  try {
+    const bytes = new TextEncoder().encode("concurrent claim guard fixture"),
+      intent = await preparePin(bytes, "application/json");
+    let adds = 0;
+    let notifyAdd!: () => void;
+    const addEntered = new Promise<void>((resolve) => {
+      notifyAdd = resolve;
+    });
+    let failAdd!: (error: Error) => void;
+    const addGate = new Promise<Response>((_, reject) => {
+      failAdd = reject;
+    });
+    const send = async (request: Request) => {
+      if (new URL(request.url).pathname === "/api/v0/add") {
+        adds++;
+        notifyAdd();
+        return addGate;
+      }
+      return Response.json({ Keys: {} });
+    };
+    const first = fundedPin(f.db, id, grant, intent, bytes, "fixture-token", send);
+    await addEntered;
+    const concurrent = await fundedPin(
+      f.db,
+      id,
+      grant,
+      intent,
+      bytes,
+      "fixture-token",
+      send,
+    );
+    assert.deepEqual(concurrent, { state: "uncertain" });
+    assert.equal(
+      (await f.db.prepare("SELECT state FROM funded_pins WHERE operation_id=?").bind(id).first<{ state: string }>())?.state,
+      "running",
+    );
+    failAdd(new Error("ambiguous_dispatch_loss"));
+    assert.deepEqual(await first, { state: "uncertain" });
+    assert.equal(
+      (await f.db.prepare("SELECT state FROM funded_pins WHERE operation_id=?").bind(id).first<{ state: string }>())?.state,
+      "uncertain",
+    );
+    assert.deepEqual(
+      await fundedPin(f.db, id, grant, intent, bytes, "fixture-token", send, "reconcile"),
+      { state: "uncertain" },
+    );
+    assert.deepEqual(
+      await fundedPin(f.db, id, grant, intent, bytes, "fixture-token", send, "execute"),
+      { state: "uncertain" },
+    );
+    assert.equal(adds, 1);
+    assert.deepEqual(
+      await f.db.prepare("SELECT reserved,spent FROM spending_budgets").first(),
+      { reserved: "1", spent: "0" },
+    );
+  } finally {
+    await f.dispose();
+  }
+});

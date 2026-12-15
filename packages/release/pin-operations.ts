@@ -173,12 +173,14 @@ export async function fundedPin(
       pin: JSON.parse(saved.result_json) as RetainedPin,
     };
   } catch {
-    await db
-      .prepare(
-        "UPDATE funded_pins SET state='uncertain' WHERE operation_id=? AND state='running'",
-      )
-      .bind(id)
-      .run();
+    if (claimed) {
+      await db
+        .prepare(
+          "UPDATE funded_pins SET state='uncertain' WHERE operation_id=? AND state='running'",
+        )
+        .bind(id)
+        .run();
+    }
     return { state: "uncertain" };
   }
 }
