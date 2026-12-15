@@ -3122,7 +3122,8 @@ async function runWeb2StatePreservingUpgrade(
     insist(
       freshEvidence.configurationRevision ===
         activePrivatePractice.body.configurationRevision &&
-        freshEvidence.configurationSha256 ===
+        /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
+        `0x${freshEvidence.configurationSha256}` ===
           activePrivatePractice.body.configurationSha256,
       "web2_upgrade_private_practice_activation_changed",
       409,
