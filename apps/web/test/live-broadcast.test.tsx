@@ -5,15 +5,22 @@ import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "../src/media/live-broadcast.tsx";
-import type { ActiveLiveHost, LiveBroadcastView } from "../../../packages/community/live.ts";
+import { browserLivePorts } from "../src/media/live-host-ports.ts";
+import type { LiveCaptureSession } from "../src/media/live-capture.ts";
+import type { ActiveLiveHost, LiveBroadcastView, LiveSetupView } from "../../../packages/community/live.ts";
 
 const interrupted = { id: "returning", title: "Studio", revision: 17, interrupted: true };
 const unavailable = async (): Promise<never> => { throw new Error("unavailable"); };
 let dispose: (() => void) | undefined;
-afterEach(() => {
+function unmount() {
   dispose?.();
   dispose = undefined;
   document.body.replaceChildren();
+}
+afterEach(() => {
+  unmount();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -134,4 +141,444 @@ test("a failed new start discovers an existing host despite a late empty first r
   finish(null);
   await advance();
   expect(ui.button("Resume live")?.disabled).toBe(false);
+});
+
+class FakeTrack extends EventTarget {
+  readonly kind: "video" | "audio";
+  readonly id: string;
+  readyState: "live" | "ended" = "live";
+  enabled = true;
+  stopped = false;
+  constructor(kind: "video" | "audio", id: string) {
+    super();
+    this.kind = kind;
+    this.id = id;
+  }
+  stop() {
+    this.stopped = true;
+    this.readyState = "ended";
+  }
+  endExternally() {
+    this.readyState = "ended";
+    this.dispatchEvent(new Event("ended"));
+  }
+}
+
+function fakeStream(tracks: FakeTrack[]): MediaStream {
+  return {
+    getTracks: () => [...tracks],
+    getVideoTracks: () => tracks.filter(t => t.kind === "video"),
+    getAudioTracks: () => tracks.filter(t => t.kind === "audio"),
+  } as unknown as MediaStream;
+}
+
+const sampleSetup: LiveSetupView = {
+  schema: "pirate.community-live/1",
+  id: "setup-1",
+  communityId: "community-1",
+  accountId: "account-1",
+  title: "Mobile live",
+  replayHours: 72,
+  createdAtMs: 1_000,
+  updatedAtMs: 1_000,
+};
+
+const sampleBroadcast: LiveBroadcastView = {
+  schema: "pirate.community-live-broadcast/1",
+  id: "broadcast-1",
+  setupId: sampleSetup.id,
+  communityId: sampleSetup.communityId,
+  accountId: sampleSetup.accountId,
+  postId: `0x${"1".repeat(64)}`,
+  slug: "mobile-live-11111111",
+  postPath: "/posts/mobile-live-11111111/",
+  title: sampleSetup.title,
+  state: "live",
+  startedAtMs: 1_000,
+  replayUntilMs: 2_000,
+  playlistPath: "live.m3u8",
+  createdAtMs: 1_000,
+  updatedAtMs: 1_000,
+};
+
+function stubPhoneViewport() {
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    media: "",
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+}
+
+async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}) {
+  stubPhoneViewport();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const frontVideo = new FakeTrack("video", "front");
+  const mic = new FakeTrack("audio", "mic");
+  const initialStream = fakeStream([frontVideo, mic]);
+
+  const replaceVideoTrack = vi.fn(async (_track: MediaStreamTrack) => {});
+  const stopCapture = vi.fn(async () => {});
+  const cancelCapture = vi.fn(async () => {});
+  const session: LiveCaptureSession = {
+    error: new Promise<void>(() => {}),
+    uploadedPaths: () => [],
+    bytesUploaded: () => 0,
+    encoderStoppedAtMs: () => undefined,
+    stop: stopCapture,
+    cancel: cancelCapture,
+    replaceVideoTrack,
+  };
+
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>(async () => initialStream);
+  const startCapture = vi.fn<LiveBroadcastPorts["startCapture"]>(async () => session);
+  const heartbeat = vi.fn<NonNullable<LiveBroadcastPorts["heartbeat"]>>(async () => {});
+  const endBroadcast = vi.fn<LiveBroadcastPorts["endBroadcast"]>(async () => ({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 }));
+
+  const ports: LiveBroadcastPorts = {
+    openPreview,
+    createSetup: async () => sampleSetup,
+    goLive: async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }),
+    readBroadcast: async () => sampleBroadcast,
+    endBroadcast,
+    uploadFile: async () => {},
+    startCapture,
+    heartbeat,
+    ...overrides,
+  };
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await advance();
+
+  const title = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]')!;
+  title.value = "Mobile live";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+  await advance();
+  const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
+  goLiveButton.click();
+  await advance();
+
+  return {
+    host,
+    frontVideo,
+    mic,
+    ports,
+    openPreview,
+    startCapture,
+    heartbeat,
+    endBroadcast,
+    replaceVideoTrack,
+    stopCapture,
+    cancelCapture,
+    video: () => host.querySelector<HTMLVideoElement>("video")!,
+    flipButton: () => host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!,
+    micButton: () => host.querySelector<HTMLButtonElement>('button[aria-label*="microphone"]')!,
+    endButton: () => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "End live")!,
+  };
+}
+
+test("flipping camera while broadcasting swaps video track, keeps mic and recording, cleans up old and extra tracks", async () => {
+  const ui = await mountMobileLive();
+  expect(ui.startCapture).toHaveBeenCalledTimes(1);
+
+  // Mute microphone before flipping to verify mic state is preserved across flip.
+  ui.micButton().click();
+  await advance();
+  expect(ui.mic.enabled).toBe(false);
+
+  const rearVideo = new FakeTrack("video", "rear");
+  const extraAudio = new FakeTrack("audio", "unexpected-mic");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([rearVideo, extraAudio]));
+
+  ui.flipButton().click();
+  await advance();
+
+  expect(ui.openPreview).toHaveBeenLastCalledWith({ facingMode: "environment", audio: false });
+  expect(ui.replaceVideoTrack).toHaveBeenCalledTimes(1);
+  expect(ui.replaceVideoTrack).toHaveBeenCalledWith(rearVideo);
+  expect(ui.startCapture).toHaveBeenCalledTimes(1);
+  expect(ui.endBroadcast).not.toHaveBeenCalled();
+
+  // Old video track and unexpected extra audio track are stopped; original mic stays live and muted.
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(extraAudio.stopped).toBe(true);
+  expect(ui.mic.stopped).toBe(false);
+  expect(ui.mic.enabled).toBe(false);
+  expect(rearVideo.stopped).toBe(false);
+
+  // Preview video element shows the new camera with the original mic.
+  const activeStream = ui.video().srcObject as unknown as MediaStream;
+  expect(activeStream.getVideoTracks()).toEqual([rearVideo]);
+  expect(activeStream.getAudioTracks()).toEqual([ui.mic]);
+
+  // No failed heartbeat was sent during the flip, and ending the old track cannot trigger failure.
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+  ui.frontVideo.endExternally();
+  await advance();
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+
+  // If the new camera later dies unexpectedly, monitor detects it and reports failure.
+  rearVideo.endExternally();
+  await advance();
+  expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
+  expect(ui.host.textContent).toContain("The live upload stopped.");
+});
+
+test("flip failure while broadcasting retains previous camera and cleans up abandoned tracks", async () => {
+  const ui = await mountMobileLive();
+
+  // Failure 1: openPreview rejects.
+  ui.openPreview.mockRejectedValueOnce(new Error("OverconstrainedError"));
+  ui.flipButton().click();
+  await advance();
+
+  expect(ui.frontVideo.stopped).toBe(false);
+  expect(ui.mic.stopped).toBe(false);
+  expect(ui.replaceVideoTrack).not.toHaveBeenCalled();
+  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+
+  // Failure 2: openPreview returns a stream without a usable video track (extra audio must be cleaned up).
+  const strayAudio = new FakeTrack("audio", "stray-audio");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([strayAudio]));
+  ui.flipButton().click();
+  await advance();
+  expect(strayAudio.stopped).toBe(true);
+  expect(ui.frontVideo.stopped).toBe(false);
+
+  // Failure 3: replaceVideoTrack rejects -> newly opened rear video track is stopped, previous camera retained.
+  const abandonedRear = new FakeTrack("video", "abandoned-rear");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([abandonedRear]));
+  ui.replaceVideoTrack.mockRejectedValueOnce(new Error("encoder rejected track"));
+  ui.flipButton().click();
+  await advance();
+
+  expect(abandonedRear.stopped).toBe(true);
+  expect(ui.frontVideo.stopped).toBe(false);
+  expect(ui.mic.stopped).toBe(false);
+  expect((ui.video().srcObject as unknown as MediaStream).getVideoTracks()).toEqual([ui.frontVideo]);
+  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+
+  // Facing mode stayed "user", so the next retry still asks for "environment".
+  const workingRear = new FakeTrack("video", "working-rear");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([workingRear]));
+  ui.flipButton().click();
+  await advance();
+  expect(ui.openPreview).toHaveBeenLastCalledWith({ facingMode: "environment", audio: false });
+  expect(workingRear.stopped).toBe(false);
+  expect(ui.frontVideo.stopped).toBe(true);
+});
+
+test("in-flight camera flip cleans up opened tracks if broadcast ends or flow unmounts before openPreview resolves", async () => {
+  // Case 1: End live while flip is awaiting openPreview.
+  const ui1 = await mountMobileLive();
+  let resolveFlip1!: (stream: MediaStream) => void;
+  ui1.openPreview.mockReturnValueOnce(new Promise<MediaStream>(resolve => { resolveFlip1 = resolve; }));
+
+  ui1.flipButton().click();
+  await advance();
+  ui1.endButton().click();
+  await advance();
+
+  const lateRear1 = new FakeTrack("video", "late-rear-1");
+  resolveFlip1(fakeStream([lateRear1]));
+  await advance();
+
+  expect(lateRear1.stopped).toBe(true);
+  expect(ui1.replaceVideoTrack).not.toHaveBeenCalled();
+  expect(ui1.host.querySelector("[data-live-ended]")).toBeTruthy();
+
+  unmount();
+
+  // Case 2: Unmount while flip is awaiting openPreview.
+  const ui2 = await mountMobileLive();
+  let resolveFlip2!: (stream: MediaStream) => void;
+  ui2.openPreview.mockReturnValueOnce(new Promise<MediaStream>(resolve => { resolveFlip2 = resolve; }));
+
+  ui2.flipButton().click();
+  await advance();
+  unmount();
+
+  const lateRear2 = new FakeTrack("video", "late-rear-2");
+  resolveFlip2(fakeStream([lateRear2]));
+  await advance();
+
+  expect(lateRear2.stopped).toBe(true);
+  expect(ui2.replaceVideoTrack).not.toHaveBeenCalled();
+});
+
+test("heartbeat authority loss after a camera flip stops the new camera track", async () => {
+  const ui = await mountMobileLive();
+  const rearVideo = new FakeTrack("video", "rear-auth");
+  ui.openPreview.mockResolvedValueOnce(fakeStream([rearVideo]));
+
+  ui.flipButton().click();
+  await advance();
+  expect(rearVideo.stopped).toBe(false);
+
+  ui.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
+  await advance(3_000);
+
+  expect(rearVideo.stopped).toBe(true);
+  expect(ui.mic.stopped).toBe(true);
+  expect(ui.cancelCapture).toHaveBeenCalledTimes(1);
+});
+
+test("browserLivePorts passes audio: false on camera flip and audio: true by default", async () => {
+  const getUserMedia = vi.fn(async () => fakeStream([]));
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+  const ports = browserLivePorts(() => "csrf-token");
+  await ports.openPreview({ facingMode: "user" });
+  expect(getUserMedia).toHaveBeenLastCalledWith(expect.objectContaining({
+    audio: true,
+    video: expect.objectContaining({ facingMode: "user" }),
+  }));
+
+  await ports.openPreview({ facingMode: "environment", audio: false });
+  expect(getUserMedia).toHaveBeenLastCalledWith(expect.objectContaining({
+    audio: false,
+    video: expect.objectContaining({ facingMode: "environment" }),
+  }));
+});
+
+test("in-flight flip completion or error during End live or after authority loss is suppressed and cleans up tracks", async () => {
+  // Case 1: openPreview resolves while endLive is still awaiting endBroadcast (after capture.stop()).
+  let finishEnd!: (view: LiveBroadcastView) => void;
+  const ui1 = await mountMobileLive({
+    endBroadcast: vi.fn(() => new Promise<LiveBroadcastView>(resolve => { finishEnd = resolve; })),
+  });
+  let resolveFlip1!: (stream: MediaStream) => void;
+  ui1.openPreview.mockReturnValueOnce(new Promise<MediaStream>(resolve => { resolveFlip1 = resolve; }));
+  ui1.replaceVideoTrack.mockRejectedValueOnce(new Error("live_capture_closed"));
+
+  ui1.flipButton().click();
+  await advance();
+  ui1.endButton().click();
+  await advance();
+
+  const lateRear1 = new FakeTrack("video", "late-end-rear");
+  resolveFlip1(fakeStream([lateRear1]));
+  await advance();
+
+  expect(lateRear1.stopped).toBe(true);
+  expect(ui1.replaceVideoTrack).not.toHaveBeenCalled();
+
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui1.host.querySelector("[data-live-ended]")).toBeTruthy();
+  expect(ui1.host.textContent).not.toContain("The other camera could not be opened.");
+
+  unmount();
+
+  // Case 2: openPreview rejects while endLive is awaiting endBroadcast.
+  let finishEnd2!: (view: LiveBroadcastView) => void;
+  const ui2 = await mountMobileLive({
+    endBroadcast: vi.fn(() => new Promise<LiveBroadcastView>(resolve => { finishEnd2 = resolve; })),
+  });
+  let rejectFlip2!: (error: Error) => void;
+  ui2.openPreview.mockReturnValueOnce(new Promise<MediaStream>((_, reject) => { rejectFlip2 = reject; }));
+
+  ui2.flipButton().click();
+  await advance();
+  ui2.endButton().click();
+  await advance();
+
+  rejectFlip2(new Error("NotReadableError"));
+  await advance();
+  finishEnd2({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui2.host.querySelector("[data-live-ended]")).toBeTruthy();
+  expect(ui2.host.textContent).not.toContain("The other camera could not be opened.");
+
+  unmount();
+
+  // Case 3: Heartbeat authority loss occurs while flip is awaiting openPreview, then openPreview resolves.
+  const ui3 = await mountMobileLive();
+  let resolveFlip3!: (stream: MediaStream) => void;
+  ui3.openPreview.mockReturnValueOnce(new Promise<MediaStream>(resolve => { resolveFlip3 = resolve; }));
+
+  ui3.flipButton().click();
+  await advance();
+
+  ui3.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
+  await advance(3_000);
+  expect(ui3.host.textContent).toContain("This camera is no longer broadcasting.");
+
+  const lateRear3 = new FakeTrack("video", "late-auth-rear");
+  resolveFlip3(fakeStream([lateRear3]));
+  await advance();
+
+  expect(lateRear3.stopped).toBe(true);
+  expect(ui3.replaceVideoTrack).not.toHaveBeenCalled();
+  expect(ui3.host.textContent).toContain("This camera is no longer broadcasting.");
+  expect(ui3.host.textContent).not.toContain("The other camera could not be opened.");
+
+  unmount();
+
+  // Case 4: Heartbeat authority loss occurs while replaceVideoTrack is pending and then rejects with live_capture_closed.
+  const ui4 = await mountMobileLive();
+  const rear4 = new FakeTrack("video", "late-replace-rear");
+  ui4.openPreview.mockResolvedValueOnce(fakeStream([rear4]));
+  let rejectReplace4!: (error: Error) => void;
+  ui4.replaceVideoTrack.mockReturnValueOnce(new Promise<void>((_, reject) => { rejectReplace4 = reject; }));
+
+  ui4.flipButton().click();
+  await advance();
+
+  ui4.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
+  await advance(3_000);
+  expect(ui4.host.textContent).toContain("This camera is no longer broadcasting.");
+
+  rejectReplace4(new Error("live_capture_closed"));
+  await advance();
+
+  expect(rear4.stopped).toBe(true);
+  expect(ui4.host.textContent).toContain("This camera is no longer broadcasting.");
+  expect(ui4.host.textContent).not.toContain("The other camera could not be opened.");
+});
+
+test("flip camera is disabled until the initial preview resolves, preventing concurrent pre-preview pulls", async () => {
+  stubPhoneViewport();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  let resolveInitial!: (stream: MediaStream) => void;
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>()
+    .mockReturnValueOnce(new Promise<MediaStream>(resolve => { resolveInitial = resolve; }));
+
+  const ports: LiveBroadcastPorts = {
+    openPreview,
+    createSetup: unavailable,
+    goLive: unavailable,
+    readBroadcast: unavailable,
+    endBroadcast: unavailable,
+    uploadFile: unavailable,
+    startCapture: unavailable,
+  };
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await advance();
+
+  const flipButton = host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!;
+  expect(flipButton.disabled).toBe(true);
+  flipButton.click();
+  await advance();
+  expect(openPreview).toHaveBeenCalledTimes(1);
+
+  const frontVideo = new FakeTrack("video", "front-initial");
+  const mic = new FakeTrack("audio", "mic-initial");
+  resolveInitial(fakeStream([frontVideo, mic]));
+  await advance();
+
+  expect(flipButton.disabled).toBe(false);
+  const rearVideo = new FakeTrack("video", "rear-after-initial");
+  openPreview.mockResolvedValueOnce(fakeStream([rearVideo]));
+  flipButton.click();
+  await advance();
+
+  expect(openPreview).toHaveBeenCalledTimes(2);
+  expect(openPreview).toHaveBeenLastCalledWith({ facingMode: "environment", audio: false });
+  expect(frontVideo.stopped).toBe(true);
+  expect(rearVideo.stopped).toBe(false);
+  expect(mic.stopped).toBe(false);
 });

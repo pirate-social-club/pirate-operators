@@ -10,6 +10,7 @@ test("paired publishing and native planning have action-specific POST deadlines"
     "publishing-reconcile": 420_000,
     "installation-prepare": 420_000,
     "installation-status": 180_000,
+    "installation-observe": 180_000,
     "installation-reselect": 180_000,
     install: 360_000,
     prepare: 30_000,

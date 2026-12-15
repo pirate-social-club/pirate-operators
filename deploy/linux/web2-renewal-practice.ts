@@ -15,11 +15,14 @@ import {
   verifyRecord,
   type SignedRecord,
 } from "./installed-records.ts";
+import {
+  recordedLifetime,
+  type ContainerInstance as Instance,
+} from "./container-lifetime.ts";
 import type { Web2RenewalHostInputs } from "./web2-renewal-host.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 
 const changed = "web2_renewal_host_unsettled";
-type Instance = { key: string; id: string; startedAt: string };
 
 // An alternating restart changes both instances. Keep the older receipt for
 // its own activation, but never use it as evidence for the current process.
@@ -58,7 +61,7 @@ function receipt(
   );
   const current = canonical(containers) === canonical(running);
   insist(!current || digest === companion, changed, 409);
-  return current;
+  return { current, containers, pinned: digest === companion };
 }
 
 export async function readPracticeEvidence(
@@ -142,9 +145,12 @@ export async function readPracticeEvidence(
     publishing: string,
     activationDigest: string,
     running: Instance[],
+    // A staged successor is already on disk, so only the receipted lifetime
+    // itself still attests the previous activation.
+    exactLifetime = false,
   ) {
     const identity = { planId: plan.planId, planDigest: canonicalDigest(plan) };
-    const pubCurrent = receipt(
+    const pub = receipt(
       publishing,
       {
         ...identity,
@@ -155,7 +161,7 @@ export async function readPracticeEvidence(
       digest,
       running,
     );
-    const practiceCurrent = receipt(
+    const practice = receipt(
       applied!,
       {
         ...identity,
@@ -172,7 +178,21 @@ export async function readPracticeEvidence(
       activationDigest,
       running,
     );
-    insist(pubCurrent || practiceCurrent, changed, 409);
+    if (pub.current || practice.current) return;
+    // Neither receipt names the present lifetime. Accept the same containers
+    // started again since both, with the later receipt speaking for the pair.
+    const order = recordedLifetime(pub.containers, practice.containers),
+      reverse = recordedLifetime(practice.containers, pub.containers);
+    insist(
+      !exactLifetime &&
+        recordedLifetime(pub.containers, running) === "earlier" &&
+        recordedLifetime(practice.containers, running) === "earlier" &&
+        (order !== null || reverse === "earlier") &&
+        (order === "earlier" || pub.pinned) &&
+        (reverse === "earlier" || practice.pinned),
+      changed,
+      409,
+    );
   }
   return { stable, pair: { digest, verify } };
 }

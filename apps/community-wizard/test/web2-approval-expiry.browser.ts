@@ -102,6 +102,58 @@ test("an approval that expired before the install is planned is asked for again"
   }
 });
 
+for (const timing of ["before", "after"] as const) {
+  test(`a lost install reply ${timing} renewal shows the fresh approval without replay`, async ({
+    page, context,
+  }) => {
+    test.setTimeout(120_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({ signingOrigin, scriptedInstallation: true });
+    try {
+      await approveEarlier(f);
+      const plan = (await f.send("installation-prepare", {})).installPlan;
+      const signed = await pair(context, f);
+      const actions: string[] = [];
+      page.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() === "POST" && path.startsWith("/api/web2/"))
+          actions.push(path);
+      });
+      // Forward exactly the original approved request once. Drop the browser
+      // connection either side of the server completing the installation.
+      const request = page.waitForRequest("**/api/web2/install");
+      await page.route("**/api/web2/install", async (route) => {
+        if (timing === "after") expect((await route.fetch()).status()).toBe(200);
+        await route.abort("failed");
+      }, { times: 1 });
+      await page.goto(f.origin + "/?setup=linux-web2");
+      await expect(page.getByRole("heading", { name: "Install on this server" })).toBeVisible();
+      await page.getByRole("button", { name: "Approve", exact: true }).click();
+      const original = await request;
+      if (timing === "before") {
+        await expect(page.getByRole("heading", { name: "Setup stopped" })).toBeVisible();
+        expect((await context.request.fetch(original)).status()).toBe(200);
+      }
+      await expect(page.getByRole("heading", { name: "Register your community" }))
+        .toBeVisible({ timeout: 10_000 });
+      await expect(page.getByText("This approval expired. Approve again.")).toBeVisible();
+      expect((await f.state()).installPlan?.planDigest).toBe(plan?.planDigest);
+      expect(actions).toEqual(["/api/web2/install"]);
+      expect(f.applies()).toBe(1);
+      expect(f.broadcasts()).toBe(0);
+      expect(signed).toEqual(["InstallationPlan"]);
+      await approveAgain(page);
+      await expect.poll(() => f.broadcasts(), { timeout: 15_000 }).toBe(1);
+      expect(f.applies()).toBe(1);
+      expect(signed).toEqual(["InstallationPlan", "HostedEnrollment"]);
+    } finally {
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
 test("Try again after the approval expired asks for it again and registers once", async ({
   page,
   context,

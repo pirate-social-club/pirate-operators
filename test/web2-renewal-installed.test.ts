@@ -3,6 +3,7 @@ import { unlink, symlink, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { hashJson } from "../packages/community/common.ts";
+import { recordedLifetime } from "../deploy/linux/container-lifetime.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import {
   inspectInstalledWeb2RenewalHost,
@@ -13,7 +14,8 @@ import { populatedHost } from "./fixtures/web2-renewal-host.ts";
 import { h } from "./fixtures/web2-directory.ts";
 
 test("applied receipt never replaces live instance identity for every signed resource", async (t) => {
-  const { inputs, draft, observation, controller } = await activatedHost(t);
+  const { inputs, draft, observation, controller, applied, put, file } =
+    await activatedHost(t);
   const inspect = (view: unknown) =>
     inspectInstalledWeb2RenewalHost(inputs, draft, {
       inspect: async () => view as typeof observation,
@@ -24,7 +26,26 @@ test("applied receipt never replaces live instance identity for every signed res
     ...jobs,
     actual: { ...jobs.actual, State: { ...jobs.actual.State, ...state } },
   });
-  await inspect(observation);
+  const settled = await inspect(observation);
+  const later = { ...observation, resources: [app, changed({
+    StartedAt: "2026-12-10T12:00:01.000000002Z",
+  })] };
+  assert.deepEqual(await inspect(later), settled);
+  await put(file, { ...applied, privatePracticeActivationDigest: "a".repeat(64) });
+  await assert.rejects(inspect(later));
+  for (const broken of ["not-json\n", "null\n", "[]\n"]) {
+    await writeFile(file, broken, { mode: 0o600 });
+    await assert.rejects(inspect(later), { code: "web2_renewal_host_unsettled" });
+  }
+  await put(file, applied);
+  assert.equal(recordedLifetime([], []), null);
+  const c = (startedAt: string) => [{ key: "app", id: "a".repeat(64), startedAt }];
+  assert.equal(recordedLifetime(c("2026-12-10T12:00:00.099999999Z"), c("2026-12-10T12:00:00.1Z")), "earlier");
+  assert.equal(recordedLifetime(c("2026-12-10T12:00:00.1Z"), c("2026-12-10T12:00:00.100000001Z")), "earlier");
+  assert.equal(recordedLifetime(c("2026-12-10T14:00:00+02:00"), c("2026-12-10T12:00:00Z")), "same");
+  for (const bad of ["2026-02-29T12:00:00Z", "2026-12-10T24:00:00Z", "2026-12-10T12:00:00+24:00", "2026-12-10T12:00:00Z\n"]) {
+    assert.equal(recordedLifetime(c(bad), c("2026-12-10T12:00:01Z")), null);
+  }
   for (const rows of [
     [],
     [app],
@@ -40,7 +61,8 @@ test("applied receipt never replaces live instance identity for every signed res
       { Paused: true },
       { Status: "exited" },
       { StartedAt: "" },
-      { StartedAt: "2026-12-11T01:00:00Z" },
+      { StartedAt: "2026-12-10T12:00:01Z" },
+      { StartedAt: "unreadable" },
     ].map((state) => [app, changed(state)]),
   ]) {
     await assert.rejects(inspect({ ...observation, resources: rows }));

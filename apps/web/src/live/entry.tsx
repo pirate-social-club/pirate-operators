@@ -30,6 +30,7 @@ import {
 } from "../ui/deferred-feature-boundary.tsx";
 import {
   CommunityRequestError,
+  enableDanceForSong,
   get,
   post,
   createDanceSessionOwner,
@@ -364,7 +365,96 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         sessionReady() &&
         (!capabilitiesReady() || capabilities()?.signIn === true),
     );
+  const [danceBootstrapPending, setDanceBootstrapPending] = createSignal<
+    string | null
+  >(null);
+  const [danceBootstrapStatus, setDanceBootstrapStatus] = createSignal<{
+    postId: string;
+    kind: "ready" | "error";
+    message: string;
+  } | null>(null);
+  let danceBootstrapGeneration = 0;
+  createEffect(
+    () => ({
+      communityId: boot()?.communityId ?? "",
+      authorId: session()?.authorId ?? "",
+      csrf: session()?.csrf ?? "",
+      pending: settling(),
+    }),
+    () => {
+      danceBootstrapGeneration++;
+      setDanceBootstrapPending(null);
+      setDanceBootstrapStatus(null);
+    },
+  );
   const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
+  function enableDanceSong(postId: string) {
+    const config = boot();
+    const current = settling() ? null : session();
+    if (!config || !current || current.danceBootstrap !== true) return;
+    if (danceBootstrapPending() !== null) return;
+    const gen = bootGeneration;
+    const attempt = ++danceBootstrapGeneration;
+    setDanceBootstrapPending(postId);
+    setDanceBootstrapStatus(null);
+    void (async () => {
+      try {
+        await enableDanceForSong(postId, current.csrf);
+        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+          return;
+        await refreshCapabilities(gen);
+        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+          return;
+        const ready = selectedDanceCapability(
+          capabilities(),
+          config.communityId,
+        );
+        setDanceBootstrapStatus(
+          ready
+            ? {
+                postId,
+                kind: "ready",
+                message: "Dance is enabled for this song.",
+              }
+            : {
+                postId,
+                kind: "error",
+                message:
+                  "Dance was enabled for this song, but capabilities could not be refreshed. Reload or try again.",
+              },
+        );
+      } catch (caught) {
+        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+          return;
+        if (caught instanceof CommunityRequestError && caught.status === 401) {
+          danceAccessLost();
+          return;
+        }
+        const message =
+          caught instanceof CommunityRequestError
+            ? caught.message
+            : "Could not enable Dance for this song. Please try again.";
+        setDanceBootstrapStatus({ postId, kind: "error", message });
+      } finally {
+        if (attempt === danceBootstrapGeneration)
+          setDanceBootstrapPending(null);
+      }
+    })();
+  }
+  const danceSongBootstrap = () =>
+    boot() && !settling() && session()?.danceBootstrap === true
+      ? {
+          pending: (postId: string) => danceBootstrapPending() === postId,
+          busy: () => danceBootstrapPending() !== null,
+          status: (postId: string) => {
+            const current = danceBootstrapStatus();
+            return current && current.postId === postId
+              ? { kind: current.kind, message: current.message }
+              : null;
+          },
+          enable: enableDanceSong,
+        }
+      : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
     postHref: (postId: string) => danceUrl(
       new URL(location.href), boot()!.communityId, { kind: "post", postId },
@@ -1735,15 +1825,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
     profileIntegration.ownerAccountId(),
   ));
+  const videoModeration = createMemo(() => {
+    const current = session();
+    const communityId = boot()?.communityId;
+    return current && communityId
+      ? {
+          communityId,
+          mossAddress: current.mossAddress,
+          csrf: current.csrf,
+          authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+        }
+      : null;
+  });
+  const onVideoRemoved = (id: string) => {
+    if (lastVideo === id) lastVideo = undefined;
+    setVideoFeedVersion((value) => value + 1);
+  };
   const ownerVideos = () => (
     <OwnerVideos
       authorityKey={`${boot()?.communityId}:${profileIntegration.authorityKey()}`}
       accountId={profileIntegration.ownerAccountId() ?? ""}
       csrf={() => session()?.csrf ?? ""}
-      onWithdrawn={(id) => {
-        if (lastVideo === id) lastVideo = undefined;
-        setVideoFeedVersion((value) => value + 1);
-      }}
+      onWithdrawn={onVideoRemoved}
     />
   );
   const settingsServices = {
@@ -1799,6 +1902,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             startAt={lastVideo}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
+            moderation={videoModeration()}
+            onRevoked={onVideoRemoved}
+            refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
       )}
@@ -2087,6 +2193,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 version: 1,
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
+                danceSongBootstrap: danceSongBootstrap(),
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined
@@ -2105,6 +2212,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         >
                           <LazyPublicVideoFeedSection
                             refreshKey={videoFeedVersion()}
+                            moderation={videoModeration()}
+                            onRevoked={onVideoRemoved}
                           />
                         </DeferredFeatureBoundary>
                       ),

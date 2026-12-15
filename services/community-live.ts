@@ -48,7 +48,13 @@ interface LiveAuthorityRuntime {
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 
 type StoredLiveSetup = LiveSetupView;
-type StoredLiveBroadcast = LiveBroadcastView & { authorId?: string; hostCapture?: HostCapture; recovery?: unknown };
+type StoredLiveBroadcast = LiveBroadcastView & {
+  authorId?: string;
+  hostCapture?: HostCapture;
+  recovery?: unknown;
+  replayMediaCleanedAtMs?: number;
+  replayCleanupAttempts?: number;
+};
 
 const REPLAY_HOURS = 72;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -332,7 +338,13 @@ function broadcastTransport(
   return configured;
 }
 function hostView(row: StoredLiveBroadcast) {
-  const { hostCapture, recovery: _recovery, ...view } = row;
+  const {
+    hostCapture,
+    recovery: _recovery,
+    replayMediaCleanedAtMs: _cleanedAt,
+    replayCleanupAttempts: _cleanupAttempts,
+    ...view
+  } = row;
   return {
     ...view,
     ...(hostCapture && row.state === "live" ? { interrupted: Date.now() > interruptionAt(hostCapture) ||
@@ -345,7 +357,7 @@ function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLi
     ...publicReport(reportUrl),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending };
 }
-function publicExpiryReply(broadcast: StoredLiveBroadcast, nowMs: number) {
+export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs">, nowMs: number) {
   return broadcast.state === "ended" && nowMs >= broadcast.replayUntilMs;
 }
 
@@ -363,14 +375,24 @@ export async function findLiveBroadcastBySlug(
 }
 
 /** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows. */
-export async function liveFeedPosts(db: D1Database, bucket: R2Bucket, communityId: string) {
+export async function liveFeedPosts(
+  db: D1Database,
+  bucket: R2Bucket,
+  communityId: string,
+  nowMs = Date.now(),
+) {
   const rows: StoredLiveBroadcast[] = [];
   const represented = new Set<string>();
-  if (await liveBroadcastTableExists(db)) {
+  const hasTable = await liveBroadcastTableExists(db);
+  if (hasTable) {
     const result = await db.prepare(
       `SELECT admission_state,broadcast_json,revision FROM live_broadcasts
-       WHERE community_id=? AND admission_state IN ('live','ended') ORDER BY created_at_ms DESC LIMIT 100`,
-    ).bind(communityId).all<Record<string, unknown>>();
+       WHERE community_id=? AND (
+         admission_state='live'
+         OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayUntilMs') > ?)
+       )
+       ORDER BY created_at_ms DESC LIMIT 100`,
+    ).bind(communityId, nowMs).all<Record<string, unknown>>();
     for (const authority of result.results.map(authorityFromRow).filter((row): row is BroadcastAuthority => !!row)) {
       rows.push(authority.broadcast);
       represented.add(authority.broadcast.id);
@@ -379,12 +401,13 @@ export async function liveFeedPosts(db: D1Database, bucket: R2Bucket, communityI
   }
   for (const legacy of await legacyLiveBroadcasts(bucket, communityId)) {
     if (!represented.has(legacy.id) && !represented.has(legacy.postId)) {
+      if (hasTable && await broadcastAuthority(db, communityId, legacy.id)) continue;
       await adoptLegacyBroadcast(db, legacy);
       rows.push(legacy);
     }
   }
   rows.sort((a, b) => b.startedAtMs - a.startedAtMs);
-  return rows.filter(row => !row.replayPending).map((row) => ({
+  return rows.filter(row => !row.replayPending && !publicExpiryReply(row, nowMs)).map((row) => ({
     schema: "pirate.community-live-post/1" as const,
     postId: row.postId,
     slug: row.slug,
@@ -408,6 +431,7 @@ export async function communityLiveApi(
   context: AuthContext,
   reply: (body: unknown, status?: number) => Response,
   authority: LiveAuthority,
+  now: () => number = Date.now,
 ) {
   const url = new URL(request.url);
   const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
@@ -429,7 +453,7 @@ export async function communityLiveApi(
   const captureId = request.headers.get("x-live-capture");
   if (captureId !== null)
     insist(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(captureId), "invalid_request", 400);
-  const nowMs = Date.now();
+  const nowMs = now();
   const livePorts = await resolveLivePorts(env, authority);
   const configuredTransport = livePorts.liveTransport;
 

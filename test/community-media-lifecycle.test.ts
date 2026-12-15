@@ -172,3 +172,58 @@ test("a failed media wake leaves durable retry intent and does not block later e
   await f.service.recover();
   assert.deepEqual(queued, [earlier.id, earlier.id]);
 });
+
+test("POST /api/media/:id/revoke enforces origin, auth, controller authority and ownership boundaries", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  const posted = await f.ready({
+    requestId: "public_revoke_http_1",
+    purpose: "public-feed",
+    publicConsent: true,
+  });
+  const path = `/api/media/${posted.id}/revoke`;
+  const originHeaders = { origin: "https://community.example" };
+  // Wrong or missing origin is refused before actor authorization.
+  assert.equal(
+    (await f.http(path, reviewer, { method: "POST" }))?.status,
+    403,
+  );
+  // Anonymous caller is refused with 401.
+  assert.equal(
+    (await f.http(path, null, { method: "POST", headers: originHeaders }))
+      ?.status,
+    401,
+  );
+  // Video owner cannot revoke their own video through controller moderation.
+  const selfRevoke = await f.http(path, actor, {
+    method: "POST",
+    headers: originHeaders,
+  });
+  assert.equal(selfRevoke?.status, 403);
+  assert.deepEqual(await selfRevoke?.json(), {
+    error: "media_review_forbidden",
+  });
+  // Unrelated non-controller member is refused.
+  const memberRevoke = await f.http(path, { accountId: "member-other" }, {
+    method: "POST",
+    headers: originHeaders,
+  });
+  assert.equal(memberRevoke?.status, 403);
+  assert.deepEqual(await memberRevoke?.json(), {
+    error: "media_review_forbidden",
+  });
+  // Still present in the public feed after all refusals.
+  assert.equal((await f.service.feed()).items.length, 1);
+  // Authorized controller/reviewer revokes with 204 and removes it from feed and playback.
+  const ok = await f.http(path, reviewer, {
+    method: "POST",
+    headers: originHeaders,
+  });
+  assert.equal(ok?.status, 204);
+  assert.equal(await ok?.text(), "");
+  assert.equal((await f.service.feed()).items.length, 0);
+  assert.equal(
+    (await f.http(`/api/media/${posted.id}/playback`, null))?.status,
+    410,
+  );
+});

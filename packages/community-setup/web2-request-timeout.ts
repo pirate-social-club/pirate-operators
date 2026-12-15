@@ -13,6 +13,7 @@ export function web2RequestTimeoutMs(method: string, path: string) {
       return 360_000;
     case "/api/web2/installation-reselect":
     case "/api/web2/installation-status":
+    case "/api/web2/installation-observe":
     case "/api/web2/publishing-prepare":
     case "/api/web2/publishing-authorize":
     case "/api/web2/activation-prepare":

@@ -36,6 +36,10 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Whether this account is the community controller on a community with
+   * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId
+   * enforces controller authority and runtime policy on every write. */
+  danceBootstrap?: boolean;
 }
 export interface CommunityDanceMediaCapability {
   version: "pirate.community-media/1";
