@@ -25,11 +25,14 @@ export async function holdDistinctLoopbackPorts(
 ): Promise<HeldLoopbackPorts> {
   assert(Number.isSafeInteger(count) && count >= 0);
   const forbidden = new Set(exclude);
+  const maxAttempts = count + forbidden.size;
   const kept: Server[] = [];
   const skipped: Server[] = [];
   const ports: number[] = [];
+  let attempts = 0;
   try {
     while (ports.length < count) {
+      assert(attempts++ < maxAttempts, "distinct_loopback_ports_exhausted");
       const server = createServer();
       try {
         server.listen(0, "127.0.0.1");
@@ -48,13 +51,13 @@ export async function holdDistinctLoopbackPorts(
       kept.push(server);
       ports.push(address.port);
     }
+    await Promise.all(skipped.splice(0).map((s) => closeServer(s)));
   } catch (error) {
     await Promise.all(
       [...kept, ...skipped].map((s) => closeServer(s).catch(() => {})),
     );
     throw error;
   }
-  await Promise.all(skipped.map((s) => closeServer(s)));
   let released = false;
   return {
     ports,

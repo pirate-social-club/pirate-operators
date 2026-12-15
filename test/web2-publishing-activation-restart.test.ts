@@ -634,17 +634,19 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   }
   await held.release();
 
-  // 2. Delayed readiness: early HTTPS listener returns 503 while initializing,
-  //    then switches synchronously to 200 without ECONNREFUSED.
+  // 2. Delayed readiness: early HTTPS listener deterministically returns 503 on
+  //    the first request, then 200 on the next request without ECONNREFUSED.
   const baseTmp = await realpath(process.env.TMPDIR ?? tmpdir());
   const root = await mkdtemp(join(baseTmp, "web2-ready-check-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cert = await makeSelfSignedCert(root, "delayed", "upstream.test");
 
-  let initialized = false;
+  let requestCount = 0;
   let early503Count = 0;
+  let always503 = false;
   const earlyHttps = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) => {
-    if (!initialized) {
+    requestCount++;
+    if (always503 || requestCount === 1) {
       early503Count++;
       res.writeHead(503, { "content-type": "application/json" }).end('{"error":"disposable_container_initializing"}');
       return;
@@ -666,18 +668,16 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   const httpsAddr = earlyHttps.address();
   assert(httpsAddr && typeof httpsAddr !== "string");
 
-  const readyPromise = waitForUpstreamReady(
+  const readyRes = await waitForUpstreamReady(
     httpsAddr.port,
     cert.cert,
     "upstream.test",
     "community.test",
     5_000,
   );
-  await new Promise((r) => setTimeout(r, 250));
-  initialized = true;
-  const readyRes = await readyPromise;
   assert.equal(readyRes.status, 200);
-  assert.ok(early503Count >= 1, `expected at least one early 503 retry, saw ${early503Count}`);
+  assert.equal(early503Count, 1);
+  assert.equal(requestCount, 2);
 
   // 3. Startup refusal: dead container stops waitForUpstreamReady on the first
   //    liveness check and reports only allowlisted non-secret error IDs.
@@ -690,10 +690,10 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   );
   assert.equal(extractNonSecretErrorId(await readFile(fakeLog, "utf8")), "EADDRINUSE");
 
-  const [unusedPort] = await availablePorts(1);
+  always503 = true;
   let aliveChecks = 0;
   await assert.rejects(
-    waitForUpstreamReady(unusedPort!, cert.cert, "upstream.test", "community.test", 15_000, {
+    waitForUpstreamReady(httpsAddr.port, cert.cert, "upstream.test", "community.test", 15_000, {
       checkAlive: async () => {
         aliveChecks++;
         throw new Error("container_exited");
@@ -705,11 +705,12 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   assert.equal(aliveChecks, 1);
 
   await assert.rejects(
-    waitForUpstreamReady(unusedPort!, cert.cert, "upstream.test", "community.test", 200, {
+    waitForUpstreamReady(httpsAddr.port, cert.cert, "upstream.test", "community.test", 200, {
       logFile: fakeLog,
     }),
     (err: unknown) =>
       err instanceof Error &&
+      err.message.includes("unexpected_status:503") &&
       err.message.includes("logErrorId=EADDRINUSE") &&
       !err.message.includes(secretToken),
   );

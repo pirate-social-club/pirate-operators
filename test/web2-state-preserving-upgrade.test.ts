@@ -2938,7 +2938,10 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
     f1.upstreamServerName,
     f1.originHost,
     60_000,
-    { logFile: f1.containerLogFile },
+    {
+      checkAlive: () => f1.assertContainerAlive(startedGen2.Id),
+      logFile: f1.containerLogFile,
+    },
   );
   await execFileAsync(f1.docker.docker, ["container", "stop", "--time", "30", startedGen2.Id]);
   await rm(join(f1.dirs.readiness, "web2-initialize-receipt.json"), { force: true });

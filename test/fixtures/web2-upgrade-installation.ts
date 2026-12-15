@@ -1323,21 +1323,21 @@ export async function createDisposableCommunityHost(
     ? heldUpstream.release
     : async () => {};
   if (heldUpstream) {
-    options.t?.after(() => releaseUpstreamPort().catch(() => {}));
+    assert(options.t, "hold_upstream_port_requires_test_context");
+    options.t.after(() => releaseUpstreamPort().catch(() => {}));
   }
-  try {
-    let upstreamPort: number;
-    let ingressHttpPort: number;
-    let ingressHttpsPort: number;
-    if (heldUpstream) {
-      upstreamPort = heldUpstream.ports[0]!;
-      [ingressHttpPort, ingressHttpsPort] =
-        await reserveDistinctLoopbackPorts(2, [upstreamPort]);
-    } else {
-      [upstreamPort, ingressHttpPort, ingressHttpsPort] =
-        await reserveDistinctLoopbackPorts(3);
-    }
-    const upstreamServerName = "pirate-app.internal";
+  let upstreamPort: number;
+  let ingressHttpPort: number;
+  let ingressHttpsPort: number;
+  if (heldUpstream) {
+    upstreamPort = heldUpstream.ports[0]!;
+    [ingressHttpPort, ingressHttpsPort] =
+      await reserveDistinctLoopbackPorts(2, [upstreamPort]);
+  } else {
+    [upstreamPort, ingressHttpPort, ingressHttpsPort] =
+      await reserveDistinctLoopbackPorts(3);
+  }
+  const upstreamServerName = "pirate-app.internal";
 
   const dirs = {
     control: join(root, "control"),
@@ -1582,10 +1582,6 @@ process.on("SIGINT", stop);
     draft,
     chain,
   };
-  } catch (error) {
-    await releaseUpstreamPort().catch(() => {});
-    throw error;
-  }
 }
 export type DisposableCommunityHost = Awaited<
   ReturnType<typeof createDisposableCommunityHost>
@@ -2502,7 +2498,8 @@ export async function createDisposableInstallationFixture(
       song,
     );
 
-    // Stop gen-1 cleanly, persist the published song obligations & R2 audio, and restart gen-1.
+    // Stop gen-1 cleanly, re-hold upstreamPort while seeding D1 & R2 so no sibling
+    // process can claim it during seedMf, then release right before restarting gen-1.
     await execFileAsync(docker.docker, [
       "container",
       "stop",
@@ -2510,29 +2507,43 @@ export async function createDisposableInstallationFixture(
       "30",
       gen1ContainerId,
     ]);
-    const seedMf = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('seed'); } }",
-      compatibilityDate: "2026-08-06",
-      d1Databases: { DB: `database-${durableScope}` },
-      r2Buckets: { MEDIA: `objects-${durableScope}` },
-      d1Persist: dirs.database,
-      r2Persist: dirs.objects,
+    const seedHold = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      seedHold.once("error", reject);
+      seedHold.listen(upstreamPort, "127.0.0.1", () => {
+        seedHold.removeListener("error", reject);
+        resolve();
+      });
     });
     try {
-      const db = await seedMf.getD1Database("DB");
-      const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
-      await seedDisposableSong({
-        db,
-        media,
-        song,
-        accountId: gen1Profile.accountId,
-        ownerWallet,
-        transactionHash: publishTxHash,
-        now: hosted.state.clock,
+      const seedMf = new Miniflare({
+        modules: true,
+        script: "export default { fetch() { return new Response('seed'); } }",
+        compatibilityDate: "2026-08-06",
+        d1Databases: { DB: `database-${durableScope}` },
+        r2Buckets: { MEDIA: `objects-${durableScope}` },
+        d1Persist: dirs.database,
+        r2Persist: dirs.objects,
       });
+      try {
+        const db = await seedMf.getD1Database("DB");
+        const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+        await seedDisposableSong({
+          db,
+          media,
+          song,
+          accountId: gen1Profile.accountId,
+          ownerWallet,
+          transactionHash: publishTxHash,
+          now: hosted.state.clock,
+        });
+      } finally {
+        await seedMf.dispose();
+      }
     } finally {
-      await seedMf.dispose();
+      if (seedHold.listening) {
+        await new Promise<void>((resolve) => seedHold.close(() => resolve()));
+      }
     }
 
     // Restart gen-1 and reset Docker counters to 0 so test assertions measure upgrade mutations cleanly!
@@ -2759,6 +2770,7 @@ export async function createDisposableInstallationFixture(
     gen1Profile,
     activationFile,
     containerLogFile,
+    assertContainerAlive,
     input,
     ownerGrant,
     grantScope: selBody.scope,
