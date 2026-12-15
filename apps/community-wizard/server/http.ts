@@ -348,6 +348,7 @@ const web2Corrections: Record<string,string> = {
   community_image_consent_required: "Confirm that the images can be shown publicly or remove them and continue.",
   web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
   hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
+  hosted_status_unavailable: "Could not read enrollment status from the hosted service. Your registration request is still kept; try checking status again.",
   speech_credential_unavailable: "This server can’t keep an ElevenLabs key.",
   speech_credential_key_invalid: "That doesn’t look like an ElevenLabs key. Copy it again.",
   speech_credential_generation_changed: "The key was changed in another tab. Enter it again.",
