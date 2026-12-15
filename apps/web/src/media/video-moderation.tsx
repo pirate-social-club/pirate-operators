@@ -162,6 +162,10 @@ export function createVideoModeration(options: {
           return;
         }
         if (cause.status === 403) {
+          if (cause.code === "csrf_required") {
+            setError("Your session changed. Refresh the page and try again.");
+            return;
+          }
           const stillController = await isCommunityController(
             s.communityId,
             s.mossAddress,
@@ -175,9 +179,13 @@ export function createVideoModeration(options: {
             toast.error("You no longer have access to remove videos.");
             return;
           }
-          setError(
-            "Only another member’s video can be removed here. Withdraw your own videos from Your videos in Settings.",
-          );
+          if (cause.code === "media_review_forbidden") {
+            setError(
+              "Only another member’s video can be removed here. Withdraw your own videos from Your videos in Settings.",
+            );
+            return;
+          }
+          setError("Couldn’t remove this video. Refresh the page and try again.");
           return;
         }
         if (cause.status === 404) {

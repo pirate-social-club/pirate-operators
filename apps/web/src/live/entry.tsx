@@ -1826,6 +1826,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     profileIntegration.ownerAccountId(),
   ));
   const videoModeration = createMemo(() => {
+    if (settling()) return null;
     const current = session();
     const communityId = boot()?.communityId;
     return current && communityId

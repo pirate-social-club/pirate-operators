@@ -227,6 +227,37 @@ test("403 while still controller reports safe ownership-boundary error and keeps
   expect(state.revokes).toHaveLength(1);
 });
 
+test("403 csrf_required and non-review 403 while still controller avoid ownership-boundary copy", async () => {
+  let attempt = 0;
+  const { host, state, onRevoked, findButton } = mountSection({
+    revoke: () => {
+      attempt++;
+      if (attempt === 1) {
+        return Response.json({ error: "csrf_required" }, { status: 403 });
+      }
+      return Response.json({ error: "media_origin_forbidden" }, { status: 403 });
+    },
+  });
+  (await findButton("Remove video", 0)).click();
+  (await findButton("Confirm removal")).click();
+  await vi.waitFor(() => {
+    const alert = document.querySelector('[role="alert"]');
+    expect(alert?.textContent).toMatch(/session changed/i);
+    expect(alert?.textContent).not.toMatch(/another member/i);
+    expect(alert?.textContent).not.toContain("csrf_required");
+  });
+  (await findButton("Confirm removal")).click();
+  await vi.waitFor(() => {
+    const alert = document.querySelector('[role="alert"]');
+    expect(alert?.textContent).toMatch(/refresh the page/i);
+    expect(alert?.textContent).not.toMatch(/another member/i);
+    expect(alert?.textContent).not.toContain("media_origin_forbidden");
+  });
+  expect(onRevoked).not.toHaveBeenCalled();
+  expect(host.querySelector(`[data-media-post="${video1.id}"]`)).toBeTruthy();
+  expect(state.revokes).toHaveLength(2);
+});
+
 test("403 after controller loss or 401 hides revoke controls and closes confirmation", async () => {
   let controllerActive = true;
   const { host, onRevoked, findButton, buttons } = mountSection({
