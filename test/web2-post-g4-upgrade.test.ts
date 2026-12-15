@@ -30,6 +30,7 @@ import { hash } from "../deploy/linux/backend-state.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import {
   canonicalDigest,
+  evidenceId,
   readPrivateJSON,
   signRecord,
   type SignedRecord,
@@ -865,18 +866,56 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   await writeFile(pubAppliedPath, savedPubText, { mode: 0o600 });
 
   // (b) Unrelated replacement container ID on gen-2 is refused by replay!
+  // First: Docker ID drift alone is caught by controller resource ownership
+  // (original_resource_binding_changed). Second: even if local resource
+  // evidence is also rewritten to match the fake container ID, both replay
+  // paths still refuse via the pinned successor container lineage
+  // (web2_upgrade_activation_receipt_unsettled).
   const tamperedDocker = await f.docker.readState();
   const realGen2Id = tamperedDocker.containers[0]!.Id;
-  tamperedDocker.containers[0]!.Id = "e".repeat(64);
-  await f.docker.writeState(tamperedDocker);
-  await assert.rejects(() => runCliOfflineReplay(), {
-    code: "web2_upgrade_activation_receipt_unsettled",
-  });
-  await assert.rejects(() => runUpgrade(), {
-    code: "web2_upgrade_activation_receipt_unsettled",
-  });
-  tamperedDocker.containers[0]!.Id = realGen2Id;
-  await f.docker.writeState(tamperedDocker);
+  const fakeGen2Id = "e".repeat(64);
+  const resourceEvidencePath = join(
+    f.dirs.resources,
+    `${evidenceId(containerKey)}.json`,
+  );
+  const savedResourceEvidence = await readFile(resourceEvidencePath);
+  try {
+    tamperedDocker.containers[0]!.Id = fakeGen2Id;
+    await f.docker.writeState(tamperedDocker);
+    await assert.rejects(() => runCliOfflineReplay(), {
+      code: "ERR_ASSERTION",
+      message: "original_resource_binding_changed",
+    });
+    await assert.rejects(() => runUpgrade(), {
+      code: "ERR_ASSERTION",
+      message: "original_resource_binding_changed",
+    });
+
+    const parsedResourceEvidence = JSON.parse(
+      savedResourceEvidence.toString("utf8"),
+    ) as Record<string, unknown>;
+    await writeFile(
+      resourceEvidencePath,
+      JSON.stringify({ ...parsedResourceEvidence, id: fakeGen2Id }) + "\n",
+      { mode: 0o600 },
+    );
+    await assert.rejects(() => runCliOfflineReplay(), {
+      code: "web2_upgrade_activation_receipt_unsettled",
+    });
+    await assert.rejects(() => runUpgrade(), {
+      code: "web2_upgrade_activation_receipt_unsettled",
+    });
+    assert.deepEqual(
+      (await f.docker.readState()).counts,
+      countsAfterGen2Restart,
+    );
+  } finally {
+    await writeFile(resourceEvidencePath, savedResourceEvidence, {
+      mode: 0o600,
+    });
+    tamperedDocker.containers[0]!.Id = realGen2Id;
+    await f.docker.writeState(tamperedDocker);
+  }
 
   // (c) Missing / deleted activationPin in completed receipt is refused for dual-active!
   const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
