@@ -29,6 +29,20 @@ import {
   type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
+import {
+  web2PrivatePracticeActivationBody,
+  type Web2PrivatePracticeActivation,
+} from "../../packages/community/web2-private-practice-activation.ts";
+import type { ContainerInstance } from "./container-lifetime.ts";
+import {
+  assertNoInProgressRenewalOrActivationRestart,
+  extractRunningContainerInstances,
+  hasAppliedActivationReceipts,
+  reattestAppliedActivationReceipts,
+  verifyCompletedActivationReattestation,
+  verifyPreStopActivationState,
+  type Web2UpgradeActivationPin,
+} from "./web2-renewal-upgrade.ts";
 import type { LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
   hash,
@@ -83,6 +97,7 @@ import {
 } from "./web2-telegram-release.ts";
 import { createMaintenanceGuard } from "./maintenance-guard.ts";
 import {
+  PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   publicIngressFrom,
   renderPublicIngress,
   type PublicIngress,
@@ -196,6 +211,7 @@ export interface Web2UpgradeJournal {
   backupManifestPath?: string;
   backupManifestSha256?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
+  activationPin?: Web2UpgradeActivationPin;
   upgradeDigest?: string;
   rollbackFromPhase?: Web2UpgradePhase;
   /** False while rollback has only recorded intent and not yet mutated any container,
@@ -226,6 +242,7 @@ export interface CompletedWeb2UpgradeReceipt {
   backupManifestPath?: string;
   backupManifestSha256?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
+  activationPin?: Web2UpgradeActivationPin;
   upgradeDigest: string;
 }
 
@@ -289,6 +306,9 @@ export interface Web2StatePreservingUpgradeInputs {
    * omitting serviceConfigurationFile without this flag fails closed pre-stop
    * so an upgrade cannot leave the persisted service boot entry unpromoted. */
   allowHeadlessWithoutServiceBoot?: boolean;
+  /** Optional private Wizard directory used to verify web2-activation-sidecar.json
+   * when upgrading an installation with an active privatePracticeTemplate. */
+  wizardDirectory?: string;
   readback?: Web2UpgradeReadbackExpectation;
   /** Opens the host Dance renderer that the stopped control service normally
    * owns. Omitted only where a healthy renderer already runs on its own. */
@@ -471,22 +491,12 @@ async function releaseMaintenanceGuard(
   }
 }
 
-/** Member records written by the running generation name these settings, and
- * the application refuses any other value. Dropping or changing one would
- * silently strand saved activity or switch a feature off. */
-function validateFeatureContinuity(
-  prior: Web2RuntimeBindingPolicy,
-  successor: Web2RuntimeBindingPolicy,
+function validatePrivatePracticeContinuity(
+  priorSelection: Web2PrivatePracticePolicySelection | undefined,
+  successorSelection: Web2PrivatePracticePolicySelection | undefined,
 ) {
-  // Activated templates live outside the signed policy; only a static policy
-  // can be carried into the next generation's release.
-  insist(
-    !prior.privatePracticeTemplate && !successor.privatePracticeTemplate,
-    "web2_upgrade_private_practice_template_unsupported",
-    409,
-  );
-  const learning = prior.privatePractice?.learning,
-    nextLearning = successor.privatePractice?.learning;
+  const learning = priorSelection?.learning,
+    nextLearning = successorSelection?.learning;
   if (learning) {
     // Saved lessons name the profile hash these fields determine.
     const profile = (selected: typeof learning) =>
@@ -527,8 +537,8 @@ function validateFeatureContinuity(
       409,
     );
   }
-  const dance = prior.privatePractice?.dance,
-    nextDance = successor.privatePractice?.dance;
+  const dance = priorSelection?.dance,
+    nextDance = successorSelection?.dance;
   if (dance) {
     // D1 keeps the exact policy from first use; captures name the source.
     insist(
@@ -542,6 +552,35 @@ function validateFeatureContinuity(
       nextDance.rendererStateRoot === dance.rendererStateRoot,
       "web2_upgrade_state_root_changed",
       409,
+    );
+  }
+}
+
+/** Member records written by the running generation name these settings, and
+ * the application refuses any other value. Dropping or changing one would
+ * silently strand saved activity or switch a feature off. */
+function validateFeatureContinuity(
+  prior: Web2RuntimeBindingPolicy,
+  successor: Web2RuntimeBindingPolicy,
+) {
+  insist(
+    !(prior.privatePractice && prior.privatePracticeTemplate) &&
+      !(successor.privatePractice && successor.privatePracticeTemplate),
+    "web2_private_practice_template_conflict",
+    409,
+  );
+  validatePrivatePracticeContinuity(prior.privatePractice, successor.privatePractice);
+  if (prior.privatePracticeTemplate) {
+    insist(
+      Boolean(successor.privatePracticeTemplate) &&
+        canonical(successor.privatePracticeTemplate) ===
+          canonical(prior.privatePracticeTemplate),
+      "web2_upgrade_private_practice_template_changed",
+      409,
+    );
+    validatePrivatePracticeContinuity(
+      prior.privatePracticeTemplate,
+      successor.privatePracticeTemplate,
     );
   }
   if (prior.telegram?.enabled)
@@ -575,7 +614,9 @@ async function verifyOperatorSigner(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
 ) {
-  const operator = successor.privatePractice?.learning?.karaokeOperator;
+  const operator = (
+    successor.privatePractice ?? successor.privatePracticeTemplate
+  )?.learning?.karaokeOperator;
   if (!operator) return;
   let signer: string | undefined;
   if (operator.operatorKeyFile) {
@@ -593,7 +634,10 @@ async function verifyOperatorSigner(
     } finally {
       bytes.fill(0);
     }
-  } else if (!prior.privatePractice?.learning?.karaokeOperator.operatorKeyFile)
+  } else if (
+    !(prior.privatePractice ?? prior.privatePracticeTemplate)?.learning
+      ?.karaokeOperator.operatorKeyFile
+  )
     return;
   insist(
     signer?.toLowerCase() === operator.address.toLowerCase(),
@@ -689,21 +733,19 @@ function validatePolicyContinuity(
   // Validate opt-in privatePractice / telegram policies pre-stop and compute
   // the strictly bounded set of additional container roles they authorize.
   const allowedAddedRoles = new Set<string>();
-  if (successor.privatePractice) {
-    web2PrivatePracticeRevisionBinding(successor.privatePractice);
-    if (
-      successor.privatePractice.learning?.study ||
-      successor.privatePractice.learning?.karaoke
-    ) {
+  const nextPractice =
+    successor.privatePractice ?? successor.privatePracticeTemplate;
+  if (nextPractice) {
+    web2PrivatePracticeRevisionBinding(nextPractice);
+    if (nextPractice.learning?.study || nextPractice.learning?.karaoke) {
       const opRole =
-        successor.privatePractice.learning.karaokeOperator.role ??
-        successor.privatePractice.learning.karaokeOperator.service;
+        nextPractice.learning.karaokeOperator.role ??
+        nextPractice.learning.karaokeOperator.service;
       allowedAddedRoles.add(opRole);
     }
-    if (successor.privatePractice.dance?.rendererUpstreamUrl) {
+    if (nextPractice.dance?.rendererUpstreamUrl) {
       const rendererRole =
-        successor.privatePractice.dance.rendererRole ??
-        successor.privatePractice.dance.rendererService;
+        nextPractice.dance.rendererRole ?? nextPractice.dance.rendererService;
       allowedAddedRoles.add(rendererRole);
     }
   }
@@ -718,11 +760,12 @@ function validatePolicyContinuity(
     "web2_upgrade_target_container_topology_changed",
     409,
   );
+  const priorPractice = prior.privatePractice ?? prior.privatePracticeTemplate;
   const durableRootSet = new Set(
     [
       ...Object.values(prior.graph.stateRoots),
-      prior.privatePractice?.learning?.karaokeOperator.stateRoot,
-      prior.privatePractice?.dance?.rendererStateRoot,
+      priorPractice?.learning?.karaokeOperator.stateRoot,
+      priorPractice?.dance?.rendererStateRoot,
       prior.telegram?.enabled ? prior.telegram.stateRoot : undefined,
     ].filter((root) => root !== undefined),
   );
@@ -896,6 +939,116 @@ function headerValue(
 ): string | undefined {
   const value = headers[name.toLowerCase()];
   return Array.isArray(value) ? value[0] : value;
+}
+
+async function verifyInternalActivationCapabilities(input: {
+  ingress: PublicIngress;
+  activePrivatePractice?: {
+    digest: string;
+    body: Web2PrivatePracticeActivation;
+  };
+  timeoutMs: number;
+  checkLive: () => Promise<void>;
+}) {
+  assert(
+    (await realpath(input.ingress.upstreamCaFile)) ===
+      input.ingress.upstreamCaFile,
+    "web2_upgrade_upstream_ca_symlink_refused",
+  );
+  const ca = await readFile(input.ingress.upstreamCaFile);
+  assert.equal(
+    hash(ca),
+    input.ingress.upstreamCaSha256,
+    "web2_upgrade_upstream_ca_changed",
+  );
+  const expectedStudy = Boolean(
+    input.activePrivatePractice?.body.privatePractice.learning?.study,
+  );
+  const expectedKaraoke = Boolean(
+    input.activePrivatePractice?.body.privatePractice.learning?.karaoke,
+  );
+  const expectedDance = Boolean(
+    input.activePrivatePractice?.body.privatePractice.dance,
+  );
+  const expectedDanceExpiresAt =
+    input.activePrivatePractice?.body.danceOwnerContextExpiresAtSeconds;
+  const deadline =
+    Date.now() + Math.max(5_000, Math.min(input.timeoutMs, PUBLISHING_CAPABILITY_PROBE_BUDGET_MS));
+  let lastError: unknown;
+  while (Date.now() <= deadline) {
+    await input.checkLive();
+    try {
+      const capsRes = await fetchUpstreamHttps(
+        input.ingress,
+        ca,
+        "/api/capabilities",
+        {},
+      );
+      insist(
+        capsRes.status === 200,
+        "web2_publishing_capabilities_inactive",
+        503,
+      );
+      const caps = JSON.parse(capsRes.body.toString("utf8")) as {
+        schema?: string;
+        upload?: boolean;
+        publication?: boolean;
+        study?: boolean;
+        studyRuntime?: string;
+        learningServiceMode?: string;
+      };
+      const activitiesReady =
+        caps.schema === "pirate.community-capabilities/1" &&
+        caps.upload === true &&
+        caps.publication === true &&
+        (!expectedStudy ||
+          (caps.study === true && caps.studyRuntime === "private-v5")) &&
+        (!expectedKaraoke || caps.learningServiceMode === "internal");
+      insist(
+        activitiesReady,
+        input.activePrivatePractice
+          ? "web2_private_practice_capabilities_inactive"
+          : "web2_publishing_capabilities_inactive",
+        503,
+      );
+      if (expectedDance && expectedDanceExpiresAt !== undefined) {
+        const healthRes = await fetchUpstreamHttps(
+          input.ingress,
+          ca,
+          "/health",
+          {},
+        );
+        insist(
+          healthRes.status === 200,
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+        const health = JSON.parse(healthRes.body.toString("utf8")) as {
+          schema?: string;
+          danceOwnerContextExpiresAt?: number;
+        };
+        insist(
+          health.schema === "pirate.community-application/1" &&
+            health.danceOwnerContextExpiresAt === expectedDanceExpiresAt,
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      if (Date.now() >= deadline) break;
+      await delay(200);
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new CommunityError(
+        input.activePrivatePractice
+          ? "web2_private_practice_capabilities_inactive"
+          : "web2_publishing_capabilities_inactive",
+        503,
+      );
 }
 
 interface Web2InitializeReceipt {
@@ -1271,6 +1424,7 @@ interface ServiceBootPromotionPlan {
   serviceConfigurationFile: string;
   runtimeProfileFile: string;
   backendConfigurationFile: string;
+  wizardDirectory?: string;
   effectiveServiceSpeech?: Web2ServiceSpeechKeyReference;
   promote(lease: OperationLease): Promise<void>;
 }
@@ -1769,6 +1923,9 @@ async function validateAndPlanServiceBootPromotion(input: {
     serviceConfigurationFile,
     runtimeProfileFile,
     backendConfigurationFile,
+    ...(typeof backendConfig.wizardDirectory === "string"
+      ? { wizardDirectory: backendConfig.wizardDirectory }
+      : {}),
     effectiveServiceSpeech: structuredClone(plannedSpeech),
     async promote(lease: OperationLease) {
       await lease.assertHeld();
@@ -2226,6 +2383,7 @@ function matchesCompletedReceipt(
     | "schema"
     | "upgradeDigest"
     | "predecessorBaseline"
+    | "activationPin"
     | "backupManifestPath"
     | "backupManifestSha256"
   >,
@@ -2234,6 +2392,7 @@ function matchesCompletedReceipt(
     schema: receiptSchema,
     upgradeDigest: _u,
     predecessorBaseline: _b,
+    activationPin: _ap,
     backupManifestPath: _bp,
     backupManifestSha256: _bs,
     ...saved
@@ -2251,6 +2410,7 @@ function matchesCompletedReceiptForRecovery(
     | "schema"
     | "upgradeDigest"
     | "predecessorBaseline"
+    | "activationPin"
     | "backupManifestPath"
     | "backupManifestSha256"
   >,
@@ -2380,6 +2540,7 @@ async function runWeb2StatePreservingUpgrade(
     serviceConfigurationFile: inputs.serviceConfigurationFile,
     serviceSpeech: inputs.serviceSpeech,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
+    wizardDirectory: inputs.wizardDirectory,
     readback: inputs.readback,
   });
   const chain = ownWeb2ChainAuthority(inputs.chain);
@@ -2460,6 +2621,10 @@ async function runWeb2StatePreservingUpgrade(
     dirname(successorPolicy.currentAdmissionFile),
     "web2-publishing-activation.json",
   );
+  const privatePracticeActivationFile = join(
+    dirname(successorPolicy.currentAdmissionFile),
+    "web2-private-practice-activation.json",
+  );
   // Keep journalPath LAST so crash between cleanup deletions never leaves
   // orphaned staged files without a journal or regresses phase on retry.
   const transientPaths = [
@@ -2488,10 +2653,11 @@ async function runWeb2StatePreservingUpgrade(
 
   // Verify existing publishing activation (if present) stays valid against immutable original.
   let hasPublishingActivation = false;
+  let publishingActivationDigest: string | undefined;
   try {
     const rawActivation = await readPrivateText(activationFile);
     if (rawActivation.length > 0) {
-      web2PublishingActivationBody(
+      const verifiedActivation = web2PublishingActivationBody(
         verifyRecord(
           JSON.parse(rawActivation) as SignedRecord<unknown>,
           captured.trust,
@@ -2499,9 +2665,40 @@ async function runWeb2StatePreservingUpgrade(
         originalPlan,
       );
       hasPublishingActivation = true;
+      publishingActivationDigest = canonicalDigest(verifiedActivation);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  // Verify existing private-practice template activation (if present) against immutable original and template.
+  let activePrivatePractice:
+    | { digest: string; body: Web2PrivatePracticeActivation }
+    | undefined;
+  const practiceTemplate =
+    successorPolicy.privatePracticeTemplate ?? priorPolicy.privatePracticeTemplate;
+  if (practiceTemplate) {
+    try {
+      const rawPrivatePractice = await readPrivateText(
+        privatePracticeActivationFile,
+      );
+      if (rawPrivatePractice.length > 0) {
+        const verifiedPrivatePractice = web2PrivatePracticeActivationBody(
+          verifyRecord(
+            JSON.parse(rawPrivatePractice) as SignedRecord<unknown>,
+            captured.trust,
+          ),
+          originalPlan,
+          practiceTemplate,
+        );
+        activePrivatePractice = {
+          digest: canonicalDigest(verifiedPrivatePractice),
+          body: verifiedPrivatePractice,
+        };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 
   // Read installed launch config and reconstruct or read immutable GEN-1 Web2NativeOriginal (never altered!).
@@ -2768,6 +2965,7 @@ async function runWeb2StatePreservingUpgrade(
           rollbackFromPhase: _r,
           rollbackEffectsApplied: _e,
           predecessorBaseline: savedJournalBaseline,
+          activationPin: _ap,
           backupManifestPath: _bp,
           backupManifestSha256: _bs,
           ...savedBase
@@ -2809,6 +3007,7 @@ async function runWeb2StatePreservingUpgrade(
         successorPolicy.target,
         lease,
       );
+      let completedRunning: ContainerInstance[] = [];
       try {
         const state = await successorController.inspect(
           signal ?? AbortSignal.timeout(45_000),
@@ -2817,8 +3016,35 @@ async function runWeb2StatePreservingUpgrade(
           state.resources.every((r) => r.actual?.State.Running === true),
           "web2_upgrade_completed_container_not_running",
         );
+        completedRunning = extractRunningContainerInstances(
+          state.resources,
+          "web2_upgrade_completed_container_not_running",
+        );
       } finally {
         await successorController.dispose();
+      }
+      await assertNoInProgressRenewalOrActivationRestart(
+        planDirectory,
+        captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory,
+      );
+      if (existingCompleted.activationPin) {
+        await verifyCompletedActivationReattestation({
+          pin: existingCompleted.activationPin,
+          planDirectory,
+          wizardDirectory:
+            captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory,
+          trust: captured.trust,
+          policy: captured.successorPolicy,
+          originalPlan,
+          currentPublishingActivationDigest: publishingActivationDigest,
+          activePrivatePractice,
+          currentRunning: completedRunning,
+        });
+      } else if (
+        activePrivatePractice ||
+        (await hasAppliedActivationReceipts(planDirectory))
+      ) {
+        insist(false, "web2_upgrade_activation_receipt_unsettled", 409);
       }
       await verifyStartedUpstreamReadback({
         ingress,
@@ -2871,7 +3097,9 @@ async function runWeb2StatePreservingUpgrade(
   // and verify controller approval.
   const privatePracticeRevision = successorPolicy.privatePractice
     ? web2PrivatePracticeRevisionBinding(successorPolicy.privatePractice)
-    : undefined;
+    : activePrivatePractice
+      ? web2PrivatePracticeRevisionBinding(activePrivatePractice.body.privatePractice)
+      : undefined;
   let registrationWitness: Hex | undefined;
   const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
     {
@@ -2890,6 +3118,17 @@ async function runWeb2StatePreservingUpgrade(
     409,
   );
   const freshEvidence = freshInstallEnrollment;
+  if (activePrivatePractice) {
+    insist(
+      freshEvidence.configurationRevision ===
+        activePrivatePractice.body.configurationRevision &&
+        /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
+        `0x${freshEvidence.configurationSha256}` ===
+          activePrivatePractice.body.configurationSha256,
+      "web2_upgrade_private_practice_activation_changed",
+      409,
+    );
+  }
   if (
     originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
   ) {
@@ -2980,6 +3219,7 @@ async function runWeb2StatePreservingUpgrade(
   }
 
   let predecessorBaseline: Web2UpgradePredecessorBaseline;
+  let activationPin: Web2UpgradeActivationPin | undefined;
   if (journal) {
     const {
       phase: _p,
@@ -2987,6 +3227,7 @@ async function runWeb2StatePreservingUpgrade(
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
       predecessorBaseline: savedJournalBaseline,
+      activationPin: savedActivationPin,
       backupManifestPath: _bp,
       backupManifestSha256: _bs,
       ...savedBase
@@ -3002,6 +3243,25 @@ async function runWeb2StatePreservingUpgrade(
       originalPlan.draft.enrollment.communityId,
       priorPolicy.origin,
     );
+    await assertNoInProgressRenewalOrActivationRestart(
+      planDirectory,
+      captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory,
+    );
+    activationPin = savedActivationPin;
+    if (activationPin) {
+      insist(
+        activationPin.publishingActivationDigest === publishingActivationDigest &&
+          activationPin.privatePracticeActivationDigest ===
+            activePrivatePractice?.digest,
+        "web2_upgrade_activation_receipt_unsettled",
+        409,
+      );
+    } else if (
+      activePrivatePractice ||
+      (await hasAppliedActivationReceipts(planDirectory))
+    ) {
+      insist(false, "web2_upgrade_activation_receipt_unsettled", 409);
+    }
     if (journal.phase === "rolling_back") {
       // Distinguish zero rollback effects (e.g. crash or racing-start refusal before
       // any container/file/guard mutation) from a partially applied rollback.
@@ -3021,6 +3281,7 @@ async function runWeb2StatePreservingUpgrade(
         const restored: Web2UpgradeJournal = {
           ...baseJournal,
           predecessorBaseline,
+          ...(activationPin ? { activationPin } : {}),
           phase: journal.rollbackFromPhase,
           ...(journal.upgradeDigest
             ? { upgradeDigest: journal.upgradeDigest }
@@ -3058,6 +3319,34 @@ async function runWeb2StatePreservingUpgrade(
         host.supported && host.fingerprint === successorPolicy.hostFingerprint,
         "web2_upgrade_host_changed",
       );
+      const resolvedWizardDirectory =
+        captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
+      await assertNoInProgressRenewalOrActivationRestart(
+        planDirectory,
+        resolvedWizardDirectory,
+      );
+      const hasAppliedReceipt =
+        Boolean(activePrivatePractice) ||
+        (await hasAppliedActivationReceipts(planDirectory));
+      if (hasAppliedReceipt) {
+        const priorState = await preflightController.inspect(
+          signal ?? AbortSignal.timeout(45_000),
+        );
+        const priorRunning = extractRunningContainerInstances(
+          priorState.resources,
+          "web2_upgrade_activation_receipt_unsettled",
+        );
+        activationPin = await verifyPreStopActivationState({
+          planDirectory,
+          wizardDirectory: resolvedWizardDirectory,
+          trust: captured.trust,
+          priorPolicy: captured.priorPolicy,
+          originalPlan,
+          publishingActivationDigest,
+          activePrivatePractice,
+          running: priorRunning,
+        });
+      }
     } finally {
       await preflightController.dispose();
     }
@@ -3075,7 +3364,12 @@ async function runWeb2StatePreservingUpgrade(
       timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
       checkLive,
     });
-    journal = { ...baseJournal, predecessorBaseline, phase: "prepared" };
+    journal = {
+      ...baseJournal,
+      predecessorBaseline,
+      ...(activationPin ? { activationPin } : {}),
+      phase: "prepared",
+    };
     await writeAtomicPrivateJson(journalPath, journal);
     await lease.record("web2-upgrade-prepared", journal);
     if (inputs.onPhasePersisted) await inputs.onPhasePersisted("prepared", journal);
@@ -3535,12 +3829,35 @@ async function runWeb2StatePreservingUpgrade(
     );
     if (hasPublishingActivation) {
       const rawActivation = await readPrivateText(activationFile);
-      web2PublishingActivationBody(
+      const rechecked = web2PublishingActivationBody(
         verifyRecord(
           JSON.parse(rawActivation) as SignedRecord<unknown>,
           captured.trust,
         ),
         originalPlan,
+      );
+      insist(
+        canonicalDigest(rechecked) === publishingActivationDigest,
+        "web2_upgrade_publishing_activation_changed",
+        409,
+      );
+    }
+    if (activePrivatePractice && practiceTemplate) {
+      const rawPrivatePractice = await readPrivateText(
+        privatePracticeActivationFile,
+      );
+      const rechecked = web2PrivatePracticeActivationBody(
+        verifyRecord(
+          JSON.parse(rawPrivatePractice) as SignedRecord<unknown>,
+          captured.trust,
+        ),
+        originalPlan,
+        practiceTemplate,
+      );
+      insist(
+        canonicalDigest(rechecked) === activePrivatePractice.digest,
+        "web2_upgrade_private_practice_activation_changed",
+        409,
       );
     }
     await writeAtomicPrivateJson(upgradePath, staged.upgrade);
@@ -3581,6 +3898,7 @@ async function runWeb2StatePreservingUpgrade(
   }
 
   // --- Stage 5: Release maintenance guard, create (or reconcile), start, verify live upstream, and atomically finalize ---
+  let successorRunning: ContainerInstance[] = [];
   const successorController = await createLocalController(
     successorPolicy.target,
     lease,
@@ -3619,6 +3937,13 @@ async function runWeb2StatePreservingUpgrade(
         signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
         checkLive,
       );
+      const startedState = await successorController.inspect(
+        signal ?? AbortSignal.timeout(45_000),
+      );
+      successorRunning = extractRunningContainerInstances(
+        startedState.resources,
+        "web2_upgrade_completed_container_not_running",
+      );
     } else {
       // Tail recovery when journal.phase === "completed" was persisted before
       // durable receipt/cleanup finished: confirm container is still running.
@@ -3627,6 +3952,10 @@ async function runWeb2StatePreservingUpgrade(
       );
       assert(
         state.resources.every((r) => r.actual?.State.Running === true),
+        "web2_upgrade_completed_container_not_running",
+      );
+      successorRunning = extractRunningContainerInstances(
+        state.resources,
         "web2_upgrade_completed_container_not_running",
       );
     }
@@ -3661,6 +3990,35 @@ async function runWeb2StatePreservingUpgrade(
     checkLive,
   });
 
+  // Verify live internal publishing / private-practice capabilities over
+  // authenticated upstream TLS (Caddy is stopped during upgrade), pin the
+  // successor container lineage in the journal FIRST, and only then re-attest
+  // applied activation receipts.
+  let completedActivationPin: Web2UpgradeActivationPin | undefined;
+  if (activationPin) {
+    await verifyInternalActivationCapabilities({
+      ingress,
+      activePrivatePractice,
+      timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+      checkLive,
+    });
+    if (!activationPin.successorContainers) {
+      activationPin = {
+        ...activationPin,
+        successorContainers: successorRunning.map((row) => ({ ...row })),
+      };
+      journal = { ...journal!, activationPin };
+      await writeAtomicPrivateJson(journalPath, journal);
+    }
+    completedActivationPin = await reattestAppliedActivationReceipts({
+      pin: activationPin,
+      planDirectory,
+      originalPlan,
+      activePrivatePractice,
+      successorRunning,
+    });
+  }
+
   // Persist the durable completion receipt FIRST, promote the persisted
   // installed service boot entry (if configured), mark completed/record lease,
   // and remove transient staging/journal files ONLY LAST so any crash during
@@ -3675,6 +4033,7 @@ async function runWeb2StatePreservingUpgrade(
         }
       : {}),
     predecessorBaseline,
+    ...(completedActivationPin ? { activationPin: completedActivationPin } : {}),
     upgradeDigest,
   };
   await writeAtomicPrivateJson(completedPath, receipt);
@@ -4103,6 +4462,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     | "serviceConfigurationFile"
     | "serviceSpeech"
     | "allowHeadlessWithoutServiceBoot"
+    | "wizardDirectory"
     | "readback"
   >,
   signal?: AbortSignal,
@@ -4121,6 +4481,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     serviceConfigurationFile: inputs.serviceConfigurationFile,
     serviceSpeech: inputs.serviceSpeech,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
+    wizardDirectory: inputs.wizardDirectory,
     readback: inputs.readback,
   });
   const priorPolicy = verifyRecord(captured.priorPolicy, captured.trust);
@@ -4336,6 +4697,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       | "rollbackFromPhase"
       | "rollbackEffectsApplied"
       | "predecessorBaseline"
+      | "activationPin"
       | "backupManifestPath"
       | "backupManifestSha256"
     > = {
@@ -4365,6 +4727,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
       predecessorBaseline: savedJournalBaseline,
+      activationPin: _ap,
       backupManifestPath: _bp,
       backupManifestSha256: _bs,
       ...savedBase
@@ -4407,6 +4770,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     successorPolicy.target,
     lease,
   );
+  let completedRunning: ContainerInstance[] = [];
   try {
     const state = await successorController.inspect(
       signal ?? AbortSignal.timeout(45_000),
@@ -4415,8 +4779,87 @@ export async function tryRecoverCompletedWeb2Upgrade(
       state.resources.every((r) => r.actual?.State.Running === true),
       "web2_upgrade_completed_container_not_running",
     );
+    completedRunning = extractRunningContainerInstances(
+      state.resources,
+      "web2_upgrade_completed_container_not_running",
+    );
   } finally {
     await successorController.dispose();
+  }
+  const recoveryPubFile = join(
+    dirname(successorPolicy.currentAdmissionFile),
+    "web2-publishing-activation.json",
+  );
+  let recoveryPubDigest: string | undefined;
+  try {
+    const rawPub = await readPrivateText(recoveryPubFile);
+    if (rawPub.length > 0) {
+      recoveryPubDigest = canonicalDigest(
+        web2PublishingActivationBody(
+          verifyRecord(
+            JSON.parse(rawPub) as SignedRecord<unknown>,
+            captured.trust,
+          ),
+          originalPlan,
+        ),
+      );
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  let recoveryPractice:
+    | { digest: string; body: Web2PrivatePracticeActivation }
+    | undefined;
+  const recoveryTemplate =
+    successorPolicy.privatePracticeTemplate ?? priorPolicy.privatePracticeTemplate;
+  if (recoveryTemplate) {
+    const recoveryPpFile = join(
+      dirname(successorPolicy.currentAdmissionFile),
+      "web2-private-practice-activation.json",
+    );
+    try {
+      const rawPp = await readPrivateText(recoveryPpFile);
+      if (rawPp.length > 0) {
+        const verifiedPp = web2PrivatePracticeActivationBody(
+          verifyRecord(
+            JSON.parse(rawPp) as SignedRecord<unknown>,
+            captured.trust,
+          ),
+          originalPlan,
+          recoveryTemplate,
+        );
+        recoveryPractice = {
+          digest: canonicalDigest(verifiedPp),
+          body: verifiedPp,
+        };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  const resolvedRecoveryWizardDir =
+    captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
+  await assertNoInProgressRenewalOrActivationRestart(
+    planDirectory,
+    resolvedRecoveryWizardDir,
+  );
+  if (existingCompleted.activationPin) {
+    await verifyCompletedActivationReattestation({
+      pin: existingCompleted.activationPin,
+      planDirectory,
+      wizardDirectory: resolvedRecoveryWizardDir,
+      trust: captured.trust,
+      policy: captured.successorPolicy,
+      originalPlan,
+      currentPublishingActivationDigest: recoveryPubDigest,
+      activePrivatePractice: recoveryPractice,
+      currentRunning: completedRunning,
+    });
+  } else if (
+    recoveryPractice ||
+    (await hasAppliedActivationReceipts(planDirectory))
+  ) {
+    insist(false, "web2_upgrade_activation_receipt_unsettled", 409);
   }
 
   await verifyStartedUpstreamReadback({
@@ -6450,6 +6893,10 @@ export function deriveWeb2SuccessorInputs(input: {
   };
 
   const prior = structuredClone(input.priorPolicy);
+  assert(
+    !(prior.privatePracticeTemplate && input.privatePractice),
+    "web2_private_practice_template_conflict",
+  );
   const nextGeneration = prior.generation + 1;
   assert(
     input.successorContainers.length === prior.target.containers.length,

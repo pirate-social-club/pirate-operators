@@ -26,6 +26,7 @@ import {
   buildWeb2PrivatePracticeFromPolicy,
 } from "./web2-private-practice-release.ts";
 import {
+  createInstalledArtifactVerificationScope,
   verifyInstalledRelease,
   type FullRelease,
 } from "./installed-release.ts";
@@ -236,7 +237,12 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
     ...(Object.hasOwn(config, "upgradeDigest") ? ["upgradeDigest"] : []),
   ]);
   progress.step = "release";
-  const release = await verifyInstalledRelease(config.release, config.trust);
+  const verificationScope = createInstalledArtifactVerificationScope();
+  const release = await verifyInstalledRelease(
+    config.release,
+    config.trust,
+    verificationScope,
+  );
   assert(
     release.schema === "pirate.complete-linux-web2-release/1",
     "web2_release_required",
@@ -383,7 +389,7 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
     progress.step = stage + "-maintenance";
     await assertStartAllowed(config.maintenanceDirectory);
     progress.step = stage + "-release";
-    await verifyInstalledRelease(config.release, config.trust);
+    await verifyInstalledRelease(config.release, config.trust, verificationScope);
     progress.step = stage + "-admission";
     const admission = () =>
       readWeb2HostAdmission({

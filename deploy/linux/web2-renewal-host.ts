@@ -48,6 +48,7 @@ import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
+import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 
 type Host = Awaited<ReturnType<Web2PublishingRenewal["inspect"]>>["host"];
 export interface Web2RenewalHostInputs {
@@ -120,6 +121,15 @@ async function checkIdle(
         );
         continue;
       }
+      if (
+        installed &&
+        p.generation > 1 &&
+        directory === p.bindingDirectory &&
+        (name === "web2-original-native.json" ||
+          name === "web2-upgrade.json" ||
+          name === "web2-upgrade-completed.json")
+      )
+        continue;
       if (
         installed &&
         p.privatePracticeTemplate &&
@@ -239,7 +249,8 @@ async function inspectOriginal(
   );
   insist(
     p.schema === "pirate.web2-runtime-binding-policy/1" &&
-      generation === 1 &&
+      (generation === 1 ||
+        (installed && Number.isSafeInteger(generation) && generation > 1)) &&
       !requiresWeb2RecoveryOriginal(p) &&
       !p.privatePractice &&
       (!p.privatePracticeTemplate ||
@@ -277,9 +288,9 @@ async function inspectOriginal(
   insist(
     same(plan.draft, draft) &&
       plan.installationId === installationId &&
-      plan.generation === generation &&
+      plan.generation === 1 &&
       plan.hostFingerprint === hostFingerprint &&
-      plan.targetDigest === targetDigest &&
+      (generation === 1 ? plan.targetDigest === targetDigest : true) &&
       (installed
         ? plan.enrollment.schema ===
             "pirate.linux-web2-installation-authorization/1" &&
@@ -306,118 +317,147 @@ async function inspectOriginal(
         : undefined,
     );
   const { selection } = attachment;
-  const launch = await read<Web2LaunchConfiguration>("launch");
-  const release = verifyRecord(runningRelease, trust);
   const activationFile = join(
     dirname(currentAdmissionFile),
     "web2-publishing-activation.json",
   );
-  const graph = applyWeb2PolicyFeatures(
-    {
-      ...p.graph,
-      directoryRuntimeBinding: JSON.stringify(draft.deployment),
-      applicationBindings: [
-        ...p.graph.applicationBindings,
-        { name: "COMMUNITY_NAME", text: draft.name },
-        { name: "PLAN_ID", text: draft.deployment.planId },
-        { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile },
-        ...(installed
-          ? []
-          : [
-              {
-                name: "OWNER_GRANT_JSON",
-                text: JSON.stringify(selection.grant),
-              },
-              {
-                name: "OWNER_AUTHORIZATION_JSON",
-                text: JSON.stringify(attachment.authorization),
-              },
-              {
-                name: "WEB2_PUBLISHING_ATTACHMENT_SHA256",
-                text: attachment.digest,
-              },
-              {
-                name: "WEB2_PUBLISHING_ATTACHMENT_JSON",
-                text: JSON.stringify(attachment),
-              },
-              {
-                name: "WEB2_PUBLISHING_SELECTION_SHA256",
-                text: selection.selectionDigest,
-              },
-              {
-                name: "OWNER_GRANT_ADMISSION_REFERENCE",
-                text: selection.admissionReference,
-              },
-            ]),
-      ],
-    },
-    p,
-    draft,
-  );
-  insist(
-    same(release, {
-      ...bootstrap,
-      schema: "pirate.complete-linux-web2-release/1",
-      graph,
-      requiredRoles: graph.requiredRoles,
-    }) &&
-      same(launch, {
-        schema: "pirate.linux-web2-launch/1",
-        release: runningRelease,
-        applicationRelease: launch.applicationRelease,
+  let activePlanDigest = planDigest;
+  let activeUpgradeDigest: string | null = null;
+  let originalAdmission: Web2HostAdmission | undefined;
+  if (generation === 1) {
+    const launch = await read<Web2LaunchConfiguration>("launch");
+    const release = verifyRecord(runningRelease, trust);
+    const graph = applyWeb2PolicyFeatures(
+      {
+        ...p.graph,
+        directoryRuntimeBinding: JSON.stringify(draft.deployment),
+        applicationBindings: [
+          ...p.graph.applicationBindings,
+          { name: "COMMUNITY_NAME", text: draft.name },
+          { name: "PLAN_ID", text: draft.deployment.planId },
+          { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile },
+          ...(installed
+            ? []
+            : [
+                {
+                  name: "OWNER_GRANT_JSON",
+                  text: JSON.stringify(selection.grant),
+                },
+                {
+                  name: "OWNER_AUTHORIZATION_JSON",
+                  text: JSON.stringify(attachment.authorization),
+                },
+                {
+                  name: "WEB2_PUBLISHING_ATTACHMENT_SHA256",
+                  text: attachment.digest,
+                },
+                {
+                  name: "WEB2_PUBLISHING_ATTACHMENT_JSON",
+                  text: JSON.stringify(attachment),
+                },
+                {
+                  name: "WEB2_PUBLISHING_SELECTION_SHA256",
+                  text: selection.selectionDigest,
+                },
+                {
+                  name: "OWNER_GRANT_ADMISSION_REFERENCE",
+                  text: selection.admissionReference,
+                },
+              ]),
+        ],
+      },
+      p,
+      draft,
+    );
+    insist(
+      same(release, {
+        ...bootstrap,
+        schema: "pirate.complete-linux-web2-release/1",
+        graph,
+        requiredRoles: graph.requiredRoles,
+      }) &&
+        same(launch, {
+          schema: "pirate.linux-web2-launch/1",
+          release: runningRelease,
+          applicationRelease: launch.applicationRelease,
+          trust,
+          currentAdmissionFile,
+          minimumGeneration: generation,
+          privateRuntimeDirectory: p.nativeRuntimeDirectory,
+          maintenanceDirectory: p.target.maintenanceDirectory,
+        }) &&
+        same(
+          verifyRecord(launch.applicationRelease, trust),
+          web2ApplicationReleaseBody(release),
+        ),
+      unsettled,
+      409,
+    );
+    await web2NativeOriginal(
+      JSON.stringify({
+        schema: "pirate.web2-native-application-original/1",
+        record,
+        release: launch.applicationRelease,
         trust,
-        currentAdmissionFile,
-        minimumGeneration: generation,
-        privateRuntimeDirectory: p.nativeRuntimeDirectory,
-        maintenanceDirectory: p.target.maintenanceDirectory,
-      }) &&
-      same(
-        verifyRecord(launch.applicationRelease, trust),
-        web2ApplicationReleaseBody(release),
-      ),
-    unsettled,
-    409,
-  );
-  await web2NativeOriginal(
-    JSON.stringify({
-      schema: "pirate.web2-native-application-original/1",
-      record,
-      release: launch.applicationRelease,
-      trust,
-      durableScope: graph.durableScope,
-    }),
-  );
-  const bound = await read<{ admission: SignedRecord<Web2HostAdmission> }>(
-    "bound-runtime",
-  );
-  const originalAdmission = verifyRecord(bound.admission, trust);
-  const intent = {
-    schema: "pirate.web2-runtime-binding-intent/1",
-    bootstrapDigest: canonicalDigest(captured.bootstrap),
-    policyDigest: canonicalDigest(captured.policy),
-    draft,
-    ...(installed ? {} : { publishingAttachment: attachment }),
-    release,
-    admission: originalAdmission,
-  };
-  insist(
-    same(await read("binding-intent"), intent) &&
-      same(bound, {
-        schema: "pirate.web2-bound-runtime/1",
-        intent,
-        release: runningRelease,
-        applicationRelease: launch.applicationRelease,
-        admission: bound.admission,
-      }) &&
-      same(await read("start-intent"), {
-        planId,
-        planDigest,
-        installationId,
-        targetDigest,
+        durableScope: graph.durableScope,
       }),
-    unsettled,
-    409,
-  );
+    );
+    const bound = await read<{ admission: SignedRecord<Web2HostAdmission> }>(
+      "bound-runtime",
+    );
+    originalAdmission = verifyRecord(bound.admission, trust);
+    const intent = {
+      schema: "pirate.web2-runtime-binding-intent/1",
+      bootstrapDigest: canonicalDigest(captured.bootstrap),
+      policyDigest: canonicalDigest(captured.policy),
+      draft,
+      ...(installed ? {} : { publishingAttachment: attachment }),
+      release,
+      admission: originalAdmission,
+    };
+    insist(
+      same(await read("binding-intent"), intent) &&
+        same(bound, {
+          schema: "pirate.web2-bound-runtime/1",
+          intent,
+          release: runningRelease,
+          applicationRelease: launch.applicationRelease,
+          admission: bound.admission,
+        }) &&
+        same(await read("start-intent"), {
+          planId,
+          planDigest,
+          installationId,
+          targetDigest,
+        }),
+      unsettled,
+      409,
+    );
+  } else {
+    let verifiedUpgrade: Awaited<
+      ReturnType<typeof readVerifiedCompletedWeb2Upgrade>
+    >;
+    try {
+      verifiedUpgrade = await readVerifiedCompletedWeb2Upgrade({
+        policy: captured.policy,
+        bootstrap: captured.bootstrap,
+        trust,
+      });
+    } catch {
+      insist(false, unsettled, 409);
+    }
+    insist(
+      verifiedUpgrade !== null &&
+        same(verifiedUpgrade.launch.release, runningRelease) &&
+        same(verifiedUpgrade.originalPlan, plan) &&
+        verifiedUpgrade.upgradePlan.planId === planId &&
+        same(verifiedUpgrade.upgradePlan.draft, draft),
+      unsettled,
+      409,
+    );
+    activePlanDigest = canonicalDigest(verifiedUpgrade.upgradePlan);
+    activeUpgradeDigest = verifiedUpgrade.upgradeDigest;
+  }
   let activation: Pick<
     Host,
     "activationDigest" | "privatePracticeActivationDigest"
@@ -464,20 +504,22 @@ async function inspectOriginal(
   await lease.assertHeld();
   const time = now();
   insist(
-    // Only the current admission may have been refreshed. Reconstruct
-    // the signed original under the unchanged policy and installation.
-    same(originalAdmission, {
-      ...admission,
-      issuedAt: originalAdmission.issuedAt,
-      expiresAt: p.expiresAt,
-      revokedPlanIds: [],
-    }) &&
+    (originalAdmission === undefined
+      ? p.issuedAt <= admission.issuedAt
+      : // Only the current admission may have been refreshed. Reconstruct
+        // the signed original under the unchanged policy and installation.
+        same(originalAdmission, {
+          ...admission,
+          issuedAt: originalAdmission.issuedAt,
+          expiresAt: p.expiresAt,
+          revokedPlanIds: [],
+        }) &&
+        Number.isSafeInteger(originalAdmission.issuedAt) &&
+        p.issuedAt <= originalAdmission.issuedAt &&
+        originalAdmission.issuedAt <= admission.issuedAt) &&
       admission.generation === generation &&
       Number.isSafeInteger(p.issuedAt) &&
       Number.isSafeInteger(p.expiresAt) &&
-      Number.isSafeInteger(originalAdmission.issuedAt) &&
-      p.issuedAt <= originalAdmission.issuedAt &&
-      originalAdmission.issuedAt <= admission.issuedAt &&
       p.expiresAt <= admission.expiresAt &&
       Number.isSafeInteger(time) &&
       time < p.expiresAt &&
@@ -491,8 +533,8 @@ async function inspectOriginal(
     installationId,
     planId,
     originalPlanDigest: planDigest,
-    activePlanDigest: planDigest,
-    upgradeDigest: null,
+    activePlanDigest: activePlanDigest,
+    upgradeDigest: activeUpgradeDigest,
     ...activation,
     attachmentDigest: attachment.digest,
     draftDigest: hashJson(current),

@@ -44,6 +44,14 @@ import { assertStartAllowed } from "../../deploy/linux/maintenance-guard.ts";
 import maintenanceBootstrap from "../../deploy/linux/maintenance.bootstrap.mjs";
 import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import {
+  web2PrivatePracticeActivationBody,
+  type Web2PrivatePracticeActivation,
+} from "../../packages/community/web2-private-practice-activation.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+} from "../../deploy/linux/web2-private-practice-release.ts";
+import {
   readWeb2HostAdmission,
   type Web2InstallPlan,
 } from "../../deploy/linux/web2-profile-authority.ts";
@@ -76,7 +84,7 @@ assert.equal(config.schema, "pirate.linux-web2-launch/1");
 await assertStartAllowed(config.maintenanceDirectory);
 
 const release = await verifyInstalledRelease(config.release, config.trust);
-const graph = release.graph;
+let graph = release.graph;
 assert.equal(
   canonicalDigest(config.applicationRelease.body),
   canonicalDigest(web2ApplicationReleaseBody(release)),
@@ -131,6 +139,46 @@ if (config.upgradeDigest !== undefined) {
   };
   await web2NativeOriginal(nativeCanonical(original));
   activePlan = verifyRecord(signedOriginal, config.trust);
+}
+
+const privatePracticeActivationFile = join(
+  dirname(config.currentAdmissionFile),
+  "web2-private-practice-activation.json",
+);
+let activePrivatePractice: Web2PrivatePracticeActivation | null = null;
+try {
+  const rawPrivatePractice = await readPrivateText(privatePracticeActivationFile);
+  if (rawPrivatePractice.length > 0) {
+    activePrivatePractice = web2PrivatePracticeActivationBody(
+      verifyRecord(
+        JSON.parse(rawPrivatePractice) as SignedRecord<unknown>,
+        config.trust,
+      ),
+      original.record.body,
+    );
+  }
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+}
+if (activePrivatePractice) {
+  const produced = buildWeb2PrivatePracticeFromPolicy(
+    activePlan.draft.deployment,
+    graph.durableScope,
+    activePrivatePractice.privatePractice,
+  );
+  graph = applyWeb2PrivatePracticeToGraph(graph, produced).graph;
+  if (activePrivatePractice.danceOwnerContextExpiresAtSeconds !== undefined) {
+    graph = {
+      ...graph,
+      applicationBindings: [
+        ...graph.applicationBindings,
+        {
+          name: "WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT",
+          text: String(activePrivatePractice.danceOwnerContextExpiresAtSeconds),
+        },
+      ],
+    };
+  }
 }
 
 await readWeb2HostAdmission({
