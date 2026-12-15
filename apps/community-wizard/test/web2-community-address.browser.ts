@@ -118,9 +118,11 @@ for (const kind of ["ens", "hns"] as const) {
       await expect(button(page, ens ? "Add Handshake TLD" : "Add ENS name")).toHaveCount(0);
       await expect(button(page, "Continue")).toBeDisabled();
       await button(page, "Add " + label).click();
+      // Single-level label.tld Handshake names are accepted; deeper names,
+      // .eth masquerading, invalid labels and >63-character totals are refused.
       for (const invalid of ens
         ? ["sound", "sound.eth.limo", "a".repeat(60) + ".eth"]
-        : ["club.sound", "ab--cd", "a".repeat(64)]) {
+        : ["deep.club.sound", "sound.eth", "ab--cd", "ab--cd.sound", "a".repeat(58) + ".sound", "a".repeat(64)]) {
         await page.getByLabel(label).fill(invalid);
         await button(page, "Continue").click();
         await expect(page.getByLabel(label)).toHaveAttribute("aria-invalid", "true");
@@ -210,7 +212,11 @@ test("explicitly removing the verified domain allows a named choice and a lost r
   expect(f.attempts).toHaveLength(0);
   await button(page, "Add Handshake TLD").click();
   await page.getByLabel("Handshake TLD").fill("sound");
-  await expect(page.getByText(/club\.sound/)).toBeVisible();
+  await expect(page.getByText(/club\.sound/)).toHaveCount(0);
+  await expect(page.getByText(/separate hosted HTTPS/i)).toBeVisible();
+  await expect(page.getByText(/native TLS/i)).toBeVisible();
+  await expect(page.getByText("_pirate-control.radio.sound", { exact: true })).toBeVisible();
+  await expect(page.getByText(/pirate-hns-controller=/i)).toBeVisible();
   await button(page, "Continue").click();
   await button(page, "Change sound").click();
   await expect(page.getByLabel("Handshake TLD")).toHaveValue("sound");
@@ -318,4 +324,35 @@ test("a verified domain in another tab displaces a stale ENS draft before reserv
   await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
   expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
   expect(f.attempts).toHaveLength(0);
+});
+
+test("dotted Handshake child name preserves the selected label.tld without prepending club", async ({
+  page,
+  start,
+}) => {
+  const f = await start(["hns"]);
+  await button(page, "Add Handshake TLD").click();
+  await page.getByLabel("Handshake TLD").fill(" Radio.Sound ");
+  await expect(page.getByText(/club\.radio\.sound/)).toHaveCount(0);
+  await expect(page.getByText(/separate hosted HTTPS/i)).toBeVisible();
+  await expect(page.getByText(/native TLS/i)).toBeVisible();
+  await expect(page.getByText("_pirate-control.radio.sound", { exact: true })).toBeVisible();
+  await expect(page.getByText(/pirate-hns-controller=/i)).toBeVisible();
+  await button(page, "Continue").click();
+  await expect(page.getByText("radio.sound", { exact: true })).toBeVisible();
+  await expect(page.getByText(/club\.radio\.sound/)).toHaveCount(0);
+  await button(page, "Continue").click();
+  await button(page, "Save").click();
+  const revision = f.web2.snapshot().revision;
+  await button(page, "Connect wallet").click();
+  await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+  await expect(page.getByText("radio.sound", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(origin, { exact: true })).toBeVisible();
+  const prepares = f.writes.filter((w) => w.action === "prepare");
+  expect(prepares).toHaveLength(1);
+  expect(prepares[0].body).toEqual({
+    revision,
+    ...roles,
+    communityAddress: { kind: "hns", name: "radio.sound" },
+  });
 });

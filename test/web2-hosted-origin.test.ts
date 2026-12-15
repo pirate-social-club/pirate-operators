@@ -14,11 +14,14 @@ import {
 
 const ens = { kind: "ens", name: "sound.eth" };
 const hns = { kind: "hns", name: "sound" };
+const hnsChild = { kind: "hns", name: "radio.sound" };
 
-for (const communityAddress of [ens, hns])
+for (const communityAddress of [ens, hns, hnsChild])
   test(
     communityAddress.kind +
-      " alone reaches enrollment and the installation draft at one HTTPS origin",
+      " (" +
+      communityAddress.name +
+      ") alone reaches enrollment and the installation draft at one HTTPS origin",
     async (t) => {
       const f = await hostedOriginFixture(t);
       const prepared = await f.prepare(communityAddress);
@@ -143,8 +146,16 @@ test("closed request, issuer, control attestation and allocation scope before pi
   await assert.rejects(f.prepare(ens), /web2_origin_issuer_unavailable/);
   f.inputs.hostedOrigin = ports;
   await f.restart();
+  // Operator-chosen single-level label.tld Handshake names are now accepted
+  // with exact-child DNSSEC TXT control attestation; deeper names, .eth
+  // masquerading, over-63-character totals and non-canonical labels stay refused.
   for (const invalid of [
-    { ...hns, name: "club.sound" },
+    { ...hns, name: "deep.club.sound" },
+    { ...hns, name: "sound.eth" },
+    { ...hns, name: "ab--cd.sound" },
+    { ...hns, name: "a".repeat(58) + ".sound" },
+    { ...hns, name: ".sound" },
+    { ...hns, name: "sound." },
     { ...ens, name: "sound.eth.limo" },
     { ...ens, origin },
     { ...ens, verified: true },

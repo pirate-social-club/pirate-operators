@@ -1,7 +1,10 @@
 import { Button } from "../design-system.ts";
 import { createSignal, Show } from "solid-js";
 import { normalize } from "viem/ens";
-import { canonicalTld } from "../../../../packages/community/shared-identity.ts";
+import {
+  canonicalHostedHnsName,
+  isDottedHostedHnsName,
+} from "../../../../packages/community/hosted-hns-name.ts";
 import type { CommunityAddress } from "../../server/web2-hosted-origin.ts";
 import { DomainOptions, type Address, type Kind } from "./domain-options.tsx";
 import { SetupAction, SetupField, SetupHeading, SetupShell } from "./setup-shell.tsx";
@@ -16,7 +19,8 @@ export function entrance(address: CommunityAddress) {
 function candidate(kind: NameKind, input: string): CommunityAddress | undefined {
   const raw = input.trim();
   try {
-    if (kind === "hns") return { kind, name: canonicalTld(raw.toLowerCase()) };
+    if (kind === "hns")
+      return { kind, name: canonicalHostedHnsName(raw.toLowerCase()) };
     const name = normalize(raw);
     if (name.endsWith(".eth") && name.length <= 63) return { kind, name };
   } catch {
@@ -31,7 +35,7 @@ export function addressCorrection(code?: string) {
     case "web2_community_address_invalid":
       return "Check the spelling of your name in Addresses.";
     case "web2_name_verification_invalid":
-      return "Couldn’t verify control of this name. Check that the connected wallet still controls it and try again.";
+      return "Couldn’t verify control of this name. Check that the connected wallet still controls it (for a label.tld Handshake name, publish a DNSSEC-signed TXT record at _pirate-control.<name> set to pirate-hns-controller=<lowercase-wallet-address>) and try again.";
     case "web2_name_clock_skew":
       return "Name check dated in the future. Sync the host, verifier and observer clocks, then retry.";
     case "web2_name_verifier_unavailable":
@@ -131,12 +135,12 @@ export function AddCommunityAddressPage(props: {
       />
       <SetupField
         label={ens() ? "ENS name" : "Handshake TLD"}
-        placeholder={ens() ? "sound.eth" : "sound"}
+        placeholder={ens() ? "sound.eth" : "sound or radio.sound"}
         error={
           invalid()
             ? ens()
               ? "Enter an ENS name like sound.eth."
-              : "Enter just the TLD, like sound."
+              : "Enter a Handshake TLD like sound or a single-level name like radio.sound."
             : undefined
         }
         value={value()}
@@ -147,9 +151,19 @@ export function AddCommunityAddressPage(props: {
       />
       <Show when={!ens() && candidate("hns", value())}>
         {(address) => (
-          <p class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-            To open club.{address().name}, configure Handshake records separately.
-          </p>
+          <div class="space-y-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+            <p>
+              Verifying {address().name} reserves a separate hosted HTTPS address for sign-in and posting. This step makes no Handshake changes; Handshake name resolution and native TLS stay separate.
+            </p>
+            <Show when={isDottedHostedHnsName(address().name)}>
+              <p>
+                Before verifying a dotted Handshake name, publish a DNSSEC-signed TXT record at{" "}
+                <code class="font-mono text-foreground">_pirate-control.{address().name}</code>{" "}
+                with value{" "}
+                <code class="font-mono text-foreground">pirate-hns-controller=&lt;lowercase-wallet-address&gt;</code>.
+              </p>
+            </Show>
+          </div>
         )}
       </Show>
       <SetupAction label="Continue" onClick={save} />

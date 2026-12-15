@@ -13,13 +13,26 @@ Read `supportedCommunityAddresses` from the Wizard state. An empty list means
 only ordinary DNS is available. For ordinary HTTPS, omit `communityAddress` and
 complete the existing DNS proof. For an enabled name type, add exactly one
 `communityAddress` to the usual `prepare` request. Use `kind` of `ens` with a
-normalized name ending in `.eth`, or `hns` with a bare canonical TLD. The
-current app label limit is 63 characters. The browser never supplies evidence,
-a zone or an origin.
+normalized name ending in `.eth`, or `hns` with either a bare canonical TLD
+(`<tld>`) or a single-level canonical child name (`<label>.<tld>`, excluding
+`.eth` to avoid ENS confusion). Each Handshake label must satisfy
+`canonicalTld`, and the total name cannot exceed the current 63-character app
+label limit. The browser never supplies evidence, a zone or an origin.
 
 The host verifier attests current control by the selected controller. It must
-account for expiry, delegation, revocation and unavailable observations. The
-Wizard checks the signed evidence digest and time window in Unix seconds.
+account for expiry, delegation, revocation and unavailable observations. For ENS
+names and bare Handshake TLDs, the pinned namespace authority signs
+`pirate.name-control/1` with exact fields `schema`, `communityAddress`,
+`controller`, `active`, `operationId`, `nonce`, `observedAt` and `expiresAt`.
+For dotted Handshake child names (`<label>.<tld>`), the pinned authority must
+sign `pirate.hns-child-name-control/1` with those same fields plus an exact
+`attestation` object: `{ method: "hns-dnssec-txt", dnssecValidated: true,
+txtOwner: "_pirate-control.<name>", txtValue:
+"pirate-hns-controller=<lowercase-controller>" }`. Legacy
+`pirate.name-control/1` grants, missing or malformed attestations, unvalidated
+DNSSEC, mere name resolution, parent-only TXT records and `._evm` records are
+rejected with `name_control_not_confirmed`. The Wizard checks the signed
+evidence digest and time window in Unix seconds.
 The window cannot exceed the enrollment policy's `challengeSeconds`. An expired
 proof needs a fresh check for the same binding before further preparation,
 installation or redemption. This check confers no naming or listing rights.
@@ -41,11 +54,13 @@ enrollment challenge binds that origin and the same Directory installation
 to the configuration and registration commitment. The registrar's existing
 Web2 enrollment does not attest an ENS or Handshake attachment on chain.
 
-Keep sign-in, the API, posting and host-only sessions on that one HTTPS origin.
-A visitor arriving through `club.<tld>`, native ENS or an ENS gateway must open
-the canonical HTTPS app for authenticated actions. No sessions or login proofs
-are transferred across origins. Name resolution, public ingress and installed
-browser acceptance require separate qualification.
+Keep sign-in, the API, posting and host-only sessions on that one separate
+hosted HTTPS origin. Handshake resolution and native TLS stay separate and are
+not configured by the Wizard; there is no hardcoded `club.` prefix, and a
+visitor arriving through a Handshake name, native ENS or an ENS gateway must
+open the canonical hosted HTTPS app for authenticated actions. No sessions or
+login proofs are transferred across origins. Name resolution, public ingress and
+installed browser acceptance require separate qualification.
 
 Run `node --test test/web2-hosted-origin.test.ts` for the offline Wizard flow
 with simulated authorities and a local HTTP handler.

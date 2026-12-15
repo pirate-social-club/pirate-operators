@@ -5,8 +5,16 @@ import { Button, IconGlobe, IconLink, TokenETH } from "../design-system.ts";
 
 const choices = {
   web: { label: "Web2 domain", hint: "Opens in any browser.", icon: IconGlobe },
-  hns: { label: "Handshake TLD", hint: "Verify control for a hosted HTTPS address.", icon: IconLink },
-  ens: { label: "ENS name", hint: "Verify control for a hosted HTTPS address.", icon: TokenETH },
+  hns: {
+    label: "Handshake TLD",
+    hint: "Verify a TLD or label.tld for a separate hosted HTTPS address.",
+    icon: IconLink,
+  },
+  ens: {
+    label: "ENS name",
+    hint: "Verify control for a separate hosted HTTPS address.",
+    icon: TokenETH,
+  },
 };
 export type Kind = keyof typeof choices;
 export type Address = { kind: Kind; name: string; confirmed: boolean };

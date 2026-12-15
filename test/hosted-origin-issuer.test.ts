@@ -38,6 +38,7 @@ import { hostedOriginFixture, roles } from "./fixtures/web2-hosted-origin.ts";
 
 const ens = { kind: "ens", name: "sound.eth" } as const;
 const hns = { kind: "hns", name: "sound" } as const;
+const hnsChild = { kind: "hns", name: "radio.sound" } as const;
 const signal = new AbortController().signal;
 
 function signer(keyId: string) {
@@ -70,7 +71,16 @@ async function services(t: TestContext) {
     },
   };
   const clock = () => f.state.now;
-  const faults = { change: {} as Partial<NameControl>, wrongSource: false };
+  const faults = {
+    change: {} as Record<string, unknown>,
+    attestation: {} as Record<string, unknown>,
+    rawRecord: null as null | ((query: {
+      communityAddress: { kind: "ens" | "hns"; name: string };
+      operationId: `0x${string}`;
+      nonce: `0x${string}`;
+    }) => Record<string, unknown>),
+    wrongSource: false,
+  };
   let issues = 0;
   const verifier = createHostedNameVerifier({
     scope,
@@ -80,6 +90,33 @@ async function services(t: TestContext) {
     // from these fixture grants, never from the requested controller.
     async observe({ communityAddress, operationId, nonce }) {
       const kind = communityAddress.kind;
+      const signerForKind = faults.wrongSource ? zone : sources[kind];
+      if (faults.rawRecord) {
+        return signerForKind.sign(
+          faults.rawRecord({ communityAddress, operationId, nonce }) as unknown as NameControl,
+        );
+      }
+      if (kind === "hns" && communityAddress.name.includes(".")) {
+        const record = {
+          schema: "pirate.hns-child-name-control/1",
+          communityAddress: hnsChild,
+          controller: roles.controller,
+          operationId,
+          nonce,
+          active: true,
+          observedAt: clock(),
+          expiresAt: clock() + 60,
+          attestation: {
+            method: "hns-dnssec-txt",
+            dnssecValidated: true,
+            txtOwner: `_pirate-control.${hnsChild.name}`,
+            txtValue: `pirate-hns-controller=${roles.controller}`,
+            ...faults.attestation,
+          },
+          ...faults.change,
+        };
+        return signerForKind.sign(record as NameControl);
+      }
       const record: NameControl = {
         schema: "pirate.name-control/1",
         communityAddress: kind === "ens" ? ens : hns,
@@ -91,7 +128,7 @@ async function services(t: TestContext) {
         expiresAt: clock() + 60,
         ...faults.change,
       };
-      return (faults.wrongSource ? zone : sources[kind]).sign(record);
+      return signerForKind.sign(record);
     },
   });
   const custody = join(f.directory, "custody.sqlite");
@@ -289,6 +326,96 @@ test("current namespace authority must attest the exact operation and controller
   assert.equal(issues(), 0);
   assert.equal(f.pins.length, 0);
   assert.equal((await f.prepare(ens)).enrollmentStep, "approve");
+});
+
+test("dotted Handshake child names require pinned exact-child DNSSEC TXT attestation", async (t) => {
+  const { f, faults, issues } = await services(t);
+  const invalid = { status: 409, code: "web2_name_verification_invalid" };
+
+  // Legacy pirate.name-control/1 grants must never be accepted for dotted HNS names.
+  faults.rawRecord = ({ operationId, nonce }) => ({
+    schema: "pirate.name-control/1",
+    communityAddress: hnsChild,
+    controller: roles.controller,
+    operationId,
+    nonce,
+    active: true,
+    observedAt: f.state.now,
+    expiresAt: f.state.now + 60,
+  });
+  await assert.rejects(f.prepare(hnsChild), invalid);
+
+  // Missing attestation object or extra fields must be refused.
+  faults.rawRecord = ({ operationId, nonce }) => ({
+    schema: "pirate.hns-child-name-control/1",
+    communityAddress: hnsChild,
+    controller: roles.controller,
+    operationId,
+    nonce,
+    active: true,
+    observedAt: f.state.now,
+    expiresAt: f.state.now + 60,
+  });
+  await assert.rejects(f.prepare(hnsChild), invalid);
+
+  // Child schema must not be accepted for bare HNS names.
+  faults.rawRecord = ({ operationId, nonce }) => ({
+    schema: "pirate.hns-child-name-control/1",
+    communityAddress: hns,
+    controller: roles.controller,
+    operationId,
+    nonce,
+    active: true,
+    observedAt: f.state.now,
+    expiresAt: f.state.now + 60,
+    attestation: {
+      method: "hns-dnssec-txt",
+      dnssecValidated: true,
+      txtOwner: "_pirate-control.sound",
+      txtValue: `pirate-hns-controller=${roles.controller}`,
+    },
+  });
+  await assert.rejects(f.prepare(hns), invalid);
+  faults.rawRecord = null;
+
+  // Reject mere resolution, ._evm, parent-only, unvalidated DNSSEC, wrong owner/value, and extra fields.
+  for (const attestation of [
+    { method: "hns-resolution" },
+    { method: "hns-evm" },
+    { dnssecValidated: false },
+    { txtOwner: `_evm.${hnsChild.name}` },
+    { txtOwner: "_pirate-control.sound" },
+    { txtOwner: hnsChild.name },
+    { txtOwner: "_pirate-control.club.sound" },
+    { txtOwner: `_pirate-control.${hnsChild.name}.` },
+    { txtOwner: `_pirate-control.${hnsChild.name.toUpperCase()}` },
+    { txtValue: `pirate-hns-controller=${roles.publisher}` },
+    { txtValue: roles.controller },
+    { txtValue: `pirate-hns-controller=${roles.controller} ` },
+    { extra: true },
+  ]) {
+    faults.attestation = attestation;
+    await assert.rejects(f.prepare(hnsChild), invalid);
+  }
+  faults.attestation = {};
+
+  // Wrong observer key stays unavailable (503).
+  faults.wrongSource = true;
+  await assert.rejects(f.prepare(hnsChild), {
+    status: 503,
+    code: "web2_name_verifier_unavailable",
+  });
+  faults.wrongSource = false;
+
+  assert.equal(issues(), 0);
+  assert.equal(f.pins.length, 0);
+
+  // Valid pinned exact-child DNSSEC TXT attestation succeeds without prepending club.
+  const prepared = await f.prepare(hnsChild);
+  assert.equal(prepared.enrollmentStep, "approve");
+  assert.deepEqual(prepared.communityAddress, hnsChild);
+  assert.equal(prepared.selection?.name, hnsChild.name);
+  assert.equal(issues(), 1);
 });
 
 test("issuer independently authenticates proof and existing installation even on retries", async (t) => {

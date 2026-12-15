@@ -24,10 +24,8 @@ import {
   address,
   httpsOrigin,
 } from "../../../packages/community/manifest-core.ts";
-import {
-  canonicalTld,
-  directoryInstanceId,
-} from "../../../packages/community/shared-identity.ts";
+import { canonicalHostedHnsName } from "../../../packages/community/hosted-hns-name.ts";
+import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { normalizeHostname } from "./web2-dns-setup.ts";
 import type { Journal, SelectionInput } from "./web2-journal.ts";
 
@@ -41,7 +39,8 @@ function communityAddressFrom(value: unknown): CommunityAddress {
   exact(row, ["kind", "name"]);
   try {
     const name = text(row.name, 63); // Also used as the default app label.
-    if (row.kind === "hns") return { kind: "hns", name: canonicalTld(name) };
+    if (row.kind === "hns")
+      return { kind: "hns", name: canonicalHostedHnsName(name) };
     if (row.kind === "ens" && name.endsWith(".eth") && normalize(name) === name)
       return { kind: "ens", name };
   } catch {

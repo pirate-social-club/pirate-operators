@@ -34,9 +34,10 @@ import {
 } from "../packages/community/hosted-enrollment.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import {
-  canonicalTld,
-  directoryInstanceId,
-} from "../packages/community/shared-identity.ts";
+  canonicalHostedHnsName,
+  isDottedHostedHnsName,
+} from "../packages/community/hosted-hns-name.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 
 // Service configuration only. Resolve installation from the authenticated
 // host registry before constructing either port, never from a Wizard request.
@@ -99,7 +100,7 @@ export function originScope(input: OriginScope) {
       kinds.includes(kind) &&
         text(name, 63) &&
         (kind === "hns"
-          ? canonicalTld(name) === name
+          ? canonicalHostedHnsName(name) === name
           : name.endsWith(".eth") && normalize(name) === name),
       "invalid_community_address",
     );
@@ -156,6 +157,24 @@ export interface NameControl extends NameQuery {
   expiresAt: number;
 }
 
+export interface HnsChildNameControlAttestation {
+  method: "hns-dnssec-txt";
+  dnssecValidated: true;
+  txtOwner: string;
+  txtValue: string;
+}
+
+export interface HnsChildNameControl extends NameQuery {
+  schema: "pirate.hns-child-name-control/1";
+  controller: Hex;
+  active: boolean;
+  observedAt: number;
+  expiresAt: number;
+  attestation: HnsChildNameControlAttestation;
+}
+
+export type ObservedNameControl = NameControl | HnsChildNameControl;
+
 type Verification = HostedOriginOriginal["verification"];
 export function createHostedNameVerifier({
   scope: input,
@@ -168,7 +187,7 @@ export function createHostedNameVerifier({
   observe: (
     query: NameQuery,
     signal: AbortSignal,
-  ) => Promise<SignedRecord<NameControl>>;
+  ) => Promise<SignedRecord<ObservedNameControl>>;
   sign: (body: Verification["body"]) => Verification;
 }): HostedOriginPorts["verifier"] {
   const { scope, kinds, operation } = originScope(input);
@@ -192,25 +211,68 @@ export function createHostedNameVerifier({
         record,
         scope.authorities[b.communityAddress.kind]!,
       );
-      exact(object(grant), [
-        "schema",
-        "communityAddress",
-        "controller",
-        "active",
-        "nonce",
-        "operationId",
-        "observedAt",
-        "expiresAt",
-      ]);
-      insist(
-        grant.schema === "pirate.name-control/1" &&
+      const dottedHns =
+        b.communityAddress.kind === "hns" &&
+        isDottedHostedHnsName(b.communityAddress.name);
+      try {
+        if (dottedHns) {
+          exact(object(grant), [
+            "schema",
+            "communityAddress",
+            "controller",
+            "active",
+            "nonce",
+            "operationId",
+            "observedAt",
+            "expiresAt",
+            "attestation",
+          ]);
+          const attestation = object(
+            (grant as HnsChildNameControl).attestation,
+          );
+          exact(attestation, [
+            "method",
+            "dnssecValidated",
+            "txtOwner",
+            "txtValue",
+          ]);
+          insist(
+            grant.schema === "pirate.hns-child-name-control/1" &&
+              attestation.method === "hns-dnssec-txt" &&
+              attestation.dnssecValidated === true &&
+              attestation.txtOwner ===
+                `_pirate-control.${b.communityAddress.name}` &&
+              attestation.txtValue ===
+                `pirate-hns-controller=${b.controller.toLowerCase()}`,
+            "name_control_not_confirmed",
+          );
+        } else {
+          exact(object(grant), [
+            "schema",
+            "communityAddress",
+            "controller",
+            "active",
+            "nonce",
+            "operationId",
+            "observedAt",
+            "expiresAt",
+          ]);
+          insist(
+            grant.schema === "pirate.name-control/1",
+            "name_control_not_confirmed",
+          );
+        }
+        insist(
           grant.active === true &&
-          grant.nonce === query.nonce &&
-          grant.operationId === operationId &&
-          grant.controller === b.controller &&
-          canonical(grant.communityAddress) === canonical(b.communityAddress),
-        "name_control_not_confirmed",
-      );
+            grant.nonce === query.nonce &&
+            grant.operationId === operationId &&
+            grant.controller === b.controller &&
+            canonical(grant.communityAddress) === canonical(b.communityAddress),
+          "name_control_not_confirmed",
+        );
+      } catch {
+        throw new CommunityError("name_control_not_confirmed", 409);
+      }
       let now: number;
       try {
         now = integer(clock(), 1, Number.MAX_SAFE_INTEGER);
