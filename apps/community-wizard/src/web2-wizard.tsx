@@ -2,6 +2,7 @@ import { createEffect, createSignal, Match, onSettled, Show, Switch } from "soli
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
+import { cn } from "./design-system.ts";
 import {
   AddCommunityAddressPage,
   CommunityDomainsPage,
@@ -51,7 +52,16 @@ import {
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
 import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
+import {
+  createSessionAnchor,
+  formatSessionRemaining,
+  isSessionWarning,
+  remainingSessionSeconds,
+  shouldExpireSessionLocally,
+  type SessionCountdownAnchor,
+} from "./setup/session-status.ts";
 import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
   TelegramBotPage,
@@ -108,8 +118,20 @@ const walletError = (code: string) =>
 
 export function Web2Wizard() {
   const api = createWeb2WizardClient();
-  const [snapshot, setSnapshot] = createSignal<Web2Snapshot>();
+  const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
+  const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
+  const [sessionRemaining, setSessionRemaining] = createSignal<number | undefined>(undefined);
+  const setSnapshot = (next: Web2Snapshot) => {
+    if (next.sessionRemainingSeconds !== undefined) {
+      const anchor = createSessionAnchor(next.sessionRemainingSeconds);
+      setSessionAnchor(anchor);
+      setSessionRemaining(anchor.remainingSeconds);
+    }
+    setRawSnapshot(next);
+  };
   const [busy, setBusy] = createSignal(false);
+  const [checkingStorage, setCheckingStorage] = createSignal(false);
+  const [storageCheckError, setStorageCheckError] = createSignal<{ message: string; code?: string }>();
   const [failure, setFailure] = createSignal<Failure | null>(null);
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
@@ -263,6 +285,44 @@ export function Web2Wizard() {
   onSettled(() => {
     void perform(() => api.state(), { readOnly: true });
   });
+  createEffect(
+    () => ({
+      anchor: sessionAnchor(),
+      ended: failure()?.kind === "session-ended",
+    }),
+    ({ anchor, ended }) => {
+      if (!anchor || ended) return;
+      const sync = () => {
+        const remaining = remainingSessionSeconds(anchor);
+        setSessionRemaining(remaining);
+        return remaining;
+      };
+      if (sync() <= 0) return;
+      const timer = window.setInterval(() => {
+        if (sync() <= 0) window.clearInterval(timer);
+      }, 1000);
+      return () => window.clearInterval(timer);
+    },
+  );
+  createEffect(
+    () =>
+      shouldExpireSessionLocally({
+        remainingSeconds: sessionRemaining(),
+        busy: busy(),
+        alreadyEnded: failure()?.kind === "session-ended",
+      }),
+    (expired) => {
+      if (!expired) return;
+      setToken("");
+      setFailure({ kind: "session-ended" });
+    },
+  );
+  createEffect(
+    () => failure()?.kind === "session-ended",
+    (ended) => {
+      if (ended) setToken("");
+    },
+  );
   // A reloaded tab can attach while a long host operation is still running,
   // and a saved-install stop can complete externally: poll read-only state
   // without issuing a second action. Non-install stopped screens stay quiet.
@@ -372,8 +432,7 @@ export function Web2Wizard() {
       if (continuation()) {
         speechKey.clear();
         if (step === "storage") {
-          setSpeechDetour(false);
-          setStorageDetour(true);
+          openStorageDetour();
         }
         if (step === "speech") {
           setStorageDetour(false);
@@ -452,7 +511,46 @@ export function Web2Wizard() {
   }
 
   // Media storage --------------------------------------------------------
-  const storageDone = () => (continuation() ? setStorageDetour(false) : go(speechKey.accepted() ? "wallet" : "speech"));
+  const storageDone = () => {
+    setToken("");
+    setStorageError(undefined);
+    setStorageCheckError(undefined);
+    if (continuation()) setStorageDetour(false);
+    else go(speechKey.accepted() ? "wallet" : "speech");
+  };
+  function openStorageDetour() {
+    if (busy() || view()?.busy) return;
+    setToken("");
+    setStorageError(undefined);
+    setStorageCheckError(undefined);
+    setSpeechDetour(false);
+    setStorageDetour(true);
+  }
+  async function checkLiveStorage() {
+    if (busy() || view()?.busy || media()?.state !== "saved") return;
+    setStorageCheckError(undefined);
+    setCheckingStorage(true);
+    setBusy(true);
+    try {
+      const snap = await send("storage-check");
+      setSnapshot(snap);
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setStorageCheckError({ message: stopped.message, code: stopped.code });
+      try {
+        setSnapshot(await api.state());
+      } catch (lost) {
+        if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
+      }
+    } finally {
+      setCheckingStorage(false);
+      setBusy(false);
+    }
+  }
   async function saveStorage() {
     if (busy() || view()?.busy) return;
     setStorageError(undefined);
@@ -846,6 +944,7 @@ export function Web2Wizard() {
     | {
         page: "wait";
         kind: "resuming" | "preparing" | "installing" | "registering" | "activating" | "activating-activities";
+        line?: string;
         /** A step to run once, by key. Afterwards, if the page still asks for
          * it: `every` repeats a read-only observation after that many
          * milliseconds while the server is idle; `unsettled` stops setup with
@@ -884,6 +983,7 @@ export function Web2Wizard() {
               : v.publishing?.pending
                 ? "activating"
                 : "installing",
+        line: next.page === "wait" ? next.line : undefined,
       };
     return next;
   };
@@ -919,6 +1019,7 @@ export function Web2Wizard() {
       return {
         page: "wait",
         kind: "registering",
+        line: "Checking your original registration status.",
         auto: [
           "register-host",
           async () => {
@@ -1005,6 +1106,7 @@ export function Web2Wizard() {
       return {
         page: "wait",
         kind: "registering",
+        line: "Checking your original registration status.",
         auto: [
           "register-status",
           () => send("registration-status"),
@@ -1316,14 +1418,32 @@ export function Web2Wizard() {
   };
 
   return (
-    <div class="web2-setup">
+    <div class="web2-setup relative">
+      <Show when={failure()?.kind !== "session-ended" && sessionRemaining() !== undefined}>
+        <div
+          aria-label={`Session time remaining ${formatSessionRemaining(sessionRemaining()!)}`}
+          class="pointer-events-none absolute end-5 top-0 z-10 flex h-16 items-center lg:end-8"
+          data-session-remaining={sessionRemaining()}
+        >
+          <span
+            class={cn(
+              "rounded-full border border-border-soft bg-background/90 px-2.5 py-1 text-xs font-medium tabular-nums leading-4 sm:text-sm sm:leading-5",
+              isSessionWarning(sessionRemaining()!)
+                ? "border-destructive text-destructive-text"
+                : "text-muted-foreground",
+            )}
+          >
+            Session {formatSessionRemaining(sessionRemaining()!)}
+          </span>
+        </div>
+      </Show>
       <SetupNav value={nav}>
         <Switch fallback={<WaitPage kind="resuming" />}>
           <Match when={failure()?.kind === "connection-lost"}>
             <StatusPage kind="connection-lost" onAction={() => window.location.reload()} />
           </Match>
           <Match when={failure()?.kind === "session-ended"}>
-            <StatusPage kind="session-ended" />
+            <StatusPage kind="session-ended" onAction={() => window.location.reload()} />
           </Match>
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
@@ -1348,9 +1468,17 @@ export function Web2Wizard() {
             <Switch>
               <Match when={storageDetour() || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
-                  busy={busy()}
+                  busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
-                  onBack={() => (storageDetour() ? setStorageDetour(false) : go("addresses"))}
+                  onBack={() => {
+                    if (storageDetour()) {
+                      setToken("");
+                      setStorageError(undefined);
+                      setStorageDetour(false);
+                    } else {
+                      go("addresses");
+                    }
+                  }}
                   onContinue={() => void saveStorage()}
                   onInput={(value) => {
                     setToken(value);
@@ -1497,7 +1625,7 @@ export function Web2Wizard() {
             )}
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
-            {(s) => <WaitPage kind={s().kind} progress={progress(s().kind)} />}
+            {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}
           </Match>
           <Match when={stage().page === "failed" && (stage() as Extract<Stage, { page: "failed" }>)}>
             {(s) => (
@@ -1514,6 +1642,18 @@ export function Web2Wizard() {
               <Switch
                 fallback={
                   <StatusPage domain={new URL(s().origin).host} href={s().origin} kind="live">
+                    <Show when={media()}>
+                      {(storage) => (
+                        <StorageRow
+                          busy={busy() || Boolean(view()?.busy)}
+                          checking={checkingStorage()}
+                          error={storageCheckError()}
+                          media={storage()}
+                          onCheck={() => void checkLiveStorage()}
+                          onReplace={openStorageDetour}
+                        />
+                      )}
+                    </Show>
                     <Show when={speech()}>
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>

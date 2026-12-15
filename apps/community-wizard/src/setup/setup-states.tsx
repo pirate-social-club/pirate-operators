@@ -35,6 +35,8 @@ export interface WaitPageProps {
   /** Steps from `waitProgress`. Omit when no runner fact places the wait. */
   progress?: WaitProgress;
   elapsed?: string;
+  /** Optional line override when the runner is checking an existing effect. */
+  line?: string;
 }
 
 export function WaitPage(props: WaitPageProps) {
@@ -44,7 +46,7 @@ export function WaitPage(props: WaitPageProps) {
     <SetupShell>
       <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
         <Spinner class="size-14 text-primary" />
-        <StateText line={wait().line} title={wait().title} />
+        <StateText line={props.line ?? wait().line} title={wait().title} />
         <Show when={steps().length}>
           <ol class="mt-2 flex w-[400px] max-w-full flex-col gap-3.5 rounded-xl border border-border px-6 py-5">
             <For each={steps()}>
@@ -91,7 +93,7 @@ export function WaitPage(props: WaitPageProps) {
 
 type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
-const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; action?: string }> = {
+const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; detail?: string; action?: string }> = {
   stopped: { title: "Setup stopped", line: "Your progress is saved.", action: "Try again" },
   "cant-continue": { title: "Setup can’t continue", line: "This server can’t install communities." },
   // Final: a reverted network transaction does not change by retrying.
@@ -101,7 +103,12 @@ const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: strin
     line: "Reconnect, then reload this page.",
     action: "Reload",
   },
-  "session-ended": { title: "Setup session ended", line: "Restart setup on your server." },
+  "session-ended": {
+    title: "Setup session ended",
+    line: "Your community keeps running.",
+    detail: "Type pair then Enter in the private foreground terminal, then reload this page and use the fresh code.",
+    action: "Reload",
+  },
 };
 
 export interface StatusPageProps {
@@ -145,7 +152,7 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconWarningCircle class="size-14 text-destructive-text" />
               <StateText line={status().line} title={status().title} />
-              <Show when={stopped()?.detail}>
+              <Show when={stopped()?.detail ?? status().detail}>
                 {(detail) => (
                   <Type as="p" class="max-w-md text-center text-sm text-muted-foreground" variant="body">
                     {detail()}
