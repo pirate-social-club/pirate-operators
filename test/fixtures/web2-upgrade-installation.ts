@@ -113,6 +113,7 @@ import {
   ownerGrantDigest,
   validateOwnerGrant,
 } from "../../packages/release/owner-grant.ts";
+import type { RecognitionProfile } from "../../packages/recognition/intent.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { Miniflare } from "miniflare";
 import { communityMigrations } from "../../harness/package-migrations.ts";
@@ -1293,6 +1294,8 @@ export async function createDisposableCommunityHost(
     rootPrefix?: string;
     holdUpstreamPort?: boolean;
     t?: TestContext;
+    lowFeeQuote?: boolean;
+    recognitionProfile?: RecognitionProfile;
   } = {},
 ) {
   const rootPrefix = options.rootPrefix ?? "pirate-web2-upgrade-";
@@ -1300,7 +1303,13 @@ export async function createDisposableCommunityHost(
   const root = await mkdtemp(join(baseTmp, rootPrefix));
   await chmod(root, 0o700);
 
-  const hosted = await hostedFixture({ challengeSeconds: 20 }, { chainId: 6343 });
+  const hosted = await hostedFixture(
+    { challengeSeconds: 20 },
+    {
+      chainId: 6343,
+      ...(options.lowFeeQuote ? { lowFeeQuote: true } : {}),
+    },
+  );
   // Align Anvil clock slightly behind real wall clock so verifyWeb2PlanForSigning
   // (observedAt <= Date.now()/1000 && Date.now()/1000 - observedAt <= age) holds.
   hosted.state.clock = Math.floor(Date.now() / 1000) - 5;
@@ -1444,7 +1453,7 @@ process.on("SIGINT", stop);
     signer: recognitionSigner.address.toLowerCase() as Address,
     providerBindingSha256: hashText("upgrade-fixture-provider-binding") as Hex,
   };
-  const recognitionProfile = {
+  const recognitionProfile: RecognitionProfile = options.recognitionProfile ?? {
     ...recognitionPublicProfile,
     sha256: hashJson(recognitionPublicProfile) as Hex,
   };
@@ -1842,6 +1851,8 @@ export async function createDisposableInstallationFixture(
     seedPost?: boolean;
     appendPrivateDance?: boolean;
     fixtureTransport?: NativeGraph["fixtureTransport"];
+    lowFeeQuote?: boolean;
+    recognitionProfile?: RecognitionProfile;
   } = {},
 ) {
   const seedPost = options.seedPost ?? true;
@@ -1877,7 +1888,14 @@ export async function createDisposableInstallationFixture(
     deployment,
     draft,
     chain,
-  } = await createDisposableCommunityHost({ holdUpstreamPort: true, t });
+  } = await createDisposableCommunityHost({
+    holdUpstreamPort: true,
+    t,
+    ...(options.lowFeeQuote ? { lowFeeQuote: true } : {}),
+    ...(options.recognitionProfile
+      ? { recognitionProfile: options.recognitionProfile }
+      : {}),
+  });
   // Registered before the rest of the setup. Were that to fail, whatever it had
   // left open would keep the test process from ever exiting.
   const cleanups: Array<() => Promise<unknown>> = [
@@ -2788,5 +2806,6 @@ export async function createDisposableInstallationFixture(
     ownerGrant,
     grantScope: selBody.scope,
     speechKeyPath,
+    recognitionProfile,
   };
 }

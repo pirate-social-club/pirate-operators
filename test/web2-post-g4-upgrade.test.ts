@@ -80,6 +80,12 @@ import { selectionFor } from "../packages/release/managed-publishing-admission.t
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
 import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import {
+  FIXTURE_RENDERER_TRANSPORT,
+  setupDualActivePostG4Gen1,
+  waitForUpstreamOrSurfaceStartupCode,
+  writeCanonicalPrivate,
+} from "./fixtures/web2-post-g4-activation.ts";
+import {
   GEN2_SOURCE_HEAD,
   createDisposableInstallationFixture,
   createImmutableReleaseTree,
@@ -95,248 +101,43 @@ import {
 } from "./fixtures/web2-renewal-observation.ts";
 import { h } from "./fixtures/web2-directory.ts";
 
-const STUDY_RELEASE_HASH = ("0x" + "5".repeat(64)) as Hex;
-const CONSENT_TEXT =
-  "I consent to private Dance review for this community only.";
-const FIXTURE_RENDERER_ORIGIN = "https://dance-renderer.test";
-const FIXTURE_RENDERER_TRANSPORT = {
-  schema: "pirate.linux-local-fixture-transport/1" as const,
-  peer: "10.255.0.2",
-  routes: [
-    {
-      origin: FIXTURE_RENDERER_ORIGIN,
-      upstream: "http://10.255.0.2:18080/fixture/dance-renderer",
-    },
-  ],
-};
-
-async function writeCanonicalPrivate(path: string, value: unknown) {
-  await writeFile(path, canonical(value) + "\n", { mode: 0o600 });
-}
-
-async function waitForUpstreamOrSurfaceStartupCode(
-  f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
-  stage: string,
-) {
-  try {
-    await waitForUpstreamReady(
-      f.upstreamPort,
-      f.upstreamCa,
-      f.upstreamServerName,
-      f.originHost,
-    );
-  } catch (error) {
-    const rawLog = await readFile(f.containerLogFile, "utf8").catch(() => "");
-    const safeToken =
-      rawLog.match(
-        /\b(?:dance_renderer_upstream_url_fixture_only|community_speech_service_required|community_dance_renderer_service_required|web2_private_practice_activation_changed|web2_launch_upgrade_binding_changed|web2_upgrade_initialize_receipt_mismatch|disposable_container_bootstrap_failed:[0-9]{3}|duplicate_application_binding:[A-Z0-9_]+|duplicate_actor_service:[a-z0-9-]+|ERR_ASSERTION)\b/,
-      )?.[0] ?? "no_allowlisted_startup_code";
-    throw new Error(
-      `upstream_not_ready:${stage}:startup=${safeToken}:${error instanceof Error ? error.message : "unknown"}`,
-    );
-  }
-}
-
 test("post-G4 state-preserving upgrade preserves populated state and both activations across gen-1 and gen-2 ordinary restarts", async (t) => {
   const f = await createDisposableInstallationFixture(t, {
     fixtureTransport: FIXTURE_RENDERER_TRANSPORT,
   });
 
-  // Advance the local community on-chain to configurationRevision 2 with
-  // synthetic activation contract addresses (matching post-G4 rev-2 shape
-  // without requiring compiled Solidity artifacts in out/).
-  const controller = f.hosted.accounts.controller;
-  const operatorKey = ("0x" + "4".padStart(64, "0")) as Hex;
-  const operatorAccount = privateKeyToAccount(operatorKey);
-  const signerKey = ("0x" + "5".padStart(64, "0")) as Hex;
-  const learningRecords = ("0x" + "11".repeat(20)) as Address;
-  const danceVerdicts = ("0x" + "22".repeat(20)) as Address;
-  const capturePolicy = ("0x" + "33".repeat(20)) as Address;
-  await f.hosted.rpc("anvil_setCode", [learningRecords, "0x6001"]);
-  const danceDomain = {
-    chainId: 6343n,
-    verifier: danceVerdicts,
-    communityId: f.input.config.communityId,
-  };
-  const dancePin = {
-    directory: f.hosted.directory,
-    directoryRuntimeHash: hashText("directory"),
+  // Configure gen-1 to dual-active rev-2 state with both activations, sidecar,
+  // companion applied receipts, and an ordinary gen-1 container restart.
+  const {
+    rev2Config,
+    activationTx,
     learningRecords,
-    learningRecordsRuntimeHash: hashText("lr-runtime"),
-    posts: f.hosted.posts.address,
-    postsRuntimeHash: hashText("posts"),
-    executionRule: keccak256(stringToHex("directory-current-publisher/1")),
-    deploymentBlock: 10n,
-    runtimeCodeHash: hashText("dv-runtime"),
-  };
-  const danceSource = {
-    schema: "pirate.dance-canonical-source/2" as const,
-    domain: {
-      chainId: "6343",
-      verifier: danceVerdicts,
-      communityId: f.input.config.communityId,
-    },
-    pin: {
-      ...dancePin,
-      deploymentBlock: "10",
-    },
-    sourceHash: danceSourceHash(danceDomain, dancePin),
-    capturePolicy,
-    capturePolicyRuntimeHash: hashText("cp-runtime"),
-  };
-  const rev2Config = validateWeb2Configuration(
-    { ...f.input.config, configurationRevision: 2, learningRecords },
-    parseWeb2ProfileDocument(f.deployment.directoryProfile),
-  ) as CommunityConfig;
-  const rev2Bytes = new TextEncoder().encode(canonical(rev2Config));
-  const rev2Pin = await preparePin(rev2Bytes, "application/json");
-  f.hosted.pins.set(rev2Pin.uri, rev2Bytes);
+    danceVerdicts,
+    template,
+    gen2Bootstrap,
+    priorPolicyBody,
+    priorPolicy,
+    successorPolicyBody,
+    successorPolicy,
+    gen2Approval,
+    containerKey,
+    wizardDir,
+    sidecarPath,
+    confirmedSidecar,
+    restartElapsedMs,
+    ppBody,
+    ppDigest,
+    ppActivationFile,
+    rawPubActivation,
+    pubDigest,
+    pubAppliedPath,
+    ppAppliedPath,
+    gen1PubApplied,
+    gen1PpApplied,
+    t2,
+    countsBeforeUpgrade,
+  } = await setupDualActivePostG4Gen1(f);
 
-  const controllerClient = createWalletClient({
-    account: controller,
-    chain: { ...foundry, id: 6343 },
-    transport: http(f.hosted.proxyUrl, { retryCount: 0 }),
-  });
-  const activationTx = await controllerClient.writeContract({
-    address: f.hosted.directory,
-    abi: directoryV3Abi,
-    functionName: "configureHostedCommunity",
-    args: [
-      f.input.config.communityId,
-      1n,
-      {
-        controller: rev2Config.controller,
-        publisher: rev2Config.publisher,
-        operatorPayments: rev2Config.operatorPayments,
-        learningRecords,
-        sha256Digest: hashJson(rev2Config) as Hex,
-        uri: rev2Pin.uri,
-      },
-      hashText(f.origin) as Hex,
-    ],
-  });
-  await f.hosted.mine();
-  assert.equal(
-    (await f.hosted.client.getTransactionReceipt({ hash: activationTx }))
-      .status,
-    "success",
-  );
-
-  // Build privatePracticeTemplate (learning + dance with remote renderer URL
-  // so no local ffmpeg daemon is required) and pin it on both policies.
-  const operatorStateRoot = join(f.dirs.state, "operator");
-  const rendererStateRoot = join(f.dirs.state, "dance-renderer");
-  const wizardDir = join(f.root, "wizard");
-  for (const dir of [operatorStateRoot, rendererStateRoot, wizardDir]) {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-  }
-  const karaokeSignerKeyFile = join(f.dirs.secrets, "karaoke-signer.key");
-  const karaokeOperatorKeyFile = join(f.dirs.secrets, "karaoke-operator.key");
-  const dancePublisherKeyFile = join(f.dirs.secrets, "dance-publisher.key");
-  await writeFile(karaokeSignerKeyFile, signerKey, { mode: 0o600 });
-  await writeFile(karaokeOperatorKeyFile, operatorKey, { mode: 0o600 });
-  await writeFile(dancePublisherKeyFile, signerKey, { mode: 0o600 });
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  const template: Web2PrivatePracticePolicySelection = {
-    schema: "pirate.web2-private-practice-policy/1",
-    learning: {
-      study: true,
-      karaoke: true,
-      contract: learningRecords,
-      releaseHash: STUDY_RELEASE_HASH,
-      speechAdmission: {
-        keyGeneration: "gen-1",
-        dailyUnits: 50,
-        websiteStudyReservedUnits: 10,
-        telegramTrialUnits: 0,
-      },
-      speechBudget: { service: "operator", className: "SpeechBudget" },
-      karaokeOperator: {
-        service: "operator",
-        stateRoot: operatorStateRoot,
-        address: operatorAccount.address,
-        issuerAddress: f.input.config.publisher,
-        communityAddress: f.ownerWallet,
-        paymentChainId: 6343,
-        signatureChainId: 6343,
-        paymentToken: "0x0000000000000000000000000000000000000001",
-        rpcUrl: f.hosted.proxyUrl,
-        signerKeyFile: karaokeSignerKeyFile,
-        operatorKeyFile: karaokeOperatorKeyFile,
-        quoteValidFrom: nowSec - 600,
-        quoteValidUntil: nowSec + 86_400,
-      },
-    },
-    dance: {
-      policy: {
-        version: "pirate.dance-private-policy/2",
-        configurationRevision: 2,
-        rulesEpoch: 0,
-        mediaEpoch: 0,
-        captureTtlMs: 600_000,
-        consent: {
-          version: "private-review-v2",
-          termsHash: hashText(CONSENT_TEXT),
-          publicityPolicyHash: hashText("post-g4-fixture-publicity"),
-          text: CONSENT_TEXT,
-          admission: "admitted",
-        },
-        rulesDocument: "private-rules-v2",
-        rubricText: "Stay on rhythm for the 7-second interval.",
-        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
-      },
-      source: danceSource,
-      rendererService: "dance-renderer",
-      rendererStateRoot,
-      rendererUpstreamUrl: FIXTURE_RENDERER_ORIGIN,
-      publisherKeyFile: dancePublisherKeyFile,
-    },
-  };
-
-  const gen2ActorModules: Record<string, string> = {
-    "operator.mjs": "// fixture operator gen2\n",
-    "dance-renderer.mjs": "// fixture dance-renderer gen2\n",
-  };
-  const gen2BootstrapFiles = { ...f.gen2Bootstrap.body.files };
-  await chmod(f.dirs.gen2Release, 0o700);
-  try {
-    for (const [rel, content] of Object.entries(gen2ActorModules)) {
-      const abs = join(f.dirs.gen2Release, rel);
-      await writeFile(abs, content, { mode: 0o444 });
-      gen2BootstrapFiles[rel] = hash(content);
-    }
-  } finally {
-    await chmod(f.dirs.gen2Release, 0o555);
-  }
-  const gen2BootstrapBody = {
-    ...structuredClone(f.gen2Bootstrap.body),
-    files: gen2BootstrapFiles,
-    artifactDigest: "0x" + canonicalDigest(gen2BootstrapFiles),
-  };
-  const gen2Bootstrap = signRecord(gen2BootstrapBody, f.trust, f.signingKey);
-
-  const priorPolicyBody: Web2RuntimeBindingPolicy = {
-    ...structuredClone(f.priorPolicy.body),
-    preassignedCommunityKey: f.input.profile.communityKey,
-    privatePracticeTemplate: structuredClone(template),
-  };
-  const successorPolicyBody: Web2RuntimeBindingPolicy = {
-    ...structuredClone(f.successorPolicy.body),
-    bootstrapArtifactDigest: gen2BootstrapBody.artifactDigest,
-    preassignedCommunityKey: f.input.profile.communityKey,
-    privatePracticeTemplate: structuredClone(template),
-  };
-  const priorPolicy = signRecord(priorPolicyBody, f.trust, f.signingKey);
-  const successorPolicy = signRecord(successorPolicyBody, f.trust, f.signingKey);
-  const gen2Approval = await f.signControllerApproval(
-    2,
-    gen2BootstrapBody.artifactDigest as Hex,
-    gen2BootstrapBody.sourceDigest as Hex,
-    f.gen2TargetDigest,
-  );
-
-  const containerKey = f.priorPolicy.body.target.containers[0]!.key;
   // Confirm deriveWeb2SuccessorInputs refuses simultaneous template + static privatePractice.
   assert.throws(
     () =>
@@ -366,132 +167,6 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
       }),
     /web2_private_practice_template_conflict/,
   );
-
-  // Write signed private-practice activation, sidecar, and BOTH applied
-  // receipts for gen-1 (publishing first at T1, practice second at T2 > T1).
-  const { sidecar } = await web2ActivationProposal(
-    f.gen1OriginalPlanBody.draft,
-    {
-      directoryAddress: f.gen1OriginalPlanBody.draft.configuration.directory,
-      communityId: f.input.config.communityId,
-      learningRecords,
-      danceVerdicts,
-    },
-    nowSec - 60,
-  );
-  assert.equal(sidecar.configurationSha256, rev2Pin.sha256);
-  assert.equal(sidecar.configurationUri, rev2Pin.uri);
-
-  const restartElapsedMs = 345;
-  const sidecarPath = join(wizardDir, "web2-activation-sidecar.json");
-  const confirmedSidecar = {
-    ...sidecar,
-    transactionHash: activationTx,
-    confirmedOnChain: true,
-    live: true,
-    restartElapsedMs,
-  };
-  await writeCanonicalPrivate(sidecarPath, confirmedSidecar);
-
-  const ppBody = web2PrivatePracticeActivationBodyFor({
-    plan: f.gen1OriginalPlanBody,
-    configurationRevision: 2,
-    configurationUri: confirmedSidecar.configurationUri,
-    configurationSha256: confirmedSidecar.configurationSha256,
-    activationTransactionHash: activationTx,
-    danceOwnerContextExpiresAtSeconds: confirmedSidecar.expiresAtSeconds,
-    privatePractice: template,
-  });
-  const ppDigest = canonicalDigest(ppBody);
-  const ppActivationFile = join(
-    dirname(f.activationFile),
-    "web2-private-practice-activation.json",
-  );
-  await writeCanonicalPrivate(
-    ppActivationFile,
-    signRecord(ppBody, f.trust, f.signingKey),
-  );
-
-  const rawPubActivation = JSON.parse(
-    await readFile(f.activationFile, "utf8"),
-  ) as SignedRecord<{ schema: string }>;
-  const pubDigest = canonicalDigest(rawPubActivation.body);
-
-  const gen1StateInitial = await f.docker.readState();
-  const t1 = gen1StateInitial.containers[0]!.State.StartedAt;
-
-  const pubAppliedPath = join(
-    f.dirs.plan,
-    "web2-publishing-activation-applied.json",
-  );
-  const ppAppliedPath = join(
-    f.dirs.plan,
-    "web2-private-practice-activation-applied.json",
-  );
-  const planDigest = canonicalDigest(f.gen1OriginalPlanBody);
-  const gen1PubApplied = {
-    schema: "pirate.web2-publishing-activation-applied/1",
-    planId: f.gen1OriginalPlanBody.planId,
-    planDigest,
-    activationDigest: pubDigest,
-    containers: [{ key: containerKey, id: f.gen1ContainerId, startedAt: t1 }],
-  };
-  await writeCanonicalPrivate(pubAppliedPath, gen1PubApplied);
-
-  // Restart gen-1 to apply private-practice activation (real StartedAt t2 > t1).
-  await execFileAsync(f.docker.docker, [
-    "container",
-    "stop",
-    "--time",
-    "30",
-    f.gen1ContainerId,
-  ]);
-  await execFileAsync(f.docker.docker, [
-    "container",
-    "start",
-    f.gen1ContainerId,
-  ]);
-  await waitForUpstreamOrSurfaceStartupCode(f, "gen1-practice-restart");
-  const t2 = (await f.docker.readState()).containers[0]!.State.StartedAt;
-  assert(Date.parse(t2) > Date.parse(t1));
-
-  const gen1PpApplied = {
-    schema: "pirate.web2-private-practice-activation-applied/1",
-    planId: f.gen1OriginalPlanBody.planId,
-    planDigest,
-    activationDigest: ppDigest,
-    configurationRevision: 2,
-    activationTransactionHash: activationTx,
-    learningRecords: ppBody.learningRecords,
-    danceVerdicts: ppBody.danceVerdicts,
-    danceOwnerContextExpiresAtSeconds: ppBody.danceOwnerContextExpiresAtSeconds,
-    restartElapsedMs,
-    publishingActivationDigest: pubDigest,
-    containers: [{ key: containerKey, id: f.gen1ContainerId, startedAt: t2 }],
-  };
-  await writeCanonicalPrivate(ppAppliedPath, gen1PpApplied);
-
-  // Perform a REAL ordinary container restart on gen-1 so State.StartedAt
-  // advances past BOTH applied receipts (exact post-G4 e9f390b6 state!).
-  await execFileAsync(f.docker.docker, [
-    "container",
-    "stop",
-    "--time",
-    "30",
-    f.gen1ContainerId,
-  ]);
-  await execFileAsync(f.docker.docker, [
-    "container",
-    "start",
-    f.gen1ContainerId,
-  ]);
-  await waitForUpstreamOrSurfaceStartupCode(f, "gen1-post-g4-restart");
-  const dockerPostGen1Restart = await f.docker.readState();
-  const gen1PostRestartStartedAt =
-    dockerPostGen1Restart.containers[0]!.State.StartedAt;
-  assert.equal(dockerPostGen1Restart.containers[0]!.Id, f.gen1ContainerId);
-  assert(Date.parse(gen1PostRestartStartedAt) > Date.parse(t2));
-  const countsBeforeUpgrade = structuredClone(dockerPostGen1Restart.counts);
 
   // Capture exact pre-upgrade immutable files for byte-for-byte evidence.
   const originalBefore = await readFile(
@@ -563,6 +238,70 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   };
 
   // --- Pre-stop negative controls (zero container mutations!) ---
+  // 0. #216 regressions: active private-practice activation configurationSha256
+  // and configurationRevision mismatches against fresh on-chain rev-2 evidence
+  // must fail pre-stop with 409 web2_upgrade_private_practice_activation_changed.
+  try {
+    const wrongDigestBody = {
+      ...structuredClone(ppBody),
+      configurationSha256: hashText("post-g4-wrong-config-sha256") as Hex,
+    };
+    await writeCanonicalPrivate(
+      ppActivationFile,
+      signRecord(wrongDigestBody, f.trust, f.signingKey),
+    );
+    await assert.rejects(() => runUpgrade(), {
+      code: "web2_upgrade_private_practice_activation_changed",
+      status: 409,
+    });
+
+    const learningOnlyTemplate: Web2PrivatePracticePolicySelection = {
+      schema: "pirate.web2-private-practice-policy/1",
+      learning: structuredClone(template.learning),
+    };
+    const learningOnlyPriorPolicy = signRecord(
+      {
+        ...structuredClone(priorPolicyBody),
+        privatePracticeTemplate: structuredClone(learningOnlyTemplate),
+      },
+      f.trust,
+      f.signingKey,
+    );
+    const learningOnlySuccessorPolicy = signRecord(
+      {
+        ...structuredClone(successorPolicyBody),
+        privatePracticeTemplate: structuredClone(learningOnlyTemplate),
+      },
+      f.trust,
+      f.signingKey,
+    );
+    const wrongRevisionBody = web2PrivatePracticeActivationBodyFor({
+      plan: f.gen1OriginalPlanBody,
+      configurationRevision: 3,
+      configurationUri: confirmedSidecar.configurationUri,
+      configurationSha256: confirmedSidecar.configurationSha256,
+      activationTransactionHash: activationTx,
+      privatePractice: learningOnlyTemplate,
+    });
+    await writeCanonicalPrivate(
+      ppActivationFile,
+      signRecord(wrongRevisionBody, f.trust, f.signingKey),
+    );
+    await assert.rejects(
+      () =>
+        runUpgrade({
+          priorPolicy: learningOnlyPriorPolicy,
+          successorPolicy: learningOnlySuccessorPolicy,
+        }),
+      {
+        code: "web2_upgrade_private_practice_activation_changed",
+        status: 409,
+      },
+    );
+  } finally {
+    await writeFile(ppActivationFile, ppActivationBefore, { mode: 0o600 });
+  }
+
   // 1. Tampered applied receipt digest.
   await writeCanonicalPrivate(pubAppliedPath, {
     ...gen1PubApplied,

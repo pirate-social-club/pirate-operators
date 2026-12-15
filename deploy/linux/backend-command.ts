@@ -116,15 +116,24 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
     try{owned = await processIdentity(child.pid!);}catch(error){observationError=error;}
     if(owned)assert(owned.pidNamespace === input.lease.holder.pidNamespace && owned.hostGroup === child.pid && owned.hostSession === child.pid);
     else{
-      // A completed metadata/artifact child may finish before /proc observation.
-      // Accept only actual child terminal state, never a live child, an unresolved
-      // namespace read, or a current-authority mutator.
+      // A fast-exiting child may finish before /proc observation completes.
+      // Accept only actual terminal child state on ENOENT/ESRCH absence without
+      // key handoff, never a live child, permission error, or changed lifetime.
       await new Promise<void>(resolve=>setImmediate(resolve));
-      const gone=observationError===undefined || ["ENOENT","ESRCH"].includes((observationError as NodeJS.ErrnoException).code??"") ||
-        observationError instanceof assert.AssertionError && observationError.message==="backend_process_lifetime_changed_during_observation";
-      const completed=input.completedMetadataChild || input.completedArtifactChild;
-      if(completed && gone && child.exitCode===null && child.signalCode===null) await exit;
-      assert(completed && (child.exitCode!==null || child.signalCode!==null),
+      const code = typeof observationError === "object" && observationError !== null
+        ? (observationError as NodeJS.ErrnoException).code ?? ""
+        : "";
+      const gone = observationError === undefined || code === "ENOENT" || code === "ESRCH";
+      if (!input.keyMaterial && gone && child.exitCode === null && child.signalCode === null) {
+        const waitMs = Math.min(250, input.seconds * 1000);
+        let exitWait: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exit.catch(() => {}),
+          new Promise<void>((resolve) => { exitWait = setTimeout(resolve, waitMs); }),
+        ]);
+        if (exitWait) clearTimeout(exitWait);
+      }
+      assert(!input.keyMaterial && gone && (child.exitCode !== null || child.signalCode !== null),
         "backend_live_child_identity_unproved");
     }
     await input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,
