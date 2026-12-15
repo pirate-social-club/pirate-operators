@@ -116,6 +116,10 @@ import {
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { Miniflare } from "miniflare";
 import { communityMigrations } from "../../harness/package-migrations.ts";
+import {
+  allocateDistinctLoopbackPorts,
+  holdDistinctLoopbackPorts,
+} from "./distinct-loopback-ports.ts";
 import { hostedFixture } from "./hosted-community-enrollment.ts";
 
 export const execFileAsync = promisify(execFile);
@@ -139,17 +143,15 @@ export const OVERLAY_PATHS = [
   "packages/community/native-business.sql",
 ];
 
+export async function reserveDistinctLoopbackPorts(
+  count: number,
+  exclude: Iterable<number> = [],
+): Promise<number[]> {
+  return allocateDistinctLoopbackPorts(count, exclude);
+}
+
 export async function reserveLoopbackPort(): Promise<number> {
-  const srv = createNetServer();
-  await new Promise<void>((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => resolve());
-  });
-  const address = srv.address();
-  assert(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((resolve) => srv.close(() => resolve()));
-  return port;
+  return (await reserveDistinctLoopbackPorts(1))[0]!;
 }
 
 export async function generateSelfSignedTls(
@@ -934,16 +936,25 @@ export async function httpsCall(input: {
   });
 }
 
+async function extractLogErrorId(logFile?: string): Promise<string | undefined> {
+  if (!logFile) return undefined;
+  const text = await readFile(logFile, "utf8").catch(() => "");
+  if (!text.trim()) return undefined;
+  return extractNonSecretErrorId(text);
+}
+
 export async function waitForUpstreamReady(
   port: number,
   ca: Buffer,
   serverName: string,
   host: string,
   timeoutMs = 20_000,
+  options: { checkAlive?: () => Promise<void>; logFile?: string } = {},
 ) {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
   while (Date.now() < deadline) {
+    if (options.checkAlive) await options.checkAlive();
     try {
       const res = await httpsCall({
         port,
@@ -959,9 +970,13 @@ export async function waitForUpstreamReady(
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("upstream_never_ready");
+  const errorId = await extractLogErrorId(options.logFile);
+  const suffix = errorId ? ` (after ${timeoutMs}ms; logErrorId=${errorId})` : "";
+  if (lastError instanceof Error) {
+    if (suffix) lastError.message = `${lastError.message}${suffix}`;
+    throw lastError;
+  }
+  throw new Error(`upstream_never_ready${suffix}`);
 }
 
 export function extractCookieHeader(
@@ -1029,6 +1044,7 @@ export const SUPPORTED_NODE_ERRNOS: ReadonlySet<string> = new Set([
   "EPERM",
   "ESRCH",
   "EEXIST",
+  "EADDRINUSE",
   "ETIMEDOUT",
   "ECONNREFUSED",
   "ECONNRESET",
@@ -1273,7 +1289,11 @@ export async function assertCliRefusal(input: {
 /** A private host with a registered community on a local chain, its TLS ingress
  * stand-in and the key files an installation needs, before any release runs. */
 export async function createDisposableCommunityHost(
-  options: { rootPrefix?: string } = {},
+  options: {
+    rootPrefix?: string;
+    holdUpstreamPort?: boolean;
+    t?: TestContext;
+  } = {},
 ) {
   const rootPrefix = options.rootPrefix ?? "pirate-web2-upgrade-";
   const baseTmp = await releaseSafeTempRoot();
@@ -1296,7 +1316,27 @@ export async function createDisposableCommunityHost(
   const durableScope = hash("durable-scope:" + installationId);
   const origin = "https://upgrade-disposable.example";
   const originHost = new URL(origin).host;
-  const upstreamPort = await reserveLoopbackPort();
+  const heldUpstream = options.holdUpstreamPort
+    ? await holdDistinctLoopbackPorts(1)
+    : undefined;
+  const releaseUpstreamPort = heldUpstream
+    ? heldUpstream.release
+    : async () => {};
+  if (heldUpstream) {
+    assert(options.t, "hold_upstream_port_requires_test_context");
+    options.t.after(() => releaseUpstreamPort().catch(() => {}));
+  }
+  let upstreamPort: number;
+  let ingressHttpPort: number;
+  let ingressHttpsPort: number;
+  if (heldUpstream) {
+    upstreamPort = heldUpstream.ports[0]!;
+    [ingressHttpPort, ingressHttpsPort] =
+      await reserveDistinctLoopbackPorts(2, [upstreamPort]);
+  } else {
+    [upstreamPort, ingressHttpPort, ingressHttpsPort] =
+      await reserveDistinctLoopbackPorts(3);
+  }
   const upstreamServerName = "pirate-app.internal";
 
   const dirs = {
@@ -1329,8 +1369,6 @@ export async function createDisposableCommunityHost(
 
   const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
   const upstreamCa = await readFile(tls.certificateFile);
-  const ingressHttpPort = await reserveLoopbackPort();
-  const ingressHttpsPort = await reserveLoopbackPort();
   const ingressCertDir = join(dirs.secrets, "ingress-tls");
   await mkdir(ingressCertDir, { recursive: true, mode: 0o700 });
   const ingressTls = await generateSelfSignedTls(ingressCertDir, originHost);
@@ -1521,6 +1559,7 @@ process.on("SIGINT", stop);
     origin,
     originHost,
     upstreamPort,
+    releaseUpstreamPort,
     upstreamServerName,
     dirs,
     tls,
@@ -1813,6 +1852,7 @@ export async function createDisposableInstallationFixture(
     origin,
     originHost,
     upstreamPort,
+    releaseUpstreamPort,
     upstreamServerName,
     dirs,
     tls,
@@ -1833,10 +1873,12 @@ export async function createDisposableInstallationFixture(
     deployment,
     draft,
     chain,
-  } = await createDisposableCommunityHost();
+  } = await createDisposableCommunityHost({ holdUpstreamPort: true, t });
   // Registered before the rest of the setup. Were that to fail, whatever it had
   // left open would keep the test process from ever exiting.
-  const cleanups: Array<() => Promise<unknown>> = [];
+  const cleanups: Array<() => Promise<unknown>> = [
+    () => releaseUpstreamPort().catch(() => {}),
+  ];
   t.after(async () => {
     for (const cleanup of cleanups) await cleanup();
     await hosted.close();
@@ -2312,6 +2354,28 @@ export async function createDisposableInstallationFixture(
     durableScope,
   };
 
+  const assertContainerAlive = async (containerId: string) => {
+    const st = await docker.readState();
+    const row = st.containers.find((c) => c.Id === containerId);
+    if (!row || !row.State.Running || row.State.Pid <= 0) {
+      const errorId = await extractLogErrorId(containerLogFile);
+      throw new Error(
+        `disposable_container_not_running:${row?.State.Status ?? "missing"}:exit=${row?.State.ExitCode ?? "unknown"}${errorId ? `:logErrorId=${errorId}` : ""}`,
+      );
+    }
+    try {
+      process.kill(row.State.Pid, 0);
+    } catch {
+      const errorId = await extractLogErrorId(containerLogFile);
+      throw new Error(
+        `disposable_container_exited_before_ready${errorId ? `:logErrorId=${errorId}` : ""}`,
+      );
+    }
+  };
+
+  // Release the held upstream port reservation immediately before gen-1 starts so
+  // no sibling process can claim it during setup, and the container binds it early.
+  await releaseUpstreamPort();
   // Start the REAL gen-1 container OS process via fake-docker-upgrade!
   // On boot it initializes persisted D1 via maintenance.bootstrap.mjs and opens TLS HTTPS.
   await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);
@@ -2320,6 +2384,11 @@ export async function createDisposableInstallationFixture(
     upstreamCa,
     upstreamServerName,
     originHost,
+    60_000,
+    {
+      checkAlive: () => assertContainerAlive(gen1ContainerId),
+      logFile: containerLogFile,
+    },
   );
 
   // 1) Authenticate over REAL HTTPS against gen-1 to create an account + session cookie + owner profile!
@@ -2429,7 +2498,8 @@ export async function createDisposableInstallationFixture(
       song,
     );
 
-    // Stop gen-1 cleanly, persist the published song obligations & R2 audio, and restart gen-1.
+    // Stop gen-1 cleanly, re-hold upstreamPort while seeding D1 & R2 so no sibling
+    // process can claim it during seedMf, then release right before restarting gen-1.
     await execFileAsync(docker.docker, [
       "container",
       "stop",
@@ -2437,29 +2507,43 @@ export async function createDisposableInstallationFixture(
       "30",
       gen1ContainerId,
     ]);
-    const seedMf = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('seed'); } }",
-      compatibilityDate: "2026-08-06",
-      d1Databases: { DB: `database-${durableScope}` },
-      r2Buckets: { MEDIA: `objects-${durableScope}` },
-      d1Persist: dirs.database,
-      r2Persist: dirs.objects,
+    const seedHold = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      seedHold.once("error", reject);
+      seedHold.listen(upstreamPort, "127.0.0.1", () => {
+        seedHold.removeListener("error", reject);
+        resolve();
+      });
     });
     try {
-      const db = await seedMf.getD1Database("DB");
-      const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
-      await seedDisposableSong({
-        db,
-        media,
-        song,
-        accountId: gen1Profile.accountId,
-        ownerWallet,
-        transactionHash: publishTxHash,
-        now: hosted.state.clock,
+      const seedMf = new Miniflare({
+        modules: true,
+        script: "export default { fetch() { return new Response('seed'); } }",
+        compatibilityDate: "2026-08-06",
+        d1Databases: { DB: `database-${durableScope}` },
+        r2Buckets: { MEDIA: `objects-${durableScope}` },
+        d1Persist: dirs.database,
+        r2Persist: dirs.objects,
       });
+      try {
+        const db = await seedMf.getD1Database("DB");
+        const media = (await seedMf.getR2Bucket("MEDIA")) as unknown as R2Bucket;
+        await seedDisposableSong({
+          db,
+          media,
+          song,
+          accountId: gen1Profile.accountId,
+          ownerWallet,
+          transactionHash: publishTxHash,
+          now: hosted.state.clock,
+        });
+      } finally {
+        await seedMf.dispose();
+      }
     } finally {
-      await seedMf.dispose();
+      if (seedHold.listening) {
+        await new Promise<void>((resolve) => seedHold.close(() => resolve()));
+      }
     }
 
     // Restart gen-1 and reset Docker counters to 0 so test assertions measure upgrade mutations cleanly!
@@ -2469,6 +2553,11 @@ export async function createDisposableInstallationFixture(
       upstreamCa,
       upstreamServerName,
       originHost,
+      60_000,
+      {
+        checkAlive: () => assertContainerAlive(gen1ContainerId),
+        logFile: containerLogFile,
+      },
     );
   }
   const resetState = await docker.readState();
@@ -2681,6 +2770,7 @@ export async function createDisposableInstallationFixture(
     gen1Profile,
     activationFile,
     containerLogFile,
+    assertContainerAlive,
     input,
     ownerGrant,
     grantScope: selBody.scope,
