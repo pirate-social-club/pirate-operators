@@ -830,6 +830,28 @@ export async function createProductionWeb2BootstrapInputs(
             },
           }
         : {}),
+      ...(!named
+        ? {
+            communityEnsMirror: {
+              ...(cfg.ensMirrorAdmissionFile
+                ? { admissionFile: cfg.ensMirrorAdmissionFile }
+                : {}),
+              canonicalIngress: cfg.canonicalIngress,
+              ...(proofSeam.ensMirrorProvider
+                ? { provider: proofSeam.ensMirrorProvider }
+                : {}),
+              ...(proofSeam.ensTransport
+                ? { fetcher: proofSeam.ensTransport }
+                : {}),
+              ...(proofSeam.ensClientBootstrapTransport
+                ? {
+                    clientBootstrapTransport:
+                      proofSeam.ensClientBootstrapTransport,
+                  }
+                : {}),
+            },
+          }
+        : {}),
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -878,7 +900,8 @@ export async function createProductionWeb2BootstrapInputs(
             }))
           : undefined;
         const ensMirror = !named
-          ? await openProductionWeb2EnsMirror({
+          ? (input.ensMirror ??
+            await openProductionWeb2EnsMirror({
               wizardDirectory: input.directory,
               ...(cfg.ensMirrorAdmissionFile
                 ? { admissionFile: cfg.ensMirrorAdmissionFile }
@@ -901,7 +924,7 @@ export async function createProductionWeb2BootstrapInputs(
                       proofSeam.ensClientBootstrapTransport,
                   }
                 : {}),
-            })
+            }))
           : undefined;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,

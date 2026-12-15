@@ -75,6 +75,36 @@ export function ensPublishAlert(
   return undefined;
 }
 
+export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
+  if (!view.published) return undefined;
+  const code = view.renewal?.lastErrorCode ?? null;
+  if (view.publishedStale) {
+    if (code === "ens_mirror_ipns_key_custody_conflict") {
+      return "IPNS refresh is overdue. Check which Filebase key is active.";
+    }
+    if (code === "ens_mirror_ipns_key_missing") {
+      return "IPNS refresh is overdue. The Filebase key is missing.";
+    }
+    if (code === "ens_mirror_storage_auth_failed") {
+      return "IPNS refresh is overdue. Filebase declined the saved storage key.";
+    }
+    return "IPNS refresh is overdue. Check Filebase storage.";
+  }
+  if (code === "ens_mirror_ipns_key_custody_conflict") {
+    return "Filebase key mismatch. Retrying IPNS refresh.";
+  }
+  if (code === "ens_mirror_ipns_key_missing") {
+    return "Filebase key missing. Retrying IPNS refresh.";
+  }
+  if (code === "ens_mirror_storage_auth_failed") {
+    return "Filebase declined the storage key. Retrying IPNS refresh.";
+  }
+  if (code === "ens_mirror_publish_unavailable") {
+    return "Retrying IPNS refresh.";
+  }
+  return undefined;
+}
+
 export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
   return Boolean(
     view.ens &&
@@ -111,7 +141,7 @@ export function ensRowSummary(view: Web2EnsMirrorView): {
   const statusLabel = connected
     ? "Connected"
     : view.published && view.publishedStale
-      ? "Republish needed"
+      ? "Refresh overdue"
       : view.check?.outcome === "unavailable"
         ? "Check failed"
         : view.check?.outcome === "elsewhere"

@@ -10,6 +10,7 @@ import {
   ensContentValue,
   ensMirrorIsConnected,
   ensRecordStatus,
+  ensRenewalAlert,
   ensRowSummary,
   normalizeEnsMirrorName,
 } from "./ens-mirror-model.ts";
@@ -29,6 +30,7 @@ export {
   ensMirrorIsConnected,
   ensPublishAlert,
   ensRecordStatus,
+  ensRenewalAlert,
   ensRowSummary,
   normalizeEnsMirrorName,
 } from "./ens-mirror-model.ts";
@@ -105,6 +107,7 @@ export function EnsMirrorPage(props: EnsMirrorPageProps) {
   const recordStatus = () => ensRecordStatus(checkOutcome());
   const checkNotice = () =>
     ensSaved() ? ensCheckAlert(ensSaved()!, checkOutcome()) : undefined;
+  const renewalNotice = () => ensRenewalAlert(props.view);
 
   createEffect(
     () => props.view.ens ?? "",
@@ -254,17 +257,12 @@ export function EnsMirrorPage(props: EnsMirrorPageProps) {
               </SetupAlert>
             </Show>
 
-            <Show when={props.view.publishedStale}>
-              <SetupAlert>
-                The last IPNS publish is over 48 hours old. Republish the listener
-                archive to refresh IPNS availability.
-              </SetupAlert>
+            <Show when={renewalNotice()}>
+              {(message) => <SetupAlert>{message()}</SetupAlert>}
             </Show>
 
             <p class="text-xs text-muted-foreground">
-              Filebase IPNS records expire after 48 hours and do not refresh
-              automatically. Republish here when needed to keep the mirror
-              reachable.
+              This host keeps IPNS up to date.
             </p>
 
             <Show when={!props.view.storageReady}>

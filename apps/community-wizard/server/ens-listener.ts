@@ -26,6 +26,15 @@ export interface PublishEnsListenerInput {
   keyLabel: string;
   expectedIpns?: string;
   allowCreate: boolean;
+  allowLostPublishRecovery?: boolean;
+  fetcher?: typeof fetch;
+}
+
+export interface RepublishEnsListenerInput {
+  token: string;
+  rootCid: string;
+  keyLabel: string;
+  expectedIpns: string;
   fetcher?: typeof fetch;
 }
 
@@ -33,6 +42,8 @@ export interface PublishEnsListenerResult {
   ipns: string;
   rootCid: string;
 }
+
+export const FILEBASE_IPNS_VALIDITY = "48h";
 
 export interface CheckEnsContentInput {
   ens: string;
@@ -421,6 +432,55 @@ async function ensureCarPinned(
   }
 }
 
+function isExplicitIpnsUnresolvedResponse(res: FilebaseRpcResponse): boolean {
+  if (res.status !== 404 && res.status !== 500) {
+    return false;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
+  } catch {
+    return false;
+  }
+  if (parsed.Type !== undefined && parsed.Type !== "error") {
+    return false;
+  }
+  if (typeof parsed.Message !== "string") {
+    return false;
+  }
+  const message = parsed.Message.trim().toLowerCase();
+  return (
+    message === "could not resolve name" ||
+    message.startsWith("could not resolve name:") ||
+    message === "ipns record expired" ||
+    message === "ipns record not found" ||
+    message === "record expired"
+  );
+}
+
+async function resolveCurrentIpnsTargetForRepublish(
+  token: string,
+  ipns: string,
+  fetcher: typeof fetch,
+): Promise<string | null> {
+  const res = await filebaseRpc(
+    token,
+    `name/resolve?arg=${encodeURIComponent(`/ipns/${ipns}`)}&nocache=true`,
+    fetcher,
+  );
+  if (res.ok) {
+    const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+    if (typeof parsed.Path !== "string" || parsed.Path.length === 0) {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    return parsed.Path;
+  }
+  if (isExplicitIpnsUnresolvedResponse(res)) {
+    return null;
+  }
+  throw new Error("ens_filebase_unavailable");
+}
+
 async function resolveIpnsPath(
   token: string,
   ipns: string,
@@ -463,13 +523,16 @@ async function publishAndVerifyIpns(
   ipns: string,
   rootCid: string,
   fetcher: typeof fetch,
+  options?: { allowLostPublishRecovery?: boolean },
 ): Promise<void> {
+  const allowLostPublishRecovery = options?.allowLostPublishRecovery ?? true;
   await verifyKeyIdentityByLabel(token, keyLabel, ipns, fetcher);
 
   const expectedPath = `/ipfs/${rootCid}`;
   const publishPath =
     `name/publish?arg=${encodeURIComponent(expectedPath)}` +
-    `&key=${encodeURIComponent(keyLabel)}`;
+    `&key=${encodeURIComponent(keyLabel)}` +
+    `&validity=${encodeURIComponent(FILEBASE_IPNS_VALIDITY)}`;
 
   try {
     const res = await filebaseRpc(token, publishPath, fetcher);
@@ -496,7 +559,11 @@ async function publishAndVerifyIpns(
     if (error instanceof Error && error.message === "ens_ipns_publish_mismatch") {
       throw error;
     }
-    // Recover lost name/publish reply via uncached name/resolve read.
+    if (!allowLostPublishRecovery) {
+      throw new Error("ens_ipns_publish_failed");
+    }
+    // Recover lost name/publish reply via uncached name/resolve read only when
+    // publishing a new pointer (never for same-pointer renewal).
     const resolved = await resolveIpnsPath(token, ipns, fetcher);
     if (resolved === expectedPath) {
       return;
@@ -539,9 +606,44 @@ export async function publishEnsListener(
     fetcher,
   );
   await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
-  await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher);
+  await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher, {
+    allowLostPublishRecovery: input.allowLostPublishRecovery ?? true,
+  });
 
   return { ipns, rootCid };
+}
+
+/** Unattended republication of an already-published IPNS pointer and pinned root.
+ * Never creates a key, never imports a CAR, rejects changed targets, and never
+ * treats a lost name/publish reply plus unchanged resolution as proof of new validity. */
+export async function republishEnsListener(
+  input: RepublishEnsListenerInput,
+): Promise<PublishEnsListenerResult> {
+  const token = validateFilebaseToken(input.token);
+  const rootCid = parseCanonicalRootCid(input.rootCid);
+  const keyLabel = validateKeyLabel(input.keyLabel);
+  const expectedIpns = parseCanonicalIpns(input.expectedIpns).ipns;
+  const fetcher = input.fetcher ?? fetch;
+
+  await verifyKeyIdentityByLabel(token, keyLabel, expectedIpns, fetcher);
+  if (!(await isRootPinned(token, rootCid, fetcher))) {
+    throw new Error("ens_pin_not_retained");
+  }
+  const currentTarget = await resolveCurrentIpnsTargetForRepublish(
+    token,
+    expectedIpns,
+    fetcher,
+  );
+  const expectedPath = `/ipfs/${rootCid}`;
+  if (currentTarget !== null && currentTarget !== expectedPath) {
+    throw new Error("ens_ipns_target_changed");
+  }
+
+  await publishAndVerifyIpns(token, keyLabel, expectedIpns, rootCid, fetcher, {
+    allowLostPublishRecovery: false,
+  });
+
+  return { ipns: expectedIpns, rootCid };
 }
 
 interface JsonRpcResult {

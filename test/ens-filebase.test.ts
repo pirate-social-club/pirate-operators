@@ -7,7 +7,9 @@ import { create as createDigest } from "multiformats/hashes/digest";
 import { sha256 } from "viem";
 import {
   publishEnsListener,
+  republishEnsListener,
   type PublishEnsListenerInput,
+  type RepublishEnsListenerInput,
 } from "../apps/community-wizard/server/ens-listener.ts";
 
 function makeKey(seedByte: number) {
@@ -563,5 +565,214 @@ test("publishEnsListener rechecks key identity before name/publish to detect rot
 
     assert.equal(listCalls, 2);
     assert.equal(publishCalls, 0);
+  }
+});
+
+function baseRepublishInput(
+  overrides: Partial<RepublishEnsListenerInput> = {},
+): RepublishEnsListenerInput {
+  return {
+    token: TOKEN,
+    rootCid: ROOT_CID,
+    keyLabel: "pirate-ens",
+    expectedIpns: KEY_A.ipns,
+    ...overrides,
+  };
+}
+
+test("republishEnsListener verifies key identity, recursive pin, and target, republishes with 48h validity, and reads back uncached", async () => {
+  const seen: string[] = [];
+  let resolveCalls = 0;
+
+  const result = await republishEnsListener(
+    baseRepublishInput({
+      fetcher: async (input, init) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        assert.equal(url.origin, "https://rpc.filebase.io");
+        assert.equal(req.method, "POST");
+        assert.equal(req.headers.get("authorization"), `Bearer ${TOKEN}`);
+        assert.equal(req.redirect, "manual");
+        seen.push(`${url.pathname}${url.search}`);
+
+        if (url.pathname === "/api/v0/key/list") {
+          return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.peerId }] });
+        }
+        if (url.pathname === "/api/v0/pin/ls") {
+          assert.equal(url.search, `?arg=${encodeURIComponent(ROOT_CID)}`);
+          return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+        }
+        if (url.pathname === "/api/v0/name/resolve") {
+          resolveCalls += 1;
+          assert.equal(url.searchParams.get("arg"), `/ipns/${KEY_A.ipns}`);
+          assert.equal(url.searchParams.get("nocache"), "true");
+          return json({ Path: `/ipfs/${ROOT_CID}` });
+        }
+        if (url.pathname === "/api/v0/name/publish") {
+          assert.equal(url.searchParams.get("arg"), `/ipfs/${ROOT_CID}`);
+          assert.equal(url.searchParams.get("key"), "pirate-ens");
+          assert.equal(url.searchParams.get("validity"), "48h");
+          assert.equal(url.searchParams.has("lifetime"), false);
+          assert.equal(url.searchParams.has("ttl"), false);
+          return json({ Name: KEY_A.peerId, Value: `/ipfs/${ROOT_CID}` });
+        }
+        throw new Error(`unexpected ${url.pathname}`);
+      },
+    }),
+  );
+
+  assert.deepEqual(result, { ipns: KEY_A.ipns, rootCid: ROOT_CID });
+  assert.equal(resolveCalls, 2);
+  assert.equal(seen.some((p) => p.startsWith("/api/v0/key/gen")), false);
+  assert.equal(seen.some((p) => p.startsWith("/api/v0/dag/import")), false);
+});
+
+test("republishEnsListener allows catch-up republish when IPNS record expired, but rejects changed targets, missing pin, or missing/mismatched key", async () => {
+  // 1. Expired IPNS record (explicit unresolved error before publish) -> republish succeeds and verifies readback.
+  let published = false;
+  const caughtUp = await republishEnsListener(
+    baseRepublishInput({
+      fetcher: async (input) => {
+        const url = new URL(reqUrl(input));
+        if (url.pathname === "/api/v0/key/list") {
+          return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+        }
+        if (url.pathname === "/api/v0/pin/ls") {
+          return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+        }
+        if (url.pathname === "/api/v0/name/resolve") {
+          if (!published) {
+            return json({ Message: "could not resolve name", Code: 0, Type: "error" }, 500);
+          }
+          return json({ Path: `/ipfs/${ROOT_CID}` });
+        }
+        if (url.pathname === "/api/v0/name/publish") {
+          assert.equal(url.searchParams.get("validity"), "48h");
+          assert.equal(url.searchParams.has("lifetime"), false);
+          assert.equal(url.searchParams.has("ttl"), false);
+          published = true;
+          return json({ Name: KEY_A.ipns, Value: `/ipfs/${ROOT_CID}` });
+        }
+        throw new Error(`unexpected ${url.pathname}`);
+      },
+    }),
+  );
+  assert.deepEqual(caughtUp, { ipns: KEY_A.ipns, rootCid: ROOT_CID });
+
+  // 2. Rejects changed IPNS target, missing/non-recursive pin, and missing/mismatched key without calling name/publish.
+  const cases: Array<{
+    name: string;
+    keys: Array<{ Name: string; Id: string }>;
+    pinResponse: Response;
+    resolveResponse?: Response;
+    pattern: RegExp;
+  }> = [
+    {
+      name: "missing key",
+      keys: [],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "recursive" } } }),
+      pattern: /ens_key_missing/,
+    },
+    {
+      name: "mismatched key",
+      keys: [{ Name: "pirate-ens", Id: KEY_B.peerId }],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "recursive" } } }),
+      pattern: /ens_key_mismatch/,
+    },
+    {
+      name: "missing pin",
+      keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
+      pinResponse: json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500),
+      pattern: /ens_pin_not_retained/,
+    },
+    {
+      name: "direct-only pin",
+      keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "direct" } } }),
+      pattern: /ens_pin_not_retained/,
+    },
+    {
+      name: "changed IPNS target",
+      keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "recursive" } } }),
+      resolveResponse: json({ Path: `/ipfs/${OTHER_CID}` }),
+      pattern: /ens_ipns_target_changed/,
+    },
+    {
+      name: "unrelated endpoint not found on resolve",
+      keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "recursive" } } }),
+      resolveResponse: json({ Message: "endpoint not found", Type: "error" }, 404),
+      pattern: /ens_filebase_unavailable/,
+    },
+    {
+      name: "unrelated token expired on resolve",
+      keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }],
+      pinResponse: json({ Keys: { [ROOT_CID]: { Type: "recursive" } } }),
+      resolveResponse: json({ Message: "token expired", Type: "error" }, 500),
+      pattern: /ens_filebase_unavailable/,
+    },
+  ];
+
+  for (const item of cases) {
+    let writeCalls = 0;
+    await assert.rejects(
+      () =>
+        republishEnsListener(
+          baseRepublishInput({
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") return json({ Keys: item.keys });
+              if (path === "/api/v0/pin/ls") return item.pinResponse.clone();
+              if (path === "/api/v0/name/resolve" && item.resolveResponse) {
+                return item.resolveResponse.clone();
+              }
+              writeCalls += 1;
+              throw new Error(`unexpected write ${path} in ${item.name}`);
+            },
+          }),
+        ),
+      item.pattern,
+    );
+    assert.equal(writeCalls, 0, `${item.name} must not call write endpoints`);
+  }
+});
+
+test("republishEnsListener does NOT treat lost name/publish reply plus unchanged resolution as proof of new validity", async () => {
+  for (const publishFailure of [
+    () => {
+      throw new Error(`socket reset ${TOKEN}`);
+    },
+    () => new Response("gateway timeout", { status: 504 }),
+  ]) {
+    await assert.rejects(
+      () =>
+        republishEnsListener(
+          baseRepublishInput({
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") {
+                return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+              }
+              if (path === "/api/v0/pin/ls") {
+                return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+              }
+              if (path === "/api/v0/name/resolve") {
+                return json({ Path: `/ipfs/${ROOT_CID}` });
+              }
+              if (path === "/api/v0/name/publish") {
+                return publishFailure();
+              }
+              throw new Error(`unexpected ${path}`);
+            },
+          }),
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /ens_ipns_publish_failed/);
+        assert.equal(err.message.includes(TOKEN), false);
+        return true;
+      },
+    );
   }
 });

@@ -588,7 +588,10 @@ export async function createWeb2Setup(
       speechCredential: speechCache,
       telegram: telegramCache,
       dns: input.dns?.snapshot() ?? null,
-      ensMirror: ensMirrorCache,
+      ensMirror:
+        input.ensMirror && ensMirrorCache
+          ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
+          : ensMirrorCache,
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
       supportedCommunityAddresses: hosted.supported,

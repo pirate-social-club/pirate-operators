@@ -18,6 +18,7 @@ import {
 } from "../../../deploy/linux/installed-records.ts";
 import {
   deriveWeb2EnsMirrorSuccessorInputs,
+  openInstalledCommunityEnsMirror,
   openProductionWeb2EnsMirror,
   readSignedWeb2EnsMirrorAdmission,
   type Web2EnsMirrorAdmission,
@@ -31,6 +32,8 @@ import {
   classifyEnsPublishOutage,
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
+  IPNS_PUBLISH_TTL_SECONDS,
+  IPNS_REFRESH_INTERVAL_SECONDS,
   validateEnsMirrorConfig,
   type CheckedListenerReceipt,
   type EnsListenerProvider,
@@ -42,6 +45,7 @@ import {
   ensMirrorIsConnected,
   ensPublishAlert,
   ensRecordStatus,
+  ensRenewalAlert,
   ensRowSummary,
   normalizeEnsMirrorName,
 } from "../src/setup/ens-mirror-model.ts";
@@ -1038,5 +1042,535 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   const stalePublish = { ...baseView, publishedStale: true };
   assert.equal(ensMirrorIsConnected(stalePublish), false);
   assert.equal(ensRowSummary(stalePublish).connected, false);
-  assert.equal(ensRowSummary(stalePublish).statusLabel, "Republish needed");
+  assert.equal(ensRowSummary(stalePublish).statusLabel, "Refresh overdue");
+  assert.match(ensRenewalAlert(stalePublish) ?? "", /overdue/i);
+
+  // Non-stale automatic refresh retry surfaces a terse retry alert without losing Connected.
+  const retryingPublish = {
+    ...baseView,
+    renewal: {
+      lastAttemptAt: 1_765_090_000,
+      lastSuccessAt: 1_765_000_000,
+      lastFailureAt: 1_765_090_000,
+      lastErrorCode: "ens_mirror_storage_auth_failed" as const,
+      consecutiveFailures: 1,
+      nextRetryAt: 1_765_090_300,
+    },
+  };
+  assert.equal(ensMirrorIsConnected(retryingPublish), true);
+  assert.match(ensRenewalAlert(retryingPublish) ?? "", /storage key/i);
+  assert.match(ensRenewalAlert(retryingPublish) ?? "", /retrying/i);
+});
+
+test("unattended renewal requires prior explicit publish, refreshes at 24h under live admission, backs off on failure without hot loop, and catches up on restart", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-renewal-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const storage = makeMediaStorage(SECRET_TOKEN);
+  let nowSec = 1_765_000_000;
+  let activeMirrors: string[] = [fx.activeMirrorCid];
+  let createdKey = false;
+  let pinnedRoot = false;
+  let publishedPath = "";
+  let loadCarCalls = 0;
+  let checkEnsCalls = 0;
+  let publishMode: "ok" | "drop" | "key_missing" | "key_mismatch" | "pin_missing" | "target_changed" = "ok";
+  let leaseHeld = true;
+  let admissionValid = true;
+
+  const fakeFetcher: typeof fetch = async (input) => {
+    const req = input instanceof Request ? input : new Request(input);
+    const url = new URL(req.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (url.pathname === "/api/v0/key/list") {
+        if (publishMode === "key_missing") return Response.json({ Keys: [] });
+        if (publishMode === "key_mismatch") {
+          return Response.json({ Keys: [{ Name: "community-listener", Id: fx.otherIpnsKey }] });
+        }
+        return Response.json({
+          Keys: createdKey ? [{ Name: "community-listener", Id: fx.ipnsKey }] : [],
+        });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        createdKey = true;
+        return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (!pinnedRoot || publishMode === "pin_missing") {
+          return Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+        }
+        return Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } });
+      }
+      if (url.pathname === "/api/v0/dag/import") {
+        pinnedRoot = true;
+        return new Response(
+          JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n",
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/v0/name/resolve") {
+        if (publishMode === "target_changed") {
+          return Response.json({ Path: `/ipfs/${fx.priorMirrorCid}` });
+        }
+        return Response.json({ Path: publishedPath });
+      }
+      if (url.pathname === "/api/v0/name/publish") {
+        assert.equal(url.searchParams.get("validity"), "48h");
+        assert.equal(url.searchParams.has("lifetime"), false);
+        assert.equal(url.searchParams.has("ttl"), false);
+        if (publishMode === "drop") {
+          throw new Error(`socket drop ${SECRET_TOKEN}`);
+        }
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
+      }
+    }
+    if (url.origin === RPC_URL) {
+      checkEnsCalls += 1;
+      throw new Error("unattended renewal must never touch ENS RPC");
+    }
+    throw new Error(`unexpected fetch url: ${url.toString()}`);
+  };
+
+  const makeSetup = () =>
+    createWeb2EnsMirrorSetup({
+      directory: dir,
+      lease: {
+        async assertHeld() {
+          if (!leaseHeld) throw new CommunityError("web2_service_lease_lost", 409);
+        },
+      },
+      mediaStorage: storage,
+      checkedListener: {
+        receipt: fx.receipt,
+        async loadCar() {
+          loadCarCalls += 1;
+          return fx.car;
+        },
+      },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+      mirrorAdmission: createOriginMirrorAdmissionVerifier({
+        transport: async () =>
+          Response.json({
+            schema: "pirate.community-client-config/1",
+            canonicalOrigin: CANONICAL_ORIGIN,
+            communityId: COMMUNITY_ID,
+            mirrors: activeMirrors,
+          }),
+        readConfiguredMirrors: async () => [fx.priorMirrorCid],
+      }),
+      verifyAdmission: async () => {
+        if (!admissionValid) throw new CommunityError("web2_ens_mirror_admission_pin_mismatch", 409);
+      },
+      fetcher: fakeFetcher,
+      clock: () => nowSec,
+    });
+
+  let setup = await makeSetup();
+
+  // 1. Before initial explicit Wizard publish, unattended renewal MUST NOT publish or read storage token.
+  const beforePublish = await setup.renewIfDue();
+  assert.equal(beforePublish.outcome, "skipped");
+  assert.equal(storage.useCount, 0);
+
+  // Explicit operator consent & publish in Wizard.
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const pub = await setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.equal(pub.state, "published");
+  assert.equal(storage.useCount, 1);
+  assert.equal(loadCarCalls, 1);
+
+  // 2. Before 24h, renewal is not due.
+  nowSec += IPNS_REFRESH_INTERVAL_SECONDS - 10;
+  const notDue = await setup.renewIfDue();
+  assert.equal(notDue.outcome, "not_due");
+  assert.equal(storage.useCount, 1);
+
+  // 3. At 24h, mirrorAdmission is still pending (activeMirrors lacks rootCid) -> refuses renewal without using token.
+  nowSec += 10;
+  const pendingSkip = await setup.renewIfDue();
+  assert.equal(pendingSkip.outcome, "skipped");
+  assert.equal(storage.useCount, 1);
+
+  // 4. Admit mirror on live origin, then test signed admission mismatch & lease loss fail closed.
+  activeMirrors = [fx.activeMirrorCid, fx.rootCid];
+  admissionValid = false;
+  const badAdmission = await setup.renewIfDue();
+  assert.equal(badAdmission.outcome, "skipped");
+  assert.equal(storage.useCount, 1);
+  admissionValid = true;
+
+  leaseHeld = false;
+  const lostLease = await setup.renewIfDue();
+  assert.equal(lostLease.outcome, "skipped");
+  assert.equal(storage.useCount, 1);
+  leaseHeld = true;
+
+  // 5. Healthy 24h renewal succeeds atomically without re-reading CAR or calling ENS RPC.
+  const renewed = await setup.renewIfDue();
+  assert.equal(renewed.outcome, "renewed");
+  assert.equal(storage.useCount, 2);
+  assert.equal(loadCarCalls, 1);
+  assert.equal(checkEnsCalls, 0);
+  const afterRenew = await setup.read(fx.selection);
+  assert.equal(afterRenew.published?.publishedAt, nowSec);
+  assert.equal(afterRenew.publishedStale, false);
+  assert.equal(afterRenew.renewal?.lastErrorCode, null);
+  assert.equal(afterRenew.renewal?.consecutiveFailures, 0);
+
+  // 6. Failure modes: lost reply, key missing, key mismatch, pin missing, target changed all fail truthfully & back off.
+  const firstRenewAt = nowSec;
+  nowSec += IPNS_REFRESH_INTERVAL_SECONDS;
+  publishMode = "drop";
+  const dropped = await setup.renewIfDue();
+  assert.equal(dropped.outcome, "failed");
+  assert.equal(dropped.errorCode, "ens_mirror_publish_unavailable");
+  const afterDrop = await setup.read(fx.selection);
+  assert.equal(afterDrop.published?.publishedAt, firstRenewAt);
+  assert.equal(afterDrop.renewal?.consecutiveFailures, 1);
+  assert.ok((afterDrop.renewal?.nextRetryAt ?? 0) > nowSec);
+
+  // Immediate re-check before nextRetryAt must NOT hot-loop Filebase.
+  const tokenCountBeforeBackoff = storage.useCount;
+  const backedOff = await setup.renewIfDue();
+  assert.equal(backedOff.outcome, "backoff");
+  assert.equal(storage.useCount, tokenCountBeforeBackoff);
+
+  // Advance past retry backoff -> key missing, key mismatch, pin missing, target changed all rejected.
+  for (const [mode, expectedCode] of [
+    ["key_missing", "ens_mirror_ipns_key_missing"],
+    ["key_mismatch", "ens_mirror_ipns_key_custody_conflict"],
+    ["pin_missing", "ens_mirror_publish_unavailable"],
+    ["target_changed", "ens_mirror_publish_unavailable"],
+  ] as const) {
+    const view = await setup.read(fx.selection);
+    nowSec = (view.renewal?.nextRetryAt ?? nowSec) + 1;
+    publishMode = mode;
+    const failed = await setup.renewIfDue();
+    assert.equal(failed.outcome, "failed");
+    assert.equal(failed.errorCode, expectedCode);
+    const updated = await setup.read(fx.selection);
+    assert.equal(updated.published?.publishedAt, firstRenewAt);
+  }
+
+  // Advance past 48h since last confirmed publish -> publishedStale is truthfully true!
+  nowSec = firstRenewAt + IPNS_PUBLISH_TTL_SECONDS + 1;
+  const staleView = await setup.read(fx.selection);
+  assert.equal(staleView.publishedStale, true);
+  assert.equal(ensMirrorIsConnected(staleView), false);
+
+  // Ensure no secret token leaked into persisted journal.
+  const persistedRaw = await readFile(join(dir, "web2-ens-mirror-original.json"), "utf8");
+  assert.equal(persistedRaw.includes(SECRET_TOKEN), false);
+
+  // 7. Restart on same directory with Filebase healthy -> startup catch-up renews immediately!
+  publishMode = "ok";
+  setup = await makeSetup();
+  t.after(() => setup.stopRenewal());
+  let catchupDone!: () => void;
+  const catchup = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("startup catch-up timed out")), 3_000);
+    catchupDone = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  setup.startRenewal({
+    checkIntervalMs: 60_000,
+    minDelayMs: 50,
+    onTick(result) {
+      if (result.outcome === "renewed") catchupDone();
+    },
+  });
+  await catchup;
+  await setup.stopRenewal();
+
+  const recovered = await setup.read(fx.selection);
+  assert.equal(recovered.published?.publishedAt, nowSec);
+  assert.equal(recovered.publishedStale, false);
+  assert.equal(recovered.renewal?.consecutiveFailures, 0);
+  assert.equal(recovered.renewal?.lastErrorCode, null);
+  assert.equal(checkEnsCalls, 0);
+});
+
+test("single-flight serializes unattended renewal with manual ens-publish, and host service stop drains before storage/lease disposal", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-service-drain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const { trust, privateKey } = makeTrustKeypair();
+  const carFile = join(dir, "site.car");
+  await writeFile(carFile, fx.car, { mode: 0o600 });
+  const admissionFile = join(dir, "web2-ens-mirror-admission.json");
+  const admissionBody: Web2EnsMirrorAdmission = {
+    schema: "pirate.web2-ens-mirror-admission/1",
+    installationId: INSTALLATION_ID,
+    canonicalOrigin: CANONICAL_ORIGIN,
+    receipt: fx.receipt,
+    carFile,
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+  };
+  await writeFile(
+    admissionFile,
+    JSON.stringify(signRecord(admissionBody, trust, privateKey)) + "\n",
+    { mode: 0o600 },
+  );
+
+  let nowSec = 1_765_000_000;
+  let storageClosed = false;
+  let leaseDisposed = false;
+  const order: string[] = [];
+
+  let releaseInFlight!: () => void;
+  let inFlightStarted!: () => void;
+  const startedPromise = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("in-flight renewal timed out")), 3_000);
+    inFlightStarted = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  const releasePromise = new Promise<void>((resolve) => {
+    releaseInFlight = resolve;
+  });
+  let blockNextRepublish = false;
+
+  const provider: EnsListenerProvider = {
+    async publishEnsListener() {
+      return { ipns: fx.ipnsKey, rootCid: fx.rootCid };
+    },
+    async republishEnsListener() {
+      assert.equal(storageClosed, false, "renewal must not run after storage closed");
+      assert.equal(leaseDisposed, false, "renewal must not run after lease disposed");
+      if (blockNextRepublish) {
+        order.push("renewal-started");
+        inFlightStarted();
+        await releasePromise;
+        order.push("renewal-finished");
+      }
+      return { ipns: fx.ipnsKey, rootCid: fx.rootCid };
+    },
+    async checkEnsContent() {
+      return "found";
+    },
+  };
+
+  const bindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId: INSTALLATION_ID,
+    origin: CANONICAL_ORIGIN,
+    generation: 1,
+    bindingDirectory: dir,
+    graph: {
+      installationId: INSTALLATION_ID,
+      applicationBindings: [
+        {
+          name: "COMMUNITY_MIRRORS_JSON",
+          text: JSON.stringify([fx.priorMirrorCid, fx.rootCid]),
+        },
+      ],
+    },
+  } as unknown as Web2RuntimeBindingPolicy;
+
+  const signedPolicy = signRecord(bindingPolicy, trust, privateKey);
+  const storage = makeMediaStorage(SECRET_TOKEN);
+
+  const serviceEns = await openInstalledCommunityEnsMirror(
+    dir,
+    {
+      policy: signedPolicy,
+      trust,
+      lease: {
+        installationId: INSTALLATION_ID,
+        async assertHeld() {
+          if (leaseDisposed) throw new CommunityError("web2_service_lease_lost", 409);
+        },
+      } as never,
+    },
+    storage as never,
+    {
+      admissionFile,
+      canonicalIngress: { port: 8443, caFile: join(dir, "ca.pem") },
+      provider,
+      clientBootstrapTransport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.priorMirrorCid, fx.rootCid],
+        }),
+      clock: () => nowSec,
+      renewal: { checkIntervalMs: 60_000, minDelayMs: 20 },
+    },
+  );
+  assert.ok(serviceEns);
+  t.after(async () => {
+    releaseInFlight();
+    await serviceEns.close();
+  });
+
+  // Initial explicit publish via Wizard setup.
+  await serviceEns.setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  await serviceEns.setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+
+  // Advance 24h and start unattended host renewal (simulating runtime.close() / detached Wizard).
+  nowSec += IPNS_REFRESH_INTERVAL_SECONDS;
+  blockNextRepublish = true;
+  serviceEns.start();
+  await startedPromise;
+
+  // Concurrent manual ens-publish MUST be serialized (rejected with web2_ens_mirror_busy 409).
+  await assert.rejects(
+    () =>
+      serviceEns.setup.act(
+        "ens-publish",
+        {
+          confirmPublish: true,
+          expectedEns: "harbor.eth",
+          expectedRootCid: fx.rootCid,
+          expectedCarSha256: fx.carSha256,
+        },
+        fx.selection,
+      ),
+    /web2_ens_mirror_busy/,
+  );
+
+  // Begin host shutdown: serviceEns.close() MUST drain in-flight renewal BEFORE storage/lease disposal.
+  let finalView: Awaited<ReturnType<typeof serviceEns.setup.read>> | undefined;
+  const shutdownPromise = (async () => {
+    await serviceEns.close();
+    order.push("ens-closed");
+    finalView = await serviceEns.setup.read(fx.selection);
+    storageClosed = true;
+    order.push("storage-closed");
+    leaseDisposed = true;
+    order.push("lease-disposed");
+  })();
+
+  releaseInFlight();
+  await shutdownPromise;
+
+  assert.deepEqual(order, [
+    "renewal-started",
+    "renewal-finished",
+    "ens-closed",
+    "storage-closed",
+    "lease-disposed",
+  ]);
+  assert.equal(finalView?.published?.publishedAt, nowSec);
+});
+
+test("late manual ens-publish of the same already-published CID/IPNS rejects lost name/publish reply even with unchanged resolution", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-manual-repub-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const storage = makeMediaStorage(SECRET_TOKEN);
+  let nowSec = 1_765_000_000;
+  let createdKey = false;
+  let pinnedRoot = false;
+  let publishedPath = "";
+  let dropPublishReply = false;
+
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: storage,
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.rootCid],
+        }),
+    }),
+    fetcher: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname === "/api/v0/key/list") {
+        return Response.json({
+          Keys: createdKey ? [{ Name: "community-listener", Id: fx.ipnsKey }] : [],
+        });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        createdKey = true;
+        return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        return pinnedRoot
+          ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
+          : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+      }
+      if (url.pathname === "/api/v0/dag/import") {
+        pinnedRoot = true;
+        return new Response(
+          JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n",
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/v0/name/publish") {
+        assert.equal(url.searchParams.get("validity"), "48h");
+        if (dropPublishReply) throw new Error(`lost reply ${SECRET_TOKEN}`);
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
+      }
+      if (url.pathname === "/api/v0/name/resolve") {
+        return Response.json({ Path: publishedPath });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+    clock: () => nowSec,
+  });
+
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const first = await setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.equal(first.state, "published");
+  const firstAt = nowSec;
+
+  // Late manual republish of same CID/IPNS with lost reply must NOT advance publishedAt.
+  nowSec += IPNS_PUBLISH_TTL_SECONDS + 100;
+  dropPublishReply = true;
+  const second = await setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.equal(second.state, "unavailable");
+  const view = await setup.read(fx.selection);
+  assert.equal(view.published?.publishedAt, firstAt);
+  assert.equal(view.publishedStale, true);
 });
