@@ -39,6 +39,7 @@ import { publicIngressFrom } from "./public-ingress.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
+import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
 
 export type Web2ProvisionAction = "prepare" | "provision" | "status" | "verify-shutdown";
 export type Web2ProvisionSignatureKind = "bootstrap" | "binding-policy";
@@ -907,6 +908,49 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
       assert(!pathsOverlap(cleanRoot, keyAgentDir), "web2_provision_directory_overlap_refused");
       assert(!pathsOverlap(cleanRoot, absPath(cfg.bootstrapBody.root)), "web2_provision_directory_overlap_refused");
       checkedDirs[`stateRoot:${rootName}`] = cleanRoot;
+    }
+  }
+  if (cfg.bindingPolicyBody.telegram !== undefined) {
+    validateWeb2TelegramPolicy(cfg.bindingPolicyBody.telegram);
+    if (cfg.bindingPolicyBody.telegram.enabled) {
+      const telegramStateRoot = absPath(
+        cfg.bindingPolicyBody.telegram.stateRoot,
+        "web2_telegram_state_root_invalid",
+      );
+      assert(!telegramStateRoot.endsWith("/"), "web2_telegram_state_root_invalid");
+      assert(!pathsOverlap(telegramStateRoot, keyAgentDir), "web2_provision_directory_overlap_refused");
+      assert(
+        !pathsOverlap(telegramStateRoot, absPath(cfg.bootstrapBody.root)),
+        "web2_provision_directory_overlap_refused",
+      );
+      for (const existingDir of Object.values(checkedDirs)) {
+        assert(
+          !pathsOverlap(telegramStateRoot, absPath(existingDir)),
+          "web2_provision_directory_overlap_refused",
+        );
+      }
+      const targetWithRoots = cfg.bindingPolicyBody.target as
+        | { allowedWritableRoots?: unknown }
+        | undefined;
+      if (targetWithRoots?.allowedWritableRoots !== undefined) {
+        assert(
+          Array.isArray(targetWithRoots.allowedWritableRoots) &&
+            targetWithRoots.allowedWritableRoots.every((r) => typeof r === "string"),
+          "web2_provision_telegram_state_root_unwritable",
+        );
+        const allowedRoots = (targetWithRoots.allowedWritableRoots as string[]).map((r) =>
+          absPath(r, "web2_provision_telegram_state_root_unwritable").replace(/\/+$/, ""),
+        );
+        assert(
+          allowedRoots.some(
+            (allowed) =>
+              telegramStateRoot === allowed ||
+              telegramStateRoot.startsWith(allowed + "/"),
+          ),
+          "web2_provision_telegram_state_root_unwritable",
+        );
+      }
+      checkedDirs["stateRoot:telegram"] = telegramStateRoot;
     }
   }
   const dirStatuses: Record<string, string> = {};

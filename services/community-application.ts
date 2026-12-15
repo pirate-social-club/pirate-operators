@@ -3279,6 +3279,7 @@ export class TelegramSignupFreeStateImplementation {
     botToken: string;
     webhookSecret: string;
     apiTransport: typeof fetch;
+    trustProxyErrorHeader?: boolean;
   }) {
     const env = this.env,
       ports = dependencies(env),
@@ -3308,6 +3309,9 @@ export class TelegramSignupFreeStateImplementation {
             ? { apiOrigin: env.TELEGRAM_API_ORIGIN }
             : {}),
           publicAudioTransport: selfFetch,
+          ...(input.trustProxyErrorHeader
+            ? { trustProxyErrorHeader: true }
+            : {}),
         },
         input.apiTransport,
       ),
@@ -3487,6 +3491,7 @@ export class TelegramSignupFreeStateImplementation {
         botToken: `${botId}:HostManagedTelegramProxy_0000000000`,
         webhookSecret: internalSecret,
         apiTransport: proxyTransport,
+        trustProxyErrorHeader: true,
       }).catch((error) => {
         if (this.#dynamicMount?.key === key) this.#dynamicMount = undefined;
         throw error;
@@ -3530,8 +3535,19 @@ export class TelegramSignupFreeStateImplementation {
     try {
       if (this.env.COMMUNITY_TELEGRAM_SERVICE && !this.env.TELEGRAM_BOT_TOKEN) {
         const url = new URL(request.url);
-        if (url.pathname !== "/api/telegram/webhook" || url.search || url.hash) {
+        if (
+          url.origin !== deploymentProfile(this.env).origin ||
+          url.pathname !== "/api/telegram/webhook" ||
+          url.search ||
+          url.hash
+        ) {
           return new Response("not_found", { status: 404 });
+        }
+        if (request.method !== "POST") {
+          return Response.json(
+            { error: "method_not_allowed" },
+            { status: 405, headers: { "cache-control": "no-store" } },
+          );
         }
         const verify = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
           new Request("https://telegram.internal/v1/verify-webhook", {

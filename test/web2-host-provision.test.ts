@@ -10,6 +10,12 @@ import { canonical } from "../packages/community/common.ts";
 import { policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Build } from "../packages/community/web2-directory.ts";
 import { acquireOperation } from "../deploy/linux/backend-state.ts";
+import { communityTelegramSocket } from "../deploy/linux/community-release-path.ts";
+import {
+  fetchCommunityTelegramSocket,
+  listenCommunityTelegram,
+  verifyCommunityTelegramSocket,
+} from "../deploy/linux/community-telegram-socket.ts";
 import {
   canonicalDigest,
   canonicalPublicKeyIdentity,
@@ -845,4 +851,184 @@ test("systemd validation rejects user linger, arbitrary temp roots, root user, u
   });
   assert.equal(failed.ok, false);
   assert(!errLines.join("").includes("/nonexistent/secret-path.json"));
+});
+
+test("telegram policy validation, 0700 stateRoot provisioning, and overlap/unwritable refusals", async (t) => {
+  const f = await createProvisionFixture(t);
+  const stateRootsDir = join(f.privateRoot, "state-roots");
+  const telegramStateRoot = join(stateRootsDir, "telegram");
+
+  // Disabled telegram policy remains unchanged and creates no telegram stateRoot
+  const disabledCfg = structuredClone(f.config);
+  disabledCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: false,
+  };
+  await f.writeConfig(disabledCfg);
+  const disabledStatus = (await runWeb2HostProvision(f.configPath, "status")) as {
+    directories: Record<string, string>;
+  };
+  assert.equal(disabledStatus.directories["stateRoot:telegram"], undefined);
+  await assert.rejects(() => lstat(telegramStateRoot), /ENOENT/);
+
+  // Invalid telegram policy (unknown field, non-HTTPS apiOrigin, and invalid schema) refused
+  const unknownFieldCfg = structuredClone(f.config);
+  unknownFieldCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+    extraField: "unexpected",
+  } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["telegram"];
+  await f.writeConfig(unknownFieldCfg);
+  await assert.rejects(
+    () => runWeb2HostProvision(f.configPath, "prepare"),
+    /web2_telegram_policy_unknown_field:extraField/,
+  );
+
+  const nonHttpsOriginCfg = structuredClone(f.config);
+  nonHttpsOriginCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+    apiOrigin: "http://telegram.example",
+  };
+  await f.writeConfig(nonHttpsOriginCfg);
+  await assert.rejects(
+    () => runWeb2HostProvision(f.configPath, "prepare"),
+    /web2_telegram_api_origin_invalid/,
+  );
+
+  const invalidSchemaCfg = structuredClone(f.config);
+  invalidSchemaCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/999",
+    enabled: true,
+  } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["telegram"];
+  await f.writeConfig(invalidSchemaCfg);
+  await assert.rejects(
+    () => runWeb2HostProvision(f.configPath, "prepare"),
+    /web2_telegram_policy_invalid/,
+  );
+
+  // Overlapping telegram.stateRoot refused against keyAgentDir, bootstrapBody.root, and checkedDirs
+  for (const badStateRoot of [
+    join(f.keyAgentDir, "telegram"),
+    join(f.config.bootstrapBody.root, "telegram"),
+    f.config.directories.wizardDirectory,
+    join(stateRootsDir, "database", "telegram"),
+  ]) {
+    const overlapCfg = structuredClone(f.config);
+    overlapCfg.bindingPolicyBody.telegram = {
+      schema: "pirate.web2-telegram-policy/1",
+      enabled: true,
+      mode: "wizard-managed",
+      stateRoot: badStateRoot,
+    };
+    await f.writeConfig(overlapCfg);
+    await assert.rejects(
+      () => runWeb2HostProvision(f.configPath, "prepare"),
+      /web2_provision_directory_overlap_refused/,
+    );
+  }
+
+  // Unwritable telegram.stateRoot refused when target.allowedWritableRoots is present
+  const unwritableCfg = structuredClone(f.config);
+  (unwritableCfg.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
+    stateRootsDir,
+  ];
+  unwritableCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: join(f.privateRoot, "outside-telegram"),
+  };
+  await f.writeConfig(unwritableCfg);
+  await assert.rejects(
+    () => runWeb2HostProvision(f.configPath, "prepare"),
+    /web2_provision_telegram_state_root_unwritable/,
+  );
+
+  // Valid wizard-managed telegram.stateRoot covered by allowedWritableRoots created at 0700
+  const validCfg = structuredClone(f.config);
+  (validCfg.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
+    stateRootsDir,
+  ];
+  validCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+  };
+  await f.writeConfig(validCfg);
+  const statusBefore = (await runWeb2HostProvision(f.configPath, "status")) as {
+    directories: Record<string, string>;
+  };
+  assert.equal(statusBefore.directories["stateRoot:telegram"], "missing");
+  await assert.rejects(() => lstat(telegramStateRoot), /ENOENT/);
+
+  await runWeb2HostProvision(f.configPath, "prepare", {
+    attemptId: "attempt-telegram-valid",
+    now: () => 1_765_800_000_000,
+  });
+  const st = await lstat(telegramStateRoot);
+  assert(st.isDirectory() && !st.isSymbolicLink());
+  assert.equal(st.mode & 0o777, 0o700);
+
+  const statusAfter = (await runWeb2HostProvision(f.configPath, "status")) as {
+    directories: Record<string, string>;
+  };
+  assert.equal(statusAfter.directories["stateRoot:telegram"], "existing");
+});
+
+test("verifyCommunityTelegramSocket enforces private socket custody and listenCommunityTelegram replaces atomically", async (t) => {
+  const dir = await mkdtemp(join(fixtureTempParent ?? tmpdir(), "tg-"));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const readbackKeyFile = join(dir, "readback.key");
+  const sockPath = communityTelegramSocket(readbackKeyFile);
+
+  // Missing socket refused
+  await assert.rejects(() => verifyCommunityTelegramSocket(readbackKeyFile), /ENOENT/);
+
+  // Non-socket file refused
+  await writeFile(sockPath, "not-a-socket\n", { mode: 0o600 });
+  await assert.rejects(
+    () => verifyCommunityTelegramSocket(readbackKeyFile),
+    /community_telegram_socket_required/,
+  );
+  await unlink(sockPath);
+
+  // Live listener passes verification; atomic replacement survives closing prior listener
+  const listener1 = await listenCommunityTelegram(
+    readbackKeyFile,
+    async () => new Response("one", { status: 200 }),
+  );
+  t.after(() => listener1.close().catch(() => {}));
+  assert.equal(await verifyCommunityTelegramSocket(readbackKeyFile), sockPath);
+
+  const listener2 = await listenCommunityTelegram(
+    readbackKeyFile,
+    async () => new Response("two", { status: 200 }),
+  );
+  t.after(() => listener2.close().catch(() => {}));
+  await listener1.close();
+  assert.equal(await verifyCommunityTelegramSocket(readbackKeyFile), sockPath);
+
+  const reply = await fetchCommunityTelegramSocket(
+    sockPath,
+    new Request("https://telegram.internal/v1/health", { method: "GET" }),
+  );
+  assert.equal(reply.status, 200);
+  assert.equal(await reply.text(), "two");
+
+  // Loose socket mode refused
+  await chmod(sockPath, 0o644);
+  await assert.rejects(
+    () => verifyCommunityTelegramSocket(readbackKeyFile),
+    /community_telegram_socket_mode_invalid:644/,
+  );
+  await chmod(sockPath, 0o600);
+  await listener2.close();
 });
