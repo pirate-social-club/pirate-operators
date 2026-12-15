@@ -3,6 +3,7 @@ import {
   createPublicClient,
   custom,
   decodeFunctionData,
+  encodeErrorResult,
   encodeFunctionResult,
   encodeAbiParameters,
   encodeEventTopics,
@@ -365,12 +366,20 @@ export async function web2DirectoryFixture(
                     (state.hnsValidUntil === 0n ? 0n : 1n)),
             });
           }
-          if (call.functionName === "getBinding")
+          if (call.functionName === "getBinding") {
+            const block = params?.[1];
+            if (typeof block === "string" && block.startsWith("0x") &&
+                BigInt(block) < records[0]!.block)
+              throw Object.assign(new Error("execution reverted"), {
+                code: 3,
+                data: encodeErrorResult({ abi, errorName: "UnknownCommunity" }),
+              });
             return encodeFunctionResult({
               abi,
               functionName: "getBinding",
               result: web2Binding(profile),
             });
+          }
           if (call.functionName === "getOrigin")
             return encodeFunctionResult({
               abi,

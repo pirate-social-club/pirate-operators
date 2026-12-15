@@ -192,6 +192,17 @@ export function Web2Wizard() {
     return createWeb2MossWindow({ signingOrigin });
   };
 
+  // The install response can be lost while the server finishes and renews
+  // the first approval. Only surface a passive next screen from a saved stop.
+  function savedInstallResolved() {
+    const next = nextStage();
+    if (next.page === "live") return true;
+    const current = view();
+    return next.page === "approve" && next.kind === "register" &&
+      current?.installationApproved && !current.busy &&
+      !current.installationUnconfirmed && installRunning();
+  }
+
   /** Runs one server step. Unknown failures stop setup; a lost transport
    * shows the connection page; an ended pairing shows the session page. */
   async function perform(
@@ -232,7 +243,7 @@ export function Web2Wizard() {
         : speechBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
-        if (recovery?.action === "install" && nextFailure?.kind === "stopped" && nextStage().page === "live") {
+        if (recovery?.action === "install" && nextFailure?.kind === "stopped" && savedInstallResolved()) {
           resetAttempts();
           setFailure(null);
           return true;
@@ -254,8 +265,7 @@ export function Web2Wizard() {
   });
   // A reloaded tab can attach while a long host operation is still running,
   // and a saved-install stop can complete externally: poll read-only state
-  // without issuing a second action, and reconcile directly to the live page
-  // once complete. Non-install stopped screens stay quiet.
+  // without issuing a second action. Non-install stopped screens stay quiet.
   createEffect(
     () => {
       const f = failure();
@@ -278,7 +288,7 @@ export function Web2Wizard() {
               if (cancelled || busy() || failure() !== previousFailure) return;
               setSnapshot(next);
               if (previousFailure?.kind === "stopped" && previousFailure.recovery?.action === "install" &&
-                  nextStage().page === "live") {
+                  savedInstallResolved()) {
                 resetAttempts();
                 setFailure(null);
               }
@@ -1232,7 +1242,7 @@ export function Web2Wizard() {
   async function retrySavedInstall(): Promise<Web2Snapshot> {
     const fresh = await api.state();
     setSnapshot(fresh);
-    if (fresh.view.busy || nextStage().page === "live") return fresh;
+    if (fresh.view.busy || savedInstallResolved()) return fresh;
     if (!isRecoverableSavedInstallView(fresh.view)) return fresh;
     // Observe the host read-only once first: if it is already running or
     // starting, settle or keep observing without issuing a second apply.

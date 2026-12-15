@@ -467,6 +467,11 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       dropSend: 0,
       dropBeforeSend: 0,
       sendCount: 0,
+      logStarts: [] as bigint[],
+      failContractReads: false,
+      corruptRevert: false,
+      omitLogs: false,
+      changeBlockHash: false,
       clock: initialTimestamp + 30,
       invalidPin: false,
       redirectPin: false,
@@ -498,6 +503,16 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     }
     const body = Buffer.concat(chunks),
       parsed = JSON.parse(body.toString()) as { method?: string };
+    if (parsed.method === "eth_getLogs") {
+      const [{ fromBlock }] = JSON.parse(body.toString()).params;
+      if (typeof fromBlock === "string" && /^0x[0-9a-f]+$/i.test(fromBlock))
+        state.logStarts.push(BigInt(fromBlock));
+    }
+    if (parsed.method === "eth_call" && state.failContractReads) {
+      res.writeHead(503);
+      res.end("Contract reads unavailable");
+      return;
+    }
     if (
       parsed.method === "eth_sendRawTransaction" &&
       state.dropBeforeSend > 0
@@ -516,7 +531,22 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       headers: { "content-type": "application/json" },
       body,
     });
-    const text = await response.text();
+    let text = await response.text();
+    if (state.corruptRevert && parsed.method === "eth_call") {
+      const upstream = JSON.parse(text);
+      if (upstream.error) {
+        upstream.error.data = "0xdeadbeef";
+        text = JSON.stringify(upstream);
+      }
+    }
+    if (state.omitLogs && parsed.method === "eth_getLogs")
+      text = JSON.stringify({ ...JSON.parse(text), result: [] });
+    if (state.changeBlockHash && parsed.method === "eth_getBlockByNumber" &&
+        JSON.parse(body.toString()).params[0] !== "safe") {
+      const upstream = JSON.parse(text);
+      upstream.result.hash = "0x" + "d".repeat(64);
+      text = JSON.stringify(upstream);
+    }
     if (parsed.method === "eth_sendRawTransaction") {
       state.sendCount++;
       if (state.dropSend > 0) {

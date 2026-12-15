@@ -2,9 +2,7 @@ import { dirname, join } from "node:path";
 import { bytesToHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { hashJson, insist } from "../../packages/community/common.ts";
-import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
-import { memoryWeb2HistoryCheckpoints } from "../../packages/community/web2-directory-checkpoint.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import {
   readPrivateJSON,
@@ -14,6 +12,7 @@ import {
 } from "./installed-records.ts";
 import {
   readWeb2HostAdmission,
+  readWeb2InstallationDirectory,
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
@@ -60,7 +59,6 @@ export async function openInstalledCommunityStorage(
     keyGeneration: storage.keyGeneration,
   });
   const pins = await openCommunityPinExecutor({ ...common, vault });
-  const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
   try {
     const listener = await listenCommunityRelease(
       policy.graph.readbackKeyFile,
@@ -144,13 +142,9 @@ export async function openInstalledCommunityStorage(
         const { chain, publishing } = binding;
         insist(publishing, "community_pin_grant_unavailable", 503);
         const currentConfiguration = async () => {
-          const view = await readWeb2Community(
-            chain.client,
-            parseWeb2ProfileDocument(d.directoryProfile),
+          const view = await readWeb2InstallationDirectory(
             chain,
-            chain.send,
-            chain.cache,
-            directoryCheckpoints,
+            parseWeb2ProfileDocument(d.directoryProfile),
           );
           insist(
             view.eligibility.status === "available",

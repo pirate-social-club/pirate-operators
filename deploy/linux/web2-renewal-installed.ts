@@ -1,3 +1,4 @@
+import { recordedLifetime } from "./container-lifetime.ts";
 import { readPracticeEvidence } from "./web2-renewal-practice.ts";
 import { join } from "node:path";
 import {
@@ -172,21 +173,43 @@ export async function inspectAppliedActivation(
     ids.add(Id);
     return { key: spec.key, id: Id, startedAt: state.StartedAt };
   });
-  if (evidence?.pair) evidence.pair.verify(bytes, activationDigest, running);
-  else
-    insist(
-      bytes ===
-        canonical({
-          schema: "pirate.web2-publishing-activation-applied/1",
-          planId: plan.planId,
-          planDigest: canonicalDigest(plan),
-          activationDigest,
-          containers: running,
-        }) +
-          "\n",
-      unsettled,
-      409,
-    );
+  if (evidence?.pair) {
+    evidence.pair.verify(bytes, activationDigest, running, Boolean(staged));
+  } else {
+    const receipt = (containers: typeof running) =>
+      canonical({
+        schema: "pirate.web2-publishing-activation-applied/1",
+        planId: plan.planId,
+        planDigest: canonicalDigest(plan),
+        activationDigest,
+        containers,
+      }) + "\n";
+    if (bytes !== receipt(running)) {
+      insist(!staged, unsettled, 409);
+      let rows: unknown;
+      try {
+        const parsed = JSON.parse(bytes);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          rows = (parsed as Record<string, unknown>).containers;
+        }
+      } catch {
+        insist(false, unsettled, 409);
+      }
+      insist(
+        Array.isArray(rows) &&
+          recordedLifetime(rows, running) === "earlier" &&
+          bytes ===
+            receipt(
+              running.map((row, i) => ({
+                ...row,
+                startedAt: (rows[i] as { startedAt: string }).startedAt,
+              })),
+            ),
+        unsettled,
+        409,
+      );
+    }
+  }
   await evidence?.stable();
   insist(
     (await readPrivateText(activationFile)) === signed &&

@@ -61,12 +61,21 @@ if the host loses its installation key. Never reassign the original hostname.
 
 The packaged CLI calls `runWeb2Service(configurationFile)` with ordinary DNS
 only. Telegram selection is independent. For a dedicated named installation,
-a trusted server in the verified service process can call
-`runWeb2Service(configurationFile, selectHostedOrigin)`. The callback only
-looks up preconfigured ports by host installation ID. Return the issuer,
-verifier and `expectedOrigin` from `hostedInstallationOrigin(scope)` for that
-installation. Throw on an unknown host. Keep each name kind disabled until
-its authority is ready. Supply the same selection on restart.
+`deploy/linux/web2-hosted-service.ts` provides the named-mode Linux startup
+entry point (`runHostedWeb2Service`, `launchHostedWeb2LocalInstallation`, and
+`openHostedWeb2ServiceInputs`). It reads and verifies a private signed
+installation registry (`pirate.web2-hosted-installation-registry/1`, mode `0600`
+in a `0700` directory) against a pinned Ed25519 `registryTrust` anchor, checks
+pairwise trust independence across the registry anchor and every `OriginScope`
+anchor (`issuer`, `verifier`, `installation.trust`, and enabled namespace
+authorities), verifies that each entry's `expectedOrigin` equals
+`hostedInstallationOrigin(scope)`, and builds a fail-closed
+`SelectWeb2HostedOrigin` callback via `createHostedOriginSelector` before
+delegating to `runWeb2Service(configurationFile, selectHostedOrigin)`. Any
+unknown installation ID, missing or drifted port trust/zone/kinds, or
+unavailable dependency fails closed before acquiring host control. Keep each
+name kind disabled until its authority is ready. Supply the same authenticated
+registry on every restart.
 
 The signed backend must export `createHostedWeb2BootstrapInputs`. It checks
 the expected origin against the signed policy and parsed ingress before
@@ -74,11 +83,44 @@ opening host control. The Wizard checks it again on allocation and reopen.
 An explicit named selection disables ordinary DNS for that installation.
 There is no CLI, environment, boot JSON or browser switch for this callback.
 
-The server composition still needs an authenticated installation registry,
-independent authority pins, installation proof, current registry observations,
-issuer custody and an operator for routing and TLS. The offline tests use
-simulated registry observations and custody. They do not qualify the installed
-service, public routing or certificate issuance.
+Run `node --test test/web2-hosted-service-entry.test.ts` for the offline Linux
+startup integration check covering registry verification, fail-closed
+dependency boundaries, ordinary Web2 preservation, and restart consistency for
+both ENS and HNS.
+
+## Remaining infrastructure before live hosted naming
+
+This entry point is offline-testable only and does not establish live readiness
+or alter any sealed release image. The following infrastructure remains
+required before live hosted naming can be qualified:
+
+1. Live namespace observers. No live ENS or HNS observer exists in product
+   source yet. Any future HNS test must verify the target TLD's live on-chain
+   ownership, expiry, and resource record read-only through a synced `hsd` or
+   `hnsd` reader before any mutation rather than relying on an inferred HIP-5
+   record literal, and must never use or mutate `.pirate`.
+2. Async remote custody and writer fencing. `OriginCheckpoints` and
+   `ArchiveWitness` remain synchronous local simulations with no independent
+   physical failure domain or external exclusive writer lease. Converting them
+   to an async protocol backed by separately hosted linearizable storage with
+   fencing tokens is required before live issuance.
+3. Live issuer, installation signer, and ingress automation. A deployed issuer
+   service, per-installation `prove` signer, dedicated hosting DNS zone, edge
+   routing with `Host` enforcement, and public port 443 ACME TLS provisioning
+   (serving `/.well-known/pirate-community.json` with `200`, `no-store`, no
+   redirects, and no cached `Age`) remain out of scope for this offline entry
+   point.
+4. Origin revocation and suspension orchestration. As noted in
+   `docs/self-hosting/hosted-origin/CUSTODY.md`, `services/hosted-origin-*`
+   does not include controller transfer, suspension, or revocation workflows.
+   Edge ingress teardown, matching DNS record removal with readback, and ledger
+   tombstoning must be built as net-new operator control-plane scope.
+5. Sealed release packaging and acceptance sequencing. Including this entry
+   point in a deployed candidate requires a fresh reviewed release build and
+   independent ENS and HNS acceptance runs. If Dance is included in the
+   generation-1 `privatePracticeTemplate` and exercised during acceptance, the
+   controller must call `POST /api/dance/songs/:postId` after first-song
+   publication before Dance becomes visible.
 
 The issuer needs a private ledger per zone and an independently retained
 current checkpoint. Provision a fresh ledger only for a new zone. Serialize

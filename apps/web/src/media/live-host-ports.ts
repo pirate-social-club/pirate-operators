@@ -12,7 +12,7 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
           height: { ideal: 720 },
           frameRate: { ideal: 30, max: 30 },
         },
-        audio: true,
+        audio: options?.audio ?? true,
       }),
     ...liveClient(csrf),
     startCapture: async (input) => {

@@ -163,6 +163,7 @@ import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
@@ -220,6 +221,7 @@ import {
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
 import { rewardProfile } from "../packages/rewards/validation.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import {
@@ -1166,11 +1168,46 @@ async function communityFetchBusiness(
       return { config, ports: runtime };
     };
     const ready = () => checkReleaseReady();
+    const resolveDanceRuntime = async (knownConfig: CommunityConfig) => {
+      if (
+        !ports.privateDance ||
+        (web2 &&
+          !hasProvidedDance &&
+          env.DANCE_PRODUCTION_INPUTS === undefined &&
+          (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
+      )
+        return null;
+      try {
+        const runtime = await ports.privateDance(knownConfig);
+        if (
+          web2 &&
+          privatePractice?.activities.dance &&
+          !env.DANCE_PRODUCTION_INPUTS
+        ) {
+          insist(
+            runtime.privateV2 &&
+              runtime.privateV2.policyHash ===
+                privatePractice.activities.dance.policyHash,
+            "dance_private_v2_runtime_required",
+            503,
+          );
+        }
+        return runtime;
+      } catch {
+        return null;
+      }
+    };
     // Display only: whether this account sees release controls. The release
     // API checks the same authority again before every reservation and seal.
-    const sessionPublisher = async (accountId: string, wallet: string) => {
+    const sessionPublisher = async (
+      accountId: string,
+      wallet: string,
+      knownConfig?: CommunityConfig | null,
+    ) => {
       try {
-        const config = await configuration(true);
+        const config =
+          knownConfig === undefined ? await configuration(true) : knownConfig;
+        if (!config) return false;
         if (ownerOnly(config.policies.admission)) {
           const runtime =
             ports.releaseRuntime?.(config) ??
@@ -1193,6 +1230,34 @@ async function communityFetchBusiness(
         )
           .bind(accountId)
           .first());
+      } catch {
+        return false;
+      }
+    };
+    // Display only: whether this account sees the controller Dance bootstrap
+    // action on published songs. POST /api/dance/songs/:postId enforces
+    // controller authority and runtime policy on every write.
+    const sessionDanceBootstrap = async (
+      wallet: string,
+      knownConfig?: CommunityConfig | null,
+    ) => {
+      try {
+        const config =
+          knownConfig === undefined ? await configuration(true) : knownConfig;
+        if (
+          !config ||
+          typeof config.controller !== "string" ||
+          wallet.toLowerCase() !== config.controller.toLowerCase()
+        )
+          return false;
+        if (
+          web2 &&
+          (!privatePractice?.activities.dance ||
+            env.DANCE_PRODUCTION_INPUTS !== undefined)
+        )
+          return false;
+        const runtime = await resolveDanceRuntime(config);
+        return Boolean(runtime?.privateV2);
       } catch {
         return false;
       }
@@ -1235,49 +1300,9 @@ async function communityFetchBusiness(
               ]);
             })()
           : undefined;
-      if (web2 && profile.mode === "simulated") {
-        insist(
-          env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
-          "web2_simulated_rewards_megapot_rpc_refused",
-          503,
-        );
-      }
-      const web2LiveMegapotRpcUrl =
-        web2 && profile.mode === "live-testnet"
-          ? (() => {
-              insist(
-                profile.rehearsal === undefined &&
-                  profile.rehearsalHistory === undefined,
-                "web2_live_rewards_rehearsal_refused",
-                503,
-              );
-              insist(
-                env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
-                  env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
-                  env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
-                "web2_live_rewards_simulated_input_refused",
-                503,
-              );
-              insist(
-                env.REWARDS_RESULT_SOURCE_JSON === undefined,
-                "web2_live_rewards_result_source_refused",
-                503,
-              );
-              assertPublicHttpsRewardsUrl(
-                profile.rpcUrl,
-                "web2_live_rewards_rpc_invalid",
-                503,
-              );
-              const rpcUrl =
-                env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
-              assertPublicHttpsRewardsUrl(
-                rpcUrl,
-                "web2_live_rewards_megapot_rpc_invalid",
-                503,
-              );
-              return rpcUrl;
-            })()
-          : undefined;
+      const web2LiveMegapotRpcUrl = web2
+        ? validateWeb2RewardsPolicy(env, profile)
+        : undefined;
       const web2RewardsMode =
         web2 &&
         (profile.mode === "simulated" || profile.mode === "live-testnet");
@@ -1689,6 +1714,7 @@ async function communityFetchBusiness(
         )
           .bind(session.account_id)
           .first<{ evm_address: string; verified_at: number }>();
+      const sessionConfig = await configuration(true).catch(() => null);
       const view: CommunitySessionView = {
         authenticated: true,
         authorId: session.author_id,
@@ -1712,8 +1738,16 @@ async function communityFetchBusiness(
                 ),
               () => "pending" as const,
             ),
-        publisher: await sessionPublisher(session.account_id, session.wallet),
+        publisher: await sessionPublisher(
+          session.account_id,
+          session.wallet,
+          sessionConfig,
+        ),
         liveHost: isLiveHost(env, session.wallet),
+        danceBootstrap: await sessionDanceBootstrap(
+          session.wallet,
+          sessionConfig,
+        ),
       };
       return reply(view);
     }
@@ -1809,7 +1843,7 @@ async function communityFetchBusiness(
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
       return { config, ports: runtime };
-    });
+    }, ports.now);
     if (live) {
       // Include the time to read the playlist or segment. Binary responses
       // bypass reply(), and JSON replies were created before this measurement.
@@ -1973,35 +2007,7 @@ async function communityFetchBusiness(
     const config = await configuration();
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
-    const danceRuntime = async () => {
-      if (
-        !ports.privateDance ||
-        (web2 &&
-          !hasProvidedDance &&
-          env.DANCE_PRODUCTION_INPUTS === undefined &&
-          (!privatePractice?.activities.dance || !hasWeb2PrivateDanceV2Bindings(env)))
-      )
-        return null;
-      try {
-        const runtime = await ports.privateDance(config);
-        if (
-          web2 &&
-          privatePractice?.activities.dance &&
-          !env.DANCE_PRODUCTION_INPUTS
-        ) {
-          insist(
-            runtime.privateV2 &&
-              runtime.privateV2.policyHash ===
-                privatePractice.activities.dance.policyHash,
-            "dance_private_v2_runtime_required",
-            503,
-          );
-        }
-        return runtime;
-      } catch {
-        return null;
-      }
-    };
+    const danceRuntime = () => resolveDanceRuntime(config);
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"
@@ -2192,7 +2198,7 @@ async function communityFetchBusiness(
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: await publicSongViews(env.DB, config, publicReads),
-        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId),
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
       };
       return reply(feed);
     }
@@ -2664,6 +2670,73 @@ async function alignWeb2Karaoke(
     );
   }
 }
+/** Shared Web2 rewards policy validation enforced by both request and scheduled paths. */
+function validateWeb2RewardsPolicy(
+  env: CommunityEnv,
+  profile: RewardsProfile,
+): string | undefined {
+  if (profile.mode === "simulated") {
+    insist(
+      env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,
+      "web2_simulated_rewards_megapot_rpc_refused",
+      503,
+    );
+    return undefined;
+  }
+  if (profile.mode === "live-testnet") {
+    insist(
+      profile.rehearsal === undefined &&
+        profile.rehearsalHistory === undefined,
+      "web2_live_rewards_rehearsal_refused",
+      503,
+    );
+    insist(
+      env.WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC === undefined &&
+        env.WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL === undefined &&
+        env.WEB2_REWARDS_SIMULATED_VERY_VERIFIER_URL === undefined,
+      "web2_live_rewards_simulated_input_refused",
+      503,
+    );
+    insist(
+      env.REWARDS_RESULT_SOURCE_JSON === undefined,
+      "web2_live_rewards_result_source_refused",
+      503,
+    );
+    assertPublicHttpsRewardsUrl(
+      profile.rpcUrl,
+      "web2_live_rewards_rpc_invalid",
+      503,
+    );
+    const rpcUrl =
+      env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
+    assertPublicHttpsRewardsUrl(
+      rpcUrl,
+      "web2_live_rewards_megapot_rpc_invalid",
+      503,
+    );
+    return rpcUrl;
+  }
+  return undefined;
+}
+/** Read-only reward claim expiry, payment reconciliation, and treasury audit
+ * for an eligible Web2 community with Rewards enabled by policy. Never
+ * submits or retries a payment. */
+async function maintainWeb2Rewards(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+) {
+  const privatePractice = communityPrivatePractice(env, deployment);
+  if (!privatePractice?.activities.rewards) return;
+  const profile = requirePrivateRewards(env, privatePractice);
+  validateWeb2RewardsPolicy(env, profile);
+  await reconcileRewardPayments(
+    env.DB,
+    profile,
+    ports.rewards?.chain,
+    ports.now,
+  );
+}
 export async function communityScheduled(
   env: CommunityEnv,
   provided?: CommunityDependencies,
@@ -2681,15 +2754,35 @@ export async function communityScheduled(
       (async () => {
         await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
         await recoverLivePublications(env);
-        await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
-        const [study] = await Promise.allSettled([
-          maintainWeb2Study(env, deployment, ports, config),
-          alignWeb2Karaoke(env, deployment, ports, config),
+        const [liveCleanup, studyWork] = await Promise.allSettled([
+          cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
+          (async () => {
+            await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
+            const [study] = await Promise.allSettled([
+              maintainWeb2Study(env, deployment, ports, config),
+              alignWeb2Karaoke(env, deployment, ports, config),
+            ]);
+            if (study.status === "rejected") throw study.reason;
+          })(),
         ]);
-        if (study.status === "rejected") throw study.reason;
+        const subErrors = [
+          ...(liveCleanup.status === "rejected" ? [liveCleanup.reason] : []),
+          ...(studyWork.status === "rejected" ? [studyWork.reason] : []),
+        ];
+        if (subErrors.length > 1) throw new AggregateError(subErrors, "community_scheduled_failed");
+        if (subErrors.length) throw subErrors[0];
       })(),
     ]);
     const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
+    // Read-only payment reconciliation, claim expiry, and treasury audit run
+    // last so a slow or failing reward RPC cannot hold media, job recovery,
+    // Study retention, or Study/Karaoke maintenance. Failures remain isolated
+    // and visible to the scheduler. It never submits or retries a payment.
+    try {
+      await maintainWeb2Rewards(env, deployment, ports);
+    } catch (error) {
+      errors.push(error);
+    }
     if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
     if (errors.length) throw errors[0];
     return;
@@ -2718,6 +2811,16 @@ export async function communityScheduled(
   }
   try {
     await recoverLivePublications(env);
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await cleanupExpiredLiveReplayMedia(
+      env.DB,
+      env.MEDIA,
+      deployment.directoryProfile.communityId,
+      provided?.now,
+    );
   } catch (error) {
     failures.push(error);
   }

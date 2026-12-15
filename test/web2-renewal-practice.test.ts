@@ -107,6 +107,22 @@ test("only an unchanged signed practice and publishing pair can attest live inst
   );
   await put(approval, confirmed);
   const latest = { ...applied, containers: roll() };
+  assert.deepEqual(await inspect(), active);
+  await put(receipt, { ...practice, publishingActivationDigest: "a".repeat(64) });
+  await assert.rejects(inspect);
+  await put(receipt, practice);
+  // Both receipts predate the observation, but neither covers the other.
+  await put(file, {
+    ...applied,
+    privatePracticeActivationDigest: ppDigest,
+    containers: [applied.containers[0], latest.containers[1]],
+  });
+  await assert.rejects(inspect);
+  const tied = { ...applied, containers: practice.containers };
+  await put(file, tied);
+  await assert.rejects(inspect);
+  await put(file, { ...tied, privatePracticeActivationDigest: ppDigest });
+  assert.deepEqual(await inspect(), active);
   await put(file, latest);
   await assert.rejects(inspect);
   await put(file, { ...latest, privatePracticeActivationDigest: ppDigest });

@@ -13,6 +13,14 @@ export interface ShellDanceNavigation {
   postHref(postId: string): string;
   open(href: string): void;
 }
+export interface ShellDanceSongBootstrap {
+  pending(postId: string): boolean;
+  busy(): boolean;
+  status(
+    postId: string,
+  ): { readonly kind: "ready" | "error"; readonly message: string } | null;
+  enable(postId: string): void;
+}
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
   readonly joined: boolean;
@@ -41,6 +49,8 @@ export interface ShellIntegrations {
   communityMembership?: ShellCommunityMembership;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
+  /** Controller-only song bootstrap action for POST /api/dance/songs/:postId. */
+  danceSongBootstrap?: ShellDanceSongBootstrap;
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;

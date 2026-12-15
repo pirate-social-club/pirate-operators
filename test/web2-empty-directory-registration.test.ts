@@ -9,7 +9,7 @@ import { preparePin } from "../packages/community/ipfs.ts";
 import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
-import { authenticateWeb2InstallEnrollment, authenticateWeb2InstallationAuthorization } from "../deploy/linux/web2-profile-authority.ts";
+import { authenticateWeb2InstallEnrollment, authenticateWeb2InstallationAuthorization, readWeb2InstallationDirectory } from "../deploy/linux/web2-profile-authority.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import {
   inspectCommunityIngress,
@@ -112,18 +112,33 @@ test(
       installationId: _install,
       ...directoryDeployment
     } = draft.enrollment.profile;
-    const installEvidence = await authenticateWeb2InstallationAuthorization(
-      {
-        client: hosted.client,
-        deployment: directoryDeployment,
-        send: communityIpfsTransport(deployment),
-        now: () => BigInt(Math.floor(Date.now() / 1000)),
-        maxSafeBlockAgeSeconds: 600n,
-        registrar: hosted.policy.registrar,
-        registrarRevision: 1n,
-      },
-      draft,
-    );
+    const authority = {
+      client: hosted.client,
+      deployment: directoryDeployment,
+      send: communityIpfsTransport(deployment),
+      now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: 600n,
+      registrar: hosted.policy.registrar,
+      registrarRevision: 1n,
+    };
+    const installEvidence = await authenticateWeb2InstallationAuthorization(authority, draft);
+    // Authority checks recur at the Docker boundary. An empty Directory must
+    // cost the same number of history requests regardless of its age.
+    const before = hosted.state.logStarts.length;
+    for (let pass = 0; pass < 2; pass++) {
+      const observed = await authenticateWeb2InstallEnrollment(authority, draft);
+      assert.equal(observed.schema, "pirate.linux-web2-installation-authorization/1");
+      assert.equal(hosted.state.logStarts.length, before, "empty Directory must not scan historical logs");
+    }
+    for (const fault of ["failContractReads", "corruptRevert", "changeBlockHash"] as const) {
+      hosted.state[fault] = true;
+      try {
+        await assert.rejects(authenticateWeb2InstallEnrollment(authority, draft));
+      } finally {
+        hosted.state[fault] = false;
+      }
+    }
+    assert.equal(hosted.state.sendCount, 0);
 
     const keys = generateKeyPairSync("ed25519"),
       trust = {
@@ -407,11 +422,42 @@ test(
         controllerSignature: unregisteredPrepared.auth.controllerSignature,
       },
     });
+    // A binding exists even when an RPC omits its log. An earlier approval
+    // cannot substitute for the missing registration proof.
+    hosted.state.omitLogs = true;
+    try {
+      await assert.rejects(
+        authenticateWeb2InstallEnrollment(restartAuthority, draft, undefined, BigInt(prepared.e.expiresAt) - 1n),
+        /install_registration_event_missing/,
+      );
+    } finally {
+      hosted.state.omitLogs = false;
+    }
     const expiryWait = prepared.e.expiresAt * 1000 - Date.now() + 1000;
     if (expiryWait > 0) await new Promise((resolve) => setTimeout(resolve, expiryWait));
     const restartEvidence = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
     assert.equal(restartEvidence.schema, "pirate.linux-web2-enrollment-evidence/1");
     assert.equal(restartEvidence.transactionHash, transactionHash);
+    const afterDiscovery = hosted.state.logStarts.length;
+    const repeated = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
+    assert.equal(repeated.schema, "pirate.linux-web2-enrollment-evidence/1");
+    assert.equal(repeated.transactionHash, transactionHash);
+    // The activation and first publication checks run on the same host RPC
+    // client. Both need fresh state without rereading the pre-install period.
+    const directory = await readWeb2InstallationDirectory({ ...restartAuthority }, input.profile);
+    assert.equal(directory.configurationEvidence.log.transactionHash, transactionHash);
+    assert.equal(directory.config.configurationRevision, 1);
+    const readback = hosted.state.logStarts.slice(afterDiscovery);
+    assert(readback.length > 0, "current configuration still requires live readback");
+    assert(readback.every(start => start >= BigInt(restartEvidence.registrationBlock)),
+      "repeat checks must not scan pre-registration history");
+    assert.equal(hosted.state.sendCount, 1);
+    hosted.state.failContractReads = true;
+    try {
+      await assert.rejects(authenticateWeb2InstallEnrollment(restartAuthority, draft));
+    } finally {
+      hosted.state.failContractReads = false;
+    }
     await assert.rejects(
       authenticateWeb2InstallEnrollment(restartAuthority, unregisteredDraft),
       /install_enrollment_authorization_expired/,

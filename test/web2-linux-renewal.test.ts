@@ -330,7 +330,7 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
       if (installed) {
         const tracking = installed.observation.resources[0].actual.State;
         const start = tracking.StartedAt;
-        tracking.StartedAt = "2026-12-12T12:00:00.000000001Z";
+        tracking.StartedAt = "2026-12-10T12:00:00Z";
         await assert.rejects(reopened.act(authorize, approval, draft));
         tracking.StartedAt = start;
       }
@@ -742,6 +742,14 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
         const readCutover = async (digest = approvalDigest) =>
           (await open(digest)).confirmedRenewal(draft);
         await assert.rejects(readCutover());
+        const stagedReview = async () =>
+          (await open(approvalDigest, undefined, true)).confirmedRenewal(draft);
+        await stagedReview();
+        const state = installed.observation.resources[0].actual.State;
+        const originalStart = state.StartedAt;
+        state.StartedAt = "2026-12-12T12:00:00.000000001Z";
+        await assert.rejects(stagedReview, { code: "web2_renewal_host_unsettled" });
+        state.StartedAt = originalStart;
         const restarted = structuredClone(installed.applied);
         restarted.activationDigest = retained;
         for (const c of restarted.containers)
