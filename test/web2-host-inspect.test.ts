@@ -1896,7 +1896,7 @@ test("inspectWeb2Host keeps offline default and wires opt-in continuity snapshot
         });
       }
       if (url.pathname === `/api/public/posts/${SAMPLE_POST_ID}/audio`) {
-        return new Response(audioBytes, {
+        return new Response(Uint8Array.from(audioBytes), {
           status: 206,
           headers: {
             "content-type": "audio/mpeg",

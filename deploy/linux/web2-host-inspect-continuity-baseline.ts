@@ -248,10 +248,17 @@ export function compareContinuityBaseline(
     }
   }
 
-  if (baseline.authenticated.status === "verified") {
-    if (current.authenticated.status === "sign_in_pending") {
-      push("authenticated.status", "authenticated_sign_in_pending", "Authenticated session is now guest, expired, or missing.");
-    } else if (current.authenticated.status !== "verified") {
+  if (
+    baseline.authenticated.status === "sign_in_pending" ||
+    current.authenticated.status === "sign_in_pending"
+  ) {
+    push(
+      "authenticated.status",
+      "authenticated_sign_in_pending",
+      "Authenticated continuity is pending sign-in on baseline or current snapshot.",
+    );
+  } else if (baseline.authenticated.status === "verified") {
+    if (current.authenticated.status !== "verified") {
       push("authenticated.status", "authenticated_not_checked", "Baseline included verified authenticated continuity, but current check did not request it.");
     } else {
       if (current.authenticated.authorIdSha256 !== baseline.authenticated.authorIdSha256)

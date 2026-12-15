@@ -225,6 +225,25 @@ export async function captureWeb2HostContinuity(
   if (!expectedCommunityId || !BYTES32_RE.test(expectedCommunityId)) {
     throw new Web2HostInspectError("identity_mismatch", "continuity", "communityId", "Signed host communityId is required for continuity inspection.");
   }
+  // Validate runtime session origin binding and token format BEFORE any network call.
+  if (options.runtimeSession) {
+    if (options.runtimeSession.expectedOrigin !== canonicalOrigin.origin) {
+      throw new Web2HostInspectError(
+        "continuity_auth_origin_mismatch",
+        "continuity",
+        "runtimeSession.expectedOrigin",
+        "Runtime session expectedOrigin disagrees with signed canonical installation origin.",
+      );
+    }
+    if (!SESSION_TOKEN_RE.test(options.runtimeSession.sessionToken)) {
+      throw new Web2HostInspectError(
+        "continuity_auth_invalid",
+        "continuity",
+        "runtimeSession.sessionToken",
+        "Runtime session token must be a 64-hex community session.",
+      );
+    }
+  }
   const transport = options.transport ?? ((r) => fetch(r));
 
   // 1. Public community summary
@@ -339,6 +358,10 @@ export async function captureWeb2HostContinuity(
     if (audioRes.status !== 206) {
       throw new Web2HostInspectError("continuity_audio_invalid", "continuity", audioPath, `Audio range request returned HTTP ${audioRes.status} instead of 206.`);
     }
+    const audioMime = (audioRes.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (audioMime !== "audio/mpeg") {
+      throw new Web2HostInspectError("continuity_audio_invalid", "continuity", audioPath, "Audio 206 response must have Content-Type audio/mpeg.");
+    }
     const contentRange = audioRes.headers.get("content-range") ?? "";
     const crMatch = CONTENT_RANGE_RE.exec(contentRange);
     const audioBytes = await readBoundedBytes(audioRes, MAX_AUDIO_RANGE_BYTES, audioPath);
@@ -380,14 +403,6 @@ export async function captureWeb2HostContinuity(
     if (!options.authenticatedTransport && !options.runtimeSession) {
       authenticated = { status: "sign_in_pending", reason: "missing_runtime_auth" };
     } else {
-      if (options.runtimeSession) {
-        if (options.runtimeSession.expectedOrigin !== canonicalOrigin.origin) {
-          throw new Web2HostInspectError("continuity_auth_origin_mismatch", "continuity", "runtimeSession.expectedOrigin", "Runtime session expectedOrigin disagrees with signed canonical installation origin.");
-        }
-        if (!SESSION_TOKEN_RE.test(options.runtimeSession.sessionToken)) {
-          throw new Web2HostInspectError("continuity_auth_invalid", "continuity", "runtimeSession.sessionToken", "Runtime session token must be a 64-hex community session.");
-        }
-      }
       const authTransport = options.authenticatedTransport ?? ((req: Request) => {
         const target = new URL(req.url);
         if (target.origin !== canonicalOrigin.origin) {

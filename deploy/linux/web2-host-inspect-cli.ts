@@ -3,6 +3,7 @@
  * optional publication job. Offline by default; --chain-read opts into
  * read-only safe-head and receipt-slot verification via the installed backend
  * rpcTransportUrl only. Zero mutations, zero secrets in output or errors. */
+import { fstatSync, readlinkSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspectWeb2Host, Web2HostInspectError } from "./web2-host-inspect.ts";
@@ -31,6 +32,7 @@ export function parseInspectCliArgs(argv: readonly string[]): ParsedInspectCliAr
   let jobId: string | undefined;
   let chainRead = false;
   let continuity = false;
+  let continuityFlag = false;
   let baselineFile: string | undefined;
   let samplePostId: string | undefined;
   let authSessionStdin = false;
@@ -46,7 +48,8 @@ export function parseInspectCliArgs(argv: readonly string[]): ParsedInspectCliAr
       if (chainRead) throw new Error("invalid_cli_arguments");
       chainRead = true;
     } else if (arg === "--continuity") {
-      if (continuity && baselineFile === undefined) throw new Error("invalid_cli_arguments");
+      if (continuityFlag) throw new Error("invalid_cli_arguments");
+      continuityFlag = true;
       continuity = true;
     } else if (arg === "--baseline") {
       const next = argv[++i];
@@ -102,6 +105,52 @@ export function parseInspectCliArgs(argv: readonly string[]): ParsedInspectCliAr
 }
 
 async function readBoundedStdin(maxBytes = 4096): Promise<string> {
+  if (process.stdin.isTTY) {
+    throw new Web2HostInspectError(
+      "continuity_auth_invalid",
+      "cli",
+      "stdin",
+      "Runtime session stdin must be an anonymous pipe, not a terminal.",
+    );
+  }
+  let stat;
+  try {
+    stat = fstatSync(0);
+  } catch {
+    throw new Web2HostInspectError(
+      "continuity_auth_invalid",
+      "cli",
+      "stdin",
+      "Unable to verify runtime session stdin descriptor.",
+    );
+  }
+  if (!stat.isFIFO()) {
+    throw new Web2HostInspectError(
+      "continuity_auth_invalid",
+      "cli",
+      "stdin",
+      "Runtime session stdin must be an anonymous pipe, not a file.",
+    );
+  }
+  let fdTarget: string;
+  try {
+    fdTarget = readlinkSync("/proc/self/fd/0");
+  } catch {
+    throw new Web2HostInspectError(
+      "continuity_auth_invalid",
+      "cli",
+      "stdin",
+      "Unable to verify anonymous pipe identity on stdin.",
+    );
+  }
+  if (!/^pipe:\[\d+\]$/.test(fdTarget)) {
+    throw new Web2HostInspectError(
+      "continuity_auth_invalid",
+      "cli",
+      "stdin",
+      "Runtime session stdin must be an anonymous pipe, not a named FIFO.",
+    );
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of process.stdin) {

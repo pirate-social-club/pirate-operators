@@ -46,7 +46,7 @@ const AUTHOR_ID = "0x" + "33".repeat(32);
 const ACCOUNT_ID = "acct-private-uuid-987654321";
 const MOSS_ADDRESS = "0x00000000000000000000000000000000000000ee";
 const SECRET_CSRF = "csrf-secret-token-never-emit";
-const SECRET_SESSION_TOKEN = "a".repeat(64);
+const SECRET_SESSION_TOKEN = "fa3b".repeat(16);
 const SECRET_COOKIE = `__Host-community_session=${SECRET_SESSION_TOKEN}`;
 const PRIVATE_DISPLAY_NAME = "Private Operator Handle";
 const PRIVATE_BIO = "Private continuity test bio";
@@ -174,7 +174,7 @@ function makeOriginTransport(state: MockOriginState) {
       const post = state.posts.find((p) => p.postId === audioMatch[1]);
       if (!post) return new Response("not found", { status: 404 });
       if (state.badAudioStatus) {
-        return new Response(post.audio, { status: state.badAudioStatus });
+        return new Response(Uint8Array.from(post.audio), { status: state.badAudioStatus });
       }
       const range = request.headers.get("range") ?? "bytes=0-1023";
       const m = /^bytes=(\d+)-(\d+)$/.exec(range);
@@ -182,7 +182,7 @@ function makeOriginTransport(state: MockOriginState) {
       const start = Number(m[1]);
       const end = Math.min(Number(m[2]), post.audio.byteLength - 1);
       const slice = post.audio.subarray(start, end + 1);
-      return new Response(slice, {
+      return new Response(Uint8Array.from(slice), {
         status: 206,
         headers: {
           "content-type": "audio/mpeg",
@@ -282,7 +282,7 @@ test("public continuity verifies clipped 206 audio, ignores volatile proof metad
     (err: unknown) => err instanceof Web2HostInspectError && err.code === "continuity_proof_invalid",
   );
 
-  // Full short audio SHA-256 mismatch against proof audio sha256 fails closed.
+  // Full short audio SHA-256 mismatch against proof audio sha256 fails closed (with valid audio/mpeg MIME).
   const tamperedAudio = new Uint8Array(AUDIO_A_BYTES);
   tamperedAudio[0] ^= 0xff;
   await assert.rejects(
@@ -290,15 +290,71 @@ test("public continuity verifies clipped 206 audio, ignores volatile proof metad
       enabled: true,
       transport: async (req) =>
         new URL(req.url).pathname.endsWith("/audio")
-          ? new Response(tamperedAudio, {
+          ? new Response(Uint8Array.from(tamperedAudio), {
               status: 206,
-              headers: { "content-range": `bytes 0-${tamperedAudio.byteLength - 1}/${tamperedAudio.byteLength}` },
+              headers: {
+                "content-type": "audio/mpeg",
+                "content-range": `bytes 0-${tamperedAudio.byteLength - 1}/${tamperedAudio.byteLength}`,
+              },
             })
           : transport(req),
       baseline,
     }),
     (err: unknown) => err instanceof Web2HostInspectError && err.code === "continuity_audio_invalid",
   );
+
+  // Non-audio/mpeg MIME type on 206 audio fails closed.
+  await assert.rejects(
+    captureWeb2HostContinuity(hostContext(), {
+      enabled: true,
+      transport: async (req) =>
+        new URL(req.url).pathname.endsWith("/audio")
+          ? new Response(Uint8Array.from(AUDIO_A_BYTES), {
+              status: 206,
+              headers: {
+                "content-type": "text/plain",
+                "content-range": `bytes 0-${AUDIO_A_BYTES.byteLength - 1}/${AUDIO_A_BYTES.byteLength}`,
+              },
+            })
+          : transport(req),
+      baseline,
+    }),
+    (err: unknown) => err instanceof Web2HostInspectError && err.code === "continuity_audio_invalid",
+  );
+
+  // Non-clipped 206 readback (bytes 0-1023/2048) on larger audio, plus missing-sample and changed-range diffs.
+  const largerSnap = await captureWeb2HostContinuity(hostContext(), {
+    enabled: true,
+    transport,
+    samplePostId: POST_B_ID,
+  });
+  assert.equal(largerSnap.public.samplePost?.contentRange, "bytes 0-1023/2048");
+  assert.equal(largerSnap.public.samplePost?.audioByteLength, 1024);
+  assert.equal(largerSnap.public.samplePost?.audioTotalBytes, 2048);
+
+  state.posts = [state.posts[1]!]; // Remove POST_B_ID from feed -> baseline diff reports sample_post_missing.
+  const missingSample = await captureWeb2HostContinuity(hostContext(), {
+    enabled: true,
+    transport,
+    baseline: largerSnap,
+  });
+  const missingDiff = compareContinuityBaseline(largerSnap, missingSample);
+  assert.equal(missingDiff.matched, false);
+  assert.ok(missingDiff.differences.some((d) => d.code === "sample_post_missing"));
+
+  const changedRangeDiff = compareContinuityBaseline(largerSnap, {
+    ...largerSnap,
+    public: {
+      ...largerSnap.public,
+      samplePost: { ...largerSnap.public.samplePost!, audioTotalBytes: 2049, contentRange: "bytes 0-1023/2049" },
+    },
+  });
+  assert.equal(changedRangeDiff.matched, false);
+  assert.ok(changedRangeDiff.differences.some((d) => d.code === "sample_post_audio_range_changed"));
+  state.posts = [
+    { postId: POST_B_ID, transactionHash: TX_B_HASH, blockNumber: "106", audio: AUDIO_B_BYTES },
+    { postId: POST_A_ID, transactionHash: TX_A_HASH, blockNumber: "105", audio: AUDIO_A_BYTES },
+  ];
 
   // Feed vs proof transactionHash mismatch fails closed.
   await assert.rejects(
@@ -454,22 +510,23 @@ test("runtime-only authenticated continuity hashes private fields, never leaks r
     profileBio: PRIVATE_BIO,
     profileRevision: 2,
   };
-  const { transport } = makeOriginTransport(state);
-  const authTransport = (req: Request) =>
-    transport(new Request(req, { headers: { ...Object.fromEntries(req.headers.entries()), cookie: SECRET_COOKIE } }));
+  const { transport, seen } = makeOriginTransport(state);
 
   const guest = await captureWeb2HostContinuity(hostContext(), {
     enabled: true,
     transport,
-    authenticatedTransport: authTransport,
+    runtimeSession: { expectedOrigin: CANONICAL_ORIGIN, sessionToken: SECRET_SESSION_TOKEN },
   });
   assert.equal(guest.authenticated.status, "sign_in_pending");
+  // Public endpoints never receive auth headers while private /api/session does.
+  assert.ok(seen.filter((r) => r.path.startsWith("/api/public/") || r.path === "/api/feed").every((r) => !r.hasAuth));
+  assert.ok(seen.some((r) => r.path === "/api/session" && r.hasAuth));
 
   state.sessionState = "verified";
   const baseline = await captureWeb2HostContinuity(hostContext(), {
     enabled: true,
     transport,
-    authenticatedTransport: authTransport,
+    runtimeSession: { expectedOrigin: CANONICAL_ORIGIN, sessionToken: SECRET_SESSION_TOKEN },
   });
   const serialized = JSON.stringify(baseline);
   for (const forbidden of [
@@ -479,27 +536,50 @@ test("runtime-only authenticated continuity hashes private fields, never leaks r
     PRIVATE_DISPLAY_NAME,
     PRIVATE_BIO,
     SECRET_CSRF,
+    SECRET_SESSION_TOKEN,
     SECRET_COOKIE,
   ]) {
     assert.equal(serialized.includes(forbidden), false, `snapshot must never leak ${forbidden}`);
   }
   assert.equal(baseline.authenticated.status, "verified");
   assert.equal(baseline.authenticated.profileRevision, 2);
+  assert.deepEqual(compareContinuityBaseline(baseline, baseline), { matched: true, differences: [] });
+
+  // Author, account, and wallet drift codes are each reported distinctly.
+  assert.ok(
+    compareContinuityBaseline(baseline, {
+      ...baseline,
+      authenticated: { ...baseline.authenticated, authorIdSha256: "0".repeat(64) },
+    }).differences.some((d) => d.code === "authenticated_author_changed"),
+  );
+  assert.ok(
+    compareContinuityBaseline(baseline, {
+      ...baseline,
+      authenticated: { ...baseline.authenticated, accountIdSha256: "0".repeat(64) },
+    }).differences.some((d) => d.code === "authenticated_account_changed"),
+  );
+  assert.ok(
+    compareContinuityBaseline(baseline, {
+      ...baseline,
+      authenticated: { ...baseline.authenticated, walletSha256: "0".repeat(64) },
+    }).differences.some((d) => d.code === "authenticated_wallet_changed"),
+  );
 
   state.profileDisplayName = "Changed Name";
   const drifted = await captureWeb2HostContinuity(hostContext(), {
     enabled: true,
     transport,
-    authenticatedTransport: authTransport,
+    runtimeSession: { expectedOrigin: CANONICAL_ORIGIN, sessionToken: SECRET_SESSION_TOKEN },
     baseline,
   });
   const profileDiff = compareContinuityBaseline(baseline, drifted);
   assert.equal(profileDiff.matched, false);
   assert.ok(profileDiff.differences.some((d) => d.code === "authenticated_profile_changed"));
 
-  const expiredDiff = compareContinuityBaseline(baseline, guest);
-  assert.equal(expiredDiff.matched, false);
-  assert.ok(expiredDiff.differences.some((d) => d.code === "authenticated_sign_in_pending"));
+  // Pending auth on EITHER side of comparison must report a difference, never silently match.
+  assert.ok(compareContinuityBaseline(baseline, guest).differences.some((d) => d.code === "authenticated_sign_in_pending"));
+  assert.ok(compareContinuityBaseline(guest, baseline).differences.some((d) => d.code === "authenticated_sign_in_pending"));
+  assert.ok(compareContinuityBaseline(guest, guest).differences.some((d) => d.code === "authenticated_sign_in_pending"));
 
   // Missing runtime session when auth is requested reports sign_in_pending.
   const missingAuth = await captureWeb2HostContinuity(hostContext(), {
@@ -510,7 +590,8 @@ test("runtime-only authenticated continuity hashes private fields, never leaks r
   });
   assert.equal(missingAuth.authenticated.status, "sign_in_pending");
 
-  // Runtime session expectedOrigin mismatch is refused before any authenticated GET.
+  // Runtime session expectedOrigin mismatch is refused BEFORE any network call.
+  const beforeMismatchCount = seen.length;
   await assert.rejects(
     captureWeb2HostContinuity(hostContext(), {
       enabled: true,
@@ -519,6 +600,7 @@ test("runtime-only authenticated continuity hashes private fields, never leaks r
     }),
     (err: unknown) => err instanceof Web2HostInspectError && err.code === "continuity_auth_origin_mismatch",
   );
+  assert.equal(seen.length, beforeMismatchCount);
 
   // Private CORS header leak on /api/session is refused.
   state.privateCorsLeak = true;
@@ -613,6 +695,18 @@ test("CLI parser accepts continuity and baseline flags and refuses invalid combi
   );
   assert.throws(
     () => parseInspectCliArgs(["/var/lib/pirate/web2-local-installation.json", "--url", "https://evil.example"]),
+    /invalid_cli_arguments/,
+  );
+  // Repeated --continuity is refused even after --baseline.
+  assert.throws(
+    () =>
+      parseInspectCliArgs([
+        "/var/lib/pirate/web2-local-installation.json",
+        "--baseline",
+        "/tmp/baseline.json",
+        "--continuity",
+        "--continuity",
+      ]),
     /invalid_cli_arguments/,
   );
 });
