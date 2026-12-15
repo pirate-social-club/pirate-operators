@@ -84,10 +84,15 @@ test("CLI args reject --headless and unknown flags; stdin requires explicit mode
   assert.deepEqual(parseDriverArgs(["--origin", "http://127.0.0.1:4321", "--sound"]), {
     origin: "http://127.0.0.1:4321",
     sound: true,
-    promptTimeoutMs: 180_000,
+    promptTimeoutMs: 1_800_000,
     stepTimeoutMs: 960_000,
     pollIntervalMs: 1_000,
   });
+
+  assert.equal(
+    parseDriverArgs(["--origin", "http://127.0.0.1:4321", "--prompt-timeout-ms", "5000"]).promptTimeoutMs,
+    5000,
+  );
 
   // Explicit mode required before pairing.
   assert.throws(() => parseDriverInput(JSON.stringify({ pairingCode: "abc123" })));

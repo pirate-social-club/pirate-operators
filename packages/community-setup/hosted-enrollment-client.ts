@@ -133,7 +133,7 @@ export function createHostedEnrollmentClient(
     uncertainServerError = false,
   ) {
     let response: Response;
-    const deadline = AbortSignal.timeout(15_000);
+    const deadline = AbortSignal.timeout(60_000);
     try {
       response = await bounded(
         transport(policy.serviceOrigin + path, {

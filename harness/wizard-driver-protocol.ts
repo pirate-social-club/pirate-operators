@@ -150,10 +150,12 @@ function parseBoundedInt(raw: string | undefined, min: number, max: number): num
   return value;
 }
 
+export const DEFAULT_PROMPT_TIMEOUT_MS = 30 * 60_000;
+
 export function parseDriverArgs(argv: string[]): DriverCliOptions {
   let originRaw: string | undefined;
   let sound = false;
-  let promptTimeoutMs = 180_000;
+  let promptTimeoutMs = DEFAULT_PROMPT_TIMEOUT_MS;
   let stepTimeoutMs = 960_000;
   let pollIntervalMs = 1_000;
 

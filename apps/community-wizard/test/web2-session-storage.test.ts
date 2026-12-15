@@ -63,7 +63,10 @@ test("monotonic countdown avoids wall-clock skew and clamps at zero", () => {
 });
 
 test("formatSessionRemaining and warning threshold render compact readable text", () => {
-  assert.equal(formatSessionRemaining(3600), "60m 00s");
+  assert.equal(formatSessionRemaining(604800), "7d 00h");
+  assert.equal(formatSessionRemaining(604799), "6d 23h");
+  assert.equal(formatSessionRemaining(86399), "23h 59m");
+  assert.equal(formatSessionRemaining(3600), "1h 00m");
   assert.equal(formatSessionRemaining(3599), "59m 59s");
   assert.equal(formatSessionRemaining(65), "1m 05s");
   assert.equal(formatSessionRemaining(60), "1m 00s");

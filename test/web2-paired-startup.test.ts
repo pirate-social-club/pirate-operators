@@ -47,7 +47,7 @@ test("Web2 validates the retained Wizard, resumes under lease, then starts the p
       events.push("resume");
       if (failResume) throw Error("resume failed");
       if (loseLease) held = false;
-      offset += 6 * 60000;
+      offset += 31 * 60000;
     },
   });
   for (const [path, bytes] of [[marker, markerBytes], [journal, journalBytes]] as const) {
@@ -79,7 +79,7 @@ test("Web2 validates the retained Wizard, resumes under lease, then starts the p
     assert.deepEqual(events, ["validated", "resume", "listen"]);
     const reply = await fetch(paired.origin + "/pair", { method: "POST", redirect: "manual",
       headers: { Origin: paired.origin }, body: new URLSearchParams({ code: secret.toString("base64url") }) });
-    assert.equal(reply.status, 303, "six minutes of host startup must not consume the pairing window");
+    assert.equal(reply.status, 303, "31 minutes of host startup must not consume the pairing window");
     held = false;
     assert.equal((await fetch(paired.origin)).status, 403);
   } finally {
