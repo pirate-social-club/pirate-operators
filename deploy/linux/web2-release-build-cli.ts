@@ -7,14 +7,24 @@ import { isAbsolute, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildAndVerifyWeb2Release } from "./web2-release-build.ts";
 
+const SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+const SAFE_ERROR_PREFIX_PATTERN = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)+):/;
+
 function sanitizeErrorCode(error: unknown): string {
   const message =
     error instanceof Error && typeof error.message === "string"
       ? error.message.trim()
       : "";
-  const token = message.split(/[\s:;]/)[0] ?? "";
-  if (/^[a-zA-Z0-9_-]{3,96}$/.test(token)) {
-    return token;
+  if (
+    message.length >= 3 &&
+    message.length <= 96 &&
+    SAFE_ERROR_CODE_PATTERN.test(message)
+  ) {
+    return message;
+  }
+  const prefix = message.match(SAFE_ERROR_PREFIX_PATTERN)?.[1];
+  if (prefix && prefix.length >= 3 && prefix.length <= 96) {
+    return prefix;
   }
   return "web2_release_build_failed";
 }
