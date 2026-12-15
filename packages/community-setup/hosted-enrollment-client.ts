@@ -127,7 +127,11 @@ export function createHostedEnrollmentClient(
   clock = () => Math.floor(Date.now() / 1000),
 ) {
   const policy = ownPolicy(input);
-  async function post(path: string, body: unknown) {
+  async function post(
+    path: string,
+    body: unknown,
+    uncertainServerError = false,
+  ) {
     let response: Response;
     const deadline = AbortSignal.timeout(15_000);
     try {
@@ -197,6 +201,15 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("hosted_authorization_refused", 409);
         if (response.status === 409 && code === "enrollment_inactive")
           throw new CommunityError("enrollment_inactive", 409);
+        // A 5xx or 408 JSON reply on an active /redeem or a /status read
+        // leaves the outcome unknown (the service may already have dispatched
+        // registration), never a refusal; keep expired-at-start /redeem 5xx
+        // on hosted_request_refused so approval-expiry recovery still runs.
+        if (
+          uncertainServerError &&
+          (response.status >= 500 || response.status === 408)
+        )
+          throw new CommunityError("hosted_acknowledgement_unknown", 503);
         throw new CommunityError(
           "hosted_request_refused",
           response.status === 429 ? 429 : response.status >= 500 ? 503 : 409,
@@ -260,9 +273,13 @@ export function createHostedEnrollmentClient(
         ? {}
         : { installationCommitment }),
     };
+    const startedAt = clock();
+    const uncertainServerError =
+      path === "/status" || (path === "/redeem" && e.expiresAt > startedAt);
     const value = await post(
       path,
       proofs === undefined ? auth : { ...auth, recipientProofs: proofs },
+      uncertainServerError,
     );
     const status = hostedEnrollmentStatusFrom(value);
     insist(
