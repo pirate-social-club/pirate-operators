@@ -82,20 +82,32 @@ SHA-256 matches `carSha256`, and explicit server `ensConfig` (HTTPS `rpcUrl`,
 never authorize mirror publication or release bindings, and explicit ENS mirror
 admission is refused in exclusive hosted-origin named mode.
 
-Filebase bucket RPC uses the saved storage token through `mediaStorage.useToken`
-only on explicit operator confirmation bound to the saved ENS name and reviewed
-archive hashes. A preexisting IPNS key requires both exact `expectedIpns` and
-`allowCreate: false`, and must be visible in the bucket's `key/list`. A missing
-or occupied key label (`ens_key_missing`, `ens_key_mismatch`,
-`ens_key_ambiguous`, `ens_key_label_occupied`) must be reconciled by verifying
-key custody without implicit adoption or creating a replacement key.
+The operator confirms the ENS name and archive in the Wizard. The host uses
+the saved bucket token through `mediaStorage.useToken` for that publication
+and subsequent refreshes. To reuse a key, set `allowCreate: false` and supply
+the exact `expectedIpns`. Verify the key appears in the bucket's `key/list`.
+Resolve missing or conflicting keys before retrying. Never replace a key just
+because its label is unavailable.
 
-The ENS `contenthash` points to IPNS (`ipns://<key>`), which then resolves to
-the checked immutable `rootCid`. Filebase `name/publish` defaults to 48-hour
-validity and this Wizard does not refresh IPNS records automatically; republish
-when needed to keep the mirror reachable, and publication evidence older than
-48 hours is treated as stale rather than connected. Read-only Check again never
-mutates IPNS or touches the storage token.
+The ENS Content record points to `ipns://<key>`, which resolves to the checked
+`rootCid`. [Filebase RPC](https://filebase.com/docs/ipfs/rpc-api) documents a
+48-hour default validity and a separate five-minute resolver cache. It gives
+no maximum validity. Filebase describes [four-hour republication for managed
+Names](https://filebase.com/blog/unveiling-names-a-dive-into-ipns-on-filebase/).
+The RPC documentation makes no such promise for bucket keys.
+
+The running Web2 service renews the same IPNS record after 24 hours with
+`validity=48h`. Closing the Wizard or letting pairing expire leaves renewal
+running. The host checks for overdue work on startup, backs off after failures
+and drains any active refresh before closing storage.
+
+Each renewal requires the service lease, matching signed admission, the
+canonical site's active mirror entry, the original key and a recursive pin.
+A conflicting target stops the refresh. The host requires a successful
+publish reply and an uncached readback before recording success. It never
+creates keys, uploads archives or edits ENS during renewal. After 48 hours
+without confirmation, the Wizard shows “Refresh overdue”. Check again only
+reads ENS and the site's mirror configuration.
 
 The Wizard never modifies signed releases. To enable the immutable `rootCid` in
 `COMMUNITY_MIRRORS_JSON` while preserving existing mirrors, derive the next

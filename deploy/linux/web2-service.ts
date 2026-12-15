@@ -58,9 +58,14 @@ import {
   openInstalledCommunityDanceRenderer,
   type CommunityPackageDanceRenderer,
 } from "./community-dance-renderer-bootstrap.ts";
+import {
+  openInstalledCommunityEnsMirror,
+  type CommunityPackageEnsMirror,
+} from "./web2-ens-mirror.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import type { CommunitySpeechCredential } from "./community-speech-credential.ts";
 import type { Web2TelegramSetup } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import type { Web2EnsMirrorSetup } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 
 /** In-process only. Resolve already provisioned ports for this installation.
  * The issuer's candidate must match the signed ingress before allocation. */
@@ -82,6 +87,7 @@ export interface Web2BootstrapInputs {
   communitySpeech?: CommunityPackageSpeech;
   communityTelegram?: CommunityPackageTelegram;
   communityDanceRenderer?: CommunityPackageDanceRenderer;
+  communityEnsMirror?: CommunityPackageEnsMirror;
   /** Release only the foreground control lock after its listeners have stopped.
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
@@ -92,6 +98,7 @@ export interface Web2BootstrapInputs {
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
     telegram?: Web2TelegramSetup;
+    ensMirror?: Web2EnsMirrorSetup;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -456,6 +463,9 @@ export async function launchWeb2LocalInstallation(
   let danceRenderer:
     | Awaited<ReturnType<typeof openInstalledCommunityDanceRenderer>>
     | undefined;
+  let ensMirror:
+    | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
+    | undefined;
   try {
     if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
     if (inputs.communitySpeech) {
@@ -479,6 +489,14 @@ export async function launchWeb2LocalInstallation(
         inputs.communityDanceRenderer,
       );
     }
+    if (inputs.communityEnsMirror && storage) {
+      ensMirror = await openInstalledCommunityEnsMirror(
+        runtime.wizardDirectory,
+        inputs.binding,
+        storage.vault,
+        inputs.communityEnsMirror,
+      );
+    }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
       frontPort: runtime.frontPort,
@@ -497,8 +515,11 @@ export async function launchWeb2LocalInstallation(
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech ? {speechCredential:speech.vault} : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
+          ...(ensMirror ? {ensMirror:ensMirror.setup} : {}),
         }),
     });
+    // Start unattended IPNS renewal only after paired operator + runtime resume succeed.
+    ensMirror?.start();
     const pairingCode = secret.toString("base64url");
     secret.fill(0);
     let setupClose: Promise<void> | undefined,
@@ -519,6 +540,8 @@ export async function launchWeb2LocalInstallation(
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
+          // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
+          await ensMirror?.close();
           // Stop explicit service ingress first; closing only setup never does so.
           await installation.shutdownService();
           await closeSetup();
@@ -535,6 +558,7 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
+      await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
       await danceRenderer?.close();

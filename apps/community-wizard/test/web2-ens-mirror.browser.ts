@@ -322,7 +322,10 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     ).toBeVisible();
     await expect(page.getByText(rootCid, { exact: true })).toBeVisible();
     await expect(page.getByText("COMMUNITY_MIRRORS_JSON")).toBeVisible();
-    await expect(page.getByText("expire after 48 hours")).toBeVisible();
+    await expect(
+      page.getByText("This host keeps IPNS up to date."),
+    ).toBeVisible();
+    await expect(page.getByText("expire after 48 hours")).toHaveCount(0);
 
     // 3. Save ENS name.
     await page.getByLabel("ENS name").fill("Harbor.ETH");
@@ -419,7 +422,9 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
     await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
-    await expect(page.getByText("Republish needed")).toBeVisible();
+    await expect(page.getByText("Refresh overdue")).toBeVisible();
+    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
+    await expect(page.getByText(/IPNS refresh is overdue/)).toBeVisible();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });

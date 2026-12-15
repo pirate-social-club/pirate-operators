@@ -27,6 +27,14 @@ export interface EnsListenerProvider {
     keyLabel: string;
     expectedIpns?: string;
     allowCreate: boolean;
+    allowLostPublishRecovery?: boolean;
+    fetcher?: typeof fetch;
+  }): Promise<{ ipns: string; rootCid: string }>;
+  republishEnsListener?(input: {
+    token: string;
+    rootCid: string;
+    keyLabel: string;
+    expectedIpns: string;
     fetcher?: typeof fetch;
   }): Promise<{ ipns: string; rootCid: string }>;
   checkEnsContent(input: {

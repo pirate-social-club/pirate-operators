@@ -11,7 +11,11 @@ import {
   object,
 } from "../../../packages/community/common.ts";
 import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
-import { checkEnsContent, publishEnsListener } from "./ens-listener.ts";
+import {
+  checkEnsContent,
+  publishEnsListener,
+  republishEnsListener,
+} from "./ens-listener.ts";
 import {
   canonicalBareCid,
   canonicalBareIpnsKey,
@@ -51,12 +55,35 @@ export {
   type Web2EnsMirrorConfig,
 } from "./web2-ens-mirror-admission.ts";
 
+import {
+  computeNextRenewalRetrySeconds,
+  createEnsMirrorRenewalScheduler,
+  IPNS_PUBLISH_TTL_SECONDS,
+  IPNS_REFRESH_INTERVAL_SECONDS,
+  IPNS_RENEWAL_RETRY_INITIAL_SECONDS,
+  IPNS_RENEWAL_RETRY_MAX_SECONDS,
+  parseRenewalState,
+  type EnsMirrorRenewalSchedulerOptions,
+  type EnsMirrorRenewalState,
+  type EnsMirrorRenewalTickResult,
+} from "./web2-ens-mirror-renewal.ts";
+
+export {
+  IPNS_PUBLISH_TTL_SECONDS,
+  IPNS_REFRESH_INTERVAL_SECONDS,
+  IPNS_RENEWAL_CHECK_INTERVAL_MS,
+  IPNS_RENEWAL_MIN_DELAY_MS,
+  IPNS_RENEWAL_RETRY_INITIAL_SECONDS,
+  IPNS_RENEWAL_RETRY_MAX_SECONDS,
+  type EnsMirrorRenewalSchedulerOptions,
+  type EnsMirrorRenewalState,
+  type EnsMirrorRenewalTickResult,
+} from "./web2-ens-mirror-renewal.ts";
+
 export interface Web2EnsMirrorSelection {
   communityId: Hex;
   origin: string;
 }
-
-export const IPNS_PUBLISH_TTL_SECONDS = 48 * 60 * 60;
 
 export interface Web2EnsMirrorView {
   state: "idle" | "published";
@@ -76,6 +103,7 @@ export interface Web2EnsMirrorView {
     publishedAt: number;
   } | null;
   publishedStale?: boolean;
+  renewal?: EnsMirrorRenewalState | null;
   mirrorAdmission: MirrorAdmissionState;
   activeMirrors?: readonly string[];
   nextMirrors?: readonly string[];
@@ -126,6 +154,7 @@ interface PersistedEnsMirrorJournal {
     outcome: EnsCheckOutcome;
     checkedAt: number;
   } | null;
+  renewal?: EnsMirrorRenewalState | null;
 }
 
 export interface Web2EnsMirrorInputs {
@@ -138,16 +167,18 @@ export interface Web2EnsMirrorInputs {
   };
   ensConfig: Web2EnsMirrorConfig;
   mirrorAdmission?: MirrorAdmissionVerifier;
+  verifyAdmission?: () => Promise<void>;
   provider?: EnsListenerProvider;
   fetcher?: typeof fetch;
   clock?: () => number;
+  renewal?: EnsMirrorRenewalSchedulerOptions;
 }
 
 const MAX_JOURNAL_BYTES = 65_536;
 
 function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
   const row = object(raw);
-  exact(row, [
+  const allowedKeys = [
     "schema",
     "revision",
     "communityId",
@@ -155,7 +186,9 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
     "ens",
     "published",
     "check",
-  ]);
+    ...(Object.hasOwn(row, "renewal") ? ["renewal"] : []),
+  ];
+  exact(row, allowedKeys);
   insist(
     row.schema === "pirate.web2-ens-mirror-original/1" &&
       Number.isSafeInteger(row.revision) &&
@@ -208,6 +241,10 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
       checkedAt: obs.checkedAt as number,
     };
   }
+  const renewal =
+    Object.hasOwn(row, "renewal") && row.renewal !== null
+      ? parseRenewalState(row.renewal)
+      : null;
   return {
     schema: "pirate.web2-ens-mirror-original/1",
     revision: row.revision as number,
@@ -216,16 +253,28 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
     ens,
     published,
     check,
+    ...(renewal !== null ? { renewal } : {}),
   };
 }
 
 export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   const receipt = parseCheckedListenerReceipt(input.checkedListener.receipt);
   const ensConfig = validateEnsMirrorConfig(input.ensConfig);
-  const provider: EnsListenerProvider = input.provider ?? {
-    publishEnsListener,
-    checkEnsContent,
-  };
+  const provider: Required<EnsListenerProvider> = input.provider
+    ? {
+        publishEnsListener: input.provider.publishEnsListener,
+        republishEnsListener:
+          input.provider.republishEnsListener ??
+          (async () => {
+            throw new Error("ens_republish_provider_unavailable");
+          }),
+        checkEnsContent: input.provider.checkEnsContent,
+      }
+    : {
+        publishEnsListener,
+        republishEnsListener,
+        checkEnsContent,
+      };
   const clock = input.clock ?? (() => Math.floor(Date.now() / 1000));
   const mirrorAdmission: MirrorAdmissionVerifier =
     input.mirrorAdmission ??
@@ -369,6 +418,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const published = usableState ? state.published : null;
     const ens = usableState ? state.ens : null;
     const check = usableState ? state.check : null;
+    const renewal = usableState ? (state.renewal ?? null) : null;
     const publishedStale = Boolean(
       published && clock() - published.publishedAt >= IPNS_PUBLISH_TTL_SECONDS,
     );
@@ -386,6 +436,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         : null,
       published: published ? { ...published } : null,
       publishedStale,
+      renewal: renewal ? { ...renewal } : null,
       mirrorAdmission: admission.state,
       ...(admission.activeMirrors
         ? { activeMirrors: [...admission.activeMirrors] }
@@ -395,6 +446,37 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         : {}),
       check: check ? { ...check } : null,
       storageReady,
+    };
+  }
+
+  function syncView(
+    cached: Web2EnsMirrorView | null,
+    selection: Web2EnsMirrorSelection | null,
+  ): Web2EnsMirrorView | null {
+    if (!cached) return null;
+    const matched =
+      selection !== null &&
+      selection.origin === receipt.canonicalOrigin &&
+      selection.communityId.toLowerCase() ===
+        receipt.expectedCommunityId.toLowerCase();
+    const usableState =
+      matched && selection !== null && stateMatchesSelection(selection);
+    const published = usableState ? state.published : null;
+    const ens = usableState ? state.ens : null;
+    const check = usableState ? state.check : null;
+    const renewal = usableState ? (state.renewal ?? null) : null;
+    const publishedStale = Boolean(
+      published && clock() - published.publishedAt >= IPNS_PUBLISH_TTL_SECONDS,
+    );
+    return {
+      ...cached,
+      state: published ? "published" : "idle",
+      ens,
+      ipns: published?.ipns ?? null,
+      published: published ? { ...published } : null,
+      publishedStale,
+      renewal: renewal ? { ...renewal } : null,
+      check: check ? { ...check } : null,
     };
   }
 
@@ -486,6 +568,12 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
         const pinnedIpns = state.published?.ipns ?? ensConfig.expectedIpns;
         const allowCreate = state.published?.ipns ? false : ensConfig.allowCreate;
+        const isSamePointerRepublish = Boolean(
+          state.published &&
+            pinnedIpns !== undefined &&
+            state.published.ipns === pinnedIpns &&
+            state.published.rootCid === receipt.rootCid,
+        );
 
         let result: unknown;
         try {
@@ -498,6 +586,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               keyLabel: ensConfig.keyLabel,
               ...(pinnedIpns !== undefined ? { expectedIpns: pinnedIpns } : {}),
               allowCreate,
+              allowLostPublishRecovery: !isSamePointerRepublish,
               ...(input.fetcher ? { fetcher: input.fetcher } : {}),
             }),
           );
@@ -557,6 +646,14 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             publishedAt,
           },
           check: state.published?.ipns === publishedIpns ? state.check : null,
+          renewal: {
+            lastAttemptAt: publishedAt,
+            lastSuccessAt: publishedAt,
+            lastFailureAt: null,
+            lastErrorCode: null,
+            consecutiveFailures: 0,
+            nextRetryAt: null,
+          },
         };
         await persist(next);
         state = next;
@@ -630,7 +727,247 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     }
   }
 
-  return { read, act };
+  async function recordRenewalFailure(
+    now: number,
+    errorCode: EnsPublishOutageCode,
+    initialRetrySeconds: number,
+    maxRetrySeconds: number,
+  ): Promise<EnsMirrorRenewalTickResult> {
+    const consecutiveFailures = (state.renewal?.consecutiveFailures ?? 0) + 1;
+    const retryDelay = computeNextRenewalRetrySeconds(
+      consecutiveFailures,
+      initialRetrySeconds,
+      maxRetrySeconds,
+    );
+    const nextRetryAt = now + retryDelay;
+    const next: PersistedEnsMirrorJournal = {
+      ...state,
+      revision: state.revision + 1,
+      renewal: {
+        lastAttemptAt: now,
+        lastSuccessAt:
+          state.renewal?.lastSuccessAt ?? state.published?.publishedAt ?? null,
+        lastFailureAt: now,
+        lastErrorCode: errorCode,
+        consecutiveFailures,
+        nextRetryAt,
+      },
+    };
+    try {
+      await persist(next);
+      state = next;
+    } catch {
+      // If lease was lost or disk persist failed, do not advance state dishonestly.
+    }
+    return { outcome: "failed", errorCode, nextCheckAt: nextRetryAt };
+  }
+
+  let scheduler: ReturnType<typeof createEnsMirrorRenewalScheduler>;
+
+  async function renewIfDue(
+    overrides?: EnsMirrorRenewalSchedulerOptions,
+  ): Promise<EnsMirrorRenewalTickResult> {
+    const opts = { ...input.renewal, ...overrides };
+    const refreshIntervalSeconds =
+      opts.refreshIntervalSeconds ?? IPNS_REFRESH_INTERVAL_SECONDS;
+    const initialRetrySeconds =
+      opts.initialRetrySeconds ?? IPNS_RENEWAL_RETRY_INITIAL_SECONDS;
+    const maxRetrySeconds =
+      opts.maxRetrySeconds ?? IPNS_RENEWAL_RETRY_MAX_SECONDS;
+
+    if (scheduler.isStopped()) {
+      return { outcome: "skipped", reason: "stopped" };
+    }
+    if (busy) {
+      return { outcome: "skipped", reason: "busy" };
+    }
+    busy = true;
+    try {
+      if (input.lease) {
+        try {
+          await input.lease.assertHeld();
+        } catch {
+          return { outcome: "skipped", reason: "lease_unavailable" };
+        }
+      }
+      if (
+        !state.ens ||
+        !state.published ||
+        !state.communityId ||
+        !state.canonicalOrigin
+      ) {
+        return { outcome: "skipped", reason: "not_published" };
+      }
+      if (
+        state.canonicalOrigin !== receipt.canonicalOrigin ||
+        state.communityId.toLowerCase() !==
+          receipt.expectedCommunityId.toLowerCase() ||
+        state.published.rootCid !== receipt.rootCid ||
+        state.published.carSha256 !== receipt.carSha256 ||
+        state.published.sourceCommit !== receipt.sourceCommit
+      ) {
+        return { outcome: "skipped", reason: "receipt_mismatch" };
+      }
+
+      const now = clock();
+      const dueAt = state.published.publishedAt + refreshIntervalSeconds;
+      if (now < dueAt) {
+        return { outcome: "not_due", nextCheckAt: dueAt };
+      }
+      if (
+        state.renewal?.nextRetryAt !== null &&
+        state.renewal?.nextRetryAt !== undefined &&
+        now < state.renewal.nextRetryAt
+      ) {
+        return { outcome: "backoff", nextCheckAt: state.renewal.nextRetryAt };
+      }
+
+      if (input.verifyAdmission) {
+        try {
+          await input.verifyAdmission();
+        } catch {
+          return { outcome: "skipped", reason: "admission_invalid" };
+        }
+      }
+
+      const admission = await readAdmission({
+        communityId: state.communityId,
+        origin: state.canonicalOrigin,
+      });
+      if (admission.state !== "admitted") {
+        return {
+          outcome: "skipped",
+          reason:
+            admission.state === "pending"
+              ? "mirror_pending"
+              : "origin_unavailable",
+        };
+      }
+
+      if (
+        ensConfig.expectedIpns &&
+        state.published.ipns !== ensConfig.expectedIpns
+      ) {
+        return await recordRenewalFailure(
+          now,
+          "ens_mirror_ipns_key_custody_conflict",
+          initialRetrySeconds,
+          maxRetrySeconds,
+        );
+      }
+
+      if (!input.mediaStorage) {
+        return await recordRenewalFailure(
+          now,
+          "ens_mirror_publish_unavailable",
+          initialRetrySeconds,
+          maxRetrySeconds,
+        );
+      }
+
+      const expectedIpns = state.published.ipns;
+      const expectedRootCid = state.published.rootCid;
+      let result: unknown;
+      try {
+        result = await input.mediaStorage.useToken(async (token) =>
+          provider.republishEnsListener({
+            token,
+            rootCid: expectedRootCid,
+            keyLabel: ensConfig.keyLabel,
+            expectedIpns,
+            ...(input.fetcher ? { fetcher: input.fetcher } : {}),
+          }),
+        );
+      } catch (error) {
+        return await recordRenewalFailure(
+          now,
+          classifyEnsPublishOutage(error),
+          initialRetrySeconds,
+          maxRetrySeconds,
+        );
+      }
+
+      let republishedIpns: string;
+      let republishedRootCid: string;
+      try {
+        insist(
+          result !== null && typeof result === "object" && !Array.isArray(result),
+          "ens_mirror_provider_response_invalid",
+          502,
+        );
+        const candidate = result as { ipns?: unknown; rootCid?: unknown };
+        republishedIpns = canonicalBareIpnsKey(
+          candidate.ipns,
+          "ens_mirror_provider_response_invalid",
+        );
+        republishedRootCid = canonicalBareCid(
+          candidate.rootCid,
+          "ens_mirror_provider_response_invalid",
+        );
+        insist(
+          republishedIpns === expectedIpns &&
+            republishedRootCid === expectedRootCid,
+          "ens_mirror_provider_response_invalid",
+          502,
+        );
+      } catch {
+        return await recordRenewalFailure(
+          now,
+          "ens_mirror_publish_unavailable",
+          initialRetrySeconds,
+          maxRetrySeconds,
+        );
+      }
+
+      const publishedAt = clock();
+      const next: PersistedEnsMirrorJournal = {
+        ...state,
+        revision: state.revision + 1,
+        published: {
+          ...state.published,
+          publishedAt,
+        },
+        renewal: {
+          lastAttemptAt: publishedAt,
+          lastSuccessAt: publishedAt,
+          lastFailureAt: null,
+          lastErrorCode: null,
+          consecutiveFailures: 0,
+          nextRetryAt: null,
+        },
+      };
+      try {
+        await persist(next);
+        state = next;
+      } catch {
+        return { outcome: "skipped", reason: "persist_failed" };
+      }
+      return {
+        outcome: "renewed",
+        ipns: republishedIpns,
+        rootCid: republishedRootCid,
+        publishedAt,
+        nextCheckAt: publishedAt + refreshIntervalSeconds,
+      };
+    } finally {
+      busy = false;
+    }
+  }
+
+  scheduler = createEnsMirrorRenewalScheduler({
+    runOnce: renewIfDue,
+    clock,
+    defaults: input.renewal,
+  });
+
+  return {
+    read,
+    syncView,
+    act,
+    renewIfDue,
+    startRenewal: scheduler.start,
+    stopRenewal: scheduler.stop,
+  };
 }
 
 export type Web2EnsMirrorSetup = Awaited<

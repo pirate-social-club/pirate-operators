@@ -10,6 +10,7 @@ import {
   validateEnsMirrorConfig,
   type CheckedListenerReceipt,
   type EnsListenerProvider,
+  type EnsMirrorRenewalSchedulerOptions,
   type Web2EnsMirrorConfig,
   type Web2EnsMirrorSetup,
 } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
@@ -23,7 +24,10 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
-import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import type {
+  Web2RuntimeBindingInputs,
+  Web2RuntimeBindingPolicy,
+} from "./web2-runtime-binding.ts";
 import {
   deriveWeb2SuccessorInputs,
   extractConfiguredMirrors,
@@ -236,6 +240,7 @@ export async function openProductionWeb2EnsMirror(input: {
   fetcher?: typeof fetch;
   clientBootstrapTransport?: (request: Request) => Promise<Response>;
   clock?: () => number;
+  renewal?: EnsMirrorRenewalSchedulerOptions;
 }): Promise<Web2EnsMirrorSetup | undefined> {
   await input.lease.assertHeld();
   const explicit = input.admissionFile !== undefined;
@@ -294,8 +299,85 @@ export async function openProductionWeb2EnsMirror(input: {
     },
     ensConfig: admission.ensConfig,
     mirrorAdmission,
+    async verifyAdmission() {
+      const current = await readSignedWeb2EnsMirrorAdmission({
+        admissionFile,
+        optional: false,
+        trust: input.trust,
+        installationId: input.installationId,
+        canonicalOrigin: input.bindingPolicy.origin,
+      });
+      insist(
+        current !== null &&
+          current.receipt.canonicalOrigin === admission.receipt.canonicalOrigin &&
+          current.receipt.expectedCommunityId.toLowerCase() ===
+            admission.receipt.expectedCommunityId.toLowerCase() &&
+          current.receipt.rootCid === admission.receipt.rootCid &&
+          current.receipt.carSha256 === admission.receipt.carSha256 &&
+          current.receipt.sourceCommit === admission.receipt.sourceCommit &&
+          current.ensConfig.keyLabel === admission.ensConfig.keyLabel &&
+          current.ensConfig.expectedIpns === admission.ensConfig.expectedIpns,
+        "web2_ens_mirror_admission_pin_mismatch",
+        409,
+      );
+    },
     ...(input.provider ? { provider: input.provider } : {}),
     ...(input.fetcher ? { fetcher: input.fetcher } : {}),
     ...(input.clock ? { clock: input.clock } : {}),
+    ...(input.renewal ? { renewal: input.renewal } : {}),
   });
+}
+
+export interface CommunityPackageEnsMirror {
+  admissionFile?: string;
+  canonicalIngress: { port: number; caFile: string };
+  provider?: EnsListenerProvider;
+  fetcher?: typeof fetch;
+  clientBootstrapTransport?: (request: Request) => Promise<Response>;
+  clock?: () => number;
+  renewal?: EnsMirrorRenewalSchedulerOptions;
+}
+
+/** Opens the host-owned ENS mirror state and unattended IPNS renewal controller
+ * for an ordinary Web2 installation. Caller starts renewal only after the live
+ * runtime has resumed, and closes/drains it before storage or lease disposal. */
+export async function openInstalledCommunityEnsMirror(
+  wizardDirectory: string,
+  binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
+  mediaStorage: CommunityMediaStorage,
+  options: CommunityPackageEnsMirror,
+) {
+  const policy = verifyRecord(binding.policy, binding.trust);
+  insist(
+    binding.lease.installationId === policy.installationId,
+    "web2_ens_mirror_admission_pin_mismatch",
+    403,
+  );
+  const setup = await openProductionWeb2EnsMirror({
+    wizardDirectory,
+    ...(options.admissionFile ? { admissionFile: options.admissionFile } : {}),
+    trust: binding.trust,
+    installationId: policy.installationId,
+    bindingPolicy: policy,
+    canonicalIngress: options.canonicalIngress,
+    lease: binding.lease,
+    mediaStorage,
+    ...(options.provider ? { provider: options.provider } : {}),
+    ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+    ...(options.clientBootstrapTransport
+      ? { clientBootstrapTransport: options.clientBootstrapTransport }
+      : {}),
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.renewal ? { renewal: options.renewal } : {}),
+  });
+  if (!setup) return undefined;
+  return {
+    setup,
+    start() {
+      setup.startRenewal();
+    },
+    async close() {
+      await setup.stopRenewal();
+    },
+  };
 }
