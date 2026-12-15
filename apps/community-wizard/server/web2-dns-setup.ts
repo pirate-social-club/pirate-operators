@@ -41,7 +41,7 @@ interface DnsJournal {
   } | null;
 }
 
-const CHALLENGE_TTL_MS = 30 * 60_000;
+const CHALLENGE_TTL_MS = 7 * 86_400_000;
 
 export function normalizeHostname(input: string): string | null {
   const candidate = input.trim().toLowerCase().replace(/\.$/, "");

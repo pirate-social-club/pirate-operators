@@ -48,7 +48,7 @@ function makeEd25519IpnsKey(fillByte: number): string {
   return CID.createV1(0x72, identity.digest(pub)).toString(base36);
 }
 
-test("mounted live StatusPage ENS mirror journey: confirmation invalidation, copyable Content record, read-only check states, Connected gating, restart, and 48h staleness", async ({
+test("mounted live StatusPage ENS mirror journey: confirmation invalidation, copyable Content record, read-only check states, Connected gating, restart, and 168h staleness", async ({
   page,
   context,
 }) => {
@@ -417,7 +417,7 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Manage ENS mirror harbor.eth" })).toBeVisible();
 
-    // 11. Advance clock >48h -> stale publication evidence must NOT show green Connected.
+    // 11. Advance clock >168h -> stale publication evidence must NOT show green Connected.
     nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();

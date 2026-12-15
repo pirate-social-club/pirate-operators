@@ -41,6 +41,7 @@ import {
 } from "./setup/setup-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
+import { saveRefusal } from "./setup/save-refusal.ts";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -122,7 +123,11 @@ export function Web2Wizard() {
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
   const [sessionRemaining, setSessionRemaining] = createSignal<number | undefined>(undefined);
+  const [recoveringSpeechSave, setRecoveringSpeechSave] = createSignal(false);
   const setSnapshot = (next: Web2Snapshot) => {
+    // The recovery read may find the runner still working. Keep the warning
+    // through busy snapshots until the state poll sees an idle runner.
+    if (!next.view.busy) setRecoveringSpeechSave(false);
     if (next.sessionRemainingSeconds !== undefined) {
       const anchor = createSessionAnchor(next.sessionRemainingSeconds);
       setSessionAnchor(anchor);
@@ -176,9 +181,10 @@ export function Web2Wizard() {
   };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const speech = () => view()?.speechCredential;
+  const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
     saved: speech,
-    busy: () => busy() || Boolean(view()?.busy),
+    busy: speechBusy,
     live: () => continuation() && stage().page === "live",
     act: speechAct,
     onDone: () => {
@@ -631,9 +637,13 @@ export function Web2Wizard() {
         setFailure({ kind: "session-ended" });
         return null;
       }
+      // A snapshot can refresh the key generation but cannot answer this
+      // request. Show the warning now and keep mutations blocked during the read.
+      if (action !== "speech-check" && !saveRefusal(e)) setRecoveringSpeechSave(true);
       try {
         setSnapshot(await api.state());
       } catch (lost) {
+        setRecoveringSpeechSave(false);
         if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
       }
       throw e;
@@ -1519,9 +1529,9 @@ export function Web2Wizard() {
               </Match>
               <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
-                  busy={busy()}
-                  confirming={speechKey.confirming()}
-                  error={speechKey.error()}
+                  busy={speechBusy()}
+                  confirming={recoveringSpeechSave() || speechKey.confirming()}
+                  error={recoveringSpeechSave() ? "unconfirmed" : speechKey.error()}
                   onBack={
                     speechNeedsRepair()
                       ? undefined
@@ -1741,9 +1751,9 @@ export function Web2Wizard() {
                 </Match>
                 <Match when={speechKey.open()}>
                   <SpeechPage
-                    busy={busy() || Boolean(view()?.busy)}
-                    confirming={speechKey.confirming()}
-                    error={speechKey.error()}
+                    busy={speechBusy()}
+                    confirming={recoveringSpeechSave() || speechKey.confirming()}
+                    error={recoveringSpeechSave() ? "unconfirmed" : speechKey.error()}
                     onBack={speechKey.leave}
                     onCheckSaved={
                       speech()?.state === "saved" && !speechKey.pending()

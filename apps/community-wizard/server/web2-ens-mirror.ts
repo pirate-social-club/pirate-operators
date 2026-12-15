@@ -62,6 +62,7 @@ import {
   IPNS_REFRESH_INTERVAL_SECONDS,
   IPNS_RENEWAL_RETRY_INITIAL_SECONDS,
   IPNS_RENEWAL_RETRY_MAX_SECONDS,
+  LEGACY_IPNS_PUBLISH_TTL_SECONDS,
   parseRenewalState,
   type EnsMirrorRenewalSchedulerOptions,
   type EnsMirrorRenewalState,
@@ -101,6 +102,7 @@ export interface Web2EnsMirrorView {
     carSha256: string;
     sourceCommit: string;
     publishedAt: number;
+    ttlSeconds?: number;
   } | null;
   publishedStale?: boolean;
   renewal?: EnsMirrorRenewalState | null;
@@ -149,6 +151,7 @@ interface PersistedEnsMirrorJournal {
     carSha256: string;
     sourceCommit: string;
     publishedAt: number;
+    ttlSeconds?: number;
   } | null;
   check: {
     outcome: EnsCheckOutcome;
@@ -203,14 +206,23 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
   let published: PersistedEnsMirrorJournal["published"] = null;
   if (row.published !== null) {
     const pub = object(row.published);
-    exact(pub, ["ipns", "rootCid", "carSha256", "sourceCommit", "publishedAt"]);
+    const hasTtl = Object.hasOwn(pub, "ttlSeconds");
+    exact(pub, [
+      "ipns",
+      "rootCid",
+      "carSha256",
+      "sourceCommit",
+      "publishedAt",
+      ...(hasTtl ? ["ttlSeconds"] : []),
+    ]);
     insist(
       typeof pub.carSha256 === "string" &&
         SHA256_HEX_RE.test(pub.carSha256) &&
         typeof pub.sourceCommit === "string" &&
         COMMIT_HEX_RE.test(pub.sourceCommit) &&
         Number.isSafeInteger(pub.publishedAt) &&
-        (pub.publishedAt as number) > 0,
+        (pub.publishedAt as number) > 0 &&
+        (!hasTtl || pub.ttlSeconds === IPNS_PUBLISH_TTL_SECONDS),
       "web2_ens_mirror_original_changed",
       503,
     );
@@ -220,6 +232,7 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
       carSha256: pub.carSha256,
       sourceCommit: pub.sourceCommit,
       publishedAt: pub.publishedAt as number,
+      ...(hasTtl ? { ttlSeconds: pub.ttlSeconds as number } : {}),
     };
   }
   let check: PersistedEnsMirrorJournal["check"] = null;
@@ -420,7 +433,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const check = usableState ? state.check : null;
     const renewal = usableState ? (state.renewal ?? null) : null;
     const publishedStale = Boolean(
-      published && clock() - published.publishedAt >= IPNS_PUBLISH_TTL_SECONDS,
+      published &&
+        clock() - published.publishedAt >=
+          (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
     );
     return {
       state: published ? "published" : "idle",
@@ -466,7 +481,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const check = usableState ? state.check : null;
     const renewal = usableState ? (state.renewal ?? null) : null;
     const publishedStale = Boolean(
-      published && clock() - published.publishedAt >= IPNS_PUBLISH_TTL_SECONDS,
+      published &&
+        clock() - published.publishedAt >=
+          (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
     );
     return {
       ...cached,
@@ -644,6 +661,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             carSha256: receipt.carSha256,
             sourceCommit: receipt.sourceCommit,
             publishedAt,
+            ttlSeconds: IPNS_PUBLISH_TTL_SECONDS,
           },
           check: state.published?.ipns === publishedIpns ? state.check : null,
           renewal: {
@@ -926,6 +944,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         published: {
           ...state.published,
           publishedAt,
+          ttlSeconds: IPNS_PUBLISH_TTL_SECONDS,
         },
         renewal: {
           lastAttemptAt: publishedAt,

@@ -38,17 +38,22 @@ export async function createJSON(directory: string, name: string, value: unknown
   try { await file.writeFile(body); await file.sync(); } finally { await file.close(); }
   await syncDirectory(directory); return { relativePath: name + ".json", sha256: hash(body) };
 }
-export async function processIdentity(pid: number) {
+export async function processIdentity(pid: number, mode?: "spawned-child") {
   const prefix = "/proc/" + pid;
   let raw: string;
   try { raw = await (await import("node:fs/promises")).readFile(prefix + "/stat", "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
   const fields = raw.slice(raw.lastIndexOf(")") + 2).split(/\s+/);
   const fs = await import("node:fs/promises");
-  // Namespace denial is uncertainty, never process absence.
+  // Linux proc_ns_readlink can also return EACCES if the task is reaped
+  // during lookup. Keep just these two local reads on the spawning event
+  // loop so it cannot reap its child mid-syscall. A denial remains fatal.
+  // This host module also supplies shared validation to Worker bundles.
+  // Keep the host-only named import inside the discarded process observer.
+  const readNamespace = mode === "spawned-child" ? (await import("node:fs")).readlinkSync : fs.readlink;
   const observed = { hostPid: pid, hostStartTicks: fields[19]!, hostGroup: Number(fields[2]), hostSession: Number(fields[3]),
-    uid: (await lstat(prefix)).uid, pidNamespace: await fs.readlink(prefix + "/ns/pid"),
-    networkNamespace: await fs.readlink(prefix + "/ns/net") };
+    uid: (await lstat(prefix)).uid, pidNamespace: await readNamespace(prefix + "/ns/pid"),
+    networkNamespace: await readNamespace(prefix + "/ns/net") };
   const after = await fs.readFile(prefix + "/stat", "utf8");
   const next = after.slice(after.lastIndexOf(")") + 2).split(/\s+/);
   assert.equal(next[19], observed.hostStartTicks, "backend_process_lifetime_changed_during_observation");

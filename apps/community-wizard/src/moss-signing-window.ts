@@ -14,7 +14,9 @@ try {
     const response:MossWindowResponse={protocol:MOSS_WINDOW_PROTOCOL,kind:"response",channel:request.channel,requestDigest:request.requestDigest,purpose:request.purpose,network:"testnet",...result};
     opener!.postMessage(response,openerOrigin);status.textContent="Result returned to the paired Wizard. You may close this window.";
   };
-  const timer=setTimeout(()=>{if(request)reply({status:"error",code:"web2_wallet_window_timeout"});else unavailable();},180000);
+  // Match the maximum wait in createWeb2MossWindow.
+  const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
+  const timer=setTimeout(()=>{if(request)reply({status:"error",code:"web2_wallet_window_timeout"});else unavailable();},MOSS_WINDOW_TIMEOUT_MS);
   // The initiating Wizard action already opened this owned HTTPS window.
   // Start the normal native MOSS flow once its exact bound request arrives;
   // no intermediate Pirate consent or synthetic user-activation step.

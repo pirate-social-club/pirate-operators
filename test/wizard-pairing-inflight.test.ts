@@ -37,7 +37,7 @@ test("expiry during in-flight approval renewal, install apply, and inline redeem
   );
   await approvalGate.awaitEntered();
 
-  harness.advance(30 * 60_000);
+  harness.advance(OPERATOR_SESSION_TTL_MS - 31 * 60_000);
   approvalGate.release();
 
   const lateApproval = await inflightApproval;

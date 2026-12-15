@@ -1,6 +1,6 @@
 import { publishingAttachment } from "../deploy/linux/web2-publishing-attachment.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
-import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
+import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/community/owner-authorization.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { recognitionProfile } from "../packages/recognition/intent.ts";
 import { privateKeyToAccount } from "viem/accounts";
@@ -9,7 +9,10 @@ import { address } from "../packages/community/manifest-core.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import type { FirstSongDriverPorts } from "./first-song-driver.ts";
+import {
+  verifyMinedCatalogConfirmWithinOwnerWindow,
+  type FirstSongDriverPorts,
+} from "./first-song-driver.ts";
 import { ownerOnly, catalogOwner } from "../packages/community/owner-policy.ts";
 import {
   reserveOwnerBudget,
@@ -226,11 +229,25 @@ export function ownerSongRuntime(
     insist(canonical(pin)===canonical(configuration.policies.recognition) && pin.signer!==grant!.ownerWallet,"recognition_pin_changed",503);
     runtime.catalog={db:env.DB,media:env.MEDIA,currentConfiguration,ownerAuthorization:async()=>ownerAuthorization,ownerVerification:runtime.ownerVerification,
       posting:runtime.posting,publisher,transport:env.CATALOG_TRANSPORT,now:env.CLOCK_NOW,
-      beforeCatalogDispatch:async(_operation,finalFence)=>{
-        const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
-        await finalFence();
+      beforeCatalogDispatch:async(operation,finalFence)=>{
         const now=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
-        insist(now>=owner.validFrom&&now<owner.expiresAt,"owner_authorization_outside_window",403);
+        const windowEnd=Math.min(ownerAuthorizationRecord(ownerAuthorization).authorization.expiresAt,grant!.expiresAt);
+        if(operation.step==="catalog_confirm"&&now>=windowEnd) {
+          const owner=await requireOwnerIdentity(ownerAuthorization,configuration,grant!.ownerWallet,runtime.ownerVerification);
+          insist(now>=Math.min(owner.expiresAt,grant!.expiresAt),"owner_authorization_outside_window",403);
+          await verifyMinedCatalogConfirmWithinOwnerWindow({
+            catalog:runtime.catalog!,
+            jobId:operation.job_id,
+            owner,
+            grant:grant!,
+          });
+          await finalFence();
+          return;
+        }
+        const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,now,runtime.ownerVerification);
+        await finalFence();
+        const afterFence=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
+        insist(afterFence>=owner.validFrom&&afterFence<owner.expiresAt,"owner_authorization_outside_window",403);
       },currentAccount:env.CATALOG_ACCOUNT_FENCE,
       authorizeRecognition:async(id,request)=>{requireOwnerGrantScope(grant!,await currentConfiguration());await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>{
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);

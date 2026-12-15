@@ -198,8 +198,11 @@ export function checkedMossWindowRequest(value:unknown,openerOrigin:string,signi
 /** Each call opens its owned top-level window synchronously, before any await.
  * Config comes exclusively from the authenticated host/setup snapshot. */
 export function createWeb2MossWindow(config:{signingOrigin:string;timeoutMs?:number}):Web2Wallet {
-  const signingOrigin=mossSigningOrigin(config.signingOrigin),openerOrigin=loopbackSigningOpener(window.location.origin),timeout=config.timeoutMs??180000;
-  insist(Number.isInteger(timeout)&&timeout>=100&&timeout<=180000,"web2_wallet_timeout_invalid");
+  // Keep this local. An extra module export changes the pinned publishing
+  // Worker that imports loopbackSigningOpener. Match moss-signing-window.ts.
+  const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
+  const signingOrigin=mossSigningOrigin(config.signingOrigin),openerOrigin=loopbackSigningOpener(window.location.origin),timeout=config.timeoutMs??MOSS_WINDOW_TIMEOUT_MS;
+  insist(Number.isInteger(timeout)&&timeout>=100&&timeout<=MOSS_WINDOW_TIMEOUT_MS,"web2_wallet_timeout_invalid");
   function request(
     input:
       | {kind:"typed";data:TypedDataDefinition;expectedController:Address;requestDigest:Hex}

@@ -1,0 +1,52 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { installationEntryPoints } from "../harness/linux-full-target/build-local-installation.ts";
+
+const run = promisify(execFile);
+
+test("Web2 release entrypoints import without invoking the CLIs under the Wizard tsx loader", async t => {
+  const root = join(import.meta.dirname, "..");
+  const release = await mkdtemp(join(tmpdir(), "web2-import-"));
+  t.after(() => rm(release, { recursive: true, force: true }));
+  // Exercise installed paths using checkout dependencies without building an image.
+  await mkdir(join(release, "source/deploy/linux"), { recursive: true });
+  const loader = "toolchain/loader.mjs";
+  await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain"));
+
+  const entries = installationEntryPoints("web2-first-song/1");
+  assert.deepEqual(entries.map(e => e.source).sort(), [
+    "deploy/linux/web2-host-agent-cli.ts",
+    "deploy/linux/web2-host-inspect-cli.ts",
+    "deploy/linux/web2-host-issuer-cli.ts",
+    "deploy/linux/web2-host-provision-cli.ts",
+    "deploy/linux/web2-release-build-cli.ts",
+    "deploy/linux/web2-service-boot.ts",
+    "deploy/linux/web2-service.ts",
+    "deploy/linux/web2-upgrade-cli.ts",
+    "deploy/linux/web2-upgrade-prepare-cli.ts",
+  ]);
+  assert.equal(new Set(entries.map(e => e.name)).size, entries.length);
+  for (const entry of entries) {
+    await symlink(join(root, entry.source), join(release, "source", entry.source));
+    const { stdout } = await run(process.execPath, entry.importArgs(release, loader), {
+      cwd: release, timeout: 60_000,
+    });
+    assert.equal(stdout, "", entry.source);
+  }
+
+  // A missing installed CLI must fail even with the checkout available.
+  const agent = entries.find(e => e.source === "deploy/linux/web2-host-agent-cli.ts")!;
+  await unlink(join(release, "source", agent.source));
+  await assert.rejects(run(process.execPath, agent.importArgs(release, loader), {
+    cwd: root, timeout: 60_000,
+  }), /ERR_MODULE_NOT_FOUND/);
+});
+
+test("the default Linux installation retains only its original entrypoint", () => {
+  assert.deepEqual(installationEntryPoints(undefined).map(e => e.source), ["deploy/linux/local-install-main.ts"]);
+});

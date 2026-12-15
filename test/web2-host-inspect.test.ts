@@ -1830,3 +1830,103 @@ test("wizard journal pending override, marker validation, and host communityId c
     }
   }
 });
+
+test("inspectWeb2Host keeps offline default and wires opt-in continuity snapshot + baseline diff against signed installed origin", async () => {
+  const fx = await createInstalledHostFixture();
+  try {
+    // Offline default: zero HTTP calls, no continuity field.
+    const offline = await inspectWeb2Host({
+      configurationFile: fx.configFile,
+      now: () => fx.nowMs,
+    });
+    assert.equal("continuity" in offline && offline.continuity !== undefined, false);
+    const expectedOrigin = offline.installation.origin;
+    const expectedCommunityId = offline.installation.communityId!;
+    const audioBytes = new Uint8Array(600).fill(0x5a);
+    const audioSha = "0x" + sha256Hex(Buffer.from(audioBytes).toString("latin1"));
+    const seenOrigins: string[] = [];
+
+    const transport = async (request: Request): Promise<Response> => {
+      const url = new URL(request.url);
+      seenOrigins.push(url.origin);
+      assert.equal(url.origin, expectedOrigin);
+      assert.equal(request.method, "GET");
+      assert.equal(request.redirect, "manual");
+      if (url.pathname === "/api/public/community") {
+        return Response.json({
+          communityId: expectedCommunityId,
+          name: "Installed Fixture Community",
+          posts: [{ manifest: { postId: SAMPLE_POST_ID } }],
+        });
+      }
+      if (url.pathname === "/api/feed") {
+        return Response.json({
+          schema: "pirate.community-feed/1",
+          communityId: expectedCommunityId,
+          posts: [
+            {
+              manifest: { schema: "pirate.community-post/4", postId: SAMPLE_POST_ID, authorId: "0x" + "77".repeat(32) },
+              audioUrl: `/api/public/posts/${SAMPLE_POST_ID}/audio`,
+              transactionHash: SAMPLE_TX_HASH,
+            },
+          ],
+        });
+      }
+      if (url.pathname === `/api/public/posts/${SAMPLE_POST_ID}/proof`) {
+        return Response.json({
+          schema: "pirate.community-publication-proof/1",
+          transactionHash: SAMPLE_TX_HASH,
+          blockNumber: "105",
+          post: {
+            schema: "pirate.community-post/4",
+            communityId: expectedCommunityId,
+            postId: SAMPLE_POST_ID,
+            authorId: "0x" + "77".repeat(32),
+            configurationRevision: 1,
+            media: [
+              {
+                role: "audio",
+                uri: "ipfs://bafyfixtureaudio01",
+                sha256: audioSha,
+                byteLength: audioBytes.byteLength,
+                mediaType: "audio/mpeg",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname === `/api/public/posts/${SAMPLE_POST_ID}/audio`) {
+        return new Response(Uint8Array.from(audioBytes), {
+          status: 206,
+          headers: {
+            "content-type": "audio/mpeg",
+            "content-range": `bytes 0-${audioBytes.byteLength - 1}/${audioBytes.byteLength}`,
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const before = await inspectWeb2Host({
+      configurationFile: fx.configFile,
+      now: () => fx.nowMs,
+      continuity: { enabled: true, transport },
+    });
+    assert.ok(before.continuity);
+    assert.equal(before.continuity.identity.canonicalOrigin, expectedOrigin);
+    assert.equal(before.continuity.identity.communityId, expectedCommunityId);
+    assert.equal(before.continuity.identity.installationId, offline.installation.installationId);
+    assert.equal(before.continuity.wizard.phase, offline.journals.wizardOriginal.phase);
+    assert.equal(before.continuity.public.samplePost?.postId, SAMPLE_POST_ID);
+    assert.equal(seenOrigins.length, 4);
+
+    const after = await inspectWeb2Host({
+      configurationFile: fx.configFile,
+      now: () => fx.nowMs + 60_000,
+      continuity: { enabled: true, transport, baseline: before.continuity },
+    });
+    assert.deepEqual(after.continuityDiff, { matched: true, differences: [] });
+  } finally {
+    await fx.cleanup();
+  }
+});

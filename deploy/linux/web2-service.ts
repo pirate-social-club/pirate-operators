@@ -638,7 +638,7 @@ export async function runWeb2Service(
         );
         if (process.stdin.isTTY === true && process.stdout.isTTY === true) {
           process.stdout.write(
-            "Type pair and press Enter in this terminal to issue a fresh 5-minute pairing code without restarting.\n",
+            "Type pair and press Enter in this terminal to issue a fresh 30-minute pairing code without restarting.\n",
           );
           detachTerminal = attachInteractivePairingTerminal({
             input: process.stdin,

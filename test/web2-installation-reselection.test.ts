@@ -36,7 +36,7 @@ for (const refused of [false, true]) {
         await writeFile(f.journal, journal);
         await f.restart();
       }
-      if (!refused) await f.advanceChainClock(before.prepared.expiresAt + 1);
+      const advanced = refused ? null : await f.advanceChainClock(before.prepared.expiresAt + 1);
       const hostedCalls = f.hostedCalls();
       assert.equal((await f.post("installation-reselect", selection)).status, 409);
       assert.equal(await readFile(f.journal, "utf8"), journal);
@@ -49,6 +49,20 @@ for (const refused of [false, true]) {
       assert.equal((await f.raw("POST", path, request, {origin:"https://other.example"})).status, 403);
       assert.equal(await readFile(f.journal, "utf8"), journal);
       assert.equal((await f.post("installation-reselect", {...selection, planDigest:"0".repeat(64)})).status, 409);
+      if (advanced) {
+        const { safeTime, now } = advanced;
+        assert.ok(safeTime > BigInt(before.prepared.expiresAt));
+        assert.ok(safeTime <= now && now - safeTime <= 600n, `safe=${safeTime} now=${now}`);
+        // The same consumed registration must survive both clock refusals unchanged.
+        for (const time of [safeTime - 1n, safeTime + 601n]) {
+          f.setInstallationTime(time);
+          const denied = await f.post("installation-reselect", selection);
+          assert.equal(denied.status, 503);
+          assert.equal(denied.body.code, "install_directory_unavailable");
+          assert.equal(await readFile(f.journal, "utf8"), journal);
+        }
+        f.setInstallationTime(undefined);
+      }
       view = await f.send("installation-reselect", selection);
       assert.equal(view.phase, "registered");
       assert.equal(view.installPlan, null);

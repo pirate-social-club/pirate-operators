@@ -635,9 +635,10 @@ export async function hostedWizardFixture(
     // Slow start: apply and this many later status reads report "starting".
     // A lost apply reply: the host applies, then the reply never arrives.
     let scriptedStartingReads = 0, scriptedApplies = 0, scriptedLoseApplyReply = false, scriptedTimeoutNextApply: "abort-timeout" | "timeout" | null = null;
-    let fixtureNow: number | undefined;
+    let clockOffsetSeconds = 0;
+    let fixedInstallationTime: bigint | undefined;
     const scriptedChain = { client, send:communityIpfsTransport(chain.deployment),
-      now:()=>BigInt(fixtureNow ?? Math.floor(Date.now()/1000)), maxSafeBlockAgeSeconds:600n,
+      now: () => fixedInstallationTime ?? BigInt(runtime.now() + clockOffsetSeconds), maxSafeBlockAgeSeconds:600n,
       deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},
       registrar:policy.registrar, registrarRevision:1n };
 
@@ -1136,10 +1137,15 @@ export async function hostedWizardFixture(
       applies:()=>scriptedApplies,
       retireScriptedInstallation:()=>{scriptedRetired=true;},
       changeScriptedSuccessor:(value: typeof scriptedSuccessorDrift)=>{scriptedSuccessorDrift=value;},
+      setInstallationTime(time: bigint | undefined) { fixedInstallationTime = time; },
       async advanceChainClock(timestamp: number) {
-        fixtureNow = timestamp;
+        // Only the first block is pinned. Anvil can cross a wall-clock second
+        // while mining confirmations, so shift the host clock without freezing it.
+        clockOffsetSeconds = timestamp - runtime.now();
         await chain.rpc("evm_setNextBlockTimestamp", [timestamp]);
-        await chain.rpc("anvil_mine", ["0x40","0x0"]);
+        await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+        const safe = await client.getBlock({ blockTag: "safe" });
+        return { safeTime: safe.timestamp, now: scriptedChain.now() };
       },
       nominatedOwner:web2Other.address.toLowerCase(),
       signingJournal:join(directory,"web2-signing-sidecar.json"),
