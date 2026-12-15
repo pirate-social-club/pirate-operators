@@ -21,7 +21,7 @@ env -u NODE_PATH -u NODE_OPTIONS node \
   /absolute/path/to/web2-local-installation.json --job "$JOB_ID"
 ```
 
-Exit `0` emits a single allowlisted JSON report on stdout. Exit `1` emits a sanitized JSON refusal (`ok: false`, `code`, `stage`, `field`, `explanation`) with no stack traces, line numbers, or secrets.
+Exit `0` emits a single allowlisted JSON report on stdout. Exit `1` emits a sanitized JSON refusal (`ok: false`, `code`, `stage`, `field`, `explanation`) with no stack traces, line numbers, or secrets. Exit `2` emits the full JSON report when `--baseline` detects one or more continuity differences (`continuityDiff.matched === false`).
 
 ## What is inspected
 
@@ -43,6 +43,31 @@ Exit `0` emits a single allowlisted JSON report on stdout. Exit `1` emits a sani
 - Offline by default: no network or RPC traffic occurs. `installation.installEnrollmentSafeBlock` reports the install-time snapshot recorded in `web2-original.json` and is never substituted for a live safe head. `safeHead.status` is `offline_not_checked`.
 - Local publication receipts persisted by `packages/community/post-chain.ts` store `transactionHash`, `blockHash`, `blockNumber`, `postId`, and `revision`, not `transactionIndex`. Offline inspection therefore reports `receiptSlot.status: "offline_not_verified"` and `transactionIndexPresent: false`, never equating `chain_receipt_json` presence with verified block-slot inclusion.
 - Passing `--chain-read` opts into strictly read-only JSON-RPC calls against only the installed `service-secrets/backend.json` `rpcTransportUrl` (no arbitrary CLI RPC flag, no redirects, 5s timeout, 4 MiB response cap): `eth_chainId` (must equal `6343`), `eth_getBlockByNumber("safe", false)`, and for a job with a retained public transaction hash, `eth_getTransactionReceipt` and `eth_getBlockByNumber(receipt.blockNumber, true)` to verify canonical block-slot inclusion (`transactionIndex`, hash uniqueness, and block hash consistency).
+
+## Continuity snapshot and baseline diff (`--continuity`, `--baseline`)
+
+Host inspection remains offline by default and sends no HTTP requests to the community origin unless `--continuity` or `--baseline <absolute-path>` is passed. When enabled, the inspector sends bounded `GET` requests with `redirect: "manual"` strictly to the signed canonical HTTPS `policy.origin`. No arbitrary URL flags are accepted.
+
+Public continuity checks `/api/public/community`, `/api/feed`, and one selected sample post. When comparing against `--baseline`, the inspector preserves the baseline sample `postId` across feed reorders or new additions, and `--sample-post <bytes32>` selects an explicit post ID that must be present. For the sample post, it verifies stable fields on `/api/public/posts/<id>/proof` and reads `Range: bytes=0-1023` on `/api/public/posts/<id>/audio`, requiring HTTP `206`, `Content-Type: audio/mpeg`, and a `Content-Range` matching proof byte length. Short audio files are clipped to their actual length and verified against the proof SHA-256. Normal public `GET` requests can refresh the application's public post index server-side. Empty feeds record `feed.status: "empty"`, while outages, redirects, or invalid responses fail closed with exit `1`.
+
+Capture agent-owned pre-upgrade and post-upgrade snapshots as user-owned mode `0600` files inside a mode `0700` directory because `--baseline` enforces private-file checks before parsing.
+
+```sh
+mkdir -m 0700 -p /var/lib/pirate/continuity
+(umask 077 && env -u NODE_PATH -u NODE_OPTIONS node \
+  deploy/linux/web2-host-inspect-cli.ts \
+  /absolute/path/to/web2-local-installation.json --continuity \
+  > /var/lib/pirate/continuity/pre-upgrade.json)
+
+env -u NODE_PATH -u NODE_OPTIONS node \
+  deploy/linux/web2-host-inspect-cli.ts \
+  /absolute/path/to/web2-local-installation.json \
+  --baseline /var/lib/pirate/continuity/pre-upgrade.json
+```
+
+Optional authenticated continuity checks `/api/session` and `/api/profile/owner` only when opted into via `--auth-session-stdin` or library `authenticatedTransport`. On the CLI, stdin must be an anonymous pipe (terminals, regular files, and named FIFOs are refused) carrying a single runtime JSON object with exact fields `expectedOrigin` and `sessionToken`. The inspector verifies `expectedOrigin` against the signed canonical origin before issuing any network request, never reads browser cookies or token files, refuses CORS headers on private responses, and emits only hashed `authorId`, `accountId`, wallet, and stable profile digests.
+
+Guest, expired, or missing runtime sessions record `authenticated.status: "sign_in_pending"`. Any `sign_in_pending` state on either side of a baseline comparison reports a difference and never matches silently. Exit `0` means a clean snapshot or matched baseline diff, exit `1` means a refusal or outage, and exit `2` means continuity drift.
 
 ## Deliberate limits
 

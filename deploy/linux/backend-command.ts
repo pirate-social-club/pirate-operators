@@ -115,7 +115,8 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
   try {
     await spawned;
     let observationThrew = false, observationError: unknown;
-    try{owned = await processIdentity(child.pid!);}catch(error){observationThrew = true; observationError=error;}
+    try { owned = await processIdentity(child.pid!, "spawned-child"); }
+    catch (error) { observationThrew = true; observationError = error; }
     if(owned)assert(owned.pidNamespace === input.lease.holder.pidNamespace && owned.hostGroup === child.pid && owned.hostSession === child.pid);
     else{
       // A fast-exiting child may finish before /proc observation completes.
@@ -166,9 +167,11 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
         }
       }
       const terminal = child.exitCode !== null || child.signalCode !== null;
+      const errno = ["EACCES", "EPERM", "EIO", "EINVAL"].find(allowed => allowed === code) ?? "unknown";
+      const detail = reason === "observation_error" ? " errno=" + errno : "";
       assert(
         !input.keyMaterial && gone && confirmedWait && terminal,
-        `backend_live_child_identity_unproved reason=${reason} terminal=${terminal} exitCode=${child.exitCode ?? "null"} signalCode=${child.signalCode ?? "null"}`,
+        `backend_live_child_identity_unproved reason=${reason} terminal=${terminal} exitCode=${child.exitCode ?? "null"} signalCode=${child.signalCode ?? "null"}${detail}`,
       );
     }
     await input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,

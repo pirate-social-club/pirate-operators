@@ -1,5 +1,6 @@
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
+import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
 import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fixtures/elevenlabs.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -262,16 +263,25 @@ test.describe("ElevenLabs key replacement", () => {
       expect(w.sent[1]!.requestId).toBe(w.sent[0]!.requestId);
 
       // The runner keeps the key, but its 200 reply is cut off.
+      let interceptedSaveReply = false;
       await page.route(
         "**/api/web2/speech-save",
         async (route) => {
           const reply = await (await route.fetch()).text();
           expect(JSON.parse(reply).view.outcome.state).toBe("saved");
+          interceptedSaveReply = true;
           await route.fulfill({ status: 200, contentType: "application/json", body: reply.slice(0, -1) });
         },
         { times: 1 },
       );
       await w.save(newKey);
+      // The Wizard enables Check again after the save and its recovery read.
+      // A failed read can settle the UI without a requestfinished event.
+      const lostReplyTimeoutMs =
+        web2RequestTimeoutMs("POST", "/api/web2/speech-save") +
+        web2RequestTimeoutMs("GET", "/api/web2/state");
+      await expect(button("Check again")).toBeEnabled({ timeout: lostReplyTimeoutMs });
+      expect(interceptedSaveReply).toBe(true);
       await expectUnconfirmed();
       expect(await w.generation()).toBe(2);
       await page.reload();

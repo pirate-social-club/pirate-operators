@@ -383,3 +383,80 @@ test("completedArtifactChild keeps nonzero exit, permission, lifetime, key, and 
     key.fill(0);
   }
 });
+
+test("a child reaped between UID and namespace reads needs real absence and no key", async (t) => {
+  const f = await createFixture(t, "reaped-at-namespace");
+  for (const scenario of ["absent", "denied", "unknown", "key"] as const) {
+    const key = scenario === "key" ? randomBytes(32) : undefined;
+    const input = await f.input(process.execPath, scenario, ["-e", `
+      const fs = require("node:fs");
+      const timer = setInterval(() => {
+        if (fs.existsSync("${scenario}.go")) {
+          clearInterval(timer);
+          process.stdout.write("finished");
+        }
+      }, 10);
+      setTimeout(() => process.exit(1), 10000).unref();
+    `], { completedMetadataChild: true, keyMaterial: key });
+    const spawn = t.mock.method(childProcess, "spawn");
+    const child = () => spawn.mock.calls[0]?.result as ChildProcess | undefined;
+    const lstat = fs.promises.lstat;
+    let reaped = false;
+    t.mock.method(fs.promises, "lstat", async (path: fs.PathLike) => {
+      const result = await lstat(path);
+      const current = child();
+      if (current && path === "/proc/" + current.pid && !reaped) {
+        const exited = once(current, "exit");
+        await fs.promises.writeFile(join(input.cwd, scenario + ".go"), "");
+        assert.deepEqual(await exited, [0, null]);
+        reaped = true;
+      }
+      return result;
+    });
+    if (scenario === "denied" || scenario === "unknown") {
+      // The kernel can report a real access denial at this boundary too.
+      const deny = (path: fs.PathLike) => {
+        if (path === "/proc/" + child()?.pid + "/ns/pid")
+          throw Object.assign(errno(scenario === "denied" ? "EACCES" : "private-detail"), { syscall: "readlink", path });
+      };
+      const { readlinkSync } = fs, { readlink } = fs.promises;
+      t.mock.method(fs, "readlinkSync", (path: fs.PathLike) => { deny(path); return readlinkSync(path); });
+      t.mock.method(fs.promises, "readlink", async (path: fs.PathLike) => { deny(path); return readlink(path); });
+    }
+    syncBuiltinESMExports();
+    try {
+      if (scenario === "absent") {
+        const result = await runOwnedCommand(input);
+        assert.equal(result.facts.childPid, child()?.pid);
+        assert.equal(result.facts.completedBeforeNativeObservation, true);
+        assert.equal(result.facts.owned, null);
+        assert.equal(result.facts.custodyUncertain, false);
+        assert.deepEqual(result.facts.descendants, []);
+        assert.equal(await readFile(result.stdoutPath, "utf8"), "finished");
+      } else {
+        const reason = scenario === "key" ? "key_material_disallowed" : "observation_error";
+        await assert.rejects(runOwnedCommand(input), (error) => {
+          assert(error instanceof Error);
+          if (scenario === "key") assert.doesNotMatch(error.message, /errno=/);
+          else {
+            const expected = scenario === "denied" ? "EACCES" : "unknown";
+            assert.match(error.message, new RegExp(`\\berrno=${expected}\\b`));
+            assert.doesNotMatch(error.message, /private-detail|readlink|\/proc\//);
+          }
+          return assertUnprovedDiagnostics(error, reason, true);
+        });
+      }
+      assert(reaped);
+      await input.lease.assertHeld();
+    } finally {
+      const current = child();
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      key?.fill(0);
+      if (current && current.exitCode === null && current.signalCode === null) {
+        current.kill("SIGKILL");
+        await once(current, "exit");
+      }
+    }
+  }
+});
