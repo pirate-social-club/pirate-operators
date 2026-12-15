@@ -1799,7 +1799,11 @@ export async function seedDisposableSong(input: {
 
 export async function createDisposableInstallationFixture(
   t: TestContext,
-  options: { seedPost?: boolean; appendPrivateDance?: boolean } = {},
+  options: {
+    seedPost?: boolean;
+    appendPrivateDance?: boolean;
+    fixtureTransport?: NativeGraph["fixtureTransport"];
+  } = {},
 ) {
   const seedPost = options.seedPost ?? true;
   const appendPrivateDance = options.appendPrivateDance ?? false;
@@ -2071,7 +2075,16 @@ export async function createDisposableInstallationFixture(
     ],
     queueConfiguration: { scope: durableScope },
     maintenanceConfiguration: { scope: durableScope },
-    allowedOrigins: [origin, hosted.proxyUrl],
+    allowedOrigins: [
+      origin,
+      hosted.proxyUrl,
+      ...(options.fixtureTransport
+        ? options.fixtureTransport.routes.map((route) => route.origin)
+        : []),
+    ],
+    ...(options.fixtureTransport
+      ? { fixtureTransport: structuredClone(options.fixtureTransport) }
+      : {}),
     secretBindings: [
       { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: publisherKeyFile },
     ],

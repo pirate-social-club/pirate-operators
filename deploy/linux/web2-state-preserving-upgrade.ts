@@ -564,7 +564,8 @@ function validateFeatureContinuity(
   successor: Web2RuntimeBindingPolicy,
 ) {
   insist(
-    !(prior.privatePractice && prior.privatePracticeTemplate),
+    !(prior.privatePractice && prior.privatePracticeTemplate) &&
+      !(successor.privatePractice && successor.privatePracticeTemplate),
     "web2_private_practice_template_conflict",
     409,
   );
@@ -3032,6 +3033,8 @@ async function runWeb2StatePreservingUpgrade(
           planDirectory,
           wizardDirectory:
             captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory,
+          trust: captured.trust,
+          policy: captured.successorPolicy,
           originalPlan,
           currentPublishingActivationDigest: publishingActivationDigest,
           activePrivatePractice,
@@ -4458,6 +4461,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     | "serviceConfigurationFile"
     | "serviceSpeech"
     | "allowHeadlessWithoutServiceBoot"
+    | "wizardDirectory"
     | "readback"
   >,
   signal?: AbortSignal,
@@ -4476,6 +4480,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     serviceConfigurationFile: inputs.serviceConfigurationFile,
     serviceSpeech: inputs.serviceSpeech,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
+    wizardDirectory: inputs.wizardDirectory,
     readback: inputs.readback,
   });
   const priorPolicy = verifyRecord(captured.priorPolicy, captured.trust);
@@ -4831,15 +4836,19 @@ export async function tryRecoverCompletedWeb2Upgrade(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
+  const resolvedRecoveryWizardDir =
+    captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
   await assertNoInProgressRenewalOrActivationRestart(
     planDirectory,
-    serviceBootPromotion?.wizardDirectory,
+    resolvedRecoveryWizardDir,
   );
   if (existingCompleted.activationPin) {
     await verifyCompletedActivationReattestation({
       pin: existingCompleted.activationPin,
       planDirectory,
-      wizardDirectory: serviceBootPromotion?.wizardDirectory,
+      wizardDirectory: resolvedRecoveryWizardDir,
+      trust: captured.trust,
+      policy: captured.successorPolicy,
       originalPlan,
       currentPublishingActivationDigest: recoveryPubDigest,
       activePrivatePractice: recoveryPractice,

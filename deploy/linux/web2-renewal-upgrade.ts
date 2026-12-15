@@ -480,6 +480,8 @@ export async function verifyCompletedActivationReattestation(input: {
   pin: Web2UpgradeActivationPin;
   planDirectory: string;
   wizardDirectory?: string;
+  trust: TrustAnchor;
+  policy: SignedRecord<Web2RuntimeBindingPolicy>;
   originalPlan: Web2InstallPlan;
   currentPublishingActivationDigest?: string;
   activePrivatePractice?: {
@@ -558,7 +560,8 @@ export async function verifyCompletedActivationReattestation(input: {
 
   if (pin.privatePracticeActivationDigest) {
     insist(
-      activePrivatePractice !== undefined &&
+      typeof input.wizardDirectory === "string" &&
+        activePrivatePractice !== undefined &&
         activePrivatePractice.digest === pin.privatePracticeActivationDigest &&
         typeof pin.restartElapsedMs === "number" &&
         Number.isSafeInteger(pin.restartElapsedMs) &&
@@ -566,14 +569,35 @@ export async function verifyCompletedActivationReattestation(input: {
       unsettled,
       409,
     );
-    if (input.wizardDirectory) {
-      const sidecarText = await optionalPrivateText(
-        join(input.wizardDirectory, "web2-activation-sidecar.json"),
+    // Verify the full sidecar and private-practice activation via
+    // readPracticeEvidence so tampered or missing sidecars are refused.
+    let evidence: Awaited<ReturnType<typeof readPracticeEvidence>>;
+    try {
+      evidence = await readPracticeEvidence(
+        {
+          trust: input.trust,
+          policy: input.policy,
+          wizardDirectory: input.wizardDirectory!,
+        },
+        originalPlan,
       );
-      insist(sidecarText !== null, unsettled, 409);
-      const sidecar = object(JSON.parse(sidecarText!));
-      insist(sidecar.restartElapsedMs === pin.restartElapsedMs, unsettled, 409);
+      insist(
+        evidence?.pair !== null &&
+          evidence?.pair !== undefined &&
+          evidence.pair.digest === pin.privatePracticeActivationDigest,
+        unsettled,
+        409,
+      );
+      await evidence.stable();
+    } catch {
+      insist(false, unsettled, 409);
     }
+    const sidecarText = await optionalPrivateText(
+      join(input.wizardDirectory!, "web2-activation-sidecar.json"),
+    );
+    insist(sidecarText !== null, unsettled, 409);
+    const sidecar = object(JSON.parse(sidecarText!));
+    insist(sidecar.restartElapsedMs === pin.restartElapsedMs, unsettled, 409);
     const ppPath = join(
       planDirectory,
       "web2-private-practice-activation-applied.json",

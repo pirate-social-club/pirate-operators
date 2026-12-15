@@ -48,7 +48,11 @@ import {
 import { inspectInstalledWeb2RenewalHost } from "../deploy/linux/web2-renewal-host.ts";
 import { inspectAppliedActivation } from "../deploy/linux/web2-renewal-installed.ts";
 import { reviewInstalledRenewal } from "../deploy/linux/web2-renewal-activation.ts";
-import { reattestAppliedActivationReceipts } from "../deploy/linux/web2-renewal-upgrade.ts";
+import {
+  assertNoInProgressRenewalOrActivationRestart,
+  reattestAppliedActivationReceipts,
+  verifyCompletedActivationReattestation,
+} from "../deploy/linux/web2-renewal-upgrade.ts";
 import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
 import { web2ActivationProposal } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -93,13 +97,49 @@ import { h } from "./fixtures/web2-directory.ts";
 const STUDY_RELEASE_HASH = ("0x" + "5".repeat(64)) as Hex;
 const CONSENT_TEXT =
   "I consent to private Dance review for this community only.";
+const FIXTURE_RENDERER_ORIGIN = "https://dance-renderer.test";
+const FIXTURE_RENDERER_TRANSPORT = {
+  schema: "pirate.linux-local-fixture-transport/1" as const,
+  peer: "10.255.0.2",
+  routes: [
+    {
+      origin: FIXTURE_RENDERER_ORIGIN,
+      upstream: "http://10.255.0.2:18080/fixture/dance-renderer",
+    },
+  ],
+};
 
 async function writeCanonicalPrivate(path: string, value: unknown) {
   await writeFile(path, canonical(value) + "\n", { mode: 0o600 });
 }
 
+async function waitForUpstreamOrSurfaceStartupCode(
+  f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
+  stage: string,
+) {
+  try {
+    await waitForUpstreamReady(
+      f.upstreamPort,
+      f.upstreamCa,
+      f.upstreamServerName,
+      f.originHost,
+    );
+  } catch (error) {
+    const rawLog = await readFile(f.containerLogFile, "utf8").catch(() => "");
+    const safeToken =
+      rawLog.match(
+        /\b(?:dance_renderer_upstream_url_fixture_only|community_speech_service_required|community_dance_renderer_service_required|web2_private_practice_activation_changed|web2_launch_upgrade_binding_changed|web2_upgrade_initialize_receipt_mismatch|disposable_container_bootstrap_failed:[0-9]{3}|duplicate_application_binding:[A-Z0-9_]+|duplicate_actor_service:[a-z0-9-]+|ERR_ASSERTION)\b/,
+      )?.[0] ?? "no_allowlisted_startup_code";
+    throw new Error(
+      `upstream_not_ready:${stage}:startup=${safeToken}:${error instanceof Error ? error.message : "unknown"}`,
+    );
+  }
+}
+
 test("post-G4 state-preserving upgrade preserves populated state and both activations across gen-1 and gen-2 ordinary restarts", async (t) => {
-  const f = await createDisposableInstallationFixture(t);
+  const f = await createDisposableInstallationFixture(t, {
+    fixtureTransport: FIXTURE_RENDERER_TRANSPORT,
+  });
 
   // Advance the local community on-chain to configurationRevision 2 with
   // synthetic activation contract addresses (matching post-G4 rev-2 shape
@@ -248,7 +288,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
       source: danceSource,
       rendererService: "dance-renderer",
       rendererStateRoot,
-      rendererUpstreamUrl: "https://127.0.0.1:1",
+      rendererUpstreamUrl: FIXTURE_RENDERER_ORIGIN,
       publisherKeyFile: dancePublisherKeyFile,
     },
   };
@@ -410,12 +450,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
     "start",
     f.gen1ContainerId,
   ]);
-  await waitForUpstreamReady(
-    f.upstreamPort,
-    f.upstreamCa,
-    f.upstreamServerName,
-    f.originHost,
-  );
+  await waitForUpstreamOrSurfaceStartupCode(f, "gen1-practice-restart");
   const t2 = (await f.docker.readState()).containers[0]!.State.StartedAt;
   assert(Date.parse(t2) > Date.parse(t1));
 
@@ -449,12 +484,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
     "start",
     f.gen1ContainerId,
   ]);
-  await waitForUpstreamReady(
-    f.upstreamPort,
-    f.upstreamCa,
-    f.upstreamServerName,
-    f.originHost,
-  );
+  await waitForUpstreamOrSurfaceStartupCode(f, "gen1-post-g4-restart");
   const dockerPostGen1Restart = await f.docker.readState();
   const gen1PostRestartStartedAt =
     dockerPostGen1Restart.containers[0]!.State.StartedAt;
@@ -503,12 +533,18 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
     }
   };
 
-  const runCliOfflineReplay = async () => {
+  const runCliOfflineReplay = async (overrides: {
+    wizardDirectory?: string | null;
+  } = {}) => {
     const control = await acquireWeb2ServiceControl(
       f.dirs.control,
       f.installationId,
     );
     try {
+      const effectiveWizardDir =
+        overrides.wizardDirectory === null
+          ? undefined
+          : (overrides.wizardDirectory ?? wizardDir);
       return await tryRecoverCompletedWeb2Upgrade({
         lease: control.lease,
         trust: f.trust,
@@ -517,6 +553,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
         successorPolicy,
         controllerApproval: gen2Approval,
         allowHeadlessWithoutServiceBoot: true,
+        ...(effectiveWizardDir ? { wizardDirectory: effectiveWizardDir } : {}),
         readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
       });
     } finally {
@@ -659,12 +696,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
     gen2Row.Id,
   ]);
   await execFileAsync(f.docker.docker, ["container", "start", gen2Row.Id]);
-  await waitForUpstreamReady(
-    f.upstreamPort,
-    f.upstreamCa,
-    f.upstreamServerName,
-    f.originHost,
-  );
+  await waitForUpstreamOrSurfaceStartupCode(f, "gen2-second-restart");
   const dockerAfterGen2Restart = await f.docker.readState();
   const gen2Restarted = dockerAfterGen2Restart.containers[0]!;
   assert.equal(gen2Restarted.Id, gen2Row.Id);
@@ -861,6 +893,28 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
     code: "web2_upgrade_activation_receipt_unsettled",
   });
   await writeFile(completedPath, savedCompletedText, { mode: 0o600 });
+
+  // (d) Headless CLI replay without wizardDirectory, with tampered sidecar, or
+  //     with an inflight Wizard renewal fence is refused!
+  await assert.rejects(
+    () => runCliOfflineReplay({ wizardDirectory: null }),
+    { code: "web2_upgrade_activation_receipt_unsettled" },
+  );
+  await writeCanonicalPrivate(sidecarPath, {
+    ...confirmedSidecar,
+    confirmedOnChain: false,
+  });
+  await assert.rejects(() => runCliOfflineReplay(), {
+    code: "web2_upgrade_activation_receipt_unsettled",
+  });
+  await writeFile(sidecarPath, sidecarBefore, { mode: 0o600 });
+
+  const wizardRenewalFence = join(wizardDir, "web2-renewal-inflight.json");
+  await writeFile(wizardRenewalFence, "{}\n", { mode: 0o600 });
+  await assert.rejects(() => runCliOfflineReplay(), {
+    code: "web2_upgrade_activation_receipt_unsettled",
+  });
+  await rm(wizardRenewalFence);
 });
 
 test("upgraded generation-2 host with both activations passes normal installed renewal after second restart and refuses negative controls", async (t) => {
@@ -1322,4 +1376,90 @@ test("upgraded generation-2 host with both activations passes normal installed r
     { code: "web2_renewal_host_unsettled" },
   );
   await rm(journalFile);
+
+  // (e) Completed-replay activation verification requires wizardDirectory,
+  //     full verified sidecar, and clean Wizard renewal fences!
+  const completedPin = {
+    publishingActivationDigest: activationDigest,
+    priorPublishingReceiptSha256: hash(savedPub),
+    privatePracticeActivationDigest: ppDigest,
+    priorPrivatePracticeReceiptSha256: hash(await readFile(ppAppliedPath, "utf8")),
+    restartElapsedMs: confirmedSidecar.restartElapsedMs,
+    priorContainers: gen1PostRestart,
+    successorContainers: gen2Running,
+  };
+  const restartedGen2Instances = gen2AfterSecondRestart.resources.map(
+    ({ spec, actual }) => ({
+      key: spec.key,
+      id: actual.Id,
+      startedAt: actual.State.StartedAt,
+    }),
+  );
+  await verifyCompletedActivationReattestation({
+    pin: completedPin,
+    planDirectory: dir,
+    wizardDirectory: inputs.wizardDirectory,
+    trust: inputs.trust,
+    policy: gen2Policy,
+    originalPlan: original.body,
+    currentPublishingActivationDigest: activationDigest,
+    activePrivatePractice: { digest: ppDigest, body: pp },
+    currentRunning: restartedGen2Instances,
+  });
+  await assert.rejects(
+    () =>
+      verifyCompletedActivationReattestation({
+        pin: completedPin,
+        planDirectory: dir,
+        trust: inputs.trust,
+        policy: gen2Policy,
+        originalPlan: original.body,
+        currentPublishingActivationDigest: activationDigest,
+        activePrivatePractice: { digest: ppDigest, body: pp },
+        currentRunning: restartedGen2Instances,
+      }),
+    { code: "web2_upgrade_activation_receipt_unsettled" },
+  );
+  const savedSidecar = await readFile(sidecarPath, "utf8");
+  await put(sidecarPath, { ...confirmedSidecar, confirmedOnChain: false });
+  await assert.rejects(
+    () =>
+      verifyCompletedActivationReattestation({
+        pin: completedPin,
+        planDirectory: dir,
+        wizardDirectory: inputs.wizardDirectory,
+        trust: inputs.trust,
+        policy: gen2Policy,
+        originalPlan: original.body,
+        currentPublishingActivationDigest: activationDigest,
+        activePrivatePractice: { digest: ppDigest, body: pp },
+        currentRunning: restartedGen2Instances,
+      }),
+    { code: "web2_upgrade_activation_receipt_unsettled" },
+  );
+  await rm(sidecarPath);
+  await assert.rejects(
+    () =>
+      verifyCompletedActivationReattestation({
+        pin: completedPin,
+        planDirectory: dir,
+        wizardDirectory: inputs.wizardDirectory,
+        trust: inputs.trust,
+        policy: gen2Policy,
+        originalPlan: original.body,
+        currentPublishingActivationDigest: activationDigest,
+        activePrivatePractice: { digest: ppDigest, body: pp },
+        currentRunning: restartedGen2Instances,
+      }),
+    { code: "web2_upgrade_activation_receipt_unsettled" },
+  );
+  await writeFile(sidecarPath, savedSidecar, { mode: 0o600 });
+
+  const wizardFence = join(inputs.wizardDirectory, "web2-renewal-inflight.json");
+  await writeFile(wizardFence, "{}\n", { mode: 0o600 });
+  await assert.rejects(
+    () => assertNoInProgressRenewalOrActivationRestart(dir, inputs.wizardDirectory),
+    { code: "web2_upgrade_activation_receipt_unsettled" },
+  );
+  await rm(wizardFence);
 });
