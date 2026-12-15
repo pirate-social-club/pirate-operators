@@ -1,0 +1,1567 @@
+/** Fresh-host provisioning library for Linux Web2 installations.
+ * Composes backend-production-web2.ts, web2-production-bootstrap.ts,
+ * bootstrap-local-target.ts, and managed-key-channel.ts with zero import side
+ * effects. Never manufactures signatures or overwrites failed attempts. */
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { connect } from "node:net";
+import { userInfo } from "node:os";
+import { dirname, isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
+import { canonical } from "../../packages/community/common.ts";
+import {
+  installationReference,
+  privateDirectory,
+  privateFile,
+  processIdentity,
+  safeId,
+  syncDirectory,
+  type OperationLease,
+} from "./backend-state.ts";
+import type { PairedOperatorInputs } from "./bootstrap-local-target.ts";
+import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
+import {
+  canonicalDigest,
+  canonicalPublicKeyIdentity,
+  readPrivateJSON,
+  verifyRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "./installed-records.ts";
+import {
+  installedExecutionPaths,
+  verifyWeb2BootstrapRelease,
+  type Web2BootstrapRelease,
+} from "./installed-release.ts";
+import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
+import { publicIngressFrom } from "./public-ingress.ts";
+import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
+
+export type Web2ProvisionAction = "prepare" | "provision" | "status" | "verify-shutdown";
+export type Web2ProvisionSignatureKind = "bootstrap" | "binding-policy";
+
+/** Default owner validity window for host runtime binding policy and host
+ * admission: 10 years in seconds, converted explicitly to milliseconds where
+ * policy and admission timestamps use Unix epoch milliseconds. */
+export const TEN_YEAR_OWNER_WINDOW_SECONDS = 10 * 365 * 86_400;
+export const TEN_YEAR_OWNER_WINDOW_MS = TEN_YEAR_OWNER_WINDOW_SECONDS * 1_000;
+const MIN_EPOCH_MS = 1_000_000_000_000;
+const HEX64 = /^[a-f0-9]{64}$/;
+const KINDS: readonly Web2ProvisionSignatureKind[] = ["bootstrap", "binding-policy"];
+const UNSAFE_ARGV_CHARS = /[\s"'`$%;&|<>\\*?[\]{}()\x00-\x1f\x7f]/;
+
+const UNIT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,120}\.service$/;
+const SAFE_CODE_RE = /^[a-z][a-z0-9_]{2,96}$/;
+
+function assertUnitName(name: string): string {
+  assert(
+    typeof name === "string" && UNIT_NAME_RE.test(name) && !name.includes(".."),
+    "web2_provision_systemd_unit_name_invalid",
+  );
+  return name;
+}
+
+const REQUIRED_STATE_ROOTS = ["configuration", "database", "objects", "jobs", "scheduler", "readiness"] as const;
+
+export interface Web2SystemdUnitConfig {
+  unitName: string;
+  /** Must be "/etc/systemd/system" (live) or an explicit offline staging root
+   * ending with "/etc/systemd/system" (staged). Provisioning never writes here. */
+  systemDirectory: string;
+  serviceUser: string;
+  keyAgentUnit?: string;
+  /** When true, provision fails closed unless the admin has already installed
+   * and enabled the unit under systemDirectory/multi-user.target.wants. */
+  requireEnabled?: boolean;
+}
+
+export interface SystemdUnitEnablementProof {
+  enabled: true;
+  enablementScope: "live" | "staged";
+  systemdExecuted: false;
+  unitName: string;
+  emittedUnitPath: string;
+  unitPath: string;
+  symlinkPath: string;
+  symlinkTarget: string;
+  execStart: string;
+  unitSha256: string;
+  wantedBy: "multi-user.target";
+  keyAgentUnit: string;
+  userLingerUsed: false;
+  standardOutputSuppressed: true;
+  emittedStatus?: "created" | "reused";
+}
+
+export interface SystemdUnitPendingStatus {
+  enabled: false;
+  enablementScope: "live" | "staged";
+  systemdExecuted: false;
+  unitName: string;
+  emittedUnitPath: string;
+  unitPath: string;
+  symlinkPath: string;
+  execStart: string;
+  unitSha256: string;
+  wantedBy: "multi-user.target";
+  keyAgentUnit: string;
+  userLingerUsed: false;
+  standardOutputSuppressed: true;
+  emittedStatus?: "created" | "reused";
+}
+
+export interface Web2HostProvisionConfig {
+  schema: "pirate.linux-web2-host-provision/1";
+  installationId: string;
+  issuerDigest: string;
+  priorCommitment?: string;
+  trust: TrustAnchor;
+  managedInputsTrust: TrustAnchor;
+  roles: {
+    requiredRoles: string[];
+    media: { keyRef: string; keyGeneration: number };
+    speech: { keyRef: string; keyGeneration: number };
+    publisherCustody: { keyReference: string; generation: number; publisher: string };
+  };
+  directories: {
+    serviceDirectory: string;
+    controlDirectory: string;
+    wizardDirectory: string;
+    pairingNonceDirectory: string;
+    bindingDirectory: string;
+    nativeRuntimeDirectory: string;
+    web2SigningDirectory: string;
+    provisionStateDirectory: string;
+  };
+  keyAuthenticationFile: string;
+  keyAgentSocket: string;
+  managedInputsFile: string;
+  rpcTransportUrl: string;
+  signingOrigin: string;
+  dns: { serverIpv4: string };
+  tls: {
+    upstreamCaFile: string;
+    upstreamCaSha256: string;
+    canonicalIngressCaFile: string;
+    canonicalIngressCaSha256: string;
+    canonicalIngressPort: number;
+    ingressExecutable: string;
+    ingressExecutableSha256: string;
+    serverCertFile?: string;
+    serverKeyFile?: string;
+  };
+  runtime: { frontPort: number; innerPort: number };
+  ensMirrorAdmissionFile?: string;
+  wizard: { notice: string; deployment: unknown; configuration: unknown; policy: unknown };
+  bootstrapBody: Web2BootstrapRelease;
+  bindingPolicyBody: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt"> & {
+    issuedAt?: number;
+    expiresAt?: number;
+  };
+  systemd?: Web2SystemdUnitConfig;
+  temporaryAgent?: { socket: string; pid?: number; startTicks?: string };
+}
+
+export interface SigningEventRecord {
+  schema: "pirate.web2-provision-signing-event/1";
+  attemptId: string;
+  kind: Web2ProvisionSignatureKind;
+  phase: "start" | "end";
+  at: number;
+  issuerDigest: string;
+  commitmentDigest: string;
+  candidateDigest: string;
+  outcome?: "signed" | "failed" | "aborted";
+  signedRecordDigest?: string;
+  errorCode?: string;
+}
+
+export interface VerifiedSigningPair {
+  attemptId: string;
+  kind: Web2ProvisionSignatureKind;
+  startedAt: number;
+  endedAt: number;
+  outcome: "signed" | "failed" | "aborted";
+  candidateDigest: string;
+  signedRecordDigest?: string;
+  errorCode?: string;
+}
+
+export interface TemporaryAgentShutdownConfirmation {
+  confirmed: true;
+  socket: string;
+  pid?: number;
+  checkedAt: number;
+}
+
+export interface Web2HostProvisionOptions {
+  attemptId?: string;
+  bootstrapSignatureFile?: string;
+  bindingPolicySignatureFile?: string;
+  temporaryAgent?: { socket?: string; pid?: number; startTicks?: string };
+  collectSignature?: (request: {
+    attemptId: string;
+    kind: Web2ProvisionSignatureKind;
+    issuerDigest: string;
+    commitmentDigest: string;
+    candidateDigest: string;
+    body: unknown;
+  }) => Promise<SignedRecord<unknown> | null | undefined>;
+  now?: () => number;
+}
+
+interface CommitmentRecord {
+  schema: "pirate.web2-host-provision-commitment-record/1";
+  installationId: string;
+  issuerDigest: string;
+  commitmentDigest: string;
+  policyIssuedAt: number;
+  policyExpiresAt: number;
+  recordedAt: number;
+}
+
+function absPath(value: unknown, code = "web2_provision_path_invalid"): string {
+  assert(
+    typeof value === "string" &&
+      value.length > 1 &&
+      value.length <= 4096 &&
+      !/[\x00-\x1f\x7f]/.test(value) &&
+      isAbsolute(value) &&
+      normalize(value) === value,
+    code,
+  );
+  return value;
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+async function sha256File(path: string): Promise<string> {
+  const canonicalPath = absPath(path);
+  const info = await lstat(canonicalPath);
+  assert(info.isFile() && !info.isSymbolicLink(), "web2_provision_tls_file_invalid");
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(canonicalPath)) digest.update(chunk as Uint8Array);
+  return digest.digest("hex");
+}
+
+async function writeExclusiveJSON(path: string, value: unknown): Promise<void> {
+  const bytes = Buffer.from(canonical(value) + "\n");
+  const fh = await open(
+    path,
+    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    await fh.writeFile(bytes);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await syncDirectory(dirname(path));
+}
+
+async function ensurePrivateDir(path: string, create: boolean): Promise<"existing" | "created" | "missing"> {
+  const dir = absPath(path);
+  try {
+    await privateDirectory(dir);
+    return "existing";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!create) return "missing";
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await privateDirectory(dir);
+    return "created";
+  }
+}
+
+async function writeOrReusePrivateJSON(path: string, value: unknown): Promise<"created" | "reused"> {
+  const bytes = Buffer.from(canonical(value) + "\n");
+  try {
+    const existing = await privateFile(path, 16 * 1024 ** 2);
+    try {
+      const current = await existing.readFile();
+      assert(current.equals(bytes), "web2_provision_existing_material_mismatch");
+      return "reused";
+    } finally {
+      await existing.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await writeExclusiveJSON(path, value);
+    return "created";
+  }
+}
+
+async function readOptionalPrivateJSON<T>(path: string): Promise<T | null> {
+  try {
+    return await readPrivateJSON<T>(path, 16 * 1024 ** 2);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function screenProvisionConfig(cfg: Web2HostProvisionConfig): void {
+  const screened = JSON.stringify(cfg, function (this: unknown, key, value: unknown) {
+    if (
+      this === cfg.bootstrapBody &&
+      (key === "files" || key === "sourceHashes") &&
+      value !== null &&
+      typeof value === "object"
+    )
+      return Object.values(value);
+    return value;
+  });
+  assert(
+    !/fixtureIssuerKey|issuerPrivateKey|privateKey|\bsessionCookie\b|sessionSecret|sessionToken|pirate_session/i.test(
+      screened,
+    ),
+    "web2_provision_secret_material_refused",
+  );
+}
+
+/** Return an epoch-millisecond validity window defaulting to
+ * TEN_YEAR_OWNER_WINDOW_SECONDS (10 * 365 * 86_400 s). Refuses second-scaled
+ * timestamps so host runtime binding policy and host admission never mix units. */
+export function defaultOwnerWindowMs(
+  issuedAtMs: number,
+  expiresAtMs?: number,
+): { issuedAt: number; expiresAt: number } {
+  assert(
+    Number.isSafeInteger(issuedAtMs) && issuedAtMs >= MIN_EPOCH_MS,
+    "web2_provision_owner_window_units_invalid",
+  );
+  const resolvedExpiresAt =
+    expiresAtMs === undefined ? issuedAtMs + TEN_YEAR_OWNER_WINDOW_MS : expiresAtMs;
+  assert(
+    Number.isSafeInteger(resolvedExpiresAt) &&
+      resolvedExpiresAt >= MIN_EPOCH_MS &&
+      resolvedExpiresAt > issuedAtMs,
+    "web2_provision_owner_window_units_invalid",
+  );
+  return { issuedAt: issuedAtMs, expiresAt: resolvedExpiresAt };
+}
+
+/** Apply the default 10-year owner window (in epoch milliseconds) to a host
+ * admission candidate when expiresAt is omitted. */
+export function defaultHostAdmissionWindow<T extends { issuedAt?: number; expiresAt?: number }>(
+  admission: T,
+  nowMs: number = Date.now(),
+): T & { issuedAt: number; expiresAt: number } {
+  const window = defaultOwnerWindowMs(admission.issuedAt ?? nowMs, admission.expiresAt);
+  return { ...admission, ...window };
+}
+
+function assertSystemdSystemDirectory(dir: string): { path: string; scope: "live" | "staged" } {
+  const clean = absPath(dir, "web2_provision_systemd_path_invalid");
+  assert(
+    !/(?:^|\/)(?:\.config\/systemd|systemd\/user|linger)(?:\/|$)/.test(clean),
+    "web2_provision_systemd_user_linger_refused",
+  );
+  if (clean === "/etc/systemd/system") return { path: clean, scope: "live" };
+  assert(clean.endsWith("/etc/systemd/system"), "web2_provision_systemd_root_invalid");
+  return { path: clean, scope: "staged" };
+}
+
+function assertNonRootServiceUser(serviceUser: string): void {
+  assert(/^[a-z_][a-z0-9_-]{0,31}$/.test(serviceUser), "web2_provision_systemd_user_invalid");
+  assert(serviceUser !== "root", "web2_provision_systemd_root_user_refused");
+  const uid = process.getuid?.();
+  assert(uid !== undefined && uid !== 0, "web2_provision_systemd_root_user_refused");
+  assert.equal(serviceUser, userInfo().username, "web2_provision_systemd_user_uid_mismatch");
+}
+
+export function resolveSystemdBootExecStart(
+  bootstrapBody: Web2BootstrapRelease,
+  localInstallationPath: string,
+): { node: string; loader: string; bootEntry: string; configPath: string; execStart: string } {
+  const execution = installedExecutionPaths(bootstrapBody);
+  assert(
+    Object.hasOwn(bootstrapBody.files, "source/deploy/linux/web2-service-boot.ts"),
+    "web2_provision_boot_selector_missing",
+  );
+  const bootEntry = join(bootstrapBody.sourceRoot, "deploy/linux/web2-service-boot.ts");
+  const configPath = absPath(localInstallationPath, "web2_provision_systemd_path_invalid");
+  for (const token of [execution.node, execution.loader, bootEntry, configPath]) {
+    assert(!UNSAFE_ARGV_CHARS.test(token), "web2_provision_systemd_argv_unsafe");
+  }
+  return {
+    node: execution.node,
+    loader: execution.loader,
+    bootEntry,
+    configPath,
+    execStart: `${execution.node} --import ${execution.loader} ${bootEntry} ${configPath}`,
+  };
+}
+
+export function renderSystemdSystemUnit(input: {
+  installationId: string;
+  unitName: string;
+  serviceUser: string;
+  keyAgentUnit?: string;
+  execStart: string;
+}): string {
+  assertUnitName(input.unitName);
+  assertNonRootServiceUser(input.serviceUser);
+  const keyAgentUnit = assertUnitName(input.keyAgentUnit ?? "pirate-managed-key-agent.service");
+  assert(installationReference(input.installationId), "web2_provision_installation_id_invalid");
+  // web2-service.ts writes a fresh pairing code to stdout; suppress stdout so
+  // journald never captures pairing secrets (operator pairs in foreground).
+  return [
+    "[Unit]",
+    `Description=Pirate Web2 Host Service (${input.installationId})`,
+    `After=network-online.target ${keyAgentUnit}`,
+    `Wants=network-online.target ${keyAgentUnit}`,
+    "",
+    "[Service]",
+    "Type=simple",
+    `User=${input.serviceUser}`,
+    `ExecStart=${input.execStart}`,
+    "StandardOutput=null",
+    "StandardError=journal",
+    "Restart=on-failure",
+    "RestartSec=5",
+    "Environment=PATH=/usr/bin:/bin",
+    "UMask=0077",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+  ].join("\n");
+}
+
+export function validateSystemdSystemUnit(
+  unitContent: string,
+  expected: { installationId: string; unitName: string; execStart: string; serviceUser: string; keyAgentUnit?: string },
+): string {
+  assert(
+    !/enable-linger|loginctl|systemd\/user|--user|NODE_PATH|NODE_OPTIONS/i.test(unitContent),
+    "web2_provision_systemd_user_linger_refused",
+  );
+  const exactExpected = renderSystemdSystemUnit(expected);
+  assert.equal(unitContent, exactExpected, "web2_provision_systemd_unit_content_mismatch");
+  return createHash("sha256").update(unitContent, "utf8").digest("hex");
+}
+
+export async function verifySystemdSystemUnitEnabled(
+  config: Web2SystemdUnitConfig,
+  expected: { installationId: string; execStart: string; emittedUnitPath: string },
+): Promise<SystemdUnitEnablementProof> {
+  const { path: systemDir, scope } = assertSystemdSystemDirectory(config.systemDirectory);
+  const wantsDir = join(systemDir, "multi-user.target.wants");
+  assertUnitName(config.unitName);
+  const keyAgentUnit = assertUnitName(config.keyAgentUnit ?? "pirate-managed-key-agent.service");
+  const unitPath = join(systemDir, config.unitName);
+  const symlinkPath = join(wantsDir, config.unitName);
+  const sysStat = await lstat(systemDir);
+  assert(sysStat.isDirectory() && !sysStat.isSymbolicLink() && !(sysStat.mode & 0o022), "web2_provision_systemd_dir_writable");
+  const wantsStat = await lstat(wantsDir);
+  assert(wantsStat.isDirectory() && !wantsStat.isSymbolicLink() && !(wantsStat.mode & 0o022), "web2_provision_systemd_dir_writable");
+  const unitStat = await lstat(unitPath);
+  assert(unitStat.isFile() && !unitStat.isSymbolicLink() && !(unitStat.mode & 0o022), "web2_provision_systemd_unit_invalid");
+  const canonicalUnit = await realpath(unitPath);
+  assert.equal(canonicalUnit, unitPath, "web2_provision_systemd_unit_invalid");
+  const content = await readFile(unitPath, "utf8");
+  const unitSha256 = validateSystemdSystemUnit(content, {
+    installationId: expected.installationId,
+    unitName: config.unitName,
+    execStart: expected.execStart,
+    serviceUser: config.serviceUser,
+    keyAgentUnit,
+  });
+  const linkStat = await lstat(symlinkPath);
+  assert(linkStat.isSymbolicLink(), "web2_provision_systemd_enablement_symlink_required");
+  const symlinkTarget = await readlink(symlinkPath);
+  const resolvedTarget = resolvePath(dirname(symlinkPath), symlinkTarget);
+  const canonicalLink = await realpath(symlinkPath);
+  assert(
+    resolvedTarget === unitPath && canonicalLink === canonicalUnit,
+    "web2_provision_systemd_enablement_target_mismatch",
+  );
+  return {
+    enabled: true,
+    enablementScope: scope,
+    systemdExecuted: false,
+    unitName: config.unitName,
+    emittedUnitPath: expected.emittedUnitPath,
+    unitPath,
+    symlinkPath,
+    symlinkTarget,
+    execStart: expected.execStart,
+    unitSha256,
+    wantedBy: "multi-user.target",
+    keyAgentUnit,
+    userLingerUsed: false,
+    standardOutputSuppressed: true,
+  };
+}
+
+/** Unprivileged step: emit/reuse the exact rendered unit privately under
+ * provisionStateDirectory, then perform a strictly read-only check of
+ * systemDirectory and its canonical multi-user.target.wants symlink. */
+export async function emitAndCheckSystemdSystemUnit(input: {
+  installationId: string;
+  provisionStateDirectory: string;
+  config: Web2SystemdUnitConfig;
+  execStart: string;
+  writePrivateUnit: boolean;
+}): Promise<SystemdUnitEnablementProof | SystemdUnitPendingStatus> {
+  const { path: systemDir, scope } = assertSystemdSystemDirectory(input.config.systemDirectory);
+  const keyAgentUnit = input.config.keyAgentUnit ?? "pirate-managed-key-agent.service";
+  const rendered = renderSystemdSystemUnit({
+    installationId: input.installationId,
+    unitName: input.config.unitName,
+    serviceUser: input.config.serviceUser,
+    keyAgentUnit,
+    execStart: input.execStart,
+  });
+  const unitSha256 = validateSystemdSystemUnit(rendered, {
+    installationId: input.installationId,
+    unitName: input.config.unitName,
+    execStart: input.execStart,
+    serviceUser: input.config.serviceUser,
+    keyAgentUnit,
+  });
+  const emittedUnitPath = join(absPath(input.provisionStateDirectory), input.config.unitName);
+  let emittedStatus: "created" | "reused" | undefined;
+  if (input.writePrivateUnit) {
+    const expectedBytes = Buffer.from(rendered, "utf8");
+    try {
+      const existing = await privateFile(emittedUnitPath, 65536);
+      try {
+        assert((await existing.readFile()).equals(expectedBytes), "web2_provision_existing_material_mismatch");
+        emittedStatus = "reused";
+      } finally {
+        await existing.close();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const fh = await open(
+        emittedUnitPath,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        await fh.writeFile(expectedBytes);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await syncDirectory(dirname(emittedUnitPath));
+      emittedStatus = "created";
+    }
+  }
+  try {
+    const proof = await verifySystemdSystemUnitEnabled(input.config, {
+      installationId: input.installationId,
+      execStart: input.execStart,
+      emittedUnitPath,
+    });
+    return { ...proof, ...(emittedStatus ? { emittedStatus } : {}) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (input.config.requireEnabled && input.writePrivateUnit) {
+        throw new Error("web2_provision_systemd_not_enabled");
+      }
+      return {
+        enabled: false,
+        enablementScope: scope,
+        systemdExecuted: false,
+        unitName: input.config.unitName,
+        emittedUnitPath,
+        unitPath: join(systemDir, input.config.unitName),
+        symlinkPath: join(systemDir, "multi-user.target.wants", input.config.unitName),
+        execStart: input.execStart,
+        unitSha256,
+        wantedBy: "multi-user.target",
+        keyAgentUnit,
+        userLingerUsed: false,
+        standardOutputSuppressed: true,
+        ...(emittedStatus ? { emittedStatus } : {}),
+      };
+    }
+    throw error;
+  }
+}
+
+export async function confirmTemporaryAgentShutdown(target: {
+  socket: string;
+  pid?: number;
+  startTicks?: string;
+  now?: () => number;
+}): Promise<TemporaryAgentShutdownConfirmation> {
+  const socketPath = absPath(target.socket, "web2_provision_temporary_agent_socket_invalid");
+  const probe = await new Promise<"closed" | "alive" | Error>((resolve) => {
+    const client = connect(socketPath);
+    let settled = false;
+    const done = (result: "closed" | "alive" | Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      client.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => done(new Error("web2_provision_temporary_agent_shutdown_uncertain")), 1500);
+    client.once("connect", () => done("alive"));
+    client.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT" || err.code === "ECONNREFUSED") done("closed");
+      else done(err);
+    });
+  });
+  assert(probe !== "alive", "web2_provision_temporary_agent_still_running");
+  if (probe instanceof Error) throw new Error("web2_provision_temporary_agent_shutdown_uncertain");
+  if (target.pid !== undefined) {
+    assert(Number.isSafeInteger(target.pid) && target.pid > 0, "web2_provision_temporary_agent_pid_invalid");
+    const observed = await processIdentity(target.pid);
+    if (observed !== null) {
+      assert(
+        target.startTicks !== undefined && observed.hostStartTicks !== target.startTicks,
+        "web2_provision_temporary_agent_still_running",
+      );
+    }
+  }
+  return {
+    confirmed: true,
+    socket: socketPath,
+    ...(target.pid !== undefined ? { pid: target.pid } : {}),
+    checkedAt: (target.now ?? Date.now)(),
+  };
+}
+
+/** Compose managed-key-channel.ts: start a temporary managed key agent, verify
+ * an authenticated key roundtrip, close it, and confirm shutdown. */
+export async function runTemporaryKeyAgentVerification(input: {
+  socket: string;
+  directory: string;
+  installationId: string;
+  authenticationKey: Uint8Array;
+  lease: OperationLease;
+  keys: ReadonlyArray<{ ref: string; generation: number; path: string; bytes: number }>;
+  signingKeyFile: string;
+  trust: TrustAnchor;
+  capturedRoots: string[];
+  probeKeyRef: { ref: string; generation: number; bytes: number };
+  now?: () => number;
+}): Promise<TemporaryAgentShutdownConfirmation> {
+  const agent = await startManagedKeyAgent({
+    socket: input.socket,
+    directory: input.directory,
+    installationId: input.installationId,
+    authenticationKey: input.authenticationKey,
+    lease: input.lease,
+    keys: input.keys,
+    signingKeyFile: input.signingKeyFile,
+    trust: input.trust,
+    permittedProfileDigests: new Set(),
+    capturedRoots: input.capturedRoots,
+  });
+  let client: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;
+  try {
+    client = await createManagedKeyClient({
+      socket: input.socket,
+      installationId: input.installationId,
+      authenticationKey: input.authenticationKey,
+      lease: input.lease,
+    });
+    await client.withSecret(input.probeKeyRef.ref, input.probeKeyRef.generation, async (secret) => {
+      assert.equal(secret.byteLength, input.probeKeyRef.bytes, "web2_provision_temp_agent_key_mismatch");
+    });
+  } finally {
+    client?.dispose();
+    await agent.close();
+  }
+  return confirmTemporaryAgentShutdown({ socket: input.socket, now: input.now });
+}
+
+export function validatePairedLoopbackContract(
+  input: Pick<PairedOperatorInputs, "installationId" | "frontPort" | "innerPort" | "pairingNonceDirectory">,
+  forbiddenPorts: readonly number[],
+): void {
+  assert(installationReference(input.installationId), "web2_provision_installation_id_invalid");
+  assert(
+    Number.isSafeInteger(input.frontPort) &&
+      input.frontPort > 0 &&
+      input.frontPort <= 65535 &&
+      Number.isSafeInteger(input.innerPort) &&
+      input.innerPort > 0 &&
+      input.innerPort <= 65535 &&
+      input.frontPort !== input.innerPort &&
+      !forbiddenPorts.includes(input.frontPort) &&
+      !forbiddenPorts.includes(input.innerPort),
+    "web2_provision_runtime_port_conflict",
+  );
+  absPath(input.pairingNonceDirectory);
+}
+
+async function auditSigningPairs(input: {
+  provisionStateDirectory: string;
+  trust: TrustAnchor;
+  expectedIssuerDigest: string;
+  expectedCommitmentDigest: string;
+  expectedCandidates: Record<Web2ProvisionSignatureKind, { digest: string; body: unknown }>;
+}): Promise<{
+  pairs: VerifiedSigningPair[];
+  incompleteStarts: SigningEventRecord[];
+  interruptedSigned: Array<{
+    attemptId: string;
+    kind: Web2ProvisionSignatureKind;
+    startedAt: number;
+    record: SignedRecord<unknown>;
+  }>;
+  signedByKind: Partial<Record<Web2ProvisionSignatureKind, { record: SignedRecord<unknown>; pair: VerifiedSigningPair }>>;
+}> {
+  const attemptsDir = join(input.provisionStateDirectory, "attempts");
+  let entries: string[];
+  try {
+    entries = (await readdir(attemptsDir)).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { pairs: [], incompleteStarts: [], interruptedSigned: [], signedByKind: {} };
+    }
+    throw error;
+  }
+  const pairs: VerifiedSigningPair[] = [];
+  const incompleteStarts: SigningEventRecord[] = [];
+  const interruptedSigned: Array<{
+    attemptId: string;
+    kind: Web2ProvisionSignatureKind;
+    startedAt: number;
+    record: SignedRecord<unknown>;
+  }> = [];
+  const signedByKind: Partial<
+    Record<Web2ProvisionSignatureKind, { record: SignedRecord<unknown>; pair: VerifiedSigningPair }>
+  > = {};
+
+  for (const attemptId of entries) {
+    assert(safeId(attemptId), "web2_provision_signing_pair_invalid");
+    const dir = join(attemptsDir, attemptId);
+    await privateDirectory(dir);
+    for (const kind of KINDS) {
+      const start = await readOptionalPrivateJSON<SigningEventRecord>(join(dir, `start-${kind}.json`));
+      const end = await readOptionalPrivateJSON<SigningEventRecord>(join(dir, `end-${kind}.json`));
+      const signed = await readOptionalPrivateJSON<SignedRecord<unknown>>(join(dir, `signed-${kind}.json`));
+      if (!start && !end && !signed) continue;
+      assert(start !== null, "web2_provision_signing_pair_invalid");
+      assert(
+        start.schema === "pirate.web2-provision-signing-event/1" &&
+          start.attemptId === attemptId &&
+          start.kind === kind &&
+          start.phase === "start" &&
+          start.issuerDigest === input.expectedIssuerDigest &&
+          start.commitmentDigest === input.expectedCommitmentDigest &&
+          start.candidateDigest === input.expectedCandidates[kind].digest &&
+          Number.isSafeInteger(start.at) &&
+          start.at > 0,
+        "web2_provision_signing_pair_invalid",
+      );
+      if (!end) {
+        incompleteStarts.push(start);
+        if (signed) {
+          const verified = verifyRecord(signed, input.trust);
+          assert.equal(
+            canonical(verified),
+            canonical(input.expectedCandidates[kind].body),
+            "web2_provision_signing_pair_invalid",
+          );
+          interruptedSigned.push({ attemptId, kind, startedAt: start.at, record: signed });
+        }
+        continue;
+      }
+      assert(
+        end.schema === "pirate.web2-provision-signing-event/1" &&
+          end.attemptId === attemptId &&
+          end.kind === kind &&
+          end.phase === "end" &&
+          end.issuerDigest === start.issuerDigest &&
+          end.commitmentDigest === start.commitmentDigest &&
+          end.candidateDigest === start.candidateDigest &&
+          Number.isSafeInteger(end.at) &&
+          end.at >= start.at &&
+          (end.outcome === "signed" || end.outcome === "failed" || end.outcome === "aborted"),
+        "web2_provision_signing_pair_invalid",
+      );
+      const pair: VerifiedSigningPair = {
+        attemptId,
+        kind,
+        startedAt: start.at,
+        endedAt: end.at,
+        outcome: end.outcome,
+        candidateDigest: start.candidateDigest,
+        ...(end.signedRecordDigest ? { signedRecordDigest: end.signedRecordDigest } : {}),
+        ...(end.errorCode ? { errorCode: end.errorCode } : {}),
+      };
+      pairs.push(pair);
+      if (end.outcome === "signed") {
+        assert(signed !== null && HEX64.test(end.signedRecordDigest ?? ""), "web2_provision_signing_pair_invalid");
+        assert.equal(canonicalDigest(signed), end.signedRecordDigest, "web2_provision_signing_pair_invalid");
+        const verified = verifyRecord(signed, input.trust);
+        assert.equal(
+          canonical(verified),
+          canonical(input.expectedCandidates[kind].body),
+          "web2_provision_signing_pair_invalid",
+        );
+        signedByKind[kind] = { record: signed, pair };
+      } else {
+        assert(
+          signed === null && end.signedRecordDigest === undefined,
+          "web2_provision_signing_pair_invalid",
+        );
+      }
+    }
+  }
+  interruptedSigned.sort((a, b) => a.startedAt - b.startedAt || a.attemptId.localeCompare(b.attemptId));
+  return { pairs, incompleteStarts, interruptedSigned, signedByKind };
+}
+
+async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now: () => number) {
+  assert(cfg && cfg.schema === "pirate.linux-web2-host-provision/1", "web2_provision_schema_invalid");
+  assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
+  screenProvisionConfig(cfg);
+
+  // 1. Issuer digest vs prior commitment
+  const issuerDigest = canonicalPublicKeyIdentity(cfg.trust);
+  assert(HEX64.test(cfg.issuerDigest) && cfg.issuerDigest === issuerDigest, "web2_provision_issuer_digest_mismatch");
+  canonicalPublicKeyIdentity(cfg.managedInputsTrust);
+  if (cfg.priorCommitment !== undefined) {
+    assert(HEX64.test(cfg.priorCommitment), "web2_provision_prior_commitment_invalid");
+    assert(cfg.priorCommitment !== issuerDigest, "web2_provision_issuer_commitment_conflated");
+  }
+
+  // 2. Role identities & binding directory parity
+  const { media, speech, publisherCustody, requiredRoles } = cfg.roles;
+  assert(
+    Array.isArray(requiredRoles) &&
+      requiredRoles.length > 0 &&
+      requiredRoles.every((r) => typeof r === "string" && r.length > 0 && !/\s/.test(r)) &&
+      new Set(requiredRoles).size === requiredRoles.length,
+    "web2_provision_required_roles_mismatch",
+  );
+  assert.deepEqual(
+    [...requiredRoles].sort(),
+    [...(cfg.bindingPolicyBody.graph.requiredRoles ?? [])].sort(),
+    "web2_provision_required_roles_mismatch",
+  );
+  const refs = [media.keyRef, speech.keyRef, publisherCustody.keyReference];
+  assert(
+    refs.every((r) => typeof r === "string" && r.length > 0 && r.length <= 256) && new Set(refs).size === 3,
+    "web2_provision_role_key_ref_reused",
+  );
+  assert(
+    Number.isSafeInteger(media.keyGeneration) &&
+      media.keyGeneration > 0 &&
+      Number.isSafeInteger(speech.keyGeneration) &&
+      speech.keyGeneration > 0 &&
+      Number.isSafeInteger(publisherCustody.generation) &&
+      publisherCustody.generation > 0 &&
+      /^0x[a-fA-F0-9]{40}$/.test(publisherCustody.publisher),
+    "web2_provision_role_custody_invalid",
+  );
+  if (cfg.bindingPolicyBody.publisherCustody) {
+    assert.deepEqual(cfg.bindingPolicyBody.publisherCustody, publisherCustody, "web2_provision_role_custody_mismatch");
+  }
+  const d = cfg.directories;
+  assert.equal(cfg.bindingPolicyBody.installationId, cfg.installationId, "web2_provision_installation_id_mismatch");
+  assert.equal(cfg.bindingPolicyBody.graph.installationId, cfg.installationId, "web2_provision_installation_id_mismatch");
+  const targetObj = cfg.bindingPolicyBody.target as { installationId?: unknown } | undefined;
+  assert(
+    targetObj && targetObj.installationId === cfg.installationId,
+    "web2_provision_target_installation_mismatch",
+  );
+  assert.equal(cfg.bindingPolicyBody.bootstrapArtifactDigest, cfg.bootstrapBody.artifactDigest, "web2_provision_bootstrap_digest_mismatch");
+  assert.equal(cfg.bindingPolicyBody.bootstrapSourceDigest, cfg.bootstrapBody.sourceDigest, "web2_provision_bootstrap_digest_mismatch");
+  assert.equal(absPath(cfg.bindingPolicyBody.graph.releaseRoot), absPath(cfg.bootstrapBody.root), "web2_provision_release_root_mismatch");
+  assert.equal(absPath(cfg.bindingPolicyBody.bindingDirectory), absPath(d.bindingDirectory), "web2_provision_binding_dir_mismatch");
+  assert.equal(absPath(cfg.bindingPolicyBody.nativeRuntimeDirectory), absPath(d.nativeRuntimeDirectory), "web2_provision_native_runtime_dir_mismatch");
+
+  // 3. Private directories, six required stateRoots, and isolation
+  const serviceSecretsDir = join(absPath(d.serviceDirectory), "service-secrets");
+  const attemptsDir = join(absPath(d.provisionStateDirectory), "attempts");
+  const keyAgentDir = dirname(absPath(cfg.keyAgentSocket));
+  assert(!pathsOverlap(absPath(d.web2SigningDirectory), keyAgentDir), "web2_provision_directory_overlap_refused");
+  for (const outsideRelease of [d.provisionStateDirectory, d.wizardDirectory, d.pairingNonceDirectory]) {
+    assert(
+      !pathsOverlap(absPath(outsideRelease), absPath(cfg.bootstrapBody.root)),
+      "web2_provision_directory_overlap_refused",
+    );
+  }
+  const stateRoots = cfg.bindingPolicyBody.graph.stateRoots as Record<string, string | undefined>;
+  assert(stateRoots && typeof stateRoots === "object", "web2_provision_state_roots_required");
+  for (const reqRoot of REQUIRED_STATE_ROOTS) {
+    assert(typeof stateRoots[reqRoot] === "string" && stateRoots[reqRoot]!.length > 0, "web2_provision_state_roots_required");
+  }
+  assert.equal(absPath(stateRoots.configuration), absPath(d.bindingDirectory), "web2_provision_binding_dir_mismatch");
+  const checkedDirs: Record<string, string> = {
+    ...d,
+    serviceSecretsDirectory: serviceSecretsDir,
+    attemptsDirectory: attemptsDir,
+    ingressDataDirectory: absPath(cfg.bindingPolicyBody.ingress.dataDirectory),
+  };
+  for (const [rootName, rootPath] of Object.entries(stateRoots)) {
+    if (typeof rootPath === "string" && rootPath.length > 0) {
+      const cleanRoot = absPath(rootPath);
+      assert(!pathsOverlap(cleanRoot, keyAgentDir), "web2_provision_directory_overlap_refused");
+      assert(!pathsOverlap(cleanRoot, absPath(cfg.bootstrapBody.root)), "web2_provision_directory_overlap_refused");
+      checkedDirs[`stateRoot:${rootName}`] = cleanRoot;
+    }
+  }
+  const dirStatuses: Record<string, string> = {};
+  for (const [name, dirPath] of Object.entries(checkedDirs)) {
+    dirStatuses[name] = await ensurePrivateDir(dirPath, createDirs);
+  }
+  const authHandle = await privateFile(absPath(cfg.keyAuthenticationFile), 32);
+  let authBytes: Buffer | undefined;
+  try {
+    authBytes = await authHandle.readFile();
+    assert.equal(authBytes.length, 32, "web2_provision_key_auth_invalid");
+  } finally {
+    authBytes?.fill(0);
+    await authHandle.close();
+  }
+
+  // 4. Bind TLS and runtime material
+  const ingress = publicIngressFrom(cfg.bindingPolicyBody.ingress);
+  assert.equal(ingress.origin, cfg.bindingPolicyBody.origin, "web2_provision_tls_origin_mismatch");
+  assert.equal(cfg.tls.canonicalIngressPort, ingress.httpsPort, "web2_provision_tls_port_mismatch");
+  assert.equal(absPath(cfg.tls.upstreamCaFile), ingress.upstreamCaFile, "web2_provision_tls_digest_mismatch");
+  assert.equal(absPath(cfg.tls.ingressExecutable), ingress.executable, "web2_provision_tls_digest_mismatch");
+  const upstreamCaActual = await sha256File(cfg.tls.upstreamCaFile);
+  const canonicalCaActual = await sha256File(cfg.tls.canonicalIngressCaFile);
+  const execActual = await sha256File(cfg.tls.ingressExecutable);
+  assert(
+    upstreamCaActual === cfg.tls.upstreamCaSha256 &&
+      upstreamCaActual === ingress.upstreamCaSha256 &&
+      canonicalCaActual === cfg.tls.canonicalIngressCaSha256 &&
+      execActual === cfg.tls.ingressExecutableSha256 &&
+      execActual === ingress.executableSha256,
+    "web2_provision_tls_digest_mismatch",
+  );
+  const graphTls = (cfg.bindingPolicyBody.graph as { tls?: { certificateFile?: unknown; keyFile?: unknown } }).tls;
+  assert(
+    graphTls &&
+      typeof graphTls.certificateFile === "string" &&
+      typeof graphTls.keyFile === "string",
+    "web2_provision_graph_tls_required",
+  );
+  const certFile = absPath(graphTls.certificateFile, "web2_provision_graph_tls_required");
+  const keyFile = absPath(graphTls.keyFile, "web2_provision_graph_tls_required");
+  if (cfg.tls.serverCertFile) {
+    assert.equal(certFile, absPath(cfg.tls.serverCertFile), "web2_provision_tls_digest_mismatch");
+  }
+  if (cfg.tls.serverKeyFile) {
+    assert.equal(keyFile, absPath(cfg.tls.serverKeyFile), "web2_provision_tls_digest_mismatch");
+  }
+  const serverCertSha256 = await sha256File(certFile);
+  const keyHandle = await privateFile(keyFile, 65536);
+  await keyHandle.close();
+
+  const execution = installedExecutionPaths(cfg.bootstrapBody);
+  const upstreamPort = Number(new URL(ingress.upstream).port);
+  validatePairedLoopbackContract(
+    {
+      installationId: cfg.installationId,
+      frontPort: cfg.runtime.frontPort,
+      innerPort: cfg.runtime.innerPort,
+      pairingNonceDirectory: d.pairingNonceDirectory,
+    },
+    [ingress.httpPort, ingress.httpsPort, upstreamPort],
+  );
+  const runtimeProfileBody = {
+    schema: "pirate.linux-web2-runtime/1" as const,
+    installationId: cfg.installationId,
+    backendConfigurationFile: execution.backend,
+    wizardDirectory: d.wizardDirectory,
+    pairingNonceDirectory: d.pairingNonceDirectory,
+    frontPort: cfg.runtime.frontPort,
+    innerPort: cfg.runtime.innerPort,
+  };
+  linuxCreateRuntimeProfileFrom({ ...runtimeProfileBody, schema: "pirate.linux-create-runtime/1" });
+
+  // 5. Persist issuance once (stable across prepare/provision/reuse) and compute commitment
+  const commitmentFile = join(d.provisionStateDirectory, "commitment.json");
+  const priorDurable = await readOptionalPrivateJSON<CommitmentRecord>(commitmentFile);
+  const backendPath = join(serviceSecretsDir, "backend.json");
+  const existingBackend = await readOptionalPrivateJSON<Record<string, unknown>>(backendPath);
+  let existingSignedPolicy: SignedRecord<Web2RuntimeBindingPolicy> | null = null;
+  if (existingBackend?.schema === "pirate.production-web2-bootstrap/1" && existingBackend.bindingPolicy) {
+    const candidate = existingBackend.bindingPolicy as SignedRecord<Web2RuntimeBindingPolicy>;
+    verifyRecord(candidate, cfg.trust);
+    existingSignedPolicy = candidate;
+  }
+  const resolvedIssuedAt =
+    cfg.bindingPolicyBody.issuedAt ??
+    priorDurable?.policyIssuedAt ??
+    existingSignedPolicy?.body.issuedAt ??
+    now();
+  const resolvedExpiresAt =
+    cfg.bindingPolicyBody.expiresAt ??
+    priorDurable?.policyExpiresAt ??
+    existingSignedPolicy?.body.expiresAt;
+  const ownerWindow = defaultOwnerWindowMs(resolvedIssuedAt, resolvedExpiresAt);
+  const resolvedBindingPolicyBody: Web2RuntimeBindingPolicy = {
+    ...cfg.bindingPolicyBody,
+    issuedAt: ownerWindow.issuedAt,
+    expiresAt: ownerWindow.expiresAt,
+  };
+
+  const localInstallationPath = join(absPath(d.serviceDirectory), "web2-local-installation.json");
+  let systemdSpec: { execStart: string; unitSha256: string } | null = null;
+  if (cfg.systemd) {
+    assertSystemdSystemDirectory(cfg.systemd.systemDirectory);
+    const { execStart } = resolveSystemdBootExecStart(cfg.bootstrapBody, localInstallationPath);
+    const rendered = renderSystemdSystemUnit({
+      installationId: cfg.installationId,
+      unitName: cfg.systemd.unitName,
+      serviceUser: cfg.systemd.serviceUser,
+      keyAgentUnit: cfg.systemd.keyAgentUnit,
+      execStart,
+    });
+    const unitSha256 = validateSystemdSystemUnit(rendered, {
+      installationId: cfg.installationId,
+      unitName: cfg.systemd.unitName,
+      execStart,
+      serviceUser: cfg.systemd.serviceUser,
+      keyAgentUnit: cfg.systemd.keyAgentUnit,
+    });
+    systemdSpec = { execStart, unitSha256 };
+  }
+
+  const bootstrapCandidateDigest = canonicalDigest(cfg.bootstrapBody);
+  const bindingPolicyCandidateDigest = canonicalDigest(resolvedBindingPolicyBody);
+  const tlsBindingDigest = canonicalDigest({
+    origin: ingress.origin,
+    upstreamCaSha256: upstreamCaActual,
+    canonicalIngressCaSha256: canonicalCaActual,
+    canonicalIngressPort: cfg.tls.canonicalIngressPort,
+    ingressExecutableSha256: execActual,
+    ...(serverCertSha256 ? { serverCertSha256 } : {}),
+  });
+  const runtimeBindingDigest = canonicalDigest({
+    runtimeProfile: runtimeProfileBody,
+    ...(systemdSpec ? { systemd: systemdSpec } : {}),
+  });
+  const commitmentDigest = canonicalDigest({
+    schema: "pirate.web2-host-provision-commitment/1",
+    installationId: cfg.installationId,
+    issuerDigest,
+    bootstrapCandidateDigest,
+    bindingPolicyCandidateDigest,
+    tlsBindingDigest,
+    runtimeBindingDigest,
+  });
+  assert(commitmentDigest !== issuerDigest, "web2_provision_issuer_commitment_conflated");
+
+  if (priorDurable) {
+    assert(
+      priorDurable.schema === "pirate.web2-host-provision-commitment-record/1" &&
+        priorDurable.installationId === cfg.installationId,
+      "web2_provision_prior_commitment_mismatch",
+    );
+    assert.equal(priorDurable.issuerDigest, issuerDigest, "web2_provision_issuer_digest_mismatch");
+    assert(priorDurable.commitmentDigest !== issuerDigest, "web2_provision_issuer_commitment_conflated");
+    if (cfg.priorCommitment !== undefined) {
+      assert.equal(priorDurable.commitmentDigest, cfg.priorCommitment, "web2_provision_prior_commitment_mismatch");
+    }
+    assert.equal(priorDurable.commitmentDigest, commitmentDigest, "web2_provision_prior_commitment_mismatch");
+  } else if (cfg.priorCommitment !== undefined) {
+    assert.equal(cfg.priorCommitment, commitmentDigest, "web2_provision_prior_commitment_mismatch");
+  }
+
+  return {
+    issuerDigest,
+    commitmentDigest,
+    priorDurable,
+    commitmentFile,
+    ownerWindow,
+    bootstrapCandidateDigest,
+    bindingPolicyCandidateDigest,
+    resolvedBindingPolicyBody,
+    tlsBindingDigest,
+    runtimeBindingDigest,
+    runtimeProfileBody,
+    systemdSpec,
+    backendPath,
+    existingBackend,
+    serviceSecretsDir,
+    attemptsDir,
+    dirStatuses,
+  };
+}
+
+function resolveTemporaryAgentTarget(
+  cfg: Web2HostProvisionConfig,
+  override?: { socket?: string; pid?: number; startTicks?: string },
+): { socket: string; pid?: number; startTicks?: string } | null {
+  if (cfg.temporaryAgent && override) {
+    if (override.socket !== undefined) {
+      assert.equal(
+        absPath(override.socket, "web2_provision_temporary_agent_socket_invalid"),
+        absPath(cfg.temporaryAgent.socket, "web2_provision_temporary_agent_socket_invalid"),
+        "web2_provision_temporary_agent_socket_mismatch",
+      );
+    }
+    if (cfg.temporaryAgent.pid !== undefined && override.pid !== undefined) {
+      assert.equal(override.pid, cfg.temporaryAgent.pid, "web2_provision_temporary_agent_identity_mismatch");
+    }
+    if (cfg.temporaryAgent.startTicks !== undefined && override.startTicks !== undefined) {
+      assert.equal(
+        override.startTicks,
+        cfg.temporaryAgent.startTicks,
+        "web2_provision_temporary_agent_identity_mismatch",
+      );
+    }
+    return {
+      socket: cfg.temporaryAgent.socket,
+      pid: override.pid ?? cfg.temporaryAgent.pid,
+      startTicks: override.startTicks ?? cfg.temporaryAgent.startTicks,
+    };
+  }
+  if (cfg.temporaryAgent) return cfg.temporaryAgent;
+  if (override) {
+    assert(override.socket !== undefined, "web2_provision_temporary_agent_socket_invalid");
+    return { socket: override.socket, pid: override.pid, startTicks: override.startTicks };
+  }
+  return null;
+}
+
+function computeReadiness(
+  systemdUnit: SystemdUnitEnablementProof | SystemdUnitPendingStatus | null,
+  temporaryAgentShutdown: TemporaryAgentShutdownConfirmation | { confirmed: false; errorCode: string } | null,
+  readOnlyStatus: boolean,
+): { ready: boolean; pendingReasons: string[] } {
+  const pendingReasons: string[] = [];
+  if (readOnlyStatus) pendingReasons.push("status_read_only_reprovision_required");
+  if (!systemdUnit) pendingReasons.push("systemd_unit_not_configured");
+  else if (!systemdUnit.enabled) pendingReasons.push("systemd_unit_not_enabled");
+  else if (systemdUnit.enablementScope !== "live") pendingReasons.push("systemd_unit_staged_only");
+  if (!temporaryAgentShutdown) pendingReasons.push("temporary_agent_not_configured");
+  else if (!temporaryAgentShutdown.confirmed) pendingReasons.push("temporary_agent_shutdown_unconfirmed");
+  return { ready: pendingReasons.length === 0, pendingReasons };
+}
+
+export async function runWeb2HostProvision(
+  configurationFile: string,
+  action: Web2ProvisionAction,
+  options: Web2HostProvisionOptions = {},
+) {
+  const now = options.now ?? Date.now;
+  assert(
+    action === "prepare" || action === "provision" || action === "status" || action === "verify-shutdown",
+    "web2_provision_action_invalid",
+  );
+  const cfg = await readPrivateJSON<Web2HostProvisionConfig>(absPath(configurationFile), 16 * 1024 ** 2);
+  if (action === "verify-shutdown") {
+    const target = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
+    assert(target, "web2_provision_temporary_agent_required");
+    return confirmTemporaryAgentShutdown({ ...target, now });
+  }
+
+  const state = await preflight(cfg, action !== "status", now);
+  const candidateByKind: Record<Web2ProvisionSignatureKind, { digest: string; body: unknown }> = {
+    bootstrap: { digest: state.bootstrapCandidateDigest, body: cfg.bootstrapBody },
+    "binding-policy": { digest: state.bindingPolicyCandidateDigest, body: state.resolvedBindingPolicyBody },
+  };
+  const audit = await auditSigningPairs({
+    provisionStateDirectory: cfg.directories.provisionStateDirectory,
+    trust: cfg.trust,
+    expectedIssuerDigest: state.issuerDigest,
+    expectedCommitmentDigest: state.commitmentDigest,
+    expectedCandidates: candidateByKind,
+  });
+
+  // Reuse verified signed records untouched (never re-sign or mutate body)
+  const reusableSignatures: Partial<Record<Web2ProvisionSignatureKind, SignedRecord<unknown>>> = {};
+  for (const kind of KINDS) {
+    if (audit.signedByKind[kind]) reusableSignatures[kind] = audit.signedByKind[kind]!.record;
+  }
+  for (const item of audit.interruptedSigned) {
+    if (!reusableSignatures[item.kind]) reusableSignatures[item.kind] = item.record;
+  }
+  if (state.existingBackend && state.existingBackend.schema === "pirate.production-web2-bootstrap/1") {
+    const tryReuse = (kind: Web2ProvisionSignatureKind, rec: unknown) => {
+      if (reusableSignatures[kind] || !rec) return;
+      const body = verifyRecord(rec as SignedRecord<unknown>, cfg.trust);
+      if (canonical(body) === canonical(candidateByKind[kind].body)) {
+        reusableSignatures[kind] = rec as SignedRecord<unknown>;
+      }
+    };
+    tryReuse("bootstrap", state.existingBackend.bootstrap);
+    tryReuse("binding-policy", state.existingBackend.bindingPolicy);
+  }
+
+  if (action === "status") {
+    const systemdUnit =
+      cfg.systemd && state.systemdSpec
+        ? await emitAndCheckSystemdSystemUnit({
+            installationId: cfg.installationId,
+            provisionStateDirectory: cfg.directories.provisionStateDirectory,
+            config: cfg.systemd,
+            execStart: state.systemdSpec.execStart,
+            writePrivateUnit: false,
+          })
+        : null;
+    const tempTarget = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
+    let temporaryAgentShutdown: TemporaryAgentShutdownConfirmation | { confirmed: false; errorCode: string } | null =
+      null;
+    if (tempTarget) {
+      try {
+        temporaryAgentShutdown = await confirmTemporaryAgentShutdown({ ...tempTarget, now });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "";
+        temporaryAgentShutdown = {
+          confirmed: false,
+          errorCode: SAFE_CODE_RE.test(msg) ? msg : "web2_provision_temporary_agent_shutdown_unconfirmed",
+        };
+      }
+    }
+    return {
+      action,
+      installationId: cfg.installationId,
+      issuerDigest: state.issuerDigest,
+      commitmentDigest: state.commitmentDigest,
+      priorCommitment: cfg.priorCommitment ?? null,
+      directories: state.dirStatuses,
+      signingPairs: audit.pairs,
+      incompleteStarts: audit.incompleteStarts,
+      reusableSignatures: Object.keys(reusableSignatures),
+      systemdUnit,
+      temporaryAgentShutdown,
+      readiness: computeReadiness(systemdUnit, temporaryAgentShutdown, true),
+    };
+  }
+
+  if (!state.priorDurable) {
+    await writeExclusiveJSON(state.commitmentFile, {
+      schema: "pirate.web2-host-provision-commitment-record/1",
+      installationId: cfg.installationId,
+      issuerDigest: state.issuerDigest,
+      commitmentDigest: state.commitmentDigest,
+      policyIssuedAt: state.ownerWindow.issuedAt,
+      policyExpiresAt: state.ownerWindow.expiresAt,
+      recordedAt: now(),
+    } satisfies CommitmentRecord);
+  }
+
+  // Finalize ALL interrupted signed-before-end attempts in time-order without overwriting signed-<kind>.json
+  const finalizedInterrupted = new Set<string>();
+  for (const item of audit.interruptedSigned) {
+    const attemptDir = join(state.attemptsDir, item.attemptId);
+    await writeExclusiveJSON(join(attemptDir, `end-${item.kind}.json`), {
+      schema: "pirate.web2-provision-signing-event/1",
+      attemptId: item.attemptId,
+      kind: item.kind,
+      phase: "end",
+      at: Math.max(now(), item.startedAt),
+      issuerDigest: state.issuerDigest,
+      commitmentDigest: state.commitmentDigest,
+      candidateDigest: candidateByKind[item.kind].digest,
+      outcome: "signed",
+      signedRecordDigest: canonicalDigest(item.record),
+    } satisfies SigningEventRecord);
+    finalizedInterrupted.add(`${item.attemptId}:${item.kind}`);
+  }
+
+  const missingKinds = KINDS.filter((k) => !reusableSignatures[k]);
+
+  if (action === "prepare") {
+    const attemptId = options.attemptId ?? `attempt-${randomUUID()}`;
+    assert(safeId(attemptId), "web2_provision_attempt_id_invalid");
+    const attemptDir = join(state.attemptsDir, attemptId);
+    await mkdir(attemptDir, { mode: 0o700 });
+    await privateDirectory(attemptDir);
+    await writeExclusiveJSON(join(attemptDir, "attempt.json"), {
+      schema: "pirate.web2-provision-attempt/1",
+      attemptId,
+      installationId: cfg.installationId,
+      issuerDigest: state.issuerDigest,
+      commitmentDigest: state.commitmentDigest,
+      priorCommitment: cfg.priorCommitment ?? null,
+      createdAt: now(),
+    });
+    const signingRequests: Record<string, string> = {};
+    for (const kind of missingKinds) {
+      const reqPath = join(attemptDir, `request-${kind}.json`);
+      await writeExclusiveJSON(reqPath, {
+        schema: "pirate.web2-provision-signing-request/1",
+        attemptId,
+        kind,
+        issuerDigest: state.issuerDigest,
+        commitmentDigest: state.commitmentDigest,
+        candidateDigest: candidateByKind[kind].digest,
+        body: candidateByKind[kind].body,
+      });
+      await writeExclusiveJSON(join(attemptDir, `start-${kind}.json`), {
+        schema: "pirate.web2-provision-signing-event/1",
+        attemptId,
+        kind,
+        phase: "start",
+        at: now(),
+        issuerDigest: state.issuerDigest,
+        commitmentDigest: state.commitmentDigest,
+        candidateDigest: candidateByKind[kind].digest,
+      } satisfies SigningEventRecord);
+      signingRequests[kind] = reqPath;
+    }
+    return {
+      action,
+      attemptId,
+      installationId: cfg.installationId,
+      issuerDigest: state.issuerDigest,
+      commitmentDigest: state.commitmentDigest,
+      priorCommitment: cfg.priorCommitment ?? null,
+      reusedSignatures: Object.keys(reusableSignatures),
+      signingRequests,
+    };
+  }
+
+  // action === "provision": collect missing signatures without overwriting failed attempts
+  const collected: Partial<Record<Web2ProvisionSignatureKind, SignedRecord<unknown>>> = { ...reusableSignatures };
+  const sigFiles: Record<Web2ProvisionSignatureKind, string | undefined> = {
+    bootstrap: options.bootstrapSignatureFile,
+    "binding-policy": options.bindingPolicySignatureFile,
+  };
+  let activeAttemptId = options.attemptId;
+  if (missingKinds.length > 0) {
+    let attemptDir: string;
+    if (activeAttemptId) {
+      assert(safeId(activeAttemptId), "web2_provision_attempt_id_invalid");
+      attemptDir = join(state.attemptsDir, activeAttemptId);
+      const hasConflict = await Promise.all(
+        missingKinds.map((k) => readOptionalPrivateJSON(join(attemptDir, `end-${k}.json`))),
+      );
+      if (hasConflict.some((e) => e !== null)) {
+        activeAttemptId = `attempt-${randomUUID()}`;
+        attemptDir = join(state.attemptsDir, activeAttemptId);
+      }
+    } else {
+      activeAttemptId = `attempt-${randomUUID()}`;
+      attemptDir = join(state.attemptsDir, activeAttemptId);
+    }
+    if ((await ensurePrivateDir(attemptDir, true)) === "created") {
+      await writeExclusiveJSON(join(attemptDir, "attempt.json"), {
+        schema: "pirate.web2-provision-attempt/1",
+        attemptId: activeAttemptId,
+        installationId: cfg.installationId,
+        issuerDigest: state.issuerDigest,
+        commitmentDigest: state.commitmentDigest,
+        priorCommitment: cfg.priorCommitment ?? null,
+        createdAt: now(),
+      });
+    }
+    for (const kind of missingKinds) {
+      const startPath = join(attemptDir, `start-${kind}.json`);
+      const existingStart = await readOptionalPrivateJSON<SigningEventRecord>(startPath);
+      let startedAt: number;
+      if (existingStart) {
+        assert(
+          existingStart.schema === "pirate.web2-provision-signing-event/1" &&
+            existingStart.attemptId === activeAttemptId &&
+            existingStart.kind === kind &&
+            existingStart.phase === "start" &&
+            existingStart.issuerDigest === state.issuerDigest &&
+            existingStart.commitmentDigest === state.commitmentDigest &&
+            existingStart.candidateDigest === candidateByKind[kind].digest,
+          "web2_provision_signing_pair_invalid",
+        );
+        startedAt = existingStart.at;
+      } else {
+        startedAt = now();
+        await writeExclusiveJSON(startPath, {
+          schema: "pirate.web2-provision-signing-event/1",
+          attemptId: activeAttemptId,
+          kind,
+          phase: "start",
+          at: startedAt,
+          issuerDigest: state.issuerDigest,
+          commitmentDigest: state.commitmentDigest,
+          candidateDigest: candidateByKind[kind].digest,
+        } satisfies SigningEventRecord);
+      }
+      const recordFail = async (errorCode: string): Promise<never> => {
+        await writeExclusiveJSON(join(attemptDir, `end-${kind}.json`), {
+          schema: "pirate.web2-provision-signing-event/1",
+          attemptId: activeAttemptId!,
+          kind,
+          phase: "end",
+          at: Math.max(now(), startedAt),
+          issuerDigest: state.issuerDigest,
+          commitmentDigest: state.commitmentDigest,
+          candidateDigest: candidateByKind[kind].digest,
+          outcome: "failed",
+          errorCode,
+        } satisfies SigningEventRecord);
+        throw new Error(errorCode);
+      };
+      let candidateRecord: SignedRecord<unknown> | null | undefined;
+      try {
+        if (sigFiles[kind]) {
+          candidateRecord = await readPrivateJSON<SignedRecord<unknown>>(absPath(sigFiles[kind]), 16 * 1024 ** 2);
+        } else if (options.collectSignature) {
+          candidateRecord = await options.collectSignature({
+            attemptId: activeAttemptId,
+            kind,
+            issuerDigest: state.issuerDigest,
+            commitmentDigest: state.commitmentDigest,
+            candidateDigest: candidateByKind[kind].digest,
+            body: candidateByKind[kind].body,
+          });
+        }
+      } catch {
+        await recordFail("web2_provision_signature_invalid");
+      }
+      if (!candidateRecord) await recordFail("web2_provision_signature_required");
+      try {
+        const verified = verifyRecord(candidateRecord!, cfg.trust);
+        assert.equal(canonical(verified), canonical(candidateByKind[kind].body), "web2_provision_signature_invalid");
+        if (kind === "bootstrap") {
+          await verifyWeb2BootstrapRelease(candidateRecord as SignedRecord<Web2BootstrapRelease>, cfg.trust);
+        }
+      } catch {
+        await recordFail("web2_provision_signature_invalid");
+      }
+      await writeExclusiveJSON(join(attemptDir, `signed-${kind}.json`), candidateRecord);
+      await writeExclusiveJSON(join(attemptDir, `end-${kind}.json`), {
+        schema: "pirate.web2-provision-signing-event/1",
+        attemptId: activeAttemptId,
+        kind,
+        phase: "end",
+        at: Math.max(now(), startedAt),
+        issuerDigest: state.issuerDigest,
+        commitmentDigest: state.commitmentDigest,
+        candidateDigest: candidateByKind[kind].digest,
+        outcome: "signed",
+        signedRecordDigest: canonicalDigest(candidateRecord),
+      } satisfies SigningEventRecord);
+      collected[kind] = candidateRecord!;
+    }
+  }
+
+  // Abort any superseded unpaired starts from earlier attempts so no unresolved starts remain at publish
+  for (const start of audit.incompleteStarts) {
+    if (finalizedInterrupted.has(`${start.attemptId}:${start.kind}`)) continue;
+    if (start.attemptId === activeAttemptId && missingKinds.includes(start.kind)) continue;
+    const endPath = join(state.attemptsDir, start.attemptId, `end-${start.kind}.json`);
+    if ((await readOptionalPrivateJSON(endPath)) === null) {
+      await writeExclusiveJSON(endPath, {
+        schema: "pirate.web2-provision-signing-event/1",
+        attemptId: start.attemptId,
+        kind: start.kind,
+        phase: "end",
+        at: Math.max(now(), start.at),
+        issuerDigest: start.issuerDigest,
+        commitmentDigest: start.commitmentDigest,
+        candidateDigest: start.candidateDigest,
+        outcome: "aborted",
+        errorCode: "web2_provision_attempt_superseded",
+      } satisfies SigningEventRecord);
+    }
+  }
+
+  // Re-verify all signing start/end pairs (zero unresolved starts) and confirm bound temporary agent shutdown
+  const finalAudit = await auditSigningPairs({
+    provisionStateDirectory: cfg.directories.provisionStateDirectory,
+    trust: cfg.trust,
+    expectedIssuerDigest: state.issuerDigest,
+    expectedCommitmentDigest: state.commitmentDigest,
+    expectedCandidates: candidateByKind,
+  });
+  assert.equal(finalAudit.incompleteStarts.length, 0, "web2_provision_unresolved_signing_start");
+  const tempTarget = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
+  const temporaryAgentShutdown = tempTarget ? await confirmTemporaryAgentShutdown({ ...tempTarget, now }) : null;
+
+  const bootstrapRecord = collected.bootstrap as SignedRecord<Web2BootstrapRelease>;
+  const bindingPolicyRecord = collected["binding-policy"] as SignedRecord<Web2RuntimeBindingPolicy>;
+  await verifyWeb2BootstrapRelease(bootstrapRecord, cfg.trust);
+
+  const backendConfig = {
+    schema: "pirate.production-web2-bootstrap/1" as const,
+    installationId: cfg.installationId,
+    controlDirectory: cfg.directories.controlDirectory,
+    bootstrap: bootstrapRecord,
+    trust: cfg.trust,
+    bindingPolicy: bindingPolicyRecord,
+    keyAuthenticationFile: cfg.keyAuthenticationFile,
+    keyAgent: { socket: cfg.keyAgentSocket, web2SigningDirectory: cfg.directories.web2SigningDirectory },
+    managedInputsFile: cfg.managedInputsFile,
+    managedInputsTrust: cfg.managedInputsTrust,
+    rpcTransportUrl: cfg.rpcTransportUrl,
+    signingOrigin: cfg.signingOrigin,
+    wizardDirectory: cfg.directories.wizardDirectory,
+    media: cfg.roles.media,
+    speech: cfg.roles.speech,
+    dns: cfg.dns,
+    canonicalIngress: { port: cfg.tls.canonicalIngressPort, caFile: cfg.tls.canonicalIngressCaFile },
+    ...(cfg.ensMirrorAdmissionFile ? { ensMirrorAdmissionFile: cfg.ensMirrorAdmissionFile } : {}),
+    wizard: cfg.wizard,
+  };
+  await validateProductionWeb2BootstrapConfiguration(backendConfig);
+
+  const runtimeProfilePath = join(cfg.directories.serviceDirectory, "web2-runtime-profile.json");
+  const localInstallationPath = join(cfg.directories.serviceDirectory, "web2-local-installation.json");
+  const localInstallationConfig = {
+    schema: "pirate.web2-local-installation/1" as const,
+    release: bootstrapRecord,
+    trust: cfg.trust,
+    runtimeProfileFile: runtimeProfilePath,
+  };
+
+  const backendStatus = await writeOrReusePrivateJSON(state.backendPath, backendConfig);
+  const runtimeStatus = await writeOrReusePrivateJSON(runtimeProfilePath, state.runtimeProfileBody);
+  const bootStatus = await writeOrReusePrivateJSON(localInstallationPath, localInstallationConfig);
+  const bootCommand = await resolveWeb2ServiceBootCommand(localInstallationPath);
+  const systemdUnit =
+    cfg.systemd && state.systemdSpec
+      ? await emitAndCheckSystemdSystemUnit({
+          installationId: cfg.installationId,
+          provisionStateDirectory: cfg.directories.provisionStateDirectory,
+          config: cfg.systemd,
+          execStart: state.systemdSpec.execStart,
+          writePrivateUnit: true,
+        })
+      : null;
+
+  // Persist strictly stable receipt (no per-run statuses, timestamps, or optional
+  // caller-supplied priorCommitment) so idempotent retries reuse it cleanly.
+  const receiptPath = join(cfg.directories.provisionStateDirectory, `provision-receipt-${state.commitmentDigest}.json`);
+  const stableReceipt = {
+    schema: "pirate.web2-host-provision-receipt/1" as const,
+    installationId: cfg.installationId,
+    issuerDigest: state.issuerDigest,
+    commitmentDigest: state.commitmentDigest,
+    bootstrapRecordDigest: canonicalDigest(bootstrapRecord),
+    bindingPolicyRecordDigest: canonicalDigest(bindingPolicyRecord),
+    bootArtifactDigest: bootCommand.artifactDigest,
+    systemdUnitSha256: systemdUnit?.unitSha256 ?? null,
+    temporaryAgentSocket: temporaryAgentShutdown?.socket ?? null,
+  };
+  const receiptStatus = await writeOrReusePrivateJSON(receiptPath, stableReceipt);
+
+  return {
+    action,
+    receipt: stableReceipt,
+    readiness: computeReadiness(systemdUnit, temporaryAgentShutdown, false),
+    diagnostics: {
+      priorCommitment: cfg.priorCommitment ?? null,
+      reusedSignatures: Object.keys(reusableSignatures),
+      files: {
+        backend: backendStatus,
+        runtimeProfile: runtimeStatus,
+        localInstallation: bootStatus,
+        receipt: receiptStatus,
+      },
+      signingPairs: finalAudit.pairs,
+      temporaryAgentShutdown,
+      systemdUnit,
+      paths: {
+        backend: state.backendPath,
+        runtimeProfile: runtimeProfilePath,
+        localInstallation: localInstallationPath,
+        receipt: receiptPath,
+      },
+    },
+  };
+}
