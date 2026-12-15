@@ -1,0 +1,795 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
+import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import type { CandidateBuildOptions } from "../harness/linux-full-target/build-local-installation.ts";
+import {
+  buildAndVerifyWeb2Release,
+  PINNED_WEB2_IMAGE_BASE,
+  renderWeb2ImageRecipe,
+  type Web2CommandRunner,
+  type Web2ReleaseBuildConfiguration,
+  type Web2ReleaseBuildManifest,
+} from "../deploy/linux/web2-release-build.ts";
+
+const execFileAsync = promisify(execFile);
+const CLI_SCRIPT = join(process.cwd(), "deploy/linux/web2-release-build-cli.ts");
+const SOURCE_HEAD = "4ac2f5db223bf5a7997c328637ff479503780439";
+const SOURCE_TREE = "ab".repeat(20);
+const WORKERD_CONTENT = Buffer.from("#!/bin/sh\nexit 0\n");
+const SCHEMA_CONTENT = Buffer.from("# capnp\n");
+
+function sha256(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+const WORKERD_SHA = sha256(WORKERD_CONTENT);
+const SCHEMA_SHA = sha256(SCHEMA_CONTENT);
+
+async function writePrivate(path: string, content: Buffer | string) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await chmod(dirname(path), 0o700);
+  await writeFile(path, content, { mode: 0o600 });
+  await chmod(path, 0o600);
+}
+
+async function makeTreeWritableForCleanup(root: string) {
+  const { readdir } = await import("node:fs/promises");
+  async function walk(p: string) {
+    const st = await lstat(p).catch(() => null);
+    if (!st) return;
+    if (st.isDirectory()) {
+      await chmod(p, 0o700).catch(() => {});
+      for (const name of await readdir(p)) {
+        await walk(join(p, name));
+      }
+    } else if (st.isFile()) {
+      await chmod(p, 0o600).catch(() => {});
+    }
+  }
+  await walk(root);
+}
+
+async function createSyntheticReleaseBuildFixture() {
+  const baseTmp = process.env.TMPDIR || tmpdir();
+  const root = await mkdtemp(join(baseTmp, "web2-release-build-test-"));
+  await chmod(root, 0o700);
+
+  const sourceRoot = join(root, "checkout");
+  await mkdir(join(sourceRoot, "apps/web"), { recursive: true, mode: 0o700 });
+  await mkdir(join(sourceRoot, "apps/community-wizard"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await mkdir(join(sourceRoot, "deploy/linux"), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(sourceRoot, "deploy/linux/backend-pins.json"),
+    JSON.stringify({ imageBase: PINNED_WEB2_IMAGE_BASE }) + "\n",
+  );
+
+  const lockRootBytes = Buffer.from(
+    JSON.stringify({ name: "pirate-operators", lockfileVersion: 3 }) + "\n",
+  );
+  const lockWebBytes = Buffer.from(
+    JSON.stringify({ name: "pirate-web", lockfileVersion: 3 }) + "\n",
+  );
+  const lockWizardBytes = Buffer.from(
+    JSON.stringify({ name: "pirate-wizard", lockfileVersion: 3 }) + "\n",
+  );
+  await writeFile(join(sourceRoot, "package-lock.json"), lockRootBytes);
+  await writeFile(join(sourceRoot, "apps/web/package-lock.json"), lockWebBytes);
+  await writeFile(
+    join(sourceRoot, "apps/community-wizard/package-lock.json"),
+    lockWizardBytes,
+  );
+
+  const prereqDir = join(root, "prereqs");
+  await mkdir(prereqDir, { recursive: true, mode: 0o700 });
+  const backendPath = join(prereqDir, "backend.ts");
+  const wizardDist = join(prereqDir, "wizard-dist");
+  const workerdPath = join(prereqDir, "workerd");
+  const schemaPath = join(prereqDir, "workerd.capnp");
+  const migrationsFile = join(prereqDir, "migrations.json");
+  const actorsFile = join(prereqDir, "actors.json");
+  await writeFile(backendPath, "export const ok = true;\n");
+  await mkdir(wizardDist, { recursive: true, mode: 0o700 });
+  await writeFile(join(wizardDist, "index.html"), "<!doctype html>\n");
+  await writeFile(workerdPath, WORKERD_CONTENT);
+  await writeFile(schemaPath, SCHEMA_CONTENT);
+  await writeFile(migrationsFile, "{}\n");
+  await writeFile(actorsFile, "[]\n");
+
+  const primaryOut = join(root, "builds", "primary");
+  const pairedOut = join(root, "builds", "paired");
+  const outputDir = join(root, "release-out");
+  await mkdir(join(root, "builds"), { recursive: true, mode: 0o700 });
+  await chmod(join(root, "builds"), 0o700);
+
+  const config: Web2ReleaseBuildConfiguration = {
+    schema: "pirate.linux-web2-release-build/1",
+    build: {
+      sourceRoot,
+      head: SOURCE_HEAD,
+      tree: SOURCE_TREE,
+      installationId: "inst-release-build-1",
+      hostPidNamespace: "pid:[4026531836]",
+      backend: backendPath,
+      assets: "apps/web/dist",
+      wizardDist,
+      workerd: workerdPath,
+      workerdSha256: WORKERD_SHA,
+      schema: schemaPath,
+      schemaSha256: SCHEMA_SHA,
+      migrationsFile,
+      actorsFile,
+      seconds: 300,
+    },
+    pairedOutputs: {
+      primaryOutputDirectory: primaryOut,
+      pairedOutputDirectory: pairedOut,
+      primaryOperationId: "op-build-primary-1",
+      pairedOperationId: "op-build-paired-2",
+    },
+    oci: {
+      imageBase: PINNED_WEB2_IMAGE_BASE,
+      uid: 1000,
+      gid: 1000,
+      installedReleasePath: "/opt/pirate/releases/gen2",
+      planDirectory: "/var/lib/pirate/state/configuration",
+      mode: "recipe-only",
+    },
+    outputs: {
+      outputDirectory: outputDir,
+    },
+  };
+  const configFile = join(root, "release-build-config.json");
+  await writePrivate(configFile, JSON.stringify(config) + "\n");
+
+  const makeSyntheticBuilder = (overrides?: {
+    onBuild?: (
+      opts: CandidateBuildOptions,
+      callIndex: number,
+      releaseDir: string,
+    ) => Promise<void>;
+    tamperSecondBuildFile?: boolean;
+    tamperSecondBuildMode?: boolean;
+    addSymlinkInSecondBuild?: boolean;
+    tamperSecondInventorySha?: boolean;
+    normalizedInputDriftOnly?: boolean;
+  }) => {
+    let calls = 0;
+    const seenCalls: Array<{
+      profile: string | undefined;
+      outputDirectory: string;
+      operationId: string;
+    }> = [];
+
+    const builder = async (opts: CandidateBuildOptions) => {
+      const idx = ++calls;
+      seenCalls.push({
+        profile: opts.profile,
+        outputDirectory: opts.outputDirectory,
+        operationId: opts.operationId,
+      });
+
+      await mkdir(opts.outputDirectory, { mode: 0o700 });
+      const releaseDir = join(opts.outputDirectory, "release");
+
+      const entries: Array<{ rel: string; content: Buffer; mode: number }> = [
+        {
+          rel: "toolchain/node",
+          content: Buffer.from("#!/bin/sh\nexit 0\n"),
+          mode: 0o555,
+        },
+        {
+          rel: "toolchain/ca-certificates.crt",
+          content: Buffer.from(
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+          ),
+          mode: 0o444,
+        },
+        {
+          rel: "toolchain/node_modules/tsx/dist/loader.mjs",
+          content: Buffer.from("export {};\n"),
+          mode: 0o444,
+        },
+        {
+          rel: "toolchain/node_modules/tsx/package.json",
+          content: Buffer.from('{"name":"tsx","version":"4.20.6"}\n'),
+          mode: 0o444,
+        },
+        {
+          rel: "source/backend.ts",
+          content: Buffer.from(
+            idx === 2 && overrides?.tamperSecondBuildFile
+              ? "export const drifted = true;\n"
+              : "export const ok = true;\n",
+          ),
+          mode: idx === 2 && overrides?.tamperSecondBuildMode ? 0o444 : 0o400,
+        },
+        {
+          rel: "source/package.json",
+          content: Buffer.from('{"name":"pirate-operators","type":"module"}\n'),
+          mode: 0o444,
+        },
+        {
+          rel: "source/package-lock.json",
+          content: lockRootBytes,
+          mode: 0o444,
+        },
+        {
+          rel: "wizard/index.html",
+          content: Buffer.from("<!doctype html>\n"),
+          mode: 0o444,
+        },
+        {
+          rel: "workerd",
+          content: WORKERD_CONTENT,
+          mode: 0o555,
+        },
+        {
+          rel: "workerd.capnp",
+          content: SCHEMA_CONTENT,
+          mode: 0o444,
+        },
+        {
+          rel: "full-launch.mjs",
+          content: Buffer.from("export {};\n"),
+          mode: 0o444,
+        },
+        {
+          rel: "migration-plan.json",
+          content: Buffer.from('{"schema":"pirate.linux-migration-plan/1"}\n'),
+          mode: 0o444,
+        },
+      ];
+
+      const dirs = new Set<string>([releaseDir]);
+      for (const entry of entries) {
+        const full = join(releaseDir, entry.rel);
+        let cur = dirname(full);
+        while (cur !== releaseDir && !dirs.has(cur)) {
+          dirs.add(cur);
+          cur = dirname(cur);
+        }
+        await mkdir(dirname(full), { recursive: true, mode: 0o700 });
+        await writeFile(full, entry.content, { mode: 0o600 });
+        await chmod(full, entry.mode);
+      }
+
+      if (idx === 2 && overrides?.addSymlinkInSecondBuild) {
+        await symlink("/etc/hosts", join(releaseDir, "evil-link"));
+      }
+
+      const files: Record<string, string> = {};
+      const sourceHashes: Record<string, string> = {};
+      for (const entry of entries) {
+        const digest = sha256(entry.content);
+        files[entry.rel] = digest;
+        if (
+          entry.rel.startsWith("source/") &&
+          !entry.rel.split("/").includes("node_modules")
+        ) {
+          sourceHashes[entry.rel.slice(7)] = digest;
+        }
+      }
+
+      const prefix = `/builder-run-${idx}`;
+      const buildInputs = {
+        sourceHead: opts.head,
+        sourceTree: opts.tree,
+        profile: opts.profile,
+        backendModules: entries
+          .filter((e) => e.rel.startsWith("source/"))
+          .map((e) => ({
+            source: join(prefix, "src", e.rel.slice(7)),
+            output: e.rel,
+            sha256: files[e.rel]!,
+          })),
+        toolchainModules: entries
+          .filter((e) => e.rel.startsWith("toolchain/node_modules/"))
+          .map((e) => ({
+            source: join(prefix, "wizard", e.rel.slice(10)),
+            output: e.rel,
+            sha256: files[e.rel]!,
+          })),
+        wizardFiles: [
+          {
+            source: join(prefix, "wizard-dist/index.html"),
+            path: "index.html",
+            sha256: files["wizard/index.html"]!,
+          },
+        ],
+        nativeModules: [],
+        node: {
+          path: join(prefix, "bin/node"),
+          sha256: files["toolchain/node"]!,
+        },
+        native: {
+          path: join(prefix, "bin/workerd"),
+          sha256: files["workerd"]!,
+        },
+        schema: {
+          path: join(prefix, "schema/workerd.capnp"),
+          sha256: files["workerd.capnp"]!,
+        },
+        migrations: [],
+        web2Schema: [],
+        actorModules:
+          idx === 2 && overrides?.normalizedInputDriftOnly
+            ? [{ source: "deploy/linux/extra-actor.ts", output: "extra.mjs" }]
+            : [],
+        licenses: [],
+      };
+      const buildInputsBytes = Buffer.from(JSON.stringify(buildInputs) + "\n");
+      const inventorySha256 = sha256(buildInputsBytes);
+      await writeFile(join(opts.outputDirectory, "build-inputs.json"), buildInputsBytes, {
+        mode: 0o600,
+      });
+
+      const builtArtifacts = {
+        releaseSchema: "pirate.complete-linux-web2-release/1",
+        files,
+        sourceHashes,
+        execution: {
+          node: "toolchain/node",
+          nodeSha256: files["toolchain/node"]!,
+          nodeVersion: "v24.18.1",
+          loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+          tsxVersion: "4.20.6",
+          backend: "source/backend.ts",
+        },
+        output: releaseDir,
+        inventorySha256:
+          idx === 2 && overrides?.tamperSecondInventorySha
+            ? "ff".repeat(32)
+            : inventorySha256,
+        dockerExecuted: false,
+        qualification: "UNRUN",
+      };
+      await writeFile(
+        join(opts.outputDirectory, "built-artifacts.json"),
+        JSON.stringify(builtArtifacts) + "\n",
+        { mode: 0o600 },
+      );
+
+      for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
+        await chmod(d, 0o555);
+      }
+
+      if (overrides?.onBuild) {
+        await overrides.onBuild(opts, idx, releaseDir);
+      }
+
+      return {
+        output: releaseDir,
+        inventorySha256,
+        leaseDirectory: join(opts.outputDirectory, "lease"),
+        leaseRetained: true,
+        qualification: "UNRUN" as const,
+      };
+    };
+
+    return { builder, seenCalls };
+  };
+
+  const cleanup = async () => {
+    await makeTreeWritableForCleanup(primaryOut);
+    await makeTreeWritableForCleanup(pairedOut);
+    await rm(root, { recursive: true, force: true });
+  };
+
+  return {
+    root,
+    sourceRoot,
+    config,
+    configFile,
+    outputDir,
+    primaryOut,
+    pairedOut,
+    makeSyntheticBuilder,
+    cleanup,
+  };
+}
+
+describe("Offline paired Web2 release build comparator and OCI recipe runner", () => {
+  it("runs two fresh serial builds, produces identical 0600 GNU tar bytes and private manifest, and renders verified Web2 OCI recipe (recipe-only UNRUN)", async (t) => {
+    const fx = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx.cleanup());
+    const { builder, seenCalls } = fx.makeSyntheticBuilder();
+
+    const outcome = await buildAndVerifyWeb2Release(fx.configFile, {
+      builder,
+    });
+
+    assert.equal(seenCalls.length, 2);
+    assert.equal(seenCalls[0]!.profile, "web2-first-song/1");
+    assert.equal(seenCalls[1]!.profile, "web2-first-song/1");
+    assert.equal(seenCalls[0]!.outputDirectory, fx.primaryOut);
+    assert.equal(seenCalls[1]!.outputDirectory, fx.pairedOut);
+    assert.notEqual(seenCalls[0]!.operationId, seenCalls[1]!.operationId);
+
+    assert.equal(outcome.reproducibleBuild.rawInventorySha256Identical, false);
+    assert.equal(outcome.reproducibleBuild.normalizedBuildInputsIdentical, true);
+    assert.equal(outcome.reproducibleBuild.archiveBytesIdentical, true);
+    assert.match(outcome.reproducibleBuild.archiveSha256, /^[a-f0-9]{64}$/);
+    assert.equal(outcome.oci.mode, "recipe-only");
+    assert.equal(outcome.oci.executed, false);
+    assert.equal(outcome.oci.qualification, "UNRUN");
+    assert.equal(outcome.oci.imageId, null);
+
+    // Verify private 0600 permissions and byte-identical actual tar archives with single release/ wrapper.
+    const primaryTarStat = await lstat(outcome.outputPaths.primaryArchiveFile);
+    const manifestStat = await lstat(outcome.outputPaths.manifestFile);
+    assert.equal(primaryTarStat.mode & 0o777, 0o600);
+    assert.equal(manifestStat.mode & 0o777, 0o600);
+    const primaryTarBytes = await readFile(outcome.outputPaths.primaryArchiveFile);
+    const pairedTarBytes = await readFile(outcome.outputPaths.pairedArchiveFile);
+    assert(primaryTarBytes.equals(pairedTarBytes));
+    assert.equal(sha256(primaryTarBytes), outcome.reproducibleBuild.archiveSha256);
+    const { stdout: tarList } = await execFileAsync("/usr/bin/tar", [
+      "-tf",
+      outcome.outputPaths.primaryArchiveFile,
+    ]);
+    const listedEntries = tarList.trim().split("\n");
+    assert(listedEntries.every((e) => e === "release/" || e.startsWith("release/")));
+    assert(listedEntries.includes("release/source/backend.ts"));
+
+    const manifestRaw = await readFile(outcome.outputPaths.manifestFile, "utf8");
+    assert(!/privateKey|sessionCookie|sessionSecret/i.test(manifestRaw));
+    const manifest = await readPrivateJSON<Web2ReleaseBuildManifest>(
+      outcome.outputPaths.manifestFile,
+    );
+    assert.equal(manifest.schema, "pirate.linux-web2-release-build-manifest/1");
+    assert.match(manifest.migrationPlanSha256, /^[a-f0-9]{64}$/);
+    assert.equal(
+      manifest.reproducibleBuild.primaryArchiveSha256,
+      manifest.reproducibleBuild.pairedArchiveSha256,
+    );
+
+    const dockerfile = await readFile(outcome.outputPaths.dockerfilePath, "utf8");
+    assert(dockerfile.includes(`FROM ${PINNED_WEB2_IMAGE_BASE}\n`));
+    assert(
+      dockerfile.includes(
+        "COPY --chmod=0644 release/toolchain/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\n",
+      ),
+    );
+    assert(
+      dockerfile.includes(
+        "RUN mkdir -p /etc/ssl/certs && chmod 0755 /etc/ssl /etc/ssl/certs\n",
+      ),
+    );
+    assert(dockerfile.includes("USER 1000:1000\n"));
+    assert(
+      dockerfile.includes(
+        `ENTRYPOINT ["/opt/pirate/releases/gen2/toolchain/node"]\n`,
+      ),
+    );
+    assert(
+      dockerfile.includes(
+        `CMD ["/opt/pirate/releases/gen2/full-launch.mjs","/var/lib/pirate/state/configuration/web2-launch.json"]\n`,
+      ),
+    );
+    assert(!dockerfile.includes("local-install-main.ts"));
+
+    // Re-running with existing paired build dirs refuses before touching output dir.
+    await assert.rejects(
+      () => buildAndVerifyWeb2Release(fx.configFile, { builder }),
+      /web2_release_build_primary_dir_exists/,
+    );
+    // Re-running with fresh paired build dirs into the existing output directory refuses (no-clobber).
+    const retryOutCfg = join(fx.root, "retry-existing-out.json");
+    await writePrivate(
+      retryOutCfg,
+      JSON.stringify({
+        ...fx.config,
+        pairedOutputs: {
+          primaryOutputDirectory: join(fx.root, "builds", "primary-2"),
+          pairedOutputDirectory: join(fx.root, "builds", "paired-2"),
+          primaryOperationId: "op-build-primary-3",
+          pairedOperationId: "op-build-paired-4",
+        },
+      }) + "\n",
+    );
+    await assert.rejects(
+      () => buildAndVerifyWeb2Release(retryOutCfg, { builder }),
+      /web2_release_build_output_directory_exists/,
+    );
+  });
+
+  it("exercises actual OCI build/inspect/CA-smoke argv contract via injected command transport and rejects inspect/smoke failures", async (t) => {
+    const fx = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx.cleanup());
+    const { builder } = fx.makeSyntheticBuilder();
+
+    const smokeConfigFile = join(fx.root, "oci-smoke-config.json");
+    const smokeOutDir = join(fx.root, "release-out-smoke");
+    await writePrivate(
+      smokeConfigFile,
+      JSON.stringify({
+        ...fx.config,
+        oci: {
+          ...fx.config.oci,
+          mode: "build-and-smoke",
+          imageTag: "pirate-web2-candidate:test",
+        },
+        outputs: { outputDirectory: smokeOutDir },
+      }) + "\n",
+    );
+
+    const fakeImageId = "sha256:" + "cc".repeat(32);
+    const fakeContainerId = "dd".repeat(32);
+    const commands: Array<{ executable: string; argv: string[] }> = [];
+
+    const makeCommandRunner = (opts?: {
+      badInspectUser?: boolean;
+      failSmokeStart?: boolean;
+    }): Web2CommandRunner => {
+      return async (executable, argv) => {
+        commands.push({ executable, argv: [...argv] });
+        assert.equal(executable, "/usr/bin/docker");
+        assert(!argv.includes("--privileged"));
+        if (argv[0] === "build") {
+          assert(argv.includes("--network=none"));
+          const iidIdx = argv.indexOf("--iidfile");
+          assert(iidIdx >= 0 && argv[iidIdx + 1]);
+          await writeFile(argv[iidIdx + 1]!, fakeImageId + "\n");
+          return { stdout: "", stderr: "" };
+        }
+        if (argv[0] === "image" && argv[1] === "inspect") {
+          assert.equal(argv[argv.length - 1], fakeImageId);
+          return {
+            stdout: JSON.stringify({
+              Id: fakeImageId,
+              Config: {
+                User: opts?.badInspectUser ? "0:0" : "1000:1000",
+                Entrypoint: ["/opt/pirate/releases/gen2/toolchain/node"],
+                Cmd: [
+                  "/opt/pirate/releases/gen2/full-launch.mjs",
+                  "/var/lib/pirate/state/configuration/web2-launch.json",
+                ],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (argv[0] === "container" && argv[1] === "create") {
+          assert(argv.includes("--pull=never"));
+          assert(argv.includes("--read-only"));
+          assert(argv.includes("1000:1000"));
+          assert(argv.includes(fakeImageId));
+          return { stdout: fakeContainerId + "\n", stderr: "" };
+        }
+        if (argv[0] === "container" && argv[1] === "start") {
+          if (opts?.failSmokeStart) {
+            throw new Error("ca_smoke_exit_1");
+          }
+          return { stdout: "", stderr: "" };
+        }
+        if (argv[0] === "container" && argv[1] === "rm") {
+          return { stdout: "", stderr: "" };
+        }
+        throw new Error("unexpected_docker_command");
+      };
+    };
+
+    const outcome = await buildAndVerifyWeb2Release(smokeConfigFile, {
+      builder,
+      commandRunner: makeCommandRunner(),
+    });
+    assert.equal(outcome.oci.mode, "build-and-smoke");
+    assert.equal(outcome.oci.executed, true);
+    assert.equal(outcome.oci.imageId, fakeImageId);
+    assert.equal(outcome.oci.caSmokePassed, true);
+    assert.equal(outcome.oci.qualification, "OCI_BUILD_AND_CA_SMOKE_PASSED");
+    assert.deepEqual(
+      commands.map((c) => c.argv.slice(0, 2).join(" ")),
+      [
+        "build --network=none",
+        "image inspect",
+        "container create",
+        "container start",
+        "container rm",
+      ],
+    );
+
+    // Negative: wrong inspected Config.User fails closed before smoke container create.
+    const fxBadInspect = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxBadInspect.cleanup());
+    const badInspectCfg = join(fxBadInspect.root, "bad-inspect.json");
+    await writePrivate(
+      badInspectCfg,
+      JSON.stringify({
+        ...fxBadInspect.config,
+        oci: {
+          ...fxBadInspect.config.oci,
+          mode: "build-and-smoke",
+          imageTag: "pirate-web2-candidate:bad-inspect",
+        },
+      }) + "\n",
+    );
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(badInspectCfg, {
+          builder: fxBadInspect.makeSyntheticBuilder().builder,
+          commandRunner: makeCommandRunner({ badInspectUser: true }),
+        }),
+      /web2_release_build_oci_inspect_mismatch/,
+    );
+
+    // Negative: failed CA smoke container start fails closed and cleans up container.
+    const fxBadSmoke = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxBadSmoke.cleanup());
+    const badSmokeCfg = join(fxBadSmoke.root, "bad-smoke.json");
+    await writePrivate(
+      badSmokeCfg,
+      JSON.stringify({
+        ...fxBadSmoke.config,
+        oci: {
+          ...fxBadSmoke.config.oci,
+          mode: "build-and-smoke",
+          imageTag: "pirate-web2-candidate:bad-smoke",
+        },
+      }) + "\n",
+    );
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(badSmokeCfg, {
+          builder: fxBadSmoke.makeSyntheticBuilder().builder,
+          commandRunner: makeCommandRunner({ failSmokeStart: true }),
+        }),
+      /ca_smoke_exit_1/,
+    );
+  });
+
+  it("fails closed on paired drift, normalized-only input drift, wrong mode, symlinks, inventory tampering, lockfile drift, bad config, and CLI args", async (t) => {
+    // 1. Paired build file content drift.
+    const fx1 = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx1.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fx1.configFile, {
+          builder: fx1.makeSyntheticBuilder({ tamperSecondBuildFile: true })
+            .builder,
+        }),
+      /web2_release_build_paired_drift/,
+    );
+
+    // 2. Normalized-only build-inputs drift (identical release files, different actorModules).
+    const fxNorm = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxNorm.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fxNorm.configFile, {
+          builder: fxNorm.makeSyntheticBuilder({ normalizedInputDriftOnly: true })
+            .builder,
+        }),
+      /web2_release_build_paired_drift/,
+    );
+
+    // 3. Wrong release-tree mode (source/backend.ts 0444 instead of 0400).
+    const fx2 = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx2.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fx2.configFile, {
+          builder: fx2.makeSyntheticBuilder({ tamperSecondBuildMode: true })
+            .builder,
+        }),
+      /web2_release_build_mode_invalid/,
+    );
+
+    // 4. Symlink inside release tree refused.
+    const fx3 = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx3.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fx3.configFile, {
+          builder: fx3.makeSyntheticBuilder({ addSymlinkInSecondBuild: true })
+            .builder,
+        }),
+      /web2_release_build_symlink_refused/,
+    );
+
+    // 5. Raw build-inputs.json SHA-256 mismatch against built-artifacts.json inventorySha256.
+    const fx4 = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx4.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fx4.configFile, {
+          builder: fx4.makeSyntheticBuilder({ tamperSecondInventorySha: true })
+            .builder,
+        }),
+      /web2_release_build_inventory_digest_mismatch/,
+    );
+
+    // 6. Lockfile mutated between build 1 and build 2 must fail closed.
+    const fx5 = await createSyntheticReleaseBuildFixture();
+    t.after(() => fx5.cleanup());
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(fx5.configFile, {
+          builder: fx5.makeSyntheticBuilder({
+            onBuild: async (_opts, idx) => {
+              if (idx === 1) {
+                await writeFile(
+                  join(fx5.sourceRoot, "apps/web/package-lock.json"),
+                  '{"mutated":true}\n',
+                );
+              }
+            },
+          }).builder,
+        }),
+      /web2_release_build_lockfile_changed/,
+    );
+
+    // 7. Wrong config (embedded secret or invalid schema) refused.
+    const badCfgPath = join(fx5.root, "bad-secret-config.json");
+    await writePrivate(
+      badCfgPath,
+      JSON.stringify({
+        ...fx5.config,
+        pairedOutputs: {
+          ...fx5.config.pairedOutputs,
+          primaryOperationId: "privateKey-leak",
+        },
+      }) + "\n",
+    );
+    await assert.rejects(
+      () => buildAndVerifyWeb2Release(badCfgPath),
+      /web2_release_build_secret_refused/,
+    );
+
+    // 8. CLI rejects invalid args with safe JSON error code on stderr.
+    const cliErr = await execFileAsync(process.execPath, [
+      CLI_SCRIPT,
+      "--bad-flag",
+    ]).then(
+      () => null,
+      (error) => error as { code?: number; stderr?: string; stdout?: string },
+    );
+    assert(cliErr !== null && cliErr.code === 1);
+    assert.equal(cliErr.stdout, "");
+    assert.deepEqual(JSON.parse(cliErr.stderr ?? ""), {
+      error: "web2_release_build_cli_args_invalid",
+    });
+
+    // 9. Recipe verification refuses non-1000 uid/gid or unpinned base image.
+    assert.throws(
+      () =>
+        renderWeb2ImageRecipe({
+          imageBase: "node:24-bookworm-slim",
+          uid: 1000,
+          gid: 1000,
+          installedReleasePath: "/opt/pirate/releases/gen2",
+          planDirectory: "/var/lib/pirate/state/configuration",
+        }),
+      /pinned_base_image_required/,
+    );
+    assert.throws(
+      () =>
+        renderWeb2ImageRecipe({
+          imageBase: PINNED_WEB2_IMAGE_BASE,
+          uid: 0,
+          gid: 0,
+          installedReleasePath: "/opt/pirate/releases/gen2",
+          planDirectory: "/var/lib/pirate/state/configuration",
+        }),
+      /web2_release_build_oci_user_invalid/,
+    );
+  });
+});
