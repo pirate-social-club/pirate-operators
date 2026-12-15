@@ -8,6 +8,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { hashText, publicId } from "../packages/community/common.ts";
 import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { verifyStockPackage } from "../harness/enrollment-origin-package.ts";
 import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
 
 // Real packaged Worker, persistent D1, signatures and Directory. Only the
@@ -17,6 +18,9 @@ test("service-wide activation reconciles a lost update, one original and removal
   try {
     const worker = f.worker!;
     await worker.restart({ registrar: null, funder: null });
+    const pkg = await verifyStockPackage(worker.cwd, worker.pkg.profileHash, true);
+    assert.equal(pkg.configuration.policy.registrar, f.policy.registrar);
+    await assert.rejects(verifyStockPackage(worker.cwd, publicId(), false), /stock_package_changed/);
     const selection = await f.permissionless();
     const hostInstallationId = "host-one";
     const keys = generateKeyPairSync("ed25519");
@@ -113,9 +117,20 @@ test("service-wide activation reconciles a lost update, one original and removal
     assert.equal((await resume("arm-service", planned.review)).phase, "armed");
     assert.equal((await resume("observe", planned.review)).phase, "planned");
     assert.deepEqual(await allOperations(f.db, stranded.e.id), [held]);
+    f.state.failRpc = true;
     assert.equal((await resume("disarm", planned.review)).phase, "contained");
+    f.state.failRpc = false;
     await assert.rejects(resume("arm-service", planned.review));
     assert.equal(updates, 4);
     assert.equal(f.state.sendCount, 1);
   } finally { await f.close(); }
+});
+
+test("operator entrypoint refuses missing review and emits no input", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const result = spawnSync(process.execPath, ["harness/enrollment-origin-cli.ts", "arm-service", "/missing-input"],
+    { encoding: "utf8" });
+  assert.equal(result.status, 2);
+  assert.deepEqual(JSON.parse(result.stdout), { error: "origin_arguments_invalid" });
+  assert(!result.stderr.includes("missing-input"));
 });

@@ -1,0 +1,168 @@
+// Native stack inspection follows the reviewed staging arm/removal procedure.
+// Use only the product stack and the installed encrypted state. No resource
+// creation, adoption, replacement, migration or second provider writer.
+import { isDeepStrictEqual as same } from "node:util";
+import { join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { canonical, hashText, insist, object } from "../packages/community/common.ts";
+import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
+import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
+import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
+import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
+
+export const registrarBinding = "HOSTED_REGISTRAR_PRIVATE_KEY";
+const plain = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
+  "HOSTED_COMMUNITY_PROFILE"];
+const ids = ["HostedDatabase", "HostedService"];
+const persisted = (value: unknown) => JSON.parse(JSON.stringify(value));
+
+interface Change {
+  directory: string;
+  pkg: StockPackage;
+  target: OriginPorts["target"] & { projectId: string; registrarReference: string };
+  access: string;
+  clean: Record<string, string>;
+  armed: boolean;
+  before: WorkerState;
+  authorize(): Promise<void>;
+}
+
+async function environment(change: Change) {
+  const { target, armed, clean, pkg } = change;
+  const sdk = await preflightManagedInfisicalGate({ env: clean });
+  async function read(secretPath: string, secretName: string) {
+    const result = object(await sdk.secrets().getSecret({ projectId: target.projectId, environment: "staging",
+      secretPath, secretName, includeImports: false, expandSecretReferences: false, viewSecretValue: true }));
+    insist(result.secretKey === secretName && result.type === "shared" && result.environment === "staging" &&
+      (result.workspaceId ?? result.workspace) === target.projectId &&
+      (result.secretPath === undefined || result.secretPath === secretPath) &&
+      result.secretValueHidden === false && typeof result.secretValue === "string" &&
+      result.secretValue.length >= 32, "enrollment_reference_mismatch");
+    return result.secretValue;
+  }
+  insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
+  const env: Record<string, string> = {
+    PATH: clean.PATH!, HOME: change.directory, ALCHEMY_HOME: change.directory, TMPDIR: clean.TMPDIR!,
+    CI: "true", NO_COLOR: "1", BROWSER: "false", DO_NOT_TRACK: "1",
+    CLOUDFLARE_ACCOUNT_ID: target.accountId, CLOUDFLARE_API_TOKEN: change.access,
+    MANAGED_SERVICE_PACKAGE_PROFILE: pkg.packageProfile, MANAGED_WEB2_PREFIX: target.prefix,
+    MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: target.packageDigest,
+    PIRATE_WIZARD_STATE_PASSWORD: await read("/runner", "PIRATE_WIZARD_STATE_PASSWORD"),
+  };
+  if (armed) {
+    const material = await read("/services/hosted-enrollment", target.registrarReference);
+    insist(/^0x[a-f0-9]{64}(?![\s\S])/.test(material) &&
+      requireDedicatedManagedSigner(material as `0x${string}`, pkg.configuration.rpcUrl).address.toLowerCase() ===
+        pkg.configuration.policy.registrar, "enrollment_registrar_mismatch");
+    env[registrarBinding] = material;
+  }
+  return env;
+}
+
+// The CLI is single-use. Scope the installed SDK to the selected deployment
+// and keep provider diagnostics out of both the journal and terminal.
+export async function changeRegistrar(change: Change) {
+  const { directory, target, armed, before, pkg } = change;
+  const expected = { stack: target.prefix, stage: "managed" };
+  const modules = await realpath(join(directory, "node_modules"));
+  const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
+  const env = await environment(change);
+  const cwd = process.cwd(), outer = process.env;
+  const enter = () => { process.chdir(directory); process.env = { ...env }; };
+  const restore = () => { process.env = outer; process.chdir(cwd); };
+  const verify = () => verifyStockPackage(directory, target.packageDigest, false);
+  await verify();
+  try {
+    enter();
+    // These dependencies belong to the deployment, not the root project.
+    const A = await load("alchemy/lib/Alchemist/index.js");
+    const E = await load("effect/dist/Effect.js");
+    const R = await load("effect/dist/Redacted.js");
+    const { State } = await load("alchemy/lib/State/index.js");
+    const { initialCwd } = await load("alchemy/lib/Util/Node.js");
+    insist(initialCwd === directory, "alchemy_directory_changed");
+    const program = E.gen(function* (): Generator<any, void, any> {
+      const stack = yield* A.importStack("alchemy.run.ts");
+      insist(stack.stackName === target.prefix, "enrollment_stack_changed");
+      const snapshot = yield* A.plan({ stack, stage: "managed", operation: "deploy", dev: false,
+        adopt: false, force: false, updateStateStore: false });
+      const store = yield* E.provide(E.flatten(State), snapshot.context);
+      insist(store.id === "pirate-encrypted-local" && same([...(yield* store.list(expected))].sort(), ids),
+        "enrollment_state_changed");
+      const rows = () => E.forEach(ids, (fqn: string) => store.get({ ...expected, fqn }));
+      const [db, service] = yield* rows();
+      const output = yield* store.getOutput(expected);
+      const config = canonical(pkg.configuration);
+      insist(same(output, { profile: "hosted-enrollment", planId: pkg.identity.planId,
+        database: target.databaseId, origin: pkg.configuration.policy.serviceOrigin }) &&
+        db.attr.databaseId === target.databaseId && db.attr.databaseName === target.prefix + "-hosted-db" &&
+        service.attr.workerId === target.workerId && service.attr.workerName === target.prefix &&
+        service.attr.versionId === before.versionId && service.attr.url === output.origin &&
+        service.attr.hash.bundle === hashText(JSON.stringify([{ hash: pkg.bundleSha256.slice(2), path: "worker.mjs" }])).slice(2),
+        "enrollment_stack_identity_changed");
+      const native = snapshot.native, app = native.resources.HostedService;
+      function validate() {
+        insist(same(snapshot.stack, expected) && same(snapshot.summary, { create: 0, update: 1, adopted: 0,
+          replace: 0, delete: 0, orphaned: 0, run: 0, noop: 1 }) &&
+          same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
+          native.selectedFqns === undefined && native.cycleMembers.size === 0 &&
+          [native.actions, native.deletions, native.actionDeletions].every(map => Reflect.ownKeys(map).length === 0),
+          "unexpected_alchemy_operations");
+        for (const [index, row] of [db, service].entries()) {
+          const node = native.resources[ids[index]!];
+          insist(row.attr.accountId === target.accountId && ["created", "updated"].includes(row.status) &&
+            row.providerMode === "live" && row.fqn === ids[index] && row.logicalId === row.fqn &&
+            row.resourceType === (index ? "Cloudflare.Worker" : "Cloudflare.D1Database") &&
+            node.resource.FQN === row.fqn && node.resource.Type === row.resourceType && node.resource.Adopt === false &&
+            !node.renamedFrom && !node.adoptionBlocked && !node.adopting && !node.deferredAdoption &&
+            node.action === (index ? "update" : "noop") && node.mode === "live" && same(node.state, row) &&
+            !row.drift && !row.old && !row.propsIncomplete, "unexpected_alchemy_resource");
+        }
+        insist(native.resources.HostedDatabase.bindings.length === 0 &&
+          same(db.props, { name: db.attr.databaseName, migrations: "./migrations" }) &&
+          same(persisted(native.resources.HostedDatabase.resource.Props), db.props), "database_change_refused");
+        const previous = service.props.env;
+        const names = (enabled: boolean) => enabled ? [...plain, registrarBinding] : plain;
+        insist(before.armed !== armed && same(Object.keys(previous).sort(), names(before.armed)) &&
+          same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
+          previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) &&
+          previous.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" &&
+          same(Object.keys(app.props.env).sort(), names(armed)), "unexpected_binding_set");
+        const strip = (value: unknown) => {
+          const props = persisted(value);
+          delete props.env[registrarBinding];
+          return props;
+        };
+        insist(same(strip(app.props), strip(service.props)) && app.props.main === "./worker/worker.mjs" &&
+          app.props.bundle === false && app.props.name === target.prefix, "unexpected_service_change");
+        const namesOf = (items: { sid: string }[]) => items.map(item => item.sid).sort();
+        insist(same(namesOf(app.bindings), names(true)) && same(namesOf(service.bindings), names(before.armed)),
+          "unexpected_binding_delta");
+        for (const item of app.bindings) {
+          const old = service.bindings.find((b: { sid: string }) => b.sid === item.sid);
+          if (item.sid === registrarBinding && armed) {
+            const next = app.props.env[registrarBinding];
+            insist(item.action === "create" && R.isRedacted(next) && R.value(next) === env[registrarBinding] &&
+              same(persisted(item.data), { bindings: [{ name: registrarBinding, type: "secret_text",
+                text: env[registrarBinding] }] }), "unexpected_registrar_binding");
+          } else insist(item.action === (item.sid === registrarBinding ? "delete" : "noop") &&
+            same(persisted(item.data), old.data), "unexpected_binding_update");
+        }
+      }
+      validate();
+      yield* E.promise(async () => {
+        restore();
+        try { await verify(); await change.authorize(); }
+        finally { enter(); }
+      });
+      validate();
+      yield* A.apply(snapshot);
+      const [unchanged, next] = yield* rows();
+      insist(same(unchanged, db) && next.instanceId === service.instanceId && next.attr.workerId === target.workerId &&
+        next.attr.versionId !== before.versionId && Object.hasOwn(next.props.env, registrarBinding) === armed &&
+        same(output, yield* store.getOutput(expected)), "enrollment_update_unconfirmed");
+    });
+    await E.runPromise(program.pipe(E.provide(A.layer()), E.scoped));
+  } finally { restore(); }
+}
