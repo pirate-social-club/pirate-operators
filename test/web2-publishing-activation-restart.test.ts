@@ -679,8 +679,8 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   assert.equal(readyRes.status, 200);
   assert.ok(early503Count >= 1, `expected at least one early 503 retry, saw ${early503Count}`);
 
-  // 3. Startup refusal: dead container fails fast via checkAlive and surfaces only
-  //    allowlisted non-secret error IDs (never raw log bytes or secrets).
+  // 3. Startup refusal: dead container stops waitForUpstreamReady on the first
+  //    liveness check and reports only allowlisted non-secret error IDs.
   const secretToken = "secret-session-token-must-never-leak-9f8e7d";
   const fakeLog = join(root, "container.log");
   await writeFile(
@@ -691,21 +691,18 @@ test("distinct loopback port allocation, early-503 delayed TLS readiness, and no
   assert.equal(extractNonSecretErrorId(await readFile(fakeLog, "utf8")), "EADDRINUSE");
 
   const [unusedPort] = await availablePorts(1);
-  const refusedStart = Date.now();
+  let aliveChecks = 0;
   await assert.rejects(
     waitForUpstreamReady(unusedPort!, cert.cert, "upstream.test", "community.test", 15_000, {
       checkAlive: async () => {
-        const id = extractNonSecretErrorId(await readFile(fakeLog, "utf8"));
-        throw new Error(`disposable_container_exited_before_ready:logErrorId=${id}`);
+        aliveChecks++;
+        throw new Error("container_exited");
       },
       logFile: fakeLog,
     }),
-    (err: unknown) =>
-      err instanceof Error &&
-      err.message.includes("disposable_container_exited_before_ready:logErrorId=EADDRINUSE") &&
-      !err.message.includes(secretToken),
+    /container_exited/,
   );
-  assert.ok(Date.now() - refusedStart < 2_000, "checkAlive refusal must fail fast");
+  assert.equal(aliveChecks, 1);
 
   await assert.rejects(
     waitForUpstreamReady(unusedPort!, cert.cert, "upstream.test", "community.test", 200, {

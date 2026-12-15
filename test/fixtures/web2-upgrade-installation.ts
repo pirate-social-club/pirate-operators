@@ -1289,7 +1289,11 @@ export async function assertCliRefusal(input: {
 /** A private host with a registered community on a local chain, its TLS ingress
  * stand-in and the key files an installation needs, before any release runs. */
 export async function createDisposableCommunityHost(
-  options: { rootPrefix?: string; holdUpstreamPort?: boolean } = {},
+  options: {
+    rootPrefix?: string;
+    holdUpstreamPort?: boolean;
+    t?: TestContext;
+  } = {},
 ) {
   const rootPrefix = options.rootPrefix ?? "pirate-web2-upgrade-";
   const baseTmp = await releaseSafeTempRoot();
@@ -1315,10 +1319,16 @@ export async function createDisposableCommunityHost(
   const heldUpstream = options.holdUpstreamPort
     ? await holdDistinctLoopbackPorts(1)
     : undefined;
-  let upstreamPort: number;
-  let ingressHttpPort: number;
-  let ingressHttpsPort: number;
+  const releaseUpstreamPort = heldUpstream
+    ? heldUpstream.release
+    : async () => {};
+  if (heldUpstream) {
+    options.t?.after(() => releaseUpstreamPort().catch(() => {}));
+  }
   try {
+    let upstreamPort: number;
+    let ingressHttpPort: number;
+    let ingressHttpsPort: number;
     if (heldUpstream) {
       upstreamPort = heldUpstream.ports[0]!;
       [ingressHttpPort, ingressHttpsPort] =
@@ -1327,14 +1337,7 @@ export async function createDisposableCommunityHost(
       [upstreamPort, ingressHttpPort, ingressHttpsPort] =
         await reserveDistinctLoopbackPorts(3);
     }
-  } catch (error) {
-    await heldUpstream?.release().catch(() => {});
-    throw error;
-  }
-  const releaseUpstreamPort = heldUpstream
-    ? heldUpstream.release
-    : async () => {};
-  const upstreamServerName = "pirate-app.internal";
+    const upstreamServerName = "pirate-app.internal";
 
   const dirs = {
     control: join(root, "control"),
@@ -1579,6 +1582,10 @@ process.on("SIGINT", stop);
     draft,
     chain,
   };
+  } catch (error) {
+    await releaseUpstreamPort().catch(() => {});
+    throw error;
+  }
 }
 export type DisposableCommunityHost = Awaited<
   ReturnType<typeof createDisposableCommunityHost>
@@ -1870,7 +1877,7 @@ export async function createDisposableInstallationFixture(
     deployment,
     draft,
     chain,
-  } = await createDisposableCommunityHost({ holdUpstreamPort: true });
+  } = await createDisposableCommunityHost({ holdUpstreamPort: true, t });
   // Registered before the rest of the setup. Were that to fail, whatever it had
   // left open would keep the test process from ever exiting.
   const cleanups: Array<() => Promise<unknown>> = [
