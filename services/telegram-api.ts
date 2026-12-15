@@ -31,6 +31,41 @@ export interface TelegramWebhookRegistrar {
   registerWebhook(input: { url: string; secretToken: string }): Promise<void>;
 }
 
+const PROXY_ERROR_HEADER = "x-pirate-telegram-proxy-error";
+
+async function proxyRefusalError(
+  response: Response,
+): Promise<TelegramDeliveryError | null> {
+  if (response.ok) return null;
+  const proxyError = response.headers.get(PROXY_ERROR_HEADER);
+  if (
+    proxyError === "telegram_generation_inactive" ||
+    proxyError === "telegram_not_connected"
+  ) {
+    await response.body?.cancel().catch(() => {});
+    return new TelegramDeliveryError(
+      proxyError,
+      "known_failed",
+      1000,
+      false,
+      "permanent",
+      response.status,
+    );
+  }
+  if (proxyError === "telegram_proxy_unavailable") {
+    await response.body?.cancel().catch(() => {});
+    return new TelegramDeliveryError(
+      proxyError,
+      "known_failed",
+      1000,
+      false,
+      "retryable",
+      503,
+    );
+  }
+  return null;
+}
+
 async function bytes(response: Response, max: number) {
   telegramCheck(
     response.ok &&
@@ -72,6 +107,7 @@ export function telegramApi(
     scope?: BotScope;
     apiOrigin?: string;
     publicAudioTransport?: typeof fetch;
+    trustProxyErrorHeader?: boolean;
   },
   transport: typeof fetch,
 ): TelegramDeliveryPort &
@@ -110,6 +146,10 @@ export function telegramApi(
               body: JSON.stringify(payload),
             }),
       });
+      const proxyRefusal = config.trustProxyErrorHeader
+        ? await proxyRefusalError(response)
+        : null;
+      if (proxyRefusal) throw proxyRefusal;
       const json = (await readJson(response, 32_768)) as {
         ok?: boolean;
         result?: T;
@@ -391,13 +431,27 @@ export function telegramApi(
             file.file_unique_id === voice.fileUniqueId),
         "telegram_voice_invalid",
       );
-      const audio = await bytes(
-        await transport(
+      let fileResponse: Response;
+      try {
+        fileResponse = await transport(
           `${apiOrigin}/file/bot${config.botToken}/${file.file_path}`,
           { redirect: "manual", signal: AbortSignal.timeout(10_000) },
-        ),
-        MAX_STUDY_AUDIO_BYTES,
-      );
+        );
+      } catch {
+        throw new TelegramDeliveryError(
+          "telegram_audio_unavailable",
+          "unknown",
+          1000,
+          false,
+          "unknown",
+          503,
+        );
+      }
+      const fileProxyRefusal = config.trustProxyErrorHeader
+        ? await proxyRefusalError(fileResponse)
+        : null;
+      if (fileProxyRefusal) throw fileProxyRefusal;
+      const audio = await bytes(fileResponse, MAX_STUDY_AUDIO_BYTES);
       return new Request("https://telegram-audio.invalid/answer", {
         method: "PUT",
         headers: {

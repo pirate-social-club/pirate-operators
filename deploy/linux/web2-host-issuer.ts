@@ -236,6 +236,13 @@ function collectProvisionRoots(cfg: Web2HostProvisionConfig): string[] {
       if (typeof rootPath === "string" && rootPath.length > 0) roots.push(rootPath);
     }
   }
+  if (
+    cfg.bindingPolicyBody.telegram?.enabled &&
+    typeof cfg.bindingPolicyBody.telegram.stateRoot === "string" &&
+    cfg.bindingPolicyBody.telegram.stateRoot.length > 0
+  ) {
+    roots.push(cfg.bindingPolicyBody.telegram.stateRoot);
+  }
   return roots.map((r) => absPath(r));
 }
 

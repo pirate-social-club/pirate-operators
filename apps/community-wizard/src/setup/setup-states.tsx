@@ -2,7 +2,7 @@
 // title, one line and at most one button. Setup waits may also list their
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
-import { For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import {
   Button,
   IconCheck,
@@ -15,7 +15,7 @@ import {
 } from "../design-system.ts";
 import type { JSX } from "@solidjs/web";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
-import type { WaitKind, WaitProgress } from "./setup-progress.ts";
+import { formatWaitElapsed, type WaitKind, type WaitProgress } from "./setup-progress.ts";
 import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";
 
 const WAITS: Record<WaitKind, { title: string; line: string }> = {
@@ -42,11 +42,37 @@ export interface WaitPageProps {
 export function WaitPage(props: WaitPageProps) {
   const wait = () => WAITS[props.kind];
   const steps = () => props.progress?.steps ?? [];
+  const [seconds, setSeconds] = createSignal(0);
+  createEffect(
+    () => (props.elapsed === undefined ? `${props.kind}:${props.progress?.current ?? ""}` : null),
+    (key) => {
+      if (key === null) {
+        setSeconds(0);
+        return;
+      }
+      const startedAt = Date.now();
+      setSeconds(0);
+      const timer = window.setInterval(() => {
+        const next = Math.floor((Date.now() - startedAt) / 1000);
+        setSeconds(next > 0 ? next : 0);
+      }, 1000);
+      return () => window.clearInterval(timer);
+    },
+  );
   return (
     <SetupShell>
       <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
         <Spinner class="size-14 text-primary" />
         <StateText line={props.line ?? wait().line} title={wait().title} />
+        <Show when={props.elapsed === undefined}>
+          <p
+            aria-live="off"
+            class="text-sm tabular-nums text-muted-foreground"
+            data-wait-elapsed={seconds()}
+          >
+            Elapsed {formatWaitElapsed(seconds())}
+          </p>
+        </Show>
         <Show when={steps().length}>
           <ol class="mt-2 flex w-[400px] max-w-full flex-col gap-3.5 rounded-xl border border-border px-6 py-5">
             <For each={steps()}>
