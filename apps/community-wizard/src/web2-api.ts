@@ -56,7 +56,10 @@ export type Web2Action =
   | "identity-save"
   | "dns-select"
   | "dns-clear"
-  | "dns-check";
+  | "dns-check"
+  | "ens-select"
+  | "ens-publish"
+  | "ens-check";
 const actions: readonly string[] = [
   "prepare",
   "resume-prepare",
@@ -96,6 +99,9 @@ const actions: readonly string[] = [
   "dns-select",
   "dns-clear",
   "dns-check",
+  "ens-select",
+  "ens-publish",
+  "ens-check",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);

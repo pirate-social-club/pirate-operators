@@ -26,7 +26,10 @@ import {
   retainSkippedTelegramStep,
   skippedTelegramStep,
 } from "./web2-telegram.tsx";
+import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
+import type { Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
+import { EnsMirrorPage, EnsMirrorRow, ensPublishAlert } from "./setup/ens-mirror.tsx";
 import {
   AddDomainPage,
   AddressesPage,
@@ -147,6 +150,8 @@ export function Web2Wizard() {
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
   const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
+  const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
+  const [ensPublishError, setEnsPublishError] = createSignal<string>();
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
@@ -163,9 +168,11 @@ export function Web2Wizard() {
   const dnsVerified = () => dns()?.control === "verified";
   const media = () => view()?.mediaStorage;
   /** The last reply's outcome when it came from a storage action. */
-  const storageOutcome = () => {
+  const storageOutcome = (): Web2StorageOutcome | undefined => {
     const outcome = view()?.outcome;
-    return outcome?.action.startsWith("storage-") ? outcome : undefined;
+    return outcome?.action.startsWith("storage-")
+      ? (outcome as Web2StorageOutcome)
+      : undefined;
   };
   const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
   const speech = () => view()?.speechCredential;
@@ -185,6 +192,7 @@ export function Web2Wizard() {
     },
   });
   const telegram = () => view()?.telegram ?? null;
+  const ensMirror = () => view()?.ensMirror ?? null;
   const supportedNames = () => {
     const v = view();
     const kinds = v?.supportedCommunityAddresses;
@@ -637,6 +645,45 @@ export function Web2Wizard() {
   // Community Telegram bot (once live) -----------------------------------
   const telegramBusy = () => busy() || Boolean(view()?.busy);
   const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
+  async function ensMirrorAct(
+    action: "ens-select" | "ens-publish" | "ens-check",
+    input: Record<string, unknown>,
+  ): Promise<Web2EnsMirrorOutcome | null> {
+    if (busy() || Boolean(view()?.busy)) return null;
+    setBusy(true);
+    setEnsPublishError(undefined);
+    try {
+      const snap = await send(action, input);
+      setSnapshot(snap);
+      const reply = snap.view.outcome;
+      if (reply && reply.action.startsWith("ens-")) {
+        const ensOutcome = reply as Web2EnsMirrorOutcome;
+        if (ensOutcome.action === "ens-publish" && ensOutcome.state === "unavailable") {
+          setEnsPublishError(ensPublishAlert(ensOutcome.errorCode));
+        }
+        return ensOutcome;
+      }
+      return null;
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return null;
+      }
+      setEnsPublishError(
+        e instanceof Error && e.message
+          ? e.message
+          : "Couldn’t complete that ENS mirror action right now. Try again.",
+      );
+      try {
+        setSnapshot(await api.state());
+      } catch (lost) {
+        if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
+      }
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
   async function telegramAct(
@@ -1662,9 +1709,36 @@ export function Web2Wizard() {
                         />
                       )}
                     </Show>
+                    <Show when={ensMirror()}>
+                      {(mirror) => (
+                        <EnsMirrorRow
+                          onOpen={() => {
+                            setEnsPublishError(undefined);
+                            setEnsMirrorOpen(true);
+                          }}
+                          view={mirror()}
+                        />
+                      )}
+                    </Show>
                   </StatusPage>
                 }
               >
+                <Match when={ensMirrorOpen() && ensMirror()}>
+                  {(mirror) => (
+                    <EnsMirrorPage
+                      busy={busy() || Boolean(view()?.busy)}
+                      onBack={() => {
+                        setEnsPublishError(undefined);
+                        setEnsMirrorOpen(false);
+                      }}
+                      onCheck={() => void ensMirrorAct("ens-check", {})}
+                      onPublish={(input) => void ensMirrorAct("ens-publish", input)}
+                      onSelectEns={(ens) => void ensMirrorAct("ens-select", { ens })}
+                      publishError={ensPublishError()}
+                      view={mirror()}
+                    />
+                  )}
+                </Match>
                 <Match when={speechKey.open()}>
                   <SpeechPage
                     busy={busy() || Boolean(view()?.busy)}

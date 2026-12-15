@@ -33,6 +33,8 @@ import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
+import { openProductionWeb2EnsMirror } from "./web2-ens-mirror.ts";
+import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest } from "./web2-runtime-binding.ts";
@@ -70,6 +72,7 @@ interface Configuration {
   speech: { keyRef: string; keyGeneration: number };
   dns: { serverIpv4: string };
   canonicalIngress: { port: number; caFile: string };
+  ensMirrorAdmissionFile?: string;
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & { policy: unknown };
 }
 
@@ -83,6 +86,9 @@ export interface Web2ProductionProofSeam {
   speechTransport?: SpeechProbeTransport;
   telegramTransport?: typeof fetch;
   dnsResolver?: DnsResolver;
+  ensMirrorProvider?: EnsListenerProvider;
+  ensTransport?: typeof fetch;
+  ensClientBootstrapTransport?: (request: Request) => Promise<Response>;
 }
 
 /** Verified public configuration bytes for this warm host process only;
@@ -130,9 +136,23 @@ export async function validateProductionWeb2BootstrapConfiguration(
     "schema", "installationId", "controlDirectory", "bootstrap", "trust", "bindingPolicy",
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
     "media", "speech", "dns", "canonicalIngress", "wizard",
+    ...(Object.hasOwn(cfg, "ensMirrorAdmissionFile") ? ["ensMirrorAdmissionFile"] : []),
   ];
   exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
+  if (cfg.ensMirrorAdmissionFile !== undefined) {
+    assert(
+      selectHostedOrigin === undefined,
+      "web2_ens_mirror_ordinary_web2_only",
+    );
+    assert(
+      typeof cfg.ensMirrorAdmissionFile === "string" &&
+        cfg.ensMirrorAdmissionFile.startsWith("/") &&
+        cfg.ensMirrorAdmissionFile.length <= 1024 &&
+        !/[\x00-\x1f\x7f]/.test(cfg.ensMirrorAdmissionFile),
+      "production_web2_ens_mirror_admission_file_invalid",
+    );
+  }
   assert(
     cfg.speech &&
       typeof cfg.speech === "object" &&
@@ -240,6 +260,10 @@ export async function validateProductionWeb2BootstrapConfiguration(
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
   let hostedOrigin: Web2SetupInputs["hostedOrigin"];
   if (selectHostedOrigin !== undefined) {
+    assert(
+      cfg.ensMirrorAdmissionFile === undefined,
+      "web2_ens_mirror_ordinary_web2_only",
+    );
     hostedOrigin = ownHostedOriginPorts(selectHostedOrigin(cfg.installationId));
     assert(hostedOrigin, "web2_hosted_origin_required");
     assert(hostedOrigin.expectedOrigin === bindingPolicy.origin &&
@@ -261,7 +285,14 @@ export async function createProductionWeb2BootstrapInputs(
   proofSeam: Web2ProductionProofSeam = {},
   selectHostedOrigin?: SelectWeb2HostedOrigin,
 ): Promise<Web2BootstrapInputs> {
-  assert(selectHostedOrigin === undefined || !proofSeam.dnsResolver, "web2_address_mode_conflict");
+  assert(
+    selectHostedOrigin === undefined ||
+      (!proofSeam.dnsResolver &&
+        !proofSeam.ensMirrorProvider &&
+        !proofSeam.ensTransport &&
+        !proofSeam.ensClientBootstrapTransport),
+    "web2_address_mode_conflict",
+  );
   const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
   const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin: named } =
     await validateProductionWeb2BootstrapConfiguration(raw, selectHostedOrigin);
@@ -846,8 +877,35 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
             }))
           : undefined;
+        const ensMirror = !named
+          ? await openProductionWeb2EnsMirror({
+              wizardDirectory: input.directory,
+              ...(cfg.ensMirrorAdmissionFile
+                ? { admissionFile: cfg.ensMirrorAdmissionFile }
+                : {}),
+              trust: cfg.trust,
+              installationId: cfg.installationId,
+              bindingPolicy,
+              canonicalIngress: cfg.canonicalIngress,
+              lease,
+              mediaStorage,
+              ...(proofSeam.ensMirrorProvider
+                ? { provider: proofSeam.ensMirrorProvider }
+                : {}),
+              ...(proofSeam.ensTransport
+                ? { fetcher: proofSeam.ensTransport }
+                : {}),
+              ...(proofSeam.ensClientBootstrapTransport
+                ? {
+                    clientBootstrapTransport:
+                      proofSeam.ensClientBootstrapTransport,
+                  }
+                : {}),
+            })
+          : undefined;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+          ...(ensMirror ? { ensMirror } : {}),
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }
