@@ -4071,6 +4071,85 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
   await assert.rejects(() => lstat(jPath), /ENOENT/);
 
+  // Run after fixture writes and disposal of any D1 editor. Lose only the CLI
+  // start reply so cold initialization finishes before the short readback.
+  const upgradeAfterColdStart = async (
+    fixture: typeof f,
+    configPath: string,
+    label: string,
+    priorStarts: number,
+    exitedId?: string,
+  ) => {
+    const journalPath = join(fixture.dirs.plan, "web2-upgrade-journal.json");
+    const completedPath = join(fixture.dirs.plan, "web2-upgrade-completed.json");
+    const journalBytes = await readFile(journalPath);
+    const before = await fixture.docker.readState();
+    assert.equal(before.containers.length, 1);
+    const stopped = before.containers[0]!;
+    assert.equal(stopped.State.Status, exitedId === undefined ? "created" : "exited");
+    assert.equal(stopped.State.Running, false);
+    assert.equal(stopped.State.Pid, 0);
+    if (exitedId !== undefined) assert.equal(stopped.Id, exitedId);
+    assert.equal(before.counts.start, priorStarts);
+    await fixture.docker.writeState({ ...before, injectLostReply: "start" });
+    const journal = await assertInjectedDockerFailureReached({
+      label,
+      result: await runOperatorCli(configPath, "upgrade"),
+      docker: fixture.docker,
+      injectedField: "injectLostReply",
+      journalPath,
+      expectedJournalPhase: "starting",
+    });
+    assert(journal?.upgradeDigest);
+    assert.equal(journal.targetGeneration, 2);
+    const started = await fixture.docker.readState();
+    assert.equal(started.containers.length, 1);
+    const running = started.containers[0]!;
+    assert.equal(running.Id, stopped.Id);
+    assert.equal(running.State.Running, true);
+    assert(running.State.Pid > 0);
+    assert.equal(started.counts.start, priorStarts + 1);
+    const child = await processIdentity(running.State.Pid);
+    assert(child);
+    await waitForUpstreamReady(
+      fixture.upstreamPort,
+      fixture.upstreamCa,
+      fixture.upstreamServerName,
+      fixture.originHost,
+      undefined,
+      { checkAlive: () => fixture.assertContainerAlive(stopped.Id), logFile: fixture.containerLogFile },
+    );
+    assert.deepEqual(await processIdentity(running.State.Pid), child);
+    assert.partialDeepStrictEqual(
+      await readPrivateJSON(join(fixture.dirs.readiness, "web2-initialize-receipt.json")),
+      {
+        schema: "pirate.web2-initialize-receipt/1",
+        installationId: fixture.installationId,
+        durableScope: fixture.durableScope,
+        generation: 2,
+        releaseSha256: journal.targetReleaseSha256,
+        originalDigest: journal.originalNativeDigest,
+        upgradeDigest: journal.upgradeDigest,
+        reply: { initialized: true, upgraded: true, generation: 2, upgradeDigest: journal.upgradeDigest },
+      },
+    );
+    assert.deepEqual(await readFile(journalPath), journalBytes);
+    await assert.rejects(() => lstat(completedPath), { code: "ENOENT" });
+
+    const result = await runOperatorCli(configPath, "upgrade");
+    const after = await fixture.docker.readState();
+    assert.equal(after.counts.start, priorStarts + 1);
+    assert.equal(after.containers.length, 1);
+    assert.equal(after.containers[0]!.Id, stopped.Id);
+    await fixture.assertContainerAlive(stopped.Id);
+    assert.deepEqual(await processIdentity(after.containers[0]!.State.Pid), child);
+    if (result.exitCode !== 0) {
+      assert.deepEqual(await readFile(journalPath), journalBytes);
+      await assert.rejects(() => lstat(completedPath), { code: "ENOENT" });
+    }
+    return result;
+  };
+
   // --- Part C: Negative — post-upgrade EMPTY FEED when gen-1 had a song (expectedPostId OMITTED!) ---
   const fEmptyFail = await createDisposableInstallationFixture(t);
   const fEmptyCfg = join(fEmptyFail.root, "upgrade-omit-postid.json");
@@ -4109,7 +4188,9 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
       await mfWipe.dispose();
     }
   }
-  const emptyFeedFailRes = await runOperatorCli(fEmptyCfg, "upgrade");
+  const emptyFeedFailRes = await upgradeAfterColdStart(
+    fEmptyFail, fEmptyCfg, "empty-feed-lost-start-reply", stEF.counts.start,
+  );
   assert.notEqual(emptyFeedFailRes.exitCode, 0);
   assert.match(emptyFeedFailRes.stderr, /web2_upgrade_readback_baseline_post_missing/);
   await assert.rejects(() => lstat(join(fEmptyFail.dirs.plan, "web2-upgrade-completed.json")), /ENOENT/);
@@ -4256,7 +4337,9 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
     }) + "\n",
     { mode: 0o600 },
   );
-  const changedBytesRes = await runOperatorCli(fMutCfg, "upgrade");
+  const changedBytesRes = await upgradeAfterColdStart(
+    fMut, fMutCfg, "changed-audio-lost-start-reply", stMut.counts.start,
+  );
   assert.notEqual(changedBytesRes.exitCode, 0);
   assert.match(changedBytesRes.stderr, /web2_upgrade_readback_audio_digest_mismatch/);
   await assert.rejects(() => lstat(join(fMut.dirs.plan, "web2-upgrade-completed.json")), /ENOENT/);
@@ -4364,7 +4447,9 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
       await mfSwap.dispose();
     }
   }
-  const missingBaselinePostRes = await runOperatorCli(fMutCfg, "upgrade");
+  const missingBaselinePostRes = await upgradeAfterColdStart(
+    fMut, fMutCfg, "missing-post-lost-start-reply", stMut.counts.start + 1, mutGen2Id,
+  );
   assert.notEqual(missingBaselinePostRes.exitCode, 0);
   assert.match(
     missingBaselinePostRes.stderr,
@@ -4464,7 +4549,9 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
       await mfRestore.dispose();
     }
   }
-  const withNewPostRes = await runOperatorCli(fMutCfg, "upgrade");
+  const withNewPostRes = await upgradeAfterColdStart(
+    fMut, fMutCfg, "restored-post-lost-start-reply", stMut.counts.start + 2, mutGen2Id,
+  );
   assert.equal(withNewPostRes.exitCode, 0, withNewPostRes.stderr);
   assert.equal((JSON.parse(withNewPostRes.stdout.trim()) as Web2StatePreservingUpgradeOutcome).generation, 2);
 
