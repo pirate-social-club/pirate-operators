@@ -17,6 +17,7 @@ import {
   insist,
   object,
 } from "../../packages/community/common.ts";
+import { canonicalReceiptTransaction } from "../../packages/community/canonical-transaction.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
   directoryV3Abi,
@@ -282,9 +283,35 @@ export async function authenticateWeb2Enrollment(
     "registration_not_confirmed",
   );
   const expectedHash = original.transactionHash;
-  let tx: Awaited<ReturnType<typeof authority.client.getTransaction>>;
+  let receipt: Awaited<
+    ReturnType<typeof authority.client.getTransactionReceipt>
+  >;
+  let safeHeader: Awaited<ReturnType<typeof authority.client.getBlock>>;
   try {
-    tx = await authority.client.getTransaction({ hash: expectedHash });
+    [receipt, safeHeader] = await Promise.all([
+      authority.client.getTransactionReceipt({ hash: expectedHash }),
+      authority.client.getBlock({ blockTag: "safe" }),
+    ]);
+  } catch {
+    throw new CommunityError("original_install_transaction_unavailable", 503);
+  }
+  insist(
+    typeof safeHeader.number === "bigint" &&
+      safeHeader.number >= 0n &&
+      typeof receipt.blockNumber === "bigint" &&
+      receipt.blockNumber <= safeHeader.number,
+    "original_install_registration_not_safe",
+    503,
+  );
+  let tx: Awaited<
+    ReturnType<typeof canonicalReceiptTransaction>
+  >["transaction"];
+  try {
+    ({ transaction: tx } = await canonicalReceiptTransaction(authority.client, {
+      hash: expectedHash,
+      receipt,
+      head: safeHeader.number,
+    }));
   } catch {
     throw new CommunityError("original_install_transaction_unavailable", 503);
   }
@@ -333,6 +360,14 @@ export async function authenticateWeb2Enrollment(
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
+    503,
+  );
+  insist(
+    observed.receipt.transactionHash === receipt.transactionHash &&
+      observed.receipt.blockNumber === receipt.blockNumber &&
+      observed.receipt.blockHash === receipt.blockHash &&
+      observed.receipt.transactionIndex === receipt.transactionIndex,
+    "install_chain_reorganized",
     503,
   );
   // V3 emits revision one in the verified registration transaction. Use it

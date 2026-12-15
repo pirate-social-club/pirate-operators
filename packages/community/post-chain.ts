@@ -9,7 +9,11 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { bytes32, insist } from "./common.ts";
+import { bytes32, CommunityError, insist } from "./common.ts";
+import {
+  CanonicalTransactionError,
+  canonicalReceiptTransaction,
+} from "./canonical-transaction.ts";
 import { address, ipfsUri } from "./manifest-core.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs } from "./ipfs.ts";
@@ -146,7 +150,24 @@ export async function observePublication(
   }
   insist(receipt.status === "success", "publication_reverted", 409);
   if (receipt.blockNumber > head) return null;
-  const tx = await client.getTransaction({ hash });
+  let tx;
+  try {
+    ({ transaction: tx } = await canonicalReceiptTransaction(client, {
+      hash,
+      receipt,
+      head,
+    }));
+  } catch (error) {
+    if (error instanceof CanonicalTransactionError) {
+      throw new CommunityError(
+        error.code === "canonical_transaction_block_mismatch"
+          ? "publication_block_changed"
+          : "publication_transaction_mismatch",
+        503,
+      );
+    }
+    throw error;
+  }
   insist(
     receipt.transactionHash === hash &&
       tx.hash === hash &&

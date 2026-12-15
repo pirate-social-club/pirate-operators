@@ -671,7 +671,15 @@ test("PinnedV4Reader and verifySharedSourceV4 do not retry semantic errors or ve
     }
     if (body.method === "eth_getBlockByNumber") {
       const requested = body.params?.[0];
-      ok(requested === "0x1" ? deployBlock : safeBlock);
+      const includeTransactions = body.params?.[1] === true;
+      ok(
+        requested === "0x1"
+          ? {
+              ...deployBlock,
+              transactions: includeTransactions ? [deployTx] : [deployTx.hash],
+            }
+          : safeBlock,
+      );
       return;
     }
     if (body.method === "eth_getCode") {

@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { keccak256, type Hex } from "viem";
-import { canonical, hashJson, insist, object } from "./common.ts";
+import { canonical, CommunityError, hashJson, insist, object } from "./common.ts";
 import {
   advanceJob,
   confirmOperation,
@@ -101,19 +101,80 @@ export interface PublicationHooks {
   boundary?(boundary: Boundary, operation: ExternalOperation): Promise<void>;
 }
 
+const ALLOWED_RECONCILE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "canonical_transaction_hash_invalid",
+  "canonical_transaction_receipt_mismatch",
+  "canonical_transaction_future_block",
+  "canonical_transaction_block_mismatch",
+  "canonical_transaction_missing",
+  "canonical_transaction_duplicate",
+  "canonical_transaction_slot_mismatch",
+  "canonical_transaction_metadata_mismatch",
+  "wrong_posts_profile",
+  "posts_not_confirmed",
+  "posts_code_changed",
+  "posts_directory_changed",
+  "publication_authority_mismatch",
+  "publication_reverted",
+  "publication_transaction_mismatch",
+  "publication_event_missing_or_ambiguous",
+  "publication_event_mismatch",
+  "publication_block_changed",
+  "unsupported_post_event",
+  "video_revert_unconfirmed",
+  "video_revert_transaction_mismatch",
+  "video_revert_block_changed",
+  "admission_result_not_reconciled",
+  "catalog_pending",
+  "external_result_uncertain",
+  "missing_absence_proof",
+  "conflicting_operation_result",
+]);
+
+const MAPPED_RECONCILE_ERROR_NAMES: Readonly<Record<string, string>> = {
+  TimeoutError: "reconcile_timeout",
+  HttpRequestError: "reconcile_http_error",
+  RpcRequestError: "reconcile_rpc_error",
+  TransactionReceiptNotFoundError: "reconcile_receipt_not_found",
+  BlockNotFoundError: "reconcile_block_not_found",
+};
+
+/** Sanitized bounded diagnostic code for a reconcile failure. Never echoes arbitrary codes or raw messages. */
+function reconcileErrorCode(error: unknown): string {
+  if (
+    error instanceof CommunityError &&
+    ALLOWED_RECONCILE_ERROR_CODES.has(error.code)
+  ) {
+    return error.code;
+  }
+  if (error instanceof Error && Object.hasOwn(MAPPED_RECONCILE_ERROR_NAMES, error.name)) {
+    return MAPPED_RECONCILE_ERROR_NAMES[error.name]!;
+  }
+  return "reconcile_error";
+}
+
 /** How one operation ended. The job itself has not moved yet. */
 type StepEnd =
   | { kind: "confirmed"; value: Record<string, unknown> }
-  | { kind: "parked"; phase: "uncertain" | "held" | "failed"; code: string };
+  | {
+      kind: "parked";
+      phase: "uncertain" | "held" | "failed";
+      code: string;
+      reconcileErrorCode?: string;
+    };
 const settled = (result: Extract<OperationResult, { kind: "held" | "rejected" }>): StepEnd => ({
   kind: "parked",
   phase: result.kind === "held" ? "held" : "failed",
   code: result.code,
 });
-const uncertain = (step: PublicationStep): StepEnd => ({
+const uncertain = (
+  step: PublicationStep,
+  reconcileCode?: string,
+): StepEnd => ({
   kind: "parked",
   phase: "uncertain",
   code: step === "catalog_reserve" || step === "catalog_confirm" ? "catalog_pending" : "external_result_uncertain",
+  ...(reconcileCode ? { reconcileErrorCode: reconcileCode } : {}),
 });
 
 async function accept(
@@ -228,12 +289,14 @@ async function performStep(
   let reconciledAbsent = false;
   if (operation.status === "running" || operation.status === "uncertain") {
     let reconciliation: Reconciliation;
+    let diagnostic: string | undefined;
     try {
       reconciliation = await driver.reconcile(operation, job);
-    } catch {
+    } catch (error) {
+      diagnostic = reconcileErrorCode(error);
       reconciliation = { kind: "unknown" };
     }
-    if (reconciliation.kind === "unknown") return uncertain(step);
+    if (reconciliation.kind === "unknown") return uncertain(step, diagnostic);
     if (reconciliation.kind !== "absent")
       return accept(db, job, operation, driver, reconciliation, clock);
     insist(
@@ -319,10 +382,30 @@ export function publicationStep(
       }
       insist(end, "invalid_job_phase", 503);
       if (end.kind === "parked") {
-        await parkJob(db, job, end.phase, end.code, clock.now());
+        const progress = object(JSON.parse(job.progress_json));
+        if (end.reconcileErrorCode) {
+          progress.reconcileErrorCode = end.reconcileErrorCode;
+        } else {
+          delete progress.reconcileErrorCode;
+        }
+        await parkJob(
+          db,
+          { ...job, progress_json: canonical(progress) },
+          end.phase,
+          end.code,
+          clock.now(),
+        );
         return end.phase;
       }
-      await advanceJob(db, job, phase, end.value, clock.now());
+      const progress = object(JSON.parse(job.progress_json));
+      delete progress.reconcileErrorCode;
+      await advanceJob(
+        db,
+        { ...job, progress_json: canonical(progress) },
+        phase,
+        end.value,
+        clock.now(),
+      );
       return (await loadJob(db, id)).phase;
     },
     catch: (error) => error,

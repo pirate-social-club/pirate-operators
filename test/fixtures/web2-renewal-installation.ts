@@ -89,7 +89,8 @@ export async function renewalInstallation(joined = false) {
     ...deployment
   } = draft.enrollment.profile;
   const tx = parseTransaction(a.registrationOriginal.rawTransaction);
-  const registeredBlock = directoryState.safe;
+  const safeHead = directoryState.safe;
+  const registeredBlock = f.directoryRecords[0]!.block;
   directoryState.safe = 50n;
   directoryState.blockHashes.set(50n, hashText("before registration"));
   let registered = false;
@@ -110,9 +111,31 @@ export async function renewalInstallation(joined = false) {
         });
         return receipt.logs.filter((log) => log.logIndex === 1);
       },
-      async getTransaction({ hash }: { hash: Hex }) {
-        assert(registered && hash === transactionHash);
-        return { ...tx, hash, input: tx.data, blockHash: directoryState.hash };
+      async getBlock(input: Parameters<PublicClient["getBlock"]>[0]) {
+        const block = await client.getBlock(input);
+        if (
+          input &&
+          "includeTransactions" in input &&
+          input.includeTransactions &&
+          registered &&
+          "blockNumber" in input &&
+          input.blockNumber === registeredBlock
+        ) {
+          return {
+            ...block,
+            transactions: [
+              {
+                ...tx,
+                hash: transactionHash,
+                input: tx.data,
+                blockNumber: registeredBlock,
+                blockHash: block.hash,
+                transactionIndex: 0,
+              },
+            ],
+          };
+        }
+        return block;
       },
       async getCode(input: Parameters<PublicClient["getCode"]>[0]) {
         return input.address === draft.deployment.posts.address
@@ -288,7 +311,7 @@ export async function renewalInstallation(joined = false) {
     second: await attachment(b),
     register() {
       registered = true;
-      directoryState.safe = registeredBlock;
+      directoryState.safe = safeHead;
     },
     setNow(value: bigint) {
       clock.now = Number(value);

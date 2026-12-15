@@ -1107,7 +1107,15 @@ async function withdrawnCreate(t: TestContext) {
   const rpc = { receipt, tx, block: canonicalBlock, head: 101n };
   client.getBlockNumber = async () => rpc.head;
   client.getTransactionCount = async () => 4;
-  client.getBlock = (async () => rpc.block) as typeof client.getBlock;
+  client.getBlock = (async (input?: { includeTransactions?: boolean }) =>
+    input?.includeTransactions
+      ? {
+          ...rpc.block,
+          transactions: rpc.block.transactions.map((entry) =>
+            entry === hash ? rpc.tx : entry,
+          ),
+        }
+      : rpc.block) as typeof client.getBlock;
   client.getTransaction = (async () => rpc.tx) as typeof client.getTransaction;
   client.getTransactionReceipt = async () => rpc.receipt;
   const fee = () =>
@@ -1171,9 +1179,20 @@ async function revertedHideFixture(t: TestContext, requestId: string) {
   client.getTransaction = (async (input: { hash: Hex }) =>
     revertedTxs.get(input.hash) ??
     getTransaction(input)) as typeof getTransaction;
-  client.getBlock = (async (input: { blockNumber: bigint }) =>
-    revertedBlocks.get(input.blockNumber) ??
-    getBlock(input)) as typeof getBlock;
+  client.getBlock = (async (input: {
+    blockNumber: bigint;
+    includeTransactions?: boolean;
+  }) => {
+    const reverted = revertedBlocks.get(input.blockNumber) as
+      | { transactions: Hex[]; [key: string]: unknown }
+      | undefined;
+    if (!reverted) return getBlock(input);
+    if (!input.includeTransactions) return reverted;
+    return {
+      ...reverted,
+      transactions: reverted.transactions.map((h) => revertedTxs.get(h) ?? h),
+    };
+  }) as typeof getBlock;
   client.getLogs = async (input) =>
     (await getLogs(input)).filter(
       (log) => !(log.transactionHash && revertedReceipts.has(log.transactionHash)),
