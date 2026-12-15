@@ -12,13 +12,14 @@ import {
   preserveReviewedPackage,
 } from "../harness/reviewed-update.ts";
 
-async function fixture(completed = true) {
+async function fixture(completed = true, intent: Record<string, unknown> = {}) {
   const directory = await mkdtemp(join(tmpdir(), "pirate-reviewed-update-")),
     previousProfile = {
       schema: "fixture",
       resources: { worker: "owned" },
       bounds: { executionSeconds: 900, newResources: 0, providerRequests: 0 },
       sourceHashes: { old: "old" },
+      ...intent,
     },
     previousProfileHash = hashJson(previousProfile),
     previousPlanPath = join(directory, "previous-plan.json");
@@ -221,6 +222,49 @@ test("community adoption refuses an unready package without replacing predecesso
       await readFile(join(f.directory, "execution.json")),
       before,
     );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("reviewed successor accepts only the verified first-song Infisical custody transition", async () => {
+  const legacyProject = "fac45f92-9450-42fb-8c2f-f20d043fdfab";
+  const newProject = "59d553ea-3f63-42e1-8a52-ba00c64ae8ed";
+  const publisher = {
+    projectId: legacyProject,
+    environment: "staging",
+    path: "/services/pirate-first-song-20261105",
+    name: "COMMUNITY_PUBLISHER_PRIVATE_KEY",
+  };
+  const oldState = {
+    projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
+    environment: "staging",
+    path: "/communities/first-song-20261105-runner",
+  };
+  const f = await fixture(true, {
+    schema: "pirate.community-application-plan/1",
+    credentialBinding: publisher,
+    stateProtection: oldState,
+  });
+  try {
+    const profile = {
+      ...f.packaged.profile,
+      stateProtection: { ...oldState, projectId: newProject, path: "/runner" },
+      credentialBinding: { ...publisher, projectId: newProject },
+    };
+    await reviewedPredecessor(f.directory, { profile, profileHash: hashJson(profile) });
+    for (const changes of [
+      { stateProtection: { ...profile.stateProtection, path: "/wrong" } },
+      { credentialBinding: { ...profile.credentialBinding, environment: "prod" } },
+      { credentialBinding: { ...profile.credentialBinding, name: "OTHER_KEY" } },
+      { bounds: { ...profile.bounds, providerRequests: 1 } },
+    ]) {
+      const changed = { ...profile, ...changes };
+      await assert.rejects(
+        reviewedPredecessor(f.directory, { profile: changed, profileHash: hashJson(changed) }),
+        /reviewed_update_changes_resource_or_spending_intent/,
+      );
+    }
   } finally {
     await f.dispose();
   }

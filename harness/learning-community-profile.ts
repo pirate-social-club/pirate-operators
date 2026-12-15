@@ -36,9 +36,9 @@ export async function learningCommunityProfile(study?: StudyReleaseSelection) {
     speechDailyCalls: 0,
     historyRetentionDays: 30,
     providerCredential: {
-      projectId: "fac45f92-9450-42fb-8c2f-f20d043fdfab",
+      projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
       environment: "staging",
-      path: "/services/api-next",
+      path: "/services/study",
       key: "ELEVENLABS_API_KEY",
     },
     acceptance:

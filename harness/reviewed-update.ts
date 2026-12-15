@@ -12,6 +12,7 @@ import { assertStudyApplicationUpgrade } from "./study-application-upgrade.ts";
 import { assertRewardsApplicationUpgrade } from "./rewards-release-profile.ts";
 import { assertPublishingApplicationUpgrade } from "./publishing-release-profile.ts";
 import { assertLearningV4ApplicationUpgrade } from "./learning-v4-release-profile.ts";
+import { compareInfisicalCustody } from "./infisical-custody-transition.ts";
 // Bounded update of a previously applied, independently reviewed package.
 // Ownership and fresh live module checks are supplied by each owning runner.
 import {
@@ -87,45 +88,47 @@ export async function reviewedPredecessor(
     "reviewed_update_plan_changed",
     409,
   );
+  const previousProfile = object(previous.profile);
+  const intentProfile = compareInfisicalCustody(previousProfile, packaged.profile);
   const study = !!(
-    object(packaged.profile.learning ?? {}).studyContract ||
-    object(object(previous.profile).learning ?? {}).studyContract
+    object(intentProfile.learning ?? {}).studyContract ||
+    object(previousProfile.learning ?? {}).studyContract
   );
   const rewards = !!(
-    packaged.profile.rewards || object(previous.profile).rewards
+    intentProfile.rewards || previousProfile.rewards
   );
   const publishing = !!(
-    packaged.profile.ownerPublishing || object(previous.profile).ownerPublishing
+    intentProfile.ownerPublishing || previousProfile.ownerPublishing
   );
   const learningV4 = !!(
-    packaged.profile.learningV4 || object(previous.profile).learningV4
+    intentProfile.learningV4 || previousProfile.learningV4
   );
   if (learningV4)
     assertLearningV4ApplicationUpgrade(
-      object(previous.profile),
-      packaged.profile,
+      previousProfile,
+      intentProfile,
     );
   else if (publishing)
     assertPublishingApplicationUpgrade(
-      object(previous.profile),
-      packaged.profile,
+      previousProfile,
+      intentProfile,
     );
   else if (rewards)
-    assertRewardsApplicationUpgrade(object(previous.profile), packaged.profile);
+    assertRewardsApplicationUpgrade(previousProfile, intentProfile);
   else if (study)
-    assertStudyApplicationUpgrade(object(previous.profile), packaged.profile);
+    assertStudyApplicationUpgrade(previousProfile, intentProfile);
   if (
     previous.profileHash === publishedBaselines.application &&
-    !packaged.profile.learning
+    !intentProfile.learning
   )
     assertPublishedUpgrade(
-      object(previous.profile),
-      packaged.profile,
+      previousProfile,
+      intentProfile,
       "application",
     );
   if (
-    canonical(intent(object(previous.profile))) !==
-      canonical(intent(packaged.profile)) &&
+    canonical(intent(previousProfile)) !==
+      canonical(intent(intentProfile)) &&
     !study
   ) {
     // Only the exact idle first-song application baseline has a functional
@@ -135,20 +138,20 @@ export async function reviewedPredecessor(
       "0x968dfa65112ca99aeb1ceef68da0501891a24aa6da5a07c801f5d11b4acf8dfb"
     )
       assertFirstSongUpgrade(
-        object(previous.profile),
-        packaged.profile,
+        previousProfile,
+        intentProfile,
         "application",
       );
     else if (previous.profileHash === curatedBaselines.application)
       assertCuratedUpgrade(
-        object(previous.profile),
-        packaged.profile,
+        previousProfile,
+        intentProfile,
         "application",
       );
     else if (previous.profileHash === learningApplicationBaseline)
       assertLearningApplicationUpgrade(
-        object(previous.profile),
-        packaged.profile,
+        previousProfile,
+        intentProfile,
       );
     else
       insist(false, "reviewed_update_changes_resource_or_spending_intent", 409);

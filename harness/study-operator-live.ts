@@ -58,15 +58,15 @@ import type {
 } from "./study-operator-runner.ts";
 export const managedOperatorReferences = {
   state: {
-    projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
+    projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
     environment: "staging",
-    path: "/communities/first-song-20261105-runner",
+    path: "/runner",
     key: "PIRATE_WIZARD_STATE_PASSWORD",
   },
   speech: {
-    projectId: "fac45f92-9450-42fb-8c2f-f20d043fdfab",
+    projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
     environment: "staging",
-    path: "/services/api-next",
+    path: "/services/study",
     key: "ELEVENLABS_API_KEY",
   },
 } as const;

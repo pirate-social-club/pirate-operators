@@ -23,9 +23,9 @@ let phase = "cloudflare";
 const safe = operatorEnvironment(process.env),
   options: OperatorOptions = {
     directory: communityBase,
-    projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
+    projectId: "59d553ea-3f63-42e1-8a52-ba00c64ae8ed",
     environment: "staging",
-    secretPath: "/communities/first-song-20261105-runner",
+    secretPath: "/runner",
     site: "https://app.infisical.com",
     profile: "",
     mode: "cf-login",
