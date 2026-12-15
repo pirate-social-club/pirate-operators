@@ -12,6 +12,7 @@ import {
   type PublicClient,
   type TransactionSerialized,
 } from "viem";
+import { canonicalReceiptTransaction } from "../packages/community/canonical-transaction.ts";
 import { check, digest } from "../packages/protocol/index.ts";
 import { resultsV4Abi } from "../packages/protocol/learning-results-v4.ts";
 import type { ResultsTarget } from "./learning-contract.ts";
@@ -191,19 +192,17 @@ export async function observeStudyWithdrawal(input: {
             position(receipt.transactionIndex),
           "study_withdrawal_receipt_changed",
         );
-        const [ownedBlock, transaction] = await Promise.all([
-          client.getBlock({ blockNumber: receipt.blockNumber }),
-          client.getTransaction({ hash: expected.hash }),
-        ]);
+        const { block: ownedBlock, transaction } =
+          await canonicalReceiptTransaction(client, {
+            hash: expected.hash,
+            receipt,
+            head: anchor.number,
+          });
         check(
           ownedBlock.number === receipt.blockNumber &&
             same(ownedBlock.hash, receipt.blockHash) &&
             ownedBlock.timestamp > 0n &&
             ownedBlock.timestamp <= anchor.timestamp &&
-            same(
-              ownedBlock.transactions[receipt.transactionIndex] as Hex,
-              expected.hash,
-            ) &&
             same(transaction.hash, expected.hash) &&
             same(transaction.to, target.contract) &&
             same(transaction.from, expected.sender) &&

@@ -16,7 +16,11 @@ import { readFile, writeFile, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { infisicalAuth } from "../apps/community-wizard/server/infisical-auth.ts";
+import {
+  assertManagedInfisicalLifetime,
+  preflightManagedInfisicalGate,
+  requiresManagedGateInfisical,
+} from "./managed-gate-lifetime.ts";
 import {
   cfLoginToken,
   operatorEnvironment,
@@ -61,6 +65,9 @@ async function main() {
   });
   const publishing = values["publishing-profile"]
     ? await readPublishingReleaseSelection(values["publishing-profile"])
+    : undefined;
+  const gateInfisical = requiresManagedGateInfisical(values)
+    ? await preflightManagedInfisicalGate()
     : undefined;
   const packaged = await managedPackage({ publishing }),
     { profile, profileHash } = packaged;
@@ -121,8 +128,8 @@ async function main() {
   await lock.sync();
   try {
     const deadline = Date.now() + profile.bounds.executionSeconds * 1000;
-    const sdk = await infisicalAuth().client(),
-      credentials = profile.providerCredentials;
+    insist(gateInfisical, "managed_infisical_login_failed", 409);
+    const sdk = assertManagedInfisicalLifetime(gateInfisical, deadline);
     const get = async (
       projectId: string,
       secretPath: string,

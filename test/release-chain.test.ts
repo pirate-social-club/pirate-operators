@@ -123,6 +123,7 @@ test("publication reconciliation binds the transaction, event, publisher, regist
     getTransactionReceipt: async () => ({
       status: "success",
       transactionHash: receiptHash,
+      transactionIndex: 0,
       blockNumber: 100n,
       blockHash,
       logs: [
@@ -150,16 +151,30 @@ test("publication reconciliation binds the transaction, event, publisher, regist
         },
       ],
     }),
-    getTransaction: async () => ({
-      hash,
-      chainId: 6343,
-      from: config.publisher,
-      to: profile.address,
-      value: 0n,
-      input: data,
-      blockHash,
+    getBlock: async ({
+      includeTransactions,
+    }: {
+      blockNumber?: bigint;
+      includeTransactions?: boolean;
+    }) => ({
+      number: 100n,
+      hash: blockHash,
+      transactions: includeTransactions
+        ? [
+            {
+              hash,
+              chainId: 6343,
+              from: config.publisher,
+              to: profile.address,
+              value: 0n,
+              input: data,
+              blockNumber: 100n,
+              blockHash,
+              transactionIndex: 0,
+            },
+          ]
+        : [hash],
     }),
-    getBlock: async () => ({ hash: blockHash }),
   } as unknown as PublicClient;
   const result = await observePublication(
     client,

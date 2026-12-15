@@ -41,7 +41,12 @@ export async function reviewInstalledRenewal(
   const proof = await reader.confirmedRenewal(structuredClone(draft));
   const { host, reviewDigest, attachment } = proof;
   insist(
-    host.activationDigest && !host.upgradeDigest,
+    host.activationDigest &&
+      (host.upgradeDigest === null
+        ? host.activePlanDigest === host.originalPlanDigest
+        : typeof host.upgradeDigest === "string" &&
+          /^[a-f0-9]{64}$/.test(host.upgradeDigest) &&
+          host.activePlanDigest !== host.originalPlanDigest),
     "web2_renewal_install_first_required",
     409,
   );

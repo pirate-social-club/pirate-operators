@@ -80,9 +80,14 @@ import {
 } from "../deploy/linux/web2-runtime-binding.ts";
 import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import {
-  availablePort,
+  availablePorts,
   installationAuthorityFixture,
 } from "./fixtures/linux-web2-installation.ts";
+import { holdDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
+import {
+  extractNonSecretErrorId,
+  waitForUpstreamReady,
+} from "./fixtures/web2-upgrade-installation.ts";
 import { renewalInstallation } from "./fixtures/web2-renewal-installation.ts";
 import type { Web2PublishingAttachment } from "../deploy/linux/web2-operator-inputs.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
@@ -518,10 +523,11 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
   );
   const addr = server.address();
   assert(addr && typeof addr !== "string");
+  const [upstreamPort, httpPort] = await availablePorts(2, [addr.port]);
   const ingress: PublicIngress = {
     schema: "pirate.linux-public-ingress/1",
     origin: `https://community.test:${addr.port}`,
-    upstream: `https://127.0.0.1:${await availablePort()}`,
+    upstream: `https://127.0.0.1:${upstreamPort}`,
     upstreamServerName: "upstream.test",
     upstreamCaFile: trusted.certPath,
     upstreamCaSha256: hash(trusted.cert),
@@ -529,7 +535,7 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
     executableSha256: hash(await readFile(process.execPath)),
     configurationFile: join(root, "Caddyfile"),
     dataDirectory: dataDir,
-    httpPort: await availablePort(),
+    httpPort,
     httpsPort: addr.port,
     tls: { kind: "local-fixture-ca" },
   };
@@ -602,6 +608,111 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
       err instanceof Error &&
       !(err instanceof CommunityError) &&
       /self-signed|unable to verify|cert/i.test(err.message + " " + String((err as { code?: string }).code ?? "")),
+  );
+});
+
+test("distinct loopback port allocation, early-503 delayed TLS readiness, and non-secret startup refusal", async (t) => {
+  // 1. Distinct port allocation & held reservation prevent sibling collisions.
+  const batchA = await availablePorts(4);
+  assert.equal(new Set(batchA).size, 4);
+  const batchB = await availablePorts(3, batchA);
+  assert.equal(new Set([...batchA, ...batchB]).size, 7);
+
+  const held = await holdDistinctLoopbackPorts(2);
+  t.after(() => held.release());
+  assert.equal(new Set(held.ports).size, 2);
+  for (const port of held.ports) {
+    const probe = createNetServer();
+    await assert.rejects(
+      new Promise<void>((resolve, reject) => {
+        probe.once("error", reject);
+        probe.listen(port, "127.0.0.1", () => resolve());
+      }),
+      { code: "EADDRINUSE" },
+    );
+    if (probe.listening) await new Promise<void>((r) => probe.close(() => r()));
+  }
+  await held.release();
+
+  // 2. Delayed readiness: early HTTPS listener deterministically returns 503 on
+  //    the first request, then 200 on the next request without ECONNREFUSED.
+  const baseTmp = await realpath(process.env.TMPDIR ?? tmpdir());
+  const root = await mkdtemp(join(baseTmp, "web2-ready-check-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cert = await makeSelfSignedCert(root, "delayed", "upstream.test");
+
+  let requestCount = 0;
+  let early503Count = 0;
+  let always503 = false;
+  const earlyHttps = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) => {
+    requestCount++;
+    if (always503 || requestCount === 1) {
+      early503Count++;
+      res.writeHead(503, { "content-type": "application/json" }).end('{"error":"disposable_container_initializing"}');
+      return;
+    }
+    if (req.url === "/.well-known/pirate-client.json") {
+      res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve, reject) => {
+    earlyHttps.once("error", reject);
+    earlyHttps.listen(0, "127.0.0.1", () => resolve());
+  });
+  t.after(async () => {
+    earlyHttps.closeAllConnections();
+    await new Promise<void>((r) => earlyHttps.close(() => r()));
+  });
+  const httpsAddr = earlyHttps.address();
+  assert(httpsAddr && typeof httpsAddr !== "string");
+
+  const readyRes = await waitForUpstreamReady(
+    httpsAddr.port,
+    cert.cert,
+    "upstream.test",
+    "community.test",
+    5_000,
+  );
+  assert.equal(readyRes.status, 200);
+  assert.equal(early503Count, 1);
+  assert.equal(requestCount, 2);
+
+  // 3. Startup refusal: dead container stops waitForUpstreamReady on the first
+  //    liveness check and reports only allowlisted non-secret error IDs.
+  const secretToken = "secret-session-token-must-never-leak-9f8e7d";
+  const fakeLog = join(root, "container.log");
+  await writeFile(
+    fakeLog,
+    `Error: listen EADDRINUSE: address already in use 127.0.0.1:12345\n  code: 'EADDRINUSE',\nCOOKIE=${secretToken}\n`,
+    { mode: 0o600 },
+  );
+  assert.equal(extractNonSecretErrorId(await readFile(fakeLog, "utf8")), "EADDRINUSE");
+
+  always503 = true;
+  let aliveChecks = 0;
+  await assert.rejects(
+    waitForUpstreamReady(httpsAddr.port, cert.cert, "upstream.test", "community.test", 15_000, {
+      checkAlive: async () => {
+        aliveChecks++;
+        throw new Error("container_exited");
+      },
+      logFile: fakeLog,
+    }),
+    /container_exited/,
+  );
+  assert.equal(aliveChecks, 1);
+
+  await assert.rejects(
+    waitForUpstreamReady(httpsAddr.port, cert.cert, "upstream.test", "community.test", 200, {
+      logFile: fakeLog,
+    }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message.includes("unexpected_status:503") &&
+      err.message.includes("logErrorId=EADDRINUSE") &&
+      !err.message.includes(secretToken),
   );
 });
 
@@ -879,8 +990,7 @@ export async function createInstallationHarness(
   const upAddr = upstreamServer.address();
   assert(upAddr && typeof upAddr !== "string");
 
-  const httpsPort = await availablePort();
-  const httpPort = await availablePort();
+  const [httpsPort, httpPort] = await availablePorts(2, [upAddr.port]);
   const origin = `https://community.test:${httpsPort}`;
   // Align draft origin to our loopback HTTPS test port.
   const draft = structuredClone(auth.draft);
@@ -1731,11 +1841,12 @@ test(
     await mkdir(nonceDir, { recursive: true, mode: 0o700 });
     const openPairedWithResume = async (
       opened: Awaited<ReturnType<typeof h.openService>>,
-    ) =>
-      startPairedOperator({
+    ) => {
+      const [frontPort, innerPort] = await availablePorts(2);
+      return startPairedOperator({
         installationId: h.installationId,
-        frontPort: await availablePort(),
-        innerPort: await availablePort(),
+        frontPort,
+        innerPort,
         pairingSecret: randomBytes(32),
         setup: "linux-web2",
         pairingNonceDirectory: nonceDir,
@@ -1763,6 +1874,7 @@ test(
           };
         },
       });
+    };
 
     // (a) Insufficient start-only admission buffer during foreground resumeOriginal().
     const resumeShort = await h.openService();

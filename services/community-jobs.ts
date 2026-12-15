@@ -30,12 +30,23 @@ import {
 const EARLY_CATALOG_SECONDS = [5, 10];
 const CATALOG_POLL_SECONDS = 15;
 const RECEIPT_CHECK_SECONDS = 2;
+const PIN_STATUS_CHECK_SECONDS = 2;
 // During propagation, a different node may still report a free nonce.
 // Keep every entry point observation-only for one maintenance interval.
 const POSTING_PROPAGATION_MS = 60_000;
 // Leave room for queue delivery before maintenance recovers a dropped wake.
 const CATALOG_PENDING_RECOVERY_GRACE_MS = 45_000;
 const RECEIPT_RECOVERY_GRACE_MS = 5_000;
+const PIN_STATUS_RECOVERY_GRACE_MS = 5_000;
+
+type PinStep = "pin_audio" | "pin_lyrics" | "pin_manifest";
+interface PinStatusCheck {
+  step: PinStep;
+  binding: string;
+  revision: number;
+}
+const isPinStep = (step: string): step is PinStep =>
+  step === "pin_audio" || step === "pin_lyrics" || step === "pin_manifest";
 
 export interface PublicationWakeMessage {
   jobId: string;
@@ -258,6 +269,9 @@ export async function runCommunityJob(
   let submitted: string | null = null;
   let receiptBinding: string | undefined;
   let receiptOnly = false;
+  let pinBinding: string | undefined;
+  let pinStatusOnly = false;
+  let pinCheckRecorded: PinStatusCheck | null = null;
   function requireOriginal(operation: ExternalOperation) {
     insist(
       receiptBinding === undefined ||
@@ -266,8 +280,58 @@ export async function runCommunityJob(
       409,
     );
   }
+  function requireOriginalPin(
+    operation: ExternalOperation,
+    job?: PublicationJob,
+  ) {
+    if (!pinStatusOnly) return;
+    insist(
+      pinBinding !== undefined &&
+        job !== undefined &&
+        operation.step === job.phase &&
+        operationBinding(operation) === pinBinding,
+      "pin_operation_changed",
+      409,
+    );
+  }
+  function recordPinStatusCheck(
+    operation: ExternalOperation,
+    job: PublicationJob | undefined,
+  ) {
+    if (
+      pinStatusOnly ||
+      pinCheckRecorded !== null ||
+      !job ||
+      operation.step !== job.phase ||
+      !isPinStep(operation.step) ||
+      operation.prepared_json === null
+    ) {
+      return;
+    }
+    const binding = operationBinding(operation);
+    const progress = object(JSON.parse(job.progress_json));
+    if (
+      progress.pinCheck !== undefined &&
+      object(progress.pinCheck).binding === binding
+    ) {
+      return;
+    }
+    pinCheckRecorded = {
+      step: operation.step,
+      binding,
+      revision: job.revision + 1,
+    };
+    job.progress_json = canonical({
+      ...progress,
+      pinCheck: pinCheckRecorded,
+    });
+  }
   const trackedDriver: PublicationDriver = {
     ...baseDriver,
+    companions(step) {
+      if (pinStatusOnly) return [];
+      return baseDriver.companions?.(step) ?? [];
+    },
     request(job, step) {
       leasedJob = job;
       // Use the leased row, including when another delivery already resumed
@@ -289,16 +353,36 @@ export async function runCommunityJob(
           // cron deliveries may park more than once before propagation ends.
           receiptOnly = job.revision === check.revision || now < check.until;
         }
+      } else if (step === job.phase && isPinStep(step)) {
+        const { pinCheck } = object(JSON.parse(job.progress_json));
+        if (pinCheck !== undefined) {
+          const check = object(pinCheck);
+          insist(
+            typeof check.step === "string" &&
+              isPinStep(check.step) &&
+              typeof check.binding === "string" &&
+              Number.isSafeInteger(check.revision),
+            "invalid_pin_check",
+            409,
+          );
+          if (check.step === step && job.revision === check.revision) {
+            pinBinding = check.binding;
+            pinStatusOnly = true;
+          }
+        }
       }
       return baseDriver.request(job, step);
     },
     prepare(operation, job) {
       insist(receiptBinding === undefined, "receipt_operation_changed", 409);
+      insist(!pinStatusOnly, "pin_status_check_cannot_prepare", 409);
       return baseDriver.prepare(operation, job);
     },
     async execute(operation, job) {
       requireOriginal(operation);
+      requireOriginalPin(operation, job);
       insist(!receiptOnly, "receipt_check_cannot_send", 409);
+      insist(!pinStatusOnly, "pin_status_check_cannot_execute", 409);
       try {
         return await baseDriver.execute(operation, job);
       } catch (error) {
@@ -326,22 +410,63 @@ export async function runCommunityJob(
               },
             });
           }
+        } else {
+          recordPinStatusCheck(operation, job);
         }
         throw error;
       }
     },
     async reconcile(operation, job) {
       requireOriginal(operation);
-      const result = await baseDriver.reconcile(operation, job);
+      requireOriginalPin(operation, job);
+      let result: Awaited<ReturnType<PublicationDriver["reconcile"]>>;
+      try {
+        result = await baseDriver.reconcile(operation, job);
+      } catch (error) {
+        recordPinStatusCheck(operation, job);
+        throw error;
+      }
+      if (pinStatusOnly && result.kind === "absent") {
+        return { kind: "unknown" };
+      }
+      if (result.kind === "unknown") {
+        recordPinStatusCheck(operation, job);
+      }
       // Only normal recovery may act on a proof of absence. The fast check
       // can accept an independently validated receipt or leave it unknown.
       return receiptOnly && result.kind === "absent"
         ? { kind: "unknown" }
         : result;
     },
-    validate(operation, result, job) {
+    async validate(operation, result, job) {
       requireOriginal(operation);
-      return baseDriver.validate(operation, result, job);
+      requireOriginalPin(operation, job);
+      await baseDriver.validate(operation, result, job);
+      if (
+        pinStatusOnly &&
+        job &&
+        operation.step === "pin_audio" &&
+        job.phase === "pin_audio" &&
+        result.kind === "confirmed"
+      ) {
+        const companion = await ports.db
+          .withSession("first-primary")
+          .prepare(
+            "SELECT * FROM external_operations WHERE job_id=? AND step='pin_lyrics' AND status IN ('running','uncertain') AND prepared_json IS NOT NULL",
+          )
+          .bind(job.job_id)
+          .first<ExternalOperation>();
+        if (companion) {
+          job.progress_json = canonical({
+            ...object(JSON.parse(job.progress_json)),
+            pinCheck: {
+              step: "pin_lyrics",
+              binding: operationBinding(companion),
+              revision: job.revision + 1,
+            },
+          });
+        }
+      }
     },
   };
   const stepDb = wrapPublicationStepDb(ports.db, fencedRevision, () => {
@@ -373,6 +498,14 @@ export async function runCommunityJob(
     errorCode === "external_result_uncertain" &&
     activeJob.phase === "publication" &&
     submitted !== null;
+  const recordedPinCheck = pinCheckRecorded as PinStatusCheck | null;
+  const pinStatusCheck =
+    phase === "uncertain" &&
+    errorCode === "external_result_uncertain" &&
+    isPinStep(activeJob.phase) &&
+    recordedPinCheck !== null &&
+    recordedPinCheck.step === activeJob.phase &&
+    recordedPinCheck.revision === writtenRevision;
   // Each advance and each park adds one revision. Subtract completed steps
   // to bound quick checks across both catalog phases, including after restart.
   const priorParks =
@@ -380,7 +513,9 @@ export async function runCommunityJob(
     jobSteps(activeJob).findIndex((step) => step === activeJob.phase);
   const delaySeconds = receiptCheck
     ? RECEIPT_CHECK_SECONDS
-    : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks);
+    : pinStatusCheck
+      ? PIN_STATUS_CHECK_SECONDS
+      : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks);
   if (delaySeconds === null) return phase;
   const wake = { jobId: id, revision: writtenRevision };
   if (phase !== "uncertain") {
@@ -391,7 +526,9 @@ export async function runCommunityJob(
   const stepNow = ports.clock?.now() ?? Date.now();
   const grace = receiptCheck
     ? RECEIPT_RECOVERY_GRACE_MS
-    : CATALOG_PENDING_RECOVERY_GRACE_MS;
+    : pinStatusCheck
+      ? PIN_STATUS_RECOVERY_GRACE_MS
+      : CATALOG_PENDING_RECOVERY_GRACE_MS;
   // Never queue the extra observation unless the primary retained its
   // original-operation binding with the parked revision.
   const claimed = await ports.db
@@ -399,7 +536,10 @@ export async function runCommunityJob(
       `UPDATE publication_jobs SET due_at=?
        WHERE job_id=? AND phase='uncertain' AND error_code=? AND revision=? AND due_at<=?
          AND (? IS NULL OR (json_extract(progress_json,'$.receiptCheck.revision')=revision
-           AND json_extract(progress_json,'$.receiptCheck.binding')=?))`,
+           AND json_extract(progress_json,'$.receiptCheck.binding')=?))
+         AND (? IS NULL OR (json_extract(progress_json,'$.pinCheck.revision')=revision
+           AND json_extract(progress_json,'$.pinCheck.step')=?
+           AND json_extract(progress_json,'$.pinCheck.binding')=?))`,
     )
     .bind(
       stepNow + grace,
@@ -409,6 +549,9 @@ export async function runCommunityJob(
       stepNow,
       submitted,
       submitted,
+      pinStatusCheck ? recordedPinCheck.binding : null,
+      pinStatusCheck ? recordedPinCheck.step : null,
+      pinStatusCheck ? recordedPinCheck.binding : null,
     )
     .run();
   if (claimed.meta.changes !== 1) return phase;

@@ -1,0 +1,1557 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { once } from "node:events";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { createServer as createNetServer } from "node:net";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { createPublicClient, http, keccak256, toFunctionSelector, zeroAddress, type Address, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { acquireOperation } from "../deploy/linux/backend-state.ts";
+import {
+  canonicalDigest,
+  signRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import {
+  createInstalledArtifactVerificationScope,
+  verifyInstalledRelease,
+  verifyWeb2BootstrapRelease,
+  type FullRelease,
+  type InstalledArtifactVerificationScope,
+  type Web2BootstrapRelease,
+} from "../deploy/linux/installed-release.ts";
+import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
+import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { runWeb2Native, type Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
+import { createWeb2Installation } from "../deploy/linux/web2-local-installation.ts";
+import {
+  createWeb2RuntimeBinder,
+  web2TargetDigest,
+  type Web2RuntimeBindingPolicy,
+} from "../deploy/linux/web2-runtime-binding.ts";
+import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import {
+  enrollmentDocument,
+  enrollmentTypedData,
+  parseEnrollment,
+  planDocument,
+} from "../packages/community/hosted-enrollment.ts";
+import {
+  installationReadbackTypedData,
+  type Web2InstallationReadbackProof,
+} from "../packages/community/web2-installation-readback.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { directoryV3Runtime } from "../packages/community/generated/directory-v3.ts";
+import {
+  directoryV3Build,
+  parseWeb2ProfileDocument,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
+import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../packages/community-setup/linux-web2-profile.ts";
+import { availablePort } from "./fixtures/linux-web2-installation.ts";
+
+const execute = promisify(execFile);
+const sha = (bytes: Uint8Array | string) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+// Public local test keys only (never funded outside disposable local fixtures).
+const controllerAccount = privateKeyToAccount(
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+);
+const publisherAccount = privateKeyToAccount(
+  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+);
+const registrarAddress =
+  "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+const directoryAddress =
+  "0x1111111111111111111111111111111111111111" as Address;
+const postsAddress =
+  "0x2222222222222222222222222222222222222222" as Address;
+const postsRuntimeCode = "0x60016000526001601ff3" as Hex;
+const postsRuntimeCodeHash = keccak256(postsRuntimeCode);
+const directoryRuntimeCode = directoryV3Runtime;
+
+interface VerificationEvent {
+  phase: "start" | "end";
+  outcome?: "verified" | "refused";
+  elapsedMs?: number;
+  filesVerified?: number;
+  artifactDigest: string;
+}
+
+function captureVerificationEvents() {
+  const events: VerificationEvent[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg === "string" && arg.includes('"installed-artifact-verification"')) {
+        try {
+          const parsed = JSON.parse(arg) as Record<string, unknown>;
+          if (parsed.event === "installed-artifact-verification") {
+            events.push({
+              phase: parsed.phase as "start" | "end",
+              ...(parsed.outcome ? { outcome: parsed.outcome as "verified" | "refused" } : {}),
+              ...(typeof parsed.elapsedMs === "number" ? { elapsedMs: parsed.elapsedMs } : {}),
+              ...(typeof parsed.filesVerified === "number"
+                ? { filesVerified: parsed.filesVerified }
+                : {}),
+              artifactDigest: String(parsed.artifactDigest ?? ""),
+            });
+          }
+        } catch {
+          // Ignore non-JSON stderr output.
+        }
+      }
+    }
+    return originalError.apply(console, args);
+  };
+  return {
+    count(phase: "start" | "end" = "end") {
+      return events.filter((e) => e.phase === phase).length;
+    },
+    events() {
+      return [...events];
+    },
+    reset() {
+      events.length = 0;
+    },
+    restore() {
+      console.error = originalError;
+    },
+  };
+}
+
+async function setTreeModes(root: string, mode: number) {
+  await chmod(root, mode);
+  for (const row of await readdir(root, { withFileTypes: true })) {
+    if (row.isDirectory()) await setTreeModes(join(root, row.name), mode);
+  }
+}
+
+function runParentDir() {
+  const parent = process.env.PIRATE_TEST_RUN_PARENT;
+  assert(
+    typeof parent === "string" && parent.startsWith("/run/"),
+    "Root supplies owned private /run parent",
+  );
+  return parent;
+}
+
+async function createSelfSignedCert(dir: string, name: string) {
+  const keyPath = join(dir, `${name}.key`);
+  const certPath = join(dir, `${name}.pem`);
+  await execute(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:P-256",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:upstream.test,DNS:community.test",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10000, maxBuffer: 65536 },
+  );
+  return {
+    keyPath,
+    certPath,
+    key: await readFile(keyPath),
+    cert: await readFile(certPath),
+  };
+}
+
+async function startFixtureRpcServer() {
+  let blockQueries = 0;
+  let blockTimestamp = Math.floor(Date.now() / 1000) - 5;
+  const blockNumberHex = "0x100";
+  const blockHash = ("0x" + "ab".repeat(32)) as Hex;
+  const server = createHttpServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    req.on("end", () => {
+      const payload = JSON.parse(body) as
+        | { id: number; method: string; params?: unknown[] }
+        | Array<{ id: number; method: string; params?: unknown[] }>;
+      const handleOne = (rpc: { id: number; method: string; params?: unknown[] }) => {
+        if (rpc.method === "eth_chainId") {
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x18c7" };
+        }
+        if (rpc.method === "eth_getBlockByNumber") {
+          blockQueries++;
+          return {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              number: blockNumberHex,
+              hash: blockHash,
+              parentHash: "0x" + "cd".repeat(32),
+              timestamp: "0x" + blockTimestamp.toString(16),
+              nonce: "0x0000000000000000",
+              sha3Uncles: "0x" + "00".repeat(32),
+              logsBloom: "0x" + "00".repeat(256),
+              transactionsRoot: "0x" + "00".repeat(32),
+              stateRoot: "0x" + "00".repeat(32),
+              receiptsRoot: "0x" + "00".repeat(32),
+              miner: "0x0000000000000000000000000000000000000000",
+              difficulty: "0x0",
+              totalDifficulty: "0x0",
+              extraData: "0x",
+              size: "0x100",
+              gasLimit: "0x1c9c380",
+              gasUsed: "0x0",
+              transactions: [],
+              uncles: [],
+            },
+          };
+        }
+        if (rpc.method === "eth_getCode") {
+          const target = String(rpc.params?.[0] ?? "").toLowerCase();
+          if (target === postsAddress.toLowerCase()) {
+            return { jsonrpc: "2.0", id: rpc.id, result: postsRuntimeCode };
+          }
+          if (target === directoryAddress.toLowerCase()) {
+            return { jsonrpc: "2.0", id: rpc.id, result: directoryRuntimeCode };
+          }
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x" };
+        }
+        if (rpc.method === "eth_getLogs") {
+          return { jsonrpc: "2.0", id: rpc.id, result: [] };
+        }
+        if (rpc.method === "eth_call") {
+          const call = rpc.params?.[0] as { to?: string; data?: string } | undefined;
+          const data = String(call?.data ?? "");
+          if (data.startsWith("0xf55cafcb")) {
+            return {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: {
+                code: 3,
+                message: "execution reverted",
+                data: toFunctionSelector("UnknownCommunity()"),
+              },
+            };
+          }
+          if (!call?.to) {
+            return { jsonrpc: "2.0", id: rpc.id, result: "0x01" };
+          }
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x" + "00".repeat(32 * 10) };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          error: { code: -32601, message: `unsupported:${rpc.method}` },
+        };
+      };
+      const response = Array.isArray(payload)
+        ? payload.map(handleOne)
+        : handleOne(payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(response));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    blockQueries: () => blockQueries,
+    resetCount: () => {
+      blockQueries = 0;
+    },
+    setTimestamp: (ts: number) => {
+      blockTimestamp = ts;
+    },
+    close: () =>
+      new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function createWeb2ReleaseFixture(options?: {
+  extraFiles?: number;
+  workerdScript?: string;
+  stateBase?: string;
+  readbackKeyFile?: string;
+  tlsKeyFile?: string;
+  tlsCertFile?: string;
+  listenAddress?: string;
+  directoryRuntimeBinding?: string;
+}) {
+  const tempRoot = process.env.TMPDIR;
+  assert(tempRoot, "TMPDIR must be set");
+  const root = await mkdtemp(join(tempRoot, "pirate-verify-bounds-rel-"));
+  const files: Record<string, string> = {};
+  const sourceHashes: Record<string, string> = {};
+  const put = async (rel: string, body: string, mode = 0o444) => {
+    await mkdir(dirname(join(root, rel)), { recursive: true, mode: 0o700 });
+    await writeFile(join(root, rel), body, { flag: "wx", mode });
+    files[rel] = sha(body);
+  };
+  for (const rel of [
+    "application.mjs",
+    "queue.mjs",
+    "maintenance.mjs",
+    "database.worker.js",
+    "bucket.worker.js",
+    "object-entry.worker.js",
+    "shared.worker.js",
+    "zod.worker.js",
+    "assets.worker.mjs",
+    "asset-index.json",
+    "egress-policy.worker.mjs",
+    "deny.worker.mjs",
+    "full-gateway.worker.mjs",
+    "full-startup.worker.mjs",
+    "selected-handler-observer.worker.mjs",
+    "maintenance.bootstrap.mjs",
+    "cold-reconcile.worker.mjs",
+    "full-launch.mjs",
+    "workerd.capnp",
+    "migration-plan.json",
+    "wizard/index.html",
+  ]) {
+    await put(rel, `// INERT FIXTURE: ${rel}\n`);
+  }
+  await put(
+    "workerd",
+    options?.workerdScript ?? "#!/bin/sh\nexit 0\n",
+    0o555,
+  );
+  for (const rel of [
+    "backend.ts",
+    "deploy/linux/local-install-main.ts",
+    "deploy/linux/local-installation.ts",
+    "deploy/linux/web2-local-installation.ts",
+    "deploy/linux/web2-launch.ts",
+    "deploy/linux/web2-service.ts",
+    "deploy/linux/web2-runtime-binding.ts",
+    "packages/community/web2-native-business-binding.ts",
+    "services/community-application.ts",
+    "services/linux-community.ts",
+  ]) {
+    const body = `// INERT AUTHORED FIXTURE: ${rel}\n`;
+    await put("source/" + rel, body, rel === "backend.ts" ? 0o400 : 0o444);
+    sourceHashes[rel] = sha(body);
+  }
+  const sourcePackage = '{"type":"module"}\n';
+  await put("source/package.json", sourcePackage);
+  sourceHashes["package.json"] = sha(sourcePackage);
+  await put("toolchain/node", "INERT NODE FIXTURE\n", 0o555);
+  await put(
+    "toolchain/node_modules/tsx/package.json",
+    '{"name":"tsx","version":"4.20.6"}\n',
+  );
+  await put(
+    "toolchain/node_modules/tsx/dist/loader.mjs",
+    "// INERT LOADER FIXTURE\n",
+  );
+  const extraFiles = options?.extraFiles ?? 120;
+  for (let i = 0; i < extraFiles; i++) {
+    await put(
+      `toolchain/node_modules/inert-fixture/file-${String(i).padStart(4, "0")}.js`,
+      `export const index = ${i};\n` + "x".repeat(512) + "\n",
+    );
+  }
+
+  const stateBase = options?.stateBase ?? "/var/lib/fixture-web2";
+  const scope = "a".repeat(64);
+  const bootstrap: Web2BootstrapRelease = {
+    schema: "pirate.linux-web2-bootstrap-release/1",
+    sourceHead: "1".repeat(40),
+    sourceTree: "2".repeat(40),
+    root,
+    sourceRoot: join(root, "source"),
+    execution: {
+      node: "toolchain/node",
+      nodeSha256: files["toolchain/node"]!,
+      nodeVersion: "v24.18.1",
+      loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+      tsxVersion: "4.20.6",
+      backend: "source/backend.ts",
+    },
+    files,
+    sourceHashes,
+    artifactDigest: "0x" + canonicalDigest(files),
+    sourceDigest: "0x" + canonicalDigest(sourceHashes),
+    imageId: "sha256:" + "3".repeat(64),
+  };
+  const baseGraph = {
+    installationId: "fixture-web2-installation",
+    durableScope: scope,
+    releaseRoot: root,
+    schemaPath: join(root, "workerd.capnp"),
+    stateRoots: Object.fromEntries(
+      ["database", "objects", "jobs", "scheduler", "configuration", "readiness"].map(
+        (k) => [k, join(stateBase, k)],
+      ),
+    ),
+    socket: "/run/fixture-web2/control.sock",
+    applicationBindings: [],
+    actors: [],
+    requiredRoles: [
+      "application",
+      "database",
+      "objects",
+      "jobs",
+      "scheduler",
+      "assets",
+    ],
+    queueConfiguration: { scope },
+    maintenanceConfiguration: { scope },
+    allowedOrigins: [],
+    secretBindings: [],
+    listenAddress: options?.listenAddress ?? "127.0.0.1:19999",
+    tls: {
+      keyFile: options?.tlsKeyFile ?? "/run/fixture-web2/tls.key",
+      certificateFile: options?.tlsCertFile ?? "/run/fixture-web2/tls.crt",
+    },
+    migrationPlanFile: join(root, "migration-plan.json"),
+    probePlanFile: "/run/fixture-web2/probe.json",
+    readbackKeyFile: options?.readbackKeyFile ?? "/run/fixture-web2/readback.key",
+  };
+  const fullRelease: FullRelease = {
+    ...bootstrap,
+    schema: "pirate.complete-linux-web2-release/1",
+    requiredRoles: baseGraph.requiredRoles,
+    graph: {
+      ...baseGraph,
+      directoryRuntimeBinding:
+        options?.directoryRuntimeBinding ?? '{"fixture":"not authority"}',
+    },
+  };
+  const keys = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: "public-test-issuer",
+    spki: keys.publicKey
+      .export({ format: "der", type: "spki" })
+      .toString("base64"),
+  };
+  const pkcs8 = keys.privateKey.export({ format: "der", type: "pkcs8" });
+  const sign = <T>(body: T): SignedRecord<T> => signRecord(body, trust, pkcs8);
+  const bootstrapRecord = sign(bootstrap);
+  const fullRecord = sign(fullRelease);
+  await setTreeModes(root, 0o555);
+
+  return {
+    root,
+    bootstrap,
+    fullRelease,
+    baseGraph,
+    trust,
+    sign,
+    bootstrapRecord,
+    fullRecord,
+    async tamperFile(rel = "wizard/index.html", content = "TAMPERED\n") {
+      const target = join(root, rel);
+      await chmod(target, 0o600);
+      await writeFile(target, content);
+      await chmod(target, 0o444);
+    },
+    async close() {
+      pkcs8.fill(0);
+      await setTreeModes(root, 0o700);
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function createAuthorizedWeb2Draft(origin: string, rpcUrl: string) {
+  const communityKey = ("0x" + "44".repeat(32)) as Hex;
+  const communityId = directoryInstanceId(6343, communityKey);
+  const installationId = ("0x" + "55".repeat(32)) as Hex;
+  const profile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: 6343,
+    directory: directoryAddress,
+    directoryCodeHash: directoryV3Build.runtimeCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "a".repeat(40),
+    deploymentBlock: 1n,
+    communityId,
+    communityKey,
+    installationId,
+  });
+  const configuration: Web2CommunityConfig = {
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: directoryAddress,
+    communityId,
+    communityKey,
+    installationId,
+    configurationRevision: 1,
+    postsContract: postsAddress,
+    controller: controllerAccount.address.toLowerCase() as Address,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    operatorPayments: "0x3333333333333333333333333333333333333333" as Address,
+    learningRecords: zeroAddress,
+    app: {
+      label: "Fixture Community",
+      origin,
+    },
+    feed: {
+      endpoint: `${origin}/api/feed`,
+      signingKeyId: "fixture-key-1",
+    },
+    policies: {
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      moderationSigner: "0x5555555555555555555555555555555555555555" as Address,
+    },
+    publisherRevocations: [],
+  };
+  const configurationUri = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+  const parsedProfile = parseWeb2ProfileDocument(profile);
+  const plan = prepareWeb2Registration(
+    parsedProfile,
+    configuration,
+    configurationUri,
+    registrarAddress,
+    1n,
+  );
+  const enrollmentId = hashText(`fixture-enrollment:${origin}`);
+  const enrollment = parseEnrollment({
+    schema: "pirate.hosted-enrollment/1",
+    id: enrollmentId,
+    inviteId: null,
+    allowanceId: null,
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    policyHash: hashText("fixture-policy"),
+    noticeSha256: hashText("fixture-notice"),
+    plan: planDocument(plan),
+  });
+  const controllerSignature = await controllerAccount.signTypedData(
+    enrollmentTypedData(enrollment),
+  );
+  const draft: LinuxWeb2Draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: "Fixture Community",
+    origin,
+    configuration,
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId,
+      communityId,
+      installationId,
+      profile,
+      configurationUri,
+      operations: [],
+    },
+    authorization: {
+      enrollment: enrollmentDocument(enrollment),
+      controllerSignature,
+    },
+    deployment: {
+      schema: "pirate.community-deployment/2",
+      origin,
+      name: "Fixture Community",
+      planId: enrollmentId.slice(2),
+      postingPeriod: "86400",
+      rpcUrl,
+      ipfsGateways: ["http://127.0.0.1:9"],
+      managedOrigin: "https://managed.pirate.test",
+      directoryProfile: profile,
+      posts: {
+        address: postsAddress,
+        deploymentBlock: "1",
+        runtimeCodeHash: postsRuntimeCodeHash,
+      },
+      freshness: { maxSafeBlockAgeSeconds: "600" },
+    },
+  });
+  return { draft, profile, configuration, enrollmentId, communityId };
+}
+
+test(
+  "installed-release scoped verification bounds duplicate scans, rejects forged scopes and detects fresh tamper",
+  { timeout: 60000 },
+  async (t) => {
+    const f = await createWeb2ReleaseFixture({ extraFiles: 120 });
+    t.after(f.close);
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    const scope = createInstalledArtifactVerificationScope();
+
+    // 1. Bootstrap + repeated bootstrap + matching full release share 1 scan inside one scope.
+    await verifyWeb2BootstrapRelease(f.bootstrapRecord, f.trust, scope);
+    assert.equal(capture.count(), 1, "first bootstrap verify must perform 1 genuine scan");
+    await verifyWeb2BootstrapRelease(f.bootstrapRecord, f.trust, scope);
+    assert.equal(capture.count(), 1, "repeat bootstrap verify in same scope must reuse proof");
+    await verifyInstalledRelease(f.fullRecord, f.trust, scope);
+    assert.equal(
+      capture.count(),
+      1,
+      "full release with identical immutable files in same scope must reuse proof",
+    );
+
+    // 2. Signature and graph checks still run on every call even with a warm scope.
+    const badSig: SignedRecord<FullRelease> = {
+      ...structuredClone(f.fullRecord),
+      signature: Buffer.alloc(64, 7).toString("base64url"),
+    };
+    await assert.rejects(
+      verifyInstalledRelease(badSig, f.trust, scope),
+      /record_signature_invalid/,
+    );
+    const badGraph = f.sign({
+      ...structuredClone(f.fullRelease),
+      requiredRoles: ["application"],
+    });
+    await assert.rejects(verifyInstalledRelease(badGraph, f.trust, scope));
+
+    // 2b. Different trust identity in the same scope triggers a fresh scan.
+    const altKeys = generateKeyPairSync("ed25519");
+    const altTrust: TrustAnchor = {
+      keyId: "public-test-issuer-alt",
+      spki: altKeys.publicKey
+        .export({ format: "der", type: "spki" })
+        .toString("base64"),
+    };
+    const altPkcs8 = altKeys.privateKey.export({ format: "der", type: "pkcs8" });
+    try {
+      const altRecord = signRecord(f.fullRelease, altTrust, altPkcs8);
+      await verifyInstalledRelease(altRecord, altTrust, scope);
+      assert.equal(
+        capture.count(),
+        2,
+        "different trust identity in same scope must trigger a fresh scan",
+      );
+    } finally {
+      altPkcs8.fill(0);
+    }
+
+    // 3. Forged caller-supplied scope object is refused.
+    await assert.rejects(
+      verifyInstalledRelease(
+        f.fullRecord,
+        f.trust,
+        {} as InstalledArtifactVerificationScope,
+      ),
+      /invalid_installed_artifact_verification_scope/,
+    );
+    await assert.rejects(
+      verifyWeb2BootstrapRelease(
+        f.bootstrapRecord,
+        f.trust,
+        Object.create(null) as InstalledArtifactVerificationScope,
+      ),
+      /invalid_installed_artifact_verification_scope/,
+    );
+
+    // 4. Different immutable bytes in the same scope trigger a fresh scan (and refuse on mismatch).
+    const changedManifest = f.sign({
+      ...structuredClone(f.fullRelease),
+      files: {
+        ...f.fullRelease.files,
+        "wizard/index.html": "0".repeat(64),
+      },
+    });
+    await assert.rejects(
+      verifyInstalledRelease(changedManifest, f.trust, scope),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      3,
+      "different immutable bytes must trigger a fresh scan even within the same scope",
+    );
+
+    // 5. After tampering on disk, a new scope (new operation) and unscoped call both detect tamper.
+    await f.tamperFile("wizard/index.html", "TAMPERED_AFTER_SCOPE\n");
+    const freshScope = createInstalledArtifactVerificationScope();
+    await assert.rejects(
+      verifyInstalledRelease(f.fullRecord, f.trust, freshScope),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 4, "fresh scope must scan disk again");
+    // Failed scan must never be cached inside freshScope.
+    await assert.rejects(
+      verifyInstalledRelease(f.fullRecord, f.trust, freshScope),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 5, "failed scan must never be cached in scope");
+    await assert.rejects(
+      verifyInstalledRelease(f.fullRecord, f.trust),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 6, "unscoped verify must always scan disk");
+  },
+);
+
+test(
+  "runWeb2Native performs 1 inventory scan per native launch, keeps mutable checks and rescans on restart/tamper",
+  { timeout: 60000 },
+  async (t) => {
+    const rpc = await startFixtureRpcServer();
+    t.after(rpc.close);
+
+    const tempRoot = process.env.TMPDIR;
+    assert(tempRoot, "TMPDIR must be set");
+    const sandbox = await mkdtemp(join(tempRoot, "pirate-launch-bounds-"));
+    const stateBase = join(sandbox, "state");
+    const maintenanceDir = join(sandbox, "maintenance");
+    const admissionDir = join(sandbox, "admission");
+    const privateRunDir = await mkdtemp(join(runParentDir(), "pw2-launch-bounds-"));
+    await chmod(privateRunDir, 0o700);
+    t.after(async () => {
+      await rm(privateRunDir, { recursive: true, force: true });
+      await rm(sandbox, { recursive: true, force: true });
+    });
+    for (const dir of [
+      stateBase,
+      maintenanceDir,
+      admissionDir,
+      join(stateBase, "database"),
+      join(stateBase, "objects"),
+      join(stateBase, "jobs"),
+      join(stateBase, "scheduler"),
+      join(stateBase, "configuration"),
+      join(stateBase, "readiness"),
+    ]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    }
+
+    const workerdScript = `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join, basename } from "node:path";
+
+const capnpPath = process.argv[process.argv.length - 1];
+const mode = basename(capnpPath, ".capnp");
+const socketPath = join(dirname(capnpPath), mode + ".sock");
+const capnpText = readFileSync(capnpPath, "utf8");
+const match = capnpText.match(/name="BOOT_ID",text="([a-f0-9]{64})"/);
+const bootId = match ? match[1] : "";
+const server = createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ initialized: true, bootId, releaseSha256: "0".repeat(64) }));
+});
+server.listen(socketPath);
+const shutdown = () => {
+  server.close(() => process.exit(0));
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+`;
+
+    const origin = "https://community.test:18443";
+    const { draft } = await createAuthorizedWeb2Draft(origin, rpc.url);
+    const f = await createWeb2ReleaseFixture({
+      extraFiles: 120,
+      workerdScript,
+      stateBase,
+      directoryRuntimeBinding: JSON.stringify(draft.deployment),
+    });
+    t.after(f.close);
+
+    const admissionFile = join(admissionDir, "web2-host-admission.json");
+    const targetDigest = canonicalDigest({ fixtureTarget: true });
+    const hostFingerprint = canonicalDigest({ fixtureHost: true });
+    const planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
+    const nowMs = Date.now();
+    const admissionRecord = f.sign({
+      schema: "pirate.linux-web2-host-admission/1",
+      installationId: f.fullRelease.graph.installationId,
+      directoryInstallationId: draft.enrollment.installationId,
+      communityId: draft.enrollment.communityId,
+      generation: 1,
+      issuedAt: nowMs - 1000,
+      expiresAt: nowMs + 600_000,
+      hostFingerprint,
+      releaseArtifactDigest: f.fullRelease.artifactDigest,
+      targetDigest,
+      draftDigest: canonicalDigest(draft),
+      revokedPlanIds: [],
+    });
+    await writeFile(admissionFile, JSON.stringify(admissionRecord) + "\n", {
+      mode: 0o600,
+    });
+
+    const installPlan: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId,
+      installationId: f.fullRelease.graph.installationId,
+      durableScope: f.fullRelease.graph.durableScope,
+      generation: 1,
+      draft,
+      releaseArtifactDigest: f.fullRelease.artifactDigest,
+      releaseSourceDigest: f.fullRelease.sourceDigest,
+      targetDigest,
+      hostFingerprint,
+      enrollment: {
+        schema: "pirate.linux-web2-installation-authorization/1",
+        enrollmentId: draft.enrollment.enrollmentId,
+        controller: draft.configuration.controller,
+        enrollmentSha256: canonicalDigest(draft.authorization!.enrollment),
+        expiresAt: String(parseEnrollment(draft.authorization!.enrollment).expiresAt),
+        safeBlock: "256",
+        safeBlockHash: ("0x" + "ab".repeat(32)) as Hex,
+        observedAt: String(Math.floor(nowMs / 1000)),
+        configurationRevision: draft.configuration.configurationRevision,
+        configurationSha256: canonicalDigest(draft.configuration),
+      },
+      registrationAuthority: {
+        registrar: registrarAddress,
+        registrarRevision: "1",
+        maxSafeBlockAgeSeconds: "600",
+      },
+    };
+    await writeFile(
+      join(stateBase, "configuration", "web2-original.json"),
+      JSON.stringify(f.sign(installPlan)) + "\n",
+      { mode: 0o600 },
+    );
+
+    const launchConfig: Web2LaunchConfiguration = {
+      schema: "pirate.linux-web2-launch/1",
+      release: f.fullRecord,
+      applicationRelease: f.sign(web2ApplicationReleaseBody(f.fullRelease)),
+      trust: f.trust,
+      currentAdmissionFile: admissionFile,
+      minimumGeneration: 1,
+      privateRuntimeDirectory: privateRunDir,
+      maintenanceDirectory: maintenanceDir,
+    };
+    const launchConfigPath = join(stateBase, "configuration", "web2-launch.json");
+    await writeFile(launchConfigPath, JSON.stringify(launchConfig) + "\n", {
+      mode: 0o600,
+    });
+
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    const runOneLaunch = async () => {
+      const started = performance.now();
+      const promise = runWeb2Native(launchConfigPath);
+      // Wait until serve-readback.json is written in the latest boot dir, then signal clean stop.
+      const deadline = Date.now() + 20_000;
+      let stopped = false;
+      while (!stopped && Date.now() < deadline) {
+        const dirs = await readdir(privateRunDir);
+        for (const d of dirs) {
+          const files = await readdir(join(privateRunDir, d)).catch((): string[] => []);
+          if (files.includes("serve-readback.json")) {
+            process.emit("SIGTERM");
+            stopped = true;
+            break;
+          }
+        }
+        if (!stopped) await new Promise((r) => setTimeout(r, 25));
+      }
+      assert(stopped, "serve-readback.json was not written before timeout");
+      await promise;
+      return performance.now() - started;
+    };
+
+    // First launch
+    rpc.resetCount();
+    const firstMs = await runOneLaunch();
+    const firstScans = capture.count();
+    const firstRpcBlocks = rpc.blockQueries();
+    console.error(
+      JSON.stringify({
+        metric: "web2-launch-first",
+        scans: firstScans,
+        rpcBlockQueries: firstRpcBlocks,
+        elapsedMs: Math.round(firstMs),
+      }),
+    );
+    assert.ok(
+      firstRpcBlocks >= 7,
+      `mutable enrollment/chain checks must still run across all stages (saw ${firstRpcBlocks})`,
+    );
+    assert.equal(
+      firstScans,
+      1,
+      `expected exactly 1 inventory scan per native launch, got ${firstScans}`,
+    );
+
+    // Second launch (fresh operation / restart) must perform a fresh scan.
+    capture.reset();
+    // Remove previous boot dirs so we detect the new serve-readback.json cleanly.
+    for (const d of await readdir(privateRunDir)) {
+      await rm(join(privateRunDir, d), { recursive: true, force: true });
+    }
+    const secondMs = await runOneLaunch();
+    const secondScans = capture.count();
+    console.error(
+      JSON.stringify({
+        metric: "web2-launch-second",
+        scans: secondScans,
+        elapsedMs: Math.round(secondMs),
+      }),
+    );
+    assert.equal(
+      secondScans,
+      1,
+      `second independent launch must perform 1 fresh scan, got ${secondScans}`,
+    );
+
+    // Tamper on disk must be detected by the next launch.
+    capture.reset();
+    await f.tamperFile("wizard/index.html", "TAMPERED_LAUNCH\n");
+    await assert.rejects(
+      runWeb2Native(launchConfigPath),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 1, "tampered launch must perform 1 fresh scan and refuse");
+  },
+);
+
+test(
+  "web2-runtime-binding and web2-local-installation bound scans to 1 per bounded operation and rescan on next op or tamper",
+  { timeout: 60000 },
+  async (t) => {
+    const rpc = await startFixtureRpcServer();
+    t.after(rpc.close);
+
+    const tempRoot = process.env.TMPDIR;
+    assert(tempRoot, "TMPDIR must be set");
+    const sandbox = await mkdtemp(join(tempRoot, "pirate-install-bounds-"));
+    const stateBase = join(sandbox, "state");
+    const bindingDir = join(stateBase, "configuration");
+    const wizardDir = join(sandbox, "wizard");
+    const controlDir = join(sandbox, "control");
+    const admissionDir = join(sandbox, "admission");
+    const maintenanceDir = join(sandbox, "maintenance");
+    const ingressDataDir = join(sandbox, "ingress-data");
+    const ingressConfigDir = join(sandbox, "ingress-config");
+    const privateRunDir = await mkdtemp(join(runParentDir(), "pw2-inst-bounds-"));
+    await chmod(privateRunDir, 0o700);
+    t.after(async () => {
+      await rm(privateRunDir, { recursive: true, force: true });
+      await rm(sandbox, { recursive: true, force: true });
+    });
+    for (const dir of [
+      stateBase,
+      bindingDir,
+      wizardDir,
+      controlDir,
+      admissionDir,
+      maintenanceDir,
+      ingressDataDir,
+      join(ingressDataDir, "pki", "authorities", "local"),
+      ingressConfigDir,
+      join(stateBase, "database"),
+      join(stateBase, "objects"),
+      join(stateBase, "jobs"),
+      join(stateBase, "scheduler"),
+      join(stateBase, "readiness"),
+    ]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    }
+
+    const upstreamPort = await availablePort();
+    const publicHttpsPort = await availablePort();
+    const publicHttpPort = await availablePort();
+    const origin = `https://127.0.0.1:${publicHttpsPort}`;
+
+    const cert = await createSelfSignedCert(sandbox, "tls");
+    await writeFile(
+      join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
+      cert.cert,
+      { mode: 0o600 },
+    );
+
+    const { draft, configuration } = await createAuthorizedWeb2Draft(origin, rpc.url);
+
+    // Upstream HTTPS server: fails first 5 probes with 503 on fresh apply (6 probes total),
+    // then responds 200 with a real EIP-712 signed installation readback proof.
+    let pendingBootProbesRemaining = 5;
+    let upstreamRequests = 0;
+    let activePlanMeta: {
+      planId: string;
+      generation: number;
+      durableScope: string;
+      releaseArtifactDigest: Hex;
+      releaseSourceDigest: Hex;
+      targetDigest: string;
+      hostFingerprint: string;
+    } | null = null;
+
+    const handleReadbackRequest = async (
+      req: import("node:http").IncomingMessage,
+      res: import("node:http").ServerResponse,
+      isDirectUpstream: boolean,
+    ) => {
+      if (isDirectUpstream) upstreamRequests++;
+      const parsed = new URL(req.url ?? "/", "https://127.0.0.1");
+      if (isDirectUpstream && pendingBootProbesRemaining > 0) {
+        pendingBootProbesRemaining--;
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "boot_pending" }));
+        return;
+      }
+      assert(activePlanMeta, "activePlanMeta must be set before readback");
+      const nonce = parsed.searchParams.get("nonce") as Hex;
+      const message: Omit<Web2InstallationReadbackProof, "schema" | "signature"> = {
+        enrollmentId: draft.enrollment.enrollmentId,
+        communityId: configuration.communityId,
+        installationId: configuration.installationId,
+        nonce,
+        generation: activePlanMeta.generation,
+        planId: activePlanMeta.planId,
+        durableScope: activePlanMeta.durableScope,
+        releaseArtifactDigest: activePlanMeta.releaseArtifactDigest,
+        releaseSourceDigest: activePlanMeta.releaseSourceDigest,
+        targetDigest: activePlanMeta.targetDigest,
+        hostFingerprint: activePlanMeta.hostFingerprint,
+        originHash: hashText(configuration.app.origin),
+        configurationDigest: hashText(canonical(configuration)),
+        publisher: configuration.publisher,
+      };
+      const signature = await publisherAccount.signTypedData(
+        installationReadbackTypedData(configuration, message),
+      );
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          schema: "pirate.web2-installation-readback-response/1",
+          configuration,
+          proof: {
+            schema: "pirate.web2-installation-readback/1",
+            ...message,
+            signature,
+          },
+        }),
+      );
+    };
+
+    const upstreamServer = createHttpsServer(
+      { key: cert.key, cert: cert.cert },
+      (req, res) => void handleReadbackRequest(req, res, true),
+    );
+    upstreamServer.listen(upstreamPort, "127.0.0.1");
+    await once(upstreamServer, "listening");
+    t.after(
+      () => new Promise<void>((resolve) => upstreamServer.close(() => resolve())),
+    );
+
+    // Local HTTPS ingress server (for throughIngress=true observation) spawned by fake Caddy.
+    const fakeCaddyPath = join(sandbox, "fake-caddy.mjs");
+    await writeFile(
+      fakeCaddyPath,
+      `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request } from "node:https";
+
+const key = readFileSync(${JSON.stringify(cert.keyPath)});
+const cert = readFileSync(${JSON.stringify(cert.certPath)});
+const server = createServer({ key, cert }, (req, res) => {
+  const upstreamReq = request(
+    {
+      hostname: "127.0.0.1",
+      port: ${upstreamPort},
+      path: req.url,
+      method: req.method,
+      ca: cert,
+      servername: "upstream.test",
+    },
+    (upstreamRes) => {
+      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      upstreamRes.pipe(res);
+    },
+  );
+  upstreamReq.on("error", () => {
+    res.writeHead(502);
+    res.end();
+  });
+  req.pipe(upstreamReq);
+});
+server.listen(${publicHttpsPort}, "127.0.0.1");
+const stop = () => server.close(() => process.exit(0));
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`,
+      { mode: 0o700 },
+    );
+    const fakeCaddyResolved = await realpath(fakeCaddyPath);
+    const fakeCaddySha256 = sha(await readFile(fakeCaddyResolved));
+
+    const f = await createWeb2ReleaseFixture({
+      extraFiles: 120,
+      stateBase,
+      listenAddress: `127.0.0.1:${upstreamPort}`,
+      tlsKeyFile: cert.keyPath,
+      tlsCertFile: cert.certPath,
+    });
+    t.after(f.close);
+
+    // Fake Docker binary + socket for createLocalController.
+    const daemonId = "fixture-verify-bounds-daemon";
+    const dockerSocketPath = join(privateRunDir, "docker.sock");
+    const dockerSocketServer = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      dockerSocketServer.once("error", reject);
+      dockerSocketServer.listen(dockerSocketPath, () => resolve());
+    });
+    t.after(
+      () =>
+        new Promise<void>((resolve) =>
+          dockerSocketServer.close(() => resolve()),
+        ),
+    );
+
+    const installationId = f.baseGraph.installationId;
+    const containerKey = "community";
+    const containerName = "pirate-fixture-community";
+    const nativeLaunchFile = join(bindingDir, "web2-launch.json");
+    const containerArgv = [
+      join(f.root, f.bootstrap.execution.node),
+      join(f.root, "full-launch.mjs"),
+      nativeLaunchFile,
+    ];
+    const containerMounts = [
+      { source: f.root, target: f.root, readOnly: true },
+      { source: stateBase, target: stateBase, readOnly: false },
+      { source: privateRunDir, target: privateRunDir, readOnly: false },
+    ];
+    const configObj = {
+      Labels: {
+        "io.pirate.installation": installationId,
+        "io.pirate.resource": containerKey,
+      },
+      Image: f.bootstrap.imageId,
+      Entrypoint: [containerArgv[0]],
+      Cmd: containerArgv.slice(1),
+    };
+    const containerSpec: InstalledContainer = {
+      key: containerKey,
+      name: containerName,
+      imageId: f.bootstrap.imageId,
+      argv: containerArgv,
+      configurationDigest: canonicalDigest(configObj),
+      ingress: true,
+      user: "1000:1000",
+      roles: f.baseGraph.requiredRoles,
+      network: "a".repeat(64),
+      ports: [{ ip: "127.0.0.1", host: upstreamPort, container: upstreamPort }],
+      mounts: containerMounts,
+    };
+
+    const dockerStatePath = join(sandbox, "docker-state.json");
+    const containerId = sha(`container:${installationId}:${containerKey}`);
+    await writeFile(
+      dockerStatePath,
+      JSON.stringify({
+        created: false,
+        containerId,
+        running: false,
+        pid: 0,
+        startedAt: "",
+        exitCode: 0,
+        startCount: 0,
+      }) + "\n",
+      { mode: 0o600 },
+    );
+
+    const fakeDockerPath = join(sandbox, "fake-docker.mjs");
+    await writeFile(
+      fakeDockerPath,
+      `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { hostname } from "node:os";
+
+const STATE = ${JSON.stringify(dockerStatePath)};
+const SPEC = ${JSON.stringify({
+        name: containerSpec.name,
+        imageId: containerSpec.imageId,
+        network: containerSpec.network,
+        mounts: containerSpec.mounts,
+        configObj,
+        daemonId,
+      })};
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
+const cmd = args.slice(i);
+const load = () => JSON.parse(readFileSync(STATE, "utf8"));
+const save = (s) => writeFileSync(STATE, JSON.stringify(s) + "\\n");
+const isAlive = (pid) => {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+if (cmd[0] === "info") {
+  process.stdout.write(JSON.stringify({
+    ID: SPEC.daemonId,
+    Name: hostname(),
+    OSType: "linux",
+    Architecture: "x86_64",
+    ServerVersion: "27.0.0-fixture",
+    KernelVersion: "6.8.0-fixture",
+    Driver: "overlay2",
+    CgroupVersion: "2",
+  }));
+} else if (cmd[0] === "network" && cmd[1] === "inspect") {
+  process.stdout.write(JSON.stringify([{ Id: SPEC.network, Driver: "bridge", Scope: "local" }]));
+} else if (cmd[0] === "container" && cmd[1] === "ls") {
+  const s = load();
+  if (s.created) process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "create") {
+  const s = load();
+  s.created = true;
+  s.running = false;
+  s.pid = 0;
+  save(s);
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "inspect") {
+  const s = load();
+  const alive = s.running && isAlive(s.pid);
+  if (s.running && !alive) { s.running = false; s.pid = 0; save(s); }
+  const row = {
+    Id: s.containerId,
+    Name: "/" + SPEC.name,
+    Mounts: SPEC.mounts.map((m) => ({ Source: m.source, Destination: m.target, RW: !m.readOnly })),
+    Image: SPEC.imageId,
+    Config: SPEC.configObj,
+    HostConfig: {
+      Privileged: false,
+      ReadonlyRootfs: true,
+      PidMode: "",
+      RestartPolicy: { Name: "no" },
+      CapDrop: ["ALL"],
+    },
+    State: {
+      Status: alive ? "running" : s.startCount > 0 ? "exited" : "created",
+      Running: alive,
+      Paused: false,
+      Restarting: false,
+      Dead: false,
+      Pid: alive ? s.pid : 0,
+      ExitCode: s.exitCode,
+      StartedAt: s.startedAt,
+    },
+  };
+  process.stdout.write(JSON.stringify(cmd.includes("--format") ? row : [row]) + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "start") {
+  const s = load();
+  if (!s.running) {
+    s.startCount++;
+    s.running = true;
+    s.pid = ${process.pid};
+    s.startedAt = new Date(Date.now() + s.startCount * 1000).toISOString();
+    save(s);
+  }
+  process.stdout.write(s.containerId + "\\n");
+} else {
+  process.exit(1);
+}
+`,
+      { mode: 0o700 },
+    );
+    const fakeDockerResolved = await realpath(fakeDockerPath);
+    const fakeDockerSha256 = sha(await readFile(fakeDockerResolved));
+    const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+    const hostFingerprint = canonicalDigest({
+      machineId,
+      daemonId,
+      installationId,
+      stateRoot: stateBase,
+    });
+
+    const ingress: PublicIngress = {
+      schema: "pirate.linux-public-ingress/1",
+      origin,
+      upstream: `https://127.0.0.1:${upstreamPort}`,
+      upstreamServerName: "upstream.test",
+      upstreamCaFile: cert.certPath,
+      upstreamCaSha256: sha(cert.cert),
+      executable: fakeCaddyResolved,
+      executableSha256: fakeCaddySha256,
+      configurationFile: join(ingressConfigDir, "Caddyfile"),
+      dataDirectory: ingressDataDir,
+      tls: { kind: "local-fixture-ca" },
+      httpPort: publicHttpPort,
+      httpsPort: publicHttpsPort,
+    };
+
+    const dockerConfigDir = join(sandbox, "docker-config");
+    const resourceDir = join(sandbox, "resources");
+    const outputDir = join(sandbox, "output");
+    const homeDir = join(sandbox, "home");
+    for (const dir of [dockerConfigDir, resourceDir, outputDir, homeDir]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    }
+    const target = {
+      installationId,
+      daemonId,
+      docker: fakeDockerResolved,
+      dockerSha256: fakeDockerSha256,
+      socket: dockerSocketPath,
+      dockerConfig: dockerConfigDir,
+      stateRoot: stateBase,
+      maintenanceDirectory: maintenanceDir,
+      resourceDirectory: resourceDir,
+      outputDirectory: outputDir,
+      cwd: sandbox,
+      environment: { PATH: "/usr/bin:/bin", HOME: process.env.HOME ?? homeDir, TZ: "UTC" },
+      hostWriters: [],
+      allowedReadOnlyRoots: [f.root],
+      allowedWritableRoots: [stateBase, privateRunDir],
+      containers: [containerSpec],
+    };
+
+    const lease = await acquireOperation(
+      controlDir,
+      "web2-verify-bounds",
+      installationId,
+      { purpose: "verify-bounds-regression" },
+      await readlink("/proc/self/ns/pid"),
+    );
+
+    const nowMs = Date.now();
+    const policy: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: f.bootstrap.artifactDigest,
+      bootstrapSourceDigest: f.bootstrap.sourceDigest,
+      installationId,
+      generation: 1,
+      issuedAt: nowMs - 10_000,
+      expiresAt: nowMs + 600_000,
+      origin,
+      hostFingerprint,
+      graph: f.baseGraph,
+      target,
+      ingress,
+      currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+      bindingDirectory: bindingDir,
+      nativeRuntimeDirectory: privateRunDir,
+    };
+
+    const { communityId: _c, communityKey: _k, installationId: _i, ...directoryDeployment } =
+      draft.deployment.directoryProfile;
+    const client = createPublicClient({
+      transport: http(rpc.url, { retryCount: 0 }),
+    });
+    const chain = {
+      client,
+      send: fetch,
+      now: () => BigInt(Math.floor(Date.now() / 1000)),
+      maxSafeBlockAgeSeconds: 600n,
+      deployment: directoryDeployment,
+      registrar: registrarAddress,
+      registrarRevision: 1n,
+    };
+
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    const binder = await createWeb2RuntimeBinder(
+      {
+        bootstrap: f.bootstrapRecord,
+        trust: f.trust,
+        policy: f.sign(policy),
+        lease,
+        chain,
+        now: () => Date.now(),
+        signRelease: async (body) => f.sign(body),
+        signApplicationRelease: async (body) => f.sign(body),
+        signAdmission: async (body) => f.sign(body),
+        signProfile: async (body) => f.sign(body),
+      },
+      wizardDir,
+    );
+    assert.equal(capture.count(), 1, "binder creation performs 1 initial scan");
+
+    // 1. Fresh binder.bind(draft) must perform 1 scan (baseline: 6).
+    capture.reset();
+    const bindStart = performance.now();
+    const hostInputs = await binder.bind(draft);
+    const bindMs = performance.now() - bindStart;
+    const bindScans = capture.count();
+    console.error(
+      JSON.stringify({ metric: "binder-bind", scans: bindScans, elapsedMs: Math.round(bindMs) }),
+    );
+    assert.equal(bindScans, 1, `expected 1 scan in binder.bind(), got ${bindScans}`);
+
+    // 2. binder.retained() must perform 1 scan (baseline: 2).
+    capture.reset();
+    const retainedStart = performance.now();
+    const retainedInputs = await binder.retained();
+    const retainedMs = performance.now() - retainedStart;
+    const retainedScans = capture.count();
+    assert(retainedInputs);
+    console.error(
+      JSON.stringify({
+        metric: "binder-retained",
+        scans: retainedScans,
+        elapsedMs: Math.round(retainedMs),
+      }),
+    );
+    assert.equal(retainedScans, 1, `expected 1 scan in binder.retained(), got ${retainedScans}`);
+
+    // Create installation service (1 initial verification at service creation).
+    capture.reset();
+    const service = await createWeb2Installation(hostInputs);
+    t.after(() => service.shutdownService());
+    assert.equal(capture.count(), 1, "createWeb2Installation performs 1 initial scan");
+
+    const targetDigestValue = web2TargetDigest(
+      target,
+      ingress,
+      privateRunDir,
+    );
+
+    // 3. service.prepare(draft) must perform 1 scan (baseline: 2).
+    capture.reset();
+    const prepStart = performance.now();
+    const summary = await service.prepare(draft);
+    const prepMs = performance.now() - prepStart;
+    const prepScans = capture.count();
+    console.error(
+      JSON.stringify({ metric: "install-prepare", scans: prepScans, elapsedMs: Math.round(prepMs) }),
+    );
+    assert.equal(prepScans, 1, `expected 1 scan in service.prepare(), got ${prepScans}`);
+
+    activePlanMeta = {
+      planId: summary.planId,
+      generation: summary.binding.generation,
+      durableScope: summary.binding.durableScope,
+      releaseArtifactDigest: summary.binding.releaseArtifactDigest,
+      releaseSourceDigest: summary.binding.releaseSourceDigest,
+      targetDigest: targetDigestValue,
+      hostFingerprint,
+    };
+
+    const selection = { planId: summary.planId, planDigest: summary.planDigest };
+
+    // 4. Fresh 1-container apply with 6 probes must perform 1 scan (baseline: 20).
+    capture.reset();
+    rpc.resetCount();
+    upstreamRequests = 0;
+    pendingBootProbesRemaining = 5;
+    const freshApplyStart = performance.now();
+    const freshObs = await service.apply(selection);
+    const freshApplyMs = performance.now() - freshApplyStart;
+    const freshApplyScans = capture.count();
+    const freshApplyRpc = rpc.blockQueries();
+    assert.equal(freshObs.state, "running");
+    assert.ok(upstreamRequests >= 6, `expected >= 6 upstream probes, saw ${upstreamRequests}`);
+    assert.ok(freshApplyRpc >= 10, `mutable auth must still run per probe (saw ${freshApplyRpc})`);
+    console.error(
+      JSON.stringify({
+        metric: "install-apply-fresh-6-probes",
+        scans: freshApplyScans,
+        upstreamProbes: upstreamRequests,
+        rpcBlockQueries: freshApplyRpc,
+        elapsedMs: Math.round(freshApplyMs),
+      }),
+    );
+    assert.equal(
+      freshApplyScans,
+      1,
+      `expected 1 scan in fresh apply with 6 probes, got ${freshApplyScans}`,
+    );
+
+    // 5. Retained apply with 1 probe must perform 1 scan (baseline: 11).
+    capture.reset();
+    rpc.resetCount();
+    upstreamRequests = 0;
+    pendingBootProbesRemaining = 0;
+    const retainedApplyStart = performance.now();
+    const retainedObs = await service.apply(selection);
+    const retainedApplyMs = performance.now() - retainedApplyStart;
+    const retainedApplyScans = capture.count();
+    assert.equal(retainedObs.state, "running");
+    console.error(
+      JSON.stringify({
+        metric: "install-apply-retained-1-probe",
+        scans: retainedApplyScans,
+        upstreamProbes: upstreamRequests,
+        rpcBlockQueries: rpc.blockQueries(),
+        elapsedMs: Math.round(retainedApplyMs),
+      }),
+    );
+    assert.equal(
+      retainedApplyScans,
+      1,
+      `expected 1 scan in retained apply with 1 probe, got ${retainedApplyScans}`,
+    );
+
+    // 6. service.status(selection) must perform 1 scan (baseline: 2).
+    capture.reset();
+    const statusObs = await service.status(selection);
+    const statusScans = capture.count();
+    assert.equal(statusObs.state, "running");
+    console.error(JSON.stringify({ metric: "install-status", scans: statusScans }));
+    assert.equal(statusScans, 1, `expected 1 scan in service.status(), got ${statusScans}`);
+
+    // 7. service.resumeOriginal() must perform 1 scan (baseline: 11).
+    capture.reset();
+    const resumeStart = performance.now();
+    const resumeObs = await service.resumeOriginal();
+    const resumeMs = performance.now() - resumeStart;
+    const resumeScans = capture.count();
+    assert.equal(resumeObs?.state, "running");
+    console.error(
+      JSON.stringify({
+        metric: "install-resume-original",
+        scans: resumeScans,
+        elapsedMs: Math.round(resumeMs),
+      }),
+    );
+    assert.equal(resumeScans, 1, `expected 1 scan in service.resumeOriginal(), got ${resumeScans}`);
+
+    // 8. Tamper on disk after operations must be detected immediately by fresh scans.
+    await f.tamperFile("wizard/index.html", "TAMPERED_INSTALL\n");
+    capture.reset();
+    await assert.rejects(
+      binder.retained(),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 1, "tampered binder.retained() must perform 1 fresh scan");
+
+    capture.reset();
+    const tamperedStatus = await service.status(selection);
+    assert.equal(tamperedStatus.state, "unavailable");
+    assert.equal(capture.count(), 1, "tampered service.status() must perform 1 fresh scan");
+
+    capture.reset();
+    await assert.rejects(
+      service.apply(selection),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(capture.count(), 1, "tampered service.apply() must perform 1 fresh scan");
+  },
+);

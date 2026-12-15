@@ -1,0 +1,742 @@
+import {
+  decodeFunctionResult,
+  encodeFunctionData,
+  parseAbi,
+  zeroAddress,
+  type Address,
+  type Hex,
+} from "viem";
+import {
+  canonicalizeProviderIpns,
+  encodeIpnsContenthash,
+  normalizeEthName,
+  parseCanonicalIpns,
+  parseCanonicalRootCid,
+  validateFilebaseToken,
+  validateKeyLabel,
+  validateRpcUrl,
+  verifyCarSha256,
+} from "./ens-contenthash.ts";
+
+export interface PublishEnsListenerInput {
+  token: string;
+  car: Uint8Array;
+  carSha256: string;
+  rootCid: string;
+  keyLabel: string;
+  expectedIpns?: string;
+  allowCreate: boolean;
+  fetcher?: typeof fetch;
+}
+
+export interface PublishEnsListenerResult {
+  ipns: string;
+  rootCid: string;
+}
+
+export interface CheckEnsContentInput {
+  ens: string;
+  ipns: string;
+  rpcUrl: string;
+  fetcher?: typeof fetch;
+}
+
+export type EnsContentStatus = "found" | "missing" | "elsewhere";
+
+const FILEBASE_RPC_ORIGIN = "https://rpc.filebase.io";
+const FILEBASE_TIMEOUT_MS = 60_000;
+const ENS_RPC_TIMEOUT_MS = 30_000;
+const MAX_SMALL_JSON_BYTES = 65_536;
+const MAX_LIST_JSON_BYTES = 1024 * 1024;
+const ENS_MAINNET_REGISTRY: Address = "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e";
+const OFFCHAIN_LOOKUP_SELECTOR = "0x556f1830";
+const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]+$/;
+const HEX_HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
+
+const REGISTRY_ABI = parseAbi([
+  "function resolver(bytes32 node) view returns (address)",
+]);
+const RESOLVER_ABI = parseAbi([
+  "function contenthash(bytes32 node) view returns (bytes)",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+  errorCode: string,
+): Promise<string> {
+  let bytes: Uint8Array;
+  try {
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) break;
+          total += part.value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(errorCode);
+          }
+          chunks.push(part.value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const buffer = new Uint8Array(await response.arrayBuffer());
+      if (buffer.byteLength > maxBytes) {
+        throw new Error(errorCode);
+      }
+      bytes = buffer;
+    }
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error(errorCode);
+  }
+}
+
+interface FilebaseRpcResponse {
+  status: number;
+  ok: boolean;
+  text: string;
+}
+
+async function filebaseRpc(
+  token: string,
+  path: string,
+  fetcher: typeof fetch,
+  options?: { body?: BodyInit; maxBytes?: number },
+): Promise<FilebaseRpcResponse> {
+  const request = new Request(`${FILEBASE_RPC_ORIGIN}/api/v0/${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: options?.body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(FILEBASE_TIMEOUT_MS),
+  });
+  let response: Response;
+  try {
+    response = await fetcher(request);
+  } catch {
+    throw new Error("ens_filebase_unavailable");
+  }
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw new Error("ens_filebase_redirect_blocked");
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new Error("ens_filebase_auth_failed");
+  }
+  const text = await readBoundedText(
+    response,
+    options?.maxBytes ?? MAX_SMALL_JSON_BYTES,
+    "ens_filebase_unavailable",
+  );
+  return { status: response.status, ok: response.ok, text };
+}
+
+function isFatalAuthOrRedirect(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message === "ens_filebase_auth_failed" ||
+      error.message === "ens_filebase_redirect_blocked")
+  );
+}
+
+function parseJsonObject(text: string, errorCode: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(errorCode);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(errorCode);
+  }
+  return parsed;
+}
+
+async function listKeys(
+  token: string,
+  fetcher: typeof fetch,
+): Promise<Array<{ name: string; id: string }>> {
+  const res = await filebaseRpc(token, "key/list", fetcher, {
+    maxBytes: MAX_LIST_JSON_BYTES,
+  });
+  if (!res.ok) {
+    throw new Error("ens_filebase_unavailable");
+  }
+  const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+  if (parsed.Keys === null) {
+    return [];
+  }
+  if (!Array.isArray(parsed.Keys)) {
+    throw new Error("ens_filebase_invalid_response");
+  }
+  const keys: Array<{ name: string; id: string }> = [];
+  for (const entry of parsed.Keys) {
+    if (!isRecord(entry) || typeof entry.Name !== "string" || typeof entry.Id !== "string") {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    keys.push({ name: entry.Name, id: entry.Id });
+  }
+  return keys;
+}
+
+function findKeyByLabel(
+  keys: Array<{ name: string; id: string }>,
+  keyLabel: string,
+): string | undefined {
+  const matches = keys.filter((entry) => entry.name === keyLabel);
+  if (matches.length > 1) {
+    throw new Error("ens_key_ambiguous");
+  }
+  if (matches.length === 0) {
+    return undefined;
+  }
+  return canonicalizeProviderIpns(matches[0]!.id);
+}
+
+async function resolveKeyCustody(
+  token: string,
+  keyLabel: string,
+  expectedIpns: string | undefined,
+  allowCreate: boolean,
+  fetcher: typeof fetch,
+): Promise<string> {
+  const existingKeys = await listKeys(token, fetcher);
+  const existingIpns = findKeyByLabel(existingKeys, keyLabel);
+
+  if (expectedIpns !== undefined) {
+    if (existingIpns === undefined) {
+      throw new Error("ens_key_missing");
+    }
+    if (existingIpns !== expectedIpns) {
+      throw new Error("ens_key_mismatch");
+    }
+    return existingIpns;
+  }
+
+  if (existingIpns !== undefined) {
+    throw new Error("ens_key_label_occupied");
+  }
+
+  if (!allowCreate) {
+    throw new Error("ens_key_create_not_allowed");
+  }
+
+  const genPath = `key/gen?arg=${encodeURIComponent(keyLabel)}`;
+  try {
+    const res = await filebaseRpc(token, genPath, fetcher);
+    if (!res.ok) {
+      throw new Error("ens_filebase_unavailable");
+    }
+    const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+    if (parsed.Name !== keyLabel || typeof parsed.Id !== "string") {
+      throw new Error("ens_key_create_mismatch");
+    }
+    return canonicalizeProviderIpns(parsed.Id);
+  } catch (error) {
+    if (isFatalAuthOrRedirect(error)) {
+      throw error;
+    }
+    if (
+      error instanceof Error &&
+      (error.message === "ens_key_create_mismatch" ||
+        error.message === "ens_ipns_invalid")
+    ) {
+      throw error;
+    }
+    // Recover lost key/gen reply via read before failing; never retry key/gen blindly.
+    const refreshedKeys = await listKeys(token, fetcher);
+    const recoveredIpns = findKeyByLabel(refreshedKeys, keyLabel);
+    if (recoveredIpns !== undefined) {
+      return recoveredIpns;
+    }
+    throw new Error("ens_key_create_failed");
+  }
+}
+
+function isExplicitNotPinnedResponse(res: FilebaseRpcResponse): boolean {
+  if (res.status !== 404 && res.status !== 500) {
+    return false;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
+  } catch {
+    return false;
+  }
+  if (parsed.Type !== undefined && parsed.Type !== "error") {
+    return false;
+  }
+  return (
+    typeof parsed.Message === "string" &&
+    parsed.Message.toLowerCase().includes("not pinned")
+  );
+}
+
+async function isRootPinned(
+  token: string,
+  rootCid: string,
+  fetcher: typeof fetch,
+): Promise<boolean> {
+  const res = await filebaseRpc(
+    token,
+    `pin/ls?arg=${encodeURIComponent(rootCid)}`,
+    fetcher,
+  );
+  if (res.ok) {
+    const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+    if (!isRecord(parsed.Keys) || !Object.prototype.hasOwnProperty.call(parsed.Keys, rootCid)) {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    const entry = parsed.Keys[rootCid];
+    if (!isRecord(entry) || typeof entry.Type !== "string" || entry.Type.length === 0) {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    if (entry.Type === "recursive") {
+      return true;
+    }
+    if (
+      entry.Type === "direct" ||
+      entry.Type === "indirect" ||
+      entry.Type.startsWith("indirect through ")
+    ) {
+      return false;
+    }
+    throw new Error("ens_filebase_invalid_response");
+  }
+  if (isExplicitNotPinnedResponse(res)) {
+    return false;
+  }
+  throw new Error("ens_filebase_unavailable");
+}
+
+function parseDagImportRoots(raw: string): string[] {
+  const lines = raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    throw new Error("ens_filebase_invalid_response");
+  }
+  const roots: string[] = [];
+  for (const line of lines) {
+    const entry = parseJsonObject(line, "ens_filebase_invalid_response");
+    if (
+      entry.Type === "error" ||
+      (typeof entry.Message === "string" && entry.Message.length > 0) ||
+      (typeof entry.Error === "string" && entry.Error.length > 0)
+    ) {
+      throw new Error("ens_dag_import_failed");
+    }
+    if (!("Root" in entry) || entry.Root === undefined) {
+      continue;
+    }
+    if (!isRecord(entry.Root)) {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    const pinError = entry.Root.PinErrorMsg;
+    if (typeof pinError === "string" && pinError.length > 0) {
+      throw new Error("ens_pin_not_retained");
+    }
+    const cidField = entry.Root.Cid;
+    if (!isRecord(cidField) || typeof cidField["/"] !== "string") {
+      throw new Error("ens_filebase_invalid_response");
+    }
+    roots.push(cidField["/"]);
+  }
+  return roots;
+}
+
+async function ensureCarPinned(
+  token: string,
+  car: Uint8Array,
+  rootCid: string,
+  fetcher: typeof fetch,
+): Promise<void> {
+  if (await isRootPinned(token, rootCid, fetcher)) {
+    return;
+  }
+
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([Uint8Array.from(car)], { type: "application/vnd.ipld.car" }),
+    "listener.car",
+  );
+
+  let importVerified = false;
+  try {
+    const res = await filebaseRpc(token, "dag/import?pin-roots=true", fetcher, {
+      body: form,
+    });
+    if (!res.ok) {
+      throw new Error("ens_filebase_unavailable");
+    }
+    const roots = parseDagImportRoots(res.text);
+    if (roots.length !== 1 || roots[0] !== rootCid) {
+      throw new Error("ens_dag_import_root_mismatch");
+    }
+    importVerified = true;
+  } catch (error) {
+    if (isFatalAuthOrRedirect(error)) {
+      throw error;
+    }
+    if (
+      error instanceof Error &&
+      (error.message === "ens_dag_import_root_mismatch" ||
+        error.message === "ens_pin_not_retained" ||
+        error.message === "ens_dag_import_failed")
+    ) {
+      throw error;
+    }
+    // Recover lost dag/import reply via pin/ls read; never retry irreversible upload.
+    if (await isRootPinned(token, rootCid, fetcher)) {
+      return;
+    }
+    throw new Error("ens_dag_import_failed");
+  }
+
+  if (importVerified) {
+    if (!(await isRootPinned(token, rootCid, fetcher))) {
+      throw new Error("ens_pin_not_retained");
+    }
+  }
+}
+
+async function resolveIpnsPath(
+  token: string,
+  ipns: string,
+  fetcher: typeof fetch,
+): Promise<string> {
+  const res = await filebaseRpc(
+    token,
+    `name/resolve?arg=${encodeURIComponent(`/ipns/${ipns}`)}&nocache=true`,
+    fetcher,
+  );
+  if (!res.ok) {
+    throw new Error("ens_filebase_unavailable");
+  }
+  const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+  if (typeof parsed.Path !== "string" || parsed.Path.length === 0) {
+    throw new Error("ens_filebase_invalid_response");
+  }
+  return parsed.Path;
+}
+
+async function verifyKeyIdentityByLabel(
+  token: string,
+  keyLabel: string,
+  expectedIpns: string,
+  fetcher: typeof fetch,
+): Promise<void> {
+  const keys = await listKeys(token, fetcher);
+  const currentIpns = findKeyByLabel(keys, keyLabel);
+  if (currentIpns === undefined) {
+    throw new Error("ens_key_missing");
+  }
+  if (currentIpns !== expectedIpns) {
+    throw new Error("ens_key_mismatch");
+  }
+}
+
+async function publishAndVerifyIpns(
+  token: string,
+  keyLabel: string,
+  ipns: string,
+  rootCid: string,
+  fetcher: typeof fetch,
+): Promise<void> {
+  await verifyKeyIdentityByLabel(token, keyLabel, ipns, fetcher);
+
+  const expectedPath = `/ipfs/${rootCid}`;
+  const publishPath =
+    `name/publish?arg=${encodeURIComponent(expectedPath)}` +
+    `&key=${encodeURIComponent(keyLabel)}`;
+
+  try {
+    const res = await filebaseRpc(token, publishPath, fetcher);
+    if (!res.ok) {
+      throw new Error("ens_filebase_unavailable");
+    }
+    const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
+    if (typeof parsed.Name !== "string" || parsed.Value !== expectedPath) {
+      throw new Error("ens_ipns_publish_mismatch");
+    }
+    let publishedIpns: string;
+    try {
+      publishedIpns = canonicalizeProviderIpns(parsed.Name);
+    } catch {
+      throw new Error("ens_ipns_publish_mismatch");
+    }
+    if (publishedIpns !== ipns) {
+      throw new Error("ens_ipns_publish_mismatch");
+    }
+  } catch (error) {
+    if (isFatalAuthOrRedirect(error)) {
+      throw error;
+    }
+    if (error instanceof Error && error.message === "ens_ipns_publish_mismatch") {
+      throw error;
+    }
+    // Recover lost name/publish reply via uncached name/resolve read.
+    const resolved = await resolveIpnsPath(token, ipns, fetcher);
+    if (resolved === expectedPath) {
+      return;
+    }
+    throw new Error("ens_ipns_publish_failed");
+  }
+
+  const resolved = await resolveIpnsPath(token, ipns, fetcher);
+  if (resolved !== expectedPath) {
+    throw new Error("ens_ipns_resolve_mismatch");
+  }
+}
+
+export async function publishEnsListener(
+  input: PublishEnsListenerInput,
+): Promise<PublishEnsListenerResult> {
+  const token = validateFilebaseToken(input.token);
+  if (!(input.car instanceof Uint8Array)) {
+    throw new Error("ens_car_empty");
+  }
+  // Snapshot CAR bytes before hashing so concurrent caller mutation cannot alter uploaded bytes.
+  const carSnapshot = Uint8Array.from(input.car);
+  verifyCarSha256(carSnapshot, input.carSha256);
+  const rootCid = parseCanonicalRootCid(input.rootCid);
+  const keyLabel = validateKeyLabel(input.keyLabel);
+  const expectedIpns =
+    input.expectedIpns === undefined
+      ? undefined
+      : parseCanonicalIpns(input.expectedIpns).ipns;
+  if (typeof input.allowCreate !== "boolean") {
+    throw new Error("ens_allow_create_invalid");
+  }
+  const fetcher = input.fetcher ?? fetch;
+
+  const ipns = await resolveKeyCustody(
+    token,
+    keyLabel,
+    expectedIpns,
+    input.allowCreate,
+    fetcher,
+  );
+  await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
+  await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher);
+
+  return { ipns, rootCid };
+}
+
+interface JsonRpcResult {
+  result?: unknown;
+  error?: Record<string, unknown>;
+}
+
+async function ethJsonRpc(
+  rpcUrl: string,
+  id: number,
+  method: string,
+  params: unknown[],
+  fetcher: typeof fetch,
+): Promise<JsonRpcResult> {
+  const request = new Request(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(ENS_RPC_TIMEOUT_MS),
+  });
+  let response: Response;
+  try {
+    response = await fetcher(request);
+  } catch {
+    throw new Error("ens_rpc_unavailable");
+  }
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    throw new Error("ens_rpc_redirect_blocked");
+  }
+  if (!response.ok) {
+    throw new Error("ens_rpc_unavailable");
+  }
+  const text = await readBoundedText(
+    response,
+    MAX_LIST_JSON_BYTES,
+    "ens_rpc_unavailable",
+  );
+  const parsed = parseJsonObject(text, "ens_rpc_invalid_response");
+  if (parsed.jsonrpc !== "2.0" || parsed.id !== id) {
+    throw new Error("ens_rpc_invalid_response");
+  }
+  if (isRecord(parsed.error)) {
+    return { error: parsed.error };
+  }
+  if (!("result" in parsed)) {
+    throw new Error("ens_rpc_invalid_response");
+  }
+  return { result: parsed.result };
+}
+
+function extractRevertData(error: Record<string, unknown>): string | undefined {
+  if (typeof error.data === "string") {
+    return error.data;
+  }
+  if (isRecord(error.data) && typeof error.data.data === "string") {
+    return error.data.data;
+  }
+  return undefined;
+}
+
+function isOffchainLookupError(error: Record<string, unknown>): boolean {
+  const data = extractRevertData(error);
+  return (
+    typeof data === "string" &&
+    data.toLowerCase().startsWith(OFFCHAIN_LOOKUP_SELECTOR)
+  );
+}
+
+export async function checkEnsContent(
+  input: CheckEnsContentInput,
+): Promise<EnsContentStatus> {
+  const { node } = normalizeEthName(input.ens);
+  const expectedContenthash = encodeIpnsContenthash(input.ipns);
+  const rpcUrl = validateRpcUrl(input.rpcUrl);
+  const fetcher = input.fetcher ?? fetch;
+
+  const chainRes = await ethJsonRpc(rpcUrl, 1, "eth_chainId", [], fetcher);
+  if (chainRes.error || typeof chainRes.result !== "string" || !HEX_QUANTITY_RE.test(chainRes.result)) {
+    throw new Error("ens_rpc_unavailable");
+  }
+  if (BigInt(chainRes.result) !== 1n) {
+    throw new Error("ens_rpc_wrong_chain");
+  }
+
+  const blockRes = await ethJsonRpc(
+    rpcUrl,
+    2,
+    "eth_getBlockByNumber",
+    ["safe", false],
+    fetcher,
+  );
+  if (blockRes.error || !isRecord(blockRes.result)) {
+    throw new Error("ens_rpc_safe_block_unavailable");
+  }
+  const safeBlockNumber = blockRes.result.number;
+  const safeBlockHash = blockRes.result.hash;
+  if (
+    typeof safeBlockNumber !== "string" ||
+    !HEX_QUANTITY_RE.test(safeBlockNumber) ||
+    BigInt(safeBlockNumber) === 0n ||
+    typeof safeBlockHash !== "string" ||
+    !HEX_HASH32_RE.test(safeBlockHash)
+  ) {
+    throw new Error("ens_rpc_safe_block_unavailable");
+  }
+
+  const pinnedBlock = {
+    blockHash: safeBlockHash,
+    requireCanonical: true,
+  };
+
+  const resolverData = encodeFunctionData({
+    abi: REGISTRY_ABI,
+    functionName: "resolver",
+    args: [node],
+  });
+  const resolverRes = await ethJsonRpc(
+    rpcUrl,
+    3,
+    "eth_call",
+    [{ to: ENS_MAINNET_REGISTRY, data: resolverData }, pinnedBlock],
+    fetcher,
+  );
+  if (resolverRes.error) {
+    if (isOffchainLookupError(resolverRes.error)) {
+      throw new Error("ens_ccip_not_supported");
+    }
+    throw new Error("ens_rpc_call_failed");
+  }
+  if (
+    typeof resolverRes.result !== "string" ||
+    !resolverRes.result.startsWith("0x") ||
+    resolverRes.result === "0x"
+  ) {
+    throw new Error("ens_resolver_invalid_response");
+  }
+  let resolverAddress: Address;
+  try {
+    resolverAddress = decodeFunctionResult({
+      abi: REGISTRY_ABI,
+      functionName: "resolver",
+      data: resolverRes.result as Hex,
+    });
+  } catch {
+    throw new Error("ens_resolver_invalid_response");
+  }
+  if (resolverAddress.toLowerCase() === zeroAddress) {
+    return "missing";
+  }
+
+  const contenthashData = encodeFunctionData({
+    abi: RESOLVER_ABI,
+    functionName: "contenthash",
+    args: [node],
+  });
+  const contenthashRes = await ethJsonRpc(
+    rpcUrl,
+    4,
+    "eth_call",
+    [{ to: resolverAddress, data: contenthashData }, pinnedBlock],
+    fetcher,
+  );
+  if (contenthashRes.error) {
+    if (isOffchainLookupError(contenthashRes.error)) {
+      throw new Error("ens_ccip_not_supported");
+    }
+    throw new Error("ens_rpc_call_failed");
+  }
+  if (
+    typeof contenthashRes.result !== "string" ||
+    !contenthashRes.result.startsWith("0x") ||
+    contenthashRes.result === "0x"
+  ) {
+    throw new Error("ens_resolver_invalid_response");
+  }
+  let contenthashBytes: Hex;
+  try {
+    contenthashBytes = decodeFunctionResult({
+      abi: RESOLVER_ABI,
+      functionName: "contenthash",
+      data: contenthashRes.result as Hex,
+    });
+  } catch {
+    throw new Error("ens_resolver_invalid_response");
+  }
+
+  if (contenthashBytes === "0x") {
+    return "missing";
+  }
+  if (contenthashBytes.toLowerCase() === expectedContenthash) {
+    return "found";
+  }
+  return "elsewhere";
+}

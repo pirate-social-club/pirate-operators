@@ -3,7 +3,7 @@ import {readFile,lstat,readdir,realpath} from "node:fs/promises";
 import {createReadStream} from "node:fs";
 import {join,dirname} from "node:path";
 import {createHash} from "node:crypto";
-import {canonicalDigest,readPrivateJSON,verifyRecord,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
+import {canonicalDigest,canonicalPublicKeyIdentity,readPrivateJSON,verifyRecord,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
 import {immutableRecord} from "./installed-records.ts";
 import {type OperationLease} from "./backend-state.ts";
 import {type NativeGraph,renderFullNativeConfig} from "./full-native-config.ts";
@@ -118,17 +118,53 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
      filesVerified,outcome:completed?"verified":"refused"}));
   }
 }
-export async function verifyWeb2BootstrapRelease(record:SignedRecord<Web2BootstrapRelease>,trust:TrustAnchor) {
+declare const installedArtifactVerificationScopeBrand:unique symbol;
+export interface InstalledArtifactVerificationScope {
+  readonly [installedArtifactVerificationScopeBrand]:true;
+}
+const verifiedArtifactScopes=new WeakMap<InstalledArtifactVerificationScope,Set<string>>();
+/** Create an unforgeable verification scope bounded to one operation. Never share across operations or restarts. */
+export function createInstalledArtifactVerificationScope():InstalledArtifactVerificationScope {
+  const scope=Object.freeze({}) as InstalledArtifactVerificationScope;
+  verifiedArtifactScopes.set(scope,new Set());
+  return scope;
+}
+const artifactIdentity=(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor)=>canonicalDigest({
+  web2:release.schema!=="pirate.complete-linux-release/1",
+  trustKeyId:trust.keyId,
+  trustPublicKey:canonicalPublicKeyIdentity(trust),
+  root:release.root,
+  sourceRoot:release.sourceRoot,
+  sourceHead:release.sourceHead,
+  sourceTree:release.sourceTree,
+  execution:release.execution,
+  files:release.files,
+  sourceHashes:release.sourceHashes,
+  artifactDigest:release.artifactDigest,
+  sourceDigest:release.sourceDigest,
+  imageId:release.imageId,
+});
+async function verifyInstalledArtifactsInScope(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
+  if(scope===undefined){await verifyInstalledArtifacts(release);return;}
+  const verified=verifiedArtifactScopes.get(scope);
+  assert(verified,"invalid_installed_artifact_verification_scope");
+  installedExecutionPaths(release);
+  const identity=artifactIdentity(release,trust);
+  if(verified.has(identity))return;
+  await verifyInstalledArtifacts(release);
+  verified.add(identity);
+}
+export async function verifyWeb2BootstrapRelease(record:SignedRecord<Web2BootstrapRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
   const release=verifyRecord(record,trust);
   assert(release.schema==="pirate.linux-web2-bootstrap-release/1","explicit_web2_bootstrap_required");
   assert.deepEqual(Object.keys(release).sort(),["artifactDigest","execution","files","imageId","root","schema",
     "sourceDigest","sourceHashes","sourceHead","sourceRoot","sourceTree"].sort(),"bootstrap_must_not_prebind_community");
-  await verifyInstalledArtifacts(release);return release;
+  await verifyInstalledArtifactsInScope(release,trust,scope);return release;
 }
-export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,trust:TrustAnchor) {
+export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
   const release=verifyRecord(record,trust);
   assert(release.schema==="pirate.complete-linux-release/1" || release.schema==="pirate.complete-linux-web2-release/1");
-  await verifyInstalledArtifacts(release);
+  await verifyInstalledArtifactsInScope(release,trust,scope);
   assert.deepEqual(release.graph.requiredRoles,release.requiredRoles);
   const hasCommunitySpeech=release.graph.applicationBindings.some(b=>b.name==="COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON") ||
     (typeof release.graph.stateRoots.telegram==="string" && release.graph.stateRoots.telegram.length>0 && !release.graph.secretBindings.some(b=>b.name==="ALIGNMENT_ELEVENLABS_API_KEY"));

@@ -17,6 +17,7 @@ import {
   resumeCommittedRenewal,
 } from "./web2-renewal-cutover.ts";
 import type { Web2RenewalHostInputs } from "./web2-renewal-host.ts";
+import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 
 type StartupHost = Omit<
   Web2RenewalHostInputs,
@@ -36,7 +37,8 @@ export async function resumePublishingBeforeBinding(
   const p = verifyRecord(records.policy, records.trust);
   insist(
     p.installationId === lease.installationId &&
-      p.generation === 1 &&
+      Number.isSafeInteger(p.generation) &&
+      p.generation >= 1 &&
       p.publisherCustody &&
       !p.privatePractice &&
       (!p.privatePracticeTemplate ||
@@ -45,41 +47,58 @@ export async function resumePublishingBeforeBinding(
     "web2_renewal_cutover_changed",
     409,
   );
-  const bound = await readPrivateJSON<{
-    schema: string;
-    intent: {
-      bootstrapDigest: string;
-      policyDigest: string;
-      release: FullRelease;
-    };
-    release: SignedRecord<FullRelease>;
-  }>(join(p.bindingDirectory, "web2-bound-runtime.json"), 16 * 1024 ** 2);
-  insist(
-    bound?.schema === "pirate.web2-bound-runtime/1" &&
-      bound.intent?.bootstrapDigest === canonicalDigest(records.bootstrap) &&
-      bound.intent.policyDigest === canonicalDigest(records.policy) &&
-      canonicalDigest(verifyRecord(bound.release, records.trust)) ===
-        canonicalDigest(bound.intent.release),
-    "web2_renewal_bound_release_required",
-    409,
-  );
-  // Reject a different signed inventory before opening any of its paths.
-  const bootstrap = verifyRecord(records.bootstrap, records.trust);
-  const { graph, requiredRoles, schema, ...inventory } = bound.release.body;
-  insist(
-    schema === "pirate.complete-linux-web2-release/1" &&
-      canonicalDigest({ ...inventory, schema: bootstrap.schema }) ===
-        canonicalDigest(bootstrap),
-    "web2_renewal_bound_release_required",
-    409,
-  );
-  await verifyInstalledRelease(bound.release, records.trust);
+  let runningRelease: SignedRecord<FullRelease>;
+  if (p.generation === 1) {
+    const bound = await readPrivateJSON<{
+      schema: string;
+      intent: {
+        bootstrapDigest: string;
+        policyDigest: string;
+        release: FullRelease;
+      };
+      release: SignedRecord<FullRelease>;
+    }>(join(p.bindingDirectory, "web2-bound-runtime.json"), 16 * 1024 ** 2);
+    insist(
+      bound?.schema === "pirate.web2-bound-runtime/1" &&
+        bound.intent?.bootstrapDigest === canonicalDigest(records.bootstrap) &&
+        bound.intent.policyDigest === canonicalDigest(records.policy) &&
+        canonicalDigest(verifyRecord(bound.release, records.trust)) ===
+          canonicalDigest(bound.intent.release),
+      "web2_renewal_bound_release_required",
+      409,
+    );
+    // Reject a different signed inventory before opening any of its paths.
+    const bootstrap = verifyRecord(records.bootstrap, records.trust);
+    const { graph, requiredRoles, schema, ...inventory } = bound.release.body;
+    insist(
+      schema === "pirate.complete-linux-web2-release/1" &&
+        canonicalDigest({ ...inventory, schema: bootstrap.schema }) ===
+          canonicalDigest(bootstrap),
+      "web2_renewal_bound_release_required",
+      409,
+    );
+    await verifyInstalledRelease(bound.release, records.trust);
+    runningRelease = bound.release;
+  } else {
+    let verified: Awaited<ReturnType<typeof readVerifiedCompletedWeb2Upgrade>>;
+    try {
+      verified = await readVerifiedCompletedWeb2Upgrade({
+        policy: records.policy,
+        bootstrap: records.bootstrap,
+        trust: records.trust,
+      });
+    } catch {
+      insist(false, "web2_renewal_bound_release_required", 409);
+    }
+    insist(verified !== null, "web2_renewal_bound_release_required", 409);
+    runningRelease = verified.launch.release;
+  }
   await lease.assertHeld();
   let observer: Awaited<ReturnType<typeof createLocalController>> | undefined;
   try {
     const result = await resumeCommittedRenewal({
       expectedPin: pin,
-      host: { ...records, lease, now, runningRelease: bound.release },
+      host: { ...records, lease, now, runningRelease },
       previousPath,
       successorPath: previousPath + ".renewal",
       // Reuse ordinary identity and mount checks, including local command

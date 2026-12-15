@@ -98,9 +98,36 @@ export function releasePostsFixture(
     getChainId: async () => 6343,
     getBlockNumber: async () => 101n,
     getCode: async () => code,
-    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({
-      hash: blockHash(blockNumber),
-    }),
+    getBlock: async ({
+      blockNumber,
+      includeTransactions,
+    }: {
+      blockNumber: bigint;
+      includeTransactions?: boolean;
+    }) => {
+      const hash = raw && mined && blockNumber === 100n ? keccak256(raw) : null;
+      return {
+        number: blockNumber,
+        hash: blockHash(blockNumber),
+        transactions: !hash
+          ? []
+          : includeTransactions
+            ? [
+                {
+                  hash,
+                  chainId: 6343,
+                  from: signer.address,
+                  to: config.postsContract,
+                  value: 0n,
+                  input: parseTransaction(raw!).data,
+                  blockNumber: 100n,
+                  blockHash: blockHash(100n),
+                  transactionIndex: 0,
+                },
+              ]
+            : [hash],
+      };
+    },
     getTransactionCount: async ({ blockTag }: { blockTag: string }) =>
       3 + (raw && (mined || blockTag === "pending") ? 1 : 0),
     getGasPrice: async () => 1000000n,
@@ -124,6 +151,7 @@ export function releasePostsFixture(
         throw new TransactionReceiptNotFoundError({ hash });
       return {
         transactionHash: hash,
+        transactionIndex: 0,
         status: "success",
         blockNumber: 100n,
         blockHash: blockHash(100n),

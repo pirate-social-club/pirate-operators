@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readFile, realpath, rename } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { dirname, join } from "node:path";
 import { Miniflare } from "miniflare";
@@ -43,6 +44,14 @@ import { assertStartAllowed } from "../../deploy/linux/maintenance-guard.ts";
 import maintenanceBootstrap from "../../deploy/linux/maintenance.bootstrap.mjs";
 import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import {
+  web2PrivatePracticeActivationBody,
+  type Web2PrivatePracticeActivation,
+} from "../../packages/community/web2-private-practice-activation.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+} from "../../deploy/linux/web2-private-practice-release.ts";
+import {
   readWeb2HostAdmission,
   type Web2InstallPlan,
 } from "../../deploy/linux/web2-profile-authority.ts";
@@ -75,7 +84,7 @@ assert.equal(config.schema, "pirate.linux-web2-launch/1");
 await assertStartAllowed(config.maintenanceDirectory);
 
 const release = await verifyInstalledRelease(config.release, config.trust);
-const graph = release.graph;
+let graph = release.graph;
 assert.equal(
   canonicalDigest(config.applicationRelease.body),
   canonicalDigest(web2ApplicationReleaseBody(release)),
@@ -130,6 +139,46 @@ if (config.upgradeDigest !== undefined) {
   };
   await web2NativeOriginal(nativeCanonical(original));
   activePlan = verifyRecord(signedOriginal, config.trust);
+}
+
+const privatePracticeActivationFile = join(
+  dirname(config.currentAdmissionFile),
+  "web2-private-practice-activation.json",
+);
+let activePrivatePractice: Web2PrivatePracticeActivation | null = null;
+try {
+  const rawPrivatePractice = await readPrivateText(privatePracticeActivationFile);
+  if (rawPrivatePractice.length > 0) {
+    activePrivatePractice = web2PrivatePracticeActivationBody(
+      verifyRecord(
+        JSON.parse(rawPrivatePractice) as SignedRecord<unknown>,
+        config.trust,
+      ),
+      original.record.body,
+    );
+  }
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+}
+if (activePrivatePractice) {
+  const produced = buildWeb2PrivatePracticeFromPolicy(
+    activePlan.draft.deployment,
+    graph.durableScope,
+    activePrivatePractice.privatePractice,
+  );
+  graph = applyWeb2PrivatePracticeToGraph(graph, produced).graph;
+  if (activePrivatePractice.danceOwnerContextExpiresAtSeconds !== undefined) {
+    graph = {
+      ...graph,
+      applicationBindings: [
+        ...graph.applicationBindings,
+        {
+          name: "WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT",
+          text: String(activePrivatePractice.danceOwnerContextExpiresAtSeconds),
+        },
+      ],
+    };
+  }
 }
 
 await readWeb2HostAdmission({
@@ -190,6 +239,35 @@ if (
   );
   assert(health.ok, "community_dance_renderer_unhealthy");
 }
+
+// Bind the HTTPS listener before Miniflare + D1 initialization so the loopback
+// port stays reserved across slow cold boots; return 503 until initialized, then
+// switch to the live request handler synchronously.
+const [tlsKey, tlsCert] = await Promise.all([
+  readFile(graph.tls.keyFile),
+  readFile(graph.tls.certificateFile),
+]);
+const colon = graph.listenAddress.lastIndexOf(":");
+assert(colon > 0, "listen_address_invalid");
+const listenHost = graph.listenAddress.slice(0, colon);
+const listenPort = Number(graph.listenAddress.slice(colon + 1));
+let readyHandler: ((req: IncomingMessage, res: ServerResponse) => void) | undefined;
+const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+  if (!readyHandler) {
+    res.statusCode = 503;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ error: "disposable_container_initializing" }));
+    return;
+  }
+  readyHandler(req, res);
+});
+await new Promise<void>((resolve, reject) => {
+  server.once("error", reject);
+  server.listen(listenPort, listenHost, () => {
+    server.removeListener("error", reject);
+    resolve();
+  });
+});
 
 const mf = new Miniflare({
   modules: true,
@@ -410,17 +488,7 @@ const env: LinuxCommunityEnv = {
   ...actorBindings,
 } as unknown as LinuxCommunityEnv;
 
-const [tlsKey, tlsCert] = await Promise.all([
-  readFile(graph.tls.keyFile),
-  readFile(graph.tls.certificateFile),
-]);
-
-const colon = graph.listenAddress.lastIndexOf(":");
-assert(colon > 0, "listen_address_invalid");
-const listenHost = graph.listenAddress.slice(0, colon);
-const listenPort = Number(graph.listenAddress.slice(colon + 1));
-
-const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+readyHandler = (req, res) => {
   void (async () => {
     try {
       const host = req.headers.host ?? new URL(activePlan.draft.origin).host;
@@ -480,15 +548,7 @@ const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
       );
     }
   })();
-});
-
-await new Promise<void>((resolve, reject) => {
-  server.once("error", reject);
-  server.listen(listenPort, listenHost, () => {
-    server.removeListener("error", reject);
-    resolve();
-  });
-});
+};
 
 let shuttingDown = false;
 const shutdown = async () => {
