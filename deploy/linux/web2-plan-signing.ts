@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { keccak256, zeroAddress, type Address, type Hex } from "viem";
 import { canonical, exact, object } from "../../packages/community/common.ts";
 import { parseEnrollment, wei } from "../../packages/community/hosted-enrollment.ts";
@@ -9,6 +9,7 @@ import {
   sharedBytes32,
 } from "../../packages/community/shared-identity.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
+import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import {
   bindWeb2RegistrationTransaction,
   parseWeb2RegistrationTransaction,
@@ -22,17 +23,20 @@ import {
 import {
   canonicalDigest,
   readPrivateJSON,
+  readPrivateText,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
 import type { FullRelease } from "./installed-release.ts";
 import {
+  applyWeb2PrivatePracticeToGraph,
   buildWeb2PrivatePracticeFromPolicy,
   WEB2_DANCE_RENDERER_ACTOR_MODULE,
   WEB2_OPERATOR_ACTOR_MODULE,
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
+  type Web2PrivatePracticeReleaseBindings,
 } from "./web2-private-practice-release.ts";
 import {
   readWeb2HostAdmission,
@@ -53,6 +57,8 @@ interface BindingPolicyDocument {
   generation?: number;
   hostFingerprint?: string;
   origin?: string;
+  currentAdmissionFile?: string;
+  bindingDirectory?: string;
   preassignedCommunityKey?: Hex;
   privatePractice?: Web2PrivatePracticePolicySelection;
   privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
@@ -78,6 +84,7 @@ const PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES = new Set([
   "DANCE_PRIVATE_V2_POLICY_JSON",
   "DANCE_PRIVATE_V2_SOURCE_JSON",
   "DANCE_PRIVATE_V2_RENDERER",
+  "WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT",
   "REWARDS_PROFILE_JSON",
   "WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC",
   "WEB2_REWARDS_SIMULATED_VERY_BRIDGE_URL",
@@ -129,32 +136,40 @@ function normalizedPrivatePracticeActor(
   };
 }
 
-function assertFullReleasePrivatePracticeMatches(
-  fullRelease: FullRelease,
-  draft: LinuxWeb2Draft,
-  durableScope: string,
-  selected: Web2PrivatePracticePolicySelection | undefined,
-) {
-  const actualApp = fullRelease.graph.applicationBindings.filter((entry) =>
+function assertAbsolutePrivatePath(path: unknown): asserts path is string {
+  assert(
+    typeof path === "string" &&
+      path.startsWith("/") &&
+      !path.split("/").includes("..") &&
+      !/[\x00-\x1f\x7f]/.test(path),
+  );
+}
+
+function assertGraphPrivatePracticeAbsent(graph: FullRelease["graph"]) {
+  const actualApp = graph.applicationBindings.filter((entry) =>
     PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES.has(entry.name),
   );
-  const actualSecrets = fullRelease.graph.secretBindings.filter((entry) =>
+  const actualSecrets = graph.secretBindings.filter((entry) =>
     PRIVATE_PRACTICE_SECRET_BINDING_NAMES.has(entry.name),
   );
-  if (!selected) {
-    assert(actualApp.length === 0);
-    assert(actualSecrets.length === 0);
-    assert(
-      !fullRelease.graph.actors.some((actor) =>
-        PRIVATE_PRACTICE_ACTOR_MODULES.has(actor.module),
-      ),
-    );
-    return;
-  }
-  const expected = buildWeb2PrivatePracticeFromPolicy(
-    draft.deployment,
-    durableScope,
-    selected,
+  assert(actualApp.length === 0);
+  assert(actualSecrets.length === 0);
+  assert(
+    !graph.actors.some((actor) =>
+      PRIVATE_PRACTICE_ACTOR_MODULES.has(actor.module),
+    ),
+  );
+}
+
+function assertGraphPrivatePracticeMatches(
+  graph: FullRelease["graph"],
+  expected: Web2PrivatePracticeReleaseBindings,
+) {
+  const actualApp = graph.applicationBindings.filter((entry) =>
+    PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES.has(entry.name),
+  );
+  const actualSecrets = graph.secretBindings.filter((entry) =>
+    PRIVATE_PRACTICE_SECRET_BINDING_NAMES.has(entry.name),
   );
   const actualAppByName = new Map<string, (typeof actualApp)[number]>();
   for (const entry of actualApp) {
@@ -183,7 +198,7 @@ function assertFullReleasePrivatePracticeMatches(
   const expectedActorServices = new Set(
     expected.actors.map((actor) => actor.service),
   );
-  const actualActors = fullRelease.graph.actors.filter(
+  const actualActors = graph.actors.filter(
     (actor) =>
       expectedActorServices.has(actor.service) ||
       PRIVATE_PRACTICE_ACTOR_MODULES.has(actor.module),
@@ -206,11 +221,85 @@ function assertFullReleasePrivatePracticeMatches(
     );
   }
   for (const role of expected.requiredRoles) {
-    assert(fullRelease.graph.requiredRoles.includes(role));
+    assert(graph.requiredRoles.includes(role));
   }
   for (const [role, root] of Object.entries(expected.stateRoots)) {
-    assert(fullRelease.graph.stateRoots[role] === root);
+    assert(graph.stateRoots[role] === root);
   }
+}
+
+function assertFullReleasePrivatePracticeMatches(
+  fullRelease: FullRelease,
+  draft: LinuxWeb2Draft,
+  durableScope: string,
+  selected: Web2PrivatePracticePolicySelection | undefined,
+) {
+  if (!selected) {
+    assertGraphPrivatePracticeAbsent(fullRelease.graph);
+    return;
+  }
+  const expected = buildWeb2PrivatePracticeFromPolicy(
+    draft.deployment,
+    durableScope,
+    selected,
+  );
+  assertGraphPrivatePracticeMatches(fullRelease.graph, expected);
+}
+
+async function assertNoActiveTemplateActivation(
+  policyBody: BindingPolicyDocument | undefined,
+) {
+  if (!policyBody?.privatePracticeTemplate) return;
+  assertAbsolutePrivatePath(policyBody.currentAdmissionFile);
+  let raw = "";
+  try {
+    raw = await readPrivateText(
+      join(
+        dirname(policyBody.currentAdmissionFile),
+        "web2-private-practice-activation.json",
+      ),
+      16 * 1024 ** 2,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  assert(raw.length === 0);
+}
+
+function assertTemplateFullReleasePrivatePracticeMatches(
+  fullRelease: FullRelease,
+  draft: LinuxWeb2Draft,
+  durableScope: string,
+  template: Web2PrivatePracticePolicySelection,
+) {
+  assert(
+    canonicalDigest(fullRelease.requiredRoles) ===
+      canonicalDigest(fullRelease.graph.requiredRoles),
+  );
+  assertGraphPrivatePracticeAbsent(fullRelease.graph);
+  const expected = buildWeb2PrivatePracticeFromPolicy(
+    draft.deployment,
+    durableScope,
+    template,
+  );
+  for (const mod of expected.actorModules) {
+    assert(Object.hasOwn(fullRelease.files, mod.output));
+  }
+  for (const role of expected.requiredRoles) {
+    assert(
+      !fullRelease.graph.requiredRoles.includes(role) &&
+        !fullRelease.requiredRoles.includes(role) &&
+        !Object.hasOwn(fullRelease.graph.stateRoots, role),
+    );
+  }
+  for (const role of Object.keys(expected.stateRoots)) {
+    assert(!Object.hasOwn(fullRelease.graph.stateRoots, role));
+  }
+  const { graph: dynamicGraph } = applyWeb2PrivatePracticeToGraph(
+    fullRelease.graph,
+    expected,
+  );
+  assertGraphPrivatePracticeMatches(dynamicGraph, expected);
 }
 
 function registrationReceipt(draft: LinuxWeb2Draft) {
@@ -295,6 +384,7 @@ export async function verifyWeb2PlanForSigning(
   const staticPrivatePractice = policyBody?.privatePractice;
   if (evidence.schema === "pirate.linux-web2-installation-authorization/1") {
     assert(!staticPrivatePractice);
+    await assertNoActiveTemplateActivation(policyBody);
     exact(evidence, [...commonEvidence, "enrollmentId", "controller", "enrollmentSha256", "expiresAt"]);
     assert(
       evidence.configurationSha256 === canonicalDigest(config) &&
@@ -353,6 +443,7 @@ export async function verifyWeb2PlanForSigning(
     evidence.configurationRevision === config.configurationRevision
   ) {
     assert(evidence.configurationSha256 === canonicalDigest(config));
+    await assertNoActiveTemplateActivation(policyBody);
     if (policyBody && bound.release) {
       const fullRelease = verifyRecord(bound.release, trust);
       assert(
@@ -375,8 +466,8 @@ export async function verifyWeb2PlanForSigning(
         evidence.configurationRevision >= 2,
     );
     assert(signedPolicy && policyBody);
-    const selected =
-      policyBody.privatePractice ?? policyBody.privatePracticeTemplate;
+    const templatePrivatePractice = policyBody.privatePracticeTemplate;
+    const selected = staticPrivatePractice ?? templatePrivatePractice;
     assert(selected);
     const ppRev = web2PrivatePracticeRevisionBinding(selected);
     const expectedCommunityId = draft.enrollment.communityId.toLowerCase() as Hex;
@@ -405,7 +496,62 @@ export async function verifyWeb2PlanForSigning(
     if (danceCommunityId !== undefined) {
       assert(danceCommunityId === expectedCommunityId);
     }
-    if (bound.release) {
+    assert(evidence.configurationRevision === (ppRev.configurationRevision ?? 2));
+    const expectedSuccessor = {
+      ...structuredClone(config),
+      configurationRevision: evidence.configurationRevision,
+      learningRecords: ppRev.learningContract.toLowerCase() as Address,
+    };
+    const expectedSuccessorDigest = canonicalDigest(expectedSuccessor);
+    assert(evidence.configurationSha256 === expectedSuccessorDigest);
+    if (templatePrivatePractice) {
+      assert(preassignedCommunityId !== undefined);
+      assertAbsolutePrivatePath(policyBody.currentAdmissionFile);
+      assertAbsolutePrivatePath(policyBody.bindingDirectory);
+      const originalPlanRecord = await readPrivateJSON<
+        SignedRecord<Web2InstallPlan>
+      >(join(policyBody.bindingDirectory, "web2-original.json"), 16 * 1024 ** 2);
+      const originalPlan = verifyRecord(originalPlanRecord, trust);
+      assert(
+        originalPlan.schema === "pirate.linux-web2-install-plan/1" &&
+          originalPlan.installationId === body.installationId &&
+          originalPlan.planId === planId &&
+          originalPlan.durableScope === admission.durableScope &&
+          originalPlan.hostFingerprint === admission.hostFingerprint &&
+          Number.isSafeInteger(originalPlan.generation) &&
+          originalPlan.generation > 0 &&
+          originalPlan.generation < admission.generation &&
+          canonicalDigest(originalPlan.draft) === canonicalDigest(draft),
+      );
+      const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(
+        join(
+          dirname(policyBody.currentAdmissionFile),
+          "web2-private-practice-activation.json",
+        ),
+        16 * 1024 ** 2,
+      );
+      const activation = web2PrivatePracticeActivationBody(
+        verifyRecord(activationRecord, trust),
+        originalPlan,
+        templatePrivatePractice,
+      );
+      assert(
+        activation.configurationRevision === evidence.configurationRevision &&
+          activation.configurationSha256 === "0x" + expectedSuccessorDigest,
+      );
+      assert(bound.release);
+      const fullRelease = verifyRecord(bound.release, trust);
+      assert(
+        canonicalDigest(web2ApplicationReleaseBody(fullRelease)) ===
+          canonicalDigest(release),
+      );
+      assertTemplateFullReleasePrivatePracticeMatches(
+        fullRelease,
+        draft,
+        admission.durableScope,
+        activation.privatePractice,
+      );
+    } else if (bound.release) {
       const fullRelease = verifyRecord(bound.release, trust);
       assert(
         canonicalDigest(web2ApplicationReleaseBody(fullRelease)) ===
@@ -418,13 +564,6 @@ export async function verifyWeb2PlanForSigning(
         selected,
       );
     }
-    assert(evidence.configurationRevision === (ppRev.configurationRevision ?? 2));
-    const expectedSuccessor = {
-      ...structuredClone(config),
-      configurationRevision: evidence.configurationRevision,
-      learningRecords: ppRev.learningContract.toLowerCase() as Address,
-    };
-    assert(evidence.configurationSha256 === canonicalDigest(expectedSuccessor));
   }
   if (body.publishingAttachmentDigest !== undefined) sharedBytes32(body.publishingAttachmentDigest);
   const host = await readWeb2HostAdmission({
