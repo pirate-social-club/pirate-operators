@@ -29,6 +29,7 @@ import {
   type PairedOperatorRuntime,
   type PairedOperatorInputs,
 } from "./bootstrap-local-target.ts";
+import { attachInteractivePairingTerminal } from "./paired-operator-session.ts";
 import {
   forwardingOutput,
   sshForwardingHint,
@@ -512,6 +513,7 @@ export async function launchWeb2LocalInstallation(
     return {
       origin: paired.origin + "/?setup=linux-web2",
       pairingCode,
+      reissuePairing: () => paired.reissuePairing(),
       ...(speech ? { speechCredential: speech.vault } : {}),
       ...(telegram ? { telegramSetup: telegram.setup } : {}),
       runtime: { close: closeSetup },
@@ -568,7 +570,10 @@ export async function runWeb2Service(
       "Service still owns unresolved process custody. Correct the failure, then signal this same service to retry cleanup.\n",
     );
   };
+  let detachTerminal: (() => void) | undefined;
   const stop = () => {
+    detachTerminal?.();
+    detachTerminal = undefined;
     cancellation.abort(Error("installed_service_shutdown"));
     if (!owner || stopping) return;
     stopping = true;
@@ -607,6 +612,22 @@ export async function runWeb2Service(
             session.pairingCode,
           ),
         );
+        if (process.stdin.isTTY === true && process.stdout.isTTY === true) {
+          process.stdout.write(
+            "Type pair and press Enter in this terminal to issue a fresh 5-minute pairing code without restarting.\n",
+          );
+          detachTerminal = attachInteractivePairingTerminal({
+            input: process.stdin,
+            output: process.stdout,
+            isStopped: () => cancellation.signal.aborted || stopping,
+            reissuePairing: () => session.reissuePairing(),
+            onError: () => {
+              process.stderr.write(
+                "Could not issue a fresh pairing code; check service custody.\n",
+              );
+            },
+          });
+        }
       }
     } catch (error) {
       if (!(error instanceof Web2ServiceStartupFailure)) throw error;
@@ -617,6 +638,8 @@ export async function runWeb2Service(
     // A failed cleanup waits for an explicit signal; it does not retry/spawn.
     await terminal;
   } finally {
+    detachTerminal?.();
+    detachTerminal = undefined;
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
   }

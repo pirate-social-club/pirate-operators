@@ -409,9 +409,16 @@ export async function ownerReleaseFetch(
       );
       purchaseAuthorized = true;
     };
+    let refusal: { error: unknown } | undefined;
     const pinTransport: IpfsTransport = async (request) => {
-      if (new URL(request.url).pathname === "/api/v0/add")
-        await authorizePurchase();
+      if (new URL(request.url).pathname === "/api/v0/add") {
+        try {
+          await authorizePurchase();
+        } catch (error) {
+          refusal = { error };
+          throw error;
+        }
+      }
       return service.pinTransport
         ? service.pinTransport(request)
         : fetch(request);
@@ -483,6 +490,16 @@ export async function ownerReleaseFetch(
     const result = service.localPin
       ? await service.localPin(operationId, pinGrant, artifact.intent, artifact.bytes, route.mode, authorizePurchase)
       : await fundedPin(db, operationId, pinGrant, artifact.intent, artifact.bytes, service.filebaseCredential, pinTransport, route.mode);
+    if (refusal) {
+      // This caller owned the claim and never invoked the provider transport.
+      await db
+        .prepare(
+          "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state='uncertain' AND provider_receipt_json IS NULL AND result_json IS NULL",
+        )
+        .bind(operationId)
+        .run();
+      throw refusal.error;
+    }
     if (route.mode === "execute" && release.catalog && !purchaseAuthorized) {
       // Replay or reconcile-within-execute skipped authorizePurchase; enforce
       // any deferred ready receipt check and final canonical re-anchor now.

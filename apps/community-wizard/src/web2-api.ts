@@ -1,5 +1,9 @@
 import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
 import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
+import {
+  SESSION_REMAINING_HEADER,
+  parseSessionRemainingSeconds,
+} from "./setup/session-status.ts";
 import type {
   Web2ActionView,
   Web2WizardView,
@@ -11,6 +15,8 @@ export interface Web2Snapshot {
   /** The action view: storage action replies carry their typed outcome here,
    * part of the public contract rather than a cast. */
   view: Web2ActionView;
+  /** Remaining paired-session lifetime from X-Pirate-Session-Remaining-Seconds, when present. */
+  sessionRemainingSeconds?: number;
 }
 export type Web2Action =
   | "prepare"
@@ -201,6 +207,12 @@ export function createWeb2WizardClient(
         "This runner serves an incompatible setup model. Retain its original state.",
       );
     const snapshot = value as unknown as Web2Snapshot;
+    const sessionRemainingSeconds = parseSessionRemainingSeconds(
+      response.headers.get(SESSION_REMAINING_HEADER),
+    );
+    if (sessionRemainingSeconds !== undefined) {
+      snapshot.sessionRemainingSeconds = sessionRemainingSeconds;
+    }
     const { communityAddress, selection } = snapshot.view;
     // Never treat a named reservation as an application URL. A missing
     // selection can still be resumed, but an issued origin must be HTTPS.

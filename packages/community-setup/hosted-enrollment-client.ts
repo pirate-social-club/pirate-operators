@@ -127,7 +127,11 @@ export function createHostedEnrollmentClient(
   clock = () => Math.floor(Date.now() / 1000),
 ) {
   const policy = ownPolicy(input);
-  async function post(path: string, body: unknown) {
+  async function post(
+    path: string,
+    body: unknown,
+    uncertainServerError = false,
+  ) {
     let response: Response;
     const deadline = AbortSignal.timeout(15_000);
     try {
@@ -197,6 +201,21 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("hosted_authorization_refused", 409);
         if (response.status === 409 && code === "enrollment_inactive")
           throw new CommunityError("enrollment_inactive", 409);
+        // Transient /status read failures (5xx or 408) stay failed as HTTP 503
+        // hosted_status_unavailable so callers preserve the ambiguous journal
+        // and retry reads without misclassifying the read as a refusal or an
+        // unsettled 200. Active /redeem 5xx or 408 stays unknown; expired-at-
+        // start /redeem 5xx stays hosted_request_refused for expiry recovery.
+        if (
+          path === "/status" &&
+          (response.status >= 500 || response.status === 408)
+        )
+          throw new CommunityError("hosted_status_unavailable", 503);
+        if (
+          uncertainServerError &&
+          (response.status >= 500 || response.status === 408)
+        )
+          throw new CommunityError("hosted_acknowledgement_unknown", 503);
         throw new CommunityError(
           "hosted_request_refused",
           response.status === 429 ? 429 : response.status >= 500 ? 503 : 409,
@@ -205,7 +224,12 @@ export function createHostedEnrollmentClient(
       return value;
     } catch (error) {
       if (error instanceof CommunityError) throw error;
-      throw new CommunityError("hosted_acknowledgement_unknown", 503);
+      throw new CommunityError(
+        path === "/status"
+          ? "hosted_status_unavailable"
+          : "hosted_acknowledgement_unknown",
+        503,
+      );
     }
   }
   function original(prepared: PreparedHostedEnrollment) {
@@ -260,9 +284,12 @@ export function createHostedEnrollmentClient(
         ? {}
         : { installationCommitment }),
     };
+    const startedAt = clock();
+    const uncertainServerError = path === "/redeem" && e.expiresAt > startedAt;
     const value = await post(
       path,
       proofs === undefined ? auth : { ...auth, recipientProofs: proofs },
+      uncertainServerError,
     );
     const status = hostedEnrollmentStatusFrom(value);
     insist(
