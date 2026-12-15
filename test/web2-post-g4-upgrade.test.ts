@@ -563,6 +563,70 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   };
 
   // --- Pre-stop negative controls (zero container mutations!) ---
+  // 0. #216 regressions: active private-practice activation configurationSha256
+  // and configurationRevision mismatches against fresh on-chain rev-2 evidence
+  // must fail pre-stop with 409 web2_upgrade_private_practice_activation_changed.
+  try {
+    const wrongDigestBody = {
+      ...structuredClone(ppBody),
+      configurationSha256: hashText("post-g4-wrong-config-sha256") as Hex,
+    };
+    await writeCanonicalPrivate(
+      ppActivationFile,
+      signRecord(wrongDigestBody, f.trust, f.signingKey),
+    );
+    await assert.rejects(() => runUpgrade(), {
+      code: "web2_upgrade_private_practice_activation_changed",
+      status: 409,
+    });
+
+    const learningOnlyTemplate: Web2PrivatePracticePolicySelection = {
+      schema: "pirate.web2-private-practice-policy/1",
+      learning: structuredClone(template.learning),
+    };
+    const learningOnlyPriorPolicy = signRecord(
+      {
+        ...structuredClone(priorPolicyBody),
+        privatePracticeTemplate: structuredClone(learningOnlyTemplate),
+      },
+      f.trust,
+      f.signingKey,
+    );
+    const learningOnlySuccessorPolicy = signRecord(
+      {
+        ...structuredClone(successorPolicyBody),
+        privatePracticeTemplate: structuredClone(learningOnlyTemplate),
+      },
+      f.trust,
+      f.signingKey,
+    );
+    const wrongRevisionBody = web2PrivatePracticeActivationBodyFor({
+      plan: f.gen1OriginalPlanBody,
+      configurationRevision: 3,
+      configurationUri: confirmedSidecar.configurationUri,
+      configurationSha256: confirmedSidecar.configurationSha256,
+      activationTransactionHash: activationTx,
+      privatePractice: learningOnlyTemplate,
+    });
+    await writeCanonicalPrivate(
+      ppActivationFile,
+      signRecord(wrongRevisionBody, f.trust, f.signingKey),
+    );
+    await assert.rejects(
+      () =>
+        runUpgrade({
+          priorPolicy: learningOnlyPriorPolicy,
+          successorPolicy: learningOnlySuccessorPolicy,
+        }),
+      {
+        code: "web2_upgrade_private_practice_activation_changed",
+        status: 409,
+      },
+    );
+  } finally {
+    await writeFile(ppActivationFile, ppActivationBefore, { mode: 0o600 });
+  }
+
   // 1. Tampered applied receipt digest.
   await writeCanonicalPrivate(pubAppliedPath, {
     ...gen1PubApplied,
