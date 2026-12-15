@@ -231,6 +231,21 @@ async function createSyntheticReleaseBuildFixture() {
           content: lockRootBytes,
           mode: 0o444,
         },
+        ...[
+          "source/deploy/linux/local-install-main.ts",
+          "source/deploy/linux/local-installation.ts",
+          "source/deploy/linux/web2-local-installation.ts",
+          "source/deploy/linux/web2-launch.ts",
+          "source/deploy/linux/web2-service.ts",
+          "source/deploy/linux/web2-runtime-binding.ts",
+          "source/packages/community/web2-native-business-binding.ts",
+          "source/services/community-application.ts",
+          "source/services/linux-community.ts",
+        ].map((rel) => ({
+          rel,
+          content: Buffer.from(`// ${rel}\n`),
+          mode: 0o444,
+        })),
         {
           rel: "wizard/index.html",
           content: Buffer.from("<!doctype html>\n"),
@@ -538,9 +553,12 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
     const makeCommandRunner = (opts?: {
       badInspectUser?: boolean;
       failSmokeStart?: boolean;
+      malformedCreateStdout?: boolean;
+      log?: Array<{ executable: string; argv: string[] }>;
     }): Web2CommandRunner => {
+      const sink = opts?.log ?? commands;
       return async (executable, argv) => {
-        commands.push({ executable, argv: [...argv] });
+        sink.push({ executable, argv: [...argv] });
         assert.equal(executable, "/usr/bin/docker");
         assert(!argv.includes("--privileged"));
         if (argv[0] === "build") {
@@ -572,7 +590,12 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
           assert(argv.includes("--read-only"));
           assert(argv.includes("1000:1000"));
           assert(argv.includes(fakeImageId));
-          return { stdout: fakeContainerId + "\n", stderr: "" };
+          return {
+            stdout: opts?.malformedCreateStdout
+              ? "--all-not-a-container-id\n"
+              : fakeContainerId + "\n",
+            stderr: "",
+          };
         }
         if (argv[0] === "container" && argv[1] === "start") {
           if (opts?.failSmokeStart) {
@@ -631,7 +654,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       /web2_release_build_oci_inspect_mismatch/,
     );
 
-    // Negative: failed CA smoke container start fails closed and cleans up container.
+    // Negative: failed CA smoke container start fails closed and cleans up the exact container ID.
     const fxBadSmoke = await createSyntheticReleaseBuildFixture();
     t.after(() => fxBadSmoke.cleanup());
     const badSmokeCfg = join(fxBadSmoke.root, "bad-smoke.json");
@@ -646,13 +669,60 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         },
       }) + "\n",
     );
+    const badSmokeLog: Array<{ executable: string; argv: string[] }> = [];
     await assert.rejects(
       () =>
         buildAndVerifyWeb2Release(badSmokeCfg, {
           builder: fxBadSmoke.makeSyntheticBuilder().builder,
-          commandRunner: makeCommandRunner({ failSmokeStart: true }),
+          commandRunner: makeCommandRunner({
+            failSmokeStart: true,
+            log: badSmokeLog,
+          }),
         }),
       /ca_smoke_exit_1/,
+    );
+    assert(
+      badSmokeLog.some(
+        (c) =>
+          c.argv[0] === "container" &&
+          c.argv[1] === "rm" &&
+          c.argv[2] === "--force" &&
+          c.argv[3] === fakeContainerId,
+      ),
+      "failed smoke start must invoke container rm --force on the verified container ID",
+    );
+
+    // Negative: malformed container create stdout must fail closed with ZERO container rm calls.
+    const fxBadCreate = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxBadCreate.cleanup());
+    const badCreateCfg = join(fxBadCreate.root, "bad-create.json");
+    await writePrivate(
+      badCreateCfg,
+      JSON.stringify({
+        ...fxBadCreate.config,
+        oci: {
+          ...fxBadCreate.config.oci,
+          mode: "build-and-smoke",
+          imageTag: "pirate-web2-candidate:bad-create",
+        },
+      }) + "\n",
+    );
+    const badCreateLog: Array<{ executable: string; argv: string[] }> = [];
+    await assert.rejects(
+      () =>
+        buildAndVerifyWeb2Release(badCreateCfg, {
+          builder: fxBadCreate.makeSyntheticBuilder().builder,
+          commandRunner: makeCommandRunner({
+            malformedCreateStdout: true,
+            log: badCreateLog,
+          }),
+        }),
+      /web2_release_build_oci_smoke_container_invalid/,
+    );
+    assert.equal(
+      badCreateLog.some((c) => c.argv[0] === "container" && c.argv[1] === "rm"),
+      false,
+      "malformed create stdout must never be passed to container rm --force",
     );
   });
 

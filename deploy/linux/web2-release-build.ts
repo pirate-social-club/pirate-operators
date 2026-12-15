@@ -27,9 +27,16 @@ import {
   buildLocalInstallationCandidate,
   type CandidateBuildOptions,
 } from "../../harness/linux-full-target/build-local-installation.ts";
-import { hash, privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
+import {
+  hash,
+  privateDirectory,
+  privateFile,
+  safeId,
+  syncDirectory,
+} from "./backend-state.ts";
 import { completeImageRecipe } from "./complete-image-recipe.ts";
 import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
+import { installedExecutionPaths } from "./installed-release.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -278,6 +285,11 @@ async function hashSourceLockfiles(sourceRoot: string): Promise<{
 }> {
   const hashRegular = async (rel: string) => {
     const p = join(sourceRoot, rel);
+    insist(
+      (await realpath(p)) === p,
+      "web2_release_build_lockfile_invalid",
+      409,
+    );
     const st = await lstat(p);
     insist(
       st.isFile() && !st.isSymbolicLink() && st.nlink === 1,
@@ -454,7 +466,7 @@ async function createDeterministicTarArchive(
         ],
         {
           env: SANITIZED_ENV,
-          stdio: ["ignore", handle.fd, "pipe"],
+          stdio: ["ignore", handle.fd, "ignore"],
         },
       );
       child.on("error", reject);
@@ -492,11 +504,23 @@ export function renderWeb2ImageRecipe(input: {
     400,
   );
   assertNormalizedAbsolutePath(
+    input.installedReleasePath,
+    "web2_release_build_release_path_invalid",
+  );
+  insist(
+    !input.installedReleasePath.endsWith("/") &&
+      /^\/[A-Za-z0-9_/-]+$/.test(input.installedReleasePath) &&
+      !input.installedReleasePath.split("/").includes(".."),
+    "web2_release_build_release_path_invalid",
+    400,
+  );
+  assertNormalizedAbsolutePath(
     input.planDirectory,
     "web2_release_build_plan_directory_invalid",
   );
   insist(
-    /^\/[A-Za-z0-9_/-]+$/.test(input.planDirectory) &&
+    !input.planDirectory.endsWith("/") &&
+      /^\/[A-Za-z0-9_/-]+$/.test(input.planDirectory) &&
       !input.planDirectory.split("/").includes(".."),
     "web2_release_build_plan_directory_invalid",
     400,
@@ -655,12 +679,13 @@ async function runOciBuildAndSmoke(input: {
       ],
       { env: SANITIZED_ENV, timeout: 30_000 },
     );
-    smokeContainer = createRes.stdout.trim();
+    const candidateContainer = createRes.stdout.trim();
     insist(
-      /^[0-9a-f]{64}$/.test(smokeContainer),
+      /^[0-9a-f]{64}$/.test(candidateContainer),
       "web2_release_build_oci_smoke_container_invalid",
       409,
     );
+    smokeContainer = candidateContainer;
     await input.commandRunner(
       PINNED_DOCKER_BINARY,
       ["container", "start", "--attach", smokeContainer],
@@ -843,12 +868,11 @@ export async function buildAndVerifyWeb2Release(
     "web2_release_build_output_dir_overlap",
   );
 
-  const safeId = /^[a-zA-Z0-9._-]{1,128}$/;
   insist(
     typeof cfg.pairedOutputs.primaryOperationId === "string" &&
-      safeId.test(cfg.pairedOutputs.primaryOperationId) &&
+      safeId(cfg.pairedOutputs.primaryOperationId) &&
       typeof cfg.pairedOutputs.pairedOperationId === "string" &&
-      safeId.test(cfg.pairedOutputs.pairedOperationId) &&
+      safeId(cfg.pairedOutputs.pairedOperationId) &&
       cfg.pairedOutputs.primaryOperationId !== cfg.pairedOutputs.pairedOperationId,
     "web2_release_build_operation_ids_invalid",
     400,
@@ -876,6 +900,11 @@ export async function buildAndVerifyWeb2Release(
     planDirectory: cfg.oci.planDirectory,
   });
   const candidatePinsPath = join(sourceRoot, "deploy/linux/backend-pins.json");
+  insist(
+    (await realpath(candidatePinsPath)) === candidatePinsPath,
+    "web2_release_build_backend_pins_invalid",
+    409,
+  );
   const candidatePinsStat = await lstat(candidatePinsPath);
   insist(
     candidatePinsStat.isFile() && !candidatePinsStat.isSymbolicLink(),
@@ -979,6 +1008,35 @@ export async function buildAndVerifyWeb2Release(
         exec.backend === "source/backend.ts" &&
         exec.nodeSha256 === onDisk.files["toolchain/node"],
       "web2_release_build_execution_pins_invalid",
+      409,
+    );
+    installedExecutionPaths({
+      schema: "pirate.linux-web2-bootstrap-release/1",
+      sourceHead: cfg.build.head,
+      sourceTree: cfg.build.tree,
+      root: releaseDir,
+      sourceRoot: join(releaseDir, "source"),
+      execution: {
+        node: "toolchain/node",
+        nodeSha256: exec.nodeSha256,
+        nodeVersion: "v24.18.1",
+        loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+        tsxVersion: "4.20.6",
+        backend: "source/backend.ts",
+      },
+      files: onDisk.files,
+      sourceHashes: builtArtifacts.sourceHashes,
+      artifactDigest: "0x" + canonicalDigest(onDisk.files),
+      sourceDigest: "0x" + canonicalDigest(builtArtifacts.sourceHashes),
+      imageId: "sha256:" + "0".repeat(64),
+    });
+    insist(
+      Object.hasOwn(
+        builtArtifacts.sourceHashes,
+        "services/community-application.ts",
+      ) &&
+        Object.hasOwn(builtArtifacts.sourceHashes, "services/linux-community.ts"),
+      "web2_release_build_owning_application_source_missing",
       409,
     );
 
