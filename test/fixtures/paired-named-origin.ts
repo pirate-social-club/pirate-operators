@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import type { CommunityAddress } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import {
   canonicalPublicKeyIdentity,
   signRecord,
+  type SignedRecord,
 } from "../../deploy/linux/installed-records.ts";
 import { hashJson } from "../../packages/community/common.ts";
 import type { HostedPolicy } from "../../packages/community/hosted-enrollment.ts";
@@ -31,6 +33,27 @@ function signer(keyId: string) {
 
 export { signer as fixtureOriginSigner };
 
+export interface PairedNamedOriginOptions {
+  name?: string;
+}
+
+interface HnsChildNameControl {
+  schema: "pirate.hns-child-name-control/1";
+  communityAddress: CommunityAddress;
+  controller: `0x${string}`;
+  active: boolean;
+  operationId: `0x${string}`;
+  nonce: `0x${string}`;
+  observedAt: number;
+  expiresAt: number;
+  attestation: {
+    method: "hns-dnssec-txt";
+    dnssecValidated: true;
+    txtOwner: string;
+    txtValue: string;
+  };
+}
+
 // Only the registry observation, installation signer and external custody
 // are local fixtures. Use the service verifier and issuer for every request.
 export async function pairedNamedOrigin(
@@ -39,6 +62,7 @@ export async function pairedNamedOrigin(
   hostInstallationId: string,
   kind: "ens" | "hns",
   clock = () => Math.floor(Date.now() / 1000),
+  options?: PairedNamedOriginOptions,
 ) {
   const host = signer("host"),
     issuer = signer("issuer"),
@@ -53,7 +77,10 @@ export async function pairedNamedOrigin(
     verifier: names.trust,
     authorities: { [kind]: registry.trust },
   };
-  const address = { kind, name: kind === "ens" ? "sound.eth" : "sound" } as const;
+  const address: CommunityAddress = {
+    kind,
+    name: options?.name ?? (kind === "ens" ? "sound.eth" : "sound"),
+  };
   const label = hashJson({
     schema: "pirate.hosted-origin-label/1",
     issuer: canonicalPublicKeyIdentity(issuer.trust),
@@ -73,15 +100,36 @@ export async function pairedNamedOrigin(
       sign: names.sign,
       async observe({ communityAddress, operationId, nonce }) {
         assert.deepEqual(communityAddress, address);
+        const controller = web2Owner.address.toLowerCase() as `0x${string}`;
+        const observedAt = clock();
+        const expiresAt = observedAt + 60;
+        if (address.kind === "hns" && address.name.includes(".")) {
+          return registry.sign<HnsChildNameControl>({
+            schema: "pirate.hns-child-name-control/1",
+            communityAddress: address,
+            controller,
+            active: true,
+            operationId,
+            nonce,
+            observedAt,
+            expiresAt,
+            attestation: {
+              method: "hns-dnssec-txt",
+              dnssecValidated: true,
+              txtOwner: "_pirate-control." + address.name,
+              txtValue: "pirate-hns-controller=" + controller,
+            },
+          }) as unknown as SignedRecord<NameControl>;
+        }
         return registry.sign<NameControl>({
           schema: "pirate.name-control/1",
           communityAddress: address,
-          controller: web2Owner.address.toLowerCase() as `0x${string}`,
+          controller,
           active: true,
           operationId,
           nonce,
-          observedAt: clock(),
-          expiresAt: clock() + 60,
+          observedAt,
+          expiresAt,
         });
       },
     }),

@@ -4,6 +4,10 @@ import { registerHooks } from "node:module";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { HostedOriginOriginal } from "../apps/community-wizard/server/web2-hosted-origin.ts";
+import {
+  verifyRecord,
+} from "../deploy/linux/installed-records.ts";
 import {
   createHostedOriginSelector,
   readPrivateHostedInstallationRegistry,
@@ -12,6 +16,7 @@ import {
   type HostedWeb2ServiceDependencies,
 } from "../deploy/linux/web2-hosted-service.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
+import { hashJson } from "../packages/community/common.ts";
 import { hostedInstallationOrigin } from "../services/hosted-origin-issuer.ts";
 import { policyDocument } from "../packages/community/hosted-enrollment.ts";
 import {
@@ -21,7 +26,11 @@ import {
 import { hostedOriginFixture } from "./fixtures/web2-hosted-origin.ts";
 import { web2Owner } from "./fixtures/web2-first-song-chain.ts";
 
-async function provisionHostedStartup(t: TestContext, kind: "ens" | "hns") {
+async function provisionHostedStartup(
+  t: TestContext,
+  kind: "ens" | "hns",
+  name?: string,
+) {
   const f = await hostedOriginFixture(t);
   const installationId = f.inputs.hostInstallationId!;
   const named = await pairedNamedOrigin(
@@ -30,6 +39,7 @@ async function provisionHostedStartup(t: TestContext, kind: "ens" | "hns") {
     installationId,
     kind,
     f.inputs.clock,
+    name ? { name } : undefined,
   );
   const releaseSigner = fixtureOriginSigner("release");
   const registrySigner = fixtureOriginSigner("hosted-registry");
@@ -515,20 +525,31 @@ test("hosted Linux startup fails closed when dependencies are missing or mismatc
   assert.equal(named.count(), 0);
 });
 
-for (const kind of ["ens", "hns"] as const) {
+const hostedStartupCases: ReadonlyArray<{
+  kind: "ens" | "hns";
+  name?: string;
+  label: string;
+}> = [
+  { kind: "ens", label: "ens" },
+  { kind: "hns", label: "hns" },
+  { kind: "hns", name: "records.sound", label: "hns child (records.sound)" },
+];
+
+for (const { kind, name, label } of hostedStartupCases) {
   test(
-    kind +
+    label +
       " hosted Linux startup verifies trust and preserves reservation across restart",
     async (t) => {
       const {
         f,
         named,
+        installationId,
         cfg,
         configurationFile,
         registrySigner,
         registryFile,
         hosted,
-      } = await provisionHostedStartup(t, kind);
+      } = await provisionHostedStartup(t, kind, name);
 
       // Startup 1: authenticate persisted registry file and verify through the actual Linux startup path.
       await withInstalledServiceHooks(async ({ runHostedWeb2Service }) => {
@@ -552,14 +573,40 @@ for (const kind of ["ens", "hns"] as const) {
       assert.deepEqual(firstBoot.supportedCommunityAddresses, [kind]);
       assert.equal(named.count(), 0);
 
-      const prepared = await f.prepare(named.address, {
-        controller: web2Owner.address.toLowerCase(),
-      });
+      const controller = web2Owner.address.toLowerCase();
+      const prepared = await f.prepare(named.address, { controller });
       assert.equal(prepared.selection?.origin, named.origin);
+      assert.equal(new URL(prepared.selection!.origin).protocol, "https:");
       assert.equal(named.count(), 1);
 
+      const persisted = (await f.read()) as {
+        hostedOrigin?: HostedOriginOriginal;
+        request?: { originOperationId?: string };
+      };
+      assert.ok(persisted.hostedOrigin);
+      const { binding, verification, allocation } = persisted.hostedOrigin;
+      assert.ok(allocation);
+      assert.equal(binding.schema, "pirate.community-origin-binding/1");
+      assert.deepEqual(binding.communityAddress, named.address);
+      assert.equal(binding.displayName, named.address.name);
+      assert.equal(binding.controller, controller);
+      assert.equal(binding.hostInstallationId, installationId);
+      assert.equal(binding.zone, named.scope.zone);
+
+      const expectedOperationId = hashJson(binding);
+      const verifiedName = verifyRecord(verification, named.scope.verifier);
+      assert.equal(verifiedName.schema, "pirate.verified-community-name/1");
+      assert.equal(verifiedName.operationId, expectedOperationId);
+
+      const allocatedOrigin = verifyRecord(allocation, named.scope.issuer);
+      assert.equal(allocatedOrigin.schema, "pirate.allocated-community-origin/1");
+      assert.equal(allocatedOrigin.operationId, expectedOperationId);
+      assert.equal(allocatedOrigin.origin, named.origin);
+      assert.equal(new URL(allocatedOrigin.origin).protocol, "https:");
+      assert.equal(persisted.request?.originOperationId, expectedOperationId);
+
       // Restart 2: re-read the persisted signed registry from disk, re-verify startup,
-      // and confirm identical selection with zero duplicate reservation.
+      // and confirm identical selection and persisted binding with zero duplicate reservation.
       await withInstalledServiceHooks(async ({ runHostedWeb2Service }) => {
         await assert.rejects(runHostedWeb2Service(configurationFile, hosted), {
           code: "ENOENT",
@@ -570,6 +617,7 @@ for (const kind of ["ens", "hns"] as const) {
       const secondBoot = await f.restart();
       assert.deepEqual(secondBoot.supportedCommunityAddresses, [kind]);
       assert.deepEqual(secondBoot.selection, prepared.selection);
+      assert.deepEqual((await f.read()).hostedOrigin, persisted.hostedOrigin);
       assert.equal(named.count(), 1);
 
       // Restart 3 (negative): tampering with the persisted registry fails closed on restart.
