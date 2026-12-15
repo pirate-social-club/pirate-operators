@@ -20,6 +20,43 @@ async function checkMobileAndDesktopLayout(page: Page, label: string, rail: bool
   await page.setViewportSize({ width: 1280, height: 720 });
 }
 
+async function checkSessionHeaderNoOverlap(page: Page, label: string) {
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    expect(await page.evaluate(setupLayoutProblems, { rail: false }), `${label} layout at ${width}`).toEqual([]);
+    const geometry = await page.evaluate(() => {
+      const header = document.querySelector("header");
+      const title = header?.querySelector("span");
+      const badge = document.querySelector("[data-session-remaining]");
+      if (!header || !title || !badge) return null;
+      const h = header.getBoundingClientRect();
+      const t = title.getBoundingClientRect();
+      const b = badge.getBoundingClientRect();
+      return {
+        innerWidth,
+        header: { top: h.top, bottom: h.bottom },
+        title: { right: t.right },
+        badge: { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height },
+      };
+    });
+    expect(geometry, `${label} header geometry at ${width}`).not.toBeNull();
+    expect(geometry!.badge.width).toBeGreaterThan(0);
+    expect(geometry!.badge.height).toBeGreaterThan(0);
+    expect(geometry!.badge.left, `${label} badge overlaps title at ${width}`).toBeGreaterThanOrEqual(
+      geometry!.title.right + 8,
+    );
+    expect(geometry!.badge.right, `${label} badge overflows viewport at ${width}`).toBeLessThanOrEqual(
+      geometry!.innerWidth + 0.5,
+    );
+    expect(geometry!.badge.top).toBeGreaterThanOrEqual(geometry!.header.top - 0.5);
+    expect(geometry!.badge.bottom).toBeLessThanOrEqual(geometry!.header.bottom + 0.5);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 async function openLiveWizard(
   page: Page,
   context: BrowserContext,
@@ -167,6 +204,29 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     const w = await openLiveWizard(page, context);
     const { f, heading } = w;
     try {
+      // First verify the widest countdown format (59m 59s) does not overlap the header on desktop or mobile.
+      await page.route(
+        "**/api/web2/state",
+        async (route) => {
+          const response = await route.fetch();
+          await route.fulfill({
+            response,
+            headers: {
+              ...response.headers(),
+              "x-pirate-session-remaining-seconds": "3599",
+            },
+          });
+        },
+        { times: 1 },
+      );
+      await w.open();
+      await expect(heading("Your community is live")).toBeVisible();
+      const badge = page.locator("[data-session-remaining]");
+      await expect(badge).toBeVisible();
+      await expect(badge).toHaveAttribute("aria-live", "off");
+      await expect(badge).toContainText(/Session 59m 5[0-9]s/);
+      await checkSessionHeaderNoOverlap(page, "live-with-long-session-badge");
+
       // Inject a short X-Pirate-Session-Remaining-Seconds header on authenticated state responses.
       await page.route("**/api/web2/state", async (route) => {
         const response = await route.fetch();
@@ -179,10 +239,9 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
 
       await w.open();
       await expect(heading("Your community is live")).toBeVisible();
-      const badge = page.locator("[data-session-remaining]");
       await expect(badge).toBeVisible();
       await expect(badge).toContainText(/Session \d+s/);
-      await checkMobileAndDesktopLayout(page, "live-with-session-badge", false);
+      await checkSessionHeaderNoOverlap(page, "live-with-short-session-badge");
 
       // Retain a pending storage request id to verify expiry preserves pending activity
       // while clearing any typed secret in the detour field.

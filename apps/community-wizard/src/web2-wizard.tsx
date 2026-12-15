@@ -2,7 +2,6 @@ import { createEffect, createSignal, Match, onSettled, Show, Switch } from "soli
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
-import { cn } from "./design-system.ts";
 import {
   AddCommunityAddressPage,
   CommunityDomainsPage,
@@ -52,10 +51,9 @@ import {
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
 import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
+import { SessionFrame } from "./setup/session-badge.tsx";
 import {
   createSessionAnchor,
-  formatSessionRemaining,
-  isSessionWarning,
   remainingSessionSeconds,
   shouldExpireSessionLocally,
   type SessionCountdownAnchor,
@@ -413,6 +411,7 @@ export function Web2Wizard() {
       if (next === "wallet" || next === "storage" || next === "speech") next = "addresses";
     }
     setAddressError(undefined);
+    setToken("");
     setStorageError(undefined);
     speechKey.clear();
     setConnectError(undefined);
@@ -435,6 +434,8 @@ export function Web2Wizard() {
           openStorageDetour();
         }
         if (step === "speech") {
+          setToken("");
+          setStorageError(undefined);
           setStorageDetour(false);
           setSpeechDetour(true);
         }
@@ -1418,25 +1419,7 @@ export function Web2Wizard() {
   };
 
   return (
-    <div class="web2-setup relative">
-      <Show when={failure()?.kind !== "session-ended" && sessionRemaining() !== undefined}>
-        <div
-          aria-label={`Session time remaining ${formatSessionRemaining(sessionRemaining()!)}`}
-          class="pointer-events-none absolute end-5 top-0 z-10 flex h-16 items-center lg:end-8"
-          data-session-remaining={sessionRemaining()}
-        >
-          <span
-            class={cn(
-              "rounded-full border border-border-soft bg-background/90 px-2.5 py-1 text-xs font-medium tabular-nums leading-4 sm:text-sm sm:leading-5",
-              isSessionWarning(sessionRemaining()!)
-                ? "border-destructive text-destructive-text"
-                : "text-muted-foreground",
-            )}
-          >
-            Session {formatSessionRemaining(sessionRemaining()!)}
-          </span>
-        </div>
-      </Show>
+    <SessionFrame ended={failure()?.kind === "session-ended"} remainingSeconds={sessionRemaining()}>
       <SetupNav value={nav}>
         <Switch fallback={<WaitPage kind="resuming" />}>
           <Match when={failure()?.kind === "connection-lost"}>
@@ -1773,6 +1756,6 @@ export function Web2Wizard() {
           </Match>
         </Switch>
       </SetupNav>
-    </div>
+    </SessionFrame>
   );
 }
