@@ -703,3 +703,207 @@ test("operator overview excludes expired credits before the 5000-row liability c
     await f.dispose();
   }
 });
+
+test("opening intent on poll=true and pending intent on poll=false expire with HTTP 410 after 30 days while preserving pre-expiry opening non-replay", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const [singer1, singer2] = f.principals;
+    const context = {
+      communityId: rewardHash(720) as `0x${string}`,
+      origin: "https://community.example",
+    };
+    const cookies = ["e".repeat(64), "f".repeat(64)];
+    await f.settle("offer_intent_exp_01", "51");
+    const offer = await f.store.offer("offer_intent_exp_01");
+    const settledAt = offer.settled_at!;
+    const sessionExpiry = Date.now() + 365 * 24 * 60 * 60 * 1000;
+    for (const [i, p] of [singer1, singer2].entries()) {
+      await f.db
+        .prepare(
+          "INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES(?,?,?,?,?,?,?)",
+        )
+        .bind(
+          hashText(cookies[i]!),
+          context.communityId,
+          context.origin,
+          p.accountId,
+          `binding_${i}`,
+          `csrf_exp_${i}`,
+          sessionExpiry,
+        )
+        .run();
+    }
+
+    let openCalls = 0;
+    let failOpen = false;
+    let subjectCalls = 0;
+    const ports = {
+      db: f.db,
+      profile: rewardTestProfile,
+      chain: f.chain,
+      verification: {
+        open: async (
+          ...args: Parameters<typeof f.provider.open>
+        ) => {
+          openCalls += 1;
+          if (failOpen) {
+            throw new CommunityError("very_transport_uncertain", 503);
+          }
+          return f.provider.open(...args);
+        },
+        subject: async (
+          ...args: Parameters<typeof f.provider.subject>
+        ) => {
+          subjectCalls += 1;
+          return f.provider.subject(...args);
+        },
+      },
+      sources: f.sources,
+      now: f.now,
+      songs: async () => [{ songKey: rewardHash(500), title: "Intent expiry" }],
+    };
+    async function call(
+      who: number,
+      path: string,
+      method = "GET",
+      body: unknown = {},
+    ) {
+      const headers = new Headers({
+        cookie: `__Host-community_session=${cookies[who]!}`,
+      });
+      if (method !== "GET") {
+        headers.set("origin", context.origin);
+        headers.set("content-type", "application/json");
+        headers.set("x-csrf-token", `csrf_exp_${who}`);
+      }
+      try {
+        return (await rewardsCommunityApi(
+          new Request(context.origin + path, {
+            method,
+            headers,
+            ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
+          }),
+          ports,
+          context,
+          new Headers(),
+        ))!;
+      } catch (error) {
+        if (error instanceof CommunityError)
+          return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    }
+
+    // 10 seconds before the 30-day deadline so the 5-minute intent TTL extends past expiry.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS - 10_000);
+
+    // Singer 1 hits an uncertain open failure, leaving a durable opening row.
+    failOpen = true;
+    const failedOpenRes = await call(
+      0,
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(failedOpenRes.status, 503);
+    assert.equal(openCalls, 1);
+
+    // Immediate retry before expiry preserves non-replay state='opening' without calling open() again.
+    const retryOpenRes = await call(
+      0,
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(retryOpenRes.status, 200);
+    const openingView = (await retryOpenRes.json()) as {
+      intent_id: string;
+      state: string;
+      launch_url: string | null;
+    };
+    assert.equal(openingView.state, "opening");
+    assert.equal(openingView.launch_url, null);
+    assert.equal(openCalls, 1);
+    assert.equal(subjectCalls, 0);
+
+    // Singer 2 opens a pending intent before the deadline.
+    failOpen = false;
+    const pendingRes = await call(
+      1,
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(pendingRes.status, 200);
+    const pendingView = (await pendingRes.json()) as {
+      intent_id: string;
+      state: string;
+      launch_url: string | null;
+    };
+    assert.equal(pendingView.state, "pending");
+    assert.ok(pendingView.launch_url?.startsWith("veros://verify?"));
+    f.subjects.set("provider_1", "3003");
+
+    // Cross the 30-day expiry boundary while both intents are still within their 5-minute TTL.
+    f.setNow(settledAt + REWARD_CLAIM_EXPIRY_MS);
+
+    // Opening intent on poll=true (POST .../complete) must expire in D1 and return 410.
+    const openingCompleteRes = await call(
+      0,
+      `/api/rewards/verification-intents/${openingView.intent_id}/complete`,
+      "POST",
+    );
+    assert.equal(openingCompleteRes.status, 410);
+    assert.deepEqual(await openingCompleteRes.json(), {
+      error: "reward_credit_expired",
+    });
+
+    // Pending intent on poll=false (GET .../verification-intents/:id) must expire in D1 and return 410.
+    const pendingReadRes = await call(
+      1,
+      `/api/rewards/verification-intents/${pendingView.intent_id}`,
+      "GET",
+    );
+    assert.equal(pendingReadRes.status, 410);
+    assert.deepEqual(await pendingReadRes.json(), {
+      error: "reward_credit_expired",
+    });
+
+    assert.equal(
+      subjectCalls,
+      0,
+      "expired opening/pending intent reads must never call provider.subject",
+    );
+
+    const openingRow = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url FROM reward_verification_intents WHERE intent_id=?",
+        openingView.intent_id,
+      )
+      .first<{ state: string; key_hex: string; launch_url: string }>();
+    assert.deepEqual(openingRow, {
+      state: "expired",
+      key_hex: "",
+      launch_url: "",
+    });
+
+    const pendingRow = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url FROM reward_verification_intents WHERE intent_id=?",
+        pendingView.intent_id,
+      )
+      .first<{ state: string; key_hex: string; launch_url: string }>();
+    assert.deepEqual(pendingRow, {
+      state: "expired",
+      key_hex: "",
+      launch_url: "",
+    });
+
+    const subjectCount = await f.store
+      .statement(
+        "SELECT COUNT(*) AS n FROM reward_subjects WHERE program_id=?",
+        rewardTestProfile.programId,
+      )
+      .first<{ n: number }>();
+    assert.equal(subjectCount?.n, 0);
+  } finally {
+    await f.dispose();
+  }
+});
