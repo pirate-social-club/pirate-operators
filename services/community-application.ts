@@ -485,6 +485,200 @@ function configuredMirrors(raw: string | undefined): readonly string[] {
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 /** Where this warm process last finished an authenticated Directory read. */
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
+
+const FIRST_SONG_READY_TTL_MS = 60_000;
+const FIRST_SONG_REFRESH_INTERVAL_MS = 30_000;
+const FIRST_SONG_FAILURE_BACKOFF_MS = 10_000;
+const FIRST_SONG_REFRESH_TIMEOUT_MS = 15_000;
+const FIRST_SONG_STUCK_REFRESH_MS = 20_000;
+const FIRST_SONG_READINESS_MAX_SCOPES_PER_DB = 16;
+
+interface FirstSongReadinessEntry {
+  ready: boolean;
+  expiresAt: number;
+  nextRefreshAt: number;
+  inFlightId?: number;
+  inFlightStartedAt?: number;
+}
+
+const firstSongReadinessByDb = new WeakMap<
+  D1Database,
+  Map<string, FirstSongReadinessEntry>
+>();
+const readinessObjectIds = new WeakMap<object, number>();
+let nextReadinessObjectId = 1;
+let nextReadinessRefreshId = 1;
+
+function readinessObjectId(value: object | undefined): number {
+  if (!value) return 0;
+  let id = readinessObjectIds.get(value);
+  if (id === undefined) {
+    id = nextReadinessObjectId++;
+    readinessObjectIds.set(value, id);
+  }
+  return id;
+}
+
+function firstSongReadinessScopeKey(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  provided?: CommunityDependencies,
+): string {
+  return canonical({
+    deployment,
+    planId: env.PLAN_ID ?? "",
+    profileHash: env.APPLICATION_PROFILE_HASH ?? "",
+    mirrors: env.COMMUNITY_MIRRORS_JSON ?? "",
+    mediaId: readinessObjectId(env.MEDIA),
+    custom: provided
+      ? {
+          configurationId: readinessObjectId(provided.configuration),
+          freshConfigurationId: readinessObjectId(provided.freshConfiguration),
+          publicReadsId: readinessObjectId(provided.publicReads),
+          clientId: readinessObjectId(provided.publicReads?.client),
+          transportId: readinessObjectId(provided.publicReads?.transport),
+          contentCacheId: readinessObjectId(provided.publicReads?.contentCache),
+          configurationHistoryId: readinessObjectId(
+            provided.publicReads?.configurationHistory,
+          ),
+        }
+      : null,
+  });
+}
+
+function getFirstSongReadinessEntry(
+  db: D1Database,
+  scopeKey: string,
+): FirstSongReadinessEntry {
+  let scopes = firstSongReadinessByDb.get(db);
+  if (!scopes) {
+    scopes = new Map();
+    firstSongReadinessByDb.set(db, scopes);
+  }
+  let entry = scopes.get(scopeKey);
+  if (!entry) {
+    if (scopes.size >= FIRST_SONG_READINESS_MAX_SCOPES_PER_DB) {
+      const oldest = scopes.keys().next().value;
+      if (oldest !== undefined) scopes.delete(oldest);
+    }
+    entry = { ready: false, expiresAt: 0, nextRefreshAt: 0 };
+    scopes.set(scopeKey, entry);
+  }
+  return entry;
+}
+
+function invalidateFirstSongReadiness(db: D1Database) {
+  const scopes = firstSongReadinessByDb.get(db);
+  if (!scopes) return;
+  for (const entry of scopes.values()) {
+    entry.nextRefreshAt = 0;
+    entry.inFlightId = undefined;
+    entry.inFlightStartedAt = undefined;
+  }
+}
+
+async function runBoundedFirstSongReadinessRefresh(
+  entry: FirstSongReadinessEntry,
+  refreshId: number,
+  now: () => number,
+  gate: Promise<void>,
+  refresh: () => Promise<boolean>,
+): Promise<void> {
+  await gate;
+  if (entry.inFlightId !== refreshId) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ok = false;
+  try {
+    ok = await Promise.race([
+      refresh().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(
+          () => resolve(false),
+          FIRST_SONG_REFRESH_TIMEOUT_MS,
+        );
+        (timer as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } catch {
+    ok = false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (entry.inFlightId !== refreshId) return;
+  const finishedAt = now();
+  entry.inFlightId = undefined;
+  entry.inFlightStartedAt = undefined;
+  if (ok) {
+    entry.ready = true;
+    entry.expiresAt = finishedAt + FIRST_SONG_READY_TTL_MS;
+    entry.nextRefreshAt = finishedAt + FIRST_SONG_REFRESH_INTERVAL_MS;
+  } else {
+    entry.ready = false;
+    entry.expiresAt = 0;
+    entry.nextRefreshAt = finishedAt + FIRST_SONG_FAILURE_BACKOFF_MS;
+  }
+}
+
+function readFirstSongReadiness(input: {
+  env: CommunityEnv;
+  deployment: CommunityDeploymentProfile;
+  provided?: CommunityDependencies;
+  now: () => number;
+  refresh: () => Promise<boolean>;
+}): boolean {
+  const at = input.now();
+  const scopeKey = firstSongReadinessScopeKey(
+    input.env,
+    input.deployment,
+    input.provided,
+  );
+  const entry = getFirstSongReadinessEntry(input.env.DB, scopeKey);
+  const ready = entry.ready && at < entry.expiresAt;
+  if (!ready && entry.ready) {
+    entry.ready = false;
+    entry.expiresAt = 0;
+  }
+  const waitUntil = input.env.LIVE_WAIT_UNTIL;
+  if (!waitUntil) return ready;
+  const inFlightStuck =
+    entry.inFlightId !== undefined &&
+    entry.inFlightStartedAt !== undefined &&
+    at - entry.inFlightStartedAt >= FIRST_SONG_STUCK_REFRESH_MS;
+  if (inFlightStuck) {
+    entry.inFlightId = undefined;
+    entry.inFlightStartedAt = undefined;
+  }
+  if (entry.inFlightId === undefined && (inFlightStuck || at >= entry.nextRefreshAt)) {
+    const refreshId = nextReadinessRefreshId++;
+    entry.inFlightId = refreshId;
+    entry.inFlightStartedAt = at;
+    let startRefresh!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      startRefresh = resolve;
+    });
+    const task = runBoundedFirstSongReadinessRefresh(
+      entry,
+      refreshId,
+      input.now,
+      gate,
+      input.refresh,
+    );
+    try {
+      waitUntil(task);
+    } catch {
+      if (entry.inFlightId === refreshId) {
+        entry.inFlightId = undefined;
+        entry.inFlightStartedAt = undefined;
+        entry.nextRefreshAt = at + FIRST_SONG_FAILURE_BACKOFF_MS;
+      }
+      startRefresh();
+      void task.catch(() => {});
+      return ready;
+    }
+    startRefresh();
+  }
+  return ready;
+}
 function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
   return Boolean(
     env.DANCE_PRIVATE_V2_INPUTS ||
@@ -933,7 +1127,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
       privateDance:actual.privateDance,
-      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images)});
+      business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)});
   } catch(error) {
     if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
@@ -968,6 +1162,7 @@ async function communityFetchBusiness(
   /** The timer those dependencies record their chain calls in. */
   timing = new RequestTiming(),
   images?: CommunityImages,
+  providedPorts?: CommunityDependencies,
 ): Promise<Response> {
   const deployment=ports?.deployment??deploymentProfile(env);
   const web2 = isWeb2Deployment(deployment);
@@ -1606,16 +1801,23 @@ async function communityFetchBusiness(
       );
       await ensureCommunityIdentity(env.DB, context);
       const creatorHealth = creatorAvailable().catch(() => false);
-      let publicReady = false;
-      try {
-        publicReady = await firstSongPublicReady(
-          env.DB,
-          await configuration(),
-          publicReads,
-        );
-      } catch {
-        /* A private job is never public readiness evidence. */
-      }
+      const publicReady = readFirstSongReadiness({
+        env,
+        deployment,
+        provided: providedPorts,
+        now: ports.now ?? Date.now,
+        refresh: async () => {
+          const refreshPorts = providedPorts ? ports : dependencies(env);
+          const refreshPublicReads = refreshPorts.publicReads ?? {
+            client: megaethReadClient(undefined, deployment.rpcUrl),
+            profile: publicPostsProfile(deployment),
+          };
+          const currentConfig = checkedConfiguration(
+            await refreshPorts.configuration(),
+          );
+          return firstSongPublicReady(env.DB, currentConfig, refreshPublicReads);
+        },
+      });
       const danceOwnerContextExpiresAt =
         env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT &&
         /^[1-9][0-9]{0,15}$/.test(env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT)
@@ -3019,6 +3221,7 @@ export async function communityQueue(
           ports.releaseRuntime?.(activeConfig) ??
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
         const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
+        if (phase === "published") invalidateFirstSongReadiness(env.DB);
         published ||= web2 && phase === "published";
       }
       message.ack();
@@ -3035,8 +3238,16 @@ export async function communityQueue(
 }
 
 export default {
-  fetch(request, env) {
-    return communityFetch(request, env);
+  fetch(request, env, ctx) {
+    const requestEnv =
+      ctx && !env.LIVE_WAIT_UNTIL
+        ? {
+            ...env,
+            LIVE_WAIT_UNTIL: (promise: Promise<unknown>) =>
+              ctx.waitUntil(promise),
+          }
+        : env;
+    return communityFetch(request, requestEnv);
   },
   async queue(batch: MessageBatch<CommunityQueueJob>, env: CommunityEnv) {
     await communityQueue(batch, env);
