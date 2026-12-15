@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
-import { createServer as tcpServer } from "node:net";
 import { createServer, request, type RequestOptions } from "node:https";
 import {
   mkdir,
@@ -20,18 +19,17 @@ import {
   processIdentity,
 } from "../../deploy/linux/backend-state.ts";
 import type { PublicIngress } from "../../deploy/linux/public-ingress.ts";
+import { allocateDistinctLoopbackPorts } from "./distinct-loopback-ports.ts";
 
 const execute = promisify(execFile);
+export async function availablePorts(
+  count: number,
+  exclude: Iterable<number> = [],
+): Promise<number[]> {
+  return allocateDistinctLoopbackPorts(count, exclude);
+}
 export async function availablePort() {
-  const server = tcpServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert(address && typeof address !== "string");
-  await new Promise<void>((resolve, reject) =>
-    server.close((e) => (e ? reject(e) : resolve())),
-  );
-  return address.port;
+  return (await availablePorts(1))[0]!;
 }
 export async function ingressFixture() {
   const parent = process.env.TMPDIR,
@@ -98,8 +96,7 @@ export async function ingressFixture() {
   try {
     const address = upstream.address();
     assert(address && typeof address !== "string");
-    const httpsPort = await availablePort(),
-      httpPort = await availablePort();
+    const [httpsPort, httpPort] = await availablePorts(2, [address.port]);
     const process = await processIdentity(globalThis.process.pid);
     assert(process);
     const lease = await acquireOperation(

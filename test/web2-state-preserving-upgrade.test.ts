@@ -169,7 +169,7 @@ import {
   httpsCall,
   loadMigrationAndSchemaPlan,
   releaseSafeTempRoot,
-  reserveLoopbackPort,
+  reserveDistinctLoopbackPorts,
   restoreWritable,
   runOperatorCli,
   waitForUpstreamReady,
@@ -1481,7 +1481,8 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
   const durableScope = hash("durable-scope:" + installationId);
   const origin = "https://upgrade-real-docker.example";
   const originHost = new URL(origin).host;
-  const upstreamPort = await reserveLoopbackPort();
+  const [upstreamPort, bridgeRelayPort, ingressHttpPort, ingressHttpsPort] =
+    await reserveDistinctLoopbackPorts(4);
   const upstreamServerName = "pirate-app.internal";
   const networkName = `pirate-upgrade-net-${suffix}`;
   const gen1ContainerName = `pirate-real-gen1-${suffix}`;
@@ -1522,7 +1523,6 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
   const networkId = netInfo.Id;
   const hostedUrl = new URL(hosted.proxyUrl);
   const hostedPort = Number(hostedUrl.port);
-  const bridgeRelayPort = await reserveLoopbackPort();
   const bridgeRelay = createNetServer((client) => {
     const upstream = createNetConnection(hostedPort, "127.0.0.1");
     client.pipe(upstream);
@@ -1580,8 +1580,6 @@ test("real local Docker daemon executes operator CLI upgrade with daemon-effecti
 
   const tls = await generateSelfSignedTls(dirs.secrets, upstreamServerName);
   const upstreamCa = await readFile(tls.certificateFile);
-  const ingressHttpPort = await reserveLoopbackPort();
-  const ingressHttpsPort = await reserveLoopbackPort();
   const ingressCertDir = join(dirs.secrets, "ingress-tls");
   await mkdir(ingressCertDir, { recursive: true, mode: 0o700 });
   const ingressTls = await generateSelfSignedTls(ingressCertDir, originHost);
@@ -2934,6 +2932,14 @@ test("S4 zero-effect rollback refusal, zero-vs-partial rollback recovery, offlin
 
   const startedGen2 = (await f1.docker.readState()).containers[0]!;
   assert.equal(startedGen2.State.Running, true);
+  await waitForUpstreamReady(
+    f1.upstreamPort,
+    f1.upstreamCa,
+    f1.upstreamServerName,
+    f1.originHost,
+    60_000,
+    { logFile: f1.containerLogFile },
+  );
   await execFileAsync(f1.docker.docker, ["container", "stop", "--time", "30", startedGen2.Id]);
   await rm(join(f1.dirs.readiness, "web2-initialize-receipt.json"), { force: true });
 
@@ -3439,8 +3445,7 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
       },
       wizardDir,
     );
-    const frontPort = await reserveLoopbackPort();
-    const innerPort = await reserveLoopbackPort();
+    const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
     try {
       const paired = await startPairedOperator({
         installationId: f.installationId,
@@ -3777,8 +3782,7 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
   await mkdir(serviceWizardDir, { recursive: true, mode: 0o700 });
   await mkdir(serviceNonceDir, { recursive: true, mode: 0o700 });
 
-  const frontPort = await reserveLoopbackPort();
-  const innerPort = await reserveLoopbackPort();
+  const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
   const serviceConfigPath = join(serviceDir, "web2-local-installation.json");
   const runtimeProfilePath = join(serviceDir, "web2-runtime-profile.json");
   const backendConfigPath = join(serviceSecretsDir, "backend.json");
@@ -4454,8 +4458,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
   await chmod(serviceBootDir, 0o700);
   await mkdir(serviceWizardDir, { recursive: true, mode: 0o700 });
   await mkdir(serviceNonceDir, { recursive: true, mode: 0o700 });
-  const frontPort = await reserveLoopbackPort();
-  const innerPort = await reserveLoopbackPort();
+  const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
   const serviceConfigPath = join(serviceBootDir, "web2-local-installation.json");
   const runtimeProfilePath = join(serviceBootDir, "web2-runtime-profile.json");
   const backendConfigPath = join(serviceSecretsDir, "backend.json");
@@ -6291,8 +6294,7 @@ test("successor-only serviceSpeech boot promotion authenticates signed managedIn
   });
   assert.equal(gen1Check.status, 200);
 
-  const frontPort = await reserveLoopbackPort();
-  const innerPort = await reserveLoopbackPort();
+  const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
   const serviceConfigPath = join(serviceDir, "web2-local-installation.json");
   const runtimeProfilePath = join(serviceDir, "web2-runtime-profile.json");
   const backendConfigPath = join(serviceSecretsDir, "backend.json");

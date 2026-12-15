@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readFile, realpath, rename } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { dirname, join } from "node:path";
 import { Miniflare } from "miniflare";
@@ -190,6 +191,35 @@ if (
   );
   assert(health.ok, "community_dance_renderer_unhealthy");
 }
+
+// Bind the HTTPS listener before Miniflare + D1 initialization so the loopback
+// port stays reserved across slow cold boots; return 503 until initialized, then
+// switch to the live request handler synchronously.
+const [tlsKey, tlsCert] = await Promise.all([
+  readFile(graph.tls.keyFile),
+  readFile(graph.tls.certificateFile),
+]);
+const colon = graph.listenAddress.lastIndexOf(":");
+assert(colon > 0, "listen_address_invalid");
+const listenHost = graph.listenAddress.slice(0, colon);
+const listenPort = Number(graph.listenAddress.slice(colon + 1));
+let readyHandler: ((req: IncomingMessage, res: ServerResponse) => void) | undefined;
+const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+  if (!readyHandler) {
+    res.statusCode = 503;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ error: "disposable_container_initializing" }));
+    return;
+  }
+  readyHandler(req, res);
+});
+await new Promise<void>((resolve, reject) => {
+  server.once("error", reject);
+  server.listen(listenPort, listenHost, () => {
+    server.removeListener("error", reject);
+    resolve();
+  });
+});
 
 const mf = new Miniflare({
   modules: true,
@@ -410,17 +440,7 @@ const env: LinuxCommunityEnv = {
   ...actorBindings,
 } as unknown as LinuxCommunityEnv;
 
-const [tlsKey, tlsCert] = await Promise.all([
-  readFile(graph.tls.keyFile),
-  readFile(graph.tls.certificateFile),
-]);
-
-const colon = graph.listenAddress.lastIndexOf(":");
-assert(colon > 0, "listen_address_invalid");
-const listenHost = graph.listenAddress.slice(0, colon);
-const listenPort = Number(graph.listenAddress.slice(colon + 1));
-
-const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
+readyHandler = (req, res) => {
   void (async () => {
     try {
       const host = req.headers.host ?? new URL(activePlan.draft.origin).host;
@@ -480,15 +500,7 @@ const server = createHttpsServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
       );
     }
   })();
-});
-
-await new Promise<void>((resolve, reject) => {
-  server.once("error", reject);
-  server.listen(listenPort, listenHost, () => {
-    server.removeListener("error", reject);
-    resolve();
-  });
-});
+};
 
 let shuttingDown = false;
 const shutdown = async () => {
