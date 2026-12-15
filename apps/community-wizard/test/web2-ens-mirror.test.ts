@@ -1,0 +1,1042 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { base36 } from "multiformats/bases/base36";
+import { CID } from "multiformats/cid";
+import { identity } from "multiformats/hashes/identity";
+import { sha256 } from "multiformats/hashes/sha2";
+import { encodeAbiParameters, encodeFunctionResult, parseAbi, type Hex } from "viem";
+import { CommunityError } from "../../../packages/community/common.ts";
+import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
+import { directoryV3Build } from "../../../packages/community/web2-directory.ts";
+import {
+  signRecord,
+  type TrustAnchor,
+} from "../../../deploy/linux/installed-records.ts";
+import {
+  deriveWeb2EnsMirrorSuccessorInputs,
+  openProductionWeb2EnsMirror,
+  readSignedWeb2EnsMirrorAdmission,
+  type Web2EnsMirrorAdmission,
+} from "../../../deploy/linux/web2-ens-mirror.ts";
+import { validateProductionWeb2BootstrapConfiguration } from "../../../deploy/linux/web2-production-bootstrap.ts";
+import type { Web2InstallPlan } from "../../../deploy/linux/web2-profile-authority.ts";
+import type { Web2RuntimeBindingPolicy } from "../../../deploy/linux/web2-runtime-binding.ts";
+import { encodeIpnsContenthash } from "../server/ens-contenthash.ts";
+import {
+  canonicalBareIpnsKey,
+  classifyEnsPublishOutage,
+  createOriginMirrorAdmissionVerifier,
+  createWeb2EnsMirrorSetup,
+  validateEnsMirrorConfig,
+  type CheckedListenerReceipt,
+  type EnsListenerProvider,
+  type Web2EnsMirrorSelection,
+} from "../server/web2-ens-mirror.ts";
+import {
+  ensCheckAlert,
+  ensContentValue,
+  ensMirrorIsConnected,
+  ensPublishAlert,
+  ensRecordStatus,
+  ensRowSummary,
+  normalizeEnsMirrorName,
+} from "../src/setup/ens-mirror-model.ts";
+
+// Failure modes this offline integration suite protects against:
+// 1. Accepting an unverified, malformed, or mismatched listener receipt or CAR
+//    whose communityId, canonicalOrigin, or CAR SHA-256 does not match the
+//    verified ordinary Web2 selection.
+// 2. Allowing browser requests to supply filesystem paths, RPC URLs, key labels,
+//    IPNS creation flags, or raw storage tokens.
+// 3. Leaking the mediaStorage token into disk state, views, outcomes, or
+//    sanitized outage errors, or reading the token outside ens-publish.
+// 4. Publishing without explicit operator confirmation bound to the reviewed
+//    rootCid, carSha256, and saved ENS name, or silently creating a second IPNS
+//    key after one was already persisted.
+// 5. Collapsing ENS RPC/provider outages into "missing" ("Not found yet"),
+//    swallowing malformed 502 provider responses as "unavailable", or letting
+//    read-only Check again mutate IPNS or touch the storage token.
+// 6. Carrying a stale "Found" check observation across an ENS name change, or
+//    showing green Connected before check=found, publishedCid=checkedCid, and
+//    mirrorAdmission=admitted all hold.
+// 7. Accepting fixture:true on client bootstrap readback, silently dropping
+//    configured mirrors on read errors, or modifying signed releases instead of
+//    deriving successor inputs with installationId/origin/communityId checks.
+// 8. Allowing concurrent ens-mirror actions to race, suggesting replacement key
+//    creation on custody conflict, or enabling explicit ENS mirror admission in
+//    exclusive hosted-origin named mode.
+
+const COMMUNITY_KEY: Hex = `0x${"ab".repeat(32)}`;
+const COMMUNITY_ID: Hex = directoryInstanceId(6343, COMMUNITY_KEY);
+const OTHER_COMMUNITY_ID: Hex = directoryInstanceId(6343, `0x${"cd".repeat(32)}`);
+const CANONICAL_ORIGIN = "https://songs.example.com";
+const SOURCE_COMMIT = "1234567890abcdef1234567890abcdef12345678";
+const RELEASE_MANIFEST_SHA256 = "f".repeat(64);
+const RPC_URL = "https://rpc.example.invalid";
+const SECRET_TOKEN = "filebase-secret-token-never-leak-9f8e7d6c";
+const INSTALLATION_ID: Hex = `0x${"ef".repeat(32)}`;
+const RESOLVER_ADDRESS = "0x4976fb03C32e5B8cfe2b6cCB31c09Ba78EBaBa41";
+const SAFE_BLOCK_HASH: Hex = `0x${"11".repeat(32)}`;
+
+const REGISTRY_ABI = parseAbi([
+  "function resolver(bytes32 node) view returns (address)",
+]);
+const RESOLVER_ABI = parseAbi([
+  "function contenthash(bytes32 node) view returns (bytes)",
+]);
+
+function makeEd25519IpnsKey(fillByte: number): string {
+  const pub = new Uint8Array(36);
+  pub.set([0x08, 0x01, 0x12, 0x20], 0);
+  pub.fill(fillByte, 4);
+  return CID.createV1(0x72, identity.digest(pub)).toString(base36);
+}
+
+async function makeRsaIpnsKey(seed: string): Promise<string> {
+  const digest = await sha256.digest(new TextEncoder().encode(seed));
+  return CID.createV1(0x72, digest).toString(base36);
+}
+
+async function makeFixtureArtifacts() {
+  const car = new TextEncoder().encode("fixture-checked-listener-car-bytes-v1");
+  const carSha256 = createHash("sha256").update(car).digest("hex");
+  const rootDigest = await sha256.digest(car);
+  const rootCid = CID.createV1(0x70, rootDigest).toString();
+  const prevMirrorDigest = await sha256.digest(new TextEncoder().encode("prior-mirror-v0"));
+  const priorMirrorCid = CID.createV1(0x70, prevMirrorDigest).toString();
+  const activeMirrorDigest = await sha256.digest(new TextEncoder().encode("active-mirror-v0"));
+  const activeMirrorCid = CID.createV1(0x70, activeMirrorDigest).toString();
+  const ipnsKey = makeEd25519IpnsKey(7);
+  const otherIpnsKey = makeEd25519IpnsKey(9);
+  const rsaIpnsKey = await makeRsaIpnsKey("rsa-ipns-key-fixture");
+  const receipt: CheckedListenerReceipt = {
+    schema: "pirate.listener-offline-check/1",
+    canonicalOrigin: CANONICAL_ORIGIN,
+    expectedCommunityId: COMMUNITY_ID,
+    sourceCommit: SOURCE_COMMIT,
+    rootCid,
+    carSha256,
+    releaseManifestSha256: RELEASE_MANIFEST_SHA256,
+  };
+  const selection: Web2EnsMirrorSelection = {
+    communityId: COMMUNITY_ID,
+    origin: CANONICAL_ORIGIN,
+  };
+  return {
+    car,
+    carSha256,
+    rootCid,
+    priorMirrorCid,
+    activeMirrorCid,
+    ipnsKey,
+    otherIpnsKey,
+    rsaIpnsKey,
+    receipt,
+    selection,
+  };
+}
+
+function makeMediaStorage(token: string | null) {
+  let useCount = 0;
+  return {
+    get useCount() {
+      return useCount;
+    },
+    async status() {
+      if (token === null) return null;
+      return {
+        generation: 1,
+        savedAt: 1_700_000_000,
+        check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1_700_000_000 },
+        observation: { outcome: "ok" as const, checkedAt: 1_700_000_000, pinCount: 1 },
+      };
+    },
+    async useToken<T>(action: (value: string) => Promise<T>): Promise<T> {
+      useCount++;
+      if (token === null) {
+        throw new CommunityError("media_storage_credential_missing", 409);
+      }
+      return action(token);
+    },
+  };
+}
+
+function makeTrustKeypair(keyId = "host-issuer-test-1"): {
+  trust: TrustAnchor;
+  privateKey: Uint8Array;
+} {
+  const pair = generateKeyPairSync("ed25519");
+  const spki = pair.publicKey.export({ format: "der", type: "spki" });
+  const pkcs8 = pair.privateKey.export({ format: "der", type: "pkcs8" });
+  return {
+    trust: { keyId, spki: Buffer.from(spki).toString("base64") },
+    privateKey: new Uint8Array(pkcs8),
+  };
+}
+
+test("publishes via real Filebase/ENS providers, checks read-only, verifies admission, and recovers across restart", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-mirror-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  assert.ok(fx.ipnsKey.startsWith("k51"));
+  assert.ok(fx.rsaIpnsKey.startsWith("k2k4"));
+  assert.equal(canonicalBareIpnsKey(fx.rsaIpnsKey), fx.rsaIpnsKey);
+
+  const storage = makeMediaStorage(SECRET_TOKEN);
+  let activeMirrors: string[] = [fx.activeMirrorCid];
+  let createdKey = false;
+  let pinnedRoot = false;
+  let publishedPath = "";
+  let ensContenthash: Hex = "0x";
+  let failEnsRpc = false;
+  let nowSec = 1_765_000_000;
+
+  const expectedContenthash = encodeIpnsContenthash(fx.ipnsKey);
+  const elsewhereContenthash = encodeIpnsContenthash(fx.otherIpnsKey);
+
+  const fakeFetcher: typeof fetch = async (input) => {
+    const req = input instanceof Request ? input : new Request(input);
+    const url = new URL(req.url);
+
+    if (url.origin === "https://rpc.filebase.io") {
+      assert.equal(req.headers.get("authorization"), `Bearer ${SECRET_TOKEN}`);
+      if (url.pathname === "/api/v0/key/list") {
+        return Response.json({
+          Keys: createdKey ? [{ Name: "community-listener", Id: fx.ipnsKey }] : [],
+        });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        assert.equal(url.searchParams.get("arg"), "community-listener");
+        createdKey = true;
+        return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (!pinnedRoot) {
+          return Response.json({ Message: "path is not pinned" }, { status: 500 });
+        }
+        return Response.json({
+          Keys: { [fx.rootCid]: { Type: "recursive" } },
+        });
+      }
+      if (url.pathname === "/api/v0/dag/import") {
+        pinnedRoot = true;
+        return new Response(
+          JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n",
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/v0/name/publish") {
+        assert.equal(url.searchParams.get("key"), "community-listener");
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
+      }
+      if (url.pathname === "/api/v0/name/resolve") {
+        return Response.json({ Path: publishedPath });
+      }
+      throw new Error(`unexpected filebase path: ${url.pathname}`);
+    }
+
+    if (url.origin === RPC_URL) {
+      if (failEnsRpc) {
+        throw new Error(`RPC timeout reaching ${RPC_URL} with ${SECRET_TOKEN}`);
+      }
+      const payload = (await req.json()) as {
+        id: number;
+        method: string;
+        params: unknown[];
+      };
+      if (payload.method === "eth_chainId") {
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: "0x1" });
+      }
+      if (payload.method === "eth_getBlockByNumber") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: payload.id,
+          result: { number: "0x1400000", hash: SAFE_BLOCK_HASH },
+        });
+      }
+      if (payload.method === "eth_call") {
+        const call = payload.params[0] as { to: string };
+        if (call.to.toLowerCase() === "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e") {
+          const encoded = encodeFunctionResult({
+            abi: REGISTRY_ABI,
+            functionName: "resolver",
+            result: RESOLVER_ADDRESS,
+          });
+          return Response.json({ jsonrpc: "2.0", id: payload.id, result: encoded });
+        }
+        const encoded = encodeFunctionResult({
+          abi: RESOLVER_ABI,
+          functionName: "contenthash",
+          result: ensContenthash,
+        });
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: encoded });
+      }
+    }
+
+    throw new Error(`unexpected fetch url: ${url.toString()}`);
+  };
+
+  const mirrorAdmission = createOriginMirrorAdmissionVerifier({
+    transport: async (req) => {
+      assert.equal(new URL(req.url).pathname, "/.well-known/pirate-client.json");
+      return Response.json({
+        schema: "pirate.community-client-config/1",
+        canonicalOrigin: CANONICAL_ORIGIN,
+        communityId: COMMUNITY_ID,
+        mirrors: activeMirrors,
+      });
+    },
+    readConfiguredMirrors: async () => [fx.priorMirrorCid],
+  });
+
+  const makeSetup = () =>
+    createWeb2EnsMirrorSetup({
+      directory: dir,
+      mediaStorage: storage,
+      checkedListener: {
+        receipt: fx.receipt,
+        loadCar: async () => fx.car,
+      },
+      ensConfig: {
+        rpcUrl: RPC_URL,
+        keyLabel: "community-listener",
+        allowCreate: true,
+      },
+      mirrorAdmission,
+      fetcher: fakeFetcher,
+      clock: () => nowSec,
+    });
+
+  const setup = await makeSetup();
+
+  const initial = await setup.read(fx.selection);
+  assert.equal(initial.state, "idle");
+  assert.equal(initial.ens, null);
+  assert.equal(initial.ipns, null);
+  assert.equal(initial.canonicalOrigin, CANONICAL_ORIGIN);
+  assert.equal(initial.checkedListener?.rootCid, fx.rootCid);
+  assert.equal(initial.mirrorAdmission, "pending");
+  assert.deepEqual(initial.nextMirrors, [
+    fx.priorMirrorCid,
+    fx.activeMirrorCid,
+    fx.rootCid,
+  ]);
+  assert.equal(storage.useCount, 0);
+
+  const selected = await setup.act("ens-select", { ens: "Harbor.ETH" }, fx.selection);
+  assert.equal(selected.action, "ens-select");
+  assert.equal(selected.ens, "harbor.eth");
+  assert.equal(storage.useCount, 0);
+
+  await assert.rejects(
+    () => setup.act("ens-check", {}, fx.selection),
+    (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_not_published",
+  );
+
+  // Explicit publish confirmation bound to saved ENS name + checked CAR hashes.
+  const published = await setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.equal(published.action, "ens-publish");
+  assert.equal(published.state, "published");
+  assert.equal(published.ens, "harbor.eth");
+  assert.equal(published.ipns, fx.ipnsKey);
+  assert.equal(published.rootCid, fx.rootCid);
+  assert.equal(published.mirrorAdmission, "pending");
+  assert.equal(storage.useCount, 1);
+
+  const journalPath = join(dir, "web2-ens-mirror-original.json");
+  const journalStat = await stat(journalPath);
+  assert.equal(journalStat.mode & 0o077, 0);
+  const rawJournal = await readFile(journalPath, "utf8");
+  assert.equal(rawJournal.includes(SECRET_TOKEN), false);
+
+  // Read-only Check again: missing -> elsewhere -> outage -> found.
+  nowSec += 10;
+  const checkMissing = await setup.act("ens-check", {}, fx.selection);
+  assert.equal(checkMissing.action, "ens-check");
+  assert.equal(checkMissing.outcome, "missing");
+  assert.equal(checkMissing.mirrorAdmission, "pending");
+  assert.equal(storage.useCount, 1);
+
+  nowSec += 10;
+  ensContenthash = elsewhereContenthash;
+  const checkElsewhere = await setup.act("ens-check", {}, fx.selection);
+  assert.equal(checkElsewhere.action, "ens-check");
+  assert.equal(checkElsewhere.outcome, "elsewhere");
+
+  nowSec += 10;
+  failEnsRpc = true;
+  const checkOutage = await setup.act("ens-check", {}, fx.selection);
+  assert.equal(checkOutage.action, "ens-check");
+  assert.equal(checkOutage.outcome, "unavailable");
+  assert.equal(JSON.stringify(checkOutage).includes(SECRET_TOKEN), false);
+  assert.equal(JSON.stringify(checkOutage).includes(RPC_URL), false);
+
+  nowSec += 10;
+  failEnsRpc = false;
+  ensContenthash = expectedContenthash;
+  activeMirrors = [fx.priorMirrorCid, fx.activeMirrorCid, fx.rootCid];
+  const checkFound = await setup.act("ens-check", {}, fx.selection);
+  assert.equal(checkFound.action, "ens-check");
+  assert.equal(checkFound.outcome, "found");
+  assert.equal(checkFound.mirrorAdmission, "admitted");
+  assert.equal(storage.useCount, 1);
+
+  // Restart recovery preserves full state.
+  const restarted = await makeSetup();
+  const recovered = await restarted.read(fx.selection);
+  assert.equal(recovered.state, "published");
+  assert.equal(recovered.ens, "harbor.eth");
+  assert.equal(recovered.ipns, fx.ipnsKey);
+  assert.equal(recovered.published?.rootCid, fx.rootCid);
+  assert.equal(recovered.mirrorAdmission, "admitted");
+  assert.equal(recovered.check?.outcome, "found");
+  assert.equal(recovered.check?.checkedAt, nowSec);
+
+  // Changing ENS name clears stale "found" observation while keeping published IPNS.
+  await restarted.act("ens-select", { ens: "anchor.eth" }, fx.selection);
+  const afterRename = await restarted.read(fx.selection);
+  assert.equal(afterRename.ens, "anchor.eth");
+  assert.equal(afterRename.ipns, fx.ipnsKey);
+  assert.equal(afterRename.check, null);
+
+  // If a later signed ensConfig.expectedIpns conflicts with persisted state.published.ipns,
+  // refuse publish with custody conflict before touching storage token or provider.
+  let conflictProviderCalled = false;
+  const conflictStorage = makeMediaStorage(SECRET_TOKEN);
+  const conflicted = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: conflictStorage,
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: {
+      rpcUrl: RPC_URL,
+      keyLabel: "community-listener",
+      expectedIpns: fx.otherIpnsKey,
+      allowCreate: false,
+    },
+    provider: {
+      async publishEnsListener() {
+        conflictProviderCalled = true;
+        return { ipns: fx.otherIpnsKey, rootCid: fx.rootCid };
+      },
+      async checkEnsContent() {
+        return "missing";
+      },
+    },
+  });
+  const conflictOutcome = await conflicted.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "anchor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.deepEqual(conflictOutcome, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_ipns_key_custody_conflict",
+  });
+  assert.equal(conflictStorage.useCount, 0);
+  assert.equal(conflictProviderCalled, false);
+});
+
+test("enforces provider validators, busy serialization, 502 malformed provider responses, and custody conflict alerts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-refusals-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const storage = makeMediaStorage(SECRET_TOKEN);
+
+  // Provider validateRpcUrl rejects http:// and validateKeyLabel rejects "self".
+  assert.throws(
+    () =>
+      validateEnsMirrorConfig({
+        rpcUrl: "http://rpc.example.invalid",
+        keyLabel: "listener",
+        allowCreate: true,
+      }),
+    (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_config_invalid",
+  );
+  assert.throws(
+    () =>
+      validateEnsMirrorConfig({
+        rpcUrl: RPC_URL,
+        keyLabel: "self",
+        allowCreate: true,
+      }),
+    (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_config_invalid",
+  );
+  assert.throws(
+    () =>
+      validateEnsMirrorConfig({
+        rpcUrl: RPC_URL,
+        keyLabel: "listener",
+        expectedIpns: `ipns://${fx.ipnsKey}`,
+        allowCreate: false,
+      }),
+    (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_config_invalid",
+  );
+
+  // Custody conflicts classify separately and never suggest creating a replacement.
+  for (const code of [
+    "ens_key_mismatch",
+    "ens_key_ambiguous",
+    "ens_key_label_occupied",
+  ]) {
+    const classified = classifyEnsPublishOutage(new Error(code));
+    assert.equal(classified, "ens_mirror_ipns_key_custody_conflict");
+    const alert = ensPublishAlert(classified) ?? "";
+    assert.match(alert, /Verify key custody/i);
+    assert.match(alert, /do not create a replacement key/i);
+  }
+  assert.equal(
+    classifyEnsPublishOutage(new Error("ens_key_missing")),
+    "ens_mirror_ipns_key_missing",
+  );
+  assert.equal(
+    classifyEnsPublishOutage(new Error("ens_filebase_auth_failed")),
+    "ens_mirror_storage_auth_failed",
+  );
+
+  let releasePublish: (() => void) | undefined;
+  let publishReturn: unknown = { ipns: fx.ipnsKey, rootCid: fx.rootCid };
+  let checkReturn: unknown = "missing";
+  let blockPublish = false;
+
+  const provider: EnsListenerProvider = {
+    async publishEnsListener() {
+      if (blockPublish) {
+        await new Promise<void>((resolve) => {
+          releasePublish = resolve;
+        });
+      }
+      return publishReturn as { ipns: string; rootCid: string };
+    },
+    async checkEnsContent() {
+      return checkReturn as "found" | "missing" | "elsewhere";
+    },
+  };
+
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: storage,
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "listener", allowCreate: true },
+    provider,
+  });
+
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+
+  // Wrong expectedEns is refused.
+  await assert.rejects(
+    () =>
+      setup.act(
+        "ens-publish",
+        {
+          confirmPublish: true,
+          expectedEns: "other.eth",
+          expectedRootCid: fx.rootCid,
+          expectedCarSha256: fx.carSha256,
+        },
+        fx.selection,
+      ),
+    (err: unknown) => err instanceof CommunityError && err.code === "ens_mirror_name_changed",
+  );
+
+  // Malformed publish provider response throws 502.
+  publishReturn = { ipns: "not-a-valid-ipns", rootCid: fx.rootCid };
+  await assert.rejects(
+    () =>
+      setup.act(
+        "ens-publish",
+        {
+          confirmPublish: true,
+          expectedEns: "harbor.eth",
+          expectedRootCid: fx.rootCid,
+          expectedCarSha256: fx.carSha256,
+        },
+        fx.selection,
+      ),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "ens_mirror_provider_response_invalid" &&
+      err.status === 502,
+  );
+
+  // Busy fence serializes concurrent actions.
+  publishReturn = { ipns: fx.ipnsKey, rootCid: fx.rootCid };
+  blockPublish = true;
+  const firstPublish = setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await assert.rejects(
+    () => setup.act("ens-select", { ens: "anchor.eth" }, fx.selection),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_ens_mirror_busy" &&
+      err.status === 409,
+  );
+  releasePublish?.();
+  await firstPublish;
+
+  // Malformed check provider response throws 502 (never swallowed as "unavailable").
+  checkReturn = "not-a-valid-status";
+  await assert.rejects(
+    () => setup.act("ens-check", {}, fx.selection),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "ens_mirror_provider_response_invalid" &&
+      err.status === 502,
+  );
+
+  // Mismatched selection is refused.
+  await assert.rejects(
+    () =>
+      setup.act(
+        "ens-select",
+        { ens: "harbor.eth" },
+        { communityId: OTHER_COMMUNITY_ID, origin: CANONICAL_ORIGIN },
+      ),
+    (err: unknown) =>
+      err instanceof CommunityError && err.code === "ens_mirror_receipt_selection_mismatch",
+  );
+});
+
+test("rejects fixture:true readback and readConfiguredMirrors failures without dropping mirrors", async () => {
+  const fx = await makeFixtureArtifacts();
+
+  const fixtureVerifier = createOriginMirrorAdmissionVerifier({
+    transport: async () =>
+      Response.json({
+        schema: "pirate.community-client-config/1",
+        fixture: true,
+        canonicalOrigin: CANONICAL_ORIGIN,
+        communityId: COMMUNITY_ID,
+        mirrors: [fx.rootCid],
+      }),
+  });
+  const fixtureResult = await fixtureVerifier.checkAdmission({
+    origin: CANONICAL_ORIGIN,
+    communityId: COMMUNITY_ID,
+    rootCid: fx.rootCid,
+  });
+  assert.equal(fixtureResult.state, "unavailable");
+
+  const brokenConfiguredVerifier = createOriginMirrorAdmissionVerifier({
+    transport: async () =>
+      Response.json({
+        schema: "pirate.community-client-config/1",
+        canonicalOrigin: CANONICAL_ORIGIN,
+        communityId: COMMUNITY_ID,
+        mirrors: [],
+      }),
+    readConfiguredMirrors: async () => {
+      throw new Error("corrupt graph binding");
+    },
+  });
+  const brokenResult = await brokenConfiguredVerifier.checkAdmission({
+    origin: CANONICAL_ORIGIN,
+    communityId: COMMUNITY_ID,
+    rootCid: fx.rootCid,
+  });
+  assert.equal(brokenResult.state, "unavailable");
+});
+
+test("verifies signed admission, opens production mirror, derives successor mirrors, and refuses named mode", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-signed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await chmod(dir, 0o700);
+
+  const fx = await makeFixtureArtifacts();
+  const { trust, privateKey } = makeTrustKeypair();
+  const otherKeypair = makeTrustKeypair("wrong-issuer");
+
+  const carFile = join(dir, "site.car");
+  await writeFile(carFile, fx.car, { mode: 0o600 });
+
+  const admissionBody: Web2EnsMirrorAdmission = {
+    schema: "pirate.web2-ens-mirror-admission/1",
+    installationId: INSTALLATION_ID,
+    canonicalOrigin: CANONICAL_ORIGIN,
+    receipt: fx.receipt,
+    carFile,
+    ensConfig: {
+      rpcUrl: RPC_URL,
+      keyLabel: "community-listener",
+      expectedIpns: fx.ipnsKey,
+      allowCreate: false,
+    },
+  };
+  const signedAdmission = signRecord(admissionBody, trust, privateKey);
+  const admissionFile = join(dir, "web2-ens-mirror-admission.json");
+  await writeFile(admissionFile, JSON.stringify(signedAdmission), { mode: 0o600 });
+
+  // Valid signed admission passes.
+  const verified = await readSignedWeb2EnsMirrorAdmission({
+    admissionFile,
+    optional: false,
+    trust,
+    installationId: INSTALLATION_ID,
+    canonicalOrigin: CANONICAL_ORIGIN,
+  });
+  assert.deepEqual(verified, admissionBody);
+
+  // Wrong trust anchor is refused.
+  await assert.rejects(() =>
+    readSignedWeb2EnsMirrorAdmission({
+      admissionFile,
+      optional: false,
+      trust: otherKeypair.trust,
+      installationId: INSTALLATION_ID,
+      canonicalOrigin: CANONICAL_ORIGIN,
+    }),
+  );
+
+  // Optional missing file returns null.
+  const absent = await readSignedWeb2EnsMirrorAdmission({
+    admissionFile: join(dir, "missing.json"),
+    optional: true,
+    trust,
+    installationId: INSTALLATION_ID,
+    canonicalOrigin: CANONICAL_ORIGIN,
+  });
+  assert.equal(absent, null);
+
+  // openProductionWeb2EnsMirror opens using signed admission and verifies CAR digest.
+  const fakePolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId: INSTALLATION_ID,
+    origin: CANONICAL_ORIGIN,
+    generation: 1,
+    durableScope: "66".repeat(32),
+    hostFingerprint: `0x${"55".repeat(32)}`,
+    nativeRuntimeDirectory: "/var/lib/pirate",
+    currentAdmissionFile: join(dir, "admission.json"),
+    bindingDirectory: dir,
+    ingress: {
+      schema: "pirate.linux-public-ingress/1",
+      origin: CANONICAL_ORIGIN,
+      upstream: "https://127.0.0.1:8787",
+      upstreamServerName: "songs.example.com",
+      upstreamCaFile: join(dir, "ca.pem"),
+      upstreamCaSha256: "a".repeat(64),
+      executable: "/usr/bin/caddy",
+      executableSha256: "b".repeat(64),
+      configurationFile: join(dir, "Caddyfile"),
+      dataDirectory: join(dir, "caddy-data"),
+      httpPort: 80,
+      httpsPort: 443,
+      tls: {
+        kind: "public-acme",
+        directory: "https://acme.example.invalid/directory",
+      },
+    },
+    target: {
+      kind: "docker",
+      containers: [
+        {
+          key: "app",
+          name: "pirate-app",
+          roles: ["application"],
+          argv: ["/usr/bin/node", "/opt/pirate/release-1/app.js"],
+          mounts: [],
+          configurationDigest: "a".repeat(64),
+        },
+      ],
+    },
+    graph: {
+      installationId: INSTALLATION_ID,
+      durableScope: "66".repeat(32),
+      releaseRoot: "/opt/pirate/release-1",
+      allowedOrigins: [CANONICAL_ORIGIN],
+      applicationBindings: [
+        { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([fx.priorMirrorCid]) },
+      ],
+    },
+  } as unknown as Web2RuntimeBindingPolicy;
+
+  const prodMirror = await openProductionWeb2EnsMirror({
+    wizardDirectory: dir,
+    admissionFile,
+    trust,
+    installationId: INSTALLATION_ID,
+    bindingPolicy: fakePolicy,
+    canonicalIngress: { port: 8443, caFile: join(dir, "ca.pem") },
+    lease: { assertHeld: async () => {} } as never,
+    mediaStorage: makeMediaStorage(SECRET_TOKEN) as never,
+    clientBootstrapTransport: async () =>
+      Response.json({
+        schema: "pirate.community-client-config/1",
+        canonicalOrigin: CANONICAL_ORIGIN,
+        communityId: COMMUNITY_ID,
+        mirrors: [fx.priorMirrorCid],
+      }),
+    provider: {
+      async publishEnsListener(input) {
+        return { ipns: fx.ipnsKey, rootCid: input.rootCid };
+      },
+      async checkEnsContent() {
+        return "found";
+      },
+    },
+  });
+  assert.ok(prodMirror);
+  const prodView = await prodMirror.read(fx.selection);
+  assert.equal(prodView.mirrorAdmission, "pending");
+  assert.deepEqual(prodView.nextMirrors, [fx.priorMirrorCid, fx.rootCid]);
+
+  // deriveWeb2EnsMirrorSuccessorInputs preserves prior + active mirrors and checks pins.
+  const originalPlan = {
+    schema: "pirate.linux-web2-install-plan/1",
+    planId: "web2-" + "22".repeat(32),
+    installationId: INSTALLATION_ID,
+    generation: 1,
+    draft: {
+      origin: CANONICAL_ORIGIN,
+      enrollment: {
+        enrollmentId: `0x${"22".repeat(32)}` as Hex,
+        communityId: COMMUNITY_ID,
+        installationId: INSTALLATION_ID,
+        profile: {
+          schema: "pirate.web2-directory/3",
+          chainId: 6343,
+          directory: "0x3333333333333333333333333333333333333333",
+          directoryCodeHash: directoryV3Build.runtimeCodeHash,
+          directoryAbiSha256: directoryV3Build.abiSha256,
+          sourceCommit: SOURCE_COMMIT,
+          deploymentBlock: "100",
+          communityId: COMMUNITY_ID,
+          communityKey: COMMUNITY_KEY,
+          installationId: INSTALLATION_ID,
+        },
+      },
+    },
+  } as unknown as Web2InstallPlan;
+
+  const derived = deriveWeb2EnsMirrorSuccessorInputs(
+    {
+      sourceHead: "1".repeat(40),
+      sourceTree: "2".repeat(40),
+      installedReleaseRoot: "/opt/pirate/release-2",
+      imageId: `sha256:${"3".repeat(64)}`,
+      builtArtifacts: {
+        files: { "app.js": "a".repeat(64) },
+        sourceHashes: { "src.ts": "b".repeat(64) },
+        execution: {
+          serviceEntry: "deploy/linux/web2-service.ts",
+          nodeBinary: "/usr/bin/node",
+        } as never,
+      },
+      priorPolicy: fakePolicy,
+      originalPlan,
+      successorContainers: [
+        { key: "app", name: "pirate-app-2", configurationDigest: "c".repeat(64) },
+      ],
+      issuedAt: 1_765_000_000,
+      expiresAt: 1_765_003_600,
+    },
+    admissionBody,
+    [fx.activeMirrorCid],
+  );
+  const mirrorBinding = derived.successorPolicyBody.graph.applicationBindings.find(
+    (b) => b.name === "COMMUNITY_MIRRORS_JSON",
+  );
+  assert.ok(mirrorBinding && typeof mirrorBinding.text === "string");
+  assert.deepEqual(JSON.parse(mirrorBinding.text), [
+    fx.priorMirrorCid,
+    fx.activeMirrorCid,
+    fx.rootCid,
+  ]);
+
+  // Mismatched communityId in originalPlan.draft.enrollment.communityId is refused.
+  const wrongCommunityPlan = {
+    ...originalPlan,
+    draft: {
+      origin: CANONICAL_ORIGIN,
+      enrollment: { communityId: OTHER_COMMUNITY_ID },
+    },
+  } as unknown as Web2InstallPlan;
+  assert.throws(
+    () =>
+      deriveWeb2EnsMirrorSuccessorInputs(
+        {
+          sourceHead: "1".repeat(40),
+          sourceTree: "2".repeat(40),
+          installedReleaseRoot: "/opt/pirate/release-2",
+          imageId: `sha256:${"3".repeat(64)}`,
+          builtArtifacts: {
+            files: { "app.js": "a".repeat(64) },
+            sourceHashes: { "src.ts": "b".repeat(64) },
+            execution: {
+              serviceEntry: "deploy/linux/web2-service.ts",
+              nodeBinary: "/usr/bin/node",
+            } as never,
+          },
+          priorPolicy: fakePolicy,
+          originalPlan: wrongCommunityPlan,
+          successorContainers: [
+            { key: "app", name: "pirate-app-2", configurationDigest: "c".repeat(64) },
+          ],
+          issuedAt: 1_765_000_000,
+          expiresAt: 1_765_003_600,
+        },
+        admissionBody,
+      ),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_ens_mirror_admission_pin_mismatch",
+  );
+
+  // Exclusive hosted-origin named mode refuses explicit ensMirrorAdmissionFile.
+  const bootstrapBody = {
+    schema: "pirate.linux-web2-bootstrap-release/1",
+    artifactDigest: "0x" + "1".repeat(64),
+    sourceDigest: "0x" + "2".repeat(64),
+  };
+  const policyBody = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId: INSTALLATION_ID,
+    origin: CANONICAL_ORIGIN,
+    bootstrapArtifactDigest: bootstrapBody.artifactDigest,
+    bootstrapSourceDigest: bootstrapBody.sourceDigest,
+    graph: { installationId: INSTALLATION_ID },
+    ingress: fakePolicy.ingress,
+  };
+  await assert.rejects(
+    () =>
+      validateProductionWeb2BootstrapConfiguration(
+        {
+          schema: "pirate.production-web2-bootstrap/1",
+          installationId: INSTALLATION_ID,
+          controlDirectory: dir,
+          bootstrap: signRecord(bootstrapBody, trust, privateKey),
+          trust,
+          bindingPolicy: signRecord(policyBody, trust, privateKey),
+          keyAuthenticationFile: join(dir, "auth.key"),
+          keyAgent: {
+            socket: join(dir, "agent.sock"),
+            web2SigningDirectory: dir,
+          },
+          managedInputsFile: join(dir, "managed.json"),
+          managedInputsTrust: trust,
+          rpcTransportUrl: RPC_URL,
+          signingOrigin: CANONICAL_ORIGIN,
+          wizardDirectory: dir,
+          media: { keyRef: "media-key", keyGeneration: 1 },
+          speech: { keyRef: "speech-key", keyGeneration: 1 },
+          dns: { serverIpv4: "203.0.113.10" },
+          canonicalIngress: { port: 8443, caFile: join(dir, "ca.pem") },
+          ensMirrorAdmissionFile: admissionFile,
+          wizard: {
+            notice: "test",
+            deployment: { ipfsGateways: [] },
+            configuration: {},
+            policy: {
+              schema: "pirate.hosted-enrollment-policy/1",
+              issuer: "0x1111111111111111111111111111111111111111",
+              registrar: "0x2222222222222222222222222222222222222222",
+              registrarRevision: 1,
+              maxSafeBlockAgeSeconds: 300,
+              deployment: {
+                chainId: 6343,
+                directory: "0x3333333333333333333333333333333333333333",
+              },
+              planTtlSeconds: 300,
+              registrationTtlSeconds: 300,
+              fundingCapWei: "1",
+              topupCapWei: "1",
+              topupWindowSeconds: 60,
+              topupMaxCount: 1,
+            },
+          },
+        },
+        () => ({ expectedOrigin: CANONICAL_ORIGIN }) as never,
+      ),
+    /web2_ens_mirror_ordinary_web2_only/,
+  );
+});
+
+test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmission=admitted for Connected", async () => {
+  const fx = await makeFixtureArtifacts();
+
+  assert.equal(normalizeEnsMirrorName("  Harbor.ETH  "), "harbor.eth");
+  assert.equal(normalizeEnsMirrorName("songs.example.com"), null);
+  assert.equal(ensContentValue(fx.ipnsKey), `ipns://${fx.ipnsKey}`);
+  assert.equal(ensRecordStatus("found"), "Found");
+  assert.equal(ensRecordStatus("missing"), "Not found yet");
+  assert.equal(ensRecordStatus("elsewhere"), "Points elsewhere");
+  assert.equal(ensRecordStatus("unavailable"), undefined);
+  assert.match(ensCheckAlert("harbor.eth", "unavailable") ?? "", /Couldn’t check ENS right now/);
+
+  const baseView = {
+    state: "published" as const,
+    ens: "harbor.eth",
+    ipns: fx.ipnsKey,
+    canonicalOrigin: CANONICAL_ORIGIN,
+    checkedListener: {
+      rootCid: fx.rootCid,
+      carSha256: fx.carSha256,
+      sourceCommit: SOURCE_COMMIT,
+    },
+    published: {
+      ipns: fx.ipnsKey,
+      rootCid: fx.rootCid,
+      carSha256: fx.carSha256,
+      sourceCommit: SOURCE_COMMIT,
+      publishedAt: 1_765_000_000,
+    },
+    mirrorAdmission: "admitted" as const,
+    check: { outcome: "found" as const, checkedAt: 1_765_000_010 },
+    storageReady: true,
+  };
+
+  assert.equal(ensMirrorIsConnected(baseView), true);
+  assert.equal(ensRowSummary(baseView).connected, true);
+  assert.equal(ensRowSummary(baseView).statusLabel, "Connected");
+
+  // Pending mirror admission must NOT show Connected.
+  const pendingMirror = { ...baseView, mirrorAdmission: "pending" as const };
+  assert.equal(ensMirrorIsConnected(pendingMirror), false);
+  assert.equal(ensRowSummary(pendingMirror).connected, false);
+  assert.equal(ensRowSummary(pendingMirror).statusLabel, "Mirror pending");
+
+  // Published CID mismatch with newer checked CID must NOT show Connected.
+  const outdatedPublish = {
+    ...baseView,
+    published: { ...baseView.published, rootCid: fx.priorMirrorCid },
+  };
+  assert.equal(ensMirrorIsConnected(outdatedPublish), false);
+  assert.equal(ensRowSummary(outdatedPublish).connected, false);
+  assert.equal(ensRowSummary(outdatedPublish).statusLabel, "Update pending");
+
+  // Stale (>48h) publication evidence must NOT show Connected.
+  const stalePublish = { ...baseView, publishedStale: true };
+  assert.equal(ensMirrorIsConnected(stalePublish), false);
+  assert.equal(ensRowSummary(stalePublish).connected, false);
+  assert.equal(ensRowSummary(stalePublish).statusLabel, "Republish needed");
+});

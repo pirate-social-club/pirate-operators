@@ -3,6 +3,8 @@
 export function web2RequestTimeoutMs(method: string, path: string) {
   if (method !== "POST") return 30_000;
   switch (path) {
+    case "/api/web2/ens-publish":
+      return 600_000;
     case "/api/web2/installation-prepare":
     case "/api/web2/publishing-attach":
     case "/api/web2/publishing-reconcile":
@@ -17,6 +19,7 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/publishing-prepare":
     case "/api/web2/publishing-authorize":
     case "/api/web2/activation-prepare":
+    case "/api/web2/ens-check":
       return 180_000;
     default:
       return 30_000;

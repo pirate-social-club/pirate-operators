@@ -49,6 +49,12 @@ import type {
   Web2TelegramOutcome,
   Web2TelegramSetup,
 } from "./web2-telegram-setup.ts";
+import type {
+  Web2EnsMirrorOutcome,
+  Web2EnsMirrorSelection,
+  Web2EnsMirrorSetup,
+  Web2EnsMirrorView,
+} from "./web2-ens-mirror.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
@@ -187,6 +193,9 @@ export interface Web2WizardView {
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
   dns: DnsView | null;
+  /** Optional additive ENS listener mirror state for verified ordinary Web2
+   * communities. Null when no signed ENS mirror admission is configured. */
+  ensMirror: Web2EnsMirrorView | null;
   identity?: CommunityIdentity;
   /** A retained choice can still be awaiting allocation. Only selection.origin
    * is the authenticated application origin. */
@@ -199,7 +208,11 @@ export interface Web2WizardView {
 export type Web2ActionView = Web2WizardView & {
   renewalConsent?: RenewalConsentView;
   renewalRetry?: { retryDigest: Hex };
-  outcome?: Web2StorageOutcome | Web2SpeechOutcome | Web2TelegramOutcome;
+  outcome?:
+    | Web2StorageOutcome
+    | Web2SpeechOutcome
+    | Web2TelegramOutcome
+    | Web2EnsMirrorOutcome;
 };
 export interface Web2SetupInputs {
   policy: HostedPolicy;
@@ -239,6 +252,8 @@ export interface Web2SetupInputs {
   speechCredential?: CommunitySpeechCredential;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
+  /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
+  ensMirror?: Web2EnsMirrorSetup;
   dns?: Web2DnsSetup;
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
@@ -423,6 +438,25 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
+  function ensMirrorSelection(): Web2EnsMirrorSelection | null {
+    if (input.hostedOrigin || journal.hostedOrigin) return null;
+    if (!journal.request || !journal.plan) return null;
+    return {
+      communityId: journal.plan.config.communityId,
+      origin: journal.request.origin,
+    };
+  }
+  async function refreshEnsMirror(): Promise<void> {
+    if (!input.ensMirror || input.hostedOrigin || journal.hostedOrigin) {
+      ensMirrorCache = null;
+      return;
+    }
+    ensMirrorCache = await input.ensMirror.read(ensMirrorSelection());
+  }
+  let ensMirrorCache: Web2EnsMirrorView | null =
+    input.ensMirror && !input.hostedOrigin && !journal.hostedOrigin
+      ? await input.ensMirror.read(ensMirrorSelection())
+      : null;
   async function hasVerifiedSpeech(): Promise<boolean> {
     if (!input.speechCredential) return false;
     speechCache = await speech.read();
@@ -554,6 +588,7 @@ export async function createWeb2Setup(
       speechCredential: speechCache,
       telegram: telegramCache,
       dns: input.dns?.snapshot() ?? null,
+      ensMirror: ensMirrorCache,
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
       supportedCommunityAddresses: hosted.supported,
@@ -1284,6 +1319,7 @@ export async function createWeb2Setup(
       }
       journal.revision++;
       await save();
+      await refreshEnsMirror();
     } catch (refused) {
       let error = refused,
         recovered = false;
@@ -1322,6 +1358,7 @@ export async function createWeb2Setup(
       if (journal.pending) journal.phase = "unknown";
       journal.revision++;
       await save();
+      await refreshEnsMirror();
       if (
         !recovered &&
         ((statusRecheckFailed && !statusAuthorizationRefused) ||
@@ -1356,6 +1393,7 @@ export async function createWeb2Setup(
     try {
       outcome = await storage.act(action, body);
       storageCache = await storage.read();
+      await refreshEnsMirror();
     } finally {
       busy = false;
     }
@@ -1407,6 +1445,34 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
+  async function runEnsMirror(action: string, value: unknown) {
+    insist(
+      input.ensMirror && !input.hostedOrigin && !journal.hostedOrigin,
+      "web2_ens_mirror_unavailable",
+      503,
+    );
+    const ensMirror = input.ensMirror;
+    const body = object(structuredClone(value));
+    delete body.revision;
+    busy = true;
+    let outcome: Web2EnsMirrorOutcome;
+    try {
+      const selection = ensMirrorSelection();
+      insist(
+        selection &&
+          journal.observation?.state === "running" &&
+          (!input.publishing || Boolean(publishing.snapshot()?.live)),
+        "web2_ens_mirror_live_community_required",
+        409,
+      );
+      outcome = await ensMirror.act(action, body, selection);
+      ensMirrorCache = await ensMirror.read(selection);
+    } finally {
+      busy = false;
+    }
+    const view: Web2ActionView = Object.assign(snapshot(), { outcome });
+    return view;
+  }
   // DNS actions never touch the enrollment journal: the DNS module carries
   // its own journaled proof state, and verification must be possible before
   // any wallet connection or enrollment preparation. They share the busy
@@ -1446,8 +1512,10 @@ export async function createWeb2Setup(
           : action.startsWith("telegram-")
             ? runTelegram(action, value)
             : action.startsWith("dns-")
-            ? runDns(action, value)
-            : run(action, value);
+              ? runDns(action, value)
+              : action.startsWith("ens-")
+                ? runEnsMirror(action, value)
+                : run(action, value);
       active = task.catch(() => {});
       return task;
     },

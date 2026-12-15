@@ -62,3 +62,46 @@ no mirror query, login proof or session transfer. With third-party cookies
 blocked, verify the same community and song, wallet, sign-in, Study and
 posting on that app after restart. Record failures separately. Keep each
 unqualified name mode disabled.
+
+## Optional ENS mirror host setup
+
+To offer the optional additive ENS mirror in the Wizard for a verified ordinary
+Web2 community (keeping the verified HTTPS domain canonical), provide a
+host-signed `pirate.web2-ens-mirror-admission/1` record either at the private
+`ensMirrorAdmissionFile` path in the production bootstrap configuration or at
+`web2-ens-mirror-admission.json` inside `wizardDirectory` (mode `0600`).
+
+The signed admission record must be verified by the installation trust anchor
+and pin `installationId`, `canonicalOrigin`, the checked
+`pirate.listener-offline-check/1` receipt (`expectedCommunityId`,
+`canonicalOrigin`, `sourceCommit`, `rootCid`, `carSha256`,
+`releaseManifestSha256`), an absolute `0600` private path `carFile` whose
+SHA-256 matches `carSha256`, and explicit server `ensConfig` (HTTPS `rpcUrl`,
+`keyLabel`, and either a canonical bare IPNS libp2p-key `expectedIpns` such as
+`k51...` or `k2k4...`, or opt-in `allowCreate: true`). Unsigned local receipts
+never authorize mirror publication or release bindings, and explicit ENS mirror
+admission is refused in exclusive hosted-origin named mode.
+
+Filebase bucket RPC uses the saved storage token through `mediaStorage.useToken`
+only on explicit operator confirmation bound to the saved ENS name and reviewed
+archive hashes. A preexisting IPNS key requires both exact `expectedIpns` and
+`allowCreate: false`, and must be visible in the bucket's `key/list`. A missing
+or occupied key label (`ens_key_missing`, `ens_key_mismatch`,
+`ens_key_ambiguous`, `ens_key_label_occupied`) must be reconciled by verifying
+key custody without implicit adoption or creating a replacement key.
+
+The ENS `contenthash` points to IPNS (`ipns://<key>`), which then resolves to
+the checked immutable `rootCid`. Filebase `name/publish` defaults to 48-hour
+validity and this Wizard does not refresh IPNS records automatically; republish
+when needed to keep the mirror reachable, and publication evidence older than
+48 hours is treated as stale rather than connected. Read-only Check again never
+mutates IPNS or touches the storage token.
+
+The Wizard never modifies signed releases. To enable the immutable `rootCid` in
+`COMMUNITY_MIRRORS_JSON` while preserving existing mirrors, derive the next
+signed release inputs through `deriveWeb2EnsMirrorSuccessorInputs` (which wraps
+`deriveWeb2SuccessorInputs` and checks `installationId`, `origin`, and
+`originalPlan.draft.enrollment.communityId`). The Wizard treats mirror admission
+as active only after a no-redirect readback of `/.well-known/pirate-client.json`
+on the exact verified Web2 origin confirms `communityId`, `canonicalOrigin`,
+non-fixture mode, and `mirrors` containing `rootCid`.
