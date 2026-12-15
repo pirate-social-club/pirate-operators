@@ -33,6 +33,7 @@ import {
 import { syncPublicPosts, indexedPublicPosts } from "./post-index.ts";
 import { configureBudget, reserveBudget, settleBudget, type ReservationCondition } from "./budgets.ts";
 import {
+  isPriorBudgetPeriod,
   ownerBudgetKey,
   requireOwnerGrantTime,
   reserveOwnerBudget,
@@ -359,7 +360,7 @@ async function videoFee(operation: ExternalOperation, ports: PostingPorts) {
           Number.isSafeInteger(start) &&
           start > 0 &&
           start < end &&
-          end <= ports.ownerGrant.validFrom &&
+          isPriorBudgetPeriod({ validFrom: start, expiresAt: end }, ports.ownerGrant) &&
           row.period === `${start}-${end}`)) &&
       row.request_hash === operation.request_hash &&
       row.amount === preparedOperation(operation).payload.maximumFee,

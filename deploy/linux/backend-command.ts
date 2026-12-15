@@ -83,12 +83,14 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
   let stderr: Awaited<ReturnType<typeof open>>;
   try { stderr = await open(stderrPath, flags, 0o600); } catch (error) { await stdout.close(); throw error; }
   let child: ReturnType<typeof spawn>;
+  let spawnStartedAt = 0;
   try {
     // Source/hash/private-output acquisition may await. The actual V2 native
     // mutator revalidates its ORIGINAL/current authority at the last boundary,
     // not only before entering this command runner.
     if(assertCurrent)await assertCurrent();
     assert(!input.signal.aborted,"native_effect_cancelled");
+    spawnStartedAt = performance.now();
     child = spawn(input.executable, input.argv, { shell: false, detached: true, cwd: input.cwd,
       env: input.environment, stdio: ["ignore", stdout.fd, stderr.fd, input.keyMaterial ? "pipe" : "ignore"] });
   } catch (error) { await stdout.close(); await stderr.close(); throw error; }
@@ -112,8 +114,8 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
   const cancel = () => { cancelled = true; void stop(); };
   try {
     await spawned;
-    let observationError:unknown;
-    try{owned = await processIdentity(child.pid!);}catch(error){observationError=error;}
+    let observationThrew = false, observationError: unknown;
+    try{owned = await processIdentity(child.pid!);}catch(error){observationThrew = true; observationError=error;}
     if(owned)assert(owned.pidNamespace === input.lease.holder.pidNamespace && owned.hostGroup === child.pid && owned.hostSession === child.pid);
     else{
       // A fast-exiting child may finish before /proc observation completes.
@@ -123,18 +125,51 @@ async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<voi
       const code = typeof observationError === "object" && observationError !== null
         ? (observationError as NodeJS.ErrnoException).code ?? ""
         : "";
-      const gone = observationError === undefined || code === "ENOENT" || code === "ESRCH";
+      const gone = !observationThrew || code === "ENOENT" || code === "ESRCH";
+      type WaitOutcome = "exit" | "error" | "cancelled" | "wait_timeout";
+      let reason: "key_material_disallowed" | "observation_error" | "cancelled" | "wait_timeout" | "error" | "not_terminal" =
+        input.keyMaterial ? "key_material_disallowed" : !gone ? "observation_error" : "not_terminal";
+      let confirmedWait = true;
       if (!input.keyMaterial && gone && child.exitCode === null && child.signalCode === null) {
-        const waitMs = Math.min(250, input.seconds * 1000);
-        let exitWait: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          exit.catch(() => {}),
-          new Promise<void>((resolve) => { exitWait = setTimeout(resolve, waitMs); }),
-        ]);
-        if (exitWait) clearTimeout(exitWait);
+        const waitMs = input.completedArtifactChild
+          ? Math.max(0, Math.ceil(spawnStartedAt + input.seconds * 1000 - performance.now()))
+          : Math.min(250, input.seconds * 1000);
+        if (input.signal.aborted) {
+          confirmedWait = false;
+          reason = "cancelled";
+        } else if (waitMs <= 0) {
+          confirmedWait = false;
+          reason = "wait_timeout";
+        } else {
+          let exitWait: ReturnType<typeof setTimeout> | undefined;
+          let settleWait: ((outcome: WaitOutcome) => void) | undefined;
+          const onAbortWait = () => settleWait?.("cancelled");
+          let outcome: WaitOutcome;
+          try {
+            outcome = await Promise.race<WaitOutcome>([
+              exit.then((): WaitOutcome => "exit", (): WaitOutcome => "error"),
+              new Promise<WaitOutcome>((resolve) => {
+                settleWait = resolve;
+                exitWait = setTimeout(() => resolve("wait_timeout"), waitMs);
+                input.signal.addEventListener("abort", onAbortWait, { once: true });
+                if (input.signal.aborted) onAbortWait();
+              }),
+            ]);
+          } finally {
+            if (exitWait) clearTimeout(exitWait);
+            input.signal.removeEventListener("abort", onAbortWait);
+          }
+          if (outcome !== "exit") {
+            confirmedWait = false;
+            reason = outcome;
+          }
+        }
       }
-      assert(!input.keyMaterial && gone && (child.exitCode !== null || child.signalCode !== null),
-        "backend_live_child_identity_unproved");
+      const terminal = child.exitCode !== null || child.signalCode !== null;
+      assert(
+        !input.keyMaterial && gone && confirmedWait && terminal,
+        `backend_live_child_identity_unproved reason=${reason} terminal=${terminal} exitCode=${child.exitCode ?? "null"} signalCode=${child.signalCode ?? "null"}`,
+      );
     }
     await input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}) });

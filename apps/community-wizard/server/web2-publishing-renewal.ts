@@ -25,7 +25,11 @@ import {
   managedDigest,
   selectionFor,
 } from "../../../packages/release/managed-publishing-admission.ts";
-import { requireOwnerGrantTime } from "../../../packages/release/owner-grant.ts";
+import {
+  isValidGrantWindowOrder,
+  requireOwnerGrantTime,
+  verifyOwnerEarlySupersessionPermit,
+} from "../../../packages/release/owner-grant.ts";
 import type {
   SignedRecord,
   TrustAnchor,
@@ -235,7 +239,10 @@ function checkSuccessor(
     409,
   );
   insist(
-    j.selection.grant.expiresAt <= selection.grant.validFrom,
+    isValidGrantWindowOrder(j.selection.grant, selection.grant, {
+      previousAdmissionReference: j.selection.admissionReference,
+      successorAdmissionReference: selection.admissionReference,
+    }),
     "owner_budget_window_overlap",
     409,
   );
@@ -296,10 +303,21 @@ export async function createPublishingRenewal(
       managedDigest(intent.bindingDigest);
       const j = journal.value;
       insist(j && hashJson(j) === intent.predecessorDigest, conflict, 409);
-      checkSuccessor(
-        j,
-        configuredGrantSelection(intent.selection, j.selection.scope),
+      const checkedSelection = configuredGrantSelection(
+        intent.selection,
+        j.selection.scope,
       );
+      checkSuccessor(j, checkedSelection);
+      if (j.selection.grant.expiresAt > checkedSelection.grant.validFrom) {
+        await verifyOwnerEarlySupersessionPermit(
+          j.selection.grant,
+          checkedSelection.grant,
+          {
+            previousAdmissionReference: j.selection.admissionReference,
+            successorAdmissionReference: checkedSelection.admissionReference,
+          },
+        );
+      }
       const { receipt } = retained;
       insist(
         !receiptDigest || receipt?.digest === receiptDigest,
@@ -427,6 +445,17 @@ export async function createPublishingRenewal(
         j,
         now(),
       );
+      if (j.selection.grant.expiresAt > selection.grant.validFrom) {
+        await verifyOwnerEarlySupersessionPermit(
+          j.selection.grant,
+          selection.grant,
+          {
+            previousAdmissionReference: j.selection.admissionReference,
+            successorAdmissionReference: selection.admissionReference,
+            now: now(),
+          },
+        );
+      }
       const intent: RenewalIntent = {
         schema: "pirate.web2-renewal-intent/1",
         predecessorDigest,
