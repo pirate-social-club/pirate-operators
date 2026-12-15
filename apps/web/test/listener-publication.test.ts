@@ -5,10 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { listenerDocuments } from "../scripts/build-listener.ts";
-import { packDirectory } from "../scripts/lib/car.ts";
+import {
+  LISTENER_REDIRECTS,
+  listenerDocuments,
+} from "../scripts/build-listener.ts";
+import { PACKING, packDirectory } from "../scripts/lib/car.ts";
 import { verifyListenerArchive } from "../scripts/lib/listener-archive.ts";
 import { sha256Hex } from "../scripts/lib/release.ts";
+import { PROTOCOL_VERSION } from "../src/model.ts";
 
 const pins = {
   canonicalOrigin: "https://community.example",
@@ -93,10 +97,7 @@ test("repacked listener documents must still match the independently pinned iden
       sha256: sha256Hex(content),
     });
   }
-  await writeFile(
-    join(site, "_redirects"),
-    "# Subdomain and DNSLink gateway fallback.\n/* /not-found/index.html 404\n",
-  );
+  await writeFile(join(site, "_redirects"), LISTENER_REDIRECTS);
   const release = JSON.stringify({
     boot,
     entry,
@@ -105,12 +106,34 @@ test("repacked listener documents must still match the independently pinned iden
     ...identity,
     version: "test",
     sourceTreeDirty: false,
+    protocolVersions: [PROTOCOL_VERSION],
   });
   await writeFile(join(site, "app/release.json"), release);
   const { index, notFound } = listenerDocuments(config);
   assert.ok(index.includes("<title>community.example</title>"));
   assert.ok(index.includes('property="og:title" content="community.example"'));
-  const repack = async (html: string, fallback = notFound) => {
+  const repack = async (
+    html: string,
+    fallback = notFound,
+    overrides?: {
+      readonly release?: Record<string, unknown>;
+      readonly carRecord?: Record<string, unknown>;
+    },
+  ) => {
+    const releaseText = overrides?.release
+      ? JSON.stringify({
+          boot,
+          entry,
+          assets,
+          schema: "pirate.web-release/1",
+          ...identity,
+          version: "test",
+          sourceTreeDirty: false,
+          protocolVersions: [PROTOCOL_VERSION],
+          ...overrides.release,
+        })
+      : release;
+    await writeFile(join(site, "app/release.json"), releaseText);
     await writeFile(join(site, "index.html"), html);
     await writeFile(join(site, "not-found/index.html"), fallback);
     const packed = await packDirectory(site);
@@ -121,10 +144,14 @@ test("repacked listener documents must still match the independently pinned iden
         schema: "pirate.web-car/1",
         ...identity,
         release: "test",
-        releaseManifestSha256: sha256Hex(release),
+        releaseManifestSha256: sha256Hex(releaseText),
         carBytes: packed.car.byteLength,
         carSha256: packed.carSha256,
+        blockCount: packed.blockCount,
+        fileCount: packed.fileCount,
+        packing: PACKING,
         rootCid: packed.rootCid,
+        ...overrides?.carRecord,
       }),
     );
     return packed.rootCid;
@@ -177,6 +204,48 @@ test("repacked listener documents must still match the independently pinned iden
   await assert.rejects(
     verifyListenerArchive(dir, pins),
     /listener_document_mismatch/,
+  );
+  await writeFile(
+    join(site, "_redirects"),
+    "/* https://attacker.example/:splat 302\n",
+  );
+  assert.notEqual(await repack(index), root);
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_document_mismatch/,
+  );
+  await writeFile(join(site, "_redirects"), LISTENER_REDIRECTS);
+  for (const protocolVersions of [
+    [],
+    [PROTOCOL_VERSION + 1],
+    [PROTOCOL_VERSION, 2],
+  ]) {
+    await repack(index, notFound, { release: { protocolVersions } });
+    await assert.rejects(
+      verifyListenerArchive(dir, pins),
+      /listener_identity_mismatch/,
+    );
+  }
+  await repack(index, notFound, {
+    carRecord: { packing: { ...PACKING, wrapWithDirectory: false } },
+  });
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_archive_mismatch/,
+  );
+  await repack(index, notFound, {
+    carRecord: { blockCount: 0 },
+  });
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_archive_mismatch/,
+  );
+  await repack(index, notFound, {
+    carRecord: { fileCount: 0 },
+  });
+  await assert.rejects(
+    verifyListenerArchive(dir, pins),
+    /listener_archive_mismatch/,
   );
   const extra = join(site, "index.js");
   await writeFile(extra, "unlisted");

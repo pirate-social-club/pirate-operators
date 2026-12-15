@@ -2,9 +2,9 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseListenerConfig } from "../../src/listener/model.ts";
-import { paths } from "../../src/model.ts";
-import { listenerDocuments } from "../build-listener.ts";
-import { listFiles, packDirectory } from "./car.ts";
+import { PROTOCOL_VERSION, paths } from "../../src/model.ts";
+import { LISTENER_REDIRECTS, listenerDocuments } from "../build-listener.ts";
+import { PACKING, listFiles, packDirectory } from "./car.ts";
 import { sha256Hex } from "./release.ts";
 
 export async function verifyListenerArchive(
@@ -32,6 +32,7 @@ export async function verifyListenerArchive(
   if (
     release.schema !== "pirate.web-release/1" ||
     release.sourceTreeDirty !== false ||
+    !isDeepStrictEqual(release.protocolVersions, [PROTOCOL_VERSION]) ||
     record.schema !== "pirate.web-car/1" ||
     record.release !== release.version ||
     [release, record].some(
@@ -50,6 +51,7 @@ export async function verifyListenerArchive(
   for (const [path, expected] of [
     ["index.html", index],
     ["not-found/index.html", notFound],
+    ["_redirects", LISTENER_REDIRECTS],
   ]) {
     const bytes = await readFile(resolve(outDir, "site", path));
     if (!bytes.equals(Buffer.from(expected)))
@@ -94,6 +96,9 @@ export async function verifyListenerArchive(
     record.rootCid !== packed.rootCid ||
     record.carSha256 !== packed.carSha256 ||
     record.carBytes !== car.length ||
+    record.blockCount !== packed.blockCount ||
+    record.fileCount !== packed.fileCount ||
+    !isDeepStrictEqual(record.packing, PACKING) ||
     record.releaseManifestSha256 !== sha256Hex(releaseBytes)
   )
     throw new Error("listener_archive_mismatch");
