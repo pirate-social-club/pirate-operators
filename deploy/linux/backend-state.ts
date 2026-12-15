@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { constants, readlinkSync } from "node:fs";
+import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -48,7 +48,9 @@ export async function processIdentity(pid: number, mode?: "spawned-child") {
   // Linux proc_ns_readlink can also return EACCES if the task is reaped
   // during lookup. Keep just these two local reads on the spawning event
   // loop so it cannot reap its child mid-syscall. A denial remains fatal.
-  const readNamespace = (path: string) => mode === "spawned-child" ? readlinkSync(path) : fs.readlink(path);
+  // This host module also supplies shared validation to Worker bundles.
+  // Keep the host-only named import inside the discarded process observer.
+  const readNamespace = mode === "spawned-child" ? (await import("node:fs")).readlinkSync : fs.readlink;
   const observed = { hostPid: pid, hostStartTicks: fields[19]!, hostGroup: Number(fields[2]), hostSession: Number(fields[3]),
     uid: (await lstat(prefix)).uid, pidNamespace: await readNamespace(prefix + "/ns/pid"),
     networkNamespace: await readNamespace(prefix + "/ns/net") };
