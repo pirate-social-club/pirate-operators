@@ -3,8 +3,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createInterface } from "node:readline";
 import { hash } from "./backend-state.ts";
 
-export const PAIRING_CODE_TTL_MS = 5 * 60_000;
-export const OPERATOR_SESSION_TTL_MS = 60 * 60_000;
+export const PAIRING_CODE_TTL_MS = 30 * 60_000;
+export const OPERATOR_SESSION_TTL_MS = 7 * 86_400_000;
 export const MAX_PAIRING_ATTEMPTS = 10;
 
 export interface PairedOperatorClock {
@@ -318,7 +318,7 @@ export function attachInteractivePairingTerminal(
         ({ pairingCode }) => {
           if (detached || options.isStopped()) return;
           options.output.write(
-            `Fresh private pairing code (valid for 5 minutes; previous browser session cleared): ${pairingCode}\n`,
+            `Fresh private pairing code (valid for 30 minutes; previous browser session cleared): ${pairingCode}\n`,
           );
         },
         (error) => {

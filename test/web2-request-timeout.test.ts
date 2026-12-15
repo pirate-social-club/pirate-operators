@@ -15,9 +15,10 @@ test("paired publishing and native planning have action-specific POST deadlines"
     install: 360_000,
     "ens-check": 180_000,
     "ens-publish": 600_000,
-    prepare: 30_000,
-    reconcile: 30_000,
-    "publishing-unknown": 30_000,
+    prepare: 60_000,
+    redeem: 60_000,
+    reconcile: 60_000,
+    "publishing-unknown": 60_000,
   };
   for (const [action, timeout] of Object.entries(expected)) {
     const path = "/api/web2/" + action;

@@ -50,6 +50,7 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
         const c=connect({messenger:new WindowMessenger({remoteWindow:parent,allowedOrigins:[${JSON.stringify(signingOrigin)}]}),methods:{status:()=>account,connect:()=>window.signingFixtureConnect(),signData:({data})=>window.signingFixtureProof(data)}});
         const remote=await c.promise;await remote.ready();</script>`});
     });
+    await page.clock.install();
     await page.goto(f.origin+"/?setup=linux-web2");
     // The composed entry derives the earliest incomplete step: with DNS already
     // verified this is media storage, so the wallet screen is reached through
@@ -94,6 +95,22 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     await popup.evaluate(({target,address})=>{const r=(window as unknown as {fixtureRequest:Record<string,unknown>}).fixtureRequest;
       window.opener.postMessage({...r,kind:"response",status:"connected",requestDigest:"0x"+"ab".repeat(32),address,network:"testnet"},target);},{target:f.origin,address:f.prepareInput.controller});
     await expect(notFinished).toBeVisible();await stillUnconnected();
+    // Leave both the opener and the HTTPS signing page waiting past the
+    // former three-minute deadline. Returning tomorrow requires one click,
+    // without an automatic reconnect or a second preparation.
+    popup=await open("Connect wallet");
+    await expect.poll(()=>connectsByPage.get(popup)??0).toBe(1);
+    const pendingCalls=connectCalls;
+    await page.clock.fastForward(25*60_000);
+    await expect(popup.getByRole("button",{name:"Cancel",exact:true})).toBeEnabled();
+    await expect(notFinished).toHaveCount(0);
+    await page.clock.fastForward(6*60_000);
+    await expect(notFinished).toBeVisible();
+    await expect.poll(()=>popup.isClosed()).toBe(true);
+    await page.clock.fastForward(24*60*60_000);
+    await stillUnconnected();
+    expect(connectCalls).toBe(pendingCalls);
+    expect(f.broadcasts()).toBe(0);
     // Native transport starts automatically; no helper approval gate. Cancelling
     // this pending request cannot accept a later native callback or auto-retry.
     popup=await open("Connect wallet");

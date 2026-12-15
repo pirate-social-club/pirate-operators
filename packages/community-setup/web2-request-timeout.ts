@@ -22,6 +22,6 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/ens-check":
       return 180_000;
     default:
-      return 30_000;
+      return 60_000;
   }
 }

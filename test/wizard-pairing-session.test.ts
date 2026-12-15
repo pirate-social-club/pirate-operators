@@ -23,9 +23,9 @@ import {
   withTimeout,
 } from "./fixtures/wizard-pairing.ts";
 
-test("pairing code expires after 5 minutes, session lasts 1 full hour from pairing (non-sliding), and cookie matches server timer", async (t) => {
-  assert.equal(PAIRING_CODE_TTL_MS, 5 * 60_000);
-  assert.equal(OPERATOR_SESSION_TTL_MS, 60 * 60_000);
+test("pairing at minute 29 starts a full seven-day session (non-sliding), and cookie matches server timer", async (t) => {
+  assert.equal(PAIRING_CODE_TTL_MS, 30 * 60_000);
+  assert.equal(OPERATOR_SESSION_TTL_MS, 7 * 86_400_000);
 
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-lifetime-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -48,8 +48,7 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   });
   t.after(() => paired.close());
 
-  // Pair 4 minutes after proxy listen.
-  advance(4 * 60_000);
+  advance(29 * 60_000);
   const pairedAt = clock.now();
   const expectedExpiresAt = pairedAt + OPERATOR_SESSION_TTL_MS;
   const pairReply = await pairBrowser(paired.origin, code);
@@ -60,11 +59,11 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   assert(setCookie, "Set-Cookie must be present");
   assert.match(
     setCookie,
-    /^pirate_operator_session=[a-f0-9]{64}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=3600$/,
+    /^pirate_operator_session=[a-f0-9]{64}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=604800$/,
   );
   assert.equal(pairReply.headers.get("x-pirate-session-expires-at"), String(expectedExpiresAt));
   assert.equal(pairReply.headers.get("x-pirate-session-started-at"), String(pairedAt));
-  assert.equal(pairReply.headers.get("x-pirate-session-remaining-seconds"), "3600");
+  assert.equal(pairReply.headers.get("x-pirate-session-remaining-seconds"), "604800");
 
   const cookie = setCookie.split(";")[0]!;
   assert.equal((await readdir(root)).length, 1);
@@ -72,8 +71,8 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   const replay = await pairBrowser(paired.origin, code);
   assertClean403(replay, await replay.text());
 
-  // At +55m after pairing, session is still valid; activity must NOT slide the deadline.
-  advance(55 * 60_000);
+  // Returning the next day must not move the original deadline.
+  advance(86_400_000);
   const mid = await fetch(paired.origin + "/api/web2/state", {
     headers: { Cookie: cookie },
     signal: AbortSignal.timeout(BOUNDED_WAIT_MS),
@@ -81,10 +80,9 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   assert.equal(mid.status, 200);
   assert.equal(mid.headers.get("x-pirate-session-expires-at"), String(expectedExpiresAt));
   assert.equal(mid.headers.get("x-pirate-session-started-at"), String(pairedAt));
-  assert.equal(mid.headers.get("x-pirate-session-remaining-seconds"), "300");
+  assert.equal(mid.headers.get("x-pirate-session-remaining-seconds"), "518400");
 
-  // At +59m59s after pairing (63m59s after listen), session is still valid.
-  advance(4 * 60_000 + 59_000);
+  advance(6 * 86_400_000 - 1_000);
   const justBefore = await fetch(paired.origin + "/api/web2/state", {
     headers: { Cookie: cookie },
     signal: AbortSignal.timeout(BOUNDED_WAIT_MS),
@@ -93,7 +91,7 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   assert.equal(justBefore.headers.get("x-pirate-session-expires-at"), String(expectedExpiresAt));
   assert.equal(justBefore.headers.get("x-pirate-session-remaining-seconds"), "1");
 
-  // At exactly +60m00s after pairing, server timer and deadline expire the session.
+  // The fixed session ends at exactly seven days.
   advance(1_000);
   const expiredApi = await fetch(paired.origin + "/api/web2/state", {
     headers: { Cookie: cookie },
@@ -108,7 +106,7 @@ test("pairing code expires after 5 minutes, session lasts 1 full hour from pairi
   assertClean403(expiredRoot, await expiredRoot.text());
 });
 
-test("pairing code enforces 5-minute expiry and 10-attempt cap, and reissuePairing zeroes prior session without restart", async (t) => {
+test("pairing code enforces 30-minute expiry and 10-attempt cap, and reissuePairing zeroes prior session without restart", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "wizard-pairing-reissue-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { clock, advance } = createManualClock();
@@ -336,7 +334,7 @@ test("interactive foreground TTY terminal accepts only explicit pair command whe
     input.write("pair\n");
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(reissues, 1);
-    assert.match(written, /code-1/);
+    assert.match(written, /valid for 30 minutes.*code-1/);
   } finally {
     detach();
   }

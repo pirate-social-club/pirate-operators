@@ -16,6 +16,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  DEFAULT_PROMPT_TIMEOUT_MS,
   buildDriverEvent,
   exitCodeForReason,
   parseDriverArgs,
@@ -372,7 +373,7 @@ export async function runWizardDriver(options: RunWizardDriverOptions): Promise<
       origin: options.origin,
       input: options.input,
       sound: options.sound ?? false,
-      promptTimeoutMs: options.promptTimeoutMs ?? 180_000,
+      promptTimeoutMs: options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
       stepTimeoutMs: options.stepTimeoutMs ?? 960_000,
       pollIntervalMs: options.pollIntervalMs ?? 1_000,
       browser,

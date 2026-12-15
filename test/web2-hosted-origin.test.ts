@@ -315,6 +315,58 @@ test("a definitive reservation conflict releases the unallocated choice across r
   assert.equal((await f.prepare(ens)).selection?.origin, origin);
 });
 
+test("a persisted DNS challenge verifies the next day and rotates at the original seven-day deadline", async (t) => {
+  const f = await hostedOriginFixture(t);
+  let now = f.state.now * 1000;
+  let published = "";
+  let reads = 0;
+  const open = () => createWeb2DnsSetup({
+    directory: f.directory,
+    now: () => now,
+    resolver: {
+      resolveTxt: async () => { reads++; return [[published]]; },
+      resolve4: async () => [],
+      resolve6: async () => [],
+    },
+  });
+  const dns = await open();
+  const first = await dns.select({ name: "Audio", hostname: "audio.example" });
+  const challenge = first.challenge!;
+  assert.equal(challenge.expiresAt, now + 7 * 86_400_000);
+  published = challenge.value;
+  now += 86_400_000;
+  const resumed = await open();
+  assert.deepEqual(resumed.snapshot().challenge, challenge);
+  assert.equal((await resumed.check()).control, "verified");
+  assert.equal(reads, 1);
+  now = challenge.expiresAt;
+  const expired = await (await open()).check();
+  assert.equal(expired.control, "expired");
+  assert.equal(expired.verifiedHostname, null);
+  assert.notEqual(expired.challenge!.value, published);
+  assert.equal(reads, 1);
+});
+
+test("hosted enrollment receives a full minute for the original request", async (t) => {
+  const f = await hostedOriginFixture(t);
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = new Map<AbortSignal, number>();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const signal = timeout(ms);
+    deadlines.set(signal, ms);
+    return signal;
+  });
+  const transport = f.inputs.transport!;
+  const budgets: (number | undefined)[] = [];
+  f.inputs.transport = async (url, init) => {
+    budgets.push(deadlines.get(init!.signal!));
+    return transport(url, init);
+  };
+  await f.restart();
+  await f.prepare(ens);
+  assert.deepEqual(budgets, [60_000]);
+});
+
 test("only an explicit switch before enrollment frees the choice of a hosted address", async (t) => {
   const f = await hostedOriginFixture(t);
   const openDns = () => createWeb2DnsSetup({
