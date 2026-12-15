@@ -2,6 +2,7 @@
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
+import { CommunityRequestError } from "../src/live/api.ts";
 import type {
   ClaimOutcome,
   RewardCredit,
@@ -60,6 +61,16 @@ function makeCredit(accepted: boolean): RewardCredit {
     payment_id: null,
     claim: {
       status: accepted ? "accepted" : "unclaimed",
+      payout_status: "awaiting_payment",
+    },
+  };
+}
+
+function makeExpiredCredit(): RewardCredit {
+  return {
+    ...makeCredit(false),
+    claim: {
+      status: "expired",
       payout_status: "awaiting_payment",
     },
   };
@@ -339,5 +350,335 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     });
     expect(host3.querySelector("[data-wallet-hub]")).toBeNull();
     expect(location.pathname + location.search).toBe("/wallet");
+  });
+});
+
+describe("Wallet claim expiry and opening-state recovery", () => {
+  test("HTTP 410 reward_credit_expired on claim() drops the expired credit, cleans /wallet, and shows a non-deadline notice", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let expired = false;
+    let claimCalls = 0;
+
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [expired ? makeExpiredCredit() : makeCredit(false)],
+      claim: async () => {
+        claimCalls += 1;
+        expired = true;
+        throw new CommunityRequestError(
+          "This step could not complete. Retry the same step.",
+          410,
+          "reward_credit_expired",
+        );
+      },
+      intent: async () => {
+        throw Error("unused");
+      },
+      poll: async () => {
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-expire-claim" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.textContent).toContain("0.18 test USDm");
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(
+        "This reward is no longer available to claim.",
+      );
+    });
+
+    expect(claimCalls).toBe(1);
+    expect(host.textContent).not.toContain("0.18 test USDm");
+    expect(host.textContent).not.toContain("$0.18");
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(host.textContent).not.toMatch(/deadline|days? left|countdown|expires? in/i);
+  });
+
+  test("HTTP 410 reward_credit_expired on intent() closes the claim modal, drops the expired credit, and cleans /wallet", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let expired = false;
+    let intentCalls = 0;
+    let pollCalls = 0;
+
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [expired ? makeExpiredCredit() : makeCredit(false)],
+      claim: async () => ({
+        outcome: "verification_missing",
+        credit: makeCredit(false),
+      }),
+      intent: async () => {
+        intentCalls += 1;
+        expired = true;
+        throw new CommunityRequestError(
+          "This step could not complete. Retry the same step.",
+          410,
+          "reward_credit_expired",
+        );
+      },
+      poll: async () => {
+        pollCalls += 1;
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-expire-intent" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.textContent).toContain("0.18 test USDm");
+
+    Array.from(host.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    )
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(
+        "This reward is no longer available to claim.",
+      );
+    });
+
+    expect(intentCalls).toBe(1);
+    expect(pollCalls).toBe(0);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.textContent).not.toContain("0.18 test USDm");
+    expect(host.textContent).not.toContain("$0.18");
+    expect(location.pathname + location.search).toBe("/wallet");
+  });
+
+  test("HTTP 410 reward_credit_expired on poll() stops polling immediately without retries, drops the expired credit, and restores /wallet", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let expired = false;
+    let pollCalls = 0;
+
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [expired ? makeExpiredCredit() : makeCredit(false)],
+      claim: async () => ({
+        outcome: "verification_missing",
+        credit: makeCredit(false),
+      }),
+      intent: async (): Promise<VerificationIntent> => ({
+        intent_id: "intent_expire_poll",
+        state: "pending",
+        expires_at: Date.now() + 300_000,
+        launch_url: "https://verify.example/palm?intent=intent_expire_poll",
+      }),
+      poll: async (): Promise<VerificationIntent> => {
+        pollCalls += 1;
+        if (pollCalls >= 2) {
+          expired = true;
+          throw new CommunityRequestError(
+            "This step could not complete. Retry the same step.",
+            410,
+            "reward_credit_expired",
+          );
+        }
+        return {
+          intent_id: "intent_expire_poll",
+          state: "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: "https://verify.example/palm?intent=intent_expire_poll",
+        };
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-expire-poll" onExit={() => {}} data={data} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+
+    Array.from(host.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    )
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+    expect(location.pathname).toBe("/verify/very");
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(
+        "This reward is no longer available to claim.",
+      );
+    });
+
+    expect(pollCalls).toBe(2);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(host.textContent).not.toContain("0.18 test USDm");
+    expect(host.textContent).not.toContain("$0.18");
+    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).not.toContain("Check palm scan");
+
+    // Advance past multiple poll intervals: zero retry requests may be scheduled.
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(pollCalls).toBe(2);
+    expect(location.pathname + location.search).toBe("/wallet");
+  });
+
+  test("state === 'opening' with null launch_url from intent() or poll() stops polling with zero infinite requests and clean /wallet", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let intentCalls = 0;
+    let pollCalls = 0;
+    let mode: "opening-intent" | "opening-poll" = "opening-intent";
+
+    const makeData = (): RewardsData => ({
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({
+        outcome: "verification_missing",
+        credit: makeCredit(false),
+      }),
+      intent: async (): Promise<VerificationIntent> => {
+        intentCalls += 1;
+        if (mode === "opening-intent") {
+          return {
+            intent_id: "intent_opening_1",
+            state: "opening",
+            expires_at: Date.now() + 300_000,
+            launch_url: null,
+          };
+        }
+        return {
+          intent_id: "intent_opening_2",
+          state: "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: "https://verify.example/palm?intent=intent_opening_2",
+        };
+      },
+      poll: async (): Promise<VerificationIntent> => {
+        pollCalls += 1;
+        if (mode === "opening-poll" && pollCalls >= 2) {
+          return {
+            intent_id: "intent_opening_2",
+            state: "opening",
+            expires_at: Date.now() + 300_000,
+            launch_url: null,
+          };
+        }
+        return {
+          intent_id: "intent_opening_2",
+          state: "pending",
+          expires_at: Date.now() + 300_000,
+          launch_url: "https://verify.example/palm?intent=intent_opening_2",
+        };
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    });
+
+    // 1. intent() returns { state: 'opening', launch_url: null }.
+    const host1 = mount(() => (
+      <LiveRewardWallet csrf="csrf-open-1" onExit={() => {}} data={makeData()} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host1.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    )
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+
+    await vi.waitFor(() => {
+      expect(host1.textContent).toContain(
+        "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+      );
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(intentCalls).toBe(1);
+    expect(pollCalls).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(intentCalls).toBe(1);
+    expect(pollCalls).toBe(0);
+
+    // 2. poll() returns { state: 'opening', launch_url: null }.
+    while (disposers.length) disposers.pop()!();
+    window.history.replaceState(null, "", "/wallet");
+    mode = "opening-poll";
+    intentCalls = 0;
+    pollCalls = 0;
+    const host2 = mount(() => (
+      <LiveRewardWallet csrf="csrf-open-2" onExit={() => {}} data={makeData()} />
+    ));
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(host2.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Claim")!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+    Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    )
+      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .click();
+    await vi.waitFor(() => {
+      expect(pollCalls).toBe(1);
+    });
+    expect(location.pathname).toBe("/verify/very");
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => {
+      expect(host2.textContent).toContain(
+        "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+      );
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(location.pathname + location.search).toBe("/wallet");
+    expect(intentCalls).toBe(1);
+    expect(pollCalls).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(intentCalls).toBe(1);
+    expect(pollCalls).toBe(2);
   });
 });

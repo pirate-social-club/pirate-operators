@@ -20,6 +20,21 @@ type RewardClaimData = {
 };
 import { claimStep, verifyToClaimUrl, winningViews } from "./winnings-model.ts";
 
+const TERMINAL_CLAIM_ERROR_CODES = new Set([
+  "reward_credit_expired",
+  "reward_claim_not_available",
+  "reward_verification_expired",
+]);
+const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
+
+function isTerminalClaimUnavailableError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = "status" in error ? error.status : undefined;
+  const code = "code" in error ? error.code : undefined;
+  if (status === 410) return true;
+  return typeof code === "string" && TERMINAL_CLAIM_ERROR_CODES.has(code);
+}
+
 export type WalletWinningsProps = Readonly<{
   data: Pick<RewardClaimData, "credits" | "claim">;
   /** A claim to resume once, after returning from the palm scan. */
@@ -93,12 +108,22 @@ export function WalletWinnings(props: WalletWinningsProps) {
         );
       }
       if (step.kind === "unavailable")
-        setNotice("This amount cannot be claimed.");
-    } catch {
-      setNotice("Claiming failed. Try again.");
+        setNotice(REWARD_UNAVAILABLE_NOTICE);
+    } catch (error) {
+      if (isTerminalClaimUnavailableError(error)) {
+        setCredits((current) =>
+          current?.filter((item) => item.credit_id !== creditId),
+        );
+        await load();
+        if (alive) setNotice(REWARD_UNAVAILABLE_NOTICE);
+        return;
+      }
+      if (alive) setNotice("Claiming failed. Try again.");
     } finally {
-      setBusy(undefined);
-      setLeaving(false);
+      if (alive) {
+        setBusy(undefined);
+        setLeaving(false);
+      }
     }
   };
 
