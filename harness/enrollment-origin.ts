@@ -60,9 +60,9 @@ async function selection(value: unknown, io: OriginPorts) {
 
 type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
-type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number };
+type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
 type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
-type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; registration?: Safe };
+type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe };
 
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
@@ -84,19 +84,19 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   let preview = await read<Preview>("preview");
   if (action === "plan" && !preview) {
-    selected.live();
     const before = await io.inspect();
     insist(!before.armed, "service_already_armed");
     const state = await ledger(io, selected);
-    const nonce = await preflight(io, selected, state);
-    preview = { before, binding, pending: state.pending, nonce };
+    if (!state.original) selected.live();
+    const nonce = state.original?.nonce ?? await preflight(io, selected, state);
+    preview = { before, binding, pending: state.pending, nonce, originalHash: state.original?.transactionHash ?? null };
     await remember("preview", preview);
   }
   insist(preview && canonical(preview.binding) === canonical(binding) && !preview.before.armed, "origin_preview_changed");
   const review = hashJson(preview);
   insist(action === "plan" || review === reviewed, "origin_review_required");
-  const { before, pending, nonce } = preview;
-  const report = (phase: string): Report => ({ binding, review, pending, phase });
+  const { before, pending, nonce, originalHash } = preview;
+  const report = (phase: string): Report => ({ binding, review, pending, phase, originalHash });
   const check = async (expected: WorkerState) =>
     insist(canonical(await io.inspect()) === canonical(expected), "enrollment_worker_changed");
   const started = await read<{ review: string }>("arm-intent");
@@ -105,7 +105,32 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   if (action === "plan") {
     insist(!started && !closing && !closed, "existing_operation_requires_observation");
     await check(before);
-    return report("disarmed");
+    return report(originalHash ? "observe-only" : "disarmed");
+  }
+  async function observe(removed: boolean): Promise<Report> {
+    const registration = await read<Safe & { review: Hex }>("registration");
+    const state = await ledger(io, selected);
+    if (originalHash) insist(state.original?.transactionHash === originalHash, "registration_original_changed");
+    if (pending) insist(canonical(state.pending) === canonical(pending), "planned_original_changed");
+    if (state.pending) await remember("pending", { review, ...state.pending });
+    else insist(!await read("pending"), "registration_original_missing");
+    if (state.original) await remember("original", { review, transactionHash: state.original.transactionHash });
+    else insist(!await read("original"), "registration_original_missing");
+    const safe = await safeRegistration(io, state);
+    if (!safe) {
+      insist(!registration, "safe_registration_no_longer_confirmed");
+      return { ...report(state.state === "consumed" ? "confirming" : state.state), pending: state.pending };
+    }
+    if (registration) {
+      insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
+        registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
+    } else await remember("registration", { review, ...safe });
+    return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
+  }
+  if (originalHash) {
+    insist(action === "observe" && !started && !closing && !closed, "observe_original_only");
+    await check(before);
+    return observe(true);
   }
   if (action === "arm-service") {
     insist(!closing && !closed, "registration_window_closed");
@@ -134,7 +159,6 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     await check(armed);
     return report("armed");
   }
-  const registration = await read<Safe & { review: Hex }>("registration");
   if (action === "disarm") {
     // Containment must remain available even with no RPC, no D1 or an
     // expired installation. Never report registration merely from removal.
@@ -150,23 +174,14 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     insist(!after.armed && after.versionId !== armed.versionId && after.versionId !== before.versionId,
       "disarm_outcome_unknown_do_not_retry");
     await remember("disarmed", after);
-    return report(registration?.review === review ? "closed" : "contained");
+    // Removal succeeded independently of D1/RPC availability. Never reuse
+    // a stale receipt as fresh evidence of successful registration.
+    try {
+      const observed = await observe(true);
+      if (observed.phase === "closed") return observed;
+    } catch { /* Run observe again to diagnose the outstanding registration. */ }
+    return report("contained");
   }
   await check(closed ?? armed);
-  const state = await ledger(io, selected);
-  if (pending) insist(canonical(state.pending) === canonical(pending), "planned_original_changed");
-  if (state.pending) await remember("pending", { review, ...state.pending });
-  else insist(!await read("pending"), "registration_original_missing");
-  if (state.original) await remember("original", { review, transactionHash: state.original.transactionHash });
-  else insist(!await read("original"), "registration_original_missing");
-  const safe = await safeRegistration(io, state);
-  if (!safe) {
-    insist(!registration, "safe_registration_no_longer_confirmed");
-    return { ...report(state.state === "consumed" ? "confirming" : state.state), pending: state.pending };
-  }
-  if (registration) {
-    insist(registration.review === review && registration.transactionHash === safe.transactionHash &&
-      registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
-  } else await remember("registration", { review, ...safe });
-  return { ...report(closed ? "closed" : "safe"), pending: state.pending, registration: safe };
+  return observe(!!closed);
 }

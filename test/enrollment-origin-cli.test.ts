@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { signRecord } from "../deploy/linux/installed-records.ts";
-import { hashText, publicId } from "../packages/community/common.ts";
+import { canonical, hashText, publicId } from "../packages/community/common.ts";
 import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { seal } from "../apps/managed-moderation/protected-data.ts";
+import { checkStoredService } from "../harness/enrollment-origin-alchemy.ts";
 import { verifyStockPackage } from "../harness/enrollment-origin-package.ts";
 import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
 
@@ -18,7 +20,7 @@ test("service-wide activation reconciles a lost update, one original and removal
   try {
     const worker = f.worker!;
     await worker.restart({ registrar: null, funder: null });
-    const pkg = await verifyStockPackage(worker.cwd, worker.pkg.profileHash, true);
+    const pkg = await verifyStockPackage(worker.cwd, worker.pkg.profileHash, true, worker.pkg.dependencyInput);
     assert.equal(pkg.configuration.policy.registrar, f.policy.registrar);
     await assert.rejects(verifyStockPackage(worker.cwd, publicId(), false), /stock_package_changed/);
     const selection = await f.permissionless();
@@ -50,6 +52,33 @@ test("service-wide activation reconciles a lost update, one original and removal
         if (updates === 1) throw Error("lost provider response");
       },
     };
+    // Simulate an interrupted deployment by retaining the encrypted prior
+    // state while the provider already reports a different Worker version.
+    const retained = publicId();
+    const relative = pkg.prefix + "/managed/";
+    const store = join(worker.cwd, ".alchemy/state", relative);
+    await mkdir(store, { recursive: true, mode: 0o700 });
+    const save = async (logical: string, row: unknown) => {
+      const label = logical + ".json";
+      await writeFile(join(store, label), seal(JSON.stringify(row), retained, "alchemy-state:" + relative + label),
+        { mode: 0o600, flag: "wx" });
+    };
+    const resource = { status: "created", providerMode: "live" };
+    await save("HostedDatabase", { ...resource, resourceType: "Cloudflare.D1Database", logicalId: "HostedDatabase",
+      attr: { accountId: "disposable", databaseId: "database", databaseName: pkg.prefix + "-hosted-db" } });
+    await save("HostedService", { ...resource, resourceType: "Cloudflare.Worker", logicalId: "HostedService",
+      attr: { accountId: "disposable", workerId: "worker", versionId: current.versionId, workerName: pkg.prefix,
+        url: f.policy.serviceOrigin }, props: { env: {
+        HOSTED_COMMUNITY_CONFIGURATION_JSON: canonical(pkg.configuration),
+        HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(canonical(pkg.configuration)),
+        HOSTED_COMMUNITY_PROFILE: "hosted-enrollment", DB: { databaseId: "database" },
+      } } });
+    await save("__stack_output__", { profile: "hosted-enrollment", origin: f.policy.serviceOrigin,
+      planId: pkg.identity.planId, database: "database" });
+    const stored = (observed: typeof current) => checkStoredService(worker.cwd, ports.target, pkg, retained, observed);
+    await stored(current);
+    await assert.rejects(stored({ ...current, versionId: randomUUID() }), /alchemy_readback_mismatch/);
+    await assert.rejects(stored({ ...current, armed: true }), /alchemy_readback_mismatch/);
     const invoke = (action: string, review?: string) => runOrigin(directory, input, ports, action, review);
     await assert.rejects(runOrigin(directory, { ...input, hostInstallationId: "other" }, ports, "plan"));
     await assert.rejects(runOrigin(directory, { ...input, preparation: {
@@ -89,8 +118,17 @@ test("service-wide activation reconciles a lost update, one original and removal
     assert.equal(receipt.registration?.transactionHash, original.tx_hash);
     assert.equal(receipt.registration?.nonce, original.nonce);
     assert(!JSON.stringify(receipt).includes(original.raw));
+    f.state.failRpc = true;
+    assert.equal((await invoke("disarm", preview.review)).phase, "contained");
+    f.state.failRpc = false;
     assert.equal((await invoke("disarm", preview.review)).phase, "closed");
-    assert.equal((await invoke("disarm", preview.review)).phase, "closed");
+    const recovery = await mkdtemp(join(tmpdir(), "recovery-"));
+    const recovered = await runOrigin(recovery, input, ports, "plan");
+    assert.equal(recovered.phase, "observe-only");
+    assert.equal(recovered.originalHash, original.tx_hash);
+    await assert.rejects(runOrigin(recovery, input, ports, "arm-service", recovered.review), /observe_original_only/);
+    assert.equal((await runOrigin(recovery, input, ports, "observe", recovered.review)).registration?.transactionHash,
+      original.tx_hash);
     await assert.rejects(invoke("arm-service", preview.review));
     assert.equal(updates, 2);
     assert.equal(f.state.sendCount, 1);

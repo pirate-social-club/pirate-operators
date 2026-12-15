@@ -87,7 +87,7 @@ export async function preflight(io: LedgerPorts, selected: Selected, current: Aw
   const { client, policy: p, now } = io, { plan } = selected;
   insist(current.competing === 0, "other_registration_pending");
   insist(current.covered && (!current.prepared || current.prepared.expiresAt > now()), "registration_budget_or_expiry");
-  insist(["unprepared", "prepared", "planned", "signed"].includes(current.state), "observe_original_only");
+  insist(["unprepared", "prepared", "planned"].includes(current.state), "observe_original_only");
   const safe = await safeView(client, p, now);
   const latest = await client.getBlock({ blockTag: "latest" });
   const sender = p.registrar, to = p.deployment.directory;

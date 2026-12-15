@@ -1,18 +1,19 @@
 import { readFile, readdir, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { build } from "esbuild";
 import { sha256, type Hex } from "viem";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { canonical, hashText, insist, object } from "../packages/community/common.ts";
 import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
-import { managedFreshStackIdentity, type hostedCommunityPackage } from "./managed-package.ts";
+import { managedDependencyModules, verifyManagedDependencies } from "./community-dependencies.ts";
+import { managedFreshStackIdentity, type hostedCommunityPackage, type ManagedPackageDependencyInput } from "./managed-package.ts";
 
 export type StockPackage = Awaited<ReturnType<typeof hostedCommunityPackage>>["profile"];
 
 // Require the operator's reviewed, already installed stock package. Never
 // adopt another stack or run an entrypoint supplied by a previous deployment.
-export async function verifyStockPackage(directory: string, digest: Hex, rebuild: boolean) {
+export async function verifyStockPackage(directory: string, digest: Hex, rebuild: boolean, dependencies?: ManagedPackageDependencyInput) {
   await privateDirectory(directory);
   const file = async (name: string) => {
     const path = join(directory, name);
@@ -29,9 +30,14 @@ export async function verifyStockPackage(directory: string, digest: Hex, rebuild
     identity.prefix === pkg.prefix && !Object.hasOwn(pkg, "operatorSigning") &&
     canonical(config) === canonical(pkg.configuration) && pkg.compatibilityDate === "2026-08-06",
     "stock_profile_changed");
-  const modules = await realpath(resolve("apps/community-wizard/node_modules"));
-  insist(await realpath(join(directory, "node_modules")) === modules &&
-    object(pkg.dependencies.selection).modules === modules, "stock_dependencies_changed");
+  const selection = object(pkg.dependencies.selection);
+  const modules = dependencies?.modules ?? managedDependencyModules;
+  insist(selection.modules === modules && await realpath(join(directory, "node_modules")) === await realpath(modules) &&
+    (dependencies ? canonical(selection) === canonical(dependencies.provenance) :
+      selection.kind === "historical-retained" && pkg.dependencies.verifier === selection.kind),
+    "stock_dependencies_changed");
+  if (dependencies) await dependencies.verify();
+  else await verifyManagedDependencies();
   const allowed = ["worker", "migrations", "package.json", "managed-web2-package.json",
     "node_modules", "alchemy.run.ts", "protected-data.ts", "encrypted-state.ts", ".alchemy"];
   insist((await readdir(directory)).every(name => allowed.includes(name)) &&

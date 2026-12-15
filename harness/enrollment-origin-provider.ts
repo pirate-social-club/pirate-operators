@@ -4,7 +4,7 @@ import { cfLoginToken, operatorEnvironment } from "../apps/community-wizard/serv
 import { bytes32, canonical, exact, hashText, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
-import { changeRegistrar, registrarBinding } from "./enrollment-origin-alchemy.ts";
+import { changeRegistrar, checkStoredService, managedCustody, registrarBinding } from "./enrollment-origin-alchemy.ts";
 import { verifyStockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 
@@ -33,6 +33,7 @@ export async function originProvider(directory: string, input: unknown, rebuild:
   const access = await cfLoginToken({ directory, projectId, environment: "staging", secretPath: "/runner",
     site: "https://app.infisical.com", profile: "", mode: "cf-login", cfProfile: "default", port: "8791",
     accountId, check: false }, clean);
+  const custody = await managedCustody(projectId, clean);
   async function api(path: string, query?: { sql: string; params: string[] }) {
     const response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + accountId + path, {
       method: query ? "POST" : "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(20000),
@@ -84,7 +85,9 @@ export async function originProvider(directory: string, input: unknown, rebuild:
       sha256(Buffer.from(text(module.content_base64, 8388608), "base64")) === pkg.bundleSha256, "worker_bytes_changed");
     const armed = bindings(version.bindings);
     insist(bindings(settings.bindings) === armed && canonical(start) === canonical(await head()), "worker_transition_pending");
-    return { versionId: start.versionId, armed };
+    const observed = { versionId: start.versionId, armed };
+    await checkStoredService(directory, target, pkg, custody.state, observed);
+    return observed;
   }
   return { policy, target, inspect, now: () => Math.floor(Date.now() / 1000),
     client: createPublicClient({ cacheTime: 0, transport: http(configuration.rpcUrl, {
@@ -100,7 +103,7 @@ export async function originProvider(directory: string, input: unknown, rebuild:
       return result.results;
     },
     change: (armed, before, authorize) => changeRegistrar({
-      directory, pkg, target, access, clean, armed, before, authorize,
+      directory, pkg, target, access, clean, armed, before, authorize, custody,
     }),
   };
 }

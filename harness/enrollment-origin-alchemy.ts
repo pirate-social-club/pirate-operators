@@ -7,6 +7,8 @@ import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { canonical, hashText, insist, object } from "../packages/community/common.ts";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
+import { unseal } from "../apps/managed-moderation/protected-data.ts";
+import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
@@ -26,21 +28,54 @@ interface Change {
   armed: boolean;
   before: WorkerState;
   authorize(): Promise<void>;
+  custody: Awaited<ReturnType<typeof managedCustody>>;
 }
 
-async function environment(change: Change) {
-  const { target, armed, clean, pkg } = change;
+export async function managedCustody(projectId: string, clean: Record<string, string>) {
   const sdk = await preflightManagedInfisicalGate({ env: clean });
   async function read(secretPath: string, secretName: string) {
-    const result = object(await sdk.secrets().getSecret({ projectId: target.projectId, environment: "staging",
+    const result = object(await sdk.secrets().getSecret({ projectId, environment: "staging",
       secretPath, secretName, includeImports: false, expandSecretReferences: false, viewSecretValue: true }));
     insist(result.secretKey === secretName && result.type === "shared" && result.environment === "staging" &&
-      (result.workspaceId ?? result.workspace) === target.projectId &&
+      (result.workspaceId ?? result.workspace) === projectId &&
       (result.secretPath === undefined || result.secretPath === secretPath) &&
       result.secretValueHidden === false && typeof result.secretValue === "string" &&
       result.secretValue.length >= 32, "enrollment_reference_mismatch");
     return result.secretValue;
   }
+  return { read, state: await read("/runner", "PIRATE_WIZARD_STATE_PASSWORD") };
+}
+
+// A matching public version alone cannot prove completion after a lost reply.
+// Join both live resources and the exact encrypted output before advancing.
+export async function checkStoredService(directory: string, target: OriginPorts["target"],
+  pkg: StockPackage, material: string, observed: WorkerState) {
+  async function load(name: string) {
+    const relative = target.prefix + "/managed/" + name + ".json";
+    const bytes = await readPrivateText(join(directory, ".alchemy/state", relative), 4 * 1024 * 1024);
+    return object(JSON.parse(unseal(bytes, material, "alchemy-state:" + relative)));
+  }
+  const db = await load("HostedDatabase"), service = await load("HostedService");
+  const output = await load("__stack_output__");
+  const attr = object(service.attr), database = object(db.attr), env = object(object(service.props).env);
+  const config = canonical(pkg.configuration);
+  insist([db, service].every(row => row.providerMode === "live" &&
+    ["created", "updated"].includes(String(row.status)) && !row.old && !row.drift) &&
+    db.logicalId === ids[0] && db.resourceType === "Cloudflare.D1Database" &&
+    database.accountId === target.accountId && database.databaseId === target.databaseId &&
+    database.databaseName === target.prefix + "-hosted-db" &&
+    service.logicalId === ids[1] && service.resourceType === "Cloudflare.Worker" &&
+    attr.accountId === target.accountId && attr.workerId === target.workerId && attr.workerName === target.prefix &&
+    attr.url === pkg.configuration.policy.serviceOrigin && attr.versionId === observed.versionId &&
+    same(Object.keys(env).sort(), observed.armed ? [...plain, registrarBinding] : plain) &&
+    env.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" && env.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
+    env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) && object(env.DB).databaseId === target.databaseId &&
+    same(output, { profile: "hosted-enrollment", database: target.databaseId, origin: attr.url,
+      planId: pkg.identity.planId }), "alchemy_readback_mismatch");
+}
+
+async function environment(change: Change) {
+  const { target, armed, clean, pkg, custody } = change;
   insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
   const env: Record<string, string> = {
     PATH: clean.PATH!, HOME: change.directory, ALCHEMY_HOME: change.directory, TMPDIR: clean.TMPDIR!,
@@ -48,10 +83,10 @@ async function environment(change: Change) {
     CLOUDFLARE_ACCOUNT_ID: target.accountId, CLOUDFLARE_API_TOKEN: change.access,
     MANAGED_SERVICE_PACKAGE_PROFILE: pkg.packageProfile, MANAGED_WEB2_PREFIX: target.prefix,
     MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: target.packageDigest,
-    PIRATE_WIZARD_STATE_PASSWORD: await read("/runner", "PIRATE_WIZARD_STATE_PASSWORD"),
+    PIRATE_WIZARD_STATE_PASSWORD: custody.state,
   };
   if (armed) {
-    const material = await read("/services/hosted-enrollment", target.registrarReference);
+    const material = await custody.read("/services/hosted-enrollment", target.registrarReference);
     insist(/^0x[a-f0-9]{64}(?![\s\S])/.test(material) &&
       requireDedicatedManagedSigner(material as `0x${string}`, pkg.configuration.rpcUrl).address.toLowerCase() ===
         pkg.configuration.policy.registrar, "enrollment_registrar_mismatch");
