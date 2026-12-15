@@ -1,5 +1,6 @@
 import { sha256 } from "viem";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
+import { isWindowRetiredByActive, type ActiveGrantWindow } from "../packages/release/owner-grant.ts";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { bytes32, canonical, hashJson, insist } from "../packages/community/common.ts";
 import { readMp3Probe, readMp3FrameWindow } from "../packages/moderation/mp3-windows.ts";
@@ -33,7 +34,7 @@ export interface SharedRecognitionRuntimeInputs {
   /** The service's own verified owner grant window for each community (its
    * registration), never learned from a community reply. A community without
    * one cannot authorize a recognition request. */
-  grants:ReadonlyMap<string,RecognitionWindow>;
+  grants:ReadonlyMap<string,ActiveGrantWindow>;
   quotas:{service:number;community:number};
   queue:{send(message:RecognitionWake,options?:QueueSendOptions):Promise<unknown>};
   cancellation(ports:CanonicalIntentPorts,intent:AcceptedIntent):Promise<string>;
@@ -213,7 +214,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         const active=inputs.grants.get(communityId);
         const at=Math.floor(now()/1000);
         return p.communityId===communityId && !!owner && !!active &&
-          owner.expiresAt<=active.validFrom && active.validFrom<=at && at<active.expiresAt;
+          isWindowRetiredByActive(owner, active, at);
       },
       original:attemptOriginal,
       verifyFreshAuthority:loadAuthorityRecheck,

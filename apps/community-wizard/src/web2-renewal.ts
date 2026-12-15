@@ -9,6 +9,7 @@ import {
 import { address } from "../../../packages/community/manifest-core.ts";
 import { ownerAuthorizationTypedData } from "../../../packages/community/owner-authorization-typed-data.ts";
 import {
+  isValidGrantWindowOrder,
   validateOwnerGrant,
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
@@ -73,7 +74,7 @@ export function renewalApproval(
       grant.destination.publisher === selection.publisher &&
       canonical(grant.destination) === canonical(old.destination) &&
       canonical(grant.policy) === canonical(old.policy) &&
-      old.expiresAt <= grant.validFrom &&
+      isValidGrantWindowOrder(old, grant) &&
       canonical(authorization(old)) === canonical(publishing.authorization),
     changed,
   );

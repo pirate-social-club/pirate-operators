@@ -411,8 +411,11 @@ test("concurrent overlapping windows: exactly one wins in each service database"
       );
       const winners = new Set(results.flatMap((r) => (r.ok ? [r.period] : [])));
       assert.equal(winners.size, 1, database);
+      const expectedLoserCode = winners.has("1500-2500")
+        ? "owner_budget_window_superseded"
+        : "owner_budget_window_overlap";
       for (const r of results)
-        if (!r.ok) assert.equal(r.code, "owner_budget_window_overlap");
+        if (!r.ok) assert.equal(r.code, expectedLoserCode);
       const db = database === "DB" ? f.community : f.managed;
       const rows = await db
         .prepare("SELECT valid_from,expires_at FROM owner_budget_windows")
