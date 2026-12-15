@@ -11,6 +11,7 @@ import {
 import {
   ManagedPublishingJournal,
   provisionManagedPublishingInputs,
+  type EarlySupersessionHostFence,
 } from "../packages/release/managed-publishing-admission.ts";
 import { provisionSharedRecognitionInputs } from "../services/shared-recognition-configuration.ts";
 import {
@@ -98,6 +99,7 @@ export async function provisionManagedWeb2Journals(input: {
   readonly recognitionDb: D1Database;
   readonly soleWriterVerified: boolean;
   readonly nowSeconds?: number;
+  readonly earlySupersessionHost?: EarlySupersessionHostFence;
 }): Promise<ServicesInitializedReceipt> {
   insist(input.soleWriterVerified === true, "managed_recognition_sole_writer_unverified", 409);
   const loaded = await loadManagedWeb2Package(input.packageDir, input.expectedProfileHash);
@@ -106,6 +108,9 @@ export async function provisionManagedWeb2Journals(input: {
     loaded.profile.publishing,
     loaded.profile.trust,
     input.nowSeconds,
+    input.earlySupersessionHost
+      ? { earlySupersessionHost: input.earlySupersessionHost }
+      : undefined,
   );
   await provisionSharedRecognitionInputs(
     input.recognitionDb,

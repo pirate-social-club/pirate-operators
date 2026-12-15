@@ -1,6 +1,13 @@
 import { bytes32, canonical, hashJson, CommunityError, exact, insist, jsonBody, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
-import { claimOwnerWindow, ownerBudgetCeiling, ownerBudgetKey, ownerWindowCondition, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
+import {
+  claimOwnerWindow,
+  ownerBudgetCeiling,
+  ownerBudgetKey,
+  ownerWindowCondition,
+  requireOwnerGrantTime,
+  verifyOwnerEarlySupersessionPermit,
+} from "../packages/release/owner-grant.ts";
 import { authenticatedManagedRegistration, authenticateManagedCredential, managedGrantScope, managedPrivatePracticeTarget, managedPublishingConfiguration,
   ManagedPublishingJournal, managedDigest, selectionFor, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "./shared-recognition-configuration.ts";
@@ -85,10 +92,13 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
         selection_json: string | null; registration_json: string | null; state: string | null; attached_at: number | null }>();
     const rows = snapshot.results;
     insist(snapshot.success && rows.length >= 2, "managed_renewal_unavailable", 503);
-    // Provisioning appends non-overlapping windows. Require the immediate
-    // predecessor, so an older attached selection cannot skip a rotation.
-    let expiresAt = 0;
-    const observations = rows.map((row, index): GrantAttachmentObservation | null => {
+    // Provisioning appends strictly ordered windows (non-overlapping or
+    // owner-signed early supersession). Require the immediate predecessor, so
+    // an older attached selection cannot skip a rotation.
+    let previousOriginal: ManagedPublishingRegistration | undefined;
+    const observations: (GrantAttachmentObservation | null)[] = [];
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]!;
       const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(row.record_json);
       const original = authenticatedManagedRegistration(signed, trust), selection = selectionFor(original);
       const successor = index === rows.length - 1, predecessor = index === rows.length - 2;
@@ -96,17 +106,30 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
         canonical(original.scope) === canonical(r.scope) && original.configurationSha256 === r.configurationSha256 &&
         canonical(original.registrationOriginal) === canonical(r.registrationOriginal) &&
         row.registration_state === (successor ? "active" : "superseded"), "managed_original_conflict", 409);
-      insist(expiresAt <= original.grant.validFrom, "owner_budget_window_overlap", 409);
-      expiresAt = original.grant.expiresAt;
+      if (previousOriginal) {
+        if (previousOriginal.grant.expiresAt > original.grant.validFrom) {
+          insist(original.grant.earlySupersession, "owner_budget_window_overlap", 409);
+          await verifyOwnerEarlySupersessionPermit(previousOriginal.grant, original.grant, {
+            previousAdmissionReference: previousOriginal.admissionReference,
+            successorAdmissionReference: original.admissionReference,
+          });
+        }
+      }
+      previousOriginal = original;
       if (successor) insist(canonical(signed) === canonical(selected), "managed_original_conflict", 409);
       if (predecessor) {
         insist(selection.selectionDigest === previousDigest && hashJson(signed) === previousRecord &&
           canonical(original.custody) === canonical(r.custody), "managed_original_conflict", 409);
-        insist(!config.disabledAdmissionReferences.includes(original.admissionReference), "managed_admission_revoked", 403);
+        if (original.grant.expiresAt > r.grant.validFrom) {
+          insist(config.disabledAdmissionReferences.includes(original.admissionReference), "managed_early_supersession_prior_not_disabled", 409);
+        } else {
+          insist(!config.disabledAdmissionReferences.includes(original.admissionReference), "managed_admission_revoked", 403);
+        }
       }
       if (row.prepared_reference === null) {
         insist(!predecessor && !(successor && action !== "renewal"), "managed_original_unavailable", 503);
-        return null;
+        observations.push(null);
+        continue;
       }
       insist(row.original_id === r.scope.enrollmentId && row.selection_digest === selection.selectionDigest &&
         row.registration_json === canonical(original) && row.selection_json === canonical(selection),
@@ -115,9 +138,9 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
       const attached = row.state === "attached" && row.attached_at !== null && Number.isSafeInteger(row.attached_at) &&
         row.attached_at >= original.grant.validFrom && row.attached_at < original.grant.expiresAt;
       insist(prepared || (attached && (!successor || action !== "renewal")), "managed_attachment_unknown", 503);
-      return { selectionDigest: selection.selectionDigest, grantDigest: original.grant.sha256,
-        admissionReference: original.admissionReference, state: prepared ? "absent" : "attached" };
-    });
+      observations.push({ selectionDigest: selection.selectionDigest, grantDigest: original.grant.sha256,
+        admissionReference: original.admissionReference, state: prepared ? "absent" : "attached" });
+    }
     unchanged();
     insist(canonical(JSON.parse(env.SERVICE_CONFIGURATION_TRUST_JSON)) === canonical(trust), "managed_configuration_changed", 409);
     requireOwnerGrantTime(r.grant);
@@ -289,6 +312,7 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
         }
         const past = await journal.observation(r, digest);
         if (past.state === "attached") { await identity(r); return Response.json(past, { headers: { "cache-control": "no-store" } }); }
+        insist(!r.grant.earlySupersession, "managed_renewal_attach_required", 409);
         await current(r);
         if (past.state === "unknown") return Response.json(past, { headers: { "cache-control": "no-store" } });
         await journal.beginAttach(r, digest);
