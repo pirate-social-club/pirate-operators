@@ -40,6 +40,7 @@ import {
   type Web2EnsMirrorSelection,
 } from "../server/web2-ens-mirror.ts";
 import {
+  ensActionErrorAlert,
   ensCheckAlert,
   ensContentValue,
   ensMirrorIsConnected,
@@ -1674,4 +1675,405 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
   nowSec = renewedAt + 168 * 60 * 60;
   const at168h = await setup.read(fx.selection);
   assert.equal(at168h.publishedStale, true);
+});
+
+test("persists createdIpns on key/gen so retries after dag/import or name/publish failure recover without ens_key_label_occupied lockout", async (t) => {
+  const fx = await makeFixtureArtifacts();
+  const publishBody = {
+    confirmPublish: true,
+    expectedEns: "harbor.eth",
+    expectedRootCid: fx.rootCid,
+    expectedCarSha256: fx.carSha256,
+  };
+
+  // 1. Transient dag/import failure after key/gen -> createdIpns persisted under lease -> restart & retry succeeds.
+  const dirImport = await mkdtemp(join(tmpdir(), "wizard-ens-recover-import-"));
+  t.after(() => rm(dirImport, { recursive: true, force: true }));
+  const storageImport = makeMediaStorage(SECRET_TOKEN);
+  let keyExists = false;
+  let pinnedRoot = false;
+  let failImport = true;
+  let genCalls = 0;
+  let leaseChecks = 0;
+  let publishedPath = "";
+
+  const makeImportSetup = () =>
+    createWeb2EnsMirrorSetup({
+      directory: dirImport,
+      lease: {
+        async assertHeld() {
+          leaseChecks += 1;
+        },
+      },
+      mediaStorage: storageImport,
+      checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+      mirrorAdmission: createOriginMirrorAdmissionVerifier({
+        transport: async () =>
+          Response.json({
+            schema: "pirate.community-client-config/1",
+            canonicalOrigin: CANONICAL_ORIGIN,
+            communityId: COMMUNITY_ID,
+            mirrors: [fx.rootCid],
+          }),
+      }),
+      fetcher: async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input.toString());
+        if (url.pathname === "/api/v0/key/list") {
+          return Response.json({
+            Keys: keyExists ? [{ Name: "community-listener", Id: fx.ipnsKey }] : [],
+          });
+        }
+        if (url.pathname === "/api/v0/key/gen") {
+          genCalls += 1;
+          keyExists = true;
+          return Response.json({ Name: "community-listener", Id: fx.ipnsKey });
+        }
+        if (url.pathname === "/api/v0/pin/ls") {
+          return pinnedRoot
+            ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
+            : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+        }
+        if (url.pathname === "/api/v0/dag/import") {
+          if (failImport) return new Response("gateway timeout", { status: 504 });
+          pinnedRoot = true;
+          return new Response(
+            JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n",
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v0/name/publish") {
+          publishedPath = url.searchParams.get("arg") ?? "";
+          return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
+        }
+        if (url.pathname === "/api/v0/name/resolve") {
+          return Response.json({ Path: publishedPath });
+        }
+        throw new Error(`unexpected ${url.pathname}`);
+      },
+    });
+
+  const setup1 = await makeImportSetup();
+  await setup1.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const leaseChecksBeforePublish = leaseChecks;
+  const failedImport = await setup1.act("ens-publish", publishBody, fx.selection);
+  assert.deepEqual(failedImport, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_publish_unavailable",
+  });
+  assert.equal(genCalls, 1);
+  assert.ok(leaseChecks > leaseChecksBeforePublish + 1);
+
+  const rawJournal = await readFile(join(dirImport, "web2-ens-mirror-original.json"), "utf8");
+  assert.equal(rawJournal.includes(SECRET_TOKEN), false);
+  const parsedJournal = JSON.parse(rawJournal) as { createdIpns?: string; published: unknown };
+  assert.equal(parsedJournal.createdIpns, fx.ipnsKey);
+  assert.equal(parsedJournal.published, null);
+
+  const idleView = await setup1.read(fx.selection);
+  assert.equal(idleView.state, "idle");
+  assert.equal(idleView.ipns, null);
+
+  // Conflicting ensConfig.expectedIpns against persisted createdIpns refuses before loadCar/useToken.
+  let conflictLoadCar = 0;
+  const conflictStorage = makeMediaStorage(SECRET_TOKEN);
+  const conflicted = await createWeb2EnsMirrorSetup({
+    directory: dirImport,
+    mediaStorage: conflictStorage,
+    checkedListener: {
+      receipt: fx.receipt,
+      async loadCar() {
+        conflictLoadCar += 1;
+        return fx.car;
+      },
+    },
+    ensConfig: {
+      rpcUrl: RPC_URL,
+      keyLabel: "community-listener",
+      expectedIpns: fx.otherIpnsKey,
+      allowCreate: false,
+    },
+  });
+  const conflictRes = await conflicted.act("ens-publish", publishBody, fx.selection);
+  assert.deepEqual(conflictRes, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_ipns_key_custody_conflict",
+  });
+  assert.equal(conflictLoadCar, 0);
+  assert.equal(conflictStorage.useCount, 0);
+
+  // Restart with original allowCreate=true config and retry -> pins createdIpns, sets allowCreate=false, succeeds.
+  failImport = false;
+  const restarted = await makeImportSetup();
+  const recovered = await restarted.act("ens-publish", publishBody, fx.selection);
+  assert.equal(recovered.action, "ens-publish");
+  assert.equal(recovered.state, "published");
+  assert.equal(recovered.ipns, fx.ipnsKey);
+  assert.equal(genCalls, 1);
+
+  // 2. Transient name/publish failure after lost key/gen reply recovery -> retry succeeds without re-running key/gen.
+  const dirPublish = await mkdtemp(join(tmpdir(), "wizard-ens-recover-publish-"));
+  t.after(() => rm(dirPublish, { recursive: true, force: true }));
+  let pubKeyExists = false;
+  let pubPinned = false;
+  let failNamePublish = true;
+  let pubGenCalls = 0;
+  let pubPath = "";
+
+  const setupPublish = await createWeb2EnsMirrorSetup({
+    directory: dirPublish,
+    mediaStorage: makeMediaStorage(SECRET_TOKEN),
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.rootCid],
+        }),
+    }),
+    fetcher: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname === "/api/v0/key/list") {
+        return Response.json({
+          Keys: pubKeyExists ? [{ Name: "community-listener", Id: fx.ipnsKey }] : [],
+        });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        pubGenCalls += 1;
+        pubKeyExists = true;
+        throw new Error("socket drop");
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        return pubPinned
+          ? Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } })
+          : Response.json({ Message: "path is not pinned", Type: "error" }, { status: 500 });
+      }
+      if (url.pathname === "/api/v0/dag/import") {
+        pubPinned = true;
+        return new Response(
+          JSON.stringify({ Root: { Cid: { "/": fx.rootCid }, PinErrorMsg: "" } }) + "\n",
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/v0/name/publish") {
+        if (failNamePublish) return new Response("gateway timeout", { status: 504 });
+        pubPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: fx.ipnsKey, Value: pubPath });
+      }
+      if (url.pathname === "/api/v0/name/resolve") {
+        if (!pubPath) {
+          return Response.json({ Message: "could not resolve name", Type: "error" }, { status: 500 });
+        }
+        return Response.json({ Path: pubPath });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+  });
+
+  await setupPublish.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const failedPub = await setupPublish.act("ens-publish", publishBody, fx.selection);
+  assert.deepEqual(failedPub, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_publish_unavailable",
+  });
+  assert.equal(pubGenCalls, 1);
+
+  failNamePublish = false;
+  const retriedPub = await setupPublish.act("ens-publish", publishBody, fx.selection);
+  assert.equal(retriedPub.action, "ens-publish");
+  assert.equal(retriedPub.state, "published");
+  assert.equal(retriedPub.ipns, fx.ipnsKey);
+  assert.equal(pubGenCalls, 1);
+
+  // 3. Pre-existing key not created by this installation still refuses with custody conflict and does not persist createdIpns.
+  const dirOccupied = await mkdtemp(join(tmpdir(), "wizard-ens-occupied-"));
+  t.after(() => rm(dirOccupied, { recursive: true, force: true }));
+  let occupiedGenCalls = 0;
+  const setupOccupied = await createWeb2EnsMirrorSetup({
+    directory: dirOccupied,
+    mediaStorage: makeMediaStorage(SECRET_TOKEN),
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    fetcher: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname === "/api/v0/key/list") {
+        return Response.json({
+          Keys: [{ Name: "community-listener", Id: fx.otherIpnsKey }],
+        });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        occupiedGenCalls += 1;
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+  });
+  await setupOccupied.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const occupiedOutcome = await setupOccupied.act("ens-publish", publishBody, fx.selection);
+  assert.deepEqual(occupiedOutcome, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_ipns_key_custody_conflict",
+  });
+  assert.equal(occupiedGenCalls, 0);
+  const occupiedJournal = JSON.parse(
+    await readFile(join(dirOccupied, "web2-ens-mirror-original.json"), "utf8"),
+  ) as { createdIpns?: string | null };
+  assert.equal(occupiedJournal.createdIpns ?? null, null);
+});
+
+test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.useToken, failing closed on tampered or removed admission", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-verify-adm-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await chmod(dir, 0o700);
+
+  const fx = await makeFixtureArtifacts();
+  const publishBody = {
+    confirmPublish: true,
+    expectedEns: "harbor.eth",
+    expectedRootCid: fx.rootCid,
+    expectedCarSha256: fx.carSha256,
+  };
+
+  // 1. Direct verifyAdmission refusal prevents loadCar and useToken.
+  let loadCarCalls = 0;
+  const storage = makeMediaStorage(SECRET_TOKEN);
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: storage,
+    checkedListener: {
+      receipt: fx.receipt,
+      async loadCar() {
+        loadCarCalls += 1;
+        return fx.car;
+      },
+    },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    verifyAdmission: async () => {
+      throw new CommunityError("web2_ens_mirror_admission_pin_mismatch", 409);
+    },
+  });
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  await assert.rejects(
+    () => setup.act("ens-publish", publishBody, fx.selection),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_ens_mirror_admission_pin_mismatch",
+  );
+  assert.equal(loadCarCalls, 0);
+  assert.equal(storage.useCount, 0);
+
+  // 2. Production disk admission removed after open fails closed before useToken.
+  const prodDir = await mkdtemp(join(tmpdir(), "wizard-ens-prod-adm-"));
+  t.after(() => rm(prodDir, { recursive: true, force: true }));
+  await chmod(prodDir, 0o700);
+  const { trust, privateKey } = makeTrustKeypair();
+  const carFile = join(prodDir, "site.car");
+  await writeFile(carFile, fx.car, { mode: 0o600 });
+  const admissionFile = join(prodDir, "web2-ens-mirror-admission.json");
+  const admissionBody: Web2EnsMirrorAdmission = {
+    schema: "pirate.web2-ens-mirror-admission/1",
+    installationId: INSTALLATION_ID,
+    canonicalOrigin: CANONICAL_ORIGIN,
+    receipt: fx.receipt,
+    carFile,
+    ensConfig: {
+      rpcUrl: RPC_URL,
+      keyLabel: "community-listener",
+      expectedIpns: fx.ipnsKey,
+      allowCreate: false,
+    },
+  };
+  await writeFile(
+    admissionFile,
+    JSON.stringify(signRecord(admissionBody, trust, privateKey)) + "\n",
+    { mode: 0o600 },
+  );
+  const prodPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    installationId: INSTALLATION_ID,
+    origin: CANONICAL_ORIGIN,
+    generation: 1,
+    bindingDirectory: prodDir,
+    graph: {
+      installationId: INSTALLATION_ID,
+      applicationBindings: [],
+    },
+  } as unknown as Web2RuntimeBindingPolicy;
+
+  const prodStorage = makeMediaStorage(SECRET_TOKEN);
+  const prodMirror = await openProductionWeb2EnsMirror({
+    wizardDirectory: prodDir,
+    admissionFile,
+    trust,
+    installationId: INSTALLATION_ID,
+    bindingPolicy: prodPolicy,
+    canonicalIngress: { port: 8443, caFile: join(prodDir, "ca.pem") },
+    lease: { assertHeld: async () => {} } as never,
+    mediaStorage: prodStorage as never,
+    provider: {
+      async publishEnsListener() {
+        throw new Error("provider must not run after admission removal");
+      },
+      async checkEnsContent() {
+        return "missing";
+      },
+    },
+  });
+  assert.ok(prodMirror);
+  await prodMirror.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+
+  // Tamper admission file on disk -> ens-publish must fail closed before touching mediaStorage.
+  const tamperedBody: Web2EnsMirrorAdmission = {
+    ...admissionBody,
+    ensConfig: {
+      ...admissionBody.ensConfig,
+      expectedIpns: fx.otherIpnsKey,
+    },
+  };
+  await writeFile(
+    admissionFile,
+    JSON.stringify(signRecord(tamperedBody, trust, privateKey)) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    () => prodMirror.act("ens-publish", publishBody, fx.selection),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_ens_mirror_admission_pin_mismatch",
+  );
+  assert.equal(prodStorage.useCount, 0);
+
+  // Remove admission file on disk -> ens-publish must fail closed before touching mediaStorage.
+  await rm(admissionFile);
+  await assert.rejects(() => prodMirror.act("ens-publish", publishBody, fx.selection));
+  assert.equal(prodStorage.useCount, 0);
+});
+
+test("ensActionErrorAlert maps server action error codes to terse plain copy", () => {
+  const mappedCodes = [
+    "web2_ens_mirror_busy",
+    "ens_mirror_car_digest_mismatch",
+    "ens_mirror_receipt_selection_mismatch",
+    "ens_mirror_name_changed",
+    "web2_ens_mirror_admission_pin_mismatch",
+    "web2_ens_mirror_live_community_required",
+    "media_storage_unavailable",
+  ] as const;
+
+  for (const code of mappedCodes) {
+    const alert = ensActionErrorAlert(code);
+    assert.equal(typeof alert, "string", `expected copy for ${code}`);
+    assert.ok((alert ?? "").length > 0, `expected non-empty copy for ${code}`);
+    assert.equal(alert?.includes(code), false, `must not leak raw code ${code}`);
+    assert.equal(alert?.includes("_"), false, `must not leak raw identifiers for ${code}`);
+  }
+
+  assert.equal(ensActionErrorAlert(undefined), undefined);
+  assert.equal(ensActionErrorAlert("unmapped_code"), undefined);
 });

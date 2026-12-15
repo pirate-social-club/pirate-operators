@@ -145,6 +145,7 @@ interface PersistedEnsMirrorJournal {
   communityId: Hex | null;
   canonicalOrigin: string | null;
   ens: string | null;
+  createdIpns?: string | null;
   published: {
     ipns: string;
     rootCid: string;
@@ -187,6 +188,7 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
     "communityId",
     "canonicalOrigin",
     "ens",
+    ...(Object.hasOwn(row, "createdIpns") ? ["createdIpns"] : []),
     "published",
     "check",
     ...(Object.hasOwn(row, "renewal") ? ["renewal"] : []),
@@ -203,6 +205,13 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
   const canonicalOrigin =
     row.canonicalOrigin === null ? null : httpsOrigin(row.canonicalOrigin);
   const ens = row.ens === null ? null : canonicalEnsName(row.ens);
+  const createdIpns =
+    Object.hasOwn(row, "createdIpns") && row.createdIpns !== null
+      ? canonicalBareIpnsKey(
+          row.createdIpns,
+          "web2_ens_mirror_original_changed",
+        )
+      : null;
   let published: PersistedEnsMirrorJournal["published"] = null;
   if (row.published !== null) {
     const pub = object(row.published);
@@ -254,6 +263,13 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
       checkedAt: obs.checkedAt as number,
     };
   }
+  if (
+    published !== null &&
+    createdIpns !== null &&
+    published.ipns !== createdIpns
+  ) {
+    throw new CommunityError("web2_ens_mirror_original_changed", 503);
+  }
   const renewal =
     Object.hasOwn(row, "renewal") && row.renewal !== null
       ? parseRenewalState(row.renewal)
@@ -264,6 +280,7 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
     communityId,
     canonicalOrigin,
     ens,
+    ...(createdIpns !== null ? { createdIpns } : {}),
     published,
     check,
     ...(renewal !== null ? { renewal } : {}),
@@ -557,11 +574,16 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           409,
         );
         insist(input.mediaStorage !== null, "media_storage_unavailable", 503);
+        if (input.verifyAdmission) {
+          await input.verifyAdmission();
+        }
 
+        const persistedIpns =
+          state.published?.ipns ?? state.createdIpns ?? undefined;
         if (
-          state.published?.ipns &&
+          persistedIpns &&
           ensConfig.expectedIpns &&
-          state.published.ipns !== ensConfig.expectedIpns
+          persistedIpns !== ensConfig.expectedIpns
         ) {
           return {
             action: "ens-publish",
@@ -583,8 +605,12 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           409,
         );
 
-        const pinnedIpns = state.published?.ipns ?? ensConfig.expectedIpns;
-        const allowCreate = state.published?.ipns ? false : ensConfig.allowCreate;
+        const pinnedIpns =
+          state.published?.ipns ?? state.createdIpns ?? ensConfig.expectedIpns;
+        const allowCreate =
+          state.published?.ipns || state.createdIpns
+            ? false
+            : ensConfig.allowCreate;
         const isSamePointerRepublish = Boolean(
           state.published &&
             pinnedIpns !== undefined &&
@@ -592,6 +618,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             state.published.rootCid === receipt.rootCid,
         );
 
+        let effectivePinnedIpns = pinnedIpns;
         let result: unknown;
         try {
           result = await input.mediaStorage.useToken(async (token) =>
@@ -604,6 +631,41 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               ...(pinnedIpns !== undefined ? { expectedIpns: pinnedIpns } : {}),
               allowCreate,
               allowLostPublishRecovery: !isSamePointerRepublish,
+              onKeyCreated: async (rawIpns) => {
+                let createdIpns: string;
+                try {
+                  createdIpns = canonicalBareIpnsKey(
+                    rawIpns,
+                    "ens_mirror_provider_response_invalid",
+                  );
+                } catch {
+                  throw new CommunityError(
+                    "ens_mirror_provider_response_invalid",
+                    502,
+                  );
+                }
+                if (
+                  effectivePinnedIpns !== undefined &&
+                  createdIpns !== effectivePinnedIpns
+                ) {
+                  throw new CommunityError(
+                    "ens_mirror_provider_response_invalid",
+                    502,
+                  );
+                }
+                effectivePinnedIpns = createdIpns;
+                if (state.createdIpns !== createdIpns) {
+                  const nextCreated: PersistedEnsMirrorJournal = {
+                    ...state,
+                    revision: state.revision + 1,
+                    communityId: verifiedSelection.communityId,
+                    canonicalOrigin: verifiedSelection.origin,
+                    createdIpns,
+                  };
+                  await persist(nextCreated);
+                  state = nextCreated;
+                }
+              },
               ...(input.fetcher ? { fetcher: input.fetcher } : {}),
             }),
           );
@@ -641,9 +703,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           "ens_mirror_provider_response_invalid",
           502,
         );
-        if (pinnedIpns !== undefined) {
+        if (effectivePinnedIpns !== undefined) {
           insist(
-            publishedIpns === pinnedIpns,
+            publishedIpns === effectivePinnedIpns,
             "ens_mirror_provider_response_invalid",
             502,
           );

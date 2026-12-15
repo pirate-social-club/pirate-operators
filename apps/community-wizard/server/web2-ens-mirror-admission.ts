@@ -28,6 +28,7 @@ export interface EnsListenerProvider {
     expectedIpns?: string;
     allowCreate: boolean;
     allowLostPublishRecovery?: boolean;
+    onKeyCreated?: (ipns: string) => Promise<void> | void;
     fetcher?: typeof fetch;
   }): Promise<{ ipns: string; rootCid: string }>;
   republishEnsListener?(input: {

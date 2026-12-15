@@ -777,3 +777,181 @@ test("republishEnsListener does NOT treat lost name/publish reply plus unchanged
     );
   }
 });
+
+test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recovery before pin/publish, enabling retry without lockout", async () => {
+  // 1. Direct key/gen success -> onKeyCreated runs before pin/ls & dag/import; transient dag/import failure allows retry with expectedIpns.
+  let keyExists = false;
+  let pinned = false;
+  let failImport = true;
+  let genCalls = 0;
+  const events: string[] = [];
+  let recordedIpns: string | undefined;
+
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(reqUrl(input));
+    if (url.pathname === "/api/v0/key/list") {
+      return json({ Keys: keyExists ? [{ Name: "pirate-new", Id: KEY_A.peerId }] : [] });
+    }
+    if (url.pathname === "/api/v0/key/gen") {
+      genCalls += 1;
+      keyExists = true;
+      events.push("key/gen");
+      return json({ Name: "pirate-new", Id: KEY_A.peerId });
+    }
+    if (url.pathname === "/api/v0/pin/ls") {
+      events.push("pin/ls");
+      return pinned
+        ? json({ Keys: { [ROOT_CID]: { Type: "recursive" } } })
+        : json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+    }
+    if (url.pathname === "/api/v0/dag/import") {
+      events.push("dag/import");
+      if (failImport) {
+        return new Response("gateway timeout", { status: 504 });
+      }
+      pinned = true;
+      return filebaseImportNdjson(ROOT_CID, CAR_BYTES.byteLength);
+    }
+    if (url.pathname === "/api/v0/name/publish") {
+      events.push("name/publish");
+      return json({ Name: KEY_A.peerId, Value: `/ipfs/${ROOT_CID}` });
+    }
+    if (url.pathname === "/api/v0/name/resolve") {
+      return json({ Path: `/ipfs/${ROOT_CID}` });
+    }
+    throw new Error(`unexpected ${url.pathname}`);
+  };
+
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          keyLabel: "pirate-new",
+          allowCreate: true,
+          onKeyCreated: async (ipns) => {
+            events.push(`onKeyCreated:${ipns}`);
+            recordedIpns = ipns;
+          },
+          fetcher,
+        }),
+      ),
+    /ens_dag_import_failed/,
+  );
+
+  assert.equal(recordedIpns, KEY_A.ipns);
+  assert.equal(genCalls, 1);
+  assert.ok(events.indexOf(`onKeyCreated:${KEY_A.ipns}`) > events.indexOf("key/gen"));
+  assert.ok(events.indexOf(`onKeyCreated:${KEY_A.ipns}`) < events.indexOf("pin/ls"));
+
+  // Retry pinned to recordedIpns with allowCreate=false succeeds and does not re-trigger onKeyCreated.
+  failImport = false;
+  let retryCreatedCalled = false;
+  const retried = await publishEnsListener(
+    baseInput({
+      keyLabel: "pirate-new",
+      expectedIpns: recordedIpns,
+      allowCreate: false,
+      onKeyCreated: () => {
+        retryCreatedCalled = true;
+      },
+      fetcher,
+    }),
+  );
+  assert.deepEqual(retried, { ipns: KEY_A.ipns, rootCid: ROOT_CID });
+  assert.equal(genCalls, 1);
+  assert.equal(retryCreatedCalled, false);
+
+  // 2. Lost key/gen reply recovered via key/list also invokes onKeyCreated before pin/ls.
+  let recoveredKeyExists = false;
+  const recoveredEvents: string[] = [];
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          keyLabel: "pirate-lost",
+          allowCreate: true,
+          onKeyCreated: async (ipns) => {
+            recoveredEvents.push(`onKeyCreated:${ipns}`);
+          },
+          fetcher: async (input) => {
+            const url = new URL(reqUrl(input));
+            if (url.pathname === "/api/v0/key/list") {
+              return json({
+                Keys: recoveredKeyExists ? [{ Name: "pirate-lost", Id: KEY_B.peerId }] : [],
+              });
+            }
+            if (url.pathname === "/api/v0/key/gen") {
+              recoveredKeyExists = true;
+              recoveredEvents.push("key/gen");
+              throw new Error("socket reset");
+            }
+            if (url.pathname === "/api/v0/pin/ls") {
+              recoveredEvents.push("pin/ls");
+              return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+            }
+            if (url.pathname === "/api/v0/name/publish") {
+              return new Response("gateway timeout", { status: 504 });
+            }
+            if (url.pathname === "/api/v0/name/resolve") {
+              return json({ Message: "could not resolve name", Type: "error" }, 500);
+            }
+            throw new Error(`unexpected ${url.pathname}`);
+          },
+        }),
+      ),
+    /ens_filebase_unavailable|ens_ipns_publish_failed/,
+  );
+  assert.deepEqual(recoveredEvents.slice(0, 3), [
+    "key/gen",
+    `onKeyCreated:${KEY_B.ipns}`,
+    "pin/ls",
+  ]);
+
+  // 3. Pre-existing key without expectedIpns refuses with ens_key_label_occupied and never calls onKeyCreated.
+  let occupiedCallback = false;
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          keyLabel: "pirate-ens",
+          allowCreate: true,
+          onKeyCreated: () => {
+            occupiedCallback = true;
+          },
+          fetcher: async (input) => {
+            const path = new URL(reqUrl(input)).pathname;
+            if (path === "/api/v0/key/list") {
+              return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.peerId }] });
+            }
+            throw new Error(`unexpected ${path}`);
+          },
+        }),
+      ),
+    /ens_key_label_occupied/,
+  );
+  assert.equal(occupiedCallback, false);
+
+  // 4. Error thrown by onKeyCreated aborts before pin/ls, dag/import, or name/publish.
+  let afterKeyCalls = 0;
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          keyLabel: "pirate-abort",
+          allowCreate: true,
+          onKeyCreated: async () => {
+            throw new Error("persist_failed");
+          },
+          fetcher: async (input) => {
+            const path = new URL(reqUrl(input)).pathname;
+            if (path === "/api/v0/key/list") return json({ Keys: [] });
+            if (path === "/api/v0/key/gen") return json({ Name: "pirate-abort", Id: KEY_A.peerId });
+            afterKeyCalls += 1;
+            throw new Error(`unexpected ${path}`);
+          },
+        }),
+      ),
+    /persist_failed/,
+  );
+  assert.equal(afterKeyCalls, 0);
+});
