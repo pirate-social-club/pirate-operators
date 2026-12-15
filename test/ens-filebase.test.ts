@@ -166,6 +166,7 @@ test("publishEnsListener canonicalizes 12D3 peer IDs, snapshots CAR bytes, verif
     if (url.pathname === "/api/v0/name/publish") {
       assert.equal(url.searchParams.get("arg"), `/ipfs/${ROOT_CID}`);
       assert.equal(url.searchParams.get("key"), "pirate-ens");
+      assert.equal(url.searchParams.get("validity"), "168h");
       assert.equal(url.searchParams.has("ipns-base"), false);
       return json({ Name: KEY_A.peerId, Value: `/ipfs/${ROOT_CID}` });
     }
@@ -580,7 +581,7 @@ function baseRepublishInput(
   };
 }
 
-test("republishEnsListener verifies key identity, recursive pin, and target, republishes with 48h validity, and reads back uncached", async () => {
+test("republishEnsListener verifies key identity, recursive pin, and target, republishes with 168h validity, and reads back uncached", async () => {
   const seen: string[] = [];
   let resolveCalls = 0;
 
@@ -611,7 +612,7 @@ test("republishEnsListener verifies key identity, recursive pin, and target, rep
         if (url.pathname === "/api/v0/name/publish") {
           assert.equal(url.searchParams.get("arg"), `/ipfs/${ROOT_CID}`);
           assert.equal(url.searchParams.get("key"), "pirate-ens");
-          assert.equal(url.searchParams.get("validity"), "48h");
+          assert.equal(url.searchParams.get("validity"), "168h");
           assert.equal(url.searchParams.has("lifetime"), false);
           assert.equal(url.searchParams.has("ttl"), false);
           return json({ Name: KEY_A.peerId, Value: `/ipfs/${ROOT_CID}` });
@@ -647,7 +648,7 @@ test("republishEnsListener allows catch-up republish when IPNS record expired, b
           return json({ Path: `/ipfs/${ROOT_CID}` });
         }
         if (url.pathname === "/api/v0/name/publish") {
-          assert.equal(url.searchParams.get("validity"), "48h");
+          assert.equal(url.searchParams.get("validity"), "168h");
           assert.equal(url.searchParams.has("lifetime"), false);
           assert.equal(url.searchParams.has("ttl"), false);
           published = true;

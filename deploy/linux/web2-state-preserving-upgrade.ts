@@ -40,6 +40,7 @@ import {
   hasAppliedActivationReceipts,
   reattestAppliedActivationReceipts,
   verifyCompletedActivationReattestation,
+  verifyInternalActivationCapabilities,
   verifyPreStopActivationState,
   type Web2UpgradeActivationPin,
 } from "./web2-renewal-upgrade.ts";
@@ -97,7 +98,6 @@ import {
 } from "./web2-telegram-release.ts";
 import { createMaintenanceGuard } from "./maintenance-guard.ts";
 import {
-  PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   publicIngressFrom,
   renderPublicIngress,
   type PublicIngress,
@@ -941,12 +941,14 @@ function headerValue(
   return Array.isArray(value) ? value[0] : value;
 }
 
-async function verifyInternalActivationCapabilities(input: {
+async function verifyStage5ActivationCapabilities(input: {
   ingress: PublicIngress;
   activePrivatePractice?: {
     digest: string;
     body: Web2PrivatePracticeActivation;
   };
+  publishingGrantExpiresAt?: number;
+  now?: () => number;
   timeoutMs: number;
   checkLive: () => Promise<void>;
 }) {
@@ -961,94 +963,14 @@ async function verifyInternalActivationCapabilities(input: {
     input.ingress.upstreamCaSha256,
     "web2_upgrade_upstream_ca_changed",
   );
-  const expectedStudy = Boolean(
-    input.activePrivatePractice?.body.privatePractice.learning?.study,
-  );
-  const expectedKaraoke = Boolean(
-    input.activePrivatePractice?.body.privatePractice.learning?.karaoke,
-  );
-  const expectedDance = Boolean(
-    input.activePrivatePractice?.body.privatePractice.dance,
-  );
-  const expectedDanceExpiresAt =
-    input.activePrivatePractice?.body.danceOwnerContextExpiresAtSeconds;
-  const deadline =
-    Date.now() + Math.max(5_000, Math.min(input.timeoutMs, PUBLISHING_CAPABILITY_PROBE_BUDGET_MS));
-  let lastError: unknown;
-  while (Date.now() <= deadline) {
-    await input.checkLive();
-    try {
-      const capsRes = await fetchUpstreamHttps(
-        input.ingress,
-        ca,
-        "/api/capabilities",
-        {},
-      );
-      insist(
-        capsRes.status === 200,
-        "web2_publishing_capabilities_inactive",
-        503,
-      );
-      const caps = JSON.parse(capsRes.body.toString("utf8")) as {
-        schema?: string;
-        upload?: boolean;
-        publication?: boolean;
-        study?: boolean;
-        studyRuntime?: string;
-        learningServiceMode?: string;
-      };
-      const activitiesReady =
-        caps.schema === "pirate.community-capabilities/1" &&
-        caps.upload === true &&
-        caps.publication === true &&
-        (!expectedStudy ||
-          (caps.study === true && caps.studyRuntime === "private-v5")) &&
-        (!expectedKaraoke || caps.learningServiceMode === "internal");
-      insist(
-        activitiesReady,
-        input.activePrivatePractice
-          ? "web2_private_practice_capabilities_inactive"
-          : "web2_publishing_capabilities_inactive",
-        503,
-      );
-      if (expectedDance && expectedDanceExpiresAt !== undefined) {
-        const healthRes = await fetchUpstreamHttps(
-          input.ingress,
-          ca,
-          "/health",
-          {},
-        );
-        insist(
-          healthRes.status === 200,
-          "web2_private_practice_capabilities_inactive",
-          503,
-        );
-        const health = JSON.parse(healthRes.body.toString("utf8")) as {
-          schema?: string;
-          danceOwnerContextExpiresAt?: number;
-        };
-        insist(
-          health.schema === "pirate.community-application/1" &&
-            health.danceOwnerContextExpiresAt === expectedDanceExpiresAt,
-          "web2_private_practice_capabilities_inactive",
-          503,
-        );
-      }
-      return;
-    } catch (error) {
-      lastError = error;
-      if (Date.now() >= deadline) break;
-      await delay(200);
-    }
-  }
-  throw lastError instanceof Error
-    ? lastError
-    : new CommunityError(
-        input.activePrivatePractice
-          ? "web2_private_practice_capabilities_inactive"
-          : "web2_publishing_capabilities_inactive",
-        503,
-      );
+  await verifyInternalActivationCapabilities({
+    fetchUpstream: (path) => fetchUpstreamHttps(input.ingress, ca, path, {}),
+    activePrivatePractice: input.activePrivatePractice,
+    publishingGrantExpiresAt: input.publishingGrantExpiresAt,
+    now: input.now,
+    timeoutMs: input.timeoutMs,
+    checkLive: input.checkLive,
+  });
 }
 
 interface Web2InitializeReceipt {
@@ -2654,6 +2576,7 @@ async function runWeb2StatePreservingUpgrade(
   // Verify existing publishing activation (if present) stays valid against immutable original.
   let hasPublishingActivation = false;
   let publishingActivationDigest: string | undefined;
+  let publishingGrantExpiresAt: number | undefined;
   try {
     const rawActivation = await readPrivateText(activationFile);
     if (rawActivation.length > 0) {
@@ -2666,6 +2589,10 @@ async function runWeb2StatePreservingUpgrade(
       );
       hasPublishingActivation = true;
       publishingActivationDigest = canonicalDigest(verifiedActivation);
+      publishingGrantExpiresAt = Math.min(
+        verifiedActivation.attachment.selection.grant.expiresAt,
+        verifiedActivation.attachment.authorization.authorization.expiresAt,
+      );
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -3996,9 +3923,11 @@ async function runWeb2StatePreservingUpgrade(
   // applied activation receipts.
   let completedActivationPin: Web2UpgradeActivationPin | undefined;
   if (activationPin) {
-    await verifyInternalActivationCapabilities({
+    await verifyStage5ActivationCapabilities({
       ingress,
       activePrivatePractice,
+      publishingGrantExpiresAt,
+      now,
       timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
       checkLive,
     });

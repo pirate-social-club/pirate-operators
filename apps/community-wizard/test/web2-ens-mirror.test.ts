@@ -1038,7 +1038,7 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   assert.equal(ensRowSummary(outdatedPublish).connected, false);
   assert.equal(ensRowSummary(outdatedPublish).statusLabel, "Update pending");
 
-  // Stale (>48h) publication evidence must NOT show Connected.
+  // Stale (>168h, or >48h for pre-upgrade entries) publication evidence must NOT show Connected.
   const stalePublish = { ...baseView, publishedStale: true };
   assert.equal(ensMirrorIsConnected(stalePublish), false);
   assert.equal(ensRowSummary(stalePublish).connected, false);
@@ -1116,7 +1116,7 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
         return Response.json({ Path: publishedPath });
       }
       if (url.pathname === "/api/v0/name/publish") {
-        assert.equal(url.searchParams.get("validity"), "48h");
+        assert.equal(url.searchParams.get("validity"), "168h");
         assert.equal(url.searchParams.has("lifetime"), false);
         assert.equal(url.searchParams.has("ttl"), false);
         if (publishMode === "drop") {
@@ -1263,7 +1263,12 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
     assert.equal(updated.published?.publishedAt, firstRenewAt);
   }
 
-  // Advance past 48h since last confirmed publish -> publishedStale is truthfully true!
+  // Advance past 48h since last confirmed 168h publish -> still fresh (not stale).
+  nowSec = firstRenewAt + 48 * 60 * 60 + 1;
+  const freshAt48h = await setup.read(fx.selection);
+  assert.equal(freshAt48h.publishedStale, false);
+
+  // Advance past 168h since last confirmed publish -> publishedStale is truthfully true!
   nowSec = firstRenewAt + IPNS_PUBLISH_TTL_SECONDS + 1;
   const staleView = await setup.read(fx.selection);
   assert.equal(staleView.publishedStale, true);
@@ -1529,7 +1534,7 @@ test("late manual ens-publish of the same already-published CID/IPNS rejects los
         );
       }
       if (url.pathname === "/api/v0/name/publish") {
-        assert.equal(url.searchParams.get("validity"), "48h");
+        assert.equal(url.searchParams.get("validity"), "168h");
         if (dropPublishReply) throw new Error(`lost reply ${SECRET_TOKEN}`);
         publishedPath = url.searchParams.get("arg") ?? "";
         return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
@@ -1573,4 +1578,100 @@ test("late manual ens-publish of the same already-published CID/IPNS rejects los
   const view = await setup.read(fx.selection);
   assert.equal(view.published?.publishedAt, firstAt);
   assert.equal(view.publishedStale, true);
+});
+
+test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal entries stay stale at 48h until first 168h write", async (t) => {
+  assert.equal(IPNS_PUBLISH_TTL_SECONDS, 168 * 60 * 60);
+  assert.equal(IPNS_REFRESH_INTERVAL_SECONDS, 24 * 60 * 60);
+
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-legacy-ttl-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const storage = makeMediaStorage(SECRET_TOKEN);
+  const legacyPublishedAt = 1_765_000_000;
+  let nowSec = legacyPublishedAt + 48 * 60 * 60;
+  let observedValidity: string | null = null;
+  let publishedPath = `/ipfs/${fx.rootCid}`;
+
+  // Seed a pre-upgrade journal without ttlSeconds (published under legacy 48h TTL).
+  await writeFile(
+    join(dir, "web2-ens-mirror-original.json"),
+    JSON.stringify({
+      schema: "pirate.web2-ens-mirror-original/1",
+      revision: 2,
+      communityId: COMMUNITY_ID,
+      canonicalOrigin: CANONICAL_ORIGIN,
+      ens: "harbor.eth",
+      published: {
+        ipns: fx.ipnsKey,
+        rootCid: fx.rootCid,
+        carSha256: fx.carSha256,
+        sourceCommit: SOURCE_COMMIT,
+        publishedAt: legacyPublishedAt,
+      },
+      check: { outcome: "found", checkedAt: legacyPublishedAt + 10 },
+      renewal: null,
+    }),
+    { mode: 0o600 },
+  );
+
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: storage,
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: false },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.rootCid],
+        }),
+    }),
+    fetcher: async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/v0/key/list") {
+        return Response.json({
+          Keys: [{ Name: "community-listener", Id: fx.ipnsKey }],
+        });
+      }
+      if (url.pathname === "/api/v0/pin/ls") {
+        return Response.json({ Keys: { [fx.rootCid]: { Type: "recursive" } } });
+      }
+      if (url.pathname === "/api/v0/name/resolve") {
+        return Response.json({ Path: publishedPath });
+      }
+      if (url.pathname === "/api/v0/name/publish") {
+        observedValidity = url.searchParams.get("validity");
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: fx.ipnsKey, Value: publishedPath });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+    clock: () => nowSec,
+  });
+
+  // Pre-upgrade journal entry without ttlSeconds is truthfully stale at 48h.
+  const preUpgradeView = await setup.read(fx.selection);
+  assert.equal(preUpgradeView.publishedStale, true);
+  assert.equal(ensMirrorIsConnected(preUpgradeView), false);
+
+  // First successful renewal writes 168h validity and persists ttlSeconds=168h.
+  const renewed = await setup.renewIfDue();
+  assert.equal(renewed.outcome, "renewed");
+  assert.equal(observedValidity, "168h");
+  const renewedAt = nowSec;
+
+  // At 48h + 1s after the 168h renewal, it is still fresh (not stale).
+  nowSec = renewedAt + 48 * 60 * 60 + 1;
+  const at48h = await setup.read(fx.selection);
+  assert.equal(at48h.publishedStale, false);
+
+  // At 168h after the 168h renewal, it becomes stale.
+  nowSec = renewedAt + 168 * 60 * 60;
+  const at168h = await setup.read(fx.selection);
+  assert.equal(at168h.publishedStale, true);
 });

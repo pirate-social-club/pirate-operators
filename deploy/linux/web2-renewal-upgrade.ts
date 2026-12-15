@@ -3,7 +3,7 @@
  * state-preserving Web2 upgrade (generation N -> N+1). */
 import { open, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { canonical, insist, object } from "../../packages/community/common.ts";
+import { canonical, CommunityError, insist, object } from "../../packages/community/common.ts";
 import type { Web2PrivatePracticeActivation } from "../../packages/community/web2-private-practice-activation.ts";
 import {
   hash,
@@ -20,6 +20,7 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
+import { PUBLISHING_CAPABILITY_PROBE_BUDGET_MS } from "./public-ingress.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readPracticeEvidence } from "./web2-renewal-practice.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -615,4 +616,106 @@ export async function verifyCompletedActivationReattestation(input: {
       409,
     );
   }
+}
+
+/** Verify live internal publishing and private-practice capabilities over the
+ * authenticated upstream channel during Stage 5 upgrade completion. When the
+ * installed publishing grant has expired, requires upload and publication to
+ * both be boolean false while preserving all active capability checks. */
+export async function verifyInternalActivationCapabilities(input: {
+  fetchUpstream: (path: string) => Promise<{ status: number; body: Buffer }>;
+  activePrivatePractice?: {
+    digest: string;
+    body: Web2PrivatePracticeActivation;
+  };
+  publishingGrantExpiresAt?: number;
+  now?: () => number;
+  timeoutMs: number;
+  checkLive: () => Promise<void>;
+}) {
+  const expectedStudy = Boolean(
+    input.activePrivatePractice?.body.privatePractice.learning?.study,
+  );
+  const expectedKaraoke = Boolean(
+    input.activePrivatePractice?.body.privatePractice.learning?.karaoke,
+  );
+  const expectedDance = Boolean(
+    input.activePrivatePractice?.body.privatePractice.dance,
+  );
+  const expectedDanceExpiresAt =
+    input.activePrivatePractice?.body.danceOwnerContextExpiresAtSeconds;
+  const deadline =
+    Date.now() +
+    Math.max(5_000, Math.min(input.timeoutMs, PUBLISHING_CAPABILITY_PROBE_BUDGET_MS));
+  let lastError: unknown;
+  while (Date.now() <= deadline) {
+    await input.checkLive();
+    try {
+      const capsRes = await input.fetchUpstream("/api/capabilities");
+      insist(
+        capsRes.status === 200,
+        "web2_publishing_capabilities_inactive",
+        503,
+      );
+      const caps = JSON.parse(capsRes.body.toString("utf8")) as {
+        schema?: string;
+        upload?: unknown;
+        publication?: unknown;
+        study?: unknown;
+        studyRuntime?: unknown;
+        learningServiceMode?: unknown;
+      };
+      const publishingExpired =
+        input.publishingGrantExpiresAt !== undefined &&
+        Math.floor((input.now ?? Date.now)() / 1000) >=
+          input.publishingGrantExpiresAt;
+      const publishingReady = publishingExpired
+        ? caps.upload === false && caps.publication === false
+        : caps.upload === true && caps.publication === true;
+      const activitiesReady =
+        caps.schema === "pirate.community-capabilities/1" &&
+        publishingReady &&
+        (!expectedStudy ||
+          (caps.study === true && caps.studyRuntime === "private-v5")) &&
+        (!expectedKaraoke || caps.learningServiceMode === "internal");
+      insist(
+        activitiesReady,
+        input.activePrivatePractice
+          ? "web2_private_practice_capabilities_inactive"
+          : "web2_publishing_capabilities_inactive",
+        503,
+      );
+      if (expectedDance && expectedDanceExpiresAt !== undefined) {
+        const healthRes = await input.fetchUpstream("/health");
+        insist(
+          healthRes.status === 200,
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+        const health = JSON.parse(healthRes.body.toString("utf8")) as {
+          schema?: string;
+          danceOwnerContextExpiresAt?: number;
+        };
+        insist(
+          health.schema === "pirate.community-application/1" &&
+            health.danceOwnerContextExpiresAt === expectedDanceExpiresAt,
+          "web2_private_practice_capabilities_inactive",
+          503,
+        );
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new CommunityError(
+        input.activePrivatePractice
+          ? "web2_private_practice_capabilities_inactive"
+          : "web2_publishing_capabilities_inactive",
+        503,
+      );
 }
