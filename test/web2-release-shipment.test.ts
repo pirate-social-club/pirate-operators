@@ -36,9 +36,39 @@ function cleanup(dir: string) {
   rmSync(dir, { recursive: true });
 }
 
+function shipmentRoot() {
+  let parent = tmpdir();
+  // Root shards isolate each file in a process. As in the fresh-host test,
+  // keep the checkout readable and use one identity for packing and both importers.
+  if (process.getuid!() === 0) {
+    const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+    const checkout = lstatSync(dirname(import.meta.dirname));
+    const account = [caller, checkout].find(({ uid, gid }) =>
+      Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
+    ) ?? { uid: 65534, gid: 65534 };
+    process.setgroups!([]);
+    process.setgid!(account.gid);
+    process.setuid!(account.uid);
+    assert.equal(process.getuid!(), account.uid);
+    assert.equal(process.getgid!(), account.gid);
+    // The hosted shard owns a private, dotted mktemp directory. Create a
+    // private sibling without changing permissions on either parent.
+    if (parent.includes(".") && process.env.TEST_SHARD &&
+        process.env.PIRATE_TEST_RUN_PARENT?.startsWith("/run/pirate-root-tests.")) {
+      parent = dirname(parent);
+    }
+  }
+  assert(process.getuid!() > 0 && process.getgid!() > 0);
+  assert.equal(process.geteuid!(), process.getuid!());
+  assert.equal(process.getegid!(), process.getgid!());
+  assert.match(parent, /^\/[A-Za-z0-9_/-]*$/, "shipment requires a dot-free temporary parent");
+  return mkdtempSync(join(parent, "s-"));
+}
+
 test("paired shipment reaches the signed installed verifier without a checkout", async (t) => {
-  const base = mkdtempSync(join(tmpdir(), "web2-shipment-"));
+  const base = shipmentRoot();
   t.after(() => cleanup(base));
+  assert.equal(lstatSync(base).mode & 0o777, 0o700);
   const root = join(base, "gen1"), plan = join(base, "configuration");
   const result = join(base, "result"), primary = join(base, "first"), paired = join(base, "second");
   const output = join(base, "shipment"), imageTar = join(base, "image.tar");
