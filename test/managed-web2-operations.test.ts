@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -133,7 +133,7 @@ function validReadbackFor(
   };
 }
 
-test("managed Web2 operations: plan validation, truthful deploy recovery, combined D1 provisioning, and 3-stage health on real Workers", async () => {
+test("managed Web2 operations: plan validation, truthful deploy recovery, combined D1 provisioning, and 3-stage health on real Workers", async t => {
   const fixture = await managedServicesFixture({ deferredOriginal: true });
   const workDir = await mkdtemp(join(tmpdir(), "pirate-managed-ops-"));
   let runtime: Miniflare | undefined;
@@ -285,6 +285,7 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     assert.equal(interrupted.liveDeployExecuted, true);
     assert.equal(interrupted.recoveryRequired, true);
     assert.equal(interrupted.phase, "dispatched");
+    const dispatched = JSON.parse(await readFile(join(stateDir, "deploy-intent.json"), "utf8"));
 
     // Blind retry MUST refuse without invoking dispatchDeploy again.
     await assert.rejects(
@@ -387,6 +388,66 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
     });
     assert.equal(cleanDeploy.ok, true);
     assert.equal(cleanDeploy.receipt?.recoveredFromInterruptedDeploy, false);
+
+    const verified = JSON.parse(await readFile(join(stateDir, "deploy-intent.json"), "utf8"));
+    const journal = async (intent?: unknown, receipt?: unknown) => {
+      const dir = await mkdtemp(join(workDir, "interrupted-"));
+      const save = (file: string, value: unknown) => writeFile(join(dir, file), canonical(value) + "\n", { mode: 0o600 });
+      if (intent !== undefined) await save("deploy-intent.json", intent);
+      if (receipt !== undefined) await save("deployment-verified.json", receipt);
+      return { packageDir, stateDir: dir, expectedProfileHash: pkg.profileHash, readbackDeployment: async () => readback };
+    };
+    await t.test("recovery preserves the first durable receipt across the final intent write", async () => {
+      const input = await journal(dispatched, recovered);
+      const path = join(input.stateDir, "deployment-verified.json"), original = await lstat(path);
+      const drift = { ...readback, publishingDatabase: { ...readback.publishingDatabase, id: "replacement" } };
+      await assert.rejects(recoverManagedWeb2Deployment({ ...input, readbackDeployment: async () => drift }));
+      assert.deepEqual(await recoverManagedWeb2Deployment(input), recovered);
+      assert.deepEqual(await recoverManagedWeb2Deployment(input), recovered);
+      assert.equal((await lstat(path)).ino, original.ino);
+      assert.equal(JSON.parse(await readFile(join(input.stateDir, "deploy-intent.json"), "utf8")).phase, "verified");
+      const clean = await journal(dispatched, cleanDeploy.receipt);
+      const saved = join(clean.stateDir, "deployment-verified.json"), bytes = await readFile(saved);
+      assert.deepEqual(await recoverManagedWeb2Deployment(clean), cleanDeploy.receipt);
+      assert.deepEqual(await recoverManagedWeb2Deployment(clean), cleanDeploy.receipt);
+      assert.deepEqual(await readFile(saved), bytes);
+    });
+    await t.test("ambiguous deployment evidence cannot authorize a new effect or repair", async () => {
+      for (const name of ["services-initialized", "publishing-ready"]) {
+        const input = await journal();
+        await writeFile(join(input.stateDir, name + ".json"), "{}", { mode: 0o600 });
+        let calls = 0;
+        await assert.rejects(executeManagedWeb2Deploy({ ...input, plan, dispatchDeploy: async () => calls++ }));
+        assert.equal(calls, 0);
+      }
+      for (const input of [
+        await journal(null), await journal({ ...dispatched, phase: "unknown" }),
+        await journal(undefined, recovered), await journal(verified),
+        await journal(dispatched, { ...recovered, planDigest: hashText("another plan") }),
+        await journal(dispatched, null),
+      ]) {
+        let calls = 0;
+        const dispatchDeploy = async () => { calls++; };
+        await assert.rejects(executeManagedWeb2Deploy({ ...input, plan, dispatchDeploy }));
+        assert.equal(calls, 0);
+        await assert.rejects(recoverManagedWeb2Deployment(input));
+      }
+    });
+    await t.test("either legacy lock holds standalone operations without reclamation", async () => {
+      for (const [name, bytes] of [
+        ["install-lock.json", JSON.stringify({ pid: 1, action: "recover", commitment: hashText("old") })],
+        ["deploy-intent.lock", "1\n"], ["install-lock.json", ""], ["deploy-intent.lock", "alias"],
+      ]) {
+        const input = await journal(dispatched);
+        const path = join(input.stateDir, name);
+        if (bytes === "alias") await symlink("absent", path);
+        else await writeFile(path, bytes, { mode: 0o600 });
+        const original = await lstat(path);
+        await assert.rejects(recoverManagedWeb2Deployment(input), /managed_deploy_locked/);
+        assert.equal((await lstat(path)).ino, original.ino);
+        if (bytes !== "alias") assert.equal(await readFile(path, "utf8"), bytes);
+      }
+    });
 
     // CLI subprocess tests: verify-package, validate-plan, recover-readback, and negative guards.
     const cliVerify = await runCli(["verify-package", "--package-dir", packageDir, "--profile-hash", pkg.profileHash]);
