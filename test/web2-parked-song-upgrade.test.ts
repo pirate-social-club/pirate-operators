@@ -1,11 +1,20 @@
-// Offline parked FIRST-song state-preserving upgrade & mixed-version Worker
-// qualification (no real keys, no live services, no staging, no Docker).
+// Offline dual-active (config rev 2: publishing + private-practice) parked
+// FIRST-song state-preserving upgrade & mixed-version Worker qualification
+// (no real keys, no live services, no staging, no Docker; no staging-match claim).
 //
 // Real components exercised:
 // - Out-of-process TLS disposable Linux Web2 container + persisted Miniflare D1/R2
-// - Supported operator CLI (`runOperatorCli` upgrade & offline read-only status)
-// - Real local Anvil chain (`hostedFixture` with `lowFeeQuote: true`), real signed
-//   legacy `publishRevision` transaction, real EIP-712 v2 owner authorization
+// - Real `acquireWeb2ServiceControl` lease + `executeWeb2StatePreservingUpgrade`
+//   with `wizardDirectory`, session/profile readback, and dual-active rev-2
+//   re-attestation (used instead of headless `runOperatorCli("upgrade")` because
+//   `Web2UpgradeOperationConfiguration` does not forward `wizardDirectory` outside
+//   `serviceConfigurationFile` and the disposable fixture's key agent pins the
+//   base gen-2 bootstrap artifact digest before actor modules are added), plus
+//   `runOperatorCli(..., "status")` with matched dual-active policies for offline
+//   read-only `queueState` verification
+// - Real local Anvil chain (`hostedFixture` with `lowFeeQuote: true`), real rev-2
+//   `configureHostedCommunity`, real signed legacy rev-2 `publishRevision` tx,
+//   real EIP-712 v2 owner authorization
 // - Production `reserveOwnerSubmission`, `uploadAudio`, `reserveStem`, `uploadStem`,
 //   `sealSubmission`, `firstSongDriver`, `publicationStep`, `resumeUncertainJob`,
 //   `recoverCommunityJobs`, `runCommunityJob`
@@ -20,7 +29,9 @@
 //   on the host RPC edge and/or the older `e9f390b6` shared-recognition Worker edge
 // - In-process ACRCloud identify/catalog HTTP transport and Pinata/Filebase pin
 //   transport (which mirrors pinned bytes into `hosted.pins` for real container reads)
-// - Disposable Docker CLI stand-in from `test/fixtures/web2-upgrade-installation.ts`.
+// - Synthetic rev-2 learning/dance contract addresses and remote fixture renderer
+//   origin from `test/fixtures/web2-post-g4-activation.ts`, and disposable Docker
+//   CLI stand-in from `test/fixtures/web2-upgrade-installation.ts`.
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
@@ -42,15 +53,17 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import {
-  canonicalDigest,
   readPrivateJSON,
+  signRecord,
   verifyRecord,
   type SignedRecord,
 } from "../deploy/linux/installed-records.ts";
-import type {
-  CompletedWeb2UpgradeReceipt,
-  Web2StatePreservingUpgradeOutcome,
-  Web2UpgradeOfflineStatus,
+import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
+import {
+  executeWeb2StatePreservingUpgrade,
+  type CompletedWeb2UpgradeReceipt,
+  type Web2StatePreservingUpgradeOutcome,
+  type Web2UpgradeOfflineStatus,
 } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -81,6 +94,7 @@ import { uploadAudio } from "../packages/community/uploads.ts";
 import type { AccountSession } from "../packages/community/accounts.ts";
 import { managedFetch } from "../packages/moderation/service.ts";
 import {
+  ownerBudgetKey,
   reserveOwnerBudget,
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
@@ -115,9 +129,13 @@ import {
 import { runRetainedBatch } from "./community-runtime.ts";
 import { releaseFixture } from "./fixtures/release-service.ts";
 import {
+  FIXTURE_RENDERER_TRANSPORT,
+  setupDualActivePostG4Gen1,
+  type DualActivePostG4Gen1,
+} from "./fixtures/web2-post-g4-activation.ts";
+import {
   createDisposableInstallationFixture,
   execFileAsync,
-  extractNonSecretErrorId,
   httpsCall,
   releaseSafeTempRoot,
   runOperatorCli,
@@ -374,6 +392,31 @@ async function readProtectedDatabaseSnapshot(
   }
 }
 
+function assertRev2ExecutionProfile(
+  authorityJson: string,
+  expectedConfigurationSha256: string,
+  ownerGrant: OwnerBudgetGrant,
+) {
+  const expectedKey = ownerBudgetKey(ownerGrant, "songs");
+  const authority = JSON.parse(authorityJson) as {
+    configurationRevision?: number;
+    execution?: {
+      configurationSha256?: string;
+      ownerScope?: string;
+      ownerWindow?: string;
+    };
+    ownerAuthorizationSha256?: string;
+  };
+  assert.equal(authority.configurationRevision, 2);
+  assert.equal(
+    authority.execution?.configurationSha256,
+    expectedConfigurationSha256,
+  );
+  assert.equal(authority.execution?.ownerScope, expectedKey.scope);
+  assert.equal(authority.execution?.ownerWindow, expectedKey.period);
+  return authority;
+}
+
 function assertCleanQueueState(status: Web2UpgradeOfflineStatus, label: string) {
   assert.equal(status.queueState.compatible, true, `${label}: queueState.compatible`);
   assert.equal(status.queueState.reason, null, `${label}: queueState.reason`);
@@ -417,6 +460,7 @@ function buildRecognitionProfileAndBinding() {
 
 interface ParkedInstallationHarness {
   f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>;
+  dual: DualActivePostG4Gen1;
   sessionCookieFile: string;
   hostRpc: RpcProxyEdge;
   workerRpc: RpcProxyEdge;
@@ -427,11 +471,14 @@ interface ParkedInstallationHarness {
   reservationId: string;
   signedTxHash: Hex;
   ownerWindow: { validFrom: number; expiresAt: number };
-  pubAppliedPath: string;
-  planDigest: string;
-  pubActivationDigest: string;
-  containerKey: string;
+  immutableBefore: {
+    original: string;
+    pubActivation: string;
+    ppActivation: string;
+    sidecar: string;
+  };
   acrCounts: { identifies: number; uploads: number; deletes: number; lookups: number };
+  runDualUpgrade(): Promise<Web2StatePreservingUpgradeOutcome>;
   drainRecognitionWakes(): Promise<void>;
   withPersistedRuntime<T>(
     containerId: string,
@@ -444,10 +491,12 @@ interface ParkedInstallationHarness {
   ): Promise<T>;
 }
 
-/** Build a disposable installation with seedPost: false, seal a genuine first
- * song under the authenticated owner account, step through catalog_reserve,
- * pins, and real signed Anvil broadcast, park at publication (uncertain), and
- * mine the confirmation block so the mined effect is hidden pending catalog. */
+/** Build a disposable dual-active rev-2 gen-1 installation (seedPost: false,
+ * both publishing and private-practice activations + sidecar + companion
+ * applied receipts + ordinary restart), seal a genuine rev-2 first song under
+ * the authenticated owner account, step through catalog_reserve, pins, and
+ * real signed Anvil broadcast, park at publication (uncertain), and mine 1
+ * confirmation block so the mined effect is hidden pending catalog. */
 async function createParkedFirstSongHarness(
   t: TestContext,
   options: { dueAtBoot: boolean },
@@ -458,11 +507,20 @@ async function createParkedFirstSongHarness(
     seedPost: false,
     lowFeeQuote: true,
     recognitionProfile,
+    fixtureTransport: FIXTURE_RENDERER_TRANSPORT,
   });
+
+  // Activate rev-2 dual-active state (publishing + private-practice + sidecar
+  // + companion applied receipts + ordinary restart) BEFORE uploading the song.
+  const dual = await setupDualActivePostG4Gen1(f, { lowFeeQuote: true });
 
   const sessionCookieFile = join(f.dirs.secrets, "upgrade-session.cookie");
   await writeFile(sessionCookieFile, f.sessionCookie + "\n", { mode: 0o600 });
   await f.writeCliConfig({
+    priorPolicy: dual.priorPolicy,
+    successorBootstrap: dual.gen2Bootstrap,
+    successorPolicy: dual.successorPolicy,
+    controllerApproval: dual.gen2Approval,
     readback: {
       sessionCookieFile,
       expectedSessionAuthorId: f.gen1Session.authorId,
@@ -470,6 +528,47 @@ async function createParkedFirstSongHarness(
       timeoutMs: 25_000,
     },
   });
+
+  const immutableBefore = {
+    original: await readFile(join(f.dirs.plan, "web2-original.json"), "utf8"),
+    pubActivation: await readFile(f.activationFile, "utf8"),
+    ppActivation: await readFile(dual.ppActivationFile, "utf8"),
+    sidecar: await readFile(dual.sidecarPath, "utf8"),
+  };
+
+  const runDualUpgrade = async (): Promise<Web2StatePreservingUpgradeOutcome> => {
+    const control = await acquireWeb2ServiceControl(
+      f.dirs.control,
+      f.installationId,
+    );
+    try {
+      return await executeWeb2StatePreservingUpgrade({
+        lease: control.lease,
+        trust: f.trust,
+        chain: f.chain,
+        now: Date.now,
+        priorPolicy: dual.priorPolicy,
+        successorBootstrap: dual.gen2Bootstrap,
+        successorPolicy: dual.successorPolicy,
+        controllerApproval: dual.gen2Approval,
+        allowHeadlessWithoutServiceBoot: true,
+        wizardDirectory: dual.wizardDir,
+        readback: {
+          sessionCookieFile,
+          expectedSessionAuthorId: f.gen1Session.authorId,
+          expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+          timeoutMs: 25_000,
+        },
+        signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
+        signApplicationRelease: async (body) =>
+          signRecord(body, f.trust, f.signingKey),
+        signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
+        signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+      });
+    } finally {
+      await control.closeControl();
+    }
+  };
 
   // Read and verify the real controller-signed v2 owner authorization from the
   // installed web2-publishing-activation.json file on disk.
@@ -527,15 +626,16 @@ async function createParkedFirstSongHarness(
     managed.db,
     m04Statements.map((s) => managed.db.prepare(s)),
   );
-  const communityConfig = f.input.config;
+  const communityConfig = dual.rev2Config;
+  assert.equal(communityConfig.configurationRevision, 2);
   managed.config.currentConfiguration = (async () =>
     structuredClone(communityConfig)) as unknown as typeof managed.config.currentConfiguration;
   const oldPairing = managed.config.pairings[0]!;
   managed.config.pairings[0] = {
     schema: "pirate.managed-pairing/2",
     chainId: 6343,
-    communityKey: communityConfig.communityKey,
-    installationId: communityConfig.installationId,
+    communityKey: f.input.config.communityKey,
+    installationId: f.input.config.installationId,
     communityId: communityConfig.communityId,
     directory: communityConfig.directory,
     controller: communityConfig.controller,
@@ -1152,37 +1252,6 @@ async function createParkedFirstSongHarness(
   });
   assert.equal(minedReceipt.status, "success");
 
-  // Record the gen-1 publishing-only applied receipt bound to the authenticated
-  // activation and running gen-1 container so upgrade exercises #216
-  // publishing-only re-attestation (matching staging).
-  const pubAppliedPath = join(
-    f.dirs.plan,
-    "web2-publishing-activation-applied.json",
-  );
-  const planDigest = canonicalDigest(f.gen1OriginalPlanBody);
-  const pubActivationDigest = canonicalDigest(activationBody);
-  const containerKey = f.priorPolicy.body.target.containers[0]!.key;
-  const gen1DockerRow = (await f.docker.readState()).containers[0]!;
-  assert.equal(gen1DockerRow.Id, f.gen1ContainerId);
-  assert.equal(gen1DockerRow.State.Running, true);
-  await writeFile(
-    pubAppliedPath,
-    canonical({
-      schema: "pirate.web2-publishing-activation-applied/1",
-      planId: f.gen1OriginalPlanBody.planId,
-      planDigest,
-      activationDigest: pubActivationDigest,
-      containers: [
-        {
-          key: containerKey,
-          id: f.gen1ContainerId,
-          startedAt: gen1DockerRow.State.StartedAt,
-        },
-      ],
-    }) + "\n",
-    { mode: 0o600 },
-  );
-
   // Reset Docker counts after setup so upgrade mutations are measured cleanly.
   const resetDocker = await f.docker.readState();
   resetDocker.counts = { create: 0, start: 0, stop: 0, rm: 0 };
@@ -1190,6 +1259,7 @@ async function createParkedFirstSongHarness(
 
   return {
     f,
+    dual,
     sessionCookieFile,
     hostRpc,
     workerRpc,
@@ -1200,62 +1270,130 @@ async function createParkedFirstSongHarness(
     reservationId,
     signedTxHash,
     ownerWindow,
-    pubAppliedPath,
-    planDigest,
-    pubActivationDigest,
-    containerKey,
+    immutableBefore,
     acrCounts,
+    runDualUpgrade,
     drainRecognitionWakes,
     withPersistedRuntime,
   };
 }
 
-async function assertPublishingOnlyReattestation(
+async function assertDualActiveReattestation(
   h: ParkedInstallationHarness,
   gen2Container: { Id: string; State: { StartedAt: string } },
 ) {
-  const reattested = await readPrivateJSON<{
+  const { f, dual, immutableBefore } = h;
+  assert.equal(
+    await readFile(join(f.dirs.plan, "web2-original.json"), "utf8"),
+    immutableBefore.original,
+  );
+  assert.equal(
+    await readFile(f.activationFile, "utf8"),
+    immutableBefore.pubActivation,
+  );
+  assert.equal(
+    await readFile(dual.ppActivationFile, "utf8"),
+    immutableBefore.ppActivation,
+  );
+  assert.equal(
+    await readFile(dual.sidecarPath, "utf8"),
+    immutableBefore.sidecar,
+  );
+
+  const reattestedPub = await readPrivateJSON<{
     schema: string;
     planId: string;
     planDigest: string;
     activationDigest: string;
     privatePracticeActivationDigest?: string;
     containers: Array<{ key: string; id: string; startedAt: string }>;
-  }>(h.pubAppliedPath);
+  }>(dual.pubAppliedPath);
   assert.equal(
-    reattested.schema,
+    reattestedPub.schema,
     "pirate.web2-publishing-activation-applied/1",
   );
-  assert.equal(reattested.planId, h.f.gen1OriginalPlanBody.planId);
-  assert.equal(reattested.planDigest, h.planDigest);
-  assert.equal(reattested.activationDigest, h.pubActivationDigest);
-  assert.equal(reattested.privatePracticeActivationDigest, undefined);
-  assert.deepEqual(reattested.containers, [
+  assert.equal(reattestedPub.planId, f.gen1OriginalPlanBody.planId);
+  assert.equal(reattestedPub.planDigest, dual.planDigest);
+  assert.equal(reattestedPub.activationDigest, dual.pubDigest);
+  assert.equal(reattestedPub.privatePracticeActivationDigest, dual.ppDigest);
+  assert.deepEqual(reattestedPub.containers, [
     {
-      key: h.containerKey,
+      key: dual.containerKey,
       id: gen2Container.Id,
       startedAt: gen2Container.State.StartedAt,
     },
   ]);
+
+  const reattestedPp = await readPrivateJSON<{
+    schema: string;
+    planId: string;
+    planDigest: string;
+    activationDigest: string;
+    publishingActivationDigest?: string;
+    configurationRevision: number;
+    activationTransactionHash: string;
+    restartElapsedMs: number;
+    containers: Array<{ key: string; id: string; startedAt: string }>;
+  }>(dual.ppAppliedPath);
+  assert.equal(
+    reattestedPp.schema,
+    "pirate.web2-private-practice-activation-applied/1",
+  );
+  assert.equal(reattestedPp.planId, f.gen1OriginalPlanBody.planId);
+  assert.equal(reattestedPp.planDigest, dual.planDigest);
+  assert.equal(reattestedPp.activationDigest, dual.ppDigest);
+  assert.equal(reattestedPp.publishingActivationDigest, dual.pubDigest);
+  assert.equal(reattestedPp.configurationRevision, 2);
+  assert.equal(reattestedPp.activationTransactionHash, dual.activationTx);
+  assert.equal(reattestedPp.restartElapsedMs, dual.restartElapsedMs);
+  assert.deepEqual(reattestedPp.containers, [
+    {
+      key: dual.containerKey,
+      id: gen2Container.Id,
+      startedAt: gen2Container.State.StartedAt,
+    },
+  ]);
+
   const completed = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
-    join(h.f.dirs.plan, "web2-upgrade-completed.json"),
+    join(f.dirs.plan, "web2-upgrade-completed.json"),
   );
   assert.equal(
     completed.activationPin?.publishingActivationDigest,
-    h.pubActivationDigest,
+    dual.pubDigest,
   );
   assert.equal(
     completed.activationPin?.privatePracticeActivationDigest,
-    undefined,
+    dual.ppDigest,
   );
   assert.equal(
     completed.activationPin?.priorContainers[0]?.id,
-    h.f.gen1ContainerId,
+    f.gen1ContainerId,
   );
   assert.equal(
     completed.activationPin?.successorContainers?.[0]?.id,
     gen2Container.Id,
   );
+
+  const capsRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/capabilities",
+  });
+  assert.equal(capsRes.status, 200);
+  const capsBody = JSON.parse(capsRes.body.toString("utf8")) as {
+    publication: boolean;
+    upload: boolean;
+    study: boolean;
+    studyRuntime?: string;
+    learningServiceMode?: string;
+  };
+  assert.equal(capsBody.publication, true);
+  assert.equal(capsBody.upload, true);
+  assert.equal(capsBody.study, true);
+  assert.equal(capsBody.studyRuntime, "private-v5");
+  assert.equal(capsBody.learningServiceMode, "internal");
 }
 
 async function assertEmptyFeedAndHiddenPost(
@@ -1337,13 +1475,14 @@ async function assertPostG3PublicReadback(
   assert.equal(proofRes.status, 200);
   const proofBody = JSON.parse(proofRes.body.toString("utf8")) as {
     schema?: string;
-    post?: { postId?: string; communityId?: string };
+    post?: { postId?: string; communityId?: string; configurationRevision?: number };
     transactionHash?: string;
     blockNumber?: string;
   };
   assert.equal(proofBody.schema, "pirate.community-publication-proof/1");
   assert.equal(proofBody.post?.postId, postId);
   assert.equal(proofBody.post?.communityId, f.input.config.communityId);
+  assert.equal(proofBody.post?.configurationRevision, 2);
   assert.equal(proofBody.transactionHash, signedTxHash);
   assert.match(proofBody.blockNumber ?? "", /^[0-9]+$/);
 
@@ -1407,9 +1546,30 @@ async function assertPostG3PublicReadback(
     profileBody.profile.displayName,
     f.gen1Profile.profile.displayName,
   );
+
+  const capsRes = await httpsCall({
+    port: f.upstreamPort,
+    ca: f.upstreamCa,
+    serverName: f.upstreamServerName,
+    host: f.originHost,
+    path: "/api/capabilities",
+  });
+  assert.equal(capsRes.status, 200);
+  const capsBody = JSON.parse(capsRes.body.toString("utf8")) as {
+    publication: boolean;
+    upload: boolean;
+    study: boolean;
+    studyRuntime?: string;
+    learningServiceMode?: string;
+  };
+  assert.equal(capsBody.publication, true);
+  assert.equal(capsBody.upload, true);
+  assert.equal(capsBody.study, true);
+  assert.equal(capsBody.studyRuntime, "private-v5");
+  assert.equal(capsBody.learningServiceMode, "internal");
 }
 
-test("offline parked FIRST-song upgrade preserves state, reconciles stale host by-hash edge, parks cleanly on stale e9f390b6 Worker by-hash edge, and finishes G3 when Worker edge recovers", async (t) => {
+test("offline dual-active rev-2 parked FIRST-song upgrade preserves state, reconciles stale host by-hash edge, parks cleanly on stale e9f390b6 Worker by-hash edge, and finishes G3 when Worker edge recovers", async (t) => {
   const h = await createParkedFirstSongHarness(t, { dueAtBoot: false });
   const { f } = h;
 
@@ -1462,16 +1622,8 @@ test("offline parked FIRST-song upgrade preserves state, reconciles stale host b
   assert.equal(snapPre2.job.revision, snapPre1.job.revision);
   assert.equal(hashJson(snapPre2), hashJson(snapPre1), "pre-upgrade snapshot drifted");
 
-  // --- Actual offline runOperatorCli upgrade (gen-1 -> gen-2) ---
-  const upgradeRes = await runOperatorCli(f.cliConfigPath, "upgrade");
-  assert.equal(
-    upgradeRes.exitCode,
-    0,
-    `upgrade failed: ${extractNonSecretErrorId(upgradeRes.stderr)}`,
-  );
-  const upgradeOutcome = JSON.parse(
-    upgradeRes.stdout,
-  ) as Web2StatePreservingUpgradeOutcome;
+  // --- Dual-active state-preserving upgrade (gen-1 -> gen-2) with wizardDirectory & session/profile readback ---
+  const upgradeOutcome = await h.runDualUpgrade();
   assert.equal(upgradeOutcome.installationId, f.installationId);
   assert.equal(upgradeOutcome.previousGeneration, 1);
   assert.equal(upgradeOutcome.generation, 2);
@@ -1484,7 +1636,7 @@ test("offline parked FIRST-song upgrade preserves state, reconciles stale host b
   assert.notEqual(gen2Container.Id, f.gen1ContainerId);
 
   // --- Post-upgrade verification BEFORE ANY RESUME ---
-  await assertPublishingOnlyReattestation(h, gen2Container);
+  await assertDualActiveReattestation(h, gen2Container);
   await assertEmptyFeedAndHiddenPost(f, h.postId, "post-upgrade-pre-resume");
 
   const statusAfter = await runOperatorCli(f.cliConfigPath, "status");
@@ -1508,15 +1660,23 @@ test("offline parked FIRST-song upgrade preserves state, reconciles stale host b
     "spending_reservations changed across upgrade",
   );
 
-  // Confirm execution profile and owner window are preserved unchanged.
-  const preAuthority = JSON.parse(snapPre1.job.authority_json) as {
-    execution: unknown;
-    ownerAuthorizationSha256: string;
-  };
-  const postAuthority = JSON.parse(snapPostPreResume.job.authority_json) as {
-    execution: unknown;
-    ownerAuthorizationSha256: string;
-  };
+  // Confirm rev-2 configurationRevision, execution profile (configurationSha256,
+  // ownerScope, ownerWindow), and owner window are preserved unchanged.
+  const preAuthority = assertRev2ExecutionProfile(
+    snapPre1.job.authority_json,
+    h.dual.rev2Pin.sha256,
+    f.ownerGrant,
+  );
+  const postAuthority = assertRev2ExecutionProfile(
+    snapPostPreResume.job.authority_json,
+    h.dual.rev2Pin.sha256,
+    f.ownerGrant,
+  );
+  assert.equal(
+    (JSON.parse(snapPre1.obligation.intent_json) as { configurationRevision?: number })
+      .configurationRevision,
+    2,
+  );
   assert.equal(
     hashJson(postAuthority.execution),
     hashJson(preAuthority.execution),
@@ -1625,6 +1785,12 @@ test("offline parked FIRST-song upgrade preserves state, reconciles stale host b
 
     const parkedConfirmJob = await loadJob(db, h.jobId);
     assert.equal(parkedConfirmJob.phase, "uncertain");
+    const parkedConfirmError = await db
+      .withSession("first-primary")
+      .prepare("SELECT error_code FROM publication_jobs WHERE job_id=?")
+      .bind(h.jobId)
+      .first<{ error_code: string | null }>();
+    assert.equal(parkedConfirmError?.error_code, "catalog_pending");
     assert.equal(
       (JSON.parse(parkedConfirmJob.progress_json) as { resumePhase?: string })
         .resumePhase,
@@ -1682,7 +1848,7 @@ test("offline parked FIRST-song upgrade preserves state, reconciles stale host b
   await assertPostG3PublicReadback(f, h.postId, h.signedTxHash, h.audioBytes);
 });
 
-test("due-at-boot parked FIRST-song successor recovers via actual recoverCommunityJobs + runCommunityJob wakes directly against healthy e9f390b6 Worker", async (t) => {
+test("due-at-boot dual-active rev-2 parked FIRST-song successor recovers via actual recoverCommunityJobs + runCommunityJob wakes directly against healthy e9f390b6 Worker", async (t) => {
   const h = await createParkedFirstSongHarness(t, { dueAtBoot: true });
   const { f } = h;
 
@@ -1717,16 +1883,8 @@ test("due-at-boot parked FIRST-song successor recovers via actual recoverCommuni
   assert.equal(snapPre2.job.revision, snapPre1.job.revision);
   assert.equal(hashJson(snapPre2), hashJson(snapPre1), "pre-upgrade snapshot drifted");
 
-  // --- Actual offline runOperatorCli upgrade (gen-1 -> gen-2) ---
-  const upgradeRes = await runOperatorCli(f.cliConfigPath, "upgrade");
-  assert.equal(
-    upgradeRes.exitCode,
-    0,
-    `upgrade failed: ${extractNonSecretErrorId(upgradeRes.stderr)}`,
-  );
-  const upgradeOutcome = JSON.parse(
-    upgradeRes.stdout,
-  ) as Web2StatePreservingUpgradeOutcome;
+  // --- Dual-active state-preserving upgrade (gen-1 -> gen-2) with wizardDirectory & session/profile readback ---
+  const upgradeOutcome = await h.runDualUpgrade();
   assert.equal(upgradeOutcome.previousGeneration, 1);
   assert.equal(upgradeOutcome.generation, 2);
 
@@ -1736,7 +1894,7 @@ test("due-at-boot parked FIRST-song successor recovers via actual recoverCommuni
   assert.equal(gen2Container.State.Running, true);
 
   // --- Post-upgrade verification before wake ---
-  await assertPublishingOnlyReattestation(h, gen2Container);
+  await assertDualActiveReattestation(h, gen2Container);
   await assertEmptyFeedAndHiddenPost(f, h.postId, "due-post-upgrade-pre-wake");
   const statusAfter = await runOperatorCli(f.cliConfigPath, "status");
   assert.equal(statusAfter.exitCode, 0);
@@ -1755,6 +1913,21 @@ test("due-at-boot parked FIRST-song successor recovers via actual recoverCommuni
     hashJson(snapPostPreWake.spendingReservations),
     hashJson(snapPre1.spendingReservations),
     "due spending_reservations changed across upgrade",
+  );
+  assertRev2ExecutionProfile(
+    snapPre1.job.authority_json,
+    h.dual.rev2Pin.sha256,
+    f.ownerGrant,
+  );
+  assertRev2ExecutionProfile(
+    snapPostPreWake.job.authority_json,
+    h.dual.rev2Pin.sha256,
+    f.ownerGrant,
+  );
+  assert.equal(
+    (JSON.parse(snapPostPreWake.obligation.intent_json) as { configurationRevision?: number })
+      .configurationRevision,
+    2,
   );
 
   // --- Due-at-boot actual recoverCommunityJobs + runCommunityJob wake progression ---
