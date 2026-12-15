@@ -31,15 +31,28 @@ async function fixtureRoot() {
   // require a real non-root service identity, including for the child CLIs.
   let parent = tmpdir();
   if (process.getuid?.() === 0) {
+    // The sudo caller can traverse the runner's private checkout and Node
+    // toolchain. For direct root runs prefer the checkout owner.
+    const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+    const checkout = await lstat(dirname(import.meta.dirname));
+    const account = [caller, checkout].find(({ uid, gid }) =>
+      Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
+    ) ?? { uid: 65534, gid: 65534 };
     process.setgroups!([]);
-    process.setgid!(65534);
-    process.setuid!(65534);
+    process.setgid!(account.gid);
+    process.setuid!(account.uid);
+    assert.equal(process.getegid?.(), account.gid);
+    assert.equal(process.geteuid?.(), account.uid);
     if (process.env.TEST_SHARD && process.env.PIRATE_TEST_RUN_PARENT?.startsWith("/run/pirate-root-tests.")) {
       try { await access(parent, constants.R_OK | constants.W_OK | constants.X_OK); }
       catch { parent = dirname(parent); }
     }
   }
   assert.notEqual(process.geteuid?.(), 0);
+  await access(process.execPath, constants.X_OK);
+  for (const kind of ["issuer", "provision", "agent"] as const) {
+    await access(cli(kind), constants.R_OK);
+  }
   return mkdtemp(join(parent, "p-"));
 }
 
