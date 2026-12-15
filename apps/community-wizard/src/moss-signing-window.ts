@@ -1,5 +1,5 @@
 import {createWeb2Wallet} from "./web2-wallet.ts";
-import {MOSS_WINDOW_PROTOCOL,MOSS_WINDOW_TIMEOUT_MS,checkedMossWindowRequest,loopbackSigningOpener,mossSigningOrigin,type MossWindowRequest,type MossWindowResponse} from "./web2-moss-window.ts";
+import {MOSS_WINDOW_PROTOCOL,checkedMossWindowRequest,loopbackSigningOpener,mossSigningOrigin,type MossWindowRequest,type MossWindowResponse} from "./web2-moss-window.ts";
 import type {Web2ActivationBatchData} from "../../../deploy/linux/web2-operator-inputs.ts";
 const status=document.querySelector<HTMLElement>("#status")!,cancel=document.querySelector<HTMLButtonElement>("#cancel")!;
 let openerOrigin:string,signingOrigin:string,opener:Window|null,request:MossWindowRequest|null=null,finished=false;
@@ -14,6 +14,8 @@ try {
     const response:MossWindowResponse={protocol:MOSS_WINDOW_PROTOCOL,kind:"response",channel:request.channel,requestDigest:request.requestDigest,purpose:request.purpose,network:"testnet",...result};
     opener!.postMessage(response,openerOrigin);status.textContent="Result returned to the paired Wizard. You may close this window.";
   };
+  // Match the maximum wait in createWeb2MossWindow.
+  const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
   const timer=setTimeout(()=>{if(request)reply({status:"error",code:"web2_wallet_window_timeout"});else unavailable();},MOSS_WINDOW_TIMEOUT_MS);
   // The initiating Wizard action already opened this owned HTTPS window.
   // Start the normal native MOSS flow once its exact bound request arrives;

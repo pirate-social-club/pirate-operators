@@ -9,7 +9,6 @@ import {danceVerdictsAbi} from "../../../packages/dance-chain/v2/abi.ts";
 import {danceCommand,type DancePayload} from "../../../packages/dance-chain/v2/wire.ts";
 import type {Web2ActivationBatchData,Web2Wallet} from "../../../deploy/linux/web2-operator-inputs.ts";
 export {SUPPORTED_SIGNING_PURPOSES,type SigningPurpose};
-export const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
 export const MOSS_WINDOW_PROTOCOL="pirate.web2-moss-window/1";
 export interface MossWindowRequest {
   protocol:typeof MOSS_WINDOW_PROTOCOL;kind:"request";channel:Hex;requestDigest:Hex;
@@ -199,6 +198,9 @@ export function checkedMossWindowRequest(value:unknown,openerOrigin:string,signi
 /** Each call opens its owned top-level window synchronously, before any await.
  * Config comes exclusively from the authenticated host/setup snapshot. */
 export function createWeb2MossWindow(config:{signingOrigin:string;timeoutMs?:number}):Web2Wallet {
+  // Keep this local. An extra module export changes the pinned publishing
+  // Worker that imports loopbackSigningOpener. Match moss-signing-window.ts.
+  const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
   const signingOrigin=mossSigningOrigin(config.signingOrigin),openerOrigin=loopbackSigningOpener(window.location.origin),timeout=config.timeoutMs??MOSS_WINDOW_TIMEOUT_MS;
   insist(Number.isInteger(timeout)&&timeout>=100&&timeout<=MOSS_WINDOW_TIMEOUT_MS,"web2_wallet_timeout_invalid");
   function request(

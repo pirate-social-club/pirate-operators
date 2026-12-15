@@ -21,7 +21,16 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/activation-prepare":
     case "/api/web2/ens-check":
       return 180_000;
-    default:
+    // Only exact enrollment actions share the hosted client's minute.
+    case "/api/web2/prepare":
+    case "/api/web2/resume-prepare":
+    case "/api/web2/authorize":
+    case "/api/web2/redeem":
+    case "/api/web2/registration-status":
+    case "/api/web2/reconcile":
+    case "/api/web2/topup":
       return 60_000;
+    default:
+      return 30_000;
   }
 }
