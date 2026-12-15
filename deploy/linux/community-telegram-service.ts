@@ -4,6 +4,7 @@ import { privateFile } from "./backend-state.ts";
 import type { Web2TelegramSetup } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 
 export const DEFAULT_TELEGRAM_UPSTREAM_ORIGIN = "https://api.telegram.org";
+export const TELEGRAM_PROXY_ERROR_HEADER = "x-pirate-telegram-proxy-error";
 
 const METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
 const FILE_PATH_PATTERN = /^[A-Za-z0-9_./-]{1,512}$/;
@@ -62,16 +63,24 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const noStore = { "cache-control": "no-store" };
+    const localRefusal = (error: string, status: number) =>
+      Response.json(
+        { error },
+        {
+          status,
+          headers: {
+            ...noStore,
+            [TELEGRAM_PROXY_ERROR_HEADER]: error,
+          },
+        },
+      );
 
     if (request.method === "GET" && url.pathname === "/v1/active") {
       let view;
       try {
         view = await input.setup.read();
       } catch {
-        return Response.json(
-          { error: "telegram_proxy_unavailable" },
-          { status: 503, headers: noStore },
-        );
+        return localRefusal("telegram_proxy_unavailable", 503);
       }
       if (
         view.state !== "connected" ||
@@ -79,10 +88,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         !view.username ||
         view.generation <= 0
       ) {
-        return Response.json(
-          { error: "telegram_not_connected" },
-          { status: 404, headers: noStore },
-        );
+        return localRefusal("telegram_not_connected", 404);
       }
       return Response.json(
         {
@@ -95,7 +101,12 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
     }
 
     if (request.method === "POST" && url.pathname === "/v1/verify-webhook") {
-      const view = await input.setup.read();
+      let view;
+      try {
+        view = await input.setup.read();
+      } catch {
+        return localRefusal("telegram_proxy_unavailable", 503);
+      }
       if (
         view.state !== "connected" ||
         !view.botId ||
@@ -103,10 +114,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         !Number.isSafeInteger(view.generation) ||
         view.generation <= 0
       ) {
-        return Response.json(
-          { error: "telegram_not_connected" },
-          { status: 404, headers: noStore },
-        );
+        return localRefusal("telegram_not_connected", 404);
       }
       let expected: Buffer | null;
       try {
@@ -114,16 +122,10 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           input.setup.generationSecretPath(view.generation),
         );
       } catch {
-        return Response.json(
-          { error: "telegram_proxy_unavailable" },
-          { status: 503, headers: noStore },
-        );
+        return localRefusal("telegram_proxy_unavailable", 503);
       }
       if (!expected) {
-        return Response.json(
-          { error: "telegram_not_connected" },
-          { status: 404, headers: noStore },
-        );
+        return localRefusal("telegram_not_connected", 404);
       }
       let ok = false;
       try {
@@ -157,16 +159,19 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
       (request.method === "POST" && botMatch) ||
       (request.method === "GET" && fileMatch)
     ) {
-      const view = await input.setup.read();
+      let view;
+      try {
+        view = await input.setup.read();
+      } catch {
+        return localRefusal("telegram_proxy_unavailable", 503);
+      }
       if (
         view.state !== "connected" ||
         !view.botId ||
+        !Number.isSafeInteger(view.generation) ||
         view.generation <= 0
       ) {
-        return Response.json(
-          { error: "telegram_not_connected" },
-          { status: 404, headers: noStore },
-        );
+        return localRefusal("telegram_not_connected", 404);
       }
       const requestedBotId = request.headers.get("x-pirate-telegram-bot-id");
       const requestedGeneration = Number(
@@ -176,10 +181,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         requestedBotId !== view.botId ||
         requestedGeneration !== view.generation
       ) {
-        return Response.json(
-          { error: "telegram_generation_inactive" },
-          { status: 409, headers: noStore },
-        );
+        return localRefusal("telegram_generation_inactive", 409);
       }
       let tokenBuf: Buffer | null;
       try {
@@ -187,24 +189,16 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           input.setup.generationTokenPath(view.generation),
         );
       } catch {
-        return Response.json(
-          { error: "telegram_proxy_unavailable" },
-          { status: 503, headers: noStore },
-        );
+        return localRefusal("telegram_proxy_unavailable", 503);
       }
       if (!tokenBuf) {
-        return Response.json(
-          { error: "telegram_not_connected" },
-          { status: 404, headers: noStore },
-        );
+        return localRefusal("telegram_not_connected", 404);
       }
+      let dispatched = false;
       try {
         const tokenText = tokenBuf.toString("utf8");
         if (!tokenText.startsWith(`${view.botId}:`)) {
-          return Response.json(
-            { error: "telegram_proxy_unavailable" },
-            { status: 503, headers: noStore },
-          );
+          return localRefusal("telegram_proxy_unavailable", 503);
         }
         let target: string;
         if (botMatch) {
@@ -238,6 +232,7 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           request.method === "POST"
             ? new Uint8Array(await request.arrayBuffer())
             : undefined;
+        dispatched = true;
         const upstream = await transport(target, {
           method: request.method,
           redirect: "manual",
@@ -254,10 +249,12 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
           headers: replyHeaders,
         });
       } catch {
-        return Response.json(
-          { error: "telegram_proxy_unavailable" },
-          { status: 503, headers: noStore },
-        );
+        return dispatched
+          ? Response.json(
+              { error: "telegram_proxy_unavailable" },
+              { status: 503, headers: noStore },
+            )
+          : localRefusal("telegram_proxy_unavailable", 503);
       } finally {
         tokenBuf.fill(0);
       }
