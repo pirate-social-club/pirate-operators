@@ -8,17 +8,48 @@ import { namehash, normalize } from "viem/ens";
 const LIBP2P_KEY_CODEC = 0x72;
 const IDENTITY_HASH_CODE = 0x00;
 const SHA2_256_HASH_CODE = 0x12;
+const SHA2_256_DIGEST_LENGTH = 32;
+const ED25519_PROTOBUF_PREFIX = new Uint8Array([0x08, 0x01, 0x12, 0x20]);
+const ED25519_PROTOBUF_LENGTH = 36;
 const IPNS_NS_PREFIX: Hex = "0xe501";
 const CONTROL_OR_SPACE_RE = /[\s\u0000-\u001f\u007f]/;
 const KEY_LABEL_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SHA256_HEX_RE = /^(?:0x)?[0-9a-fA-F]{64}$/;
+
+function isValidLibp2pKeyMultihash(multihash: {
+  code: number;
+  size: number;
+  digest: Uint8Array;
+}): boolean {
+  if (multihash.code === SHA2_256_HASH_CODE) {
+    return (
+      multihash.size === SHA2_256_DIGEST_LENGTH &&
+      multihash.digest.byteLength === SHA2_256_DIGEST_LENGTH
+    );
+  }
+  if (multihash.code === IDENTITY_HASH_CODE) {
+    if (
+      multihash.size !== ED25519_PROTOBUF_LENGTH ||
+      multihash.digest.byteLength !== ED25519_PROTOBUF_LENGTH
+    ) {
+      return false;
+    }
+    for (let i = 0; i < ED25519_PROTOBUF_PREFIX.length; i += 1) {
+      if (multihash.digest[i] !== ED25519_PROTOBUF_PREFIX[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
 export function parseCanonicalIpns(raw: string): { ipns: string; cid: CID } {
   if (
     typeof raw !== "string" ||
     raw.length === 0 ||
     CONTROL_OR_SPACE_RE.test(raw) ||
-    !raw.startsWith("k51")
+    (!raw.startsWith("k51") && !raw.startsWith("k2k4"))
   ) {
     throw new Error("ens_ipns_invalid");
   }
@@ -31,6 +62,7 @@ export function parseCanonicalIpns(raw: string): { ipns: string; cid: CID } {
   if (
     cid.version !== 1 ||
     cid.code !== LIBP2P_KEY_CODEC ||
+    !isValidLibp2pKeyMultihash(cid.multihash) ||
     cid.toString(base36) !== raw
   ) {
     throw new Error("ens_ipns_invalid");
@@ -76,8 +108,8 @@ export function canonicalizeProviderIpns(raw: string): string {
   }
   if (
     digest.bytes.byteLength !== mhBytes.byteLength ||
-    (digest.code !== IDENTITY_HASH_CODE && digest.code !== SHA2_256_HASH_CODE) ||
-    digest.digest.byteLength < 32
+    base58btc.baseEncode(mhBytes) !== raw ||
+    !isValidLibp2pKeyMultihash(digest)
   ) {
     throw new Error("ens_ipns_invalid");
   }

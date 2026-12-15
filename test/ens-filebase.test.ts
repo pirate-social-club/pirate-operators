@@ -21,6 +21,15 @@ function makeKey(seedByte: number) {
   };
 }
 
+function makeRsaKey(seedByte: number) {
+  const hash = new Uint8Array(32).fill(seedByte);
+  const digest = createDigest(0x12, hash);
+  return {
+    ipns: CID.createV1(0x72, digest).toString(base36),
+    peerId: base58btc.baseEncode(digest.bytes),
+  };
+}
+
 function makeDagPbCid(seedByte: number): string {
   const hash = new Uint8Array(32).fill(seedByte);
   return CID.createV1(0x70, createDigest(0x12, hash)).toString();
@@ -41,6 +50,7 @@ const ROOT_CID = makeDagPbCid(0x33); // DAG-PB CIDv1 bafybei...
 const OTHER_CID = makeDagPbCid(0x44);
 const KEY_A = makeKey(0x11);
 const KEY_B = makeKey(0x22);
+const RSA_KEY = makeRsaKey(0x55);
 const TOKEN = "fb-secret-token-9f8e7d6c5b4a";
 
 function baseInput(
@@ -74,6 +84,13 @@ test("publishEnsListener rejects invalid inputs before making any HTTP call", as
     throw new Error("unexpected fetch");
   };
 
+  const badIdentityLen = CID.createV1(0x72, createDigest(0x00, new Uint8Array(32).fill(0x11))).toString(base36);
+  const badIdentityPrefixBytes = new Uint8Array(36).fill(0x11);
+  badIdentityPrefixBytes.set([0x08, 0x02, 0x12, 0x20], 0);
+  const badIdentityPrefix = CID.createV1(0x72, createDigest(0x00, badIdentityPrefixBytes)).toString(base36);
+  const badSha256Len = CID.createV1(0x72, createDigest(0x12, new Uint8Array(31).fill(0x11))).toString(base36);
+  const badHashCodec = CID.createV1(0x72, createDigest(0x13, new Uint8Array(64).fill(0x11))).toString(base36);
+
   const cases: Array<[Partial<PublishEnsListenerInput>, RegExp]> = [
     [{ token: "bad token" }, /ens_filebase_token_invalid/],
     [{ car: new Uint8Array(0) }, /ens_car_empty/],
@@ -82,6 +99,11 @@ test("publishEnsListener rejects invalid inputs before making any HTTP call", as
     [{ keyLabel: "self" }, /ens_key_label_invalid/],
     [{ expectedIpns: `/ipns/${KEY_A.ipns}` }, /ens_ipns_invalid/],
     [{ expectedIpns: KEY_A.peerId }, /ens_ipns_invalid/],
+    [{ expectedIpns: RSA_KEY.peerId }, /ens_ipns_invalid/],
+    [{ expectedIpns: badIdentityLen }, /ens_ipns_invalid/],
+    [{ expectedIpns: badIdentityPrefix }, /ens_ipns_invalid/],
+    [{ expectedIpns: badSha256Len }, /ens_ipns_invalid/],
+    [{ expectedIpns: badHashCodec }, /ens_ipns_invalid/],
   ];
 
   for (const [override, pattern] of cases) {
@@ -121,7 +143,8 @@ test("publishEnsListener canonicalizes 12D3 peer IDs, snapshots CAR bytes, verif
     }
 
     if (url.pathname === "/api/v0/pin/ls") {
-      assert.equal(url.searchParams.get("arg"), ROOT_CID);
+      assert.equal(url.search, `?arg=${encodeURIComponent(ROOT_CID)}`);
+      assert.equal(url.searchParams.has("type"), false);
       if (!pinned) {
         return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
       }
@@ -332,4 +355,213 @@ test("publishEnsListener blocks redirects and never leaks bearer tokens", async 
       return true;
     },
   );
+});
+
+test("publishEnsListener accepts RSA Qm peer IDs and canonical k2k4 IPNS", async () => {
+  assert.ok(RSA_KEY.peerId.startsWith("Qm"));
+  assert.ok(RSA_KEY.ipns.startsWith("k2k4"));
+
+  const result = await publishEnsListener(
+    baseInput({
+      expectedIpns: RSA_KEY.ipns,
+      fetcher: async (input) => {
+        const url = new URL(reqUrl(input));
+        if (url.pathname === "/api/v0/key/list") {
+          return json({ Keys: [{ Name: "pirate-ens", Id: RSA_KEY.peerId }] });
+        }
+        if (url.pathname === "/api/v0/pin/ls") {
+          assert.equal(url.search, `?arg=${encodeURIComponent(ROOT_CID)}`);
+          return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+        }
+        if (url.pathname === "/api/v0/name/publish") {
+          return json({ Name: RSA_KEY.peerId, Value: `/ipfs/${ROOT_CID}` });
+        }
+        if (url.pathname === "/api/v0/name/resolve") {
+          assert.equal(url.searchParams.get("arg"), `/ipns/${RSA_KEY.ipns}`);
+          return json({ Path: `/ipfs/${ROOT_CID}` });
+        }
+        throw new Error(`unexpected ${url.pathname}`);
+      },
+    }),
+  );
+
+  assert.deepEqual(result, { ipns: RSA_KEY.ipns, rootCid: ROOT_CID });
+});
+
+test("publishEnsListener refuses implicit preexisting key adoption when expectedIpns is omitted", async () => {
+  let writes = 0;
+
+  for (const allowCreate of [false, true]) {
+    await assert.rejects(
+      () =>
+        publishEnsListener(
+          baseInput({
+            allowCreate,
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") {
+                return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.peerId }] });
+              }
+              writes += 1;
+              throw new Error(`unexpected ${path}`);
+            },
+          }),
+        ),
+      /ens_key_label_occupied/,
+    );
+  }
+  assert.equal(writes, 0);
+});
+
+test("publishEnsListener rejects generic 404/500 and malformed 200 on pin/ls, requiring explicit not-pinned", async () => {
+  let importCalls = 0;
+
+  const badResponses: Array<[() => Response, RegExp]> = [
+    [() => new Response("Not Found", { status: 404 }), /ens_filebase_unavailable/],
+    [() => json({ Message: "endpoint not found" }, 404), /ens_filebase_unavailable/],
+    [() => new Response("Internal Server Error", { status: 500 }), /ens_filebase_unavailable/],
+    [() => json({ Message: "backend timeout", Code: 0, Type: "error" }, 500), /ens_filebase_unavailable/],
+    [() => json({}), /ens_filebase_invalid_response/],
+    [() => json({ Keys: null }), /ens_filebase_invalid_response/],
+    [() => json({ Keys: {} }), /ens_filebase_invalid_response/],
+    [() => json({ Keys: { [OTHER_CID]: { Type: "recursive" } } }), /ens_filebase_invalid_response/],
+    [() => json({ Keys: { [ROOT_CID]: { Type: "bogus" } } }), /ens_filebase_invalid_response/],
+  ];
+
+  for (const [makeRes, pattern] of badResponses) {
+    await assert.rejects(
+      () =>
+        publishEnsListener(
+          baseInput({
+            expectedIpns: KEY_A.ipns,
+            fetcher: async (input) => {
+              const url = new URL(reqUrl(input));
+              if (url.pathname === "/api/v0/key/list") {
+                return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+              }
+              if (url.pathname === "/api/v0/pin/ls") {
+                assert.equal(url.search, `?arg=${encodeURIComponent(ROOT_CID)}`);
+                return makeRes();
+              }
+              if (url.pathname === "/api/v0/dag/import") {
+                importCalls += 1;
+                throw new Error("must not upload after invalid pin/ls");
+              }
+              throw new Error(`unexpected ${url.pathname}`);
+            },
+          }),
+        ),
+      pattern,
+    );
+  }
+  assert.equal(importCalls, 0);
+
+  // Non-recursive pin (direct) must not be accepted as recursively pinned.
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          expectedIpns: KEY_A.ipns,
+          fetcher: async (input) => {
+            const path = new URL(reqUrl(input)).pathname;
+            if (path === "/api/v0/key/list") {
+              return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+            }
+            if (path === "/api/v0/pin/ls") {
+              return json({ Keys: { [ROOT_CID]: { Type: "direct" } } });
+            }
+            if (path === "/api/v0/dag/import") {
+              return filebaseImportNdjson(ROOT_CID, CAR_BYTES.byteLength);
+            }
+            throw new Error(`unexpected ${path}`);
+          },
+        }),
+      ),
+    /ens_pin_not_retained/,
+  );
+});
+
+test("publishEnsListener rejects dag/import streamed error even after root", async () => {
+  let publishCalls = 0;
+  let pinChecks = 0;
+
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          expectedIpns: KEY_A.ipns,
+          fetcher: async (input) => {
+            const path = new URL(reqUrl(input)).pathname;
+            if (path === "/api/v0/key/list") {
+              return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+            }
+            if (path === "/api/v0/pin/ls") {
+              pinChecks += 1;
+              if (pinChecks === 1) {
+                return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, 500);
+              }
+              return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+            }
+            if (path === "/api/v0/dag/import") {
+              const body =
+                `${JSON.stringify({ Root: { Cid: { "/": ROOT_CID }, PinErrorMsg: "" } })}\n` +
+                `${JSON.stringify({ Message: "streamed pin write failed", Code: 0, Type: "error" })}\n`;
+              return new Response(body, {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (path === "/api/v0/name/publish") {
+              publishCalls += 1;
+              throw new Error("must not publish after streamed dag/import error");
+            }
+            throw new Error(`unexpected ${path}`);
+          },
+        }),
+      ),
+    /ens_dag_import_failed/,
+  );
+
+  assert.equal(publishCalls, 0);
+});
+
+test("publishEnsListener rechecks key identity before name/publish to detect rotation during import", async () => {
+  for (const [secondListKeys, pattern] of [
+    [[{ Name: "pirate-ens", Id: KEY_B.peerId }], /ens_key_mismatch/],
+    [[], /ens_key_missing/],
+  ] as const) {
+    let listCalls = 0;
+    let publishCalls = 0;
+
+    await assert.rejects(
+      () =>
+        publishEnsListener(
+          baseInput({
+            expectedIpns: KEY_A.ipns,
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") {
+                listCalls += 1;
+                if (listCalls === 1) {
+                  return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.peerId }] });
+                }
+                return json({ Keys: secondListKeys });
+              }
+              if (path === "/api/v0/pin/ls") {
+                return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+              }
+              if (path === "/api/v0/name/publish") {
+                publishCalls += 1;
+                throw new Error("must not publish after key rotation");
+              }
+              throw new Error(`unexpected ${path}`);
+            },
+          }),
+        ),
+      pattern,
+    );
+
+    assert.equal(listCalls, 2);
+    assert.equal(publishCalls, 0);
+  }
 });

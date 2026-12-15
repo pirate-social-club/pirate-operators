@@ -233,7 +233,7 @@ async function resolveKeyCustody(
   }
 
   if (existingIpns !== undefined) {
-    return existingIpns;
+    throw new Error("ens_key_label_occupied");
   }
 
   if (!allowCreate) {
@@ -272,6 +272,25 @@ async function resolveKeyCustody(
   }
 }
 
+function isExplicitNotPinnedResponse(res: FilebaseRpcResponse): boolean {
+  if (res.status !== 404 && res.status !== 500) {
+    return false;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
+  } catch {
+    return false;
+  }
+  if (parsed.Type !== undefined && parsed.Type !== "error") {
+    return false;
+  }
+  return (
+    typeof parsed.Message === "string" &&
+    parsed.Message.toLowerCase().includes("not pinned")
+  );
+}
+
 async function isRootPinned(
   token: string,
   rootCid: string,
@@ -284,27 +303,27 @@ async function isRootPinned(
   );
   if (res.ok) {
     const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
-    if (!isRecord(parsed.Keys)) {
-      return false;
+    if (!isRecord(parsed.Keys) || !Object.prototype.hasOwnProperty.call(parsed.Keys, rootCid)) {
+      throw new Error("ens_filebase_invalid_response");
     }
     const entry = parsed.Keys[rootCid];
-    return isRecord(entry) && entry.Type === "recursive";
-  }
-  if (res.status === 404) {
-    return false;
-  }
-  if (res.status === 500) {
-    try {
-      const parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
-      if (
-        typeof parsed.Message === "string" &&
-        parsed.Message.toLowerCase().includes("not pinned")
-      ) {
-        return false;
-      }
-    } catch {
-      // Fall through to unavailable error.
+    if (!isRecord(entry) || typeof entry.Type !== "string" || entry.Type.length === 0) {
+      throw new Error("ens_filebase_invalid_response");
     }
+    if (entry.Type === "recursive") {
+      return true;
+    }
+    if (
+      entry.Type === "direct" ||
+      entry.Type === "indirect" ||
+      entry.Type.startsWith("indirect through ")
+    ) {
+      return false;
+    }
+    throw new Error("ens_filebase_invalid_response");
+  }
+  if (isExplicitNotPinnedResponse(res)) {
+    return false;
   }
   throw new Error("ens_filebase_unavailable");
 }
@@ -320,6 +339,13 @@ function parseDagImportRoots(raw: string): string[] {
   const roots: string[] = [];
   for (const line of lines) {
     const entry = parseJsonObject(line, "ens_filebase_invalid_response");
+    if (
+      entry.Type === "error" ||
+      (typeof entry.Message === "string" && entry.Message.length > 0) ||
+      (typeof entry.Error === "string" && entry.Error.length > 0)
+    ) {
+      throw new Error("ens_dag_import_failed");
+    }
     if (!("Root" in entry) || entry.Root === undefined) {
       continue;
     }
@@ -376,7 +402,8 @@ async function ensureCarPinned(
     if (
       error instanceof Error &&
       (error.message === "ens_dag_import_root_mismatch" ||
-        error.message === "ens_pin_not_retained")
+        error.message === "ens_pin_not_retained" ||
+        error.message === "ens_dag_import_failed")
     ) {
       throw error;
     }
@@ -414,6 +441,22 @@ async function resolveIpnsPath(
   return parsed.Path;
 }
 
+async function verifyKeyIdentityByLabel(
+  token: string,
+  keyLabel: string,
+  expectedIpns: string,
+  fetcher: typeof fetch,
+): Promise<void> {
+  const keys = await listKeys(token, fetcher);
+  const currentIpns = findKeyByLabel(keys, keyLabel);
+  if (currentIpns === undefined) {
+    throw new Error("ens_key_missing");
+  }
+  if (currentIpns !== expectedIpns) {
+    throw new Error("ens_key_mismatch");
+  }
+}
+
 async function publishAndVerifyIpns(
   token: string,
   keyLabel: string,
@@ -421,6 +464,8 @@ async function publishAndVerifyIpns(
   rootCid: string,
   fetcher: typeof fetch,
 ): Promise<void> {
+  await verifyKeyIdentityByLabel(token, keyLabel, ipns, fetcher);
+
   const expectedPath = `/ipfs/${rootCid}`;
   const publishPath =
     `name/publish?arg=${encodeURIComponent(expectedPath)}` +

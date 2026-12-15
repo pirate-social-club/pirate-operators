@@ -41,8 +41,18 @@ function makeIpns(seedByte: number): { ipns: string; contenthash: Hex } {
   };
 }
 
+function makeRsaIpns(seedByte: number): { ipns: string; contenthash: Hex } {
+  const hash = new Uint8Array(32).fill(seedByte);
+  const cid = CID.createV1(0x72, createDigest(0x12, hash));
+  return {
+    ipns: cid.toString(base36),
+    contenthash: concatHex(["0xe501", toHex(cid.bytes)]),
+  };
+}
+
 const KEY_A = makeIpns(0x11);
 const KEY_B = makeIpns(0x22);
+const RSA_KEY = makeRsaIpns(0x55);
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -65,6 +75,7 @@ function createEnsRpcMock(options: {
   chainId?: Hex;
   safeBlock?: { number: Hex; hash: Hex } | null;
   resolver?: Hex;
+  resolverError?: { code: number; message: string; data?: Hex };
   contenthash?: Hex;
   contenthashError?: { code: number; message: string; data?: Hex };
   rawContenthashResult?: Hex;
@@ -104,6 +115,9 @@ function createEnsRpcMock(options: {
         requireCanonical: true,
       });
       if (callObj.to.toLowerCase() === ENS_REGISTRY) {
+        if (options.resolverError) {
+          return json({ jsonrpc: "2.0", id: body.id, error: options.resolverError });
+        }
         return json({
           jsonrpc: "2.0",
           id: body.id,
@@ -138,10 +152,21 @@ test("checkEnsContent validates .eth, canonical ipns, and https rpcUrl before an
     throw new Error("unexpected fetch");
   };
 
+  const badIdentityLen = CID.createV1(0x72, createDigest(0x00, new Uint8Array(32).fill(0x11))).toString(base36);
+  const badIdentityPrefixBytes = new Uint8Array(36).fill(0x11);
+  badIdentityPrefixBytes.set([0x08, 0x02, 0x12, 0x20], 0);
+  const badIdentityPrefix = CID.createV1(0x72, createDigest(0x00, badIdentityPrefixBytes)).toString(base36);
+  const badSha256Len = CID.createV1(0x72, createDigest(0x12, new Uint8Array(31).fill(0x11))).toString(base36);
+  const badHashCodec = CID.createV1(0x72, createDigest(0x13, new Uint8Array(64).fill(0x11))).toString(base36);
+
   for (const [override, pattern] of [
     [{ ens: "community.com" }, /ens_invalid_name/],
     [{ ens: ".eth" }, /ens_invalid_name/],
     [{ ipns: `/ipns/${KEY_A.ipns}` }, /ens_ipns_invalid/],
+    [{ ipns: badIdentityLen }, /ens_ipns_invalid/],
+    [{ ipns: badIdentityPrefix }, /ens_ipns_invalid/],
+    [{ ipns: badSha256Len }, /ens_ipns_invalid/],
+    [{ ipns: badHashCodec }, /ens_ipns_invalid/],
     [{ rpcUrl: "http://insecure.example/rpc" }, /ens_rpc_url_invalid/],
   ] as Array<[Partial<CheckEnsContentInput>, RegExp]>) {
     await assert.rejects(
@@ -207,6 +232,26 @@ test("checkEnsContent returns found, missing, and elsewhere pinned by EIP-1898 s
     ),
     "elsewhere",
   );
+
+  assert.ok(RSA_KEY.ipns.startsWith("k2k4"));
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ipns: RSA_KEY.ipns,
+        fetcher: createEnsRpcMock({ contenthash: RSA_KEY.contenthash }),
+      }),
+    ),
+    "found",
+  );
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ipns: RSA_KEY.ipns,
+        fetcher: createEnsRpcMock({ contenthash: KEY_A.contenthash }),
+      }),
+    ),
+    "elsewhere",
+  );
 });
 
 test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and redirects without leaking rpcUrl", async () => {
@@ -261,6 +306,52 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
       assert.equal(err.message.includes("RPC_SECRET_TOKEN_XYZ"), false);
       return true;
     },
+  );
+
+  await assert.rejects(
+    () =>
+      checkEnsContent(
+        baseInput({
+          fetcher: createEnsRpcMock({
+            contenthashError: {
+              code: 3,
+              message: "execution reverted",
+              data: ("0x08c379a0" + "00".repeat(32)) as Hex,
+            },
+          }),
+        }),
+      ),
+    /ens_rpc_call_failed/,
+  );
+
+  await assert.rejects(
+    () =>
+      checkEnsContent(
+        baseInput({
+          fetcher: createEnsRpcMock({
+            contenthashError: {
+              code: -32000,
+              message: "execution reverted",
+            },
+          }),
+        }),
+      ),
+    /ens_rpc_call_failed/,
+  );
+
+  await assert.rejects(
+    () =>
+      checkEnsContent(
+        baseInput({
+          fetcher: createEnsRpcMock({
+            resolverError: {
+              code: -32000,
+              message: "header not found",
+            },
+          }),
+        }),
+      ),
+    /ens_rpc_call_failed/,
   );
 
   await assert.rejects(
