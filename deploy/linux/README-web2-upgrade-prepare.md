@@ -1,0 +1,112 @@
+# Offline Linux Web2 Upgrade Candidate Preparation and Reproducible Build Verification
+
+This document describes `deploy/linux/web2-upgrade-prepare.ts` and its CLI entrypoint `deploy/linux/web2-upgrade-prepare-cli.ts`. The tool prepares and verifies a Linux Web2 upgrade candidate completely offline before stopping any running container or mutating installation state.
+
+## Purpose and Trust Model
+
+The preparation tool validates an existing installation, verifies an external independent release approval, compares two independently produced candidate build bundles for reproducibility without extracting archives to disk, validates schema migration and policy continuity, checks signing admission lineage, and writes private review and execution artifacts into a fresh exclusive output directory.
+
+All inputs are supplied through private mode-`0600` JSON files inside mode-`0700` directories. No secrets or raw key material are accepted on the command line, printed to stdout or stderr, or written into diff reports or summaries. The external release approval trust anchor must be stored outside the candidate build paths and must be cryptographically independent from the host installation trust anchor.
+
+## Input Verification Order
+
+Before emitting any artifact, `prepareWeb2UpgradeCandidate` enforces the following checks in order.
+
+1. Existing installation boot and backend configuration. The tool calls `resolveWeb2ServiceBootCommand` on `serviceConfigurationFile` (`web2-local-installation.json`) to verify the signed installed bootstrap release, its on-disk file tree, and `web2-runtime-profile.json`. It then reads the sibling `service-secrets/backend.json`, verifies its exact 17-key or 18-key schema, confirms `chainId === 6343`, and screens for forbidden embedded secrets.
+2. Predecessor state and lineage. The tool refuses preparation if `web2-upgrade-journal.json` or `web2-restore-journal.json` exists or if an in-progress upgrade, renewal, or activation restart is detected via `assertNoInProgressWeb2Upgrade` and `assertNoInProgressRenewalOrActivationRestart`. It verifies `web2-original.json`, `web2-launch.json`, and `priorPolicy.currentAdmissionFile`. Because the predecessor admission is historical installation lineage rather than live authority, an expired signed predecessor (`now >= priorAdmission.expiresAt`) can still prepare a successor upgrade as long as its signature, exact keys, installation and draft bindings, exact prior generation, `issuedAt <= now`, `issuedAt < expiresAt`, and non-revocation of the original plan all hold; its digest is bound into `planDigest`. Never-bound predecessors with missing `currentAdmissionFile` are rejected. External release approval, successor policy windows, and restart deadlines remain strictly live gates. When `priorPolicy.generation` exceeds `originalPlan.generation`, the tool requires verified multi-generation lineage through `readVerifiedCompletedWeb2Upgrade` (`web2-upgrade.json`, `web2-original-native.json`, and `web2-upgrade-completed.json`). The required controller signer address is captured solely from authenticated `web2-original.json`.
+3. External release approval. The tool verifies `SignedRecord<Web2ApprovedReleaseRecord>` (`pirate.web2-approved-release/1`) against the independent external `approval.trustFile` and optional public-key SHA-256 pin. It checks `issuedAt <= now < restartDeadlineAt`, confirms `candidate.issuedAt < restartDeadlineAt <= candidate.expiresAt` so no restart deadline falls outside the successor admission window, and validates scope (`installationId`, `origin`, `communityId`, `allowedPriorSourceHeads`, generation bounds), `imageId`, `installedReleaseRoot`, `requiredControllerSigner`, `targetDigest`, and `parametersDigest` (which binds `issuedAt`, `expiresAt`, `restartDeadlineAt`, mirrors, private practice, extra state roots, and `serviceSpeech` independently of the runtime clock).
+4. Paired reproducible build verification without extraction. Both `primaryBuild` and `pairedBuild` must reference distinct canonical paths for `archiveFile`, `buildInputsFile`, `builtArtifactsFile`, and `builtArtifacts.output`. For each build, the tool verifies that the raw `build-inputs.json` SHA-256 equals `built-artifacts.json` `inventorySha256`, normalizes `build-inputs.json` by stripping per-build absolute path prefixes so independent build directories compare cleanly, and stream-inspects the tar or tar.gz archive in memory without extracting any files to disk.
+5. Tar and gzip archive verification. The streaming archive inspector bounds decompressed tar bytes, validates POSIX USTAR/PAX headers and checksums, requires end-of-archive zero blocks, rejects dangling PAX or GNU longname headers, rejects symlinks, hardlinks, path traversal, unsafe directory paths on `typeflag 5`, duplicate paths, and any writable or special permission bits. It enforces the `release-tree-modes.ts` contract (`0400` for `source/backend.ts`, `0555` for directories and executables, `0444` for all other regular files). Because compressed tar.gz wrappers can vary in container metadata while carrying identical release content, reproducibility comparison compares the unpacked file pathset, unpacked file SHA-256 digests, unpacked POSIX modes (`fileModesDigest`), `sourceHashes` (verified bidirectionally against archive `source/` entries excluding `node_modules`), execution pins, and normalized build inputs, while also recording both raw archive SHA-256 digests in the review diff.
+6. Separate lockfile binding. Because `build-local-installation.ts` includes only the root `package-lock.json` inside `source/`, the tool binds root `source/package-lock.json` from the archive and separately hashes and binds private mode-`0600` copies of `apps/web/package-lock.json` and `apps/community-wizard/package-lock.json` (in mode-`0700` directories) from both build bundles against `approval.lockfiles`.
+7. Successor derivation, policy continuity, and migrations. The tool calls `deriveWeb2SuccessorInputs` and checks installation identity, state roots, durable mounts, container topology, roles, ports, user, packaged argv, reserved bindings, mirrors, feature continuity, and legacy 17-key `serviceSpeech` requirements. It cross-checks `buildInputs.migrations` and `web2Schema` overlays against the archive's `migration-plan.json`, runs `validateAppendOnlyMigrationTransition`, and executes `validateWeb2SchemaPlan` (for same-schema) or `verifyAppendOnlySchemaEquivalence` (for approved append-only profiles).
+8. Signing admission lineage. When `signingAdmissionsFile` is supplied, the tool enforces that `full-release`, `application-release`, `host-admission`, and `install-plan` use `nextGeneration` (`priorPolicy.generation + 1`) with matching successor digests, while `publishing-activation` and `private-practice-activation` remain pinned to `originalPlan.generation` and `web2-original.json`.
+
+## Outputs and Signing Workflow
+
+The tool creates `outputs.outputDirectory` exclusively (mode `0700`, refusing if the directory already exists so prior plans are never overwritten or mixed) and writes four mode-`0600` JSON files:
+
+1. `review-diff.json` (`pirate.linux-web2-upgrade-review-diff/1`) — Reviewable diff of source head/tree, generations, file change counts, lockfile digests, container changes, migration transition, reproducible build verification, signing admission lineage, and approval metadata.
+2. `signing-request.json` (`pirate.linux-web2-upgrade-signing-request/1`) — Exact unsigned `successorBootstrapBody`, unsigned `successorPolicyBody`, `unsignedControllerCommitment`, `controllerCommitmentTypedData`, `requiredSigners`, `expectedSigningAdmissions`, and `planDigest`.
+3. `operation-config.json` (`pirate.linux-web2-upgrade-operation/1`) — Actual `Web2UpgradeOperationConfiguration` matching `deploy/linux/web2-upgrade-cli.ts`. Any missing optional signature (`successorBootstrap`, `successorPolicy`, `controllerApproval`) is omitted rather than fabricated. When unsigned, the file is still valid for read-only `web2-upgrade-cli.ts --action status` and is refused by `--action upgrade` until external signatures are supplied and re-prepared into a fresh output directory.
+4. `plan-summary.json` (`pirate.linux-web2-upgrade-prepare-summary/1`) — Compact summary recording `planDigest`, `allSignaturesSupplied`, `missingSignatures`, `controllerSignatureVerification`, `reproducibleBuild`, and `outputPaths`.
+
+The immutable `planDigest` includes the canonical digest of the unsigned operation configuration (`controlDirectory`, `trust`, `priorPolicy`, `keyAgent`, `keyAuthenticationFile`, `rpcTransportUrl`, `policy`, `serviceConfigurationFile`, `serviceSpeech`, `readback`), so `planDigest` remains unchanged before and after signatures are added while detecting any change to execution parameters.
+
+## CLI Usage
+
+Run the CLI with a single private configuration path:
+
+```sh
+node deploy/linux/web2-upgrade-prepare-cli.ts --config /absolute/path/to/prepare-config.json
+```
+
+The CLI always uses wall-clock `Date.now()`, prints only the minimal summary (without filesystem paths or secrets) to stdout, and caps stderr diagnostics to safe reason codes.
+
+### Example Configuration (Redacted)
+
+Store this JSON in a mode-`0600` file inside a mode-`0700` directory. Omit `signedInputs` on the first pass, then add `signedInputs` and a new `outputs.outputDirectory` on the second pass once the host issuer and controller sign the outputs from `signing-request.json`.
+
+```json
+{
+  "schema": "pirate.linux-web2-upgrade-prepare/1",
+  "serviceConfigurationFile": "/var/lib/pirate/service/web2-local-installation.json",
+  "approval": {
+    "recordFile": "/etc/pirate-approvals/approved-release.json",
+    "trustFile": "/etc/pirate-approvals/approval-trust.json",
+    "expectedTrustPublicKeySha256": "<64-hex-spki-sha256>"
+  },
+  "primaryBuild": {
+    "buildInputsFile": "/var/lib/pirate-builds/build-a/build-inputs.json",
+    "builtArtifactsFile": "/var/lib/pirate-builds/build-a/built-artifacts.json",
+    "archiveFile": "/var/lib/pirate-builds/build-a/release.tar.gz",
+    "lockfiles": {
+      "web": "/var/lib/pirate-builds/build-a/apps-web-package-lock.json",
+      "communityWizard": "/var/lib/pirate-builds/build-a/apps-community-wizard-package-lock.json"
+    }
+  },
+  "pairedBuild": {
+    "buildInputsFile": "/var/lib/pirate-builds/build-b/build-inputs.json",
+    "builtArtifactsFile": "/var/lib/pirate-builds/build-b/built-artifacts.json",
+    "archiveFile": "/var/lib/pirate-builds/build-b/release.tar.gz",
+    "lockfiles": {
+      "web": "/var/lib/pirate-builds/build-b/apps-web-package-lock.json",
+      "communityWizard": "/var/lib/pirate-builds/build-b/apps-community-wizard-package-lock.json"
+    }
+  },
+  "candidate": {
+    "installedReleaseRoot": "/opt/pirate/releases/gen-next",
+    "imageId": "sha256:<64-hex-image-digest>",
+    "successorContainers": [
+      {
+        "key": "application",
+        "name": "pirate-web2-gen-next",
+        "configurationDigest": "<64-hex-config-digest>"
+      }
+    ],
+    "issuedAt": 1800000000000,
+    "expiresAt": 1800007200000,
+    "signingAdmissionPaths": {
+      "bootstrapFile": "/var/lib/pirate/staged/signed-bootstrap.json",
+      "bindingPolicyFile": "/var/lib/pirate/staged/signed-policy.json"
+    }
+  },
+  "signingAdmissionsFile": "/var/lib/pirate/staged/signing-admissions.json",
+  "outputs": {
+    "outputDirectory": "/var/lib/pirate/upgrade-plans/run-001"
+  }
+}
+```
+
+### Computing External Approval Digests and Second-Pass Signing
+
+The external release approver computes three binding digests from the actual candidate fields before signing `pirate.web2-approved-release/1`:
+
+1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
+2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
+3. `parametersDigest` is `canonicalDigest({ issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })` with omitted optional fields normalized to `null`.
+
+After the first pass succeeds, sign `successorBootstrapBody` and `successorPolicyBody` with the host issuer key, sign `controllerCommitmentTypedData` with the required controller signer, save those three private JSON files, add `"signedInputs": { "successorBootstrapFile": "...", "successorPolicyFile": "...", "controllerApprovalFile": "..." }` with a new `outputs.outputDirectory`, and run the CLI a second time. Confirm `planDigest` matches the first pass and `allSignaturesSupplied` is `true`.
+
+## Limitations
+
+Offline preparation does not contact chain RPC, Docker, the managed key agent, or remote storage, and it does not open or read raw operator private keys. It never claims offline verification of controller signatures (including ERC-1271 contract-wallet signatures); `controllerApproval` format and commitment fields are verified offline without a 65-byte restriction, while cryptographic controller signature verification, live operator signer key verification, managed key agent checks, Docker state-writer exclusion, and live readback remain owned by `web2-upgrade-cli.ts` during execution. Because preparation runs offline ahead of maintenance, wall-clock validity windows (`issuedAt`, `expiresAt`, and `restartDeadlineAt`) must be checked again before executing the upgrade later.
