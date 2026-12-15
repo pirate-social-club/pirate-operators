@@ -708,6 +708,7 @@ async function deployChainAndCommunity(
     registrarAccount.address.toLowerCase() as Address,
     1n,
   );
+  const beforeRegistration = await anvil.rpc("evm_snapshot", []);
   const regTxHash = await registrarWallet.sendTransaction({
     to: directory,
     data: regPlan.data,
@@ -935,6 +936,7 @@ async function deployChainAndCommunity(
     rev1Pin,
     directoryProfile,
     regPlan,
+    beforeRegistration,
     regTxHash: regTxHash.toLowerCase() as Hex,
     regReceipt,
     rawRegTx: rawRegTx as Hex,
@@ -2501,6 +2503,9 @@ test(
     );
 
     await t.test("a host keeps an approval it accepted before the deadline", async () => {
+      // Restore the disposable chain before registration. Omitting logs on
+      // a registered Directory is a provider failure, not a vacant binding.
+      assert.equal(await anvil.rpc("evm_revert", [ctx.beforeRegistration]), true);
       const { privatePracticeTemplate: _template, ...plain } = policyBody;
       let chainNow = BigInt(Math.floor(Date.now() / 1000));
       const open = async (name: string) => {
@@ -2526,10 +2531,8 @@ test(
               pkcs8,
             ),
             lease,
-            // The same community before its registration reached the chain.
             chain: {
               ...ctx.chain,
-              client: { ...ctx.client, getLogs: async () => [] } as unknown as typeof ctx.client,
               now: () => chainNow,
               maxSafeBlockAgeSeconds: 100_000n,
             },

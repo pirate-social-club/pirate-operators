@@ -401,6 +401,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         ...limits,
       }),
       original = await bindWeb2RegistrationTransaction(plan, raw, limits);
+    const beforeRegistration = await rpc("evm_snapshot", []);
     await client.sendRawTransaction({ serializedTransaction: raw });
     await client.waitForTransactionReceipt({ hash: original.transactionHash });
     await rpc("anvil_mine", ["0x40", "0x0"]);
@@ -433,6 +434,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       effects,
       rpcMethods,
       original,
+      beforeRegistration,
       enrolled,
       close,
       rpc,

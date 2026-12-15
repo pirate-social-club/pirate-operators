@@ -758,7 +758,10 @@ export async function createInstallationHarness(
   const auth = offline ?? (await installationAuthorityFixture());
   if ("close" in auth) t.after(auth.close);
   if ("chain" in auth && options.approvalExpiresAt !== undefined) {
-    // The same community before its registration reached the chain.
+    // Restore the actual pre-registration contract state and advance the safe
+    // head past deployment. Hiding logs alone leaves a registered binding.
+    assert.equal(await auth.chain.rpc("evm_revert", [auth.chain.beforeRegistration]), true);
+    await auth.chain.rpc("anvil_mine", ["0x40", "0x0"]);
     const enrollment = parseEnrollment({
       schema: "pirate.hosted-enrollment/1",
       id: auth.draft.enrollment.enrollmentId,
@@ -776,10 +779,6 @@ export async function createInstallationHarness(
         enrollmentTypedData(enrollment),
       ),
     };
-    auth.authority.client = {
-      ...auth.authority.client,
-      getLogs: async () => [],
-    } as unknown as typeof auth.authority.client;
   }
 
   const baseTmp = await releaseSafeTempRoot(
