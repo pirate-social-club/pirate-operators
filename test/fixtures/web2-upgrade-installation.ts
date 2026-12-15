@@ -119,7 +119,7 @@ import { Miniflare } from "miniflare";
 import { communityMigrations } from "../../harness/package-migrations.ts";
 import {
   allocateDistinctLoopbackPorts,
-  holdDistinctLoopbackPorts,
+  leaseDistinctLoopbackPortTriplet,
 } from "./distinct-loopback-ports.ts";
 import { hostedFixture } from "./hosted-community-enrollment.ts";
 
@@ -1292,8 +1292,6 @@ export async function assertCliRefusal(input: {
 export async function createDisposableCommunityHost(
   options: {
     rootPrefix?: string;
-    holdUpstreamPort?: boolean;
-    t?: TestContext;
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
   } = {},
@@ -1303,7 +1301,15 @@ export async function createDisposableCommunityHost(
   const root = await mkdtemp(join(baseTmp, rootPrefix));
   await chmod(root, 0o700);
 
-  const hosted = await hostedFixture(
+  let leasedPorts:
+    | Awaited<ReturnType<typeof leaseDistinctLoopbackPortTriplet>>
+    | undefined;
+  let hosted: Awaited<ReturnType<typeof hostedFixture>> | undefined;
+  try {
+  leasedPorts = await leaseDistinctLoopbackPortTriplet();
+  const [upstreamPort, ingressHttpPort, ingressHttpsPort] = leasedPorts.ports;
+  const releasePorts = leasedPorts.release;
+  hosted = await hostedFixture(
     { challengeSeconds: 20 },
     {
       chainId: 6343,
@@ -1325,27 +1331,6 @@ export async function createDisposableCommunityHost(
   const durableScope = hash("durable-scope:" + installationId);
   const origin = "https://upgrade-disposable.example";
   const originHost = new URL(origin).host;
-  const heldUpstream = options.holdUpstreamPort
-    ? await holdDistinctLoopbackPorts(1)
-    : undefined;
-  const releaseUpstreamPort = heldUpstream
-    ? heldUpstream.release
-    : async () => {};
-  if (heldUpstream) {
-    assert(options.t, "hold_upstream_port_requires_test_context");
-    options.t.after(() => releaseUpstreamPort().catch(() => {}));
-  }
-  let upstreamPort: number;
-  let ingressHttpPort: number;
-  let ingressHttpsPort: number;
-  if (heldUpstream) {
-    upstreamPort = heldUpstream.ports[0]!;
-    [ingressHttpPort, ingressHttpsPort] =
-      await reserveDistinctLoopbackPorts(2, [upstreamPort]);
-  } else {
-    [upstreamPort, ingressHttpPort, ingressHttpsPort] =
-      await reserveDistinctLoopbackPorts(3);
-  }
   const upstreamServerName = "pirate-app.internal";
 
   const dirs = {
@@ -1568,7 +1553,7 @@ process.on("SIGINT", stop);
     origin,
     originHost,
     upstreamPort,
-    releaseUpstreamPort,
+    releasePorts,
     upstreamServerName,
     dirs,
     tls,
@@ -1591,6 +1576,12 @@ process.on("SIGINT", stop);
     draft,
     chain,
   };
+  } catch (error) {
+    await hosted?.close().catch(() => {});
+    await leasedPorts?.release().catch(() => {});
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 export type DisposableCommunityHost = Awaited<
   ReturnType<typeof createDisposableCommunityHost>
@@ -1867,7 +1858,7 @@ export async function createDisposableInstallationFixture(
     origin,
     originHost,
     upstreamPort,
-    releaseUpstreamPort,
+    releasePorts,
     upstreamServerName,
     dirs,
     tls,
@@ -1889,24 +1880,25 @@ export async function createDisposableInstallationFixture(
     draft,
     chain,
   } = await createDisposableCommunityHost({
-    holdUpstreamPort: true,
-    t,
     ...(options.lowFeeQuote ? { lowFeeQuote: true } : {}),
     ...(options.recognitionProfile
       ? { recognitionProfile: options.recognitionProfile }
       : {}),
   });
   // Registered before the rest of the setup. Were that to fail, whatever it had
-  // left open would keep the test process from ever exiting.
-  const cleanups: Array<() => Promise<unknown>> = [
-    () => releaseUpstreamPort().catch(() => {}),
-  ];
+  // left open would keep the test process from ever exiting. Port leases stay
+  // held across all stop/rebind cycles and are released in finally after children exit.
+  const cleanups: Array<() => Promise<unknown>> = [];
   t.after(async () => {
-    for (const cleanup of cleanups) await cleanup();
-    await hosted.close();
-    await restoreWritable(dirs.gen1Release);
-    await restoreWritable(dirs.gen2Release);
-    await rm(root, { recursive: true, force: true });
+    try {
+      for (const cleanup of cleanups) await cleanup();
+      await hosted.close();
+      await restoreWritable(dirs.gen1Release);
+      await restoreWritable(dirs.gen2Release);
+      await rm(root, { recursive: true, force: true });
+    } finally {
+      await releasePorts().catch(() => {});
+    }
   });
 
   // Build real gen-1 and gen-2 immutable release trees (either identical schema
@@ -2404,9 +2396,6 @@ export async function createDisposableInstallationFixture(
     }
   };
 
-  // Release the held upstream port reservation immediately before gen-1 starts so
-  // no sibling process can claim it during setup, and the container binds it early.
-  await releaseUpstreamPort();
   // Start the REAL gen-1 container OS process via fake-docker-upgrade!
   // On boot it initializes persisted D1 via maintenance.bootstrap.mjs and opens TLS HTTPS.
   await execFileAsync(docker.docker, ["container", "start", gen1ContainerId]);

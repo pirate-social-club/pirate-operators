@@ -196,12 +196,16 @@ export async function createBranchBInstallation(t: TestContext) {
   } = host;
   const cleanups: Array<() => Promise<unknown>> = [];
   t.after(async () => {
-    for (const cleanup of cleanups.reverse())
-      await cleanup().catch(() => undefined);
-    await hosted.close();
-    await restoreWritable(dirs.gen1Release);
-    await restoreWritable(dirs.gen2Release);
-    await rm(root, { recursive: true, force: true });
+    try {
+      for (const cleanup of cleanups.reverse())
+        await cleanup().catch(() => undefined);
+      await hosted.close();
+      await restoreWritable(dirs.gen1Release);
+      await restoreWritable(dirs.gen2Release);
+      await rm(root, { recursive: true, force: true });
+    } finally {
+      await host.releasePorts().catch(() => {});
+    }
   });
 
   const controller = hosted.accounts.controller;
