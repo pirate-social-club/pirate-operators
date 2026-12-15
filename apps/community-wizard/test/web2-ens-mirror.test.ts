@@ -1620,7 +1620,7 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
     directory: dir,
     mediaStorage: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
-    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: false },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", expectedIpns: fx.ipnsKey, allowCreate: false },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
       transport: async () =>
         Response.json({
