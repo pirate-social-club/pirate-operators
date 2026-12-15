@@ -28,17 +28,26 @@ test("the Web2 host reuses verified configuration bytes while every chain read s
     assert.equal(response.status, 200, await response.clone().text());
     return { ipfs: m.ipfs.slice(ipfs), rpc: byMethod(f.chain.rpcMethods.slice(rpc)) };
   };
-  await request();
+  const cold = await request();
+  assert.equal(cold.rpc.eth_getLogs, 1, "cold discovery");
   const first = await request(), second = await request();
   assert.deepEqual(first.ipfs, [], "warm: no gateway read");
   assert.deepEqual(second.rpc, first.rpc, "the same chain reads by method on every request");
-  for (const method of ["eth_getLogs", "eth_getTransactionReceipt", "eth_call"]) assert.ok(first.rpc[method]! > 0, method);
+  assert.equal(first.rpc.eth_getLogs ?? 0, 0, "no repeat search at the same head");
+  for (const method of ["eth_getTransactionReceipt", "eth_call", "eth_getCode"]) {
+    assert.ok(cold.rpc[method]! > 0, method);
+    assert.equal(first.rpc[method], cold.rpc[method], method);
+  }
   // A new revision is a new URI: exactly one gateway read, then warm again.
   await f.chain.nextRevision();
   const changed = await request();
+  assert.equal(changed.rpc.eth_getLogs, 1, "the new head needs discovery");
   assert.equal(changed.ipfs.length, 1);
   assert.equal(f.application.configuration().configurationRevision, 2);
-  assert.deepEqual((await request()).ipfs, []);
+  const repeated = await request();
+  assert.deepEqual(repeated.ipfs, []);
+  assert.equal(repeated.rpc.eth_getLogs ?? 0, 0);
+  assert.equal(repeated.rpc.eth_getTransactionReceipt, 2);
   // The cache never answers for the chain.
   f.chain.unavailable(true);
   const outage = await f.application.fetch("/api/capabilities");
@@ -50,9 +59,16 @@ test("the Web2 host reuses verified configuration bytes while every chain read s
 test("server-timing reports the chain calls its own request made", { timeout: 180000 }, async (t) => {
   const f = await web2FirstSongFixture();
   t.after(f.close);
-  const response = await f.application.fetch("/api/capabilities");
-  assert.equal(response.status, 200, await response.clone().text());
-  const timing = response.headers.get("server-timing") ?? "";
-  for (const name of ["total", "configuration", "rpc_eth_getLogs", "rpc_eth_getTransactionReceipt"])
-    assert.match(timing, new RegExp(`(?:^|, )${name};dur=`), name);
+  for (const phase of ["initial", "repeat"]) {
+    const start = f.chain.rpcMethods.length;
+    const response = await f.application.fetch("/api/capabilities");
+    assert.equal(response.status, 200, await response.clone().text());
+    const rpc = byMethod(f.chain.rpcMethods.slice(start));
+    const timing = response.headers.get("server-timing") ?? "";
+    for (const name of ["total", "configuration", "rpc_eth_getTransactionReceipt"])
+      assert.match(timing, new RegExp(`(?:^|, )${name};dur=`), name);
+    if (phase === "initial") assert.ok(rpc.eth_getLogs! > 0, "initial discovery");
+    else assert.equal(rpc.eth_getLogs ?? 0, 0, "unchanged head");
+    assert.equal(/(?:^|, )rpc_eth_getLogs;dur=/.test(timing), Boolean(rpc.eth_getLogs), phase);
+  }
 });

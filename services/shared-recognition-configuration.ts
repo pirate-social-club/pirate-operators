@@ -12,7 +12,7 @@ import { learningResultsV5Abi, learningResultsV5Build, learningResultsV5RuntimeT
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
 import { memoryIpfsCache } from "../packages/community/ipfs.ts";
 import { authenticatedManagedRegistration, managedDigest, managedPrivatePracticeTarget, managedPublishingConfiguration, ManagedPublishingJournal, selectionFor, requireDedicatedManagedSigner, type ManagedPublishingConfiguration, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
-import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/record-verification.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
