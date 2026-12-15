@@ -14,8 +14,14 @@ import {
 } from "./wizard-driver-protocol.ts";
 import type { NotificationPayload } from "./wizard-driver-notify.ts";
 
+import { activationIdle, driverHandoffs, verifiedDomain } from "./wizard-driver-handoff.ts";
+import type { DriverScope } from "./wizard-driver-post.ts";
+
 export interface DriverBrowserSession {
-  allowMutations(allowed: boolean): void;
+  allowMutations(scope: DriverScope, verify?: (view: ViewObj, action: string) => boolean): void;
+  activationHeld(): boolean;
+  observeInstallation(snapshot: PairedStateSnapshot): Promise<boolean>;
+  preparePublishing(snapshot: PairedStateSnapshot): Promise<boolean>;
   goto(url: string): Promise<void>;
   hasPairingForm(): Promise<boolean>;
   submitPairingCode(code: string): Promise<boolean>;
@@ -105,6 +111,11 @@ export async function runWizardDriverFlow(
 
   // 1. All page POSTs except single /pair are blocked before goto.
   browser.allowMutations(false);
+  const handoffs = driverHandoffs(options);
+  if (input.mode !== "returning") {
+    try { await handoffs.preflight(); }
+    catch { return block("startup", "handoff_unverified"); }
+  }
   emit(buildDriverEvent({ event: "progress", step: "pair", classification: input.mode }));
   await browser.goto(`${origin}/`);
   if (!(await browser.hasPairingForm())) return block("pair", "pairing_form_unavailable");
@@ -122,12 +133,25 @@ export async function runWizardDriverFlow(
   const initialSnapshot = initialStateRes.snapshot;
   const initialView = initialSnapshot.view as ViewObj;
 
-  // 2. Classify returning vs fresh BEFORE enabling any mutations.
-  const initialHazard = checkHazardState(initialView, initialHeading, await browser.hasStoppedAlert());
+  const hazardFor = async (view: ViewObj, heading: string | null): Promise<BlockedReason | null> => {
+    const supervised = handoffs.installed;
+    if (!supervised && input.mode === "fresh" && !activationIdle(view)) return "identity_mismatch";
+    if (supervised && !handoffs.verifies(view)) return "identity_mismatch";
+    // An ordinary consumed generation also advertises offline reselection.
+    // Only the original above may pass. No scope permits the reselect action.
+    const held = browser.activationHeld() && view.publishing?.attached && heading === "Setup stopped";
+    return checkHazardState(supervised ? { ...view, installationReselectionAvailable: false } : view,
+      held ? null : heading, !held && await browser.hasStoppedAlert());
+  };
+  if (input.mode === "resume") {
+    try { await handoffs.resume(initialView); }
+    catch { return block("delivery", "handoff_unverified"); }
+  } else {
+    const mismatch = classifyInitialState(initialView, input.mode, input.upgradeHandoff?.expectPractice);
+    if (mismatch) return block("classify", mismatch);
+  }
+  const initialHazard = await hazardFor(initialView, initialHeading);
   if (initialHazard) return block("classify", initialHazard);
-
-  const initialClassError = classifyInitialState(initialView, input.mode, input.upgradeHandoff?.expectPractice);
-  if (initialClassError) return block("classify", initialClassError);
 
   emit(buildDriverEvent({ event: "progress", step: "classify", classification: input.mode }));
 
@@ -146,8 +170,43 @@ export async function runWizardDriverFlow(
     return { exitCode: 0 };
   }
 
-  // 4. Clean fresh state confirmed: allow Wizard UI POSTs for interactive setup.
-  browser.allowMutations(true);
+  const mountedUrl = origin + "/?setup=linux-web2";
+  let publishingRevision: number | undefined;
+  if (input.mode === "resume") {
+    // Observe the live host, not the last observation cached in the journal.
+    // This increments the revision. Remount with UI mutations still closed.
+    if (initialHeading !== "Turn on publishing" || !(await browser.observeInstallation(initialSnapshot)))
+      return block("delivery", "handoff_unverified");
+    await browser.goto(mountedUrl);
+    const heading = await waitForHeadingChange(null);
+    const state = await readStateOrBlock("delivery");
+    if (!state.ok) return state.result;
+    const current = state.snapshot.view as ViewObj;
+    if (heading !== "Turn on publishing" || current.revision !== initialView.revision + 1 ||
+        current.busy !== false || await hazardFor(current, heading))
+      return block("delivery", "identity_mismatch");
+    if (initialView.publishing !== null) {
+      if (!handoffs.prepared(current)) return block("delivery", "identity_mismatch");
+      publishingRevision = current.revision;
+    } else {
+      // The unprepared screen signs immediately on receiving the response.
+      // Prepare once outside the SPA, then remount the verified original.
+      if (current.publishing !== null) return block("delivery", "identity_mismatch");
+      try { await handoffs.beginPrepare(); }
+      catch { return block("delivery", "handoff_unverified"); }
+      if (!(await browser.preparePublishing(state.snapshot))) return block("delivery", "handoff_unverified");
+      const prepared = await readStateOrBlock("delivery");
+      if (!prepared.ok) return prepared.result;
+      const next = prepared.snapshot.view as ViewObj;
+      if (next.revision !== current.revision + 1 || next.busy !== false || await hazardFor(next, heading))
+        return block("delivery", "identity_mismatch");
+      try { await handoffs.rememberPrepared(next); }
+      catch { return block("delivery", "identity_mismatch"); }
+      publishingRevision = next.revision;
+      await browser.goto(mountedUrl);
+      if (await waitForHeadingChange(null) !== "Turn on publishing") return block("delivery", "setup_stopped");
+    }
+  } else browser.allowMutations("setup", activationIdle);
 
   const opened = new Set<NativeGateKind>();
   const waitNativeGate = async (
@@ -172,7 +231,7 @@ export async function runWizardDriverFlow(
       buildDriverEvent({
         event: "waiting",
         step,
-        classification: "fresh",
+        classification: input.mode,
         gate,
         approvalIndex,
         approvalTotal,
@@ -188,7 +247,7 @@ export async function runWizardDriverFlow(
       const stateRes = await readStateOrBlock(step);
       if (!stateRes.ok) return stateRes.result;
       const view = stateRes.snapshot.view as ViewObj;
-      const hazard = checkHazardState(view, await browser.currentHeading(), await browser.hasStoppedAlert());
+      const hazard = await hazardFor(view, await browser.currentHeading());
       if (hazard) return block(step, hazard);
       if (!view.busy && isConfirmed(view)) return null;
       // Closing the native window ends the human wait. It does not establish
@@ -204,7 +263,7 @@ export async function runWizardDriverFlow(
               : gate === "enable_publishing"
                 ? "wait_publish"
                 : "wait_register";
-        emit(buildDriverEvent({ event: "progress", step: waiting, classification: "fresh" }));
+        emit(buildDriverEvent({ event: "progress", step: waiting, classification: input.mode }));
       }
     }
     return block(step, settling ? "step_timeout" : "prompt_timeout");
@@ -216,7 +275,7 @@ export async function runWizardDriverFlow(
     if (lastStep !== step) {
       lastStep = step;
       waitStart = null;
-      emit(buildDriverEvent({ event: "progress", step, classification: "fresh" }));
+      emit(buildDriverEvent({ event: "progress", step, classification: input.mode }));
     }
   };
 
@@ -229,7 +288,7 @@ export async function runWizardDriverFlow(
     if (!stateRes.ok) return stateRes.result;
     const view = stateRes.snapshot.view as ViewObj;
     const heading = await browser.currentHeading();
-    const hazard = checkHazardState(view, heading, await browser.hasStoppedAlert());
+    const hazard = await hazardFor(view, heading);
     if (hazard) return block(lastStep ?? "classify", hazard);
 
     if (view.busy) {
@@ -239,7 +298,15 @@ export async function runWizardDriverFlow(
       continue;
     }
     busySince = 0;
-    if (!view.selection) {
+    if (input.mode === "fresh" && view.enrollmentStep === "registered") {
+      try { await handoffs.interrupt(view); }
+      catch { return block("registration", "handoff_unverified"); }
+      return { exitCode: 5 };
+    }
+    if (input.mode === "fresh" && !view.selection) {
+      if ((view.dns?.control === "verified" || heading === "Connect your wallet") &&
+          !verifiedDomain(view.dns, input.domain?.toLowerCase(), input.communityName))
+        return block("domain_records", "dns_not_verified");
       if (view.dns?.selection && input.domain && view.dns.selection.hostname !== input.domain.toLowerCase())
         return block("addresses", "identity_mismatch");
       if (view.identity?.name && input.communityName && view.identity.name !== input.communityName)
@@ -281,28 +348,20 @@ export async function runWizardDriverFlow(
       }
       if (heading === "Connect your domain") {
         markProgress("domain_records");
-        const dnsDeadline = Date.now() + stepTimeoutMs;
-        while (Date.now() < dnsDeadline) {
-          const reply = await browser.clickButtonAndWaitAction("Check", "dns-check", stepTimeoutMs);
-          if (!reply.ok) return block("domain_records", "dns_not_verified");
-          const nextRes = await readStateOrBlock("domain_records");
-          if (!nextRes.ok) return nextRes.result;
-          const ctrl = (nextRes.snapshot.view as ViewObj).dns?.control;
-          if (ctrl === "verified") {
-            if (!(await waitForHeadingChange("Connect your domain", ["Addresses", "Domains"])))
-              return block(lastStep ?? "classify", "step_timeout");
-            break;
-          }
-          if (ctrl === "mismatch" || ctrl === "expired" || ctrl === "unavailable") {
-            return block("domain_records", "dns_not_verified");
-          }
-          await sleep(Math.max(5000, pollIntervalMs));
-        }
-        const afterDns = await readStateOrBlock("domain_records");
-        if (!afterDns.ok) return afterDns.result;
-        if ((afterDns.snapshot.view as ViewObj).dns?.control !== "verified") {
-          return block("domain_records", "step_timeout");
-        }
+        try { await handoffs.dns(view); }
+        catch { return block("domain_records", "handoff_unverified"); }
+        const reply = await browser.clickButtonAndWaitAction("Check", "dns-check", stepTimeoutMs);
+        browser.allowMutations(false);
+        if (!reply.ok) return block("domain_records", "dns_not_verified");
+        const next = await readStateOrBlock("domain_records");
+        if (!next.ok) return next.result;
+        const dns = (next.snapshot.view as ViewObj).dns;
+        if (!verifiedDomain(dns, input.domain?.toLowerCase(), input.communityName) ||
+            dns.challenge.value !== view.dns.challenge.value || dns.serverIpv4 !== view.dns.serverIpv4)
+          return block("domain_records", "dns_not_verified");
+        if (!(await waitForHeadingChange("Connect your domain", ["Addresses", "Domains"])))
+          return block(lastStep ?? "classify", "step_timeout");
+        browser.allowMutations("setup", activationIdle);
         continue;
       }
       if (heading === "Connect storage") {
@@ -347,7 +406,12 @@ export async function runWizardDriverFlow(
 
     const approvalTotal = view.activation ? 4 : 3;
 
-    if (view.enrollmentStep === "approve" && heading === "Register your community") {
+    if (input.mode === "fresh" && view.selection &&
+        (view.selection.name !== input.communityName || view.selection.origin !== "https://" + input.domain?.toLowerCase()))
+      return block("approve_register", "identity_mismatch");
+    if (input.mode === "fresh" && view.enrollmentStep === "approve" && heading === "Register your community") {
+      if (!opened.has("connect_wallet") || !verifiedDomain(view.dns, input.domain?.toLowerCase(), input.communityName))
+        return block("approve_register", "identity_mismatch");
       markProgress("approve_register");
       const gateErr = await waitNativeGate(
         "approve_register",
@@ -362,11 +426,14 @@ export async function runWizardDriverFlow(
     }
 
     if (
-      !view.installationApproved &&
+      input.mode === "fresh" && !view.installationApproved &&
       view.installPlan &&
       view.observation?.state !== "running" &&
       heading === "Install on this server"
     ) {
+      if (!opened.has("register_community")) return block("enrollment", "identity_mismatch");
+      try { await handoffs.arm(view); }
+      catch { return block("enrollment", "handoff_unverified"); }
       markProgress("approve_install");
       const gateErr = await waitNativeGate(
         "approve_install",
@@ -380,8 +447,12 @@ export async function runWizardDriverFlow(
       continue;
     }
 
-    if ((!view.publishing || !view.publishing.authorized) && heading === "Turn on publishing") {
+    if (input.mode === "resume" && !opened.has("enable_publishing") && heading === "Turn on publishing") {
+      if (view.revision !== publishingRevision || !handoffs.prepared(view))
+        return block("approve_publish", "identity_mismatch");
       markProgress("approve_publish");
+      try { await handoffs.beginPrompt(view); }
+      catch { return block("approve_publish", "handoff_unverified"); }
       const gateErr = await waitNativeGate(
         "approve_publish",
         "enable_publishing",
@@ -398,10 +469,30 @@ export async function runWizardDriverFlow(
       return block("wait_publish", "ambiguous_publishing_state");
     }
 
+    if (input.mode === "resume" && !handoffs.healthy && view.publishing?.attached) {
+      if (!opened.has("enable_publishing")) return block("health", "identity_mismatch");
+      if (view.activation && !browser.activationHeld()) {
+        if (waitStart === null) waitStart = Date.now();
+        if (Date.now() - waitStart >= stepTimeoutMs) return block("health", "step_timeout");
+        await sleep(pollIntervalMs);
+        continue;
+      }
+      try { await handoffs.health(view); }
+      catch { return block("health", "handoff_unverified"); }
+      // The refused automatic preparation left no request in flight.
+      if (view.activation) {
+        await browser.goto(mountedUrl);
+        if (!(await waitForHeadingChange(null))) return block("health", "step_timeout");
+      }
+      waitStart = null;
+      continue;
+    }
+
     if (
-      view.activation &&
+      handoffs.healthy && view.activation &&
       !view.activation.live &&
-      view.activation.prepared &&
+      view.activation.prepared && !view.activation.pending && !view.activation.confirmedOnChain &&
+      view.activation.requestDigest && view.activation.batch &&
       !view.activation.transactionHash &&
       heading === "Turn on Study, Karaoke, and Dance"
     ) {
@@ -418,7 +509,7 @@ export async function runWizardDriverFlow(
       continue;
     }
 
-    if (heading === "Connect Telegram") {
+    if (handoffs.healthy && heading === "Connect Telegram") {
       markProgress("telegram");
       if (input.telegram?.botToken) {
         await browser.fillField("Bot token", input.telegram.botToken);
@@ -437,14 +528,15 @@ export async function runWizardDriverFlow(
     }
 
     if (
-      heading === "Your community is live" &&
+      handoffs.healthy && heading === "Your community is live" &&
       view.observation?.state === "running" &&
       view.publishing?.live === true &&
       view.publishing.authorized === true &&
       view.publishing.attached === true &&
-      (!view.activation || view.activation.live === true)
+      (view.activation === null || (opened.has("activate_activities") && view.activation.live === true &&
+        view.activation.confirmedOnChain === true && view.activation.transactionHash && !view.activation.pending))
     ) {
-      emit(buildDriverEvent({ event: "complete", step: "live", classification: "fresh" }));
+      emit(buildDriverEvent({ event: "complete", step: "live", classification: input.mode }));
       return { exitCode: 0 };
     }
 
@@ -460,7 +552,7 @@ export async function runWizardDriverFlow(
     if (lastStep !== waitStep) {
       lastStep = waitStep;
       waitStart = Date.now();
-      emit(buildDriverEvent({ event: "progress", step: waitStep, classification: "fresh" }));
+      emit(buildDriverEvent({ event: "progress", step: waitStep, classification: input.mode }));
     } else if (waitStart !== null && Date.now() - waitStart >= stepTimeoutMs) {
       return block(waitStep, "step_timeout");
     }

@@ -1,0 +1,156 @@
+// Single-use operator process. Mirrors enrollment-origin-alchemy's SDK and
+// custody boundaries. Only the state password is read from staging.
+import { join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual as same } from "node:util";
+import { createPublicClient, http } from "viem";
+import { cfLoginToken, operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
+import { canonical, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { readBounded } from "../packages/community/ipfs.ts";
+import { managedCustody } from "./enrollment-origin-alchemy.ts";
+import { originProvider } from "./enrollment-origin-provider.ts";
+import type { StockPackage } from "./enrollment-origin-package.ts";
+import type { BootstrapTransport, Scope } from "./enrollment-bootstrap.ts";
+
+const ids = ["HostedDatabase", "HostedService"];
+const names = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
+  "HOSTED_COMMUNITY_PROFILE"];
+
+// Alchemy is loaded from the selected installation, outside root resolution.
+export interface OutputGuards {
+  isResourceExpr(value: unknown): boolean;
+  isPropExpr(value: unknown): boolean;
+}
+export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: OutputGuards) {
+  const { native } = snapshot;
+  insist(same(snapshot.stack, { stack: pkg.prefix, stage: "managed" }) &&
+    same(snapshot.summary, { create: 2, update: 0, adopted: 0, replace: 0, delete: 0, orphaned: 0, run: 0, noop: 0 }) &&
+    same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
+    native.selectedFqns === undefined && native.cycleMembers.size === 0 &&
+    [native.actions, native.deletions, native.actionDeletions].every(map => Reflect.ownKeys(map).length === 0),
+    "bootstrap_alchemy_operations");
+  for (const [index, id] of ids.entries()) {
+    const node = native.resources[id], resource = node.resource;
+    insist(node.action === "create" && node.mode === "live" && resource.FQN === id &&
+      resource.Type === (index ? "Cloudflare.Worker" : "Cloudflare.D1Database") &&
+      resource.Adopt === false && !resource.FormerFqns?.length && !node.state && !node.renamedFrom && !node.adopting &&
+      !node.deferredAdoption && !node.adoptionBlocked, "bootstrap_alchemy_resource");
+  }
+  const db = native.resources.HostedDatabase, app = native.resources.HostedService;
+  const database = { name: pkg.prefix + "-hosted-db", migrations: "./migrations" };
+  insist(!db.bindings.length && [db.resource.Props, db.props].every(props =>
+    same(JSON.parse(JSON.stringify(props)), database)), "bootstrap_alchemy_database");
+  const config = canonical(pkg.configuration);
+  const plain: Record<string, string> = {
+    HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+    HOSTED_COMMUNITY_CONFIGURATION_JSON: config,
+    HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(config),
+  };
+  // Never accept a concrete ID on a create. Check both the declared resource
+  // and the actual plan, retaining the SDK reference until apply resolves it.
+  const referencesDatabase = (expr: any) => Output.isResourceExpr(expr) && expr.src === db.resource;
+  insist(app.resource.Props.env.DB === db.resource && referencesDatabase(app.props.env.DB),
+    "bootstrap_binding_reference");
+  for (const props of [app.resource.Props, app.props]) {
+    insist(props.name === pkg.prefix && props.main === "./worker/worker.mjs" && props.bundle === false &&
+      props.workersDev.enabled === true && props.workersDev.previewsEnabled === false &&
+      props.compatibility.date === pkg.compatibilityDate && !props.assets && !props.crons,
+      "bootstrap_alchemy_profile");
+    insist(same(Object.keys(props.env).sort(), names) &&
+      Object.entries(plain).every(([key, value]) => props.env[key] === value), "bootstrap_binding_changed");
+  }
+  insist(same(app.bindings.map((item: any) => item.sid).sort(), names), "bootstrap_binding_changed");
+  for (const item of app.bindings) {
+    const name = item.sid;
+    insist(item.action === "create", "bootstrap_binding_action");
+    // beta.85 WorkerAsyncBindings can emit these unset options on a raw
+    // row. Do not serialize away unknown fields or accept any extra effect.
+    const data = item.data;
+    insist(data && Object.hasOwn(data, "bindings") && Reflect.ownKeys(data).every(key =>
+      key === "bindings" || (key === "containers" || key === "hyperdrives" || key === "devRemote") &&
+        data[key] === undefined), "bootstrap_binding_metadata");
+    insist(Array.isArray(data.bindings) && data.bindings.length === 1, "bootstrap_binding_count");
+    if (name === "DB") {
+      const binding = data.bindings[0];
+      insist(binding?.name === "DB" && binding.type === "d1" &&
+        same(Object.keys(binding).sort(), ["databaseId", "name", "type"]), "bootstrap_binding_database");
+      const id = binding.databaseId;
+      insist(Output.isPropExpr(id), "bootstrap_binding_expression");
+      insist(id.identifier === "databaseId", "bootstrap_binding_property");
+      insist(referencesDatabase(id.expr), "bootstrap_binding_source");
+    } else {
+      insist(same(data.bindings, [{ name, type: "plain_text", text: plain[name] }]), "bootstrap_binding_payload");
+    }
+  }
+}
+
+export async function nativeTransport(scope: Scope): Promise<BootstrapTransport> {
+  const { accountId, directory, projectId, prefix } = scope;
+  const clean = operatorEnvironment(process.env);
+  insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
+  const access = await cfLoginToken({ directory, projectId, environment: "staging", secretPath: "/runner",
+    site: "https://app.infisical.com", profile: "", mode: "cf-login", cfProfile: "default", port: "8791",
+    accountId, check: false }, clean);
+  const { state } = await managedCustody(projectId, clean);
+  return {
+    state, now: () => Math.floor(Date.now() / 1000),
+    client: createPublicClient({ cacheTime: 0, transport: http(scope.rpcUrl, {
+      retryCount: 0, timeout: 10000, fetchOptions: { redirect: "error" },
+    }) }),
+    async get(path) {
+      const response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + accountId + path, {
+        headers: { authorization: "Bearer " + access }, signal: AbortSignal.timeout(20000),
+        redirect: "error", cache: "no-store",
+      });
+      insist(response.status === 200 && !response.headers.has("content-range"), "bootstrap_inventory_unavailable");
+      const data = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBounded(response, 8388608))));
+      insist(data.success === true && Array.isArray(data.errors) && !data.errors.length, "bootstrap_inventory_invalid");
+      return data;
+    },
+    origin: (deployment, target) => originProvider(deployment, target, true),
+    async create(deployment, pkg, authorize) {
+      const modules = await realpath(join(deployment, "node_modules"));
+      const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
+      const cwd = process.cwd(), outer = process.env;
+      const enter = () => {
+        process.chdir(deployment);
+        process.env = {
+          PATH: clean.PATH, TMPDIR: clean.TMPDIR, HOME: deployment, ALCHEMY_HOME: deployment,
+          CI: "true", NO_COLOR: "1", BROWSER: "false", DO_NOT_TRACK: "1",
+          CLOUDFLARE_ACCOUNT_ID: accountId, CLOUDFLARE_API_TOKEN: access,
+          MANAGED_SERVICE_PACKAGE_PROFILE: "hosted-enrollment", MANAGED_WEB2_PREFIX: prefix,
+          MANAGED_WEB2_PLAN_ID: pkg.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: hashJson(pkg),
+          PIRATE_WIZARD_STATE_PASSWORD: state,
+        };
+      };
+      const restore = () => { process.env = outer; process.chdir(cwd); };
+      try {
+        enter();
+        const A = await load("alchemy/lib/Alchemist/index.js");
+        const E = await load("effect/dist/Effect.js");
+        const { State } = await load("alchemy/lib/State/index.js");
+        const Output = await load("alchemy/lib/Output.js");
+        const { initialCwd } = await load("alchemy/lib/Util/Node.js");
+        insist(initialCwd === deployment, "alchemy_directory_changed");
+        const program = E.gen(function* (): Generator<any, void, any> {
+          const stack = yield* A.importStack("alchemy.run.ts");
+          insist(stack.stackName === prefix, "bootstrap_alchemy_stack");
+          const snapshot = yield* A.plan({ stack, stage: "managed", operation: "deploy", dev: false,
+            adopt: false, force: false, updateStateStore: false });
+          const store = yield* E.provide(E.flatten(State), snapshot.context);
+          const expected = { stack: prefix, stage: "managed" };
+          insist(store.id === "pirate-encrypted-local" && [...(yield* store.list(expected))].length === 0 &&
+            (yield* store.getOutput(expected)) == null, "bootstrap_alchemy_state");
+          yield* E.promise(async () => {
+            restore();
+            try { await authorize(snapshot, Output); } finally { enter(); }
+          });
+          requireCreatePlan(snapshot, pkg, Output);
+          yield* A.apply(snapshot);
+        });
+        await E.runPromise(program.pipe(E.provide(A.layer()), E.scoped));
+      } finally { restore(); }
+    },
+  };
+}

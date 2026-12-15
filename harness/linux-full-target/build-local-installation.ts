@@ -33,7 +33,7 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
  const files=profile==="web2-first-song/1"
   ?["web2-service","web2-upgrade-cli","web2-service-boot","web2-host-inspect-cli",
     "web2-upgrade-prepare-cli","web2-host-provision-cli","web2-release-build-cli",
-    "web2-host-issuer-cli","web2-host-agent-cli"]
+    "web2-host-issuer-cli","web2-host-agent-cli","web2-managed-delivery-cli"]
   :["local-install-main"];
  return files.map((file,index)=>{
   const source="deploy/linux/"+file+".ts";
@@ -76,7 +76,7 @@ async function manifestTree(root:string,prefix:string,signal:AbortSignal):Promis
 /** Preserve the real installed dependency layout, including version-specific
  * nested packages. Copy bytes rather than symlinks; never install or resolve
  * against a different checkout/global package tree. */
-async function packageClosure(seeds:Array<{name:string;from:string}>,root:string,prefix:string,signal:AbortSignal){
+export async function packageClosure(seeds:Array<{name:string;from:string}>,root:string,prefix:string,signal:AbortSignal){
  const done=new Set<string>(),rows:Copied[]=[];
  async function find(name:string,from:string){
   assert(/^(@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_.-]+$/.test(name),"invalid_package_dependency");

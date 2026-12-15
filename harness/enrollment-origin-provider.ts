@@ -1,0 +1,109 @@
+// Read-only account and primary D1 observations. Alchemy is the only writer.
+import { createPublicClient, http, sha256 } from "viem";
+import { cfLoginToken, operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
+import { bytes32, canonical, exact, hashText, insist, object, text } from "../packages/community/common.ts";
+import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
+import { readBounded } from "../packages/community/ipfs.ts";
+import { changeRegistrar, checkStoredService, managedCustody, registrarBinding } from "./enrollment-origin-alchemy.ts";
+import { verifyStockPackage } from "./enrollment-origin-package.ts";
+import type { OriginPorts } from "./enrollment-origin.ts";
+
+function identifier(value: unknown, pattern: RegExp) {
+  insist(typeof value === "string" && pattern.test(value), "enrollment_provider_identifier_invalid");
+  return value;
+}
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/;
+const account = /^[a-f0-9]{32}(?![\s\S])/;
+
+export async function originProvider(directory: string, input: unknown, rebuild: boolean): Promise<OriginPorts> {
+  const source = object(input);
+  exact(source, ["accountId", "workerId", "databaseId", "projectId", "registrarReference", "packageDigest"]);
+  const accountId = identifier(source.accountId, account), workerId = identifier(source.workerId, account);
+  const databaseId = identifier(source.databaseId, uuid), projectId = identifier(source.projectId, uuid);
+  const registrarReference = identifier(source.registrarReference, /^[A-Z][A-Z0-9_]{1,95}(?![\s\S])/);
+  const packageDigest = bytes32(source.packageDigest);
+  const pkg = await verifyStockPackage(directory, packageDigest, rebuild);
+  const { prefix, configuration } = pkg;
+  const policy = parsePolicyDocument(configuration.policy);
+  insist(policy.deployment.chainId === 6343 && new URL(configuration.rpcUrl).protocol === "https:" &&
+    new URL(policy.serviceOrigin).hostname.startsWith(prefix + ".") &&
+    new URL(policy.serviceOrigin).hostname.endsWith(".workers.dev"), "stock_testnet_service_required");
+  const target = { accountId, workerId, databaseId, projectId, registrarReference, prefix, packageDigest };
+  const clean = operatorEnvironment(process.env);
+  const access = await cfLoginToken({ directory, projectId, environment: "staging", secretPath: "/runner",
+    site: "https://app.infisical.com", profile: "", mode: "cf-login", cfProfile: "default", port: "8791",
+    accountId, check: false }, clean);
+  const custody = await managedCustody(projectId, clean);
+  async function api(path: string, query?: { sql: string; params: string[] }) {
+    const response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + accountId + path, {
+      method: query ? "POST" : "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(20000),
+      headers: { authorization: "Bearer " + access, "content-type": "application/json" },
+      body: query && JSON.stringify(query),
+    });
+    insist(response.status === 200 && !response.headers.has("content-range"), "enrollment_readback_failed");
+    const envelope = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBounded(response, 8388608))));
+    insist(envelope.success === true && Array.isArray(envelope.errors) && !envelope.errors.length, "enrollment_response_invalid");
+    return envelope.result;
+  }
+  const script = "/workers/scripts/" + prefix, worker = "/workers/workers/" + workerId;
+  const database = "/d1/database/" + databaseId;
+  async function head() {
+    const list = object(await api(script + "/deployments")).deployments;
+    insist(Array.isArray(list) && list.length, "enrollment_deployment_missing");
+    const active = object(list[0]);
+    insist(active.strategy === "percentage" && Array.isArray(active.versions) &&
+      active.versions.length === 1 && object(active.versions[0]).percentage === 100, "split_service_deployment");
+    return { versionId: identifier(object(active.versions[0]).version_id, uuid), deploymentId: identifier(active.id, uuid) };
+  }
+  function bindings(value: unknown) {
+    insist(Array.isArray(value), "worker_bindings_missing");
+    const map = new Map(value.map(item => [text(object(item).name), object(item)]));
+    const armed = map.has(registrarBinding);
+    const db = map.get("DB"), raw = canonical(configuration);
+    insist(map.size === value.length && map.size === (armed ? 5 : 4) && db?.type === "d1" &&
+      (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
+      (!armed || map.get(registrarBinding)?.type === "secret_text"), "worker_authority_changed");
+    for (const [name, expected] of Object.entries({ HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+      HOSTED_COMMUNITY_CONFIGURATION_JSON: raw, HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(raw) })) {
+      const row = map.get(name);
+      insist(row?.type === "plain_text" && row.text === expected, "worker_configuration_changed");
+    }
+    return armed;
+  }
+  async function inspect() {
+    const start = await head();
+    const [service, db, settings, version, route] = await Promise.all([
+      api(worker), api(database), api(script + "/settings"), api(worker + "/versions/" + start.versionId + "?include=modules"),
+      api(script + "/subdomain"),
+    ]).then(rows => rows.map(object));
+    insist(service.id === workerId && service.name === prefix && db.uuid === databaseId && db.name === prefix + "-hosted-db" &&
+      route.enabled === true && route.previews_enabled === false, "enrollment_scope_changed");
+    insist(version.id === start.versionId && version.main_module === "worker.mjs" &&
+      Array.isArray(version.modules) && version.modules.length === 1, "worker_version_changed");
+    const module = object(version.modules[0]);
+    insist(module.name === version.main_module && module.content_type === "application/javascript+module" &&
+      sha256(Buffer.from(text(module.content_base64, 8388608), "base64")) === pkg.bundleSha256, "worker_bytes_changed");
+    const armed = bindings(version.bindings);
+    insist(bindings(settings.bindings) === armed && canonical(start) === canonical(await head()), "worker_transition_pending");
+    const observed = { versionId: start.versionId, armed };
+    await checkStoredService(directory, target, pkg, custody.state, observed);
+    return observed;
+  }
+  return { policy, target, inspect, now: () => Math.floor(Date.now() / 1000),
+    client: createPublicClient({ cacheTime: 0, transport: http(configuration.rpcUrl, {
+      retryCount: 0, timeout: 10000, fetchOptions: { redirect: "error" },
+    }) }),
+    async query(sql, params) {
+      insist(sql.startsWith("SELECT ") && !sql.includes(";"), "read_only_statement_required");
+      const rows = await api(database + "/query", { sql, params });
+      insist(Array.isArray(rows) && rows.length === 1, "primary_read_required");
+      const result = object(rows[0]);
+      insist(result.success === true && object(result.meta).served_by_primary === true &&
+        Array.isArray(result.results), "primary_read_required");
+      return result.results;
+    },
+    change: (armed, before, authorize) => changeRegistrar({
+      directory, pkg, target, access, clean, armed, before, authorize, custody,
+    }),
+  };
+}

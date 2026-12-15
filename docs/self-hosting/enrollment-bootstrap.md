@@ -1,0 +1,114 @@
+# Bootstrap a disarmed enrollment service
+
+Live validation is pending. This is a proposed procedure for a separate
+staging window. The executable uses real account, custody and RPC access.
+Even `plan` makes reads. Only the integration test uses simulated transport.
+No live deployment or permission check is claimed here.
+
+Use this once for a fresh stock enrollment service feeding the
+[registration command](enrollment-origin-cli.md). The only permitted Alchemy
+changes are creation of `HostedDatabase` and `HostedService` at stage
+`managed`. The service has four bindings, namely D1, the hosted profile,
+the configuration and its SHA-256. It receives no registrar or funder key.
+The bootstrap never signs, registers, arms, funds or calls a community
+endpoint. A disarmed Worker is still public and can receive requests.
+
+## Before a separately authorized run
+
+Use a reviewed Linux checkout with Node 24, `flock`, the locked root
+dependencies and the historical managed installation accepted by
+`verifyManagedDependencies`. Preserve that installation and the original
+stack directories. The old wrappers, previous D1 journals and a fresh
+installation of the same dependency versions cannot supply this provenance.
+
+Use the existing default `cf` login for the selected account and staging
+Infisical access for the existing state password under `/runner`. Disable
+core dumps and terminal recording. Set a private `TMPDIR` and keep all
+requests, output and state outside Git. Never supply credentials in a
+request, endpoint or command argument.
+
+Reserve the prefix and its D1 name exclusively across operators, including
+other machines. Hold the registrar idle across stacks. Directory locks
+serialize local callers only. Inventory checks cannot reserve provider
+names during a concurrent write. Before a live attempt, independently
+qualify the pinned SDK's create behavior on name conflicts, account
+pagination and identity fields, the encrypted store, primary D1 readback
+and the public route. Stop if exclusive control or create-only semantics
+cannot be established.
+
+Prepare an operator-owned JSON file at mode 0600. Set `REQUEST` to its
+absolute canonical path. Supply exactly these fields.
+
+| Field | Required value |
+| --- | --- |
+| `directory` | Absolute canonical path to a new empty operator-owned directory at mode 0700. Keep the request outside it. |
+| `prefix` | Fresh `pirate-` stack and Worker name. D1 uses the same name with `-hosted-db` appended. |
+| `accountId` | Reviewed account ID in lowercase hexadecimal. |
+| `projectId` | Staging Infisical project UUID. |
+| `registrarReference` | Existing key name for the later registration command. Bootstrap records this reference without reading its value. |
+| `policy` | Exact reviewed `pirate.hosted-enrollment-policy/1` document, with decimal strings for the deployment block and registrar revision. |
+| `rpcUrl` | Reviewed public HTTPS endpoint for MegaETH testnet 6343. |
+| `configurationGateway` | Reviewed public HTTPS gateway base ending in a slash. |
+
+Review the Directory deployment, registrar and public funder addresses,
+pilot, notice, limits and service origin. The origin must match the prefix
+and the account's Workers subdomain. This cut selects revision 9, one
+broadcast attempt and zero initial amounts for both roles. The recorded
+revision and prior capacity report are historical observations. The command
+checks the Directory code, permission, remaining capacity, expiry, balance,
+fee bound and nonce at fresh safe and latest blocks. A changed permission
+requires a new review. Never copy or edit an earlier package to match it.
+
+## Procedure
+
+1. From the product root run `node harness/enrollment-bootstrap.ts plan "$REQUEST"`.
+   Check the returned `review` against the canonical SHA-256 of `plan.json`
+   and inspect `deployment/managed-web2-package.json`. Confirm both names
+   are free, the stage is `managed`, the dependency selection is
+   `historical-retained`, and the policy, permission, package and Worker
+   digests match the review. The plan ID binds the entire request and stage.
+   The plan installs local files only.
+2. Set `REVIEW` to the approved 0x-prefixed review digest. In a new process
+   run `node harness/enrollment-bootstrap.ts create "$REQUEST" "$REVIEW"`.
+   The command checks the stock build again and requires an empty encrypted
+   stack with exactly two creates. It rechecks permission and inventory
+   before durably writing `intent.json` and submitting the single apply.
+3. Require `disarmed` and a matching `complete.json`. Check the Worker
+   version, encrypted record digests, database ID and package digest.
+   Successful readback joins the stock provider inspection to authenticated
+   state, the exact migration ledger, schema and empty primary journals.
+   Keep the complete directory and its original state protection available.
+4. Copy only `deployment` and `target` from that receipt into the
+   [registration request](enrollment-origin-cli.md). Provide a separate
+   fresh journal and the signed host selection there. Run the registration
+   command's `plan` and require a disarmed result for the intended host.
+   Its review is separate. Bootstrap grants no service-wide activation
+   authority and reserves no registration capacity.
+
+## Interrupted operation
+
+An error exits 2. Preserve the whole directory even if no output arrived.
+With intact package and plan, repeat the same command with the same request
+and review. Once `intent.json` exists, `create` only reconciles the original
+effect and can finish the receipt after complete matching readback. It
+cannot reapply even if the provider appears empty. A partial local package,
+missing output, unidentified resource, conflicting receipt, changed
+permission, new history or ambiguous provider response requires independent
+reconciliation. Stop and preserve the evidence. Never remove an intent,
+adopt a resource, replace a database or start a second stack to bypass a
+failure. After handoff use the registration journal for subsequent work.
+The bootstrap requires fresh D1 and cannot resume a registration.
+
+## Offline evidence
+
+With the public test dependencies, Anvil and an existing private
+`MANAGED_SERVICES_EVIDENCE_DIRECTORY`, run
+`node --test --test-concurrency=1 test/enrollment-bootstrap.test.ts`.
+The test writes `bootstrap-*/evidence.json` alongside the operation and
+registration journals. It uses a local Directory, the stock writer and
+verifier with the explicitly labeled owned-lock fixture, real stack
+collection and Alchemy migrations on disposable D1. Simulated inventory,
+native plan metadata, encrypted fixture records and provider responses
+exercise refusal and lost-reply recovery through the registration plan.
+The test does not qualify the retained installation, native apply, real
+provider, real custody or the installed Wizard journey.

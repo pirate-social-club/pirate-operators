@@ -4,7 +4,7 @@
  * what happened to that save without the key being kept or entered again. */
 import { createSignal } from "solid-js";
 import type { Web2SpeechCredentialView, Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
-import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
+import type { SaveRefusal } from "./setup/save-refusal.ts";
 import {
   confirmsSpeechSave,
   opensSpeechFirst,
@@ -25,9 +25,13 @@ export interface SpeechKeyPorts {
   busy: () => boolean;
   /** The community is live, so this replaces the key from the finish page. */
   live: () => boolean;
-  /** Runs one action. It applies the reply, or the state behind a failed one,
-   * and ends the session itself; any other failure is thrown. */
-  act: (action: SpeechAction, input: Record<string, unknown>) => Promise<Web2SpeechOutcome | null>;
+  /** Reports a failed action before refreshing state. An ended session
+   * takes precedence and is handled by the Wizard. */
+  act: (
+    action: SpeechAction,
+    input: Record<string, unknown>,
+    onFailure: (refusal: SaveRefusal | undefined) => void,
+  ) => Promise<Web2SpeechOutcome | null>;
   /** The key is saved, or accepted again. */
   onDone: () => void;
 }
@@ -67,15 +71,16 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
     setPending(null);
     setLeft(null);
   }
-  async function act(action: SpeechAction, input: Record<string, unknown>) {
-    let outcome: Web2SpeechOutcome | null = null;
-    let refused: SaveRefusal | undefined;
-    try {
-      outcome = await ports.act(action, input);
-    } catch (e) {
-      refused = saveRefusal(e);
-    }
-    return { outcome, refused };
+  function act(action: SpeechAction, input: Record<string, unknown>) {
+    return ports.act(action, input, (refused) => {
+      if (!refused) {
+        if (action === "speech-check") setError("unreachable");
+        return;
+      }
+      // A refused reconcile never answers the original save.
+      if (action === "speech-save" && refused.settled) forget();
+      setError(action === "speech-reconcile" ? { ...refused, settled: false } : refused);
+    });
   }
   function finish() {
     clear();
@@ -88,7 +93,11 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
     pending,
     /** A key is saved and ElevenLabs last accepted it. */
     accepted,
-    confirming: () => confirmsSpeechSave(state()),
+    confirming: () => {
+      const current = state();
+      // After a refusal, label the disabled button with its next action.
+      return confirmsSpeechSave({ ...current, busy: current.busy && !current.error });
+    },
     error: () => speechShownError(state()),
     /** The finish page shows this page instead. */
     open: () =>
@@ -128,9 +137,7 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       // state says about the saved key.
       if (live) setChosen(true);
       if (confirming) {
-        const { outcome, refused } = await act("speech-reconcile", { requestId: requestId! });
-        // A refused check leaves the save to check again.
-        if (refused) setError({ ...refused, settled: false });
+        const outcome = await act("speech-reconcile", { requestId: requestId! });
         if (!outcome) return;
         forget();
         if (outcome.state === "saved") finish();
@@ -146,13 +153,11 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
       retain(id);
       setKey("");
-      const { outcome, refused } = await act("speech-save", {
+      const outcome = await act("speech-save", {
         apiKey: entered,
         requestId: id,
         baseGeneration: saved?.state === "saved" ? (saved.generation ?? null) : null,
       });
-      if (refused?.settled) forget();
-      if (refused) setError(refused);
       if (!outcome) return;
       forget();
       if (outcome.state === "saved") finish();
@@ -166,10 +171,10 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       if (ports.busy()) return;
       setError(undefined);
       if (ports.live()) setChosen(true);
-      const { outcome, refused } = await act("speech-check", {});
+      const outcome = await act("speech-check", {});
       if (outcome?.state === "ok") finish();
       // The runner keeps why ElevenLabs declined it, so a reload agrees.
-      else if (outcome?.state !== "declined") setError(refused ?? "unreachable");
+      else if (outcome?.state === "unavailable") setError("unreachable");
     },
   };
 }

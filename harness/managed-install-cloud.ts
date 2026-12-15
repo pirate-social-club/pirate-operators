@@ -1,0 +1,233 @@
+// Adapted from the staging coordinator's D1 transport. Only the SQL subset
+// used by the product provisioners is supported. Never split or repeat a batch.
+import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { hash } from "../deploy/linux/backend-state.ts";
+import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
+import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
+import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
+import type { InstallConfig, InstallPorts } from "./managed-install.ts";
+import type { LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
+
+interface Query { sql: string; params: string[] }
+export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
+  const statements = new WeakMap<object, Query>();
+  async function run(batch: boolean, list: object[]) {
+    const queries = list.map(statement => {
+      const wire = statements.get(statement);
+      insist(wire, "install_d1_foreign_statement");
+      return wire;
+    });
+    const results = await send(batch ? { batch: queries } : queries[0]!);
+    insist(Array.isArray(results) && results.length === queries.length &&
+      results.every(row => row.success === true && Array.isArray(row.results) && row.meta?.served_by_primary === true &&
+        Number.isSafeInteger(row.meta.changes) && row.meta.changes >= 0), "install_d1_unconfirmed", 503);
+    return results;
+  }
+  function prepare(sql: string, params: unknown[] = []) {
+    const statement = {
+      bind(...values: unknown[]) { return prepare(sql, values); },
+      async all() { return (await run(false, [statement]))[0]; },
+      async run() { return statement.all(); },
+      async first() { return (await statement.all()).results[0] ?? null; },
+    };
+    let i = 0;
+    const encoded = sql.replace(/'(?:[^']|'')*'|\?/g, match => {
+      if (match !== "?") return match;
+      return Number.isSafeInteger(params[i++]) ? "CAST(? AS INTEGER)" : "?";
+    });
+    if (i === params.length && params.every(x => Number.isSafeInteger(x) || typeof x === "string"))
+      statements.set(statement, {sql: encoded, params: params.map(String)});
+    return statement;
+  }
+  const db = {
+    prepare, batch: (list: object[]) => run(true, list),
+    withSession(mode: string) { insist(mode === "first-primary", "install_primary_required"); return db; },
+  };
+  return db as unknown as D1Database;
+}
+
+async function request(url: string, auth: string, body?: unknown) {
+  const response = await fetch(url, {
+    headers: { authorization: "Bearer " + auth, "content-type": "application/json" },
+    ...(body ? {method: "POST", body: JSON.stringify(body)} : {}),
+    redirect: "error", signal: AbortSignal.timeout(20000), cache: "no-store",
+  });
+  const bytes = await response.arrayBuffer();
+  insist(bytes.byteLength <= 16 * 1024 * 1024, "install_response_too_large");
+  const payload = JSON.parse(new TextDecoder("utf8", {fatal: true}).decode(bytes));
+  if (body && payload.success === false && payload.errors?.length === 1) {
+    for (const key of ["managed_publishing_installation.origin", "shared_recognition_installation.namespace"]) {
+      const constraint = "UNIQUE constraint failed: " + key;
+      if (String(payload.errors[0]?.message).includes(constraint)) throw Error(constraint);
+    }
+  }
+  insist(response.status === 200 && !response.redirected, "install_provider_refused", 503);
+  return payload;
+}
+
+function one<T>(list: T[]): T {
+  insist(Array.isArray(list) && list.length === 1, "install_ambiguous_resource", 409);
+  return list[0]!;
+}
+
+// Provider membership confirms project and bucket linkage. Exclusive usage
+// outside this account still requires independently reviewed custody evidence.
+async function catalog(loaded: LoadedManagedWeb2Package, empty: boolean) {
+  const { catalogOrigin, bucketId, projectId, accessKeySha256 } = loaded.recognition.binding;
+  insist(["https://api-v2.acrcloud.com", "https://us-api-v2.acrcloud.com"].includes(catalogOrigin) &&
+    [bucketId, projectId].every(x => /^[1-9][0-9]*(?![\s\S])/.test(x)), "install_catalog_invalid");
+  const get = (path: string) => request(catalogOrigin + "/api/" + path, required("ACRCLOUD_CATALOG_TOKEN"));
+  const project = (await get("base-projects/" + projectId)).data;
+  const bucket = (await get("buckets/" + bucketId)).data;
+  const status = await get("base-projects/" + projectId + "/buckets-status");
+  const index = one<any>((status.data ?? status).File);
+  insist(String(project.id) === projectId && String(bucket.id) === bucketId && project.uid && project.uid === bucket.uid &&
+    project.state === 1 && bucket.state === 1 && project.region === bucket.region && bucket.type === "File" &&
+    bucket.access_permission === "private" && (!empty || (bucket.num === 0 && bucket.size === 0)) &&
+    project.buckets.some((x: any) => String(x.id) === bucketId) && index.nodes.status === 1 &&
+    String(one<any>(index.buckets).id) === bucketId &&
+    (!project.access_key || hashJson({accessKey: project.access_key}) === accessKeySha256),
+    "install_catalog_membership_changed", 409);
+}
+
+type CloudRead = (path: string, body?: unknown) => Promise<any>;
+
+async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Stack, recognition: boolean) {
+  const { profile: p } = loaded;
+  const name = p.prefix + (recognition ? "-recognition" : "");
+  const { workerId, versionId } = one(out.workers.filter(w => w.name === name));
+  const dbId = recognition ? out.recognitionDatabase : out.database;
+  const queueId = recognition ? out.recognitionQueue : out.queue;
+  insist([workerId, queueId].every(id => /^[0-9a-f]{32}(?![\s\S])/.test(id)) &&
+    [dbId, versionId].every(id => /^[0-9a-f-]{36}(?![\s\S])/.test(id)), "install_resource_id_changed");
+  const script = "/workers/scripts/" + name;
+  const current = async () => {
+    const deployment = (await cf(script + "/deployments")).deployments[0];
+    const version = one<any>(deployment.versions);
+    insist(version.version_id === versionId && version.percentage === 100 && deployment.id, "install_version_changed", 409);
+    return deployment.id;
+  };
+  const live = await current();
+  const data = await cf("/workers/workers/" + workerId + "/versions/" + versionId + "?include=modules");
+  const module = one<any>(data.modules), bundle = p.bundles[Number(recognition)]!;
+  insist(data.id === versionId && module.name === data.main_module && "worker/" + module.name === bundle.path &&
+    "0x" + hash(Buffer.from(module.content_base64, "base64")) === bundle.sha256, "install_bundle_changed", 409);
+  const bindings = data.bindings;
+  const binding = (key: string) => one<any>(bindings.filter((x: any) => x.name === key));
+  const dbMatches = (key: string, expected: string) => {
+    const b = binding(key);
+    return b.type === "d1" && (b.id ?? b.database_id) === expected &&
+      [b.id, b.database_id, b.uuid].every(x => x === undefined || x === expected);
+  };
+  const jobs = binding("JOBS"), digest = recognition ? p.configurationDelivery.recognition : p.configurationDelivery.publishing;
+  insist(binding("MANAGED_CONFIGURATION_DIGEST").text === digest &&
+    canonical(JSON.parse(binding("SERVICE_CONFIGURATION_TRUST_JSON").text)) === canonical(p.trust) &&
+    jobs.type === "queue" && jobs.queue_name === name + "-jobs" && (jobs.queue_id === undefined || jobs.queue_id === queueId) &&
+    dbMatches("DB", dbId) && (recognition ? dbMatches("ADMISSION_DB", out.database) :
+      binding("MEDIA").bucket_name === name + "-media" && binding("SERVICE_PROFILE_HASH").text === loaded.profileHash &&
+      binding("SERVICE_ORIGIN").text === loaded.publishing.origin), "install_binding_changed", 409);
+  const queue = await cf("/queues/" + queueId);
+  const consumer = one<any>(queue.consumers), producer = one<any>(queue.producers);
+  insist(queue.queue_id === queueId && queue.queue_name === name + "-jobs" && !queue.settings?.delivery_paused &&
+    [consumer, producer].every(x => x.type === "worker" && (x.script_name ?? x.script) === name &&
+      [x.script_name, x.script].every(v => v === undefined || v === name) &&
+      [x.queue_name, x.queue].every(v => v === undefined || v === name + "-jobs")) &&
+    consumer.settings.max_concurrency === 1 && consumer.settings.batch_size === 1 &&
+    one<any>((await cf(script + "/schedules")).schedules).cron === "* * * * *" &&
+    (await cf(script + "/subdomain")).enabled === true, "install_queue_changed", 409);
+  const dbPath = "/d1/database/" + dbId;
+  const info = await cf(dbPath);
+  insist(info.uuid === dbId && info.name === name + "-db", "install_database_changed", 409);
+  const db = database(body => cf(dbPath + "/query", body));
+  const rows = (await db.prepare("SELECT id,name,hash FROM __alchemy_migrations ORDER BY id").all()).results;
+  const names = recognition ? [p.recognitionMigrationName] : [...p.migrations, p.admissionMigrationName, p.admissionWindowRotationMigrationName];
+  for (const [i, migration] of names.entries()) {
+    const bytes = await readFile(join(loaded.packageDir, recognition ? "recognition-migrations" : "migrations", migration));
+    insist(rows[i]?.id === i + 1 && rows[i]?.name === migration && rows[i]?.hash === hash(bytes), "install_ledger_changed", 409);
+  }
+  insist(rows.length === names.length && live === await current(), "install_readback_changed", 409);
+  return { db, database: { id: dbId, name: info.name, migrationsApplied: names },
+    worker: { name, versionId, bundleSha256: bundle.sha256, bindings: bindings.map((x: any) => x.name).sort() } };
+}
+
+export function cloud(config: InstallConfig, action: string): InstallPorts {
+  let deadline = 0;
+  const active = () => insist(Date.now() < deadline, "install_authority_expired", 409);
+  async function login(loaded: LoadedManagedWeb2Package, planDigest?: string) {
+    const create = action === "deploy";
+    const accountId = required("CLOUDFLARE_ACCOUNT_ID");
+    const target = {accountId, prefix: loaded.profile.prefix, profileHash: loaded.profileHash,
+      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action};
+    const now = Date.now();
+    const identity = create ? config.bootstrapTokenId : config.cloudTokenId;
+    insist(accountId === config.accountId && [config.cloudTokenId, config.bootstrapTokenId].every(id =>
+      typeof id === "string" && /^[a-f0-9]{32}(?![\s\S])/.test(id)) && config.cloudTokenId !== config.bootstrapTokenId,
+      "install_cloud_identity_changed", 409);
+    if (create) {
+      // A distinct reviewed launcher must select a create-capable account
+      // identity. No M4 credential or interactive login can bootstrap a stack.
+      insist(!Object.keys(process.env).some(k => k.startsWith("PIRATE_M4_")) && planDigest &&
+        process.env.PIRATE_BOOTSTRAP_TOKEN_ID === identity &&
+        process.env.PIRATE_BOOTSTRAP_PLAN_DIGEST === planDigest &&
+        process.env.PIRATE_BOOTSTRAP_COMMITMENT === hashJson(config), "install_bootstrap_required", 409);
+      deadline = Number(required("PIRATE_BOOTSTRAP_DEADLINE_MS"));
+    } else {
+      insist(required("PIRATE_M4_SCOPE") === "existing-only" && required("PIRATE_M4_TOKEN_ID") === identity &&
+        required("PIRATE_M4_OPERATION") === action && required("PIRATE_M4_TARGET_DIGEST") === hashJson(target),
+        "install_cloud_scope_changed", 409);
+      deadline = Number(required("PIRATE_M4_DEADLINE_MS"));
+    }
+    insist(Number.isSafeInteger(deadline) && deadline > now && deadline <= now + 900000, "install_deadline_invalid", 409);
+    const auth = required("CLOUDFLARE_API_TOKEN");
+    const response = await request("https://api.cloudflare.com/client/v4/accounts/" + accountId + "/tokens/verify", auth);
+    const result = response.result;
+    insist(response.success === true && response.errors?.length === 0 && result.id === identity &&
+      result.status === "active" && (!result.not_before || Date.parse(result.not_before) <= now) &&
+      Date.parse(result.expires_on) > deadline + 30000, "install_cloud_identity_changed", 409);
+    active();
+    return auth;
+  }
+  async function check(loaded: LoadedManagedWeb2Package) {
+    const r = loaded.publishing.registrations[0]!.body;
+    const current = await readPinnedManagedCommunity(r, { expectedLearningRecords: managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId) });
+    insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
+    await catalog(loaded, ["deploy", "init", "seal"].includes(action));
+  }
+  let bootstrap: string | undefined;
+  return {
+    async preflight(loaded, planDigest) {
+      bootstrap = await login(loaded, planDigest);
+      await preflightStack(loaded);
+      await check(loaded);
+      active();
+    },
+    async deploy(loaded, plan) {
+      insist(bootstrap, "install_bootstrap_required", 409);
+      await stack(config, loaded, bootstrap, {plan, active});
+    },
+    async inspect(loaded) {
+      const auth = bootstrap ?? await login(loaded);
+      await check(loaded);
+      const cf: CloudRead = async (path, body) => {
+        active();
+        const raw = await request("https://api.cloudflare.com/client/v4/accounts/" + config.accountId + path, auth, body);
+        insist(raw.success === true && (raw.errors?.length === 0 || (path.startsWith("/queues/") && raw.errors === null)),
+          "install_cloud_unconfirmed", 503);
+        return raw.result;
+      };
+      const out = await stack(config, loaded, auth);
+      const pub = await serving(loaded, cf, out, false);
+      const rec = await serving(loaded, cf, out, true);
+      const media = loaded.profile.prefix + "-media", bucket = "/r2/buckets/" + media;
+      insist((await cf(bucket)).name === media && (await cf(bucket + "/domains/managed")).enabled === false &&
+        (await cf(bucket + "/domains/custom")).domains.length === 0, "install_media_exposed", 409);
+      return { publishingDb: pub.db, recognitionDb: rec.db, readback: {
+        publishingWorker: pub.worker, recognitionWorker: rec.worker, publishingDatabase: pub.database, recognitionDatabase: rec.database,
+        mediaBucket: {name: media, publicAccess: false}, queues: { publishingQueueName: pub.worker.name + "-jobs",
+          recognitionQueueName: rec.worker.name + "-jobs", publishingConsumerWorker: pub.worker.name, recognitionConsumerWorker: rec.worker.name },
+      } };
+    },
+  };
+}

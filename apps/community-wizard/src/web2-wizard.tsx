@@ -41,7 +41,7 @@ import {
 } from "./setup/setup-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
-import { saveRefusal } from "./setup/save-refusal.ts";
+import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -625,13 +625,16 @@ export function Web2Wizard() {
   async function speechAct(
     action: "speech-save" | "speech-check" | "speech-reconcile",
     input: Record<string, unknown>,
+    onFailure: (refusal: SaveRefusal | undefined) => void,
   ): Promise<Web2SpeechOutcome | null> {
     setBusy(true);
     try {
       const snap = await send(action, input);
       setSnapshot(snap);
       const reply = snap.view.outcome;
-      return reply?.action.startsWith("speech-") ? (reply as Web2SpeechOutcome) : null;
+      if (reply?.action.startsWith("speech-")) return reply as Web2SpeechOutcome;
+      onFailure(undefined);
+      return null;
     } catch (e) {
       if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
@@ -639,14 +642,16 @@ export function Web2Wizard() {
       }
       // A snapshot can refresh the key generation but cannot answer this
       // request. Show the warning now and keep mutations blocked during the read.
-      if (action !== "speech-check" && !saveRefusal(e)) setRecoveringSpeechSave(true);
+      const refused = saveRefusal(e);
+      if (action !== "speech-check" && !refused) setRecoveringSpeechSave(true);
+      onFailure(refused);
       try {
         setSnapshot(await api.state());
       } catch (lost) {
         setRecoveringSpeechSave(false);
         if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
       }
-      throw e;
+      return null;
     } finally {
       setBusy(false);
     }

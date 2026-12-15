@@ -24,6 +24,7 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
     "deploy/linux/web2-host-inspect-cli.ts",
     "deploy/linux/web2-host-issuer-cli.ts",
     "deploy/linux/web2-host-provision-cli.ts",
+    "deploy/linux/web2-managed-delivery-cli.ts",
     "deploy/linux/web2-release-build-cli.ts",
     "deploy/linux/web2-service-boot.ts",
     "deploy/linux/web2-service.ts",
@@ -45,6 +46,16 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
   await assert.rejects(run(process.execPath, agent.importArgs(release, loader), {
     cwd: root, timeout: 60_000,
   }), /ERR_MODULE_NOT_FOUND/);
+});
+
+test("importing the delivery command leaves the caller's file creation mask alone", async () => {
+  const original = process.umask(0o027);
+  try {
+    await import("../deploy/linux/web2-managed-delivery-cli.ts");
+    assert.equal(process.umask(), 0o027);
+  } finally {
+    process.umask(original);
+  }
 });
 
 test("the default Linux installation retains only its original entrypoint", () => {

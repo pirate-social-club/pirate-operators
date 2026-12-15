@@ -1,7 +1,8 @@
 import { realpath, stat } from "node:fs/promises";
 
-export type DriverEventKind = "progress" | "waiting" | "blocked" | "complete";
-export type DriverMode = "fresh" | "returning";
+export type DriverEventKind = "progress" | "waiting" | "blocked" | "hold" | "complete";
+export type DriverMode = "fresh" | "resume" | "returning";
+export type DriverHold = "dns" | "enrollment" | "registration" | "delivery" | "health";
 export type NativeGateKind =
   | "connect_wallet"
   | "register_community"
@@ -10,6 +11,7 @@ export type NativeGateKind =
   | "activate_activities";
 
 export type DriverStep =
+  | DriverHold
   | "startup"
   | "pair"
   | "classify"
@@ -53,6 +55,7 @@ export type BlockedReason =
   | "funding_required"
   | "cant_continue"
   | "mode_mismatch"
+  | "handoff_unverified"
   | "identity_mismatch"
   | "missing_input"
   | "dns_not_verified"
@@ -84,6 +87,7 @@ export interface DriverEvent {
   timestamp: string;
   step: DriverStep;
   classification?: DriverMode;
+  checkpoint?: string;
   gate?: NativeGateKind;
   approvalIndex?: number;
   approvalTotal?: number;
@@ -105,6 +109,9 @@ export interface DriverCliOptions {
 export interface DriverInput {
   pairingCode: string;
   mode: DriverMode;
+  handoffDirectory?: string;
+  checkpoint?: string;
+  commitment?: string;
   communityName?: string;
   domain?: string;
   filebaseKey?: string;
@@ -192,6 +199,9 @@ const ALLOWED_INPUT_KEYS = new Set([
   "elevenLabsKey",
   "telegram",
   "upgradeHandoff",
+  "handoffDirectory",
+  "checkpoint",
+  "commitment",
 ]);
 
 export function parseDriverInput(raw: string): DriverInput {
@@ -209,7 +219,7 @@ export function parseDriverInput(raw: string): DriverInput {
   const pairingCode = typeof parsed.pairingCode === "string" ? parsed.pairingCode.trim() : "";
   if (!pairingCode || pairingCode.length > 256 || /\s/.test(pairingCode)) throw new Error("invalid_stdin");
 
-  if (parsed.mode !== "fresh" && parsed.mode !== "returning") throw new Error("invalid_stdin");
+  if (parsed.mode !== "fresh" && parsed.mode !== "resume" && parsed.mode !== "returning") throw new Error("invalid_stdin");
   const mode: DriverMode = parsed.mode;
 
   const optString = (key: string, maxLen: number): string | undefined => {
@@ -220,6 +230,16 @@ export function parseDriverInput(raw: string): DriverInput {
     if (!trimmed || trimmed.length > maxLen) throw new Error("invalid_stdin");
     return trimmed;
   };
+
+  const handoffDirectory = optString("handoffDirectory", 4096);
+  if (mode !== "returning" && !handoffDirectory?.startsWith("/")) throw new Error("invalid_stdin");
+  const checkpoint = optString("checkpoint", 66), commitment = optString("commitment", 66);
+  if (mode === "resume") {
+    if (!handoffDirectory || !checkpoint || !commitment ||
+        ![checkpoint, commitment].every(v => /^0x[0-9a-f]{64}$/.test(v) && !/^0x0+$/.test(v)) ||
+        Object.keys(parsed).some(k => !["pairingCode", "mode", "handoffDirectory", "checkpoint", "commitment", "telegram"].includes(k)))
+      throw new Error("invalid_stdin");
+  } else if (checkpoint || commitment) throw new Error("invalid_stdin");
 
   let telegram: DriverInput["telegram"];
   if (parsed.telegram !== undefined) {
@@ -265,6 +285,7 @@ export function parseDriverInput(raw: string): DriverInput {
   return {
     pairingCode,
     mode,
+    handoffDirectory, checkpoint, commitment,
     communityName: optString("communityName", 128),
     domain: optString("domain", 253),
     filebaseKey: optString("filebaseKey", 512),
@@ -340,6 +361,7 @@ export function classifyInitialState(
     if (!view.installationAvailable || !isReturning) return "offline_upgrade_or_recovery";
     return null;
   }
+  if (mode !== "fresh") return "mode_mismatch";
   if (view.installationApproved === true) return "existing_approved_install";
   if (!isCleanFresh) return "mode_mismatch";
   // An existing allowance can survive a completed installation. Only fresh
@@ -382,6 +404,7 @@ export function buildDriverEvent(fields: Omit<DriverEvent, "schema" | "timestamp
     timestamp: new Date().toISOString(),
     step: fields.step,
   };
+  if (fields.checkpoint !== undefined) out.checkpoint = fields.checkpoint;
   if (fields.classification !== undefined) out.classification = fields.classification;
   if (fields.gate !== undefined) out.gate = fields.gate;
   if (fields.approvalIndex !== undefined) out.approvalIndex = fields.approvalIndex;

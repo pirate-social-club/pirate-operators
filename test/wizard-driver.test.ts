@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
@@ -142,7 +143,7 @@ test("CLI args reject --headless and unknown flags; stdin requires explicit mode
 
   const badTmpCli = await runCli(
     ["--origin", "http://127.0.0.1:8791"],
-    JSON.stringify({ pairingCode: "RAW_PAIRING_SECRET_456", mode: "fresh" }),
+    JSON.stringify({ pairingCode: "RAW_PAIRING_SECRET_456", mode: "fresh", handoffDirectory: "/private" }),
     { TMPDIR: "/tmp" },
   );
   assert.equal(badTmpCli.code, 2);
@@ -329,6 +330,7 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
       origin: paired.origin,
       pairingCode,
       nonceDir,
+      directory,
       posts,
       getStateReads: () => stateReads,
       async close() {
@@ -387,8 +389,19 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
         mode: "fresh",
         communityName,
         domain,
+        handoffDirectory: freshServer.directory,
       },
-      emit: (e) => events.push(e),
+      emit(e) {
+        events.push(e);
+        if (e.event === "hold" && e.step === "dns") {
+          assert.deepEqual(freshServer.posts, ["/api/web2/identity-save", "/api/web2/dns-select"]);
+          const evidence = readFileSync(join(freshServer.directory, "dns.json"), "utf8");
+          assert(evidence.includes("_pirate-challenge." + domain));
+          assert(evidence.includes("pirate-verify="));
+          writeFileSync(join(freshServer.directory, "dns-ready.json"),
+            JSON.stringify({ checkpoint: e.checkpoint }), { mode: 0o600 });
+        }
+      },
       notify: async () => true,
     });
     assert.equal(code, 3, "should stop at Connect storage when filebaseKey is omitted");
@@ -401,7 +414,7 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
     assert.equal(events.at(-1)?.event, "blocked");
     assert.equal(events.at(-1)?.step, "storage");
     assert.equal(events.at(-1)?.reason, "missing_input");
-    assertNoRawLeaks(JSON.stringify(events), [freshServer.pairingCode, communityName, domain]);
+    assertNoRawLeaks(JSON.stringify(events), [freshServer.pairingCode, communityName, domain, "pirate-verify="]);
   } finally {
     await freshServer.close();
   }

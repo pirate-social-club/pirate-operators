@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { canonical, hashText, publicId } from "../packages/community/common.ts";
+import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
+import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { seal } from "../apps/managed-moderation/protected-data.ts";
+import { checkStoredService } from "../harness/enrollment-origin-alchemy.ts";
+import { verifyStockPackage } from "../harness/enrollment-origin-package.ts";
+import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
+
+// Real packaged Worker, persistent D1, signatures and Directory. Only the
+// provider's binding update is replaced by a local Worker restart.
+test("service-wide activation reconciles a lost update, one original and removal", async () => {
+  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
+  try {
+    const worker = f.worker!;
+    await worker.restart({ registrar: null, funder: null });
+    const pkg = await verifyStockPackage(worker.cwd, worker.pkg.profileHash, true, worker.pkg.dependencyInput);
+    assert.equal(pkg.configuration.policy.registrar, f.policy.registrar);
+    await assert.rejects(verifyStockPackage(worker.cwd, publicId(), false), /stock_package_changed/);
+    const selection = await f.permissionless();
+    const hostInstallationId = "host-one";
+    const keys = generateKeyPairSync("ed25519");
+    const trust = { keyId: "issuer", spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+    const sign = (selected: typeof selection) => signRecord({
+      schema: "pirate.web2-runtime-binding-policy/1", installationId: hostInstallationId,
+      graph: { installationId: hostInstallationId }, target: { installationId: hostInstallationId },
+      origin: selected.config.app.origin, publisherCustody: { publisher: selected.config.publisher },
+      preassignedCommunityKey: selected.profile.communityKey, issuedAt: 1, expiresAt: Number.MAX_SAFE_INTEGER,
+    }, trust, keys.privateKey.export({ format: "der", type: "pkcs8" }));
+    const directory = await mkdtemp(join(tmpdir(), "origin-"));
+    const input = { hostInstallationId, hostPolicy: sign(selection), trust, preparation: selection.body };
+    let current = { versionId: randomUUID().toString(), armed: false };
+    let updates = 0;
+    const ports: OriginPorts = {
+      policy: f.policy, client: f.runtime.client, now: f.runtime.now,
+      target: { prefix: worker.pkg.profile.prefix, accountId: "disposable", workerId: "worker",
+        databaseId: "database", packageDigest: worker.pkg.profileHash },
+      inspect: async () => current,
+      query: async (sql, params) => (await f.db.prepare(sql).bind(...params).all()).results,
+      async change(armed, before, authorize) {
+        assert.deepEqual(before, current);
+        await authorize();
+        updates++;
+        await worker.restart(armed ? { funder: null } : { registrar: null, funder: null });
+        current = { versionId: randomUUID(), armed };
+        if (updates === 1) throw Error("lost provider response");
+      },
+    };
+    // Simulate an interrupted deployment by retaining the encrypted prior
+    // state while the provider already reports a different Worker version.
+    const retained = publicId();
+    const relative = pkg.prefix + "/managed/";
+    const store = join(worker.cwd, ".alchemy/state", relative);
+    await mkdir(store, { recursive: true, mode: 0o700 });
+    const save = async (logical: string, row: unknown) => {
+      const label = logical + ".json";
+      await writeFile(join(store, label), seal(JSON.stringify(row), retained, "alchemy-state:" + relative + label),
+        { mode: 0o600, flag: "wx" });
+    };
+    const resource = { status: "created", providerMode: "live" };
+    await save("HostedDatabase", { ...resource, resourceType: "Cloudflare.D1Database", logicalId: "HostedDatabase",
+      attr: { accountId: "disposable", databaseId: "database", databaseName: pkg.prefix + "-hosted-db" } });
+    await save("HostedService", { ...resource, resourceType: "Cloudflare.Worker", logicalId: "HostedService",
+      attr: { accountId: "disposable", workerId: "worker", versionId: current.versionId, workerName: pkg.prefix,
+        url: f.policy.serviceOrigin }, props: { env: {
+        HOSTED_COMMUNITY_CONFIGURATION_JSON: canonical(pkg.configuration),
+        HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(canonical(pkg.configuration)),
+        HOSTED_COMMUNITY_PROFILE: "hosted-enrollment", DB: { databaseId: "database" },
+      } } });
+    await save("__stack_output__", { profile: "hosted-enrollment", origin: f.policy.serviceOrigin,
+      planId: pkg.identity.planId, database: "database" });
+    const stored = (observed: typeof current) => checkStoredService(worker.cwd, ports.target, pkg, retained, observed);
+    await stored(current);
+    await assert.rejects(stored({ ...current, versionId: randomUUID() }), /alchemy_readback_mismatch/);
+    await assert.rejects(stored({ ...current, armed: true }), /alchemy_readback_mismatch/);
+    const invoke = (action: string, review?: string) => runOrigin(directory, input, ports, action, review);
+    await assert.rejects(runOrigin(directory, { ...input, hostInstallationId: "other" }, ports, "plan"));
+    await assert.rejects(runOrigin(directory, { ...input, preparation: {
+      ...selection.body, uri: (await f.permissionless()).body.uri,
+    } }, ports, "plan"), /configuration_cid_mismatch/);
+    const prior = await f.prepare(await f.permissionless());
+    const preview = await invoke("plan");
+    assert.equal(preview.phase, "disarmed");
+    assert.equal(preview.binding.origin, selection.config.app.origin);
+    assert.equal(preview.binding.directoryInstallationId, selection.profile.installationId);
+    assert.equal(preview.binding.hostInstallationId, hostInstallationId);
+    assert.equal(preview.binding.scope, "service-wide");
+    assert.equal((await invoke("plan")).review, preview.review);
+    assert.equal(await f.db.prepare("SELECT count(*) FROM hosted_preparations").first("count(*)"), 1);
+    await assert.rejects(invoke("arm-service", publicId()));
+    await assert.rejects(runOrigin(directory, input, { ...ports, target: { ...ports.target, workerId: "other" } },
+      "arm-service", preview.review));
+    assert.equal(updates, 0);
+    const prepared = await f.prepare(selection);
+    assert.equal(preview.binding.enrollmentId, prepared.e.id);
+    await assert.rejects(invoke("arm-service", preview.review), /lost provider response/);
+    assert.equal((await invoke("arm-service", preview.review)).phase, "armed");
+    assert.equal((await invoke("observe", preview.review)).phase, "prepared");
+    assert.equal(updates, 1);
+    assert.equal(f.state.sendCount, 0);
+    f.state.dropSend = 1;
+    assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 200);
+    const [original] = await allOperations(f.db, prepared.e.id);
+    assert(original?.tx_hash && original.raw);
+    await f.mine();
+    assert.equal((await f.post("/status", prepared.auth)).status, 200);
+    f.state.failRpc = true;
+    await assert.rejects(invoke("observe", preview.review));
+    f.state.failRpc = false;
+    const receipt = await invoke("observe", preview.review);
+    assert.equal(receipt.phase, "safe");
+    assert.equal(receipt.registration?.transactionHash, original.tx_hash);
+    assert.equal(receipt.registration?.nonce, original.nonce);
+    assert(!JSON.stringify(receipt).includes(original.raw));
+    f.state.failRpc = true;
+    assert.equal((await invoke("disarm", preview.review)).phase, "contained");
+    f.state.failRpc = false;
+    assert.equal((await invoke("disarm", preview.review)).phase, "closed");
+    const recovery = await mkdtemp(join(tmpdir(), "recovery-"));
+    const recovered = await runOrigin(recovery, input, ports, "plan");
+    assert.equal(recovered.phase, "observe-only");
+    assert.equal(recovered.originalHash, original.tx_hash);
+    await assert.rejects(runOrigin(recovery, input, ports, "arm-service", recovered.review), /observe_original_only/);
+    assert.equal((await runOrigin(recovery, input, ports, "observe", recovered.review)).registration?.transactionHash,
+      original.tx_hash);
+    await assert.rejects(invoke("arm-service", preview.review));
+    assert.equal(updates, 2);
+    assert.equal(f.state.sendCount, 1);
+    assert.deepEqual(await allOperations(f.db, prior.e.id), []);
+    const proof = await readFile(join(directory, "registration.json"), "utf8");
+    assert(!proof.includes(original.raw));
+    assert.equal(JSON.parse(proof).transactionHash, original.tx_hash);
+    await worker.evidence("enrollment-origin", { review: preview.review, receipt, proofSha256: hashText(proof) });
+
+    // A disarmed stock redeem may have reserved its original before refusal.
+    const second = await f.permissionless();
+    const stranded = await f.prepare(second);
+    assert.equal((await f.post("/redeem", stranded.registrationAuth)).status, 503);
+    const [held] = await allOperations(f.db, stranded.e.id);
+    assert.equal(held?.state, "planned");
+    const next = await mkdtemp(join(tmpdir(), "origin-"));
+    const unrelated = await f.permissionless();
+    await assert.rejects(runOrigin(next, { ...input, hostPolicy: sign(unrelated), preparation: unrelated.body },
+      ports, "plan"), /other_registration_pending/);
+    const resume = (action: string, review?: string) => runOrigin(next,
+      { ...input, hostPolicy: sign(second), preparation: second.body }, ports, action, review);
+    const planned = await resume("plan");
+    assert.equal(planned.pending?.nonce, held.nonce);
+    assert.equal((await resume("arm-service", planned.review)).phase, "armed");
+    assert.equal((await resume("observe", planned.review)).phase, "planned");
+    assert.deepEqual(await allOperations(f.db, stranded.e.id), [held]);
+    f.state.failRpc = true;
+    assert.equal((await resume("disarm", planned.review)).phase, "contained");
+    f.state.failRpc = false;
+    await assert.rejects(resume("arm-service", planned.review));
+    assert.equal(updates, 4);
+    assert.equal(f.state.sendCount, 1);
+  } finally { await f.close(); }
+});
+
+test("operator entrypoint refuses missing review and emits no input", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const result = spawnSync(process.execPath, ["harness/enrollment-origin-cli.ts", "arm-service", "/missing-input"],
+    { encoding: "utf8" });
+  assert.equal(result.status, 2);
+  assert.deepEqual(JSON.parse(result.stdout), { error: "origin_arguments_invalid" });
+  assert(!result.stderr.includes("missing-input"));
+});
