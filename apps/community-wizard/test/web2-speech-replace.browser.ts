@@ -271,7 +271,18 @@ test.describe("ElevenLabs key replacement", () => {
         },
         { times: 1 },
       );
-      await w.save(newKey);
+      const recovered = page
+        .waitForEvent(
+          "requestfinished",
+          (req) => req.method() === "POST" && req.url() === f.origin + "/api/web2/speech-save",
+        )
+        .then(() =>
+          page.waitForEvent(
+            "requestfinished",
+            (req) => req.method() === "GET" && req.url() === f.origin + "/api/web2/state",
+          ),
+        );
+      await Promise.all([recovered, w.save(newKey)]);
       await expectUnconfirmed();
       expect(await w.generation()).toBe(2);
       await page.reload();
