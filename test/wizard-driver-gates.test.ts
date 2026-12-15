@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runWizardDriverFlow, type DriverBrowserSession } from "../harness/wizard-driver-flow.ts";
+import { launchManagedMachine } from "../harness/managed-machine.ts";
+import { managedMachineFixture } from "./fixtures/managed-machine.ts";
 import type { DriverEvent } from "../harness/wizard-driver-protocol.ts";
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -28,7 +30,7 @@ const grant = {
 const scope = { ...host, communityId: selection.communityId, transactionHash: receipt.transactionHash,
   profileHash: h("profile"), grantSha256: hashJson(grant), selectionDigest: h("selection"),
   admissionReference: "private-admission", pinCustody: "community" };
-const commitment = h("managed-install"), sealDigest = h("seal");
+const sealDigest = h("seal");
 const dns = { selection: { hostname: "music.example", name: selection.name }, serverIpv4: "203.0.113.10",
   challenge: { txtName: "_pirate-challenge.music.example", value: "private-txt", expiresAt: Date.now() + 600000 },
   control: "verified", verifiedHostname: "music.example", routing: "answers", routingAddresses: ["203.0.113.10"] };
@@ -107,7 +109,14 @@ const stages = [
 ] as const;
 
 async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
-  fault?: "lost" | "popup" | "directory" | "wallet" | "digest" | "early" | "routing" | "expired" | "activation" | "grant" | "hash" | "review" | "nonce" | "stale" | "arm" | "closed" | "unsafe" | "health" | "observe" | "selection") {
+  fault?: "lost" | "popup" | "directory" | "wallet" | "digest" | "early" | "routing" | "expired" | "activation" | "grant" | "hash" | "review" | "nonce" | "stale" | "arm" | "closed" | "unsafe" | "health" | "observe" | "selection",
+  machine?: { commitment: string; seal: unknown; attach: unknown; health: unknown }) {
+  const commitment = machine?.commitment ?? h("managed-install");
+  const receipts = machine ?? {
+    seal: { action: "seal", commitment, sealDigest },
+    attach: { action: "attach", commitment },
+    health: { action: "health", commitment: fault === "health" ? h("other") : commitment },
+  };
   const dir = mkdtempSync(join(tmpdir(), "driver-gates-"));
   let observed = false, reviewed = false, health = false, remounted = false, mountedRevision = 1;
   let revision = 1, preparations = 0, observations = 0;
@@ -221,8 +230,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
               safeBlockNumber: fault === "unsafe" ? "12" : "13", safeBlockHash: fault === "hash" ? h("wrong") : receipt.blockHash } } });
       }
       if (step === "health") {
-        ready(dir, step, { checkpoint, scope, attach: { action: "attach", commitment },
-          health: { action: "health", commitment: fault === "health" ? h("other") : commitment } });
+        ready(dir, step, { checkpoint, scope, attach: receipts.attach, health: receipts.health });
         health = true;
       }
     },
@@ -242,7 +250,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
       const handback = { schema: "pirate.managed-install-handback/1", installationId: host.installationId,
         serviceStopped: true, agentStopped: true, leaseReleased: true, evidenceDigest: h("stop") };
       const files = { recordDigest: h("record"), credentialDigest: h("role") };
-      ready(dir, "delivery", { checkpoint, handback, scope, seal: { action: "seal", commitment, sealDigest },
+      ready(dir, "delivery", { checkpoint, handback, scope, seal: receipts.seal,
         delivery: { commitment, sealDigest, handbackDigest: hashJson(handback), ...files },
         restart: { ...files, agentStartedFirst: true, serviceRunning: true, agentRunning: true, evidenceDigest: h("restart") } });
       const resume = () => runWizardDriverFlow({ ...options, input: { mode: "resume", pairingCode: "new-code",
@@ -273,6 +281,61 @@ test("only an opened prompt triggers an alert and each approval waits for server
   );
   assert(events.some((e) => e.event === "progress" && e.step === "wait_install"));
   assert.equal(events.at(-1)?.event, "complete");
+});
+
+test("intact machine receipts admit publishing and activation only for the matching handoffs", async t => {
+  const { config, commitment, projectId, cloudTokenId, signer, target } = await managedMachineFixture(t);
+  const now = Date.now(), validUntilMs = now + 960_000;
+  // Simulate custody and child stdout only. Delivery and restart remain separate operator evidence.
+  async function launch(operation: "seal" | "attach" | "health") {
+    const targetDigest = hashJson({ ...target, operation });
+    const approval = { scope: "existing-only", commitment, targetDigest, projectId, cloudTokenId, validUntilMs };
+    return launchManagedMachine({
+      operation, config, commitment, projectId, signer: operation === "seal" ? signer : undefined,
+    }, {
+      now: () => now,
+      async login() {
+        return {
+          check(end) { assert.equal(end, now + 900_000); },
+          async read({ secretName }) {
+            return secretName === "MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase()
+              ? JSON.stringify(approval) : "fixture-" + secretName;
+          },
+        };
+      },
+      async verify() {
+        return Response.json({ success: true, errors: [], result: {
+          status: "active", id: cloudTokenId, expires_on: new Date(validUntilMs).toISOString(),
+        } });
+      },
+      async dispatch(request, env) {
+        assert.equal(request.operation, operation);
+        assert.equal(env.PIRATE_M4_TARGET_DIGEST, targetDigest);
+        return JSON.stringify({ action: operation, commitment, ...(operation === "seal" ? { sealDigest } : {}) });
+      },
+    });
+  }
+  const seal = await launch("seal"), attach = await launch("attach"), health = await launch("health");
+  const machine = { commitment, seal, attach, health };
+  const accepted = await drive("confirmed", undefined, machine);
+  assert.equal(accepted.result.exitCode, 0);
+  const events = JSON.stringify(accepted.events);
+  for (const digest of [commitment, sealDigest, seal.targetDigest, attach.targetDigest, health.targetDigest]) {
+    assert(!events.includes(digest));
+  }
+
+  for (const [change, approvals] of [
+    [{ seal: { operation: "seal", commitment, targetDigest: seal.targetDigest, sealDigest } }, 2],
+    [{ seal: { ...seal, commitment: h("other") } }, 2],
+    [{ seal: { ...seal, sealDigest: h("other") } }, 2],
+    [{ attach: health }, 3],
+    [{ attach: { ...attach, commitment: h("other") } }, 3],
+    [{ health: attach }, 3],
+  ] as const) {
+    const { result, actions } = await drive("confirmed", undefined, { ...machine, ...change });
+    assert.equal(result.reason, "handoff_unverified");
+    assert.equal(actions.filter(action => action === "Approve").length, approvals);
+  }
 });
 
 test("a replaced native message or digest cannot open Approval 3, even with a self-consistent digest", async () => {

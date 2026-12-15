@@ -240,7 +240,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
         return JSON.stringify(result) + "\n";
       },
     });
-    const expected = { operation, commitment, targetDigest };
+    const expected = { action: operation, commitment, targetDigest };
     if (operation === "seal") {
       const sealDigest = hashJson(await readPrivateJSON(join(stateDir, "sealed.json")));
       assert.deepEqual(output, { ...expected, sealDigest });

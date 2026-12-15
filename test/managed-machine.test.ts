@@ -1,20 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { launchManagedMachine, type MachinePorts } from "../harness/managed-machine.ts";
-import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
-import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
-import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
-import {
-  LAUNCH1_ADMISSION_MIGRATION_NAME,
-  LAUNCH1_RECOGNITION_MIGRATION_NAME,
-  LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
-} from "./fixtures/alchemy-d1-migrations.ts";
+import { managedMachineFixture } from "./fixtures/managed-machine.ts";
 
 // Failure modes include a changed package or operation, mutable review input,
 // login fallback, account substitution, short lifetime, credential exposure
@@ -27,29 +17,10 @@ test("machine CLI rejects fresh creation before login or opening a config", asyn
 });
 
 test("a reviewed existing deployment binds one bounded machine handoff to its actual package", async t => {
-  const fixture = await managedServicesFixture({ deferredOriginal: true });
-  t.after(() => fixture.close());
-  const dir = await mkdtemp(join(tmpdir(), "managed-machine-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const { publishing, recognition, trust } = fixture.packageInputs();
-  const prefix = "pirate-machine-test";
-  const pkg = await managedWeb2ServicesPackage({
-    prefix, planId: hashText("machine-test"), publishing, recognition, trust,
-    admissionMigrationName: LAUNCH1_ADMISSION_MIGRATION_NAME,
-    admissionWindowRotationMigrationName: LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
-    recognitionMigrationName: LAUNCH1_RECOGNITION_MIGRATION_NAME,
-  }, await ownedManagedPackageDependencies());
-  const packageDir = await writeManagedWeb2ServicesPackage(join(dir, "pkg"), pkg);
-  const accountId = "a".repeat(32), cloudTokenId = "b".repeat(32);
-  const bindingDigest = hashJson(recognition.body.binding);
-  const profileHash = pkg.profileHash;
-  const config = join(dir, "config.json");
-  const input = { accountId, cloudTokenId, bootstrapTokenId: "d".repeat(32), packageDir, profileHash, custody: { bindingDigest } };
-  await writeFile(config, JSON.stringify(input), { mode: 0o600 });
-  const commitment = hashJson(input);
+  const { config, commitment, projectId, cloudTokenId, signer, target } = await managedMachineFixture(t);
+  const { accountId } = target;
   const operation = "health";
-  const projectId = "12345678-1234-1234-1234-123456789012";
-  const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation});
+  const targetDigest = hashJson({ ...target, operation });
   const sanitized = (code: string) => (error: unknown) =>
     error instanceof CommunityError && error.code === code && error.message === code && error.cause === undefined;
   const args = { operation, projectId, config, commitment };
@@ -129,7 +100,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
     throw Error("fixture-sensitive");
   }}), sanitized("machine_custody_unavailable"));
   const receipt = await launchManagedMachine(args, ports);
-  assert.deepEqual(receipt, { operation, commitment, targetDigest });
+  assert.deepEqual(receipt, { action: operation, commitment, targetDigest });
   assert.equal(launches, 1);
   await assert.rejects(launchManagedMachine(args, {...ports, dispatch: async () => {
     launches++;
@@ -144,9 +115,8 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   clock = now;
   // A lost or malformed seal receipt must never leak child data or trigger a retry.
   const sealDigest = hashText("sealed fixture packet");
-  const sealTarget = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation: "seal"});
-  const sealArgs = { ...args, operation: "seal", signer: join(dir, "fixture-signer") };
-  await writeFile(sealArgs.signer, "fixture", { mode: 0o600 });
+  const sealTarget = hashJson({ ...target, operation: "seal" });
+  const sealArgs = { ...args, operation: "seal", signer };
   const unknown = sanitized("machine_outcome_unknown");
   await assert.rejects(launchManagedMachine(args, { ...ports, dispatch: async () =>
     JSON.stringify({ action: "health", commitment, sealDigest }) }), unknown);
@@ -164,7 +134,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   });
   const child = { action: "seal", commitment, sealDigest };
   assert.deepEqual(await seal(JSON.stringify(child) + "\n"),
-    { operation: "seal", commitment, targetDigest: sealTarget, sealDigest });
+    { action: "seal", commitment, targetDigest: sealTarget, sealDigest });
   const invalid = [
     "fixture-sensitive", JSON.stringify({ action: "seal", commitment }),
     JSON.stringify({ ...child, sealDigest: "0x" + "0".repeat(64) }),

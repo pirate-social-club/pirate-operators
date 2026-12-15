@@ -157,7 +157,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     const sealing = operation === "seal";
     exact(receipt, sealing ? ["action", "commitment", "sealDigest"] : ["action", "commitment"]);
     insist(receipt.action === operation && receipt.commitment === commitment, unknown);
-    return { operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };
+    return { action: operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };
   });
 }
 
