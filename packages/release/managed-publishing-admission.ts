@@ -3,11 +3,21 @@
 import { timingSafeEqual } from "node:crypto";
 import { keccak256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { canonical, bytes32, exact, hashJson, hashText, insist, integer, object, text } from "../community/common.ts";
+import { canonical, bytes32, CommunityError, exact, hashJson, hashText, insist, integer, object, text, token } from "../community/common.ts";
 import { address, httpsOrigin } from "../community/manifest-core.ts";
 import { catalogOwner } from "../community/owner-policy.ts";
-import { validateOwnerGrant, claimOwnerWindow, ownerBudgetKey, ownerBudgetCeiling, ownerLimitsDigest, requireOwnerGrantTime, type OwnerBudgetGrant, type OwnerBudgetAsset } from "./owner-grant.ts";
-import { installationReference } from "../../deploy/linux/backend-state.ts";
+import {
+  validateOwnerGrant,
+  claimOwnerWindow,
+  ownerBudgetKey,
+  ownerBudgetCeiling,
+  ownerLimitsDigest,
+  requireOwnerGrantTime,
+  verifyOwnerEarlySupersessionPermit,
+  type OwnerBudgetGrant,
+  type OwnerBudgetAsset,
+} from "./owner-grant.ts";
+import { installationReference, type OperationLease } from "../../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import type { ConfiguredGrantSelection, GrantAttachmentObservation, OwnerGrantScope } from "../../deploy/linux/web2-operator-inputs.ts";
 import { configuredGrantSelection } from "../../deploy/linux/web2-publishing-attachment.ts";
@@ -232,11 +242,608 @@ export class ManagedPublishingJournal {
       state: row.state === "attached" ? "attached" : row.state === "prepared" ? "absent" : "unknown" };
   }
 }
+export interface EarlySupersessionHostEvidence {
+  readonly schema: "pirate.early-supersession-host-evidence/1";
+  readonly communityId: Hex;
+  readonly communityOrigin: string;
+  readonly ownerScope: string;
+  readonly priorPeriod: string;
+  readonly drainedOwnerSongJobIds: readonly string[];
+}
+
+export interface EarlySupersessionHostFence {
+  /** Trusted host D1 database for the community being early-superseded. */
+  readonly db: D1Database;
+  /** Exclusive stopped/sole-writer host lease held across drain and Worker transfer. */
+  readonly lease: Pick<OperationLease, "installationId" | "assertHeld">;
+  /** Trusted stopped pin-journal.sqlite D1 handle when community pin custody
+   * is present, or explicit null when verified absent. Omission refuses. */
+  readonly pinJournalDb: D1Database | null;
+}
+
+export interface ProvisionManagedPublishingOptions {
+  /** Required ONLY for early supersession of an overlapping active prior grant. */
+  readonly earlySupersessionHost?: EarlySupersessionHostFence;
+}
+
+/** Verifies that a community's host D1 database matches the expected community
+ * identity and has no pending, active, held, uncertain, or recovery publishing
+ * jobs, external operations, catalog obligations, or prior-window fee holds.
+ * Fails closed on any missing or incompatible host schema table. */
+export async function verifyEarlySupersessionHostDb(
+  hostDb: D1Database,
+  expected: {
+    readonly communityId: Hex;
+    readonly communityOrigin: string;
+    readonly priorGrant: OwnerBudgetGrant;
+    readonly successorGrant?: OwnerBudgetGrant;
+    readonly allowSuccessorWindow?: boolean;
+    readonly nowMs?: number;
+  },
+): Promise<EarlySupersessionHostEvidence> {
+  const session = hostDb.withSession("first-primary");
+  const nowMs = expected.nowMs ?? Date.now();
+  const priorKey = ownerBudgetKey(expected.priorGrant, "songs");
+  const successorKey = expected.successorGrant
+    ? ownerBudgetKey(expected.successorGrant, "songs")
+    : undefined;
+  let identity: { community_id: string; community_origin: string } | null;
+  let hostWindow: { valid_from: number; expires_at: number; limits_sha256: string } | null;
+  let hostSuccessorBudgets: { results: { asset: string; ceiling: string }[] } | null = null;
+  let jobs: { results: { job_id: string; phase: string; lease_token: string | null; lease_until: number }[] };
+  let activeOps: { n: number } | null;
+  let activeObligations: { n: number } | null;
+  let pendingHostHolds: { n: number } | null;
+  try {
+    identity = await session
+      .prepare("SELECT community_id, community_origin FROM application_identity WHERE id=1")
+      .first<{ community_id: string; community_origin: string }>();
+    hostWindow = await session
+      .prepare("SELECT valid_from, expires_at, limits_sha256 FROM owner_budget_windows WHERE scope=?")
+      .bind(priorKey.scope)
+      .first<{ valid_from: number; expires_at: number; limits_sha256: string }>();
+    if (successorKey) {
+      hostSuccessorBudgets = await session
+        .prepare("SELECT asset, ceiling FROM spending_budgets WHERE scope=? AND period=?")
+        .bind(successorKey.scope, successorKey.period)
+        .all<{ asset: string; ceiling: string }>();
+    }
+    jobs = await session
+      .prepare("SELECT job_id, phase, lease_token, lease_until FROM publication_jobs")
+      .all<{ job_id: string; phase: string; lease_token: string | null; lease_until: number }>();
+    activeOps = await session
+      .prepare("SELECT COUNT(*) AS n FROM external_operations WHERE status NOT IN ('confirmed', 'failed')")
+      .first<{ n: number }>();
+    activeObligations = await session
+      .prepare(
+        `SELECT COUNT(*) AS n FROM publication_catalog_obligations o
+         LEFT JOIN publication_jobs j ON j.job_id = o.job_id
+         WHERE o.state != 'complete' AND COALESCE(j.phase, '') != 'failed'`,
+      )
+      .first<{ n: number }>();
+    pendingHostHolds = await session
+      .prepare(
+        "SELECT COUNT(*) AS n FROM spending_reservations WHERE scope=? AND period=? AND status='reserved'",
+      )
+      .bind(priorKey.scope, priorKey.period)
+      .first<{ n: number }>();
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "";
+    if (/no such (?:table|column)/i.test(msg)) {
+      throw new CommunityError("managed_early_supersession_host_schema_incompatible", 409);
+    }
+    throw error;
+  }
+  insist(
+    identity &&
+      identity.community_id === expected.communityId &&
+      identity.community_origin === expected.communityOrigin,
+    "managed_early_supersession_host_mismatch",
+    409,
+  );
+  const matchesWindow = (grant: OwnerBudgetGrant) =>
+    hostWindow !== null &&
+    hostWindow.valid_from === grant.validFrom &&
+    hostWindow.expires_at === grant.expiresAt &&
+    hostWindow.limits_sha256 === ownerLimitsDigest(grant);
+  insist(
+    hostWindow === null ||
+      matchesWindow(expected.priorGrant) ||
+      (expected.allowSuccessorWindow === true &&
+        expected.successorGrant !== undefined &&
+        matchesWindow(expected.successorGrant)),
+    "managed_early_supersession_host_window_mismatch",
+    409,
+  );
+  if (expected.successorGrant && hostSuccessorBudgets) {
+    const validAssets: readonly OwnerBudgetAsset[] = [
+      "songs",
+      "pin_adds",
+      "pin_bytes",
+      "recognition_requests",
+      "post_fee_wei",
+    ];
+    for (const row of hostSuccessorBudgets.results) {
+      insist(
+        validAssets.includes(row.asset as OwnerBudgetAsset) &&
+          row.ceiling === ownerBudgetCeiling(expected.successorGrant, row.asset as OwnerBudgetAsset),
+        "budget_profile_changed",
+        409,
+      );
+    }
+  }
+  const drainedIds: string[] = [];
+  for (const job of jobs.results) {
+    insist(
+      (job.phase === "published" || job.phase === "failed") &&
+        job.lease_token === null &&
+        Number(job.lease_until) <= nowMs,
+      "managed_early_supersession_host_jobs_active",
+      409,
+    );
+    insist(/^[A-Za-z0-9:_./-]{1,128}(?![\s\S])/.test(job.job_id), "managed_early_supersession_host_mismatch", 409);
+    drainedIds.push(job.job_id);
+  }
+  insist(activeOps !== null && Number(activeOps.n) === 0, "managed_early_supersession_host_jobs_active", 409);
+  insist(activeObligations !== null && Number(activeObligations.n) === 0, "managed_early_supersession_host_jobs_active", 409);
+  insist(pendingHostHolds !== null && Number(pendingHostHolds.n) === 0, "managed_early_supersession_host_holds_pending", 409);
+  return Object.freeze({
+    schema: "pirate.early-supersession-host-evidence/1" as const,
+    communityId: expected.communityId,
+    communityOrigin: expected.communityOrigin,
+    ownerScope: priorKey.scope,
+    priorPeriod: priorKey.period,
+    drainedOwnerSongJobIds: Object.freeze([...new Set(drainedIds)].sort()),
+  });
+}
+
+function requireHostFence(
+  options: ProvisionManagedPublishingOptions | undefined,
+  expectedInstallationId: string,
+): EarlySupersessionHostFence {
+  const host = options?.earlySupersessionHost;
+  insist(
+    host && host.db && typeof host.lease?.assertHeld === "function",
+    "managed_early_supersession_host_evidence_required",
+    409,
+  );
+  insist(
+    Object.hasOwn(host, "pinJournalDb") &&
+      (host.pinJournalDb === null ||
+        (typeof host.pinJournalDb === "object" &&
+          typeof host.pinJournalDb.withSession === "function")),
+    "managed_early_supersession_pin_journal_required",
+    409,
+  );
+  insist(
+    host.lease.installationId === expectedInstallationId,
+    "managed_early_supersession_host_mismatch",
+    409,
+  );
+  return host;
+}
+
+async function verifyAndOptionallyAdvancePinJournal(input: {
+  pinDb: D1Database;
+  installationId: string;
+  priorGrant: OwnerBudgetGrant;
+  successorGrant: OwnerBudgetGrant;
+  drainedOwnerSongJobIds: readonly string[];
+  allowSuccessorWindow: boolean;
+  advance: boolean;
+  assets: readonly OwnerBudgetAsset[];
+}): Promise<void> {
+  const { pinDb, installationId, priorGrant, successorGrant, drainedOwnerSongJobIds, allowSuccessorWindow, advance, assets } = input;
+  const session = pinDb.withSession("first-primary");
+  const priorKey = ownerBudgetKey(priorGrant, "songs"),
+    priorLimits = ownerLimitsDigest(priorGrant),
+    key = ownerBudgetKey(successorGrant, "songs"),
+    limits = ownerLimitsDigest(successorGrant);
+  const drainedJson = JSON.stringify(
+    drainedOwnerSongJobIds.map((jobId) => `owner-song:${jobId}`),
+  );
+  let pinInst: { installation_id: string } | null;
+  let pinWindow: { valid_from: number; expires_at: number; limits_sha256: string } | null;
+  let pinSuccessorBudgets: { results: { asset: string; ceiling: string }[] };
+  let pinPendingHolds: { n: number } | null;
+  let pinPendingOps: { n: number } | null;
+  try {
+    pinInst = await session
+      .prepare("SELECT installation_id FROM pin_installation WHERE id=1")
+      .first<{ installation_id: string }>();
+    pinWindow = await session
+      .prepare("SELECT valid_from, expires_at, limits_sha256 FROM owner_budget_windows WHERE scope=?")
+      .bind(priorKey.scope)
+      .first<{ valid_from: number; expires_at: number; limits_sha256: string }>();
+    pinSuccessorBudgets = await session
+      .prepare("SELECT asset, ceiling FROM spending_budgets WHERE scope=? AND period=?")
+      .bind(key.scope, key.period)
+      .all<{ asset: string; ceiling: string }>();
+    pinPendingHolds = await session
+      .prepare(
+        `SELECT COUNT(*) AS n FROM spending_reservations
+         WHERE scope=? AND period=? AND status='reserved'
+           AND NOT (asset='songs' AND reservation_id IN (SELECT value FROM json_each(?)))`,
+      )
+      .bind(priorKey.scope, priorKey.period, drainedJson)
+      .first<{ n: number }>();
+    pinPendingOps = await session
+      .prepare(
+        `SELECT COUNT(*) AS n FROM funded_pins
+         WHERE state IN ('prepared','running','uncertain')
+           AND grant_hash IN (SELECT release_key FROM owner_releases WHERE owner_scope=?)`,
+      )
+      .bind(priorKey.scope)
+      .first<{ n: number }>();
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "";
+    if (/no such (?:table|column)/i.test(msg)) {
+      throw new CommunityError("managed_early_supersession_host_schema_incompatible", 409);
+    }
+    throw error;
+  }
+  insist(pinInst?.installation_id === installationId, "managed_early_supersession_host_mismatch", 409);
+  const matches = (grant: OwnerBudgetGrant) =>
+    pinWindow !== null &&
+    pinWindow.valid_from === grant.validFrom &&
+    pinWindow.expires_at === grant.expiresAt &&
+    pinWindow.limits_sha256 === ownerLimitsDigest(grant);
+  insist(
+    pinWindow === null || matches(priorGrant) || (allowSuccessorWindow && matches(successorGrant)),
+    "managed_early_supersession_host_window_mismatch",
+    409,
+  );
+  for (const row of pinSuccessorBudgets.results) {
+    insist(
+      assets.includes(row.asset as OwnerBudgetAsset) &&
+        row.ceiling === ownerBudgetCeiling(successorGrant, row.asset as OwnerBudgetAsset),
+      "budget_profile_changed",
+      409,
+    );
+  }
+  insist(
+    pinPendingHolds !== null && Number(pinPendingHolds.n) === 0 &&
+      pinPendingOps !== null && Number(pinPendingOps.n) === 0,
+    "managed_early_supersession_pending_holds",
+    409,
+  );
+  if (!advance) return;
+  const ceilingChecks = assets.map(() => "(asset=? AND ceiling=?)").join(" OR ");
+  const ceilingBinds = assets.flatMap((asset) => [asset, ownerBudgetCeiling(successorGrant, asset)]);
+  const guardId = `early-pin-supersession:${token()}`;
+  const statements = [
+    pinDb
+      .prepare(
+        `INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN
+          EXISTS(SELECT 1 FROM pin_installation WHERE id=1 AND installation_id=?)
+          AND NOT EXISTS(
+            SELECT 1 FROM owner_budget_windows
+            WHERE scope=?
+              AND NOT ((valid_from=? AND expires_at=? AND limits_sha256=?)
+                    OR (valid_from=? AND expires_at=? AND limits_sha256=?))
+          )
+          AND NOT EXISTS(SELECT 1 FROM spending_budgets WHERE scope=? AND period=? AND NOT (${ceilingChecks}))
+          AND NOT EXISTS(
+            SELECT 1 FROM spending_reservations
+            WHERE scope=? AND period=? AND status='reserved'
+              AND NOT (asset='songs' AND reservation_id IN (SELECT value FROM json_each(?)))
+          )
+          AND NOT EXISTS(
+            SELECT 1 FROM funded_pins
+            WHERE state IN ('prepared','running','uncertain')
+              AND grant_hash IN (SELECT release_key FROM owner_releases WHERE owner_scope=?)
+          )
+        THEN 1 ELSE 0 END)`,
+      )
+      .bind(
+        guardId,
+        installationId,
+        priorKey.scope,
+        priorGrant.validFrom,
+        priorGrant.expiresAt,
+        priorLimits,
+        successorGrant.validFrom,
+        successorGrant.expiresAt,
+        limits,
+        key.scope,
+        key.period,
+        ...ceilingBinds,
+        priorKey.scope,
+        priorKey.period,
+        drainedJson,
+        priorKey.scope,
+      ),
+    pinDb
+      .prepare(
+        `INSERT INTO owner_budget_windows(scope,valid_from,expires_at,limits_sha256) VALUES(?,?,?,?)
+         ON CONFLICT(scope) DO UPDATE SET valid_from=excluded.valid_from,expires_at=excluded.expires_at,limits_sha256=excluded.limits_sha256
+         WHERE owner_budget_windows.valid_from=? AND owner_budget_windows.expires_at=? AND owner_budget_windows.limits_sha256=?`,
+      )
+      .bind(
+        key.scope,
+        successorGrant.validFrom,
+        successorGrant.expiresAt,
+        limits,
+        priorGrant.validFrom,
+        priorGrant.expiresAt,
+        priorLimits,
+      ),
+    ...assets.map((asset) =>
+      pinDb
+        .prepare("INSERT INTO spending_budgets(scope,period,asset,ceiling) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")
+        .bind(key.scope, key.period, asset, ownerBudgetCeiling(successorGrant, asset)),
+    ),
+    pinDb.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(guardId),
+  ];
+  try {
+    await pinDb.batch(statements);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "";
+    if (/CHECK constraint failed: valid ?= ?1/.test(msg)) {
+      throw new CommunityError("managed_early_supersession_pending_holds", 409);
+    }
+    throw error;
+  }
+}
+
+async function earlySupersedeRegistration(input: {
+  db: D1Database;
+  c: ManagedPublishingConfiguration;
+  r: ManagedPublishingRegistration;
+  recordJson: string;
+  immediate: { row: { admission_reference: string; record_json: string; state: string }; prior: ManagedPublishingRegistration } | undefined;
+  priorActive: string | undefined;
+  priorCount: number;
+  now: number;
+  options: ProvisionManagedPublishingOptions | undefined;
+  assets: readonly OwnerBudgetAsset[];
+}): Promise<number> {
+  const { db, c, r, recordJson, immediate, priorActive, priorCount, now, options, assets } = input;
+  insist(immediate && immediate.prior.grant.expiresAt > r.grant.validFrom, "owner_early_supersession_permit_mismatch", 409);
+  insist(
+    immediate.row.admission_reference === immediate.prior.admissionReference &&
+      canonical(immediate.prior.custody) === canonical(r.custody) &&
+      priorActive !== undefined &&
+      priorActive === immediate.row.admission_reference,
+    "managed_original_conflict",
+    409,
+  );
+  await verifyOwnerEarlySupersessionPermit(immediate.prior.grant, r.grant, {
+    previousAdmissionReference: immediate.prior.admissionReference,
+    successorAdmissionReference: r.admissionReference,
+    now,
+  });
+  insist(
+    c.disabledAdmissionReferences.includes(immediate.prior.admissionReference),
+    "managed_early_supersession_prior_not_disabled",
+    409,
+  );
+  const priorSelection = selectionFor(immediate.prior);
+  const priorAdmission = await db
+    .withSession("first-primary")
+    .prepare("SELECT * FROM managed_publishing_admissions WHERE admission_reference=?")
+    .bind(priorActive)
+    .first<AdmissionRow>();
+  insist(
+    priorAdmission &&
+      priorAdmission.original_id === r.scope.enrollmentId &&
+      priorAdmission.selection_digest === priorSelection.selectionDigest &&
+      priorAdmission.selection_json === canonical(priorSelection) &&
+      priorAdmission.registration_json === canonical(immediate.prior) &&
+      priorAdmission.state === "attached" &&
+      priorAdmission.attached_at !== null &&
+      Number.isSafeInteger(priorAdmission.attached_at) &&
+      priorAdmission.attached_at >= immediate.prior.grant.validFrom &&
+      priorAdmission.attached_at < immediate.prior.grant.expiresAt,
+    "managed_original_conflict",
+    409,
+  );
+  const host = requireHostFence(options, r.scope.hostInstallationId);
+  await host.lease.assertHeld();
+  const hostEvidence = await verifyEarlySupersessionHostDb(host.db, {
+    communityId: r.scope.communityId,
+    communityOrigin: r.scope.origin,
+    priorGrant: immediate.prior.grant,
+    successorGrant: r.grant,
+    nowMs: now * 1000,
+  });
+  if (host.pinJournalDb !== null) {
+    await verifyAndOptionallyAdvancePinJournal({
+      pinDb: host.pinJournalDb,
+      installationId: r.scope.hostInstallationId,
+      priorGrant: immediate.prior.grant,
+      successorGrant: r.grant,
+      drainedOwnerSongJobIds: hostEvidence.drainedOwnerSongJobIds,
+      allowSuccessorWindow: false,
+      advance: false,
+      assets,
+    });
+  }
+  const key = ownerBudgetKey(r.grant, "songs"),
+    limits = ownerLimitsDigest(r.grant),
+    priorKey = ownerBudgetKey(immediate.prior.grant, "songs"),
+    priorLimits = ownerLimitsDigest(immediate.prior.grant);
+  const drainedJson = JSON.stringify(
+    hostEvidence.drainedOwnerSongJobIds.map((jobId) => `owner-song:${jobId}`),
+  );
+  const ceilingChecks = assets.map(() => "(asset=? AND ceiling=?)").join(" OR ");
+  const ceilingBinds = assets.flatMap((asset) => [asset, ownerBudgetCeiling(r.grant, asset)]);
+  const pendingHoldsClause = `NOT EXISTS(SELECT 1 FROM spending_reservations
+    WHERE scope=? AND period=? AND status='reserved'
+      AND NOT (asset='songs' AND reservation_id IN (SELECT value FROM json_each(?))))`;
+  const pendingPinsClause = `NOT EXISTS(SELECT 1 FROM funded_pins
+    WHERE state IN ('prepared','running','uncertain')
+      AND grant_hash IN (SELECT release_key FROM owner_releases WHERE owner_scope=?))`;
+  const budgetGuardClause = `NOT EXISTS(SELECT 1 FROM spending_budgets
+    WHERE scope=? AND period=? AND NOT (${ceilingChecks}))`;
+  const guardId = `early-supersession:${token()}`;
+  const statements = [
+    db
+      .prepare(
+        `INSERT INTO transaction_guards(guard_id,valid) VALUES(?,CASE WHEN
+          unixepoch()>=? AND unixepoch()<?
+          AND EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE admission_reference=? AND original_id=? AND state='active' AND record_json=?)
+          AND EXISTS(SELECT 1 FROM managed_publishing_admissions WHERE admission_reference=? AND original_id=? AND selection_digest=? AND selection_json=? AND registration_json=? AND state='attached' AND attached_at=?)
+          AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE admission_reference=?)
+          AND NOT EXISTS(SELECT 1 FROM managed_publishing_registrations WHERE original_id=? AND state IN ('provisioning','revoked'))
+          AND (SELECT COUNT(*) FROM managed_publishing_registrations WHERE original_id=?) = ?
+          AND EXISTS(SELECT 1 FROM owner_budget_windows WHERE scope=? AND valid_from=? AND expires_at=? AND limits_sha256=?)
+          AND ${budgetGuardClause}
+          AND ${pendingHoldsClause}
+          AND ${pendingPinsClause}
+        THEN 1 ELSE 0 END)`,
+      )
+      .bind(
+        guardId,
+        r.grant.validFrom,
+        r.grant.expiresAt,
+        priorActive,
+        r.scope.enrollmentId,
+        immediate.row.record_json,
+        priorActive,
+        r.scope.enrollmentId,
+        priorSelection.selectionDigest,
+        canonical(priorSelection),
+        canonical(immediate.prior),
+        priorAdmission.attached_at,
+        r.admissionReference,
+        r.scope.enrollmentId,
+        r.scope.enrollmentId,
+        priorCount,
+        priorKey.scope,
+        immediate.prior.grant.validFrom,
+        immediate.prior.grant.expiresAt,
+        priorLimits,
+        key.scope,
+        key.period,
+        ...ceilingBinds,
+        priorKey.scope,
+        priorKey.period,
+        drainedJson,
+        priorKey.scope,
+      ),
+    db
+      .prepare(
+        "UPDATE managed_publishing_registrations SET state='superseded' WHERE admission_reference=? AND original_id=? AND state='active'",
+      )
+      .bind(priorActive, r.scope.enrollmentId),
+    db
+      .prepare(
+        "INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,'provisioning')",
+      )
+      .bind(r.admissionReference, r.scope.enrollmentId, recordJson),
+    db
+      .prepare(
+        `UPDATE owner_budget_windows
+         SET valid_from=?, expires_at=?, limits_sha256=?
+         WHERE scope=? AND valid_from=? AND expires_at=? AND limits_sha256=?`,
+      )
+      .bind(
+        r.grant.validFrom,
+        r.grant.expiresAt,
+        limits,
+        priorKey.scope,
+        immediate.prior.grant.validFrom,
+        immediate.prior.grant.expiresAt,
+        priorLimits,
+      ),
+    ...assets.map((asset) =>
+      db
+        .prepare(
+          "INSERT INTO spending_budgets(scope,period,asset,ceiling) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+        )
+        .bind(key.scope, key.period, asset, ownerBudgetCeiling(r.grant, asset)),
+    ),
+    db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(guardId),
+  ];
+  await host.lease.assertHeld();
+  try {
+    const results = await db.batch(statements);
+    await host.lease.assertHeld();
+    return results[2]!.meta.changes;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/CHECK constraint failed: valid ?= ?1/.test(message)) {
+      const holds = await db
+        .withSession("first-primary")
+        .prepare(`SELECT CASE WHEN ${pendingHoldsClause} AND ${pendingPinsClause} THEN 1 ELSE 0 END AS ok`)
+        .bind(priorKey.scope, priorKey.period, drainedJson, priorKey.scope)
+        .first<{ ok: number }>();
+      if (holds?.ok !== 1) throw new CommunityError("managed_early_supersession_pending_holds", 409);
+      const budgets = await db
+        .withSession("first-primary")
+        .prepare(`SELECT CASE WHEN ${budgetGuardClause} THEN 1 ELSE 0 END AS ok`)
+        .bind(key.scope, key.period, ...ceilingBinds)
+        .first<{ ok: number }>();
+      if (budgets?.ok !== 1) throw new CommunityError("budget_profile_changed", 409);
+      throw new CommunityError("managed_original_conflict", 409);
+    }
+    throw error;
+  }
+}
+
+async function authenticatedPriorEntries(
+  db: D1Database,
+  r: ManagedPublishingRegistration,
+  trust: TrustAnchor,
+  allowSelf = false,
+) {
+  const priorRows = await db
+    .withSession("first-primary")
+    .prepare("SELECT admission_reference,record_json,state FROM managed_publishing_registrations WHERE original_id=?")
+    .bind(r.scope.enrollmentId)
+    .all<{ admission_reference: string; record_json: string; state: string }>();
+  const entries = priorRows.results
+    .filter((row) => !allowSelf || row.admission_reference !== r.admissionReference)
+    .map((row) => {
+      const prior = authenticatedManagedRegistration(
+        JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>,
+        trust,
+      );
+      insist(
+        prior.admissionReference !== r.admissionReference &&
+          prior.serviceOrigin === r.serviceOrigin &&
+          canonical(prior.scope) === canonical(r.scope) &&
+          prior.configurationSha256 === r.configurationSha256 &&
+          canonical(prior.registrationOriginal) === canonical(r.registrationOriginal),
+        "managed_original_conflict",
+        409,
+      );
+      insist(row.state !== "provisioning" && row.state !== "revoked", "managed_original_conflict", 409);
+      return { row, prior };
+    })
+    .sort((a, b) => a.prior.grant.validFrom - b.prior.grant.validFrom);
+  let priorActiveEntry: (typeof entries)[number] | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (i > 0) {
+      const prev = entries[i - 1]!;
+      if (prev.prior.grant.expiresAt > entry.prior.grant.validFrom) {
+        insist(entry.prior.grant.earlySupersession, "owner_budget_window_overlap", 409);
+        await verifyOwnerEarlySupersessionPermit(prev.prior.grant, entry.prior.grant, {
+          previousAdmissionReference: prev.prior.admissionReference,
+          successorAdmissionReference: entry.prior.admissionReference,
+        });
+      }
+    }
+    if (entry.row.state === "active") {
+      insist(priorActiveEntry === undefined, "managed_original_conflict", 409);
+      priorActiveEntry = entry;
+    }
+  }
+  return { entries, priorActiveEntry, priorCount: priorRows.results.length };
+}
+
 /** Manual, callable provisioning producer. Only the Pirate provisioning process
  * supplies the signed originals/trust; this is never invoked by request traffic.
  * It claims existing owner windows and cannot reset counters or reactivate rows. */
-export async function provisionManagedPublishingInputs(db: D1Database, input: ManagedPublishingConfiguration, trust: TrustAnchor,
-  now = Math.floor(Date.now() / 1000)) {
+export async function provisionManagedPublishingInputs(
+  db: D1Database,
+  input: ManagedPublishingConfiguration,
+  trust: TrustAnchor,
+  now = Math.floor(Date.now() / 1000),
+  options?: ProvisionManagedPublishingOptions,
+) {
   const c = managedPublishingConfiguration(input, trust);
   await db.prepare(`INSERT INTO managed_publishing_installation(origin,epoch,restore_anchor_sha256) VALUES(?,?,?) ON CONFLICT DO NOTHING`)
     .bind(c.origin, c.journal.epoch, c.journal.restoreAnchorSha256).run();
@@ -260,27 +867,35 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
       "SELECT record_json,state FROM managed_publishing_registrations WHERE admission_reference=?",
     ).bind(r.admissionReference).first<{ record_json: string; state: string }>();
     let insertedChanges = 0;
-    if (!existingRef) {
+    if (!existingRef && r.grant.earlySupersession) {
       insist(!c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
-      const priorRows = await db.withSession("first-primary").prepare(
-        "SELECT admission_reference,record_json,state FROM managed_publishing_registrations WHERE original_id=?",
-      ).bind(r.scope.enrollmentId).all<{ admission_reference: string; record_json: string; state: string }>();
-      let priorActive: string | undefined;
-      for (const row of priorRows.results) {
-        const prior = authenticatedManagedRegistration(JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>, trust);
-        insist(prior.admissionReference !== r.admissionReference && prior.serviceOrigin === r.serviceOrigin &&
-          canonical(prior.scope) === canonical(r.scope) && prior.configurationSha256 === r.configurationSha256 &&
-          canonical(prior.registrationOriginal) === canonical(r.registrationOriginal),
-          "managed_original_conflict", 409);
-        insist(prior.grant.expiresAt <= r.grant.validFrom, "owner_budget_window_overlap", 409);
-        insist(row.state !== "provisioning" && row.state !== "revoked", "managed_original_conflict", 409);
-        if (row.state === "active") {
-          insist(priorActive === undefined && (prior.grant.expiresAt <= now || c.disabledAdmissionReferences.includes(prior.admissionReference)),
-            "managed_original_conflict", 409);
-          priorActive = row.admission_reference;
-        }
+      const { entries, priorActiveEntry, priorCount } = await authenticatedPriorEntries(db, r, trust);
+      insertedChanges = await earlySupersedeRegistration({
+        db,
+        c,
+        r,
+        recordJson: canonical(record),
+        immediate: entries.at(-1),
+        priorActive: priorActiveEntry?.row.admission_reference,
+        priorCount,
+        now,
+        options,
+        assets,
+      });
+    } else if (!existingRef) {
+      insist(!c.disabledAdmissionReferences.includes(r.admissionReference), "managed_admission_revoked", 403);
+      const { entries, priorActiveEntry, priorCount } = await authenticatedPriorEntries(db, r, trust);
+      const immediatePrior = entries.at(-1);
+      insist(!immediatePrior || immediatePrior.prior.grant.expiresAt <= r.grant.validFrom, "owner_budget_window_overlap", 409);
+      if (priorActiveEntry) {
+        insist(
+          priorActiveEntry.prior.grant.expiresAt <= now ||
+            c.disabledAdmissionReferences.includes(priorActiveEntry.prior.admissionReference),
+          "managed_original_conflict",
+          409,
+        );
       }
-      const priorCount = priorRows.results.length;
+      const priorActive = priorActiveEntry?.row.admission_reference;
       const recordJson = canonical(record);
       const statements = [
         ...(priorActive ? [
@@ -455,6 +1070,59 @@ export async function provisionManagedPublishingInputs(db: D1Database, input: Ma
     // Same window claims always retain every original ceiling and counter.
     await claimOwnerWindow(db, r.grant, now);
     requireOwnerGrantTime(r.grant, Math.max(now, Math.floor(Date.now() / 1000)));
+    if (state.state === "provisioning" && r.grant.earlySupersession) {
+      // Common host + pin-journal claim for both initial early supersession and
+      // interrupted provisioning retry, strictly after all durable Worker
+      // postconditions (record_json, enabled successor, exact Worker window +
+      // budgets) pass.
+      insist(!existingRef || existingRef.record_json === canonical(record), "managed_original_conflict", 409);
+      const host = requireHostFence(options, r.scope.hostInstallationId);
+      await host.lease.assertHeld();
+      const { entries } = await authenticatedPriorEntries(db, r, trust, true);
+      const immediate = entries.at(-1);
+      insist(
+        immediate &&
+          immediate.row.state === "superseded" &&
+          immediate.row.admission_reference === immediate.prior.admissionReference &&
+          canonical(immediate.prior.custody) === canonical(r.custody),
+        "managed_original_conflict",
+        409,
+      );
+      insist(
+        c.disabledAdmissionReferences.includes(immediate.prior.admissionReference),
+        "managed_early_supersession_prior_not_disabled",
+        409,
+      );
+      await verifyOwnerEarlySupersessionPermit(immediate.prior.grant, r.grant, {
+        previousAdmissionReference: immediate.prior.admissionReference,
+        successorAdmissionReference: r.admissionReference,
+        now,
+      });
+      const hostEvidence = await verifyEarlySupersessionHostDb(host.db, {
+        communityId: r.scope.communityId,
+        communityOrigin: r.scope.origin,
+        priorGrant: immediate.prior.grant,
+        successorGrant: r.grant,
+        allowSuccessorWindow: true,
+        nowMs: now * 1000,
+      });
+      if (host.pinJournalDb !== null) {
+        await verifyAndOptionallyAdvancePinJournal({
+          pinDb: host.pinJournalDb,
+          installationId: r.scope.hostInstallationId,
+          priorGrant: immediate.prior.grant,
+          successorGrant: r.grant,
+          drainedOwnerSongJobIds: hostEvidence.drainedOwnerSongJobIds,
+          allowSuccessorWindow: true,
+          advance: true,
+          assets,
+        });
+        await claimOwnerWindow(host.pinJournalDb, r.grant, now);
+      }
+      await host.lease.assertHeld();
+      await claimOwnerWindow(host.db, r.grant, now);
+      await host.lease.assertHeld();
+    }
     await db.prepare(
       `UPDATE managed_publishing_registrations SET state='active'
        WHERE admission_reference=? AND original_id=? AND state='provisioning'

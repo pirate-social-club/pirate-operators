@@ -1,4 +1,4 @@
-import { requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
+import { requireOwnerGrantTime, type ActiveGrantWindow } from "../packages/release/owner-grant.ts";
 import { hexToBytes, keccak256, zeroAddress, type Address, type Hex } from "viem";
 import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
@@ -179,7 +179,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     env.MANAGED_PUBLISHING_CONFIGURATION_JSON.length <= 1024 * 1024, "recognition_installation_inputs_unavailable", 503);
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
     admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
-    grants = new Map<string, { validFrom: number; expiresAt: number }>();
+    grants = new Map<string, ActiveGrantWindow>();
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -202,7 +202,18 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
     };
-    grants.set(r.scope.communityId, { validFrom: r.grant.validFrom, expiresAt: r.grant.expiresAt });
+    grants.set(r.scope.communityId, {
+      validFrom: r.grant.validFrom,
+      expiresAt: r.grant.expiresAt,
+      ...(r.grant.earlySupersession
+        ? {
+            earlySupersedes: {
+              validFrom: r.grant.earlySupersession.priorValidFrom,
+              expiresAt: r.grant.earlySupersession.priorExpiresAt,
+            },
+          }
+        : {}),
+    });
     const client = megaethReadClient(undefined, d.rpcUrl);
     communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),

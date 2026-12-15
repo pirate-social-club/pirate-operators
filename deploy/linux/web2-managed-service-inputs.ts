@@ -3,7 +3,11 @@
 import { canonical, CommunityError, exact, hashJson, hashText, insist, object, text } from "../../packages/community/common.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { authenticatedManagedRegistration, managedDigest, selectionFor, type ManagedPublishingRegistration } from "../../packages/release/managed-publishing-admission.ts";
-import { requireOwnerGrantTime } from "../../packages/release/owner-grant.ts";
+import {
+  isValidGrantWindowOrder,
+  requireOwnerGrantTime,
+  verifyOwnerEarlySupersessionPermit,
+} from "../../packages/release/owner-grant.ts";
 import { configuredGrantSelection, requireGrantObservation } from "./web2-publishing-attachment.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { readCanonicalBytes } from "../../packages/recognition/canonical-protocol.ts";
@@ -213,7 +217,14 @@ function renewalClient(input: RenewalInput, action: RenewalAction) {
     canonical(a.r.registrationOriginal) === canonical(b.r.registrationOriginal) &&
     previous.admissionReference !== successor.admissionReference && previous.grant.sha256 !== successor.grant.sha256,
     "managed_original_conflict", 409);
-  insist(previous.grant.expiresAt <= successor.grant.validFrom, "owner_budget_window_overlap", 409);
+  insist(
+    isValidGrantWindowOrder(previous.grant, successor.grant, {
+      previousAdmissionReference: previous.admissionReference,
+      successorAdmissionReference: successor.admissionReference,
+    }),
+    "owner_budget_window_overlap",
+    409,
+  );
 
   // Compare both complete signed records with the authenticated snapshots,
   // including on entry to the secret callback and after reading the response.
@@ -227,6 +238,13 @@ function renewalClient(input: RenewalInput, action: RenewalAction) {
     const seconds = now();
     insist(Number.isSafeInteger(seconds), "owner_grant_outside_window", 403);
     requireOwnerGrantTime(successor.grant, seconds);
+    if (previous.grant.expiresAt > successor.grant.validFrom) {
+      await verifyOwnerEarlySupersessionPermit(previous.grant, successor.grant, {
+        previousAdmissionReference: previous.admissionReference,
+        successorAdmissionReference: successor.admissionReference,
+        now: seconds,
+      });
+    }
   }
   const call = managedTransport({ key, transport }, b, check, "renewal");
   const request = {

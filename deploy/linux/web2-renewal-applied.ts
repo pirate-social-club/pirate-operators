@@ -2,6 +2,10 @@ import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web
 import { hashJson, insist } from "../../packages/community/common.ts";
 import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { selectionFor } from "../../packages/release/managed-publishing-admission.ts";
+import {
+  isValidGrantWindowOrder,
+  verifyOwnerEarlySupersessionPermit,
+} from "../../packages/release/owner-grant.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import type { Web2RenewalHostInputs } from "./web2-renewal-host.ts";
@@ -68,11 +72,32 @@ export async function inspectPromotionWitness(
       same(next.attachment.authorization, saved.receipt.accepted) &&
       next.attachment.custodyBindingDigest ===
         attachment.custodyBindingDigest &&
-      attachment.selection.grant.expiresAt <=
-        next.attachment.selection.grant.validFrom,
+      isValidGrantWindowOrder(
+        attachment.selection.grant,
+        next.attachment.selection.grant,
+        {
+          previousAdmissionReference: attachment.selection.admissionReference,
+          successorAdmissionReference:
+            next.attachment.selection.admissionReference,
+        },
+      ),
     changed,
     409,
   );
+  if (
+    attachment.selection.grant.expiresAt >
+    next.attachment.selection.grant.validFrom
+  ) {
+    await verifyOwnerEarlySupersessionPermit(
+      attachment.selection.grant,
+      next.attachment.selection.grant,
+      {
+        previousAdmissionReference: attachment.selection.admissionReference,
+        successorAdmissionReference:
+          next.attachment.selection.admissionReference,
+      },
+    );
+  }
   const applied = await inspectAppliedActivation(
     beforeRestart ? input : { ...input, previous: successor },
     record,
