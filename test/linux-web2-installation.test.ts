@@ -725,12 +725,14 @@ test(
       });
     const client: PublicClient = {
       ...f.authority.client,
-      async getTransaction(args) {
-        entered();
-        await paused;
-        return f.authority.client.getTransaction(args);
+      async getBlock(args: Parameters<PublicClient["getBlock"]>[0]) {
+        if (args && "includeTransactions" in args && args.includeTransactions) {
+          entered();
+          await paused;
+        }
+        return f.authority.client.getBlock(args);
       },
-    };
+    } as PublicClient;
     const input = structuredClone(f.draft),
       expected = input.enrollment.operations[0]!.transactionHash;
     const pending = authenticateWeb2Enrollment(

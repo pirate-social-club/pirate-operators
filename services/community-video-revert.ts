@@ -7,6 +7,10 @@ import {
   hashJson,
   insist,
 } from "../packages/community/common.ts";
+import {
+  CanonicalTransactionError,
+  canonicalReceiptTransaction,
+} from "../packages/community/canonical-transaction.ts";
 import { verifiedPostsHead } from "../packages/community/post-chain.ts";
 import {
   reconcilePosting,
@@ -127,7 +131,24 @@ async function settleRevertedPosting(
     "video_revert_unconfirmed",
     503,
   );
-  const tx = await client.getTransaction({ hash });
+  let tx;
+  try {
+    ({ transaction: tx } = await canonicalReceiptTransaction(client, {
+      hash,
+      receipt,
+      head,
+    }));
+  } catch (error) {
+    if (error instanceof CanonicalTransactionError) {
+      throw new CommunityError(
+        error.code === "canonical_transaction_block_mismatch"
+          ? "video_revert_block_changed"
+          : "video_revert_transaction_mismatch",
+        503,
+      );
+    }
+    throw error;
+  }
   insist(
     tx.hash === hash &&
       tx.type === "legacy" &&

@@ -29,6 +29,10 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
+import {
+  CanonicalTransactionError,
+  canonicalReceiptTransaction,
+} from "../community/canonical-transaction.ts";
 import { requireNonzeroAddress, requireNonzeroBytes32, requireV4, V4RegistryError } from "./v4-codec.ts";
 
 export interface OwnedV4Artifact {
@@ -522,12 +526,10 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
   const blockNumber = BigInt(source.deployment.blockNumber);
   requireV4(blockNumber <= reader.block.number, "source_unconfirmed", "V4 deployment newer than safe block");
   const { registry, deployment } = source;
-  const [code, version, token, block, tx, receipt] = await Promise.all([
+  const [code, version, token, receipt] = await Promise.all([
     reader.getCode(registry),
     reader.read(registry, abi, "PROTOCOL_VERSION"),
     reader.read(registry, abi, "paymentToken"),
-    reader.client.getBlock({ blockNumber }),
-    reader.client.getTransaction({ hash: deployment.transactionHash }),
     reader.client.getTransactionReceipt({ hash: deployment.transactionHash }),
   ]);
   checkTime();
@@ -537,6 +539,20 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     "source_mismatch",
     "V4 protocol version or renewal token differs",
   );
+  let block: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["block"];
+  let tx: Awaited<ReturnType<typeof canonicalReceiptTransaction>>["transaction"];
+  try {
+    ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, {
+      hash: deployment.transactionHash,
+      receipt,
+      head: reader.block.number,
+    }));
+  } catch (error) {
+    if (error instanceof CanonicalTransactionError) {
+      throw new V4RegistryError("deployment_mismatch", "V4 deployment transaction or receipt differs");
+    }
+    throw error;
+  }
   requireV4(
     block.number === blockNumber &&
       block.hash === deployment.blockHash &&

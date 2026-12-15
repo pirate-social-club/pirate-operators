@@ -97,9 +97,33 @@ export function ownerPostsFixture(
     getChainId: async () => 6343,
     getBlockNumber: async () => head(),
     getCode: async () => code,
-    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({
-      hash: blockHash(blockNumber),
-    }),
+    getBlock: async ({
+      blockNumber,
+      includeTransactions,
+    }: {
+      blockNumber: bigint;
+      includeTransactions?: boolean;
+    }) => {
+      const inBlock = minedTx().filter((t) => t.block === blockNumber);
+      return {
+        number: blockNumber,
+        hash: blockHash(blockNumber),
+        transactions: includeTransactions
+          ? inBlock.map((t, transactionIndex) => ({
+              hash: keccak256(t.raw),
+              chainId: 6343,
+              from: signer.address,
+              to: config.postsContract,
+              value: 0n,
+              nonce: parseTransaction(t.raw).nonce,
+              input: parseTransaction(t.raw).data,
+              blockNumber: t.block,
+              blockHash: blockHash(t.block),
+              transactionIndex,
+            }))
+          : inBlock.map((t) => keccak256(t.raw)),
+      };
+    },
     getTransactionCount: async ({ blockTag }: { blockTag: string }) =>
       3 + (blockTag === "pending" ? sent.length : minedTx().length),
     getGasPrice: async () => 1000000n,
@@ -151,6 +175,7 @@ export function ownerPostsFixture(
       if (!t || !t.mined) throw new TransactionReceiptNotFoundError({ hash });
       return {
         transactionHash: hash,
+        transactionIndex: 0,
         status: "success",
         blockNumber: t.block,
         blockHash: blockHash(t.block),

@@ -1171,9 +1171,20 @@ async function revertedHideFixture(t: TestContext, requestId: string) {
   client.getTransaction = (async (input: { hash: Hex }) =>
     revertedTxs.get(input.hash) ??
     getTransaction(input)) as typeof getTransaction;
-  client.getBlock = (async (input: { blockNumber: bigint }) =>
-    revertedBlocks.get(input.blockNumber) ??
-    getBlock(input)) as typeof getBlock;
+  client.getBlock = (async (input: {
+    blockNumber: bigint;
+    includeTransactions?: boolean;
+  }) => {
+    const reverted = revertedBlocks.get(input.blockNumber) as
+      | { transactions: Hex[]; [key: string]: unknown }
+      | undefined;
+    if (!reverted) return getBlock(input);
+    if (!input.includeTransactions) return reverted;
+    return {
+      ...reverted,
+      transactions: reverted.transactions.map((h) => revertedTxs.get(h) ?? h),
+    };
+  }) as typeof getBlock;
   client.getLogs = async (input) =>
     (await getLogs(input)).filter(
       (log) => !(log.transactionHash && revertedReceipts.has(log.transactionHash)),

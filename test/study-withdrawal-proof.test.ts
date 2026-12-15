@@ -120,10 +120,34 @@ async function fixture() {
     async getChainId() {
       return chainId;
     },
-    async getBlock(a: { blockTag?: string; blockNumber?: bigint }) {
-      return a.blockTag === "safe" || a.blockNumber === 100n
-        ? structuredClone(anchor)
-        : structuredClone(block);
+    async getBlock(a: {
+      blockTag?: string;
+      blockNumber?: bigint;
+      includeTransactions?: boolean;
+    }) {
+      if (a.blockTag === "safe" || a.blockNumber === 100n) {
+        return structuredClone(anchor);
+      }
+      const owned = structuredClone(block);
+      if (a.includeTransactions) {
+        return {
+          ...owned,
+          transactions: [
+            {
+              hash,
+              to: contract,
+              from: sender,
+              input: data,
+              nonce: 7,
+              chainId: 6343,
+              blockNumber: 90n,
+              blockHash: owned.hash,
+              transactionIndex: 0,
+            },
+          ],
+        };
+      }
+      return owned;
     },
     async getCode(a: Record<string, unknown>) {
       canonical(a);
