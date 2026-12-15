@@ -69,11 +69,12 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     queues: { publishingQueueName: prefix + "-jobs", recognitionQueueName: prefix + "-recognition-jobs",
       publishingConsumerWorker: prefix, recognitionConsumerWorker: prefix + "-recognition" },
   };
-  let dispatched = 0;
+  let dispatched = 0, loseReadiness = false;
   const ports: InstallPorts = {
     async deploy() { dispatched++; throw Error("lost reply"); },
     async inspect() { return { readback: rb, publishingDb: f.db, recognitionDb }; },
     async transport(request) {
+      if (loseReadiness) throw Error("interrupted after provisioning");
       if (new URL(request.url).origin === r.serviceOrigin) return host.transport(request);
       const response = await (await f.recognitionWorker()).fetch(request.url);
       return new Response(await response.text(), { status: response.status });
@@ -105,7 +106,15 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await assert.rejects(run("deploy"));
   assert.equal(dispatched, 1);
   await run("recover");
+  const replay = JSON.parse((await cli("--action", "deploy", "--config", configFile, "--commitment", intent.commitment)).stdout);
+  assert.equal(replay.replayed, true);
   await assert.rejects(run("seal"));
+  loseReadiness = true;
+  await assert.rejects(run("init"), /interrupted after provisioning/);
+  assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);
+  const proof = JSON.parse(await readFile(join(stateDir, "initializing.json"), "utf8"));
+  assert.deepEqual(proof.rollback, ["managed_publishing_installation", "shared_recognition_installation"]);
+  loseReadiness = false;
   await run("init");
   await run("init");
   assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);
@@ -125,6 +134,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   const packet = join(stateDir, "sealed.json");
   await assert.rejects(deliver(recipient, packet, hashText("wrong delivery")));
   await assert.rejects(deliver({ ...recipient, stopped: false }, packet, sealed.sealDigest!));
+  await assert.rejects(deliver({ ...recipient, handbackDigest: hashText("other handback") }, packet, sealed.sealDigest!));
   const receiver = join(root, "receiver.json");
   await writeFile(receiver, JSON.stringify(recipient), {mode: 0o600});
   const delivered = await cli("--action", "deliver", "--config", receiver, "--packet", packet,

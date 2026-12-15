@@ -119,6 +119,19 @@ async function checkInitialState(pub: D1Database, rec: D1Database, loaded: Loade
   await new ManagedPublishingJournal(pub, loaded.publishing).installation();
 }
 
+// The first statement uses the exact signed installation. A duplicate must
+// fail the whole native batch and leave the previously empty table untouched.
+async function proveRollback(db: D1Database, table: string, column: string, values: string[]) {
+  const insert = db.prepare("INSERT INTO " + table + " VALUES(" + values.map(() => "?").join(",") + ")").bind(...values);
+  let rejected = false;
+  try { await db.batch([insert, db.prepare("INSERT INTO " + table + " SELECT * FROM " + table)]); }
+  catch (error) {
+    rejected = error instanceof Error && error.message.includes("UNIQUE constraint failed: " + table + "." + column);
+  }
+  insist(rejected && (await db.withSession("first-primary").prepare("SELECT count(*) n FROM " + table)
+    .first<{n: number}>())?.n === 0, "install_rollback_unproved", 409);
+}
+
 async function budgets(db: D1Database, loaded: LoadedManagedWeb2Package) {
   const signed = loaded.publishing.registrations[0]!, r = signed.body, g = r.grant;
   await new ManagedPublishingJournal(db, loaded.publishing).registration(r);
@@ -136,7 +149,7 @@ async function budgets(db: D1Database, loaded: LoadedManagedWeb2Package) {
 }
 
 export async function runInstallation(action: string, config: InstallConfig, expected: Hex | undefined,
-  ports: InstallPorts, signer?: string): Promise<{action: string; commitment: Hex; sealDigest?: Hex; planDigest?: Hex}> {
+  ports: InstallPorts, signer?: string): Promise<{action: string; commitment: Hex; sealDigest?: Hex; planDigest?: Hex; replayed?: true}> {
   const { packageDir, stateDir, profileHash } = config, commitment = hashJson(config);
   insist(["intent", "deploy", "recover", "init", "seal", "attach", "health"].includes(action) &&
     (action === "intent" || expected === commitment), "install_intent_changed", 409);
@@ -182,18 +195,29 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       return result;
     }
     insist(receipt?.profileHash === profileHash && receipt.planDigest === planDigest, "install_receipt_changed", 409);
+    if (action === "deploy") {
+      verifyManagedWeb2DeploymentReadback(loaded, receipt);
+      return { ...result, replayed: true };
+    }
     const { readback, publishingDb, recognitionDb } = await inspect();
     for (const k of ["publishingWorker", "recognitionWorker", "publishingDatabase", "recognitionDatabase", "mediaBucket"] as const)
       insist(canonical(receipt[k]) === canonical(readback[k]), "install_deployment_changed", 409);
-    if (action === "recover" || action === "deploy") return result;
-    const binding = { commitment, deployment: hashJson(receipt), inventory: config.custody.inventoryDigest };
+    if (action === "recover") return result;
+    const binding = { commitment, deployment: hashJson(receipt), inventory: config.custody.inventoryDigest,
+      rollback: ["managed_publishing_installation", "shared_recognition_installation"] };
     const initialized = await optional(path("initialized"));
     if (!initialized) {
       insist(action === "init", "install_initialization_required", 409);
       const progress = await optional(path("initializing"));
       insist(progress === undefined || canonical(progress) === canonical(binding), "install_initialization_changed", 409);
       await checkInitialState(publishingDb, recognitionDb, loaded, progress !== undefined);
-      await remember(path("initializing"), binding);
+      if (progress === undefined) {
+        const { publishing: p, recognition: q } = loaded;
+        await proveRollback(publishingDb, binding.rollback[0]!, "origin", [p.origin, p.journal.epoch, p.journal.restoreAnchorSha256]);
+        await proveRollback(recognitionDb, binding.rollback[1]!, "namespace",
+          [q.profile.namespace, q.profile.sha256, q.journal.epoch, q.journal.restoreAnchorSha256]);
+        await remember(path("initializing"), binding);
+      }
       await provisionManagedWeb2Journals({ ...options, publishingDb, recognitionDb, soleWriterVerified });
     } else insist(canonical(initialized) === canonical(binding), "install_initialization_changed", 409);
     await budgets(publishingDb, loaded);

@@ -1,6 +1,14 @@
 // Adapted from the staging coordinator's D1 transport. Only the SQL subset
 // used by the product provisioners is supported. Never split or repeat a batch.
-import { insist } from "../packages/community/common.ts";
+import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { hash } from "../deploy/linux/backend-state.ts";
+import { canonical, hashJson, insist } from "../packages/community/common.ts";
+import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
+import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
+import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
+import type { InstallConfig, InstallPorts } from "./managed-install.ts";
+import type { LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
 
 interface Query { sql: string; params: string[] }
 export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
@@ -40,16 +48,6 @@ export function database(send: (body: Query | { batch: Query[] }) => Promise<unk
   return db as unknown as D1Database;
 }
 
-import { join } from "node:path";
-import { readFile } from "node:fs/promises";
-import { hash } from "../deploy/linux/backend-state.ts";
-import { canonical, hashJson } from "../packages/community/common.ts";
-import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
-import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
-import { required, stack, type Stack } from "./managed-install-stack.ts";
-import type { InstallConfig, InstallPorts } from "./managed-install.ts";
-import type { LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
-
 async function request(url: string, auth: string, body?: unknown) {
   const response = await fetch(url, {
     headers: { authorization: "Bearer " + auth, "content-type": "application/json" },
@@ -59,6 +57,12 @@ async function request(url: string, auth: string, body?: unknown) {
   const bytes = await response.arrayBuffer();
   insist(bytes.byteLength <= 16 * 1024 * 1024, "install_response_too_large");
   const payload = JSON.parse(new TextDecoder("utf8", {fatal: true}).decode(bytes));
+  if (body && payload.success === false && payload.errors?.length === 1) {
+    for (const key of ["managed_publishing_installation.origin", "shared_recognition_installation.namespace"]) {
+      const constraint = "UNIQUE constraint failed: " + key;
+      if (String(payload.errors[0]?.message).includes(constraint)) throw Error(constraint);
+    }
+  }
   insist(response.status === 200 && !response.redirected, "install_provider_refused", 503);
   return payload;
 }
@@ -195,6 +199,7 @@ export function cloud(config: InstallConfig, action: string): InstallPorts {
   return {
     async preflight(loaded, planDigest) {
       bootstrap = await login(loaded, planDigest);
+      await preflightStack(loaded);
       await check(loaded);
       active();
     },

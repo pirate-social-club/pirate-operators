@@ -86,6 +86,12 @@ function deploymentRoles(loaded: LoadedManagedWeb2Package) {
   return env;
 }
 
+export async function preflightStack(loaded: LoadedManagedWeb2Package) {
+  insist(Buffer.byteLength(required("PIRATE_WIZARD_STATE_PASSWORD")) >= 32, "install_state_binding_required");
+  deploymentRoles(loaded);
+  await packageFiles(loaded);
+}
+
 export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Package, auth: string,
   bootstrap?: {plan: ManagedWeb2PlanSummary; active(): void}): Promise<Stack> {
   const create = bootstrap?.plan;
