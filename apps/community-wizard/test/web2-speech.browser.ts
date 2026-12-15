@@ -117,18 +117,17 @@ test("setup requires a verified community speech key, recovers a lost reply acro
       { times: 1 },
     );
     await key.fill("sk_fixture_speech_alpha");
-    const recovered = page
-      .waitForEvent(
+    await Promise.all([
+      page.waitForEvent(
         "requestfailed",
         (req) => req.method() === "POST" && req.url() === f.origin + "/api/web2/speech-save",
-      )
-      .then(() =>
-        page.waitForEvent(
-          "requestfinished",
-          (req) => req.method() === "GET" && req.url() === f.origin + "/api/web2/state",
-        ),
-      );
-    await Promise.all([recovered, page.getByRole("button", { name: "Save", exact: true }).click()]);
+      ),
+      page.waitForEvent(
+        "requestfinished",
+        (req) => req.method() === "GET" && req.url() === f.origin + "/api/web2/state",
+      ),
+      page.getByRole("button", { name: "Save", exact: true }).click(),
+    ]);
     await expect(page.getByText("Couldn’t confirm the key was saved. Check again.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await f.state()).speechCredential?.generation).toBe(1);

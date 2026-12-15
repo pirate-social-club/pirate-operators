@@ -41,6 +41,13 @@ import {
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
+import {
+  captureWeb2HostContinuity,
+  compareContinuityBaseline,
+  type ContinuityInspectOptions,
+  type Web2HostContinuityDiff,
+  type Web2HostContinuitySnapshot,
+} from "./web2-host-inspect-continuity.ts";
 
 const EXPECTED_CHAIN_ID = 6343n;
 const MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -94,7 +101,17 @@ export type InspectErrorCode =
   | "unstable_sqlite_snapshot"
   | "sqlite_snapshot_too_large"
   | "sqlite_integrity_failed"
-  | "publication_job_not_found";
+  | "publication_job_not_found"
+  | "continuity_origin_invalid"
+  | "continuity_origin_unavailable"
+  | "continuity_redirect_refused"
+  | "continuity_response_too_large"
+  | "continuity_proof_invalid"
+  | "continuity_audio_invalid"
+  | "continuity_baseline_invalid"
+  | "continuity_auth_invalid"
+  | "continuity_auth_origin_mismatch"
+  | "continuity_private_cors_refused";
 
 export class Web2HostInspectError extends Error {
   readonly code: InspectErrorCode;
@@ -113,6 +130,7 @@ export interface InspectWeb2HostOptions {
   configurationFile: string;
   jobId?: string;
   chainRead?: boolean;
+  continuity?: ContinuityInspectOptions;
   now?: () => number;
   chainTransport?: (request: Request) => Promise<Response>;
   afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>;
@@ -1304,6 +1322,35 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     });
   }
 
+  let continuity: Web2HostContinuitySnapshot | undefined;
+  let continuityDiff: Web2HostContinuityDiff | undefined;
+  if (options.continuity?.enabled) {
+    continuity = await captureWeb2HostContinuity(
+      {
+        capturedAt: nowMs,
+        identity: {
+          installationId: runtime.installationId,
+          communityId,
+          canonicalOrigin: policy.origin,
+          generation: policy.generation,
+          durableScope: policy.graph.durableScope,
+          activeConfigurationRevision: ppRevision ?? planRevision,
+        },
+        wizard: {
+          originalPresent: hostJournals.wizardOriginal.present,
+          initializedMarkerPresent: hostJournals.wizardOriginal.initializedMarkerPresent,
+          initializedMarkerValid: hostJournals.wizardOriginal.markerValid,
+          phase: hostJournals.wizardOriginal.phase,
+          registrationState: hostJournals.wizardOriginal.registrationState,
+        },
+      },
+      options.continuity,
+    );
+    if (options.continuity.baseline) {
+      continuityDiff = compareContinuityBaseline(options.continuity.baseline, continuity);
+    }
+  }
+
   return {
     schema: "pirate.web2-host-inspect/1" as const,
     inspectedAt: nowMs,
@@ -1363,6 +1410,8 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     queue,
     publications,
     job,
+    ...(continuity !== undefined ? { continuity } : {}),
+    ...(continuityDiff !== undefined ? { continuityDiff } : {}),
     explanations,
   };
 }
