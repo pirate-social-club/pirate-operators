@@ -128,7 +128,7 @@ function parseHttpUrl(value: unknown, label: string): string {
   return value;
 }
 
-const VALID_PROBE_TYPES = new Set<QueryDnsType>(["A", "NS", "CNAME", "SOA", "TXT", "AAAA", "DS", "DNSKEY"]);
+const VALID_PROBE_TYPES = new Set<QueryDnsType>(["A", "NS", "CNAME", "SOA", "TXT", "AAAA", "DS", "DNSKEY", "TLSA"]);
 
 export function parseZoneSyncConfig(raw: unknown): ZoneSyncConfig {
   const obj = assertObject(raw, "config");
