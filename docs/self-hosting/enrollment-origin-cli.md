@@ -1,0 +1,105 @@
+# Following one hosted registration
+
+Use this command for a new permissionless HTTPS community on testnet 6343.
+The stock Worker can serve multiple communities. Arming gives every eligible
+caller access to the registrar under the service policy and remaining limits.
+The reviewed digest identifies the registration to follow. It reserves no
+slot and creates no origin allowlist. Disarming affects the entire service.
+Coordinate that window with every operator using the stack.
+
+## Before starting
+
+Use one Linux operator process at a time, a reviewed product checkout with
+the locked dependencies, the existing disarmed output of
+`writeHostedCommunityPackage` and its encrypted Alchemy state at stage
+`managed`. Use the retained managed dependencies verified by
+`verifyManagedDependencies`. The package must contain the stock Worker
+from this checkout, a single broadcast attempt per operation, the current
+registrar revision and no funder binding. A previous custom staging wrapper,
+a missing stack or an exhausted registrar needs separate provisioning.
+Never copy an earlier community's approval or change the D1 history.
+
+Use the existing default `cf` login for the reviewed account and the
+Infisical CLI login for staging. The operator reads the state protection
+reference from `/runner`. Only a new arm reads the registrar reference from
+`/services/hosted-enrollment`. The command checks the signer against the
+policy. Keep all credentials, account data and receipts outside Git. Disable
+core dumps and terminal recording. Use a private canonical directory for
+each operation and preserve it across interruptions.
+
+Prepare a private, operator-owned JSON request with these four fields.
+
+| Field | Source |
+| --- | --- |
+| `deployment` | Absolute path of the installed stock package directory containing `alchemy.run.ts` and `.alchemy/state`. |
+| `journal` | Absolute path of a separate empty directory with mode 0700. Reuse this path on every subsequent invocation. |
+| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. |
+| `selection` | Object with `hostInstallationId`, `trust`, `hostPolicy` and `preparation` as described below. |
+
+Use the host provisioning installation ID and its independently trusted
+issuer record (`keyId` and `spki`). Supply the signed
+`pirate.web2-runtime-binding-policy/1` envelope as `hostPolicy`.
+For `preparation`, project only `profile`, `config` and `uri` from the
+Wizard's retained `plan`, plus `noticeSha256` from the approved service
+policy. Use the Wizard's original string encoding of the deployment block.
+Do not export a whole Wizard journal, invitation, cookie or controller
+signature. Keep the request at mode 0600. Confirm that the trust anchor,
+service policy, package and target came from the approved installation.
+
+## Operator sequence
+
+Work from the product root. Stop the Wizard before an installation step
+that can redeem automatically. Let the Wizard retain its own preparation.
+The CLI never calls prepare, redeem or a top-up endpoint.
+
+1. Run `node harness/enrollment-origin-cli.ts plan "$REQUEST"`. Review
+   `preview.json` against the intended account, Worker version, D1, signed
+   host, HTTPS origin, community, Directory deployment and installation,
+   controller, publisher, configuration CID, notice, policy and revision.
+   This checks the stock bundle, primary ledger, original nonce, gas budget,
+   registrar permission and exact simulation at safe and latest heads.
+   An existing signed transaction instead yields `observe-only`. Skip
+   activation and proceed directly to observation.
+2. Set `REVIEW` to the reviewed `review` digest from the command output.
+   Run `node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"`.
+   Wait for `armed` before letting the Wizard redeem. Alchemy must plan
+   only the registrar binding change and leave D1 unchanged. The Wizard
+   and Worker verify the controller authorization and publisher's live
+   HTTPS installation proof. They own signing and transaction submission.
+3. Run `node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"`.
+   The command is a single observation. Use the Wizard's authenticated
+   status path for settlement and repeat observation on the same journal.
+   A normal success reports `safe` and writes `registration.json` with
+   the original transaction hash, nonce, inclusion and safe block evidence.
+   A pending response never means that another transaction is needed.
+4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
+   as soon as registration settles or whenever containment is required.
+   This removes the registrar binding even if RPC or D1 reads are down.
+   `closed` requires fresh safe evidence as well as verified removal.
+   `contained` confirms removal only. Repeat observation when reads recover.
+
+## Interrupted work
+
+Keep the service exclusively owned through removal. Repeat the same action
+with the same arguments after a disconnect. If an apply intent exists the
+command checks live and encrypted versions without applying a second time.
+If they disagree, the result is unknown. Stop the Wizard, preserve the
+journal, retain service supervision and reconcile the exact Alchemy update
+before any further change. Do not delete an intent or start a second arm.
+An error exits 2 and can follow a real provider effect.
+
+A disarmed redeem can reserve a nonce and budget before it fails. An exact
+`planned` row can be reviewed for activation with the original nonce. A
+different pending registrar operation blocks activation. A signed original
+can still be dispatched without the key. Removing the binding cannot cancel
+a signed or dispatched transaction. For a retained original, keep the same
+controller authorization and operation identity. A stuck planned or signed
+row needs the original authenticated redeem flow. A status read alone cannot
+send it. The CLI does not retry a broadcast, renew approvals, clear a hold,
+repair inconsistent provider state or provision the stack.
+
+The focused test uses a disposable Directory, packaged stock Worker and
+persistent D1. It substitutes local Worker restarts for provider changes and
+uses encrypted fixture records. Live account access, the retained dependency
+installation, native Alchemy apply and the installed Wizard journey require
+separate qualification.
