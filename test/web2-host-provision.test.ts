@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -37,6 +38,46 @@ import {
   redactCliError,
   runWeb2HostProvisionCli,
 } from "../deploy/linux/web2-host-provision-cli.ts";
+
+// Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
+// execute each test file as uid=0. Drop privileges permanently to a real non-root
+// fixture identity (65534/nobody) before any fixtures run so production's non-root
+// systemd guard stays unweakened and every test runs genuinely as non-root.
+let fixtureTempParent: string | undefined;
+if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
+  assert(
+    typeof process.setgroups === "function" &&
+      typeof process.setgid === "function" &&
+      typeof process.setuid === "function",
+    "expected POSIX privilege drop primitives in root test worker",
+  );
+  process.setgroups([]);
+  process.setgid(65534);
+  process.setuid(65534);
+  assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
+  assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
+  const droppedUser = userInfo().username;
+  assert(
+    droppedUser !== "root" && /^[a-z_][a-z0-9_-]{0,31}$/.test(droppedUser),
+    "expected valid non-root userInfo after privilege drop",
+  );
+  const hostedRootShard =
+    Boolean(process.env.TEST_SHARD) &&
+    typeof process.env.PIRATE_TEST_RUN_PARENT === "string" &&
+    /^\/run\/pirate-root-tests\.[^/\s]+(?:\/|$)/.test(process.env.PIRATE_TEST_RUN_PARENT);
+  if (hostedRootShard) {
+    for (const candidate of [tmpdir(), dirname(tmpdir())]) {
+      try {
+        await access(candidate, constants.R_OK | constants.W_OK | constants.X_OK);
+        fixtureTempParent = candidate;
+        break;
+      } catch {
+        // Root-private CI TMPDIR is 0700; fall back to its traversable parent
+      }
+    }
+    assert(fixtureTempParent, "expected traversable temp parent in hosted root shard");
+  }
+}
 
 const SHA = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
@@ -192,7 +233,7 @@ async function thawTree(root: string): Promise<void> {
 }
 
 async function createProvisionFixture(t: test.TestContext) {
-  const root = await mkdtemp(join(tmpdir(), "p-"));
+  const root = await mkdtemp(join(fixtureTempParent ?? tmpdir(), "p-"));
   await chmod(root, 0o700);
   const releaseRoot = join(root, "r");
   t.after(async () => {
