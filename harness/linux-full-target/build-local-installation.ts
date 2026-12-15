@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import {readFile,readdir,realpath,lstat,mkdir,readlink,writeFile} from "node:fs/promises";
 import {join,dirname,relative,resolve,isAbsolute} from "node:path";
-import {fileURLToPath} from "node:url";
+import {fileURLToPath,pathToFileURL} from "node:url";
 import {isBuiltin} from "node:module";
 import {parseArgs} from "node:util";
 import {performance} from "node:perf_hooks";
@@ -27,6 +27,22 @@ export interface CandidateBuildOptions {
  hostPidNamespace:string;backend:string;assets:string;wizardDist:string;
  workerd:string;workerdSha256:string;schema:string;schemaSha256:string;
  migrationsFile:string;actorsFile:string;seconds:number;
+}
+// One inventory drives both dependency discovery and isolated installed imports.
+export function installationEntryPoints(profile:CandidateBuildOptions["profile"]){
+ const files=profile==="web2-first-song/1"
+  ?["web2-service","web2-upgrade-cli","web2-service-boot","web2-host-inspect-cli",
+    "web2-upgrade-prepare-cli","web2-host-provision-cli","web2-release-build-cli",
+    "web2-host-issuer-cli","web2-host-agent-cli"]
+  :["local-install-main"];
+ return files.map((file,index)=>{
+  const source="deploy/linux/"+file+".ts";
+  const name=index===0?"installed-entrypoint-import":"installed-"+file.slice("web2-".length)+"-import";
+  return {source,name,importArgs(output:string,loader:string){
+   const url=pathToFileURL(join(output,"source",source)).href;
+   return ["--import",pathToFileURL(join(output,loader)).href,"--input-type=module","-e","await import("+JSON.stringify(url)+")"];
+  }};
+ });
 }
 type Copied={source:string;output:string;sha256:string};
 const inside=(root:string,path:string)=>{
@@ -146,13 +162,12 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   backendModules.push({source:backend.source,output:"source/backend.ts",sha256:backend.sha256});
   // The backend is observed as source only. esbuild discovers import edges;
   // emitted diagnostic bytes are NOT installed or used as compiled provenance.
+  const entries=installationEntryPoints(o.profile);
   const graph=await build({stdin:{contents:backend.body.toString("utf8"),resolveDir:root,sourcefile:"backend.ts",loader:"ts"},
    // The installed entrypoint is loaded BEFORE it imports the backend. Its
    // eager imports need the same retained package closure, even when the
    // backend does not call their historical exports.
-   entryPoints:o.profile==="web2-first-song/1"
-    ?[join(root,"deploy/linux/web2-service.ts"),join(root,"deploy/linux/web2-service-boot.ts"),join(root,"deploy/linux/web2-upgrade-cli.ts")]
-    :[join(root,"deploy/linux/local-install-main.ts")],
+   entryPoints:entries.map(entry=>join(root,entry.source)),
    outdir:join(o.outputDirectory,"analysis-only"),
    bundle:true,write:false,platform:"node",format:"esm",target:"es2024",metafile:true,packages:"external",
    external:["node:*","cloudflare:*","miniflare:*"],logLevel:"silent"});
@@ -274,19 +289,10 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await lease.assertHeld();abort.signal.throwIfAborted();
   // Exercise the REAL retained Node/tsx/source package graph before an image
   // is built. Module import is not a service start or installation proof.
-  const installedMain=join(built.output,"source/deploy/linux/",o.profile==="web2-first-song/1"?"web2-service.ts":"local-install-main.ts");
-  await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
-   argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedMain)+")"],
-   environment:env,cwd:built.output,outputDirectory:raw,name:"installed-entrypoint-import",seconds:60,signal:abort.signal});
-  if(o.profile==="web2-first-song/1"){
-   const installedUpgradeCli=join(built.output,"source/deploy/linux/web2-upgrade-cli.ts");
+  for(const entry of entries){
    await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
-    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedUpgradeCli)+")"],
-    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-upgrade-cli-import",seconds:60,signal:abort.signal});
-   const installedServiceBoot=join(built.output,"source/deploy/linux/web2-service-boot.ts");
-   await runOwnedCommand({lease,executable:join(built.output,built.execution.node),executableSha256:built.execution.nodeSha256,
-    argv:["--import",join(built.output,built.execution.loader),"--input-type=module","-e","await import("+JSON.stringify(installedServiceBoot)+")"],
-    environment:env,cwd:built.output,outputDirectory:raw,name:"installed-service-boot-import",seconds:60,signal:abort.signal});
+    argv:entry.importArgs(built.output,built.execution.loader),
+    environment:env,cwd:built.output,outputDirectory:raw,name:entry.name,seconds:60,signal:abort.signal});
   }
   await lease.assertHeld();abort.signal.throwIfAborted();
   await lease.record("artifacts-built",{inventorySha256,output:built.output,dockerExecuted:false,qualification:"UNRUN"});
