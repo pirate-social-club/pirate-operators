@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
+import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fixtures/elevenlabs.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -106,28 +107,29 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     // ElevenLabs again.
     f.elevenlabs.accepted.add("sk_fixture_speech_alpha");
     const probesBeforeSave = f.elevenlabs.calls.length;
+    let interceptedSaveReply = false;
     await page.route(
       "**/api/web2/speech-save",
       async (route) => {
         const fetched = route.fetch();
         void fetched.catch(() => {});
-        await fetched;
+        expect((await fetched).status()).toBe(200);
+        interceptedSaveReply = true;
         await route.abort("failed");
       },
       { times: 1 },
     );
     await key.fill("sk_fixture_speech_alpha");
-    await Promise.all([
-      page.waitForEvent(
-        "requestfailed",
-        (req) => req.method() === "POST" && req.url() === f.origin + "/api/web2/speech-save",
-      ),
-      page.waitForEvent(
-        "requestfinished",
-        (req) => req.method() === "GET" && req.url() === f.origin + "/api/web2/state",
-      ),
-      page.getByRole("button", { name: "Save", exact: true }).click(),
-    ]);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    // The Wizard enables Check again after the save and its recovery read.
+    // A failed read can settle the UI without a requestfinished event.
+    const lostReplyTimeoutMs =
+      web2RequestTimeoutMs("POST", "/api/web2/speech-save") +
+      web2RequestTimeoutMs("GET", "/api/web2/state");
+    await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeEnabled({
+      timeout: lostReplyTimeoutMs,
+    });
+    expect(interceptedSaveReply).toBe(true);
     await expect(page.getByText("Couldn’t confirm the key was saved. Check again.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Check again", exact: true })).toBeVisible();
     expect((await f.state()).speechCredential?.generation).toBe(1);
