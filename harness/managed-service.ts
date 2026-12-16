@@ -14,18 +14,20 @@ import {
 // a failed dependency verification prints only package names and digests.
 import { readFile, writeFile, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   assertManagedInfisicalLifetime,
   preflightManagedInfisicalGate,
   requiresManagedGateInfisical,
 } from "./managed-gate-lifetime.ts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import {
-  cfLoginToken,
-  operatorEnvironment,
-  type OperatorOptions,
-} from "../apps/community-wizard/server/operator.ts";
+  runnerCloudflareToken,
+  type RunnerCloudflareTokenPorts,
+  type RunnerInfisicalSdk,
+} from "./cloudflare-runner-token.ts";
 import {
   runWithDiagnostics,
   DeploymentFailure,
@@ -86,20 +88,12 @@ async function main() {
       "managed_profile_not_reviewed",
     );
   const safe = operatorEnvironment(process.env);
-  const options: OperatorOptions = {
-    directory: base,
-    projectId: profile.stateProtection.projectId,
-    environment: "staging",
-    secretPath: profile.stateProtection.path,
-    site: "https://app.infisical.com",
-    profile: "",
-    mode: "cf-login",
-    cfProfile: "default",
-    port: "8791",
-    accountId: profile.accountId,
-    check: false,
-  };
-  const cloudflare = await cfLoginToken(options, safe);
+  const cloudflare = await managedServiceCloudflareToken(
+    profile.stateProtection.projectId,
+    profile.accountId,
+    safe,
+    gateInfisical,
+  );
   const cloudEnv = {
     ...safe,
     CLOUDFLARE_ACCOUNT_ID: profile.accountId,
@@ -330,13 +324,36 @@ async function main() {
     await unlink(lockPath);
   }
 }
-main().catch((error) => {
-  console.error(
-    error instanceof CommunityError
-      ? error.code
-      : error instanceof DeploymentFailure
-        ? error.message
-        : "managed_service_execution_failed; preserve private state and reconcile before retry",
+export async function managedServiceCloudflareToken(
+  projectId: string,
+  accountId: string,
+  safe: Record<string, string> = operatorEnvironment(process.env),
+  sdk?: RunnerInfisicalSdk,
+  ports?: RunnerCloudflareTokenPorts,
+) {
+  return runnerCloudflareToken(
+    {
+      projectId,
+      accountId,
+      env: safe,
+      ...(sdk ? { sdk } : {}),
+    },
+    ports,
   );
-  process.exitCode = 1;
-});
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main().catch((error) => {
+    console.error(
+      error instanceof CommunityError
+        ? error.code
+        : error instanceof DeploymentFailure
+          ? error.message
+          : "managed_service_execution_failed; preserve private state and reconcile before retry",
+    );
+    process.exitCode = 1;
+  });
+}

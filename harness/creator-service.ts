@@ -2,6 +2,7 @@
 import { readFile, writeFile, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import {
@@ -10,11 +11,11 @@ import {
   insist,
 } from "../packages/community/common.ts";
 import { infisicalAuth } from "../apps/community-wizard/server/infisical-auth.ts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import {
-  cfLoginToken,
-  operatorEnvironment,
-  type OperatorOptions,
-} from "../apps/community-wizard/server/operator.ts";
+  runnerCloudflareToken,
+  type RunnerCloudflareTokenPorts,
+} from "./cloudflare-runner-token.ts";
 import {
   DeploymentFailure,
   runWithDiagnostics,
@@ -67,20 +68,10 @@ async function main() {
       409,
     );
   const safe = operatorEnvironment(process.env),
-    options: OperatorOptions = {
-      directory: base,
-      projectId: profile.stateProtection.projectId,
-      environment: "staging",
-      secretPath: profile.stateProtection.path,
-      site: "https://app.infisical.com",
-      profile: "",
-      mode: "cf-login",
-      cfProfile: "default",
-      port: "8791",
-      accountId: creatorAccount,
-      check: false,
-    },
-    token = await cfLoginToken(options, safe),
+    token = await creatorServiceCloudflareToken(
+      profile.stateProtection.projectId,
+      safe,
+    ),
     cloudEnv = {
       ...safe,
       CLOUDFLARE_ACCOUNT_ID: creatorAccount,
@@ -308,13 +299,33 @@ async function main() {
     await unlink(lockPath);
   }
 }
-main().catch((error) => {
-  console.error(
-    error instanceof CommunityError
-      ? error.code
-      : error instanceof DeploymentFailure
-        ? error.message
-        : "creator_update_failed; preserve state and reconcile before retry",
+export async function creatorServiceCloudflareToken(
+  projectId: string,
+  safe: Record<string, string> = operatorEnvironment(process.env),
+  ports?: RunnerCloudflareTokenPorts,
+) {
+  return runnerCloudflareToken(
+    {
+      projectId,
+      accountId: creatorAccount,
+      env: safe,
+    },
+    ports,
   );
-  process.exitCode = 1;
-});
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main().catch((error) => {
+    console.error(
+      error instanceof CommunityError
+        ? error.code
+        : error instanceof DeploymentFailure
+          ? error.message
+          : "creator_update_failed; preserve state and reconcile before retry",
+    );
+    process.exitCode = 1;
+  });
+}

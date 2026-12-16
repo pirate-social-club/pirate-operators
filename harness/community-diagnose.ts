@@ -1,10 +1,6 @@
 // Read-only deployment diagnostics. Prints only public compatibility settings,
 // binding names/types and the pinned public profile, never managed values.
-import {
-  cfLoginToken,
-  operatorEnvironment,
-  type OperatorOptions,
-} from "../apps/community-wizard/server/operator.ts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import {
   communityAccount,
   communityBase,
@@ -14,28 +10,38 @@ import { insist, object } from "../packages/community/common.ts";
 import { fetchWorkerModuleDigests } from "./worker-modules.ts";
 import { infisicalAuth } from "../apps/community-wizard/server/infisical-auth.ts";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { verifyCommunitySuccessor } from "./community-state.ts";
 import { qualifyCommunityConsumer } from "./community-consumer.ts";
 import { reviewedPredecessor } from "./reviewed-update.ts";
-let phase = "cloudflare";
+import {
+  runnerCloudflareToken,
+  type RunnerCloudflareTokenPorts,
+} from "./cloudflare-runner-token.ts";
 
-const safe = operatorEnvironment(process.env),
-  options: OperatorOptions = {
-    directory: communityBase,
-    projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
-    environment: "staging",
-    secretPath: "/communities/first-song-20261105-runner",
-    site: "https://app.infisical.com",
-    profile: "",
-    mode: "cf-login",
-    cfProfile: "default",
-    port: "8791",
-    accountId: communityAccount,
-    check: false,
-  };
-try {
-  const token = await cfLoginToken(options, safe),
+const COMMUNITY_DIAGNOSE_PROJECT_ID = "43d2261a-f739-428f-92f2-5f907db24c07";
+const COMMUNITY_DIAGNOSE_STATE_PATH = "/communities/first-song-20261105-runner";
+
+export async function communityDiagnoseCloudflareToken(
+  safe: Record<string, string> = operatorEnvironment(process.env),
+  ports?: RunnerCloudflareTokenPorts,
+) {
+  return runnerCloudflareToken(
+    {
+      projectId: COMMUNITY_DIAGNOSE_PROJECT_ID,
+      accountId: communityAccount,
+      env: safe,
+    },
+    ports,
+  );
+}
+
+async function main() {
+  let phase = "cloudflare";
+  const safe = operatorEnvironment(process.env);
+  try {
+    const token = await communityDiagnoseCloudflareToken(safe),
     response = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${communityAccount}/workers/scripts/${communityPrefix}/settings`,
       {
@@ -83,9 +89,9 @@ try {
   phase = "existing_state_password";
   const sdk = await infisicalAuth().client(),
     secret = await sdk.secrets().getSecret({
-      projectId: options.projectId,
+      projectId: COMMUNITY_DIAGNOSE_PROJECT_ID,
       environment: "staging",
-      secretPath: options.secretPath,
+      secretPath: COMMUNITY_DIAGNOSE_STATE_PATH,
       secretName: "PIRATE_WIZARD_STATE_PASSWORD",
       includeImports: false,
       expandSecretReferences: false,
@@ -136,4 +142,12 @@ try {
   if (error instanceof Error) console.error(phase, error.name);
   console.error("community_readonly_diagnostic_failed");
   process.exitCode = 1;
+}
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  void main();
 }

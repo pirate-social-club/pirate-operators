@@ -15,6 +15,7 @@ import {
 } from "../deploy/linux/web2-renewal-promotion.ts";
 import { reviewInstalledRenewal } from "../deploy/linux/web2-renewal-activation.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
+import { verifyOwnerTypedAuthorization } from "../packages/community/owner-authorization-verifier.ts";
 import { offlineService } from "./fixtures/web2-renewal-service.ts";
 import { canonical } from "../packages/community/common.ts";
 import assert from "node:assert/strict";
@@ -38,6 +39,17 @@ import {
   activatedHost,
   activatedPractice,
 } from "./fixtures/web2-renewal-observation.ts";
+
+function syncSafeClock(
+  clock: { now: number },
+  directoryState: { safeTimestamp: bigint },
+  current: number,
+) {
+  clock.now = current;
+  directoryState.safeTimestamp = BigInt(current);
+  return current;
+}
+
 for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
   test(
     variant +
@@ -104,6 +116,8 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
       const cut = attachment.selection.grant.expiresAt;
       const B = f.config("second", cut, cut + 3600);
       const now = () => Math.floor(Date.now() / 1000);
+      const syncClock = () => syncSafeClock(clock, f.directoryState, now());
+      syncClock();
       const db = openSqliteD1(":memory:");
       t.after(() => db.close());
       for (const path of [
@@ -160,7 +174,7 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
       await new Promise((resolve) =>
         setTimeout(resolve, Math.max(0, 1000 * cut + 180 - Date.now())),
       );
-      clock.now = now();
+      syncClock();
       assert(clock.now >= cut);
       await provisionManagedPublishingInputs(store, B, service.trust, now());
       const budgets = () =>
@@ -177,8 +191,9 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
         appliedDigest?: string,
         cutoverDigest?: string,
         staged = false,
-      ) =>
-        createWeb2PublishingSetup(inputs.wizardDirectory, {
+      ) => {
+        syncClock();
+        return createWeb2PublishingSetup(inputs.wizardDirectory, {
           hostInstallationId: inputs.lease.installationId,
           now,
           publisher: {
@@ -256,6 +271,7 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
             }),
           },
         });
+      };
       const roles = { ownerWallet: scope.ownerWallet, rolesReviewed: true };
       const view = await open();
       await writeFile(next, canonical(files.previous));
@@ -375,8 +391,14 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
         ).state,
         "absent",
       );
-      const reviewHost = (reader: typeof cold, time = Date.now()) =>
-        reviewInstalledRenewal({ ...inputs, now: () => time }, reader, draft);
+      const reviewHost = (reader: typeof cold, time = Date.now()) => {
+        syncClock();
+        return reviewInstalledRenewal(
+          { ...inputs, now: () => time },
+          reader,
+          draft,
+        );
+      };
       await assert.rejects(reviewHost(cold));
       const attach = "publishing-renewal-attach",
         reconcile = "publishing-renewal-reconcile";
@@ -1114,6 +1136,7 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
             }).fetch(req);
           },
         });
+        syncClock();
         const normal = await createWeb2PublishingSetup(inputs.wizardDirectory, {
           hostInstallationId: inputs.lease.installationId,
           now,
@@ -1147,6 +1170,7 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
           const { checkRenewedWorker } = await import(
             "./fixtures/web2-renewal-worker.ts"
           );
+          syncClock();
           t.diagnostic(
             JSON.stringify(
               await checkRenewedWorker(
@@ -1187,3 +1211,139 @@ for (const variant of ["installed", "embedded", "practice", "stopped"] as const)
       );
     },
   );
+
+test("renewal tolerates >120 s wall-clock drift when safe clock stays synced and still refuses a genuinely stale safe block", async (t) => {
+  const admission = await offlineService();
+  const { inputs, draft, f, root, attachment, clock, A } = await populatedHost(
+    t,
+    { beforeExpiry: true },
+  );
+  assert.equal(f.chain.maxSafeBlockAgeSeconds, 120n);
+  const { service, scope } = f;
+  const cut = attachment.selection.grant.expiresAt;
+  const B = f.config("second", cut, cut + 3600);
+  let driftSeconds = 0;
+  const now = () => Math.floor(Date.now() / 1000) + driftSeconds;
+  const syncClock = () => syncSafeClock(clock, f.directoryState, now());
+  syncClock();
+  const db = openSqliteD1(":memory:");
+  t.after(() => db.close());
+  for (const path of [
+    "apps/managed-moderation/migrations/0001_managed",
+    "apps/managed-moderation/migrations/0004_owner_budget_windows",
+    "packages/release/schema/managed-publishing-admission",
+    "packages/release/schema/managed-publishing-admission-window-rotation",
+  ])
+    await db.exec(
+      await readFile(
+        new URL("../" + path + ".sql", import.meta.url),
+        "utf8",
+      ),
+    );
+  const store = db as unknown as D1Database;
+  const first = new ManagedPublishingJournal(store, A);
+  await provisionManagedPublishingInputs(store, A, service.trust, now());
+  const a = A.registrations[0].body,
+    r = B.registrations[0].body;
+  assert.deepEqual(await first.prepare(a), attachment.selection);
+  await first.beginAttach(a, attachment.selection.selectionDigest);
+  await first.finishAttach(a, attachment.selection.selectionDigest, now());
+  const successor = f.installed(B);
+  const prev = join(root, "installed-A.json"),
+    next = join(root, "proposed-B.json");
+  await writeFile(prev, canonical(inputs.previous), {
+    mode: 0o600,
+    flag: "wx",
+  });
+  await writeFile(next, canonical(successor), {
+    mode: 0o600,
+    flag: "wx",
+  });
+  await new Promise((resolve) =>
+    setTimeout(resolve, Math.max(0, 1000 * cut + 180 - Date.now())),
+  );
+  syncClock();
+  assert(clock.now >= cut);
+  await provisionManagedPublishingInputs(store, B, service.trust, now());
+  const denied = async (): Promise<never> =>
+    assert.fail("unexpected activation or delegation");
+  const open = () =>
+    createWeb2PublishingSetup(inputs.wizardDirectory, {
+      hostInstallationId: inputs.lease.installationId,
+      now,
+      publisher: {
+        selected: async () => ({
+          address: scope.publisher,
+          custodyBindingDigest: f.custodyBindingDigest,
+        }),
+        signEnrollment: denied,
+      },
+      activateRuntime: denied,
+      publishing: {
+        chain: f.chain,
+        authenticateEnrollment: async (value) => assert.deepEqual(value, draft),
+        grants: { prepare: denied, attach: denied, reconcile: denied },
+        activate: denied,
+        renewal: createLinuxPublishingRenewal({
+          host: { ...inputs, now: () => now() * 1000 },
+          source: { kind: "embedded" },
+          previousPath: prev,
+          successorPath: next,
+          key: {
+            async withSecret<T>(
+              ref: string,
+              generation: number,
+              use: (b: Uint8Array) => Promise<T>,
+            ) {
+              assert.equal(ref, r.credential.keyReference);
+              assert.equal(generation, r.credential.generation);
+              return use(new TextEncoder().encode("fixture".repeat(6)));
+            },
+          },
+          transport: (req) =>
+            admission({
+              DB: store,
+              MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(B),
+              SERVICE_CONFIGURATION_TRUST_JSON: canonical(service.trust),
+            }).fetch(req),
+        }),
+      },
+    });
+  const roles = { ownerWallet: scope.ownerWallet, rolesReviewed: true };
+  // Simulate >120 s wall-clock drift after test start while safe block stays fresh.
+  driftSeconds = 125;
+  syncClock();
+  const view = await open();
+  await view.act("publishing-renewal-review", roles, draft);
+  assert.equal(view.snapshot()?.renewal?.state, "review");
+  assert.equal(
+    view.snapshot()?.renewal?.selection.selectionDigest,
+    selectionFor(r).selectionDigest,
+  );
+  // A genuinely stale safe block (>120 s behind) must still be refused as
+  // transient 503 web2_safe_block_stale (not 409 configuration drift).
+  syncClock();
+  f.directoryState.safeTimestamp = BigInt(now() - 121);
+  await assert.rejects(
+    (await open()).act("publishing-renewal-review", roles, draft),
+    (error: unknown) => {
+      assert(error && typeof error === "object");
+      const err = error as { code?: unknown; status?: unknown; cause?: unknown };
+      assert.equal(err.code, "web2_safe_block_stale");
+      assert.equal(err.status, 503);
+      assert.equal((err.cause as { reason?: unknown } | undefined)?.reason, "safe_block_stale");
+      assert.notEqual(err.code, "web2_first_song_configuration_changed");
+      assert.notEqual(err.status, 409);
+      return true;
+    },
+  );
+  await assert.rejects(
+    verifyOwnerTypedAuthorization(attachment.authorization, draft.configuration, {
+      client: f.chain.client,
+      currentConfiguration: async () => draft.configuration,
+      now,
+      maxSafeBlockAgeSeconds: f.chain.maxSafeBlockAgeSeconds,
+    }),
+    { code: "owner_authorization_safe_view_unavailable" },
+  );
+});

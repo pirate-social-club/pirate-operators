@@ -37,71 +37,10 @@ import {
   type BlockedReason,
   type DriverEvent,
   type DriverInput,
-  type PairedStateSnapshot,
 } from "./wizard-driver-protocol.ts";
-import { createDriverPostGate } from "./wizard-driver-post.ts";
+import { bindWizardBrowser, type PwContext } from "./wizard-driver-browser.ts";
 import { runWizardDriverFlow, type DriverBrowserSession } from "./wizard-driver-flow.ts";
 import { sendSanitizedNotification, type NotificationPayload } from "./wizard-driver-notify.ts";
-
-interface PwLocator {
-  count(): Promise<number>;
-  first(): PwLocator;
-  fill(value: string, options?: { timeout?: number }): Promise<void>;
-  click(options?: { timeout?: number }): Promise<void>;
-  textContent(options?: { timeout?: number }): Promise<string | null>;
-}
-
-interface PwApiResponse {
-  dispose(): Promise<void>;
-  ok(): boolean;
-  status(): number;
-  headers(): Record<string, string>;
-  json(): Promise<unknown>;
-}
-
-interface PwRoute {
-  request(): { method(): string; url(): string };
-  continue(): Promise<void>;
-  abort(errorCode?: string): Promise<void>;
-}
-
-interface PwResponse {
-  ok(): boolean;
-  status(): number;
-  url(): string;
-  request(): { method(): string };
-}
-
-interface PwPage {
-  url(): string;
-  isClosed(): boolean;
-  waitForURL(
-    predicate: (url: URL) => boolean,
-    options: { timeout: number; waitUntil: "commit" },
-  ): Promise<void>;
-  goto(url: string, options?: { waitUntil?: "domcontentloaded" | "load"; timeout?: number }): Promise<unknown>;
-  locator(selector: string): PwLocator;
-  getByLabel(text: string): PwLocator;
-  getByRole(
-    role: "heading" | "button",
-    options?: { level?: number; name?: string; exact?: boolean },
-  ): PwLocator;
-  waitForLoadState(state?: "domcontentloaded" | "load", options?: { timeout?: number }): Promise<void>;
-  waitForResponse(predicate: (res: PwResponse) => boolean, options?: { timeout?: number }): Promise<PwResponse>;
-  waitForEvent(event: "popup", options?: { timeout?: number }): Promise<PwPage>;
-}
-
-interface PwContext {
-  pages(): PwPage[];
-  newPage(): Promise<PwPage>;
-  route(url: string, handler: (route: PwRoute) => Promise<void>): Promise<void>;
-  request: {
-    get(url: string, options?: { timeout?: number; maxRedirects: number }): Promise<PwApiResponse>;
-    post(url: string, options: { timeout: number; maxRedirects: number; headers: Record<string, string>;
-      data: Record<string, unknown> }): Promise<PwApiResponse>;
-  };
-  close(): Promise<void>;
-}
 
 interface PwChromium {
   launchPersistentContext(
@@ -148,10 +87,6 @@ async function openIsolatedPlaywrightSession(
   const chromium = loadWizardPlaywright();
   const profileDir = await mkdtemp(join(externalTmpdir, "pirate-wizard-driver-profile-"));
   let context: PwContext | undefined;
-  let allowPairOnce = true;
-  const gate = createDriverPostGate();
-  let verify: ((view: Record<string, any>, action: string) => boolean) | undefined;
-
   try {
     context = await chromium.launchPersistentContext(profileDir, {
       headless: false,
@@ -165,171 +100,13 @@ async function openIsolatedPlaywrightSession(
       },
       viewport: { width: 1280, height: 860 },
     });
-    // Block all mutating POSTs (including mount auto-effects during /pair redirect)
-    // except a single POST /pair, until the current checkpoint is verified.
-    await context.route(`${origin}/**`, async (route) => {
-      const method = route.request().method();
-      const pathname = new URL(route.request().url()).pathname;
-      if (method === "GET" || method === "HEAD") {
-        await route.continue();
-        return;
+    return await bindWizardBrowser(origin, context, async () => {
+      try {
+        await context?.close();
+      } finally {
+        await rm(profileDir, { recursive: true, force: true });
       }
-      if (method === "POST" && pathname === "/pair" && allowPairOnce) {
-        allowPairOnce = false;
-        await route.continue();
-        return;
-      }
-      if (method === "POST" && pathname.startsWith("/api/web2/") && route.request().url() === origin + pathname) {
-        const action = pathname.slice("/api/web2/".length);
-        const allowed = await gate.permit(action, async () => {
-          const state = await session.readState();
-          if (!state.ok) return false;
-          const view = state.snapshot.view as Record<string, any>;
-          if (view.busy !== false || view.registrationRetryRequired !== false ||
-              view.installationUnconfirmed !== false || !verify?.(view, action)) return false;
-          if (action !== "reconcile") return true;
-          const ops = view.enrollment?.operations;
-          return view.enrollmentStep === "settle" && Array.isArray(ops) && ops.length === 1 &&
-            ops[0].kind === "registration" && ops[0].state === "dispatched" && !!ops[0].transactionHash;
-        }).catch(() => false);
-        if (allowed) return route.continue();
-      }
-      await route.abort("blockedbyclient");
     });
-
-    const page = context.pages()[0] ?? (await context.newPage());
-
-    const assertPageOrigin = () => {
-      if (new URL(page.url()).origin !== origin) throw new Error("invalid_origin");
-    };
-    let signingOrigin: string | null = null;
-    let prompt: PwPage | null = null;
-    async function postCheckpoint(action: "installation-observe" | "publishing-prepare", snapshot: PairedStateSnapshot) {
-      assertPageOrigin();
-      const { revision, selection } = snapshot.view;
-      if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
-          !/^[a-f0-9]{64}$/.test(snapshot.csrf)) return false;
-      const data = action === "installation-observe" ? { revision } :
-        { revision, ownerWallet: (selection as { controller: string }).controller, rolesReviewed: true };
-      const response = await context!.request.post(origin + "/api/web2/" + action, {
-        timeout: 180_000, maxRedirects: 0, data,
-        headers: { Origin: origin, "Content-Type": "application/json", "X-Wizard-Token": snapshot.csrf },
-      });
-      try { return response.ok(); }
-      finally { await response.dispose(); }
-    }
-
-    const session: DriverBrowserSession = {
-      allowMutations(scope, check) {
-        gate.set(scope);
-        verify = check;
-      },
-      activationHeld: gate.activationHeld,
-      observeInstallation: snapshot => postCheckpoint("installation-observe", snapshot),
-      preparePublishing: snapshot => postCheckpoint("publishing-prepare", snapshot),
-      async goto(url: string) {
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      },
-      async hasPairingForm() {
-        assertPageOrigin();
-        if (page.url() !== origin + "/") return false;
-        const inputCount = await page.locator('form[action="/pair"] input[name="code"]').count();
-        const btnCount = await page.getByRole("button", { name: "Connect", exact: true }).count();
-        return inputCount > 0 && btnCount > 0;
-      },
-      async submitPairingCode(code: string) {
-        await page.locator('form[action="/pair"] input[name="code"]').first().fill(code, { timeout: 10_000 });
-        await page.getByRole("button", { name: "Connect", exact: true }).first().click({ timeout: 10_000 });
-        await page.waitForLoadState("domcontentloaded", { timeout: 15_000 });
-        return !(await page.locator('form[action="/pair"] input[name="code"]').count());
-      },
-      async readState() {
-        assertPageOrigin();
-        const res = await context!.request.get(`${origin}/api/web2/state`, {
-          timeout: 10_000,
-          maxRedirects: 0,
-        });
-        try {
-          if (!res.ok()) return { ok: false as const, status: res.status() };
-          const body = (await res.json()) as Record<string, unknown>;
-          if (
-            body.available !== true ||
-            typeof body.csrf !== "string" ||
-            !body.view ||
-            typeof body.view !== "object"
-          ) {
-            return { ok: false as const, status: 500 };
-          }
-          const view = body.view as Record<string, unknown>;
-          if (view.schema !== "pirate.web2-wizard-view/1") return { ok: false as const, status: 500 };
-          signingOrigin = typeof view.signingOrigin === "string" ? view.signingOrigin : null;
-          const remRaw = res.headers()["x-pirate-session-remaining-seconds"];
-          const sessionRemainingSeconds = remRaw && /^\d+$/.test(remRaw) ? Number(remRaw) : undefined;
-          const snapshot: PairedStateSnapshot = {
-            csrf: body.csrf,
-            view: body.view as Record<string, unknown>,
-            sessionRemainingSeconds,
-          };
-          return { ok: true as const, snapshot };
-        } finally {
-          await res.dispose();
-        }
-      },
-      async currentHeading() {
-        const heading = page.getByRole("heading", { level: 1 });
-        if ((await heading.count()) === 0) return null;
-        const text = await heading.first().textContent({ timeout: 5_000 });
-        return text?.trim() ?? null;
-      },
-      async hasStoppedAlert() {
-        return (await page.locator('[data-reason], [role="alert"]').count()) > 0;
-      },
-      async fillField(label: string, value: string) {
-        assertPageOrigin();
-        await page.getByLabel(label).first().fill(value, { timeout: 10_000 });
-      },
-      async clickButton(label: string) {
-        await page.getByRole("button", { name: label, exact: true }).first().click({ timeout: 10_000 });
-      },
-      async clickButtonAndWaitAction(label: string, action: string, timeoutMs: number) {
-        const expectedUrl = `${origin}/api/web2/${action}`;
-        const [res] = await Promise.all([
-          page.waitForResponse((res) => res.request().method() === "POST" && res.url() === expectedUrl, {
-            timeout: timeoutMs,
-          }),
-          page.getByRole("button", { name: label, exact: true }).click({ timeout: 10_000 }),
-        ]);
-        return { ok: res.ok(), status: res.status() };
-      },
-      async clickButtonAndWaitPopup(label: string, timeoutMs: number) {
-        if (!signingOrigin || !signingOrigin.startsWith("https://")) return false;
-        const deadline = Date.now() + timeoutMs;
-        const [popup] = await Promise.all([
-          page.waitForEvent("popup", { timeout: timeoutMs }).catch(() => null),
-          page.getByRole("button", { name: label, exact: true }).click({ timeout: 10_000 }),
-        ]);
-        if (!popup || popup.isClosed()) return false;
-        try {
-          await popup.waitForURL(
-            (url) => url.origin === signingOrigin && url.pathname === "/operator-signing",
-            { timeout: Math.max(1, deadline - Date.now()), waitUntil: "commit" },
-          );
-          prompt = popup;
-          return !popup.isClosed();
-        } catch {
-          return false;
-        }
-      },
-      promptClosed: () => prompt?.isClosed() ?? false,
-      async close() {
-        try {
-          await context?.close();
-        } finally {
-          await rm(profileDir, { recursive: true, force: true });
-        }
-      },
-    };
-    return session;
   } catch (error) {
     try {
       await context?.close();

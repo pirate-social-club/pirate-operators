@@ -2,7 +2,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
 import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";
-import { canonical, insist, object } from "../../packages/community/common.ts";
+import { canonical, CommunityError, insist, object } from "../../packages/community/common.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { enrollmentTypedData, parseEnrollment } from "../../packages/community/hosted-enrollment.ts";
 import { unsignedInstallationPlanCommitment, installationPlanCommitmentTypedData, type Web2InstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
@@ -59,8 +59,20 @@ export async function checkRegisteredInstallApproval(chain: Web2ChainAuthority, 
     data: installationPlanCommitmentTypedData(parseWeb2ProfileDocument(enrollment.profile), expected),
     blockNumber, signature: controllerSignature });
   const block = await chain.client.getBlock({blockNumber}), now = chain.now();
-  insist(block.hash === evidence.safeBlockHash && block.timestamp <= now &&
-    now - block.timestamp <= chain.maxSafeBlockAgeSeconds, "install_safe_view_unavailable", 503);
+  insist(
+    block.hash === evidence.safeBlockHash && block.timestamp <= now,
+    "install_safe_view_unavailable",
+    503,
+  );
+  if (now - block.timestamp > chain.maxSafeBlockAgeSeconds) {
+    const error = new CommunityError("install_safe_view_unavailable", 503);
+    error.cause = {
+      reason: "safe_block_stale",
+      evaluatedAt: now,
+      safeBlockAgeSeconds: now - block.timestamp,
+    };
+    throw error;
+  }
   insist(valid, "controller_proof_invalid", 403);
 }
 

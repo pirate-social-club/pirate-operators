@@ -1168,115 +1168,170 @@ process.on("SIGINT", stop);
       mounts: containerMounts,
     };
 
-    const dockerStatePath = join(sandbox, "docker-state.json");
+    const { hostname } = await import("node:os");
+    const hostName = hostname();
+    const shQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+    const dockerStatePath = join(sandbox, "docker-state.sh");
     const containerId = sha(`container:${installationId}:${containerKey}`);
     await writeFile(
       dockerStatePath,
-      JSON.stringify({
-        created: false,
-        containerId,
-        running: false,
-        pid: 0,
-        startedAt: "",
-        exitCode: 0,
-        startCount: 0,
-      }) + "\n",
+      [
+        "CREATED=0",
+        `CONTAINER_ID=${shQuote(containerId)}`,
+        "RUNNING=0",
+        "PID=0",
+        "STARTED_AT=''",
+        "EXIT_CODE=0",
+        "START_COUNT=0",
+        "",
+      ].join("\n"),
       { mode: 0o600 },
     );
 
-    const fakeDockerPath = join(sandbox, "fake-docker.mjs");
+    const infoJson = JSON.stringify({
+      ID: daemonId,
+      Name: hostName,
+      OSType: "linux",
+      Architecture: "x86_64",
+      ServerVersion: "27.0.0-fixture",
+      KernelVersion: "6.8.0-fixture",
+      Driver: "overlay2",
+      CgroupVersion: "2",
+    });
+    const networkInspectJson = JSON.stringify([
+      { Id: containerSpec.network, Driver: "bridge", Scope: "local" },
+    ]);
+    const inspectRowPrefix =
+      JSON.stringify({
+        Id: containerId,
+        Name: "/" + containerSpec.name,
+        Mounts: containerSpec.mounts.map((m) => ({
+          Source: m.source,
+          Destination: m.target,
+          RW: !m.readOnly,
+        })),
+        Image: containerSpec.imageId,
+        Config: configObj,
+        HostConfig: {
+          Privileged: false,
+          ReadonlyRootfs: true,
+          PidMode: "",
+          RestartPolicy: { Name: "no" },
+          CapDrop: ["ALL"],
+        },
+      }).slice(0, -1) + ',"State":{';
+
+    const fakeDockerPath = join(sandbox, "fake-docker.sh");
     await writeFile(
       fakeDockerPath,
-      `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
-import { hostname } from "node:os";
+      `#!/bin/sh
+set -eu
+umask 077
 
-const STATE = ${JSON.stringify(dockerStatePath)};
-const SPEC = ${JSON.stringify({
-        name: containerSpec.name,
-        imageId: containerSpec.imageId,
-        network: containerSpec.network,
-        mounts: containerSpec.mounts,
-        configObj,
-        daemonId,
-      })};
-const args = process.argv.slice(2);
-let i = 0;
-while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
-const cmd = args.slice(i);
-const load = () => JSON.parse(readFileSync(STATE, "utf8"));
-const save = (s) => writeFileSync(STATE, JSON.stringify(s) + "\\n");
-const isAlive = (pid) => {
-  if (!pid || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
-};
+STATE=${shQuote(dockerStatePath)}
+INFO_JSON=${shQuote(infoJson)}
+NETWORK_INSPECT_JSON=${shQuote(networkInspectJson)}
+INSPECT_PREFIX=${shQuote(inspectRowPrefix)}
+OWNER_PID=${process.pid}
 
-if (cmd[0] === "info") {
-  process.stdout.write(JSON.stringify({
-    ID: SPEC.daemonId,
-    Name: hostname(),
-    OSType: "linux",
-    Architecture: "x86_64",
-    ServerVersion: "27.0.0-fixture",
-    KernelVersion: "6.8.0-fixture",
-    Driver: "overlay2",
-    CgroupVersion: "2",
-  }));
-} else if (cmd[0] === "network" && cmd[1] === "inspect") {
-  process.stdout.write(JSON.stringify([{ Id: SPEC.network, Driver: "bridge", Scope: "local" }]));
-} else if (cmd[0] === "container" && cmd[1] === "ls") {
-  const s = load();
-  if (s.created) process.stdout.write(s.containerId + "\\n");
-} else if (cmd[0] === "container" && cmd[1] === "create") {
-  const s = load();
-  s.created = true;
-  s.running = false;
-  s.pid = 0;
-  save(s);
-  process.stdout.write(s.containerId + "\\n");
-} else if (cmd[0] === "inspect") {
-  const s = load();
-  const alive = s.running && isAlive(s.pid);
-  if (s.running && !alive) { s.running = false; s.pid = 0; save(s); }
-  const row = {
-    Id: s.containerId,
-    Name: "/" + SPEC.name,
-    Mounts: SPEC.mounts.map((m) => ({ Source: m.source, Destination: m.target, RW: !m.readOnly })),
-    Image: SPEC.imageId,
-    Config: SPEC.configObj,
-    HostConfig: {
-      Privileged: false,
-      ReadonlyRootfs: true,
-      PidMode: "",
-      RestartPolicy: { Name: "no" },
-      CapDrop: ["ALL"],
-    },
-    State: {
-      Status: alive ? "running" : s.startCount > 0 ? "exited" : "created",
-      Running: alive,
-      Paused: false,
-      Restarting: false,
-      Dead: false,
-      Pid: alive ? s.pid : 0,
-      ExitCode: s.exitCode,
-      StartedAt: s.startedAt,
-    },
-  };
-  process.stdout.write(JSON.stringify(cmd.includes("--format") ? row : [row]) + "\\n");
-} else if (cmd[0] === "container" && cmd[1] === "start") {
-  const s = load();
-  if (!s.running) {
-    s.startCount++;
-    s.running = true;
-    s.pid = ${process.pid};
-    s.startedAt = new Date(Date.now() + s.startCount * 1000).toISOString();
-    save(s);
-  }
-  process.stdout.write(s.containerId + "\\n");
-} else {
-  process.exit(1);
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host|--config)
+      if [ "$#" -ge 2 ]; then
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+load_state() {
+  . "$STATE"
 }
+
+save_state() {
+  tmp_state="\${STATE}.tmp.$$"
+  printf "CREATED=%s\\nCONTAINER_ID='%s'\\nRUNNING=%s\\nPID=%s\\nSTARTED_AT='%s'\\nEXIT_CODE=%s\\nSTART_COUNT=%s\\n" "$CREATED" "$CONTAINER_ID" "$RUNNING" "$PID" "$STARTED_AT" "$EXIT_CODE" "$START_COUNT" > "$tmp_state"
+  mv -f "$tmp_state" "$STATE"
+}
+
+is_alive() {
+  [ -n "$1" ] && [ "$1" -gt 0 ] 2>/dev/null && kill -0 "$1" 2>/dev/null
+}
+
+cmd0="\${1-}"
+cmd1="\${2-}"
+
+if [ "$cmd0" = "info" ]; then
+  printf '%s' "$INFO_JSON"
+elif [ "$cmd0" = "network" ] && [ "$cmd1" = "inspect" ]; then
+  printf '%s' "$NETWORK_INSPECT_JSON"
+elif [ "$cmd0" = "container" ] && [ "$cmd1" = "ls" ]; then
+  load_state
+  if [ "$CREATED" -eq 1 ]; then
+    printf '%s\\n' "$CONTAINER_ID"
+  fi
+elif [ "$cmd0" = "container" ] && [ "$cmd1" = "create" ]; then
+  load_state
+  CREATED=1
+  RUNNING=0
+  PID=0
+  save_state
+  printf '%s\\n' "$CONTAINER_ID"
+elif [ "$cmd0" = "inspect" ]; then
+  load_state
+  alive=0
+  if [ "$RUNNING" -eq 1 ] && is_alive "$PID"; then
+    alive=1
+  elif [ "$RUNNING" -eq 1 ]; then
+    RUNNING=0
+    PID=0
+    save_state
+  fi
+  if [ "$alive" -eq 1 ]; then
+    status="running"
+    running_json="true"
+    reported_pid="$PID"
+  else
+    if [ "$START_COUNT" -gt 0 ]; then
+      status="exited"
+    else
+      status="created"
+    fi
+    running_json="false"
+    reported_pid="0"
+  fi
+  has_format=0
+  for arg in "$@"; do
+    if [ "$arg" = "--format" ]; then
+      has_format=1
+      break
+    fi
+  done
+  if [ "$has_format" -eq 1 ]; then
+    printf '%s"Status":"%s","Running":%s,"Paused":false,"Restarting":false,"Dead":false,"Pid":%s,"ExitCode":%s,"StartedAt":"%s"}}\\n' "$INSPECT_PREFIX" "$status" "$running_json" "$reported_pid" "$EXIT_CODE" "$STARTED_AT"
+  else
+    printf '[%s"Status":"%s","Running":%s,"Paused":false,"Restarting":false,"Dead":false,"Pid":%s,"ExitCode":%s,"StartedAt":"%s"}}]\\n' "$INSPECT_PREFIX" "$status" "$running_json" "$reported_pid" "$EXIT_CODE" "$STARTED_AT"
+  fi
+elif [ "$cmd0" = "container" ] && [ "$cmd1" = "start" ]; then
+  load_state
+  if [ "$RUNNING" -ne 1 ]; then
+    START_COUNT=$((START_COUNT + 1))
+    RUNNING=1
+    PID="$OWNER_PID"
+    now_epoch=$(date -u +%s)
+    start_epoch=$((now_epoch + START_COUNT))
+    STARTED_AT=$(date -u -d "@$start_epoch" +%Y-%m-%dT%H:%M:%S.000Z)
+    save_state
+  fi
+  printf '%s\\n' "$CONTAINER_ID"
+else
+  exit 1
+fi
 `,
       { mode: 0o700 },
     );

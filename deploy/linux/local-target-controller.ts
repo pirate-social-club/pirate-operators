@@ -8,6 +8,15 @@ import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdenti
 import {assertStartAllowed,createMaintenanceGuard} from "./maintenance-guard.ts";
 import {containerProcessEvidence,requireObserverHostFrame,requireLifetimeAbsent} from "./writer-evidence.ts";
 import {readPrivateJSON,canonicalDigest,evidenceId} from "./installed-records.ts";
+import {
+  assertContainerMatchesSpecImage,
+  classifyDockerStoreMode,
+  DOCKER_STORE_CLASSIC,
+  readDockerOciImageBinding,
+  verifyDaemonImageForSpec,
+  type DockerStoreMode,
+  type VerifiedDockerImageIdentity,
+} from "./docker-image-identity.ts";
 
 export const CONTAINER_STOP_BUDGET_MS = 45_000;
 export const CONTAINER_START_BUDGET_MS = 45_000;
@@ -35,7 +44,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   assert.equal(await realpath(config.socket),config.socket);
   const socket=await lstat(config.socket);assert(socket.isSocket(),"local_docker_socket_required");
   assert(config.environment.HOME && !("DOCKER_HOST" in config.environment) && !("DOCKER_CONTEXT" in config.environment));
-  let sequence=0,closed=false;
+  let sequence=0,closed=false,lastDaemonInfo:unknown=null;
   async function command(args:string[],signal:AbortSignal,seconds=45,assertCurrent?:()=>Promise<void>) {
     const readOnly=args[0]==="info" || args[0]==="inspect" ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
@@ -55,29 +64,53 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   }
   async function daemon(signal:AbortSignal) {
     const value=JSON.parse((await command(["info","--format","{{json .}}"],signal)).text);
-    assert(value.ID===config.daemonId && value.Name===hostname(),"actual_daemon_changed");return value;
+    assert(value.ID===config.daemonId && value.Name===hostname(),"actual_daemon_changed");
+    lastDaemonInfo=value;return value;
   }
-  async function all(signal:AbortSignal):Promise<any[]> {
-    await daemon(signal);
+  async function allWithEngine(signal:AbortSignal):Promise<{engine:any;rows:any[]}> {
+    const engine=await daemon(signal);
     const ids=(await command(["container","ls","--all","--quiet","--no-trunc"],signal)).text.trim().split(/\s+/).filter(Boolean);
     assert(ids.length<=10000 && ids.every(x=>/^[a-f0-9]{64}$/.test(x)));
-    if(!ids.length)return [];
+    if(!ids.length)return {engine,rows:[]};
     // Foreign containers are inspected only for identity and mount conflicts.
     // Their environment/configuration can contain unrelated service secrets.
     const selected=config.containers.map(x=>`(eq .Name ${JSON.stringify("/"+x.name)})`).join(" ");
     const format=`{"Id":{{json .Id}},"Name":{{json .Name}},"Mounts":{{json .Mounts}}`+
       `{{if or ${selected}}},"Image":{{json .Image}},"Config":{{json .Config}},"HostConfig":{{json .HostConfig}},"State":{{json .State}}{{end}}}`;
     const rows=(await command(["inspect","--type","container","--format",format,...ids],signal)).text.trim().split("\n").map(line=>JSON.parse(line));
-    assert(rows.length===ids.length && new Set(rows.map(x=>x.Id)).size===ids.length && rows.every(x=>ids.includes(x.Id)));return rows;
+    assert(rows.length===ids.length && new Set(rows.map(x=>x.Id)).size===ids.length && rows.every(x=>ids.includes(x.Id)));return {engine,rows};
+  }
+  async function all(signal:AbortSignal):Promise<any[]> {
+    return (await allWithEngine(signal)).rows;
   }
   const overlaps=(a:string,b:string)=>a===b || a.startsWith(b+"/") || b.startsWith(a+"/");
-  async function owned(spec:InstalledContainer,rows:any[]) {
+  async function resolveStoreMode(signal:AbortSignal):Promise<DockerStoreMode> {
+    if(lastDaemonInfo===null)await daemon(signal);
+    return classifyDockerStoreMode(lastDaemonInfo);
+  }
+  async function resolveSpecImage(spec:InstalledContainer,signal:AbortSignal):Promise<VerifiedDockerImageIdentity> {
+    assert(/^sha256:[a-f0-9]{64}$/.test(spec.imageId));
+    const storeMode=await resolveStoreMode(signal);
+    if(storeMode===DOCKER_STORE_CLASSIC) {
+      return {storeMode,canonicalImageId:spec.imageId,daemonImageId:spec.imageId,binding:null};
+    }
+    const binding=await readDockerOciImageBinding(config.resourceDirectory,spec.imageId);
+    assert(binding!==null,"containerd_image_binding_required");
+    const imgRows=JSON.parse((await command(["inspect","--type","image",binding.manifestDigest],signal)).text);
+    assert(Array.isArray(imgRows) && imgRows.length===1,"containerd_daemon_image_missing");
+    return verifyDaemonImageForSpec({
+      storeMode,canonicalImageId:spec.imageId,binding,daemonImage:imgRows[0],
+      expectedLaunch:{user:spec.user,argv:spec.argv},
+    });
+  }
+  async function owned(spec:InstalledContainer,rows:any[],signal:AbortSignal) {
     const found=rows.filter(x=>x.Name==="/"+spec.name);assert(found.length<=1,"ambiguous_container_name");
     if(!found.length)return null;
     const row=found[0];
+    const identity=await resolveSpecImage(spec,signal);
     assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
-      row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
-      canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
+      row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+    assertContainerMatchesSpecImage(row,identity,spec.configurationDigest,"container_identity_or_config_conflict");
     assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
       row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
     assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
@@ -91,22 +124,26 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       .filter(row=>row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r))))
       .map(row=>({id:String(row.Id),name:String(row.Name)}));
   }
-  async function inspect(signal:AbortSignal) {
-    const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+  async function inspectWithEngine(signal:AbortSignal) {
+    const {engine,rows}=await allWithEngine(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    await resolveStoreMode(signal);
     for(const row of rows) {
       const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
       assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
     }
     const resources=[];
-    for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows)});
+    for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows,signal)});
     const machine=(await readFile("/etc/machine-id","utf8")).trim();assert(/^[a-f0-9]{32}$/.test(machine));
     const fingerprint=canonicalDigest({machineId:machine,daemonId:config.daemonId,installationId:config.installationId,stateRoot:config.stateRoot});
-    return {fingerprint,resources,platform:platform(),architecture:arch()};
+    return {engine,result:{fingerprint,resources,platform:platform(),architecture:arch()}};
+  }
+  async function inspect(signal:AbortSignal) {
+    return (await inspectWithEngine(signal)).result;
   }
   return {
     config,command,inspect,inspectStateRootWriters,
     async inspectHost(signal:AbortSignal) {
-      const result=await inspect(signal),operatingSystem=await readFile("/etc/os-release","utf8"),engine=await daemon(signal);
+      const {engine,result}=await inspectWithEngine(signal),operatingSystem=await readFile("/etc/os-release","utf8");
       // Distribution branding is evidence, not an application capability. The
       // selected daemon, native binaries, permissions, mounts and actual host
       // journey remain independently checked; this is not universal support.
@@ -134,17 +171,19 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           assert(allowed.some(x=>mount.source===x || mount.source.startsWith(x+"/")),"unapproved_mount_root");
           assert.equal(await realpath(mount.source),mount.source);
         }
+        const identity=await resolveSpecImage(spec,signal);
         const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
           "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
-        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        args.push("--entrypoint",spec.argv[0]!,identity.daemonImageId,...spec.argv.slice(1));
         await lease.record("container-create-intent",{resourceKey:spec.key,name:spec.name,configurationDigest:spec.configurationDigest});
         // Any lost reply retains intent and named resource; never silently rerun.
         const result=await command(args,signal,90,assertCurrent),id=result.text.trim();assert(/^[a-f0-9]{64}$/.test(id));
         const actual=JSON.parse((await command(["inspect","--type","container",id],signal)).text)[0];
-        assert(actual.Id===id && actual.Image===spec.imageId && canonicalDigest(actual.Config)===spec.configurationDigest,"created_container_mismatch");
+        assert(actual && actual.Id===id,"created_container_mismatch");
+        assertContainerMatchesSpecImage(actual,identity,spec.configurationDigest,"created_container_mismatch");
         await createJSON(config.resourceDirectory,evidenceId(spec.key),{id,key:spec.key,name:spec.name,
           installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
       }
@@ -225,7 +264,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           await syncDirectory(config.resourceDirectory);
           continue;
         }
-        const actual=await owned(spec,rows);
+        const actual=await owned(spec,rows,signal);
         assert(actual && !actual.State.Running && actual.State.Pid===0 && actual.State.ExitCode===0 &&
           !actual.State.Paused && !actual.State.Restarting && !actual.State.Dead,"writers_not_cleanly_stopped");
         await lease.record("container-retire-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id});
@@ -250,7 +289,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       const maintenance=await createMaintenanceGuard(config.maintenanceDirectory,lease);await maintenance.enterMaintenance();
       const beforeRows=await all(signal),processes=[];
       const beforeResources:Array<{spec:InstalledContainer;actual:any}>=[];
-      for(const spec of config.containers) beforeResources.push({spec,actual:await owned(spec,beforeRows)});
+      for(const spec of config.containers) beforeResources.push({spec,actual:await owned(spec,beforeRows,signal)});
       for(const row of [...beforeResources].sort((a,b)=>Number(b.spec.ingress)-Number(a.spec.ingress))) {
         if(!row.actual) continue;
         assert(!row.actual.State.Paused && !row.actual.State.Restarting,"writers_not_cleanly_stopped");
@@ -263,7 +302,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           } catch(err) {
             // If the container crashed/exited right as stop ran, re-verify in scans below.
             const recheckRows=await all(signal);
-            const rechecked=await owned(row.spec,recheckRows);
+            const rechecked=await owned(row.spec,recheckRows,signal);
             if(!rechecked || rechecked.State.Running || rechecked.State.Restarting || rechecked.State.Pid!==0) throw err;
           }
         }
@@ -278,7 +317,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         await maintenance.assertMaintenanceHeld();
         const rows=await all(signal);
         const resources:Array<{spec:InstalledContainer;actual:any}>=[];
-        for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows)});
+        for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows,signal)});
         assert(resources.every(x=>x.actual===null || (!x.actual.State.Running && !x.actual.State.Restarting && !x.actual.State.Paused && x.actual.State.Pid===0)),"writers_not_cleanly_stopped");
         observed=resources.map(x=>x.actual?{
           key:x.spec.key,
@@ -323,7 +362,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           }
           continue;
         }
-        const actual=await owned(spec,rows);
+        const actual=await owned(spec,rows,signal);
         assert(actual && !actual.State.Running && !actual.State.Restarting && !actual.State.Paused && actual.State.Pid===0,"writers_not_cleanly_stopped");
         await lease.record("container-retire-restore-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id,exitCode:actual.State.ExitCode});
         try {
@@ -364,8 +403,12 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           assert.equal(await realpath(mount.source),mount.source);
         }
         // Verify packaged successor image exists locally on the daemon before stopping gen-1.
-        const imgRows=JSON.parse((await command(["inspect","--type","image",spec.imageId],signal)).text);
-        assert(Array.isArray(imgRows) && imgRows.length===1 && imgRows[0].Id===spec.imageId,"successor_image_missing_on_daemon");
+        const identity=await resolveSpecImage(spec,signal);
+        if(identity.storeMode===DOCKER_STORE_CLASSIC) {
+          const imgRows=JSON.parse((await command(["inspect","--type","image",identity.daemonImageId],signal)).text);
+          assert(Array.isArray(imgRows) && imgRows.length===1,"successor_image_missing_on_daemon");
+          verifyDaemonImageForSpec({storeMode:identity.storeMode,canonicalImageId:spec.imageId,binding:null,daemonImage:imgRows[0]});
+        }
         // Verify daemon-effective container Config matches the signed configurationDigest
         // via a zero-mount, non-starting probe container removed immediately in finally.
         const probeName=`${spec.name.slice(0,72)}-pf-${randomBytes(6).toString("hex")}`;
@@ -373,13 +416,13 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
-        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        args.push("--entrypoint",spec.argv[0]!,identity.daemonImageId,...spec.argv.slice(1));
         const probeId=(await command(args,signal,45,assertCurrent)).text.trim();
         assert(/^[a-f0-9]{64}$/.test(probeId),"successor_preflight_probe_invalid");
         try {
           const probe=JSON.parse((await command(["inspect","--type","container",probeId],signal)).text)[0];
-          assert(probe && probe.Id===probeId && probe.Image===spec.imageId &&
-            canonicalDigest(probe.Config)===spec.configurationDigest,"successor_daemon_config_digest_mismatch");
+          assert(probe && probe.Id===probeId,"successor_daemon_config_digest_mismatch");
+          assertContainerMatchesSpecImage(probe,identity,spec.configurationDigest,"successor_daemon_config_digest_mismatch");
           verified.push({key:spec.key,imageId:spec.imageId,configurationDigest:spec.configurationDigest});
         } finally {
           await command(["container","rm",probeId],AbortSignal.timeout(45_000),45,assertCurrent).catch(()=>{});
@@ -451,6 +494,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       await assertStartAllowed(config.maintenanceDirectory);
       const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+      await resolveStoreMode(signal);
       let anyAlreadyStarted=false;
       for(const row of rows) {
         const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
@@ -458,13 +502,19 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       }
       for(const spec of config.containers) {
         await lease.assertHeld();await assertStartAllowed(config.maintenanceDirectory);
+        const identity=await resolveSpecImage(spec,signal);
         const found=rows.filter(x=>x.Name==="/"+spec.name);
         assert(found.length<=1,"ambiguous_container_name");
         if(found.length===1) {
           const row=found[0];
           assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
-            row.Config.Labels["io.pirate.resource"]===spec.key && row.Image===spec.imageId &&
-            canonicalDigest(row.Config)===spec.configurationDigest,"container_identity_or_config_conflict");
+            row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
+          assertContainerMatchesSpecImage(row,identity,spec.configurationDigest,"container_identity_or_config_conflict");
+          if(identity.storeMode!==DOCKER_STORE_CLASSIC) {
+            const fullRow=JSON.parse((await command(["inspect","--type","container",row.Id],signal)).text)[0];
+            assert(fullRow && fullRow.Id===row.Id,"container_identity_or_config_conflict");
+            assertContainerMatchesSpecImage(fullRow,identity,spec.configurationDigest,"container_identity_or_config_conflict");
+          }
           assert(row.HostConfig.Privileged===false && row.HostConfig.ReadonlyRootfs===true && row.HostConfig.PidMode!=="host" &&
             row.HostConfig.RestartPolicy.Name==="no" && row.HostConfig.CapDrop.includes("ALL"),"container_privilege_or_restart_policy_changed");
           assert.deepEqual(row.Mounts.map((m:any)=>({source:m.Source,target:m.Destination,readOnly:!m.RW})).sort((a:any,b:any)=>a.target<b.target?-1:1),
@@ -505,11 +555,12 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
-        args.push("--entrypoint",spec.argv[0]!,spec.imageId,...spec.argv.slice(1));
+        args.push("--entrypoint",spec.argv[0]!,identity.daemonImageId,...spec.argv.slice(1));
         await lease.record("container-create-intent",{resourceKey:spec.key,name:spec.name,configurationDigest:spec.configurationDigest});
         const result=await command(args,signal,90,assertCurrent),id=result.text.trim();assert(/^[a-f0-9]{64}$/.test(id));
         const actual=JSON.parse((await command(["inspect","--type","container",id],signal)).text)[0];
-        assert(actual.Id===id && actual.Image===spec.imageId && canonicalDigest(actual.Config)===spec.configurationDigest,"created_container_mismatch");
+        assert(actual && actual.Id===id,"created_container_mismatch");
+        assertContainerMatchesSpecImage(actual,identity,spec.configurationDigest,"created_container_mismatch");
         await createJSON(config.resourceDirectory,evidenceId(spec.key),{id,key:spec.key,name:spec.name,
           installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
       }

@@ -254,6 +254,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     // new attach), shown as a plain wait: no runner fact separates its steps.
     const plan = (await f.state()).installPlan!;
     restartPlan = { planId: plan.planId, planDigest: plan.planDigest, installationId: plan.installationId };
+    await page.getByRole("button", { name: "Review limits" }).click();
     await initiateWindow("Approve");
     await expect(heading(page, "Setup stopped")).toBeVisible();
     const publishing = (await f.state()).publishing!;

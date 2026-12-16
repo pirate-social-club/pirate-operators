@@ -40,6 +40,7 @@ export const NAMED_ONE_USE_EXEMPTIONS: readonly NamedExemptionSpec[] = Object.fr
   { name: "member_siwe_challenge", capSeconds: 300, impact: "auth", reason: "one-use 5m SIWE login challenge" },
   { name: "member_siwe_session", capSeconds: THIRTY_DAYS_SECONDS, impact: "auth", reason: "30d re-signable member SIWE session" },
   { name: "web2_directory_verification", capSeconds: THIRTY_DAYS_SECONDS, impact: "discovery", reason: "on-chain 30d MAX_WEB2_AGE cap; requires Directory recheck runner" },
+  { name: "web2_dns_challenge", capSeconds: 7 * 86_400, impact: "discovery", reason: "one-use 7d DNS ownership verification challenge" },
   { name: "hns_directory_verification", capSeconds: 86_400, impact: "discovery", reason: "on-chain 1d HNS verification cap; requires Directory recheck runner" },
   { name: "public_acme_tls", capSeconds: 90 * 86_400, impact: "site", reason: "~90d public HTTPS cert; requires Caddy ACME auto-renewal" },
   { name: "short_operational_leases", capSeconds: 300, impact: "request", reason: "automatic per-request leases and replay windows (60s-300s)" },

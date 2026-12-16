@@ -248,12 +248,53 @@ export interface Web2InstallationHostInputs {
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 export interface Web2InstalledService extends LinuxWeb2Installation {
-  resumeOriginal(): Promise<LinuxWeb2Observation | null>;
+  checkRegisteredApproval?(
+    selection: LinuxWeb2PlanSelection,
+    commitment: Parameters<
+      NonNullable<LinuxWeb2Installation["checkRegisteredApproval"]>
+    >[1],
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<void>;
+  prepare(
+    value: unknown,
+    reselection?: Parameters<LinuxWeb2Installation["prepare"]>[1],
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2PlanSummary>;
+  apply(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2Observation>;
+  checkPublishingActivation?(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<void>;
+  activatePublishing?(
+    selection: LinuxWeb2PlanSelection,
+    activationDigest: string,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2Observation>;
+  checkPrivatePracticeActivation?(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<void>;
+  activatePrivatePractice?(
+    selection: LinuxWeb2PlanSelection,
+    activationDigest: string,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2Observation & { restartElapsedMs?: number }>;
+  status(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2Observation>;
+  resumeOriginal(
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<LinuxWeb2Observation | null>;
   shutdownService(): Promise<void>;
 }
 export async function createWeb2Installation(
   input: Web2InstallationHostInputs,
   signal?: AbortSignal,
+  verificationScope?: InstalledArtifactVerificationScope,
 ): Promise<Web2InstalledService> {
   const { lease, signProfile, now, checkVacancy } = input;
   const selected = structuredClone({
@@ -277,6 +318,7 @@ export async function createWeb2Installation(
   const release = await verifyInstalledRelease(
     selected.release,
     selected.trust,
+    verificationScope,
   );
   assert(
     release.schema === "pirate.complete-linux-web2-release/1",
@@ -1088,16 +1130,23 @@ export async function createWeb2Installation(
     }
   }
   const service: Web2InstalledService = {
-    checkRegisteredApproval: (selection, commitment) =>
+    checkRegisteredApproval: (selection, commitment, verificationScope) =>
       exclusive(async () => {
         const { body, selectedBody } = await load(structuredClone(selection));
-        const { evidence } = await authorize(body.draft, body.planId, body.generation);
+        const { evidence } = await authorize(
+          body.draft,
+          body.planId,
+          body.generation,
+          false,
+          verificationScope,
+        );
         assert(evidence.schema === "pirate.linux-web2-enrollment-evidence/1", "registration_not_confirmed");
         await checkRegisteredInstallApproval(chain, body.draft, summary(selectedBody), commitment, evidence);
       }),
-    prepare: (value) =>
+    prepare: (value, _reselection, verificationScope) =>
       exclusive(async () => {
-        const verificationScope = createInstalledArtifactVerificationScope();
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value),
           planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
         const current = await authorize(
@@ -1105,7 +1154,7 @@ export async function createWeb2Installation(
           planId,
           selected.minimumGeneration,
           false,
-          verificationScope,
+          scope,
         );
         const old =
           await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
@@ -1116,7 +1165,7 @@ export async function createWeb2Installation(
             "original_web2_draft_changed",
           );
           await load(selectionFor(prior));
-          await authorize(draft, prior.planId, prior.generation, false, verificationScope);
+          await authorize(draft, prior.planId, prior.generation, false, scope);
           await retain(selected.planDirectory, "web2-original", old);
           return summary(prior);
         }
@@ -1149,19 +1198,20 @@ export async function createWeb2Installation(
             canonicalDigest(plan),
           "web2_profile_signer_changed_body",
         );
-        await authorize(draft, planId, plan.generation, false, verificationScope);
+        await authorize(draft, planId, plan.generation, false, scope);
         await retain(selected.planDirectory, "web2-original", signed);
         await lease.record("web2-original-profile-retained", summary(plan));
         return summary(plan);
       }),
-    apply: (selection) =>
+    apply: (selection, verificationScope) =>
       exclusive(async () => {
-        const verificationScope = createInstalledArtifactVerificationScope();
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
         const owned = structuredClone(selection),
           { body } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         const current = async () => {
-          await authorize(body.draft, body.planId, body.generation, false, verificationScope);
+          await authorize(body.draft, body.planId, body.generation, false, scope);
         };
         await current();
         let neverStarted = false;
@@ -1242,9 +1292,9 @@ export async function createWeb2Installation(
         await waitForUpstreamReadiness(body, current);
         await current();
         await ensurePublicIngress(current);
-        return observation(owned, verificationScope);
+        return observation(owned, scope);
       }),
-    checkPublishingActivation: (selection) =>
+    checkPublishingActivation: (selection, verificationScope) =>
       exclusive(async () => {
         const owned = structuredClone(selection),
           { body } = await load(owned);
@@ -1260,6 +1310,8 @@ export async function createWeb2Installation(
           body.draft,
           body.planId,
           body.generation,
+          false,
+          verificationScope,
         );
         const before = await controller.inspect(
           AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
@@ -1290,7 +1342,7 @@ export async function createWeb2Installation(
           409,
         );
       }),
-    activatePublishing(selection, activationDigest) {
+    activatePublishing(selection, activationDigest, verificationScope) {
       assert(
         typeof activationDigest === "string" &&
           activationDigest.length > 0 &&
@@ -1302,14 +1354,15 @@ export async function createWeb2Installation(
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
       const run = exclusive(async () => {
-        const verificationScope = createInstalledArtifactVerificationScope();
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
         const { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         if (!selected.activeUpgrade) {
           const startIntent = await optionalRecord(
             join(selected.planDirectory, "web2-start-intent.json"),
           );
-          if (!startIntent) return observation(owned, verificationScope);
+          if (!startIntent) return observation(owned, scope);
         }
         const signedActivation =
           await readSignedPublishingActivation(originalBody);
@@ -1333,7 +1386,7 @@ export async function createWeb2Installation(
               body.planId,
               body.generation,
               false,
-              verificationScope,
+              scope,
             )
           ).admission;
         const current = async () => {
@@ -1598,7 +1651,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned, verificationScope);
+        const result = await observation(owned, scope);
         insist(
           result.state === "running",
           "web2_publishing_capabilities_inactive",
@@ -1632,7 +1685,7 @@ export async function createWeb2Installation(
       inFlightActivation = { key, promise: run };
       return run;
     },
-    checkPrivatePracticeActivation: (selection) =>
+    checkPrivatePracticeActivation: (selection, verificationScope) =>
       exclusive(async () => {
         insist(
           selected.privatePracticeTemplate,
@@ -1654,6 +1707,7 @@ export async function createWeb2Installation(
           body.planId,
           body.generation,
           true,
+          verificationScope,
         );
         const before = await controller.inspect(
           AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
@@ -1684,7 +1738,7 @@ export async function createWeb2Installation(
           409,
         );
       }),
-    activatePrivatePractice(selection, activationDigest) {
+    activatePrivatePractice(selection, activationDigest, verificationScope) {
       insist(
         typeof activationDigest === "string" &&
           activationDigest.length > 0 &&
@@ -1700,7 +1754,8 @@ export async function createWeb2Installation(
       )
         return inFlightPrivatePracticeActivation.promise;
       const run = exclusive(async () => {
-        const verificationScope = createInstalledArtifactVerificationScope();
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
         insist(
           selected.privatePracticeTemplate,
           "web2_private_practice_template_unavailable",
@@ -1712,7 +1767,7 @@ export async function createWeb2Installation(
           const startIntent = await optionalRecord(
             join(selected.planDirectory, "web2-start-intent.json"),
           );
-          if (!startIntent) return observation(owned, verificationScope);
+          if (!startIntent) return observation(owned, scope);
         }
         const signedActivation =
           await readSignedPrivatePracticeActivation(originalBody);
@@ -1736,7 +1791,7 @@ export async function createWeb2Installation(
               body.planId,
               body.generation,
               false,
-              verificationScope,
+              scope,
             )
           ).admission;
         const current = async () => {
@@ -1996,7 +2051,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned, verificationScope);
+        const result = await observation(owned, scope);
         insist(
           result.state === "running",
           "web2_private_practice_capabilities_inactive",
@@ -2045,8 +2100,9 @@ export async function createWeb2Installation(
       inFlightPrivatePracticeActivation = { key, promise: run };
       return run;
     },
-    status: (selection) => observation(structuredClone(selection)),
-    async resumeOriginal() {
+    status: (selection, verificationScope) =>
+      observation(structuredClone(selection), verificationScope),
+    async resumeOriginal(verificationScope?: InstalledArtifactVerificationScope) {
       await open();
       await assertNoInProgressWeb2Upgrade(selected.planDirectory);
       const retained =
@@ -2068,7 +2124,7 @@ export async function createWeb2Installation(
           join(selected.planDirectory, "web2-start-intent.json"),
         ))
       )
-        return observation(selection);
+        return observation(selection, verificationScope);
       // A present malformed or wrong-plan restart intent must fail closed
       // rather than falling through to generic apply().
       const restartIntent = await readStrictRestartIntent(original);
@@ -2080,7 +2136,11 @@ export async function createWeb2Installation(
           409,
         );
         if (signedActivation.digest === restartIntent.activationDigest) {
-          return service.activatePublishing!(selection, signedActivation.digest);
+          return service.activatePublishing!(
+            selection,
+            signedActivation.digest,
+            verificationScope,
+          );
         }
         // Signed activation on disk superseded the pending restart intent (e.g.,
         // crash after writing successor B before replacing A's intent). Never
@@ -2088,14 +2148,15 @@ export async function createWeb2Installation(
         // strand the operator out of the Wizard: preserve running ingress if
         // already up and let explicit reconciliation apply verified B.
         return exclusive(async () => {
-          const verificationScope = createInstalledArtifactVerificationScope();
+          const scope =
+            verificationScope ?? createInstalledArtifactVerificationScope();
           const current = async () => {
             await authorize(
               active.draft,
               active.planId,
               active.generation,
               false,
-              verificationScope,
+              scope,
             );
           };
           await current();
@@ -2111,7 +2172,7 @@ export async function createWeb2Installation(
             staleActivationDigest: restartIntent.activationDigest,
             currentActivationDigest: signedActivation.digest,
           });
-          return observation(selection, verificationScope);
+          return observation(selection, scope);
         });
       }
       const ppRestartIntent =
@@ -2128,17 +2189,19 @@ export async function createWeb2Installation(
           return service.activatePrivatePractice!(
             selection,
             signedPrivatePractice.digest,
+            verificationScope,
           );
         }
         return exclusive(async () => {
-          const verificationScope = createInstalledArtifactVerificationScope();
+          const scope =
+            verificationScope ?? createInstalledArtifactVerificationScope();
           const current = async () => {
             await authorize(
               active.draft,
               active.planId,
               active.generation,
               false,
-              verificationScope,
+              scope,
             );
           };
           await current();
@@ -2157,10 +2220,10 @@ export async function createWeb2Installation(
               currentActivationDigest: signedPrivatePractice.digest,
             },
           );
-          return observation(selection, verificationScope);
+          return observation(selection, scope);
         });
       }
-      return service.apply(selection);
+      return service.apply(selection, verificationScope);
     },
     async close() {
       assert(!busy, "installation_operation_not_quiescent");

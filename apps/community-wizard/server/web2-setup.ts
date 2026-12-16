@@ -571,18 +571,19 @@ export async function createWeb2Setup(
       return false;
     }
   }
-  function snapshot(): Web2WizardView {
+  const snapshotTimes = new WeakMap<Web2WizardView, number>();
+  function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
       : null;
-    return structuredClone({
+    const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
       phase: journal.phase,
       busy,
       signingOrigin,
       serverPublisher,
-      publishing: publishing.snapshot(),
+      publishing: publishing.snapshot(nowSeconds),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
@@ -643,6 +644,8 @@ export async function createWeb2Setup(
           }
         : null,
     });
+    snapshotTimes.set(view, nowSeconds);
+    return view;
   }
   // This transition performs no remote write. Keep the selected original in memory and
   // on disk until the host has checked the consumed transaction and retired target.
@@ -1501,26 +1504,35 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  const sendAction = (action: string, value: unknown) => {
+    if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
+    if (busy)
+      return Promise.reject(new CommunityError("web2_revision_changed", 409));
+    const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
+      ? runStorage(action, value)
+      : action.startsWith("speech-")
+        ? runSpeech(action, value)
+        : action.startsWith("telegram-")
+          ? runTelegram(action, value)
+          : action.startsWith("dns-")
+            ? runDns(action, value)
+            : action.startsWith("ens-")
+              ? runEnsMirror(action, value)
+              : run(action, value);
+    active = task.catch(() => {});
+    return task;
+  };
   return {
     snapshot,
+    snapshotWithTime() {
+      const serverTimeSeconds = clock();
+      return { view: snapshot(serverTimeSeconds), serverTimeSeconds };
+    },
     publishingAttachment: publishing.attachment,
-    send(action: string, value: unknown) {
-      if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
-      if (busy)
-        return Promise.reject(new CommunityError("web2_revision_changed", 409));
-      const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
-        ? runStorage(action, value)
-        : action.startsWith("speech-")
-          ? runSpeech(action, value)
-          : action.startsWith("telegram-")
-            ? runTelegram(action, value)
-            : action.startsWith("dns-")
-              ? runDns(action, value)
-              : action.startsWith("ens-")
-                ? runEnsMirror(action, value)
-                : run(action, value);
-      active = task.catch(() => {});
-      return task;
+    send: sendAction,
+    async sendWithTime(action: string, value: unknown) {
+      const view = await sendAction(action, value);
+      return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
     async settled() {
       await active;

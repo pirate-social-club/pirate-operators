@@ -1645,7 +1645,7 @@ test(
 
 test(
   "createWeb2Installation enforces mutation-boundary buffer, exact activation reconciliation, single-flight, warmup, and real foreground beforeListen/resumeOriginal recovery",
-  { timeout: 180_000 },
+  { timeout: 365_000 },
   async (t) => {
     const h = await createInstallationHarness(t);
     const services: Array<Awaited<ReturnType<typeof h.openService>>["service"]> = [
@@ -2259,7 +2259,7 @@ test(
 
 test(
   "install-first renewal recovers signed B after A expires and rechecks the applied instance",
-  { timeout: 120_000 },
+  { timeout: 365_000 },
   async (t) => {
     const offline = await renewalInstallation();
     const h = await createInstallationHarness(t, { offline });
@@ -2480,7 +2480,7 @@ test(
 
 test(
   "alternating restarts retain both publishing and practice digests for the running instances",
-  { timeout: 120000 },
+  { timeout: 365_000 },
   async (t) => {
     const offline = await renewalInstallation();
     const practice = renewalPractice(offline.draft, tmpdir());

@@ -2,12 +2,19 @@ import { randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  decodeEventLog,
   encodeFunctionData,
+  keccak256,
   TransactionReceiptNotFoundError,
   zeroAddress,
+  zeroHash,
   type Address,
   type Hex,
 } from "viem";
+import {
+  CanonicalTransactionError,
+  canonicalReceiptTransaction,
+} from "../../../packages/community/canonical-transaction.ts";
 import {
   bytes32,
   canonical,
@@ -32,7 +39,11 @@ import {
 } from "../../../packages/community/web2-private-practice-activation.ts";
 import type { LinuxWeb2Draft } from "../../../packages/community-setup/linux-web2-profile.ts";
 import { danceVerdictsAbi } from "../../../packages/dance-chain/v2/abi.ts";
-import { danceCommand } from "../../../packages/dance-chain/v2/wire.ts";
+import {
+  danceCommand,
+  danceSourceHash,
+} from "../../../packages/dance-chain/v2/wire.ts";
+import { danceOperation } from "../../../packages/dance-chain/v2/wire-shapes.ts";
 import { learningResultsV5Abi } from "../../../packages/protocol/generated/learning-results-v5.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
@@ -98,6 +109,174 @@ export interface Web2ActivationHostPort {
 }
 
 const MAX_SIDECAR_BYTES = 256 * 1024;
+
+function isNonZeroHex32(value: unknown): value is Hex {
+  return (
+    typeof value === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(value) &&
+    !/^0x0+$/i.test(value)
+  );
+}
+
+function walletResource(wallet: Address): Hex {
+  return ("0x" + "0".repeat(24) + address(wallet).slice(2)) as Hex;
+}
+
+type TransactionReceiptLike = Awaited<
+  ReturnType<Web2ChainAuthority["client"]["getTransactionReceipt"]>
+>;
+
+function verifyDirectoryReceiptEvents(
+  receipt: TransactionReceiptLike,
+  expected: {
+    directory: Address;
+    communityId: Hex;
+    revision: bigint;
+    controller: Address;
+    publisher: Address;
+    operatorPayments: Address;
+    learningRecords: Address;
+    sha256Digest: Hex;
+    uri: string;
+    originSha256: Hex;
+  },
+) {
+  let configMatches = 0;
+  let originMatches = 0;
+  for (const event of receipt.logs) {
+    if (event.address.toLowerCase() !== expected.directory.toLowerCase()) {
+      continue;
+    }
+    let decoded;
+    try {
+      decoded = decodeEventLog({
+        abi: directoryV3Abi,
+        data: event.data,
+        topics: event.topics,
+        strict: true,
+      });
+    } catch {
+      continue;
+    }
+    if (
+      decoded.eventName === "ConfigurationPublished" &&
+      decoded.args.communityId.toLowerCase() ===
+        expected.communityId.toLowerCase()
+    ) {
+      insist(
+        event.removed !== true &&
+          event.blockNumber === receipt.blockNumber &&
+          event.blockHash !== null &&
+          event.transactionHash !== null &&
+          event.blockHash.toLowerCase() === receipt.blockHash.toLowerCase() &&
+          event.transactionHash.toLowerCase() ===
+            receipt.transactionHash.toLowerCase() &&
+          decoded.args.revision === expected.revision &&
+          decoded.args.controller.toLowerCase() ===
+            expected.controller.toLowerCase() &&
+          decoded.args.publisher.toLowerCase() ===
+            expected.publisher.toLowerCase() &&
+          decoded.args.operatorPayments.toLowerCase() ===
+            expected.operatorPayments.toLowerCase() &&
+          decoded.args.learningRecords.toLowerCase() ===
+            expected.learningRecords.toLowerCase() &&
+          decoded.args.sha256Digest.toLowerCase() ===
+            expected.sha256Digest.toLowerCase() &&
+          decoded.args.uri === expected.uri,
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      configMatches++;
+      continue;
+    }
+    if (
+      decoded.eventName === "OriginConfigured" &&
+      decoded.args.communityId.toLowerCase() ===
+        expected.communityId.toLowerCase()
+    ) {
+      insist(
+        event.removed !== true &&
+          event.blockNumber === receipt.blockNumber &&
+          event.blockHash !== null &&
+          event.transactionHash !== null &&
+          event.blockHash.toLowerCase() === receipt.blockHash.toLowerCase() &&
+          event.transactionHash.toLowerCase() ===
+            receipt.transactionHash.toLowerCase() &&
+          decoded.args.configurationRevision === expected.revision &&
+          decoded.args.origin.sha256Digest.toLowerCase() ===
+            expected.originSha256.toLowerCase(),
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      originMatches++;
+    }
+  }
+  insist(
+    configMatches === 1 && originMatches === 1,
+    "web2_activation_configuration_mismatch",
+    409,
+  );
+}
+
+function verifyDanceReceiptEvent(
+  receipt: TransactionReceiptLike,
+  expected: {
+    danceVerdicts: Address;
+    caller: Address;
+    commandId: Hex;
+    commandHash: Hex;
+    resourceId: Hex;
+  },
+): { committedAtSeconds: bigint } {
+  let committedAtSeconds: bigint | null = null;
+  let matches = 0;
+  for (const event of receipt.logs) {
+    if (event.address.toLowerCase() !== expected.danceVerdicts.toLowerCase()) {
+      continue;
+    }
+    let decoded;
+    try {
+      decoded = decodeEventLog({
+        abi: danceVerdictsAbi,
+        data: event.data,
+        topics: event.topics,
+        strict: true,
+      });
+    } catch {
+      continue;
+    }
+    if (decoded.eventName !== "CommandAppliedV2") continue;
+    insist(
+      event.removed !== true &&
+        event.blockNumber === receipt.blockNumber &&
+        event.blockHash !== null &&
+        event.transactionHash !== null &&
+        event.blockHash.toLowerCase() === receipt.blockHash.toLowerCase() &&
+        event.transactionHash.toLowerCase() ===
+          receipt.transactionHash.toLowerCase() &&
+        decoded.args.caller.toLowerCase() === expected.caller.toLowerCase() &&
+        decoded.args.commandId.toLowerCase() ===
+          expected.commandId.toLowerCase() &&
+        Number(decoded.args.operation) === danceOperation.configureOwner &&
+        decoded.args.commandHash.toLowerCase() ===
+          expected.commandHash.toLowerCase() &&
+        decoded.args.resourceId.toLowerCase() ===
+          expected.resourceId.toLowerCase() &&
+        decoded.args.resourceEpoch === 1n &&
+        decoded.args.committedAtSeconds > 0n,
+      "web2_activation_onchain_effect_incomplete",
+      409,
+    );
+    committedAtSeconds = decoded.args.committedAtSeconds;
+    matches++;
+  }
+  insist(
+    matches === 1 && committedAtSeconds !== null,
+    "web2_activation_onchain_effect_incomplete",
+    409,
+  );
+  return { committedAtSeconds };
+}
 
 async function createWeb2ActivationJournal(directory: string) {
   const path = join(directory, "web2-activation-sidecar.json");
@@ -395,39 +574,228 @@ export async function createWeb2ActivationSetup(
       "web2_activation_dance_template_required",
       409,
     );
-    const learningRecords = revisionBinding.learningContract.toLowerCase() as Address;
-    const danceVerdicts =
-      host.template.dance.source.domain.verifier.toLowerCase() as Address;
+    const {
+      communityId: _draftCommunityId,
+      communityKey: _draftCommunityKey,
+      installationId: _draftInstallationId,
+      ...draftDeployment
+    } = draft.deployment.directoryProfile;
+    insist(
+      canonical(draftDeployment) === canonical(chain.deployment) &&
+        canonical(draft.deployment.directoryProfile) ===
+          canonical(draft.enrollment.profile),
+      "web2_activation_template_mismatch",
+      409,
+    );
+    const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+    const learningRecords =
+      revisionBinding.learningContract.toLowerCase() as Address;
+    const danceSource = host.template.dance.source;
+    const danceVerdicts = danceSource.domain.verifier.toLowerCase() as Address;
     const communityId = draft.enrollment.communityId.toLowerCase() as Hex;
     const directoryAddress = chain.deployment.directory.toLowerCase() as Address;
     insist(
-      host.template.dance.source.domain.communityId.toLowerCase() ===
-        communityId &&
-        host.template.dance.source.pin.directory.toLowerCase() ===
-          directoryAddress &&
-        host.template.dance.source.pin.learningRecords.toLowerCase() ===
-          learningRecords,
+      (revisionBinding.configurationRevision === undefined ||
+        revisionBinding.configurationRevision === 2) &&
+        profile.communityId === communityId &&
+        profile.directory === directoryAddress &&
+        danceSource.schema === "pirate.dance-canonical-source/2" &&
+        danceSource.domain.chainId === String(profile.chainId) &&
+        danceSource.domain.communityId.toLowerCase() === communityId &&
+        danceSource.pin.directory.toLowerCase() === directoryAddress &&
+        isNonZeroHex32(danceSource.pin.directoryRuntimeHash) &&
+        danceSource.pin.directoryRuntimeHash.toLowerCase() ===
+          profile.directoryCodeHash.toLowerCase() &&
+        danceSource.pin.learningRecords.toLowerCase() === learningRecords &&
+        isNonZeroHex32(danceSource.pin.learningRecordsRuntimeHash) &&
+        danceSource.pin.posts.toLowerCase() ===
+          draft.deployment.posts.address.toLowerCase() &&
+        isNonZeroHex32(danceSource.pin.postsRuntimeHash) &&
+        danceSource.pin.postsRuntimeHash.toLowerCase() ===
+          draft.deployment.posts.runtimeCodeHash.toLowerCase() &&
+        isNonZeroHex32(danceSource.pin.executionRule) &&
+        /^(0|[1-9][0-9]{0,77})$/.test(danceSource.pin.deploymentBlock) &&
+        isNonZeroHex32(danceSource.pin.runtimeCodeHash) &&
+        isNonZeroHex32(danceSource.sourceHash),
+      "web2_activation_template_mismatch",
+      409,
+    );
+    const expectedSourceHash = danceSourceHash(
+      {
+        chainId: BigInt(profile.chainId),
+        verifier: danceVerdicts,
+        communityId,
+      },
+      {
+        directory: directoryAddress,
+        directoryRuntimeHash:
+          danceSource.pin.directoryRuntimeHash.toLowerCase() as Hex,
+        learningRecords,
+        learningRecordsRuntimeHash:
+          danceSource.pin.learningRecordsRuntimeHash.toLowerCase() as Hex,
+        posts: danceSource.pin.posts.toLowerCase() as Address,
+        postsRuntimeHash:
+          danceSource.pin.postsRuntimeHash.toLowerCase() as Hex,
+        executionRule: danceSource.pin.executionRule.toLowerCase() as Hex,
+        deploymentBlock: BigInt(danceSource.pin.deploymentBlock),
+        runtimeCodeHash: danceSource.pin.runtimeCodeHash.toLowerCase() as Hex,
+      },
+    ).toLowerCase() as Hex;
+    insist(
+      danceSource.sourceHash.toLowerCase() === expectedSourceHash,
       "web2_activation_template_mismatch",
       409,
     );
     return {
+      profile,
       learningRecords,
       danceVerdicts,
+      danceSource,
+      danceSourceHash: expectedSourceHash,
       communityId,
       directoryAddress,
       revisionBinding,
     };
   }
 
+  async function assertSavedMatchesProposal(
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+  ) {
+    insist(
+      saved.communityId === targets.communityId &&
+        saved.learningRecords === targets.learningRecords &&
+        saved.danceVerdicts === targets.danceVerdicts,
+      "web2_activation_sidecar_changed",
+      409,
+    );
+    const { sidecar: expected } = await web2ActivationProposal(
+      draft,
+      targets,
+      saved.validFromSeconds,
+    );
+    insist(
+      saved.schema === expected.schema &&
+        saved.communityId === expected.communityId &&
+        saved.configurationRevision === expected.configurationRevision &&
+        saved.configurationUri === expected.configurationUri &&
+        saved.configurationSha256 === expected.configurationSha256 &&
+        saved.learningRecords === expected.learningRecords &&
+        saved.danceVerdicts === expected.danceVerdicts &&
+        saved.validFromSeconds === expected.validFromSeconds &&
+        saved.expiresAtSeconds === expected.expiresAtSeconds &&
+        saved.commandId === expected.commandId &&
+        saved.commandHash === expected.commandHash &&
+        saved.requestDigest === expected.requestDigest &&
+        canonical(saved.batch) === canonical(expected.batch),
+      "web2_activation_sidecar_changed",
+      409,
+    );
+  }
+
+  function assertDirectoryRevision2(
+    read: Awaited<ReturnType<typeof readWeb2Community>>,
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+  ) {
+    const rev1 = read.history[0];
+    const evidenceLog = read.configurationEvidence.log;
+    insist(
+      read.config.configurationRevision === 2 &&
+        read.history.length === 2 &&
+        rev1 &&
+        canonical(rev1) === canonical(draft.configuration) &&
+        rev1.configurationRevision === 1 &&
+        rev1.learningRecords === zeroAddress &&
+        read.config.communityId === draft.configuration.communityId &&
+        read.config.controller === draft.configuration.controller &&
+        read.config.publisher === draft.configuration.publisher &&
+        read.config.operatorPayments === draft.configuration.operatorPayments &&
+        read.config.app.origin === draft.origin &&
+        read.config.postsContract === draft.configuration.postsContract &&
+        read.config.learningRecords.toLowerCase() ===
+          saved.learningRecords.toLowerCase() &&
+        hashJson(read.config) === saved.configurationSha256 &&
+        evidenceLog.args.communityId.toLowerCase() === targets.communityId &&
+        evidenceLog.args.revision === 2n &&
+        evidenceLog.args.controller.toLowerCase() ===
+          draft.configuration.controller.toLowerCase() &&
+        evidenceLog.args.publisher.toLowerCase() ===
+          draft.configuration.publisher.toLowerCase() &&
+        evidenceLog.args.operatorPayments.toLowerCase() ===
+          draft.configuration.operatorPayments.toLowerCase() &&
+        evidenceLog.args.learningRecords.toLowerCase() ===
+          saved.learningRecords.toLowerCase() &&
+        evidenceLog.args.sha256Digest.toLowerCase() ===
+          saved.configurationSha256 &&
+        evidenceLog.args.uri === saved.configurationUri,
+      "web2_activation_configuration_mismatch",
+      409,
+    );
+    return evidenceLog;
+  }
+
+  async function discoverCompletedActivationHash(
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+  ): Promise<Hex> {
+    insist(host && chain, "web2_activation_unavailable", 503);
+    const read = await readWeb2Community(
+      chain.client,
+      targets.profile,
+      {
+        now: chain.now,
+        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
+      },
+      chain.send,
+      chain.cache,
+    );
+    if (read.eligibility.status !== "available") {
+      const error = new CommunityError(
+        read.eligibility.reason === "safe_block_stale"
+          ? "web2_safe_block_stale"
+          : "web2_activation_directory_unavailable",
+        503,
+      );
+      error.cause = read.eligibility;
+      throw error;
+    }
+    if (read.config.configurationRevision === 1) {
+      insist(
+        read.history.length === 1 &&
+          canonical(read.config) === canonical(draft.configuration),
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      throw new CommunityError("web2_activation_transaction_required", 409);
+    }
+    const evidenceLog = assertDirectoryRevision2(read, saved, draft, targets);
+    const rawTxHash = evidenceLog.transactionHash;
+    insist(
+      isNonZeroHex32(rawTxHash) && rawTxHash.toLowerCase() !== zeroHash,
+      "web2_activation_configuration_mismatch",
+      409,
+    );
+    return bytes32(rawTxHash.toLowerCase());
+  }
+
   async function verifyConfirmedOnChain(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
     txHash: Hex,
+    options?: { requireAtomicDualActivation?: boolean },
   ) {
     insist(host && chain, "web2_activation_unavailable", 503);
-    let receipt: Awaited<ReturnType<typeof chain.client.getTransactionReceipt>>;
+    const normalizedTxHash = bytes32(txHash.toLowerCase());
+    let receipt: TransactionReceiptLike;
     try {
-      receipt = await chain.client.getTransactionReceipt({ hash: txHash });
+      receipt = await chain.client.getTransactionReceipt({
+        hash: normalizedTxHash,
+      });
     } catch (error) {
       throw new CommunityError(
         error instanceof TransactionReceiptNotFoundError
@@ -441,7 +809,12 @@ export async function createWeb2ActivationSetup(
       "web2_activation_transaction_reverted",
       409,
     );
-    const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+    insist(
+      receipt.transactionHash.toLowerCase() === normalizedTxHash,
+      "web2_activation_configuration_mismatch",
+      409,
+    );
+    const profile = targets.profile;
     const read = await readWeb2Community(
       chain.client,
       profile,
@@ -452,64 +825,170 @@ export async function createWeb2ActivationSetup(
       chain.send,
       chain.cache,
     );
-    insist(
-      read.eligibility.status === "available",
-      "web2_activation_directory_unavailable",
-      503,
-    );
+    if (read.eligibility.status !== "available") {
+      const error = new CommunityError(
+        read.eligibility.reason === "safe_block_stale"
+          ? "web2_safe_block_stale"
+          : "web2_activation_directory_unavailable",
+        503,
+      );
+      error.cause = read.eligibility;
+      throw error;
+    }
     insist(
       read.blockNumber >= receipt.blockNumber,
       "web2_activation_safe_block_pending",
       503,
     );
-    const rev1 = read.history[0];
+    const evidenceLog = assertDirectoryRevision2(read, saved, draft, targets);
     insist(
-      rev1 &&
-        canonical(rev1) === canonical(draft.configuration) &&
-        rev1.configurationRevision === 1 &&
-        rev1.learningRecords === zeroAddress &&
-        read.config.configurationRevision === 2 &&
-        read.config.communityId === draft.configuration.communityId &&
-        read.config.controller === draft.configuration.controller &&
-        read.config.publisher === draft.configuration.publisher &&
-        read.config.operatorPayments === draft.configuration.operatorPayments &&
-        read.config.app.origin === draft.origin &&
-        read.config.postsContract === draft.configuration.postsContract &&
-        read.config.learningRecords.toLowerCase() ===
-          saved.learningRecords.toLowerCase() &&
-        hashJson(read.config) === saved.configurationSha256,
+      evidenceLog.transactionHash.toLowerCase() === normalizedTxHash &&
+        evidenceLog.blockNumber === receipt.blockNumber &&
+        evidenceLog.blockHash.toLowerCase() === receipt.blockHash.toLowerCase(),
       "web2_activation_configuration_mismatch",
       409,
     );
-    const [learningAdmitted, danceAdmitted, ownerCtx, safeBlock] =
-      await Promise.all([
-        chain.client.readContract({
-          address: saved.learningRecords,
-          abi: learningResultsV5Abi,
-          functionName: "isAdmitted",
-          blockNumber: read.blockNumber,
-        }),
-        chain.client.readContract({
-          address: saved.danceVerdicts,
-          abi: danceVerdictsAbi,
-          functionName: "isAdmitted",
-          blockNumber: read.blockNumber,
-        }),
-        chain.client.readContract({
-          address: saved.danceVerdicts,
-          abi: danceVerdictsAbi,
-          functionName: "ownerContext",
-          blockNumber: read.blockNumber,
-        }),
-        chain.client.getBlock({ blockNumber: read.blockNumber }),
-      ]);
-    insist(
-      safeBlock.hash === read.blockHash &&
-        chain.now() >= safeBlock.timestamp &&
-        chain.now() - safeBlock.timestamp <= chain.maxSafeBlockAgeSeconds,
-      "web2_activation_safe_block_reorganized",
-      503,
-    );
+    verifyDirectoryReceiptEvents(receipt, {
+      directory: profile.directory,
+      communityId: targets.communityId,
+      revision: 2n,
+      controller: draft.configuration.controller,
+      publisher: draft.configuration.publisher,
+      operatorPayments: draft.configuration.operatorPayments,
+      learningRecords: saved.learningRecords,
+      sha256Digest: saved.configurationSha256,
+      uri: saved.configurationUri,
+      originSha256: hashText(draft.origin),
+    });
+
+    const requireAtomic = options?.requireAtomicDualActivation === true;
+    const expectedResourceId = walletResource(draft.configuration.controller);
+    let atomicDanceEvent: { committedAtSeconds: bigint } | null = null;
+    let txBlockTimestamp: bigint | null = null;
+
+    if (requireAtomic) {
+      let canonicalTx: Awaited<ReturnType<typeof canonicalReceiptTransaction>>;
+      try {
+        canonicalTx = await canonicalReceiptTransaction(chain.client, {
+          hash: normalizedTxHash,
+          receipt,
+          head: read.blockNumber,
+        });
+      } catch (error) {
+        if (error instanceof CanonicalTransactionError) throw error;
+        throw new CommunityError("web2_activation_directory_unavailable", 503);
+      }
+      txBlockTimestamp = canonicalTx.block.timestamp;
+      atomicDanceEvent = verifyDanceReceiptEvent(receipt, {
+        danceVerdicts: saved.danceVerdicts,
+        caller: draft.configuration.controller,
+        commandId: saved.commandId,
+        commandHash: saved.commandHash,
+        resourceId: expectedResourceId,
+      });
+      insist(
+        atomicDanceEvent.committedAtSeconds === txBlockTimestamp,
+        "web2_activation_onchain_effect_incomplete",
+        409,
+      );
+
+      const regOp = draft.enrollment.operations.find(
+        (op) => op.kind === "registration" && op.state === "consumed",
+      );
+      insist(
+        regOp !== undefined &&
+          isNonZeroHex32(regOp.transactionHash) &&
+          regOp.receipt !== null,
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      const regReceiptMeta = object(regOp.receipt);
+      insist(
+        typeof regReceiptMeta.blockNumber === "string" &&
+          /^(0|[1-9][0-9]{0,77})$/.test(regReceiptMeta.blockNumber) &&
+          isNonZeroHex32(regReceiptMeta.blockHash) &&
+          isNonZeroHex32(regReceiptMeta.transactionHash),
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      const regTxHash = bytes32(regOp.transactionHash.toLowerCase());
+      const regBlockNumber = BigInt(regReceiptMeta.blockNumber);
+      const regBlockHash = regReceiptMeta.blockHash.toLowerCase();
+      insist(
+        regReceiptMeta.transactionHash.toLowerCase() === regTxHash &&
+          normalizedTxHash !== regTxHash &&
+          receipt.blockNumber >= regBlockNumber &&
+          read.blockNumber >= regBlockNumber,
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      let regReceipt: TransactionReceiptLike;
+      try {
+        regReceipt = await chain.client.getTransactionReceipt({
+          hash: regTxHash,
+        });
+      } catch {
+        throw new CommunityError(
+          "original_install_transaction_unavailable",
+          503,
+        );
+      }
+      insist(
+        regReceipt.status === "success" &&
+          regReceipt.transactionHash.toLowerCase() === regTxHash &&
+          regReceipt.blockNumber === regBlockNumber &&
+          regReceipt.blockHash.toLowerCase() === regBlockHash,
+        "web2_activation_configuration_mismatch",
+        409,
+      );
+      try {
+        await canonicalReceiptTransaction(chain.client, {
+          hash: regTxHash,
+          receipt: regReceipt,
+          head: read.blockNumber,
+        });
+      } catch (error) {
+        if (error instanceof CanonicalTransactionError) throw error;
+        throw new CommunityError(
+          "original_install_transaction_unavailable",
+          503,
+        );
+      }
+      verifyDirectoryReceiptEvents(regReceipt, {
+        directory: profile.directory,
+        communityId: targets.communityId,
+        revision: 1n,
+        controller: draft.configuration.controller,
+        publisher: draft.configuration.publisher,
+        operatorPayments: draft.configuration.operatorPayments,
+        learningRecords: zeroAddress,
+        sha256Digest: hashJson(draft.configuration),
+        uri: draft.enrollment.configurationUri,
+        originSha256: hashText(draft.origin),
+      });
+    }
+
+    const [learningAdmitted, danceAdmitted, ownerCtx] = await Promise.all([
+      chain.client.readContract({
+        address: saved.learningRecords,
+        abi: learningResultsV5Abi,
+        functionName: "isAdmitted",
+        blockNumber: read.blockNumber,
+      }),
+      chain.client.readContract({
+        address: saved.danceVerdicts,
+        abi: danceVerdictsAbi,
+        functionName: "isAdmitted",
+        blockNumber: read.blockNumber,
+      }),
+      chain.client.readContract({
+        address: saved.danceVerdicts,
+        abi: danceVerdictsAbi,
+        functionName: "ownerContext",
+        blockNumber: read.blockNumber,
+      }),
+    ]);
+
     const [
       epoch,
       configurationRevision,
@@ -531,6 +1010,135 @@ export async function createWeb2ActivationSetup(
       "web2_activation_onchain_effect_incomplete",
       409,
     );
+
+    if (requireAtomic) {
+      insist(
+        read.blockNumber >= BigInt(draft.deployment.posts.deploymentBlock) &&
+          read.blockNumber >= BigInt(targets.danceSource.pin.deploymentBlock),
+        "web2_activation_contracts_not_deployed",
+        409,
+      );
+      const [
+        postsCode,
+        lrCode,
+        dvCode,
+        lrCommunityId,
+        dvCommunityId,
+        dvLearning,
+        dvDirectory,
+        dvSourceHash,
+        cmdReceipt,
+      ] = await Promise.all([
+        chain.client.getCode({
+          address: draft.deployment.posts.address,
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.getCode({
+          address: saved.learningRecords,
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.getCode({
+          address: saved.danceVerdicts,
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.learningRecords,
+          abi: learningResultsV5Abi,
+          functionName: "communityId",
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "communityId",
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "learningRecords",
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "directory",
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "sourceHash",
+          blockNumber: read.blockNumber,
+        }),
+        chain.client.readContract({
+          address: saved.danceVerdicts,
+          abi: danceVerdictsAbi,
+          functionName: "commandReceipts",
+          args: [draft.configuration.controller, saved.commandId],
+          blockNumber: read.blockNumber,
+        }),
+      ]);
+      insist(
+        postsCode &&
+          postsCode !== "0x" &&
+          keccak256(postsCode).toLowerCase() ===
+            draft.deployment.posts.runtimeCodeHash.toLowerCase() &&
+          lrCode &&
+          lrCode !== "0x" &&
+          keccak256(lrCode).toLowerCase() ===
+            targets.danceSource.pin.learningRecordsRuntimeHash.toLowerCase() &&
+          dvCode &&
+          dvCode !== "0x" &&
+          keccak256(dvCode).toLowerCase() ===
+            targets.danceSource.pin.runtimeCodeHash.toLowerCase(),
+        "web2_activation_contracts_not_deployed",
+        409,
+      );
+      const [
+        receiptCommandHash,
+        receiptOperation,
+        receiptResourceId,
+        receiptResourceEpoch,
+        receiptCommittedAtSeconds,
+      ] = cmdReceipt as readonly [Hex, number, Hex, bigint, bigint];
+      insist(
+        (lrCommunityId as Hex).toLowerCase() === targets.communityId &&
+          (dvCommunityId as Hex).toLowerCase() === targets.communityId &&
+          (dvLearning as Address).toLowerCase() === saved.learningRecords &&
+          (dvDirectory as Address).toLowerCase() === profile.directory &&
+          (dvSourceHash as Hex).toLowerCase() === targets.danceSourceHash &&
+          receiptCommandHash.toLowerCase() === saved.commandHash &&
+          Number(receiptOperation) === danceOperation.configureOwner &&
+          receiptResourceId.toLowerCase() === expectedResourceId &&
+          receiptResourceEpoch === 1n &&
+          receiptCommittedAtSeconds > 0n &&
+          receiptCommittedAtSeconds === atomicDanceEvent!.committedAtSeconds,
+        "web2_activation_onchain_effect_incomplete",
+        409,
+      );
+    }
+
+    const safeBlock = await chain.client.getBlock({
+      blockNumber: read.blockNumber,
+    });
+    const nowAfterReads = chain.now();
+    insist(
+      safeBlock.hash === read.blockHash &&
+        nowAfterReads >= safeBlock.timestamp &&
+        (txBlockTimestamp === null || txBlockTimestamp <= safeBlock.timestamp),
+      "web2_activation_safe_block_reorganized",
+      503,
+    );
+    if (nowAfterReads - safeBlock.timestamp > chain.maxSafeBlockAgeSeconds) {
+      const error = new CommunityError("web2_safe_block_stale", 503);
+      error.cause = {
+        reason: "safe_block_stale",
+        evaluatedAt: nowAfterReads,
+        safeBlockAgeSeconds: nowAfterReads - safeBlock.timestamp,
+      };
+      throw error;
+    }
   }
 
   const UNSETTLED_ACTIVATION_CODES = new Set([
@@ -541,10 +1149,11 @@ export async function createWeb2ActivationSetup(
   async function tryVerifyConfirmedOnChain(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
     txHash: Hex,
   ): Promise<boolean> {
     try {
-      await verifyConfirmedOnChain(saved, draft, txHash);
+      await verifyConfirmedOnChain(saved, draft, targets, txHash);
       return true;
     } catch (error) {
       if (
@@ -557,6 +1166,43 @@ export async function createWeb2ActivationSetup(
     }
   }
 
+  async function completeConfirmedActivation(
+    base: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    txHash: Hex,
+  ) {
+    insist(host && chain, "web2_activation_unavailable", 503);
+    const confirmed: Web2ActivationSidecar = {
+      ...base,
+      transactionHash: txHash,
+      confirmedOnChain: true,
+      activationPending: true,
+    };
+    await journal.save(confirmed);
+    await input.checkActivationAdmission?.();
+    const activationDigest = await host.activate(
+      {
+        configurationRevision: confirmed.configurationRevision,
+        configurationUri: confirmed.configurationUri,
+        configurationSha256: confirmed.configurationSha256,
+        activationTransactionHash: txHash,
+        danceOwnerContextExpiresAtSeconds: confirmed.expiresAtSeconds,
+      },
+      draft,
+    );
+    const runtimeResult = await input.activateRuntime?.(activationDigest);
+    const restartElapsedMs =
+      typeof runtimeResult?.restartElapsedMs === "number"
+        ? runtimeResult.restartElapsedMs
+        : confirmed.restartElapsedMs;
+    await journal.save({
+      ...confirmed,
+      activationPending: false,
+      live: true,
+      restartElapsedMs,
+    });
+  }
+
   async function act(
     action: string,
     body: Record<string, unknown>,
@@ -567,20 +1213,20 @@ export async function createWeb2ActivationSetup(
     if (action === "activation-prepare") {
       exact(body, []);
       if (journal.value) {
-        insist(
-          journal.value.communityId === targets.communityId &&
-            journal.value.learningRecords === targets.learningRecords &&
-            journal.value.danceVerdicts === targets.danceVerdicts,
-          "web2_activation_sidecar_changed",
-          409,
-        );
-        checkedCommunityActivationBatch(
-          journal.value.batch,
-          draft.configuration.controller,
-        );
+        if (journal.value.live) {
+          insist(
+            journal.value.communityId === targets.communityId &&
+              journal.value.learningRecords === targets.learningRecords &&
+              journal.value.danceVerdicts === targets.danceVerdicts,
+            "web2_activation_sidecar_changed",
+            409,
+          );
+          return;
+        }
+        await assertSavedMatchesProposal(journal.value, draft, targets);
         return;
       }
-      const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+      const profile = targets.profile;
       const read = await readWeb2Community(
         chain.client,
         profile,
@@ -591,11 +1237,16 @@ export async function createWeb2ActivationSetup(
         chain.send,
         chain.cache,
       );
-      insist(
-        read.eligibility.status === "available",
-        "web2_activation_directory_unavailable",
-        503,
-      );
+      if (read.eligibility.status !== "available") {
+        const error = new CommunityError(
+          read.eligibility.reason === "safe_block_stale"
+            ? "web2_safe_block_stale"
+            : "web2_activation_directory_unavailable",
+          503,
+        );
+        error.cause = read.eligibility;
+        throw error;
+      }
       insist(
         read.config.configurationRevision === 1 &&
           canonical(read.config) === canonical(draft.configuration),
@@ -605,13 +1256,22 @@ export async function createWeb2ActivationSetup(
       const safeBlock = await chain.client.getBlock({
         blockNumber: read.blockNumber,
       });
+      const nowAfterSafeBlock = chain.now();
       insist(
         safeBlock.hash === read.blockHash &&
-          chain.now() >= safeBlock.timestamp &&
-          chain.now() - safeBlock.timestamp <= chain.maxSafeBlockAgeSeconds,
+          nowAfterSafeBlock >= safeBlock.timestamp,
         "web2_activation_safe_block_reorganized",
         503,
       );
+      if (nowAfterSafeBlock - safeBlock.timestamp > chain.maxSafeBlockAgeSeconds) {
+        const error = new CommunityError("web2_safe_block_stale", 503);
+        error.cause = {
+          reason: "safe_block_stale",
+          evaluatedAt: nowAfterSafeBlock,
+          safeBlockAgeSeconds: nowAfterSafeBlock - safeBlock.timestamp,
+        };
+        throw error;
+      }
       const [lrCode, dvCode, lrCommunityId, dvCommunityId, dvLearning] =
         await Promise.all([
           chain.client.getCode({
@@ -702,6 +1362,7 @@ export async function createWeb2ActivationSetup(
         );
       }
       if (saved.live) return;
+      await assertSavedMatchesProposal(saved, draft, targets);
       let current = saved;
       if (saved.transactionHash === null || !saved.activationPending) {
         current = {
@@ -711,80 +1372,40 @@ export async function createWeb2ActivationSetup(
         };
         await journal.save(current);
       }
-      if (!(await tryVerifyConfirmedOnChain(current, draft, txHash))) return;
-      const confirmed: Web2ActivationSidecar = {
-        ...current,
-        transactionHash: txHash,
-        confirmedOnChain: true,
-        activationPending: true,
-      };
-      await journal.save(confirmed);
-      await input.checkActivationAdmission?.();
-      const activationDigest = await host.activate(
-        {
-          configurationRevision: confirmed.configurationRevision,
-          configurationUri: confirmed.configurationUri,
-          configurationSha256: confirmed.configurationSha256,
-          activationTransactionHash: txHash,
-          danceOwnerContextExpiresAtSeconds: confirmed.expiresAtSeconds,
-        },
-        draft,
-      );
-      const runtimeResult = await input.activateRuntime?.(activationDigest);
-      const restartElapsedMs =
-        typeof runtimeResult?.restartElapsedMs === "number"
-          ? runtimeResult.restartElapsedMs
-          : confirmed.restartElapsedMs;
-      await journal.save({
-        ...confirmed,
-        activationPending: false,
-        live: true,
-        restartElapsedMs,
-      });
+      if (!(await tryVerifyConfirmedOnChain(current, draft, targets, txHash))) {
+        return;
+      }
+      await completeConfirmedActivation(current, draft, txHash);
       return;
     }
 
     if (action === "activation-reconcile") {
       exact(body, []);
       if (saved.live) return;
-      insist(saved.transactionHash, "web2_activation_transaction_required", 409);
-      if (!(await tryVerifyConfirmedOnChain(saved, draft, saved.transactionHash))) {
-        if (!saved.activationPending) {
-          await journal.save({
-            ...saved,
-            activationPending: true,
-          });
+      await assertSavedMatchesProposal(saved, draft, targets);
+      let txHash = saved.transactionHash;
+      if (txHash === null) {
+        const recoveredTxHash = await discoverCompletedActivationHash(
+          saved,
+          draft,
+          targets,
+        );
+        await verifyConfirmedOnChain(saved, draft, targets, recoveredTxHash, {
+          requireAtomicDualActivation: true,
+        });
+        txHash = recoveredTxHash;
+      } else {
+        if (!(await tryVerifyConfirmedOnChain(saved, draft, targets, txHash))) {
+          if (!saved.activationPending) {
+            await journal.save({
+              ...saved,
+              activationPending: true,
+            });
+          }
+          return;
         }
-        return;
       }
-      const confirmed: Web2ActivationSidecar = {
-        ...saved,
-        confirmedOnChain: true,
-        activationPending: true,
-      };
-      await journal.save(confirmed);
-      await input.checkActivationAdmission?.();
-      const activationDigest = await host.activate(
-        {
-          configurationRevision: confirmed.configurationRevision,
-          configurationUri: confirmed.configurationUri,
-          configurationSha256: confirmed.configurationSha256,
-          activationTransactionHash: saved.transactionHash,
-          danceOwnerContextExpiresAtSeconds: confirmed.expiresAtSeconds,
-        },
-        draft,
-      );
-      const runtimeResult = await input.activateRuntime?.(activationDigest);
-      const restartElapsedMs =
-        typeof runtimeResult?.restartElapsedMs === "number"
-          ? runtimeResult.restartElapsedMs
-          : confirmed.restartElapsedMs;
-      await journal.save({
-        ...confirmed,
-        activationPending: false,
-        live: true,
-        restartElapsedMs,
-      });
+      await completeConfirmedActivation(saved, draft, txHash);
       return;
     }
 

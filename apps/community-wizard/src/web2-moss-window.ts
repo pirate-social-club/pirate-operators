@@ -197,7 +197,11 @@ export function checkedMossWindowRequest(value:unknown,openerOrigin:string,signi
 }
 /** Each call opens its owned top-level window synchronously, before any await.
  * Config comes exclusively from the authenticated host/setup snapshot. */
-export function createWeb2MossWindow(config:{signingOrigin:string;timeoutMs?:number}):Web2Wallet {
+export function createWeb2MossWindow(config: {
+  signingOrigin: string;
+  timeoutMs?: number;
+  publishing?: { beforeNavigation(): Promise<void>; checkCurrent(): void };
+}):Web2Wallet {
   // Keep this local. An extra module export changes the pinned publishing
   // Worker that imports loopbackSigningOpener. Match moss-signing-window.ts.
   const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
@@ -219,14 +223,39 @@ export function createWeb2MossWindow(config:{signingOrigin:string;timeoutMs?:num
       data:input?signingWire(input.data):null,requestDigest:input?.requestDigest??hashJson({purpose:"connect",network:"testnet",channel,openerOrigin,signingOrigin})},openerOrigin,signingOrigin);
     let popup:Window|null=null,settled=false,sent=false,finish!:(value:MossWindowResponse)=>void;
     const base={protocol:MOSS_WINDOW_PROTOCOL as typeof MOSS_WINDOW_PROTOCOL,kind:"response" as const,channel,purpose,network:"testnet" as const,requestDigest:prepared.requestDigest};
-    const result=new Promise<MossWindowResponse>(resolve=>{finish=value=>{if(settled)return;settled=true;window.removeEventListener("message",receive);clearTimeout(deadline);clearInterval(closed);popup?.close();resolve(value);};});
+    const review = config.publishing;
+    insist(!review || purpose === "owner-authorization", "web2_wallet_request_invalid");
+    let rejectReview!: (error: unknown) => void;
+    const result = new Promise<MossWindowResponse>((resolve, reject) => {
+      const dispose = () => {
+        if (settled) return false;
+        settled = true;
+        window.removeEventListener("message", receive);
+        window.removeEventListener("pagehide", cancelled);
+        clearTimeout(deadline);
+        clearInterval(closed);
+        popup?.close();
+        return true;
+      };
+      finish = value => { if (dispose()) resolve(value); };
+      // Keep the original HTTP error so an ended pairing takes priority.
+      rejectReview = error => { if (dispose()) reject(error); };
+    });
+    function cancelled() { finish({ ...base, status: "cancelled" }); }
+    function current() {
+      if (settled) return false;
+      try { review?.checkCurrent(); }
+      catch (error) { rejectReview(error); return false; }
+      if (popup?.closed) { cancelled(); return false; }
+      return true;
+    }
     const fail=(code:string)=>finish({...base,status:"error",code});
     function receive(event:MessageEvent) {
-      if(event.source!==popup||event.origin!==signingOrigin||settled)return;
+      if(event.source!==popup||event.origin!==signingOrigin||!current())return;
       const v=event.data;
       if(v?.protocol!==MOSS_WINDOW_PROTOCOL)return;
       if(v.kind==="ready") {if(!sent){sent=true;popup!.postMessage(prepared,signingOrigin);}return;}
-      if(v.kind!=="response"||v.channel!==channel)return; // old/late channels cannot complete a new call
+      if(!sent||v.kind!=="response"||v.channel!==channel)return; // old/late channels cannot complete a new call
       if(v.requestDigest!==prepared.requestDigest||v.purpose!==purpose||v.network!=="testnet")return fail("web2_wallet_window_protocol_changed");
       if(v.status==="cancelled")return finish({...base,status:"cancelled"});
       if(v.status==="error")return fail(typeof v.code==="string"&&/^web2_wallet_[a-z_]{1,80}$/.test(v.code)?v.code:"web2_wallet_unavailable");
@@ -237,11 +266,27 @@ export function createWeb2MossWindow(config:{signingOrigin:string;timeoutMs?:num
         return finish({...base,status:"signed",address:v.address,signature:v.signature});
       fail("web2_wallet_window_protocol_changed");
     }
-    window.addEventListener("message",receive);
-    const deadline=setTimeout(()=>fail("web2_wallet_window_timeout"),timeout);
-    const closed=setInterval(()=>{if(popup?.closed)finish({...base,status:"cancelled"});},100);
-    popup=window.open(signingOrigin+"/operator-signing?openerOrigin="+encodeURIComponent(openerOrigin),"_blank","popup,width=520,height=760");
-    if(!popup)fail("web2_wallet_popup_blocked_retry");
+    const url = signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(openerOrigin);
+    const deadline = setTimeout(() => fail("web2_wallet_window_timeout"), timeout);
+    const closed = setInterval(current, 100);
+    window.addEventListener("pagehide", cancelled);
+    try {
+      popup = window.open(review ? "about:blank" : url, "_blank", "popup,width=520,height=760");
+      if (!popup) fail("web2_wallet_popup_blocked_retry");
+      else if (!review) window.addEventListener("message", receive);
+      else {
+        // Keep user activation on the click, but expose no request or signing
+        // URL until the paired read authenticates the displayed preparation.
+        const reserved = popup, original = reserved.document;
+        void review.beforeNavigation().then(() => {
+          if (!current()) return;
+          if (reserved.document !== original || reserved.opener !== window || reserved.location.href !== "about:blank")
+            return cancelled();
+          window.addEventListener("message", receive);
+          reserved.location.replace(url);
+        }).catch(rejectReview);
+      }
+    } catch { fail("web2_wallet_popup_blocked_retry"); }
     return result;
   }
   return {

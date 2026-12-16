@@ -108,6 +108,7 @@ export async function hostedWizardFixture(
     invalidDeployment?: boolean;
     publishing?: boolean;
     grantWindowSeconds?:number;
+    grantPostFeeWei?:string;
     signingOrigin?:string;
     observeInstallationAttempts?:boolean;
     scriptedInstallation?: boolean;

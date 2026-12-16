@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -33,7 +33,9 @@ import {
 } from "../../../packages/community/web2-directory.ts";
 import { directoryV3Runtime } from "../../../packages/community/generated/directory-v3.ts";
 import { linuxWeb2DraftFrom } from "../../../packages/community-setup/linux-web2-profile.ts";
+import { danceVerdictsAbi } from "../../../packages/dance-chain/v2/abi.ts";
 import { danceSourceHash } from "../../../packages/dance-chain/v2/wire.ts";
+import { danceOperation } from "../../../packages/dance-chain/v2/wire-shapes.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../../packages/dance/contracts.ts";
 import { digest } from "../../../packages/protocol/index.ts";
 import type { Web2PrivatePracticePolicySelection } from "../../../deploy/linux/web2-private-practice-release.ts";
@@ -927,5 +929,1563 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   assert.equal(liveSnap.live, true);
   assert.equal(liveSnap.restartElapsedMs, 1234);
   assert.equal(hostActivateCalls, 1);
+  assert.equal(runtimeActivateCalls, 1);
+});
+
+test("activation-reconcile recovers a lost transactionHash when canonical rev-2 and Dance epoch-1 activation settled on-chain without a second signature", async (t: TestContext) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-wizard-act-lost-hash-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const CHAIN_ID = 6343;
+  const directory = "0x1111111111111111111111111111111111111111" as Address;
+  const posts = "0x2222222222222222222222222222222222222222" as Address;
+  const learningAddr = "0x3333333333333333333333333333333333333333" as Address;
+  const danceAddr = "0x4444444444444444444444444444444444444444" as Address;
+  const captureAddr = "0x5555555555555555555555555555555555555555" as Address;
+  const controller = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+  const publisher = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc" as Address;
+  const registrar = "0x90f79bf6eb2c4f870365e785982e1f101e93b906" as Address;
+  const communityKey = ("0x" + "3".repeat(64)) as Hex;
+  const installationId = ("0x" + "4".repeat(64)) as Hex;
+  const communityId = directoryInstanceId(CHAIN_ID, communityKey);
+  const origin = "https://lost-hash-test.example";
+  const dirBytecode = directoryV3Runtime;
+  const dirCodeHash = directoryV3Build.runtimeCodeHash;
+  const postsBytecode = "0x600160005260206000f3" as Hex;
+  const postsCodeHash = keccak256(postsBytecode);
+  const lrBytecode = "0x600260005260206000f3" as Hex;
+  const lrCodeHash = keccak256(lrBytecode);
+  const dvBytecode = "0x600360005260206000f3" as Hex;
+  const dvCodeHash = keccak256(dvBytecode);
+
+  const configRev1 = {
+    schema: "pirate.community-config/4" as const,
+    chainId: CHAIN_ID,
+    directory,
+    communityKey,
+    communityId,
+    installationId,
+    controller,
+    publisher,
+    configurationRevision: 1,
+    postsContract: posts,
+    operatorPayments: zeroAddress,
+    learningRecords: zeroAddress,
+    app: { label: "Lost Hash Community", origin },
+    feed: { signingKeyId: "pub-1", endpoint: `${origin}/api/feed` },
+    policies: {
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      moderationSigner: publisher,
+    },
+    publisherRevocations: [],
+  };
+  const rev1Bytes = new TextEncoder().encode(canonical(configRev1));
+  const rev1Pin = await preparePin(rev1Bytes, "application/json");
+  const rev1Sha = hashJson(configRev1);
+
+  const directoryProfile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: CHAIN_ID,
+    directory,
+    directoryCodeHash: dirCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "a".repeat(40),
+    deploymentBlock: 1n,
+    communityKey,
+    communityId,
+    installationId,
+  });
+
+  const regTxHash = hashText("lost-hash-reg-tx-1");
+  const regBlockHash = hashText("lost-hash-block-10");
+  const actTxHash = hashText("lost-hash-act-tx-1");
+  const actBlockHash = hashText("lost-hash-block-25");
+  const safe12Hash = hashText("lost-hash-block-12");
+  const nowSec = 1_796_000_100n;
+  const actBlockTs = nowSec - 5n;
+
+  const draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: "Lost Hash Community",
+    origin,
+    deployment: {
+      schema: "pirate.community-deployment/2",
+      name: "Lost Hash Community",
+      origin,
+      planId: "b".repeat(64),
+      postingPeriod: "weekly-v1",
+      rpcUrl: "https://rpc.example",
+      ipfsGateways: ["https://ipfs.example"],
+      managedOrigin: "https://managed.example",
+      posts: {
+        address: posts,
+        runtimeCodeHash: postsCodeHash,
+        deploymentBlock: "1",
+      },
+      freshness: { maxSafeBlockAgeSeconds: "120" },
+      directoryProfile,
+    },
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: hashText("enroll-lost-hash-1"),
+      communityId,
+      installationId,
+      profile: directoryProfile,
+      configurationUri: rev1Pin.uri,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: regTxHash,
+          receipt: {
+            transactionHash: regTxHash,
+            blockNumber: "10",
+            blockHash: regBlockHash,
+          },
+        },
+      ],
+    },
+    configuration: configRev1,
+  });
+
+  const danceDomain = { chainId: 6343n, verifier: danceAddr, communityId };
+  const dancePin = {
+    directory,
+    directoryRuntimeHash: dirCodeHash,
+    learningRecords: learningAddr,
+    learningRecordsRuntimeHash: lrCodeHash,
+    posts,
+    postsRuntimeHash: postsCodeHash,
+    executionRule: keccak256(stringToHex("directory-current-publisher/1")),
+    deploymentBlock: 10n,
+    runtimeCodeHash: dvCodeHash,
+  };
+  const expectedSourceHash = danceSourceHash(danceDomain, dancePin);
+
+  const template: Web2PrivatePracticePolicySelection = {
+    schema: "pirate.web2-private-practice-policy/1",
+    learning: {
+      study: true,
+      karaoke: true,
+      contract: learningAddr,
+      releaseHash: digest({ release: "lost-hash-test" }),
+      speechAdmission: {
+        keyGeneration: "gen-1",
+        dailyUnits: 50,
+        websiteStudyReservedUnits: 10,
+        telegramTrialUnits: 0,
+      },
+      speechBudget: { service: "operator", className: "SpeechBudget" },
+      karaokeOperator: {
+        service: "operator",
+        stateRoot: "/tmp/operator",
+        address: controller,
+        issuerAddress: publisher,
+        communityAddress: controller,
+        paymentChainId: CHAIN_ID,
+        signatureChainId: CHAIN_ID,
+        paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+        rpcUrl: "https://rpc.example",
+        signerKeyFile: "/tmp/karaoke.key",
+        operatorKeyFile: "/tmp/operator.key",
+        quoteValidFrom: 1_700_000_000,
+        quoteValidUntil: 2_000_000_000,
+      },
+    },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice terms."),
+          publicityPolicyHash: hashText("unit-publicity/2"),
+          text: "Private practice terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: {
+        schema: "pirate.dance-canonical-source/2" as const,
+        domain: { chainId: "6343", verifier: danceAddr, communityId },
+        pin: { ...dancePin, deploymentBlock: "10" },
+        sourceHash: expectedSourceHash,
+        capturePolicy: captureAddr,
+        capturePolicyRuntimeHash: hashText("cp-runtime"),
+      },
+      rendererService: "dance-renderer",
+      rendererStateRoot: "/tmp/dance-renderer",
+      publisherKeyFile: "/tmp/dance-pub.key",
+    },
+  };
+
+  const ipfsStore = new Map<string, Uint8Array>([
+    [rev1Pin.uri.slice("ipfs://".length), rev1Bytes],
+  ]);
+
+  let safeHead = 12n;
+  let rev2Uri = "";
+  let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
+  let validFromSaved = 0n;
+  let expiresAtSaved = 0n;
+  let commandIdSaved: Hex = ("0x" + "0".repeat(64)) as Hex;
+  let commandHashSaved: Hex = ("0x" + "0".repeat(64)) as Hex;
+  const controllerResourceId = ("0x" + "0".repeat(24) + controller.slice(2)) as Hex;
+
+  const makeConfigLog = (
+    revision: bigint,
+    learningRecords: Address,
+    sha256Digest: Hex,
+    uri: string,
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = directoryV3Abi.find(
+      (item) => item.type === "event" && item.name === "ConfigurationPublished",
+    )!;
+    const topics = encodeEventTopics({
+      abi: directoryV3Abi,
+      eventName: "ConfigurationPublished",
+      args: { communityId },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      revision,
+      controller,
+      publisher,
+      zeroAddress,
+      learningRecords,
+      sha256Digest,
+      uri,
+    ]);
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+      args: {
+        communityId,
+        revision,
+        controller,
+        publisher,
+        operatorPayments: zeroAddress,
+        learningRecords,
+        sha256Digest,
+        uri,
+      },
+    };
+  };
+
+  const makeOriginLog = (
+    configurationRevision: bigint,
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = directoryV3Abi.find(
+      (item) => item.type === "event" && item.name === "OriginConfigured",
+    )!;
+    const topics = encodeEventTopics({
+      abi: directoryV3Abi,
+      eventName: "OriginConfigured",
+      args: { communityId },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      configurationRevision,
+      {
+        sha256Digest: hashText(origin),
+        revision: 1n,
+        controllerRevision: 1n,
+      },
+    ]);
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+    };
+  };
+
+  const makeDanceAppliedLog = (
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = danceVerdictsAbi.find(
+      (item) => item.type === "event" && item.name === "CommandAppliedV2",
+    )!;
+    const topics = encodeEventTopics({
+      abi: danceVerdictsAbi,
+      eventName: "CommandAppliedV2",
+      args: {
+        caller: controller,
+        commandId: commandIdSaved,
+        operation: danceOperation.configureOwner,
+      },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      commandHashSaved,
+      controllerResourceId,
+      1n,
+      actBlockTs,
+    ]);
+    return {
+      address: danceAddr,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+    };
+  };
+
+  const blockMap = () => ({
+    "10": {
+      number: 10n,
+      hash: regBlockHash,
+      timestamp: nowSec - 60n,
+      transactions: [
+        {
+          hash: regTxHash,
+          blockNumber: 10n,
+          blockHash: regBlockHash,
+          transactionIndex: 0,
+        },
+      ],
+    },
+    "12": {
+      number: 12n,
+      hash: safe12Hash,
+      timestamp: nowSec - 30n,
+      transactions: [],
+    },
+    "25": {
+      number: 25n,
+      hash: actBlockHash,
+      timestamp: actBlockTs,
+      transactions: [
+        {
+          hash: actTxHash,
+          blockNumber: 25n,
+          blockHash: actBlockHash,
+          transactionIndex: 0,
+        },
+      ],
+    },
+  });
+
+  const mockClient = {
+    getChainId: async () => CHAIN_ID,
+    getBlock: async (args: {
+      blockTag?: string;
+      blockNumber?: bigint;
+      includeTransactions?: boolean;
+    }) => {
+      const blocks = blockMap() as Record<
+        string,
+        {
+          number: bigint;
+          hash: Hex;
+          timestamp: bigint;
+          transactions: Array<{
+            hash: Hex;
+            blockNumber: bigint;
+            blockHash: Hex;
+            transactionIndex: number;
+          }>;
+        }
+      >;
+      const block =
+        args.blockTag === "safe"
+          ? blocks[String(safeHead)]!
+          : blocks[String(args.blockNumber)]!;
+      return args.includeTransactions
+        ? block
+        : { ...block, transactions: block.transactions.map((tx) => tx.hash) };
+    },
+    getCode: async ({ address }: { address: Address }) => {
+      const lower = address.toLowerCase();
+      if (lower === directory) return dirBytecode;
+      if (lower === posts) return postsBytecode;
+      if (lower === learningAddr) return lrBytecode;
+      if (lower === danceAddr) return dvBytecode;
+      return "0x";
+    },
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      if (hash.toLowerCase() === regTxHash) {
+        return {
+          status: "success",
+          transactionHash: regTxHash,
+          blockNumber: 10n,
+          blockHash: regBlockHash,
+          transactionIndex: 0,
+          logs: [
+            makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+            makeOriginLog(1n, 10n, regBlockHash, regTxHash, 1),
+          ],
+        };
+      }
+      if (hash.toLowerCase() === actTxHash) {
+        return {
+          status: "success",
+          transactionHash: actTxHash,
+          blockNumber: 25n,
+          blockHash: actBlockHash,
+          transactionIndex: 0,
+          logs: [
+            makeConfigLog(2n, learningAddr, rev2Sha, rev2Uri, 25n, actBlockHash, actTxHash, 0),
+            makeOriginLog(2n, 25n, actBlockHash, actTxHash, 1),
+            makeDanceAppliedLog(25n, actBlockHash, actTxHash, 2),
+          ],
+        };
+      }
+      throw new TransactionReceiptNotFoundError({ hash });
+    },
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      const all = [
+        makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+        ...(safeHead >= 25n && rev2Uri
+          ? [makeConfigLog(2n, learningAddr, rev2Sha, rev2Uri, 25n, actBlockHash, actTxHash, 0)]
+          : []),
+      ];
+      return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
+    },
+    readContract: async (args: {
+      address: Address;
+      functionName: string;
+      args?: readonly unknown[];
+    }) => {
+      const rev = safeHead >= 25n && rev2Uri ? 2n : 1n;
+      if (args.address.toLowerCase() === directory) {
+        switch (args.functionName) {
+          case "getCommunity":
+            return {
+              configurationRevision: rev,
+              listed: true,
+              listingRevision: 1n,
+              configuration: {
+                controller,
+                publisher,
+                operatorPayments: zeroAddress,
+                learningRecords: rev === 2n ? learningAddr : zeroAddress,
+                sha256Digest: rev === 2n ? rev2Sha : rev1Sha,
+                uri: rev === 2n ? rev2Uri : rev1Pin.uri,
+              },
+            };
+          case "getBinding":
+            return { communityKey, installationId };
+          case "getOrigin":
+            return {
+              sha256Digest: hashText(origin),
+              revision: 1n,
+              controllerRevision: 1n,
+            };
+          case "isDiscoverable":
+            return false;
+          case "isWeb2Verified":
+            return false;
+          case "isHnsVerified":
+            return false;
+          case "getWeb2Verification":
+            return [0n, { originHash: ("0x" + "0".repeat(64)) as Hex, observedAt: 0n, validUntil: 0n }] as const;
+          case "getHnsAttachment":
+            return [0n, { nameHash: ("0x" + "0".repeat(64)) as Hex, observedAt: 0n, validUntil: 0n }] as const;
+          case "getWeb2ProofAuthority":
+          case "getHnsProofAuthority":
+            return [registrar, 1n, 0n] as const;
+          case "getWeb2ProofGeneration":
+          case "getHnsProofGeneration":
+            return 1n;
+        }
+      }
+      if (args.address.toLowerCase() === learningAddr) {
+        if (args.functionName === "communityId") return communityId;
+        if (args.functionName === "isAdmitted") return true;
+      }
+      if (args.address.toLowerCase() === danceAddr) {
+        if (args.functionName === "communityId") return communityId;
+        if (args.functionName === "learningRecords") return learningAddr;
+        if (args.functionName === "directory") return directory;
+        if (args.functionName === "sourceHash") return expectedSourceHash;
+        if (args.functionName === "isAdmitted") return true;
+        if (args.functionName === "ownerContext") {
+          return [
+            1n,
+            2n,
+            controller,
+            controller,
+            validFromSaved,
+            expiresAtSaved,
+          ] as const;
+        }
+        if (args.functionName === "commandReceipts") {
+          const [callerArg, idArg] = (args.args ?? []) as [Address, Hex];
+          if (
+            callerArg?.toLowerCase() === controller &&
+            idArg?.toLowerCase() === commandIdSaved
+          ) {
+            return [
+              commandHashSaved,
+              danceOperation.configureOwner,
+              controllerResourceId,
+              1n,
+              actBlockTs,
+            ] as const;
+          }
+          return [
+            ("0x" + "0".repeat(64)) as Hex,
+            0,
+            ("0x" + "0".repeat(64)) as Hex,
+            0n,
+            0n,
+          ] as const;
+        }
+      }
+      throw new Error(`unexpected readContract ${args.address}.${args.functionName}`);
+    },
+  } as unknown as PublicClient;
+
+  let admissionChecks = 0;
+  let hostActivateCalls = 0;
+  let runtimeActivateCalls = 0;
+  let activatedTxHash: Hex | null = null;
+
+  const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } =
+    directoryProfile;
+
+  const openSetup = () =>
+    createWeb2ActivationSetup(dir, {
+      activation: {
+        template,
+        chain: {
+          client: mockClient,
+          send: async (request: Request) => {
+            const cid = request.url.split("/ipfs/")[1] ?? "";
+            const bytes = ipfsStore.get(cid);
+            if (!bytes) return new Response("not found", { status: 404 });
+            return new Response(new Uint8Array(bytes), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+          now: () => nowSec,
+          maxSafeBlockAgeSeconds: 120n,
+          deployment: dirDeployment,
+          registrar,
+          registrarRevision: 1n,
+        },
+        activate: async (input) => {
+          hostActivateCalls++;
+          activatedTxHash = input.activationTransactionHash;
+          return hashText("lost-hash-activation-digest-1");
+        },
+      },
+      pinConfiguration: async (pin) => {
+        rev2Uri = pin.uri;
+        rev2Sha = pin.sha256;
+        ipfsStore.set(pin.uri.slice("ipfs://".length), pin.bytes);
+      },
+      checkActivationAdmission: async () => {
+        admissionChecks++;
+      },
+      activateRuntime: async () => {
+        runtimeActivateCalls++;
+        return { restartElapsedMs: 987 };
+      },
+      now: () => Number(nowSec),
+    });
+
+  const setup = await openSetup();
+  await setup.act("activation-prepare", {}, draft);
+  const rawSidecar = JSON.parse(
+    await readFile(join(dir, "web2-activation-sidecar.json"), "utf8"),
+  ) as {
+    validFromSeconds: number;
+    expiresAtSeconds: number;
+    commandId: Hex;
+    commandHash: Hex;
+    transactionHash: Hex | null;
+  };
+  assert.equal(rawSidecar.transactionHash, null);
+  validFromSaved = BigInt(rawSidecar.validFromSeconds);
+  expiresAtSaved = BigInt(rawSidecar.expiresAtSeconds);
+  commandIdSaved = rawSidecar.commandId;
+  commandHashSaved = rawSidecar.commandHash;
+
+  // Canonical atomic 2-call activation settled on-chain at safe block 25,
+  // while the browser lost its reply before activation-confirm could run.
+  safeHead = 25n;
+  const restarted = await openSetup();
+  assert.equal(restarted.snapshot()?.transactionHash, null);
+  assert.equal(restarted.snapshot()?.live, false);
+
+  const changedDraft = {
+    ...draft,
+    configuration: {
+      ...draft.configuration,
+      app: { ...draft.configuration.app, label: "Renamed Lost Hash Community" },
+    },
+  };
+  await assert.rejects(
+    () =>
+      restarted.act(
+        "activation-confirm",
+        {
+          transactionHash: actTxHash,
+          requestDigest: restarted.snapshot()!.requestDigest,
+        },
+        changedDraft,
+      ),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_activation_sidecar_changed" &&
+      err.status === 409,
+  );
+  await assert.rejects(
+    () => restarted.act("activation-reconcile", {}, changedDraft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.code === "web2_activation_sidecar_changed" &&
+      err.status === 409,
+  );
+  assert.equal(restarted.snapshot()?.transactionHash, null);
+  assert.equal(restarted.snapshot()?.live, false);
+
+  await restarted.act("activation-reconcile", {}, draft);
+
+  const liveSnap = restarted.snapshot()!;
+  assert.equal(liveSnap.transactionHash, actTxHash);
+  assert.equal(liveSnap.confirmedOnChain, true);
+  assert.equal(liveSnap.pending, false);
+  assert.equal(liveSnap.waitingForSafeBlock, false);
+  assert.equal(liveSnap.live, true);
+  assert.equal(liveSnap.restartElapsedMs, 987);
+  assert.equal(activatedTxHash, actTxHash);
+  assert.equal(admissionChecks, 1);
+  assert.equal(hostActivateCalls, 1);
+  assert.equal(runtimeActivateCalls, 1);
+
+  const persisted = JSON.parse(
+    await readFile(join(dir, "web2-activation-sidecar.json"), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal(Object.keys(persisted).length, 18);
+  assert.equal(persisted.transactionHash, actTxHash);
+  assert.equal(persisted.confirmedOnChain, true);
+  assert.equal(persisted.live, true);
+
+  // Idempotent replay after recovery performs zero duplicate host/runtime calls,
+  // including when post-live draft metadata changes while the three IDs match.
+  await restarted.act("activation-reconcile", {}, draft);
+  await restarted.act("activation-confirm", {}, changedDraft);
+  await restarted.act(
+    "activation-confirm",
+    { transactionHash: actTxHash, requestDigest: liveSnap.requestDigest },
+    changedDraft,
+  );
+  await restarted.act("activation-reconcile", {}, changedDraft);
+  assert.equal(admissionChecks, 1);
+  assert.equal(hostActivateCalls, 1);
+  assert.equal(runtimeActivateCalls, 1);
+});
+
+test("activation-reconcile with lost transactionHash fails closed on rev-1, missing/ambiguous dual activation, tamper, and deployment mismatch without mutating sidecar", async (t: TestContext) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-wizard-act-lost-refusal-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const CHAIN_ID = 6343;
+  const directory = "0x1111111111111111111111111111111111111111" as Address;
+  const posts = "0x2222222222222222222222222222222222222222" as Address;
+  const learningAddr = "0x3333333333333333333333333333333333333333" as Address;
+  const danceAddr = "0x4444444444444444444444444444444444444444" as Address;
+  const captureAddr = "0x5555555555555555555555555555555555555555" as Address;
+  const controller = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+  const publisher = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc" as Address;
+  const registrar = "0x90f79bf6eb2c4f870365e785982e1f101e93b906" as Address;
+  const communityKey = ("0x" + "5".repeat(64)) as Hex;
+  const installationId = ("0x" + "6".repeat(64)) as Hex;
+  const communityId = directoryInstanceId(CHAIN_ID, communityKey);
+  const origin = "https://lost-hash-refusal.example";
+  const dirBytecode = directoryV3Runtime;
+  const dirCodeHash = directoryV3Build.runtimeCodeHash;
+  const postsBytecode = "0x601160005260206000f3" as Hex;
+  const postsCodeHash = keccak256(postsBytecode);
+  const lrBytecode = "0x601260005260206000f3" as Hex;
+  const lrCodeHash = keccak256(lrBytecode);
+  const dvBytecode = "0x601360005260206000f3" as Hex;
+  const dvCodeHash = keccak256(dvBytecode);
+
+  const configRev1 = {
+    schema: "pirate.community-config/4" as const,
+    chainId: CHAIN_ID,
+    directory,
+    communityKey,
+    communityId,
+    installationId,
+    controller,
+    publisher,
+    configurationRevision: 1,
+    postsContract: posts,
+    operatorPayments: zeroAddress,
+    learningRecords: zeroAddress,
+    app: { label: "Lost Hash Refusal", origin },
+    feed: { signingKeyId: "pub-1", endpoint: `${origin}/api/feed` },
+    policies: {
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      moderationSigner: publisher,
+    },
+    publisherRevocations: [],
+  };
+  const rev1Bytes = new TextEncoder().encode(canonical(configRev1));
+  const rev1Pin = await preparePin(rev1Bytes, "application/json");
+  const rev1Sha = hashJson(configRev1);
+
+  // Alternate rev-2 document with a different label (valid schema, wrong commitment).
+  const altRev2Config = {
+    ...configRev1,
+    configurationRevision: 2,
+    learningRecords: learningAddr,
+    app: { label: "Tampered Rev2 Label", origin },
+  };
+  const altRev2Bytes = new TextEncoder().encode(canonical(altRev2Config));
+  const altRev2Pin = await preparePin(altRev2Bytes, "application/json");
+  const altRev2Sha = hashJson(altRev2Config);
+
+  const directoryProfile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: CHAIN_ID,
+    directory,
+    directoryCodeHash: dirCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "a".repeat(40),
+    deploymentBlock: 1n,
+    communityKey,
+    communityId,
+    installationId,
+  });
+
+  const regTxHash = hashText("refusal-reg-tx-1");
+  const regBlockHash = hashText("refusal-block-10");
+  const actTxHash = hashText("refusal-act-tx-1");
+  const actTxHash2 = hashText("refusal-act-tx-2");
+  const actBlockHash = hashText("refusal-block-25");
+  const safe12Hash = hashText("refusal-block-12");
+  const nowSec = 1_796_000_100n;
+  const actBlockTs = nowSec - 5n;
+
+  const draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: "Lost Hash Refusal",
+    origin,
+    deployment: {
+      schema: "pirate.community-deployment/2",
+      name: "Lost Hash Refusal",
+      origin,
+      planId: "c".repeat(64),
+      postingPeriod: "weekly-v1",
+      rpcUrl: "https://rpc.example",
+      ipfsGateways: ["https://ipfs.example"],
+      managedOrigin: "https://managed.example",
+      posts: {
+        address: posts,
+        runtimeCodeHash: postsCodeHash,
+        deploymentBlock: "1",
+      },
+      freshness: { maxSafeBlockAgeSeconds: "120" },
+      directoryProfile,
+    },
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: hashText("enroll-lost-refusal-1"),
+      communityId,
+      installationId,
+      profile: directoryProfile,
+      configurationUri: rev1Pin.uri,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: regTxHash,
+          receipt: {
+            transactionHash: regTxHash,
+            blockNumber: "10",
+            blockHash: regBlockHash,
+          },
+        },
+      ],
+    },
+    configuration: configRev1,
+  });
+
+  const danceDomain = { chainId: 6343n, verifier: danceAddr, communityId };
+  const dancePin = {
+    directory,
+    directoryRuntimeHash: dirCodeHash,
+    learningRecords: learningAddr,
+    learningRecordsRuntimeHash: lrCodeHash,
+    posts,
+    postsRuntimeHash: postsCodeHash,
+    executionRule: keccak256(stringToHex("directory-current-publisher/1")),
+    deploymentBlock: 10n,
+    runtimeCodeHash: dvCodeHash,
+  };
+  const expectedSourceHash = danceSourceHash(danceDomain, dancePin);
+
+  const template: Web2PrivatePracticePolicySelection = {
+    schema: "pirate.web2-private-practice-policy/1",
+    learning: {
+      study: true,
+      karaoke: true,
+      contract: learningAddr,
+      releaseHash: digest({ release: "lost-refusal-test" }),
+      speechAdmission: {
+        keyGeneration: "gen-1",
+        dailyUnits: 50,
+        websiteStudyReservedUnits: 10,
+        telegramTrialUnits: 0,
+      },
+      speechBudget: { service: "operator", className: "SpeechBudget" },
+      karaokeOperator: {
+        service: "operator",
+        stateRoot: "/tmp/operator",
+        address: controller,
+        issuerAddress: publisher,
+        communityAddress: controller,
+        paymentChainId: CHAIN_ID,
+        signatureChainId: CHAIN_ID,
+        paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+        rpcUrl: "https://rpc.example",
+        signerKeyFile: "/tmp/karaoke.key",
+        operatorKeyFile: "/tmp/operator.key",
+        quoteValidFrom: 1_700_000_000,
+        quoteValidUntil: 2_000_000_000,
+      },
+    },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice terms."),
+          publicityPolicyHash: hashText("unit-publicity/2"),
+          text: "Private practice terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: {
+        schema: "pirate.dance-canonical-source/2" as const,
+        domain: { chainId: "6343", verifier: danceAddr, communityId },
+        pin: { ...dancePin, deploymentBlock: "10" },
+        sourceHash: expectedSourceHash,
+        capturePolicy: captureAddr,
+        capturePolicyRuntimeHash: hashText("cp-runtime"),
+      },
+      rendererService: "dance-renderer",
+      rendererStateRoot: "/tmp/dance-renderer",
+      publisherKeyFile: "/tmp/dance-pub.key",
+    },
+  };
+
+  const ipfsStore = new Map<string, Uint8Array>([
+    [rev1Pin.uri.slice("ipfs://".length), rev1Bytes],
+    [altRev2Pin.uri.slice("ipfs://".length), altRev2Bytes],
+  ]);
+
+  let safeHead = 12n;
+  let rev2Uri = "";
+  let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
+  let validFromSaved = 0n;
+  let expiresAtSaved = 0n;
+  let commandIdSaved: Hex = ("0x" + "0".repeat(64)) as Hex;
+  let commandHashSaved: Hex = ("0x" + "0".repeat(64)) as Hex;
+  const controllerResourceId = ("0x" + "0".repeat(24) + controller.slice(2)) as Hex;
+
+  // Fault injection toggles for negative/ambiguity cases.
+  let omitDanceEvent = false;
+  let duplicateDanceEvent = false;
+  let wrongOwnerExpiry = false;
+  let wrongCommandReceiptHash = false;
+  let omitCanonicalTx = false;
+  let duplicateRev2Log = false;
+  let wrongDanceBytecode = false;
+  let wrongDanceSourceHash = false;
+  let useAltRev2Config = false;
+  let failHostActivate = false;
+
+  const resetFaults = () => {
+    omitDanceEvent = false;
+    duplicateDanceEvent = false;
+    wrongOwnerExpiry = false;
+    wrongCommandReceiptHash = false;
+    omitCanonicalTx = false;
+    duplicateRev2Log = false;
+    wrongDanceBytecode = false;
+    wrongDanceSourceHash = false;
+    useAltRev2Config = false;
+    failHostActivate = false;
+  };
+
+  const makeConfigLog = (
+    revision: bigint,
+    learningRecords: Address,
+    sha256Digest: Hex,
+    uri: string,
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = directoryV3Abi.find(
+      (item) => item.type === "event" && item.name === "ConfigurationPublished",
+    )!;
+    const topics = encodeEventTopics({
+      abi: directoryV3Abi,
+      eventName: "ConfigurationPublished",
+      args: { communityId },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      revision,
+      controller,
+      publisher,
+      zeroAddress,
+      learningRecords,
+      sha256Digest,
+      uri,
+    ]);
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+      args: {
+        communityId,
+        revision,
+        controller,
+        publisher,
+        operatorPayments: zeroAddress,
+        learningRecords,
+        sha256Digest,
+        uri,
+      },
+    };
+  };
+
+  const makeOriginLog = (
+    configurationRevision: bigint,
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = directoryV3Abi.find(
+      (item) => item.type === "event" && item.name === "OriginConfigured",
+    )!;
+    const topics = encodeEventTopics({
+      abi: directoryV3Abi,
+      eventName: "OriginConfigured",
+      args: { communityId },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      configurationRevision,
+      {
+        sha256Digest: hashText(origin),
+        revision: 1n,
+        controllerRevision: 1n,
+      },
+    ]);
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+    };
+  };
+
+  const makeDanceAppliedLog = (
+    blockNumber: bigint,
+    blockHash: Hex,
+    transactionHash: Hex,
+    logIndex: number,
+  ) => {
+    const eventAbi = danceVerdictsAbi.find(
+      (item) => item.type === "event" && item.name === "CommandAppliedV2",
+    )!;
+    const topics = encodeEventTopics({
+      abi: danceVerdictsAbi,
+      eventName: "CommandAppliedV2",
+      args: {
+        caller: controller,
+        commandId: commandIdSaved,
+        operation: danceOperation.configureOwner,
+      },
+    });
+    const nonIndexed = eventAbi.inputs.filter((i) => !i.indexed);
+    const data = encodeAbiParameters(nonIndexed, [
+      commandHashSaved,
+      controllerResourceId,
+      1n,
+      actBlockTs,
+    ]);
+    return {
+      address: danceAddr,
+      topics,
+      data,
+      blockNumber,
+      blockHash,
+      transactionHash,
+      logIndex,
+      removed: false,
+    };
+  };
+
+  const currentRev2Sha = () => (useAltRev2Config ? altRev2Sha : rev2Sha);
+  const currentRev2Uri = () => (useAltRev2Config ? altRev2Pin.uri : rev2Uri);
+
+  const blockMap = () => ({
+    "10": {
+      number: 10n,
+      hash: regBlockHash,
+      timestamp: nowSec - 60n,
+      transactions: [
+        {
+          hash: regTxHash,
+          blockNumber: 10n,
+          blockHash: regBlockHash,
+          transactionIndex: 0,
+        },
+      ],
+    },
+    "12": {
+      number: 12n,
+      hash: safe12Hash,
+      timestamp: nowSec - 30n,
+      transactions: [],
+    },
+    "25": {
+      number: 25n,
+      hash: actBlockHash,
+      timestamp: actBlockTs,
+      transactions: omitCanonicalTx
+        ? []
+        : [
+            {
+              hash: actTxHash,
+              blockNumber: 25n,
+              blockHash: actBlockHash,
+              transactionIndex: 0,
+            },
+          ],
+    },
+  });
+
+  const mockClient = {
+    getChainId: async () => CHAIN_ID,
+    getBlock: async (args: {
+      blockTag?: string;
+      blockNumber?: bigint;
+      includeTransactions?: boolean;
+    }) => {
+      const blocks = blockMap() as Record<
+        string,
+        {
+          number: bigint;
+          hash: Hex;
+          timestamp: bigint;
+          transactions: Array<{
+            hash: Hex;
+            blockNumber: bigint;
+            blockHash: Hex;
+            transactionIndex: number;
+          }>;
+        }
+      >;
+      const block =
+        args.blockTag === "safe"
+          ? blocks[String(safeHead)]!
+          : blocks[String(args.blockNumber)]!;
+      return args.includeTransactions
+        ? block
+        : { ...block, transactions: block.transactions.map((tx) => tx.hash) };
+    },
+    getCode: async ({ address }: { address: Address }) => {
+      const lower = address.toLowerCase();
+      if (lower === directory) return dirBytecode;
+      if (lower === posts) return postsBytecode;
+      if (lower === learningAddr) return lrBytecode;
+      if (lower === danceAddr) {
+        return wrongDanceBytecode ? ("0x60ff60005260206000f3" as Hex) : dvBytecode;
+      }
+      return "0x";
+    },
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      if (hash.toLowerCase() === regTxHash) {
+        return {
+          status: "success",
+          transactionHash: regTxHash,
+          blockNumber: 10n,
+          blockHash: regBlockHash,
+          transactionIndex: 0,
+          logs: [
+            makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+            makeOriginLog(1n, 10n, regBlockHash, regTxHash, 1),
+          ],
+        };
+      }
+      if (hash.toLowerCase() === actTxHash) {
+        return {
+          status: "success",
+          transactionHash: actTxHash,
+          blockNumber: 25n,
+          blockHash: actBlockHash,
+          transactionIndex: 0,
+          logs: [
+            makeConfigLog(
+              2n,
+              learningAddr,
+              currentRev2Sha(),
+              currentRev2Uri(),
+              25n,
+              actBlockHash,
+              actTxHash,
+              0,
+            ),
+            makeOriginLog(2n, 25n, actBlockHash, actTxHash, 1),
+            ...(omitDanceEvent
+              ? []
+              : [makeDanceAppliedLog(25n, actBlockHash, actTxHash, 2)]),
+            ...(duplicateDanceEvent
+              ? [makeDanceAppliedLog(25n, actBlockHash, actTxHash, 3)]
+              : []),
+          ],
+        };
+      }
+      throw new TransactionReceiptNotFoundError({ hash });
+    },
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      const all = [
+        makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+        ...(safeHead >= 25n && rev2Uri
+          ? [
+              makeConfigLog(
+                2n,
+                learningAddr,
+                currentRev2Sha(),
+                currentRev2Uri(),
+                25n,
+                actBlockHash,
+                actTxHash,
+                0,
+              ),
+              ...(duplicateRev2Log
+                ? [
+                    makeConfigLog(
+                      2n,
+                      learningAddr,
+                      currentRev2Sha(),
+                      currentRev2Uri(),
+                      25n,
+                      actBlockHash,
+                      actTxHash2,
+                      5,
+                    ),
+                  ]
+                : []),
+            ]
+          : []),
+      ];
+      return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
+    },
+    readContract: async (args: {
+      address: Address;
+      functionName: string;
+      args?: readonly unknown[];
+    }) => {
+      const rev = safeHead >= 25n && rev2Uri ? 2n : 1n;
+      if (args.address.toLowerCase() === directory) {
+        switch (args.functionName) {
+          case "getCommunity":
+            return {
+              configurationRevision: rev,
+              listed: true,
+              listingRevision: 1n,
+              configuration: {
+                controller,
+                publisher,
+                operatorPayments: zeroAddress,
+                learningRecords: rev === 2n ? learningAddr : zeroAddress,
+                sha256Digest: rev === 2n ? currentRev2Sha() : rev1Sha,
+                uri: rev === 2n ? currentRev2Uri() : rev1Pin.uri,
+              },
+            };
+          case "getBinding":
+            return { communityKey, installationId };
+          case "getOrigin":
+            return {
+              sha256Digest: hashText(origin),
+              revision: 1n,
+              controllerRevision: 1n,
+            };
+          case "isDiscoverable":
+            return false;
+          case "isWeb2Verified":
+            return false;
+          case "isHnsVerified":
+            return false;
+          case "getWeb2Verification":
+            return [0n, { originHash: ("0x" + "0".repeat(64)) as Hex, observedAt: 0n, validUntil: 0n }] as const;
+          case "getHnsAttachment":
+            return [0n, { nameHash: ("0x" + "0".repeat(64)) as Hex, observedAt: 0n, validUntil: 0n }] as const;
+          case "getWeb2ProofAuthority":
+          case "getHnsProofAuthority":
+            return [registrar, 1n, 0n] as const;
+          case "getWeb2ProofGeneration":
+          case "getHnsProofGeneration":
+            return 1n;
+        }
+      }
+      if (args.address.toLowerCase() === learningAddr) {
+        if (args.functionName === "communityId") return communityId;
+        if (args.functionName === "isAdmitted") return true;
+      }
+      if (args.address.toLowerCase() === danceAddr) {
+        if (args.functionName === "communityId") return communityId;
+        if (args.functionName === "learningRecords") return learningAddr;
+        if (args.functionName === "directory") return directory;
+        if (args.functionName === "sourceHash") {
+          return wrongDanceSourceHash ? hashText("wrong-source-hash") : expectedSourceHash;
+        }
+        if (args.functionName === "isAdmitted") return true;
+        if (args.functionName === "ownerContext") {
+          return [
+            1n,
+            2n,
+            controller,
+            controller,
+            validFromSaved,
+            wrongOwnerExpiry ? expiresAtSaved - 1n : expiresAtSaved,
+          ] as const;
+        }
+        if (args.functionName === "commandReceipts") {
+          return [
+            wrongCommandReceiptHash ? hashText("wrong-cmd-hash") : commandHashSaved,
+            danceOperation.configureOwner,
+            controllerResourceId,
+            1n,
+            actBlockTs,
+          ] as const;
+        }
+      }
+      throw new Error(`unexpected readContract ${args.address}.${args.functionName}`);
+    },
+  } as unknown as PublicClient;
+
+  let hostActivateCalls = 0;
+  let runtimeActivateCalls = 0;
+
+  const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } =
+    directoryProfile;
+
+  const openSetup = (deploymentOverride = dirDeployment) =>
+    createWeb2ActivationSetup(dir, {
+      activation: {
+        template,
+        chain: {
+          client: mockClient,
+          send: async (request: Request) => {
+            const cid = request.url.split("/ipfs/")[1] ?? "";
+            const bytes = ipfsStore.get(cid);
+            if (!bytes) return new Response("not found", { status: 404 });
+            return new Response(new Uint8Array(bytes), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+          now: () => nowSec,
+          maxSafeBlockAgeSeconds: 120n,
+          deployment: deploymentOverride,
+          registrar,
+          registrarRevision: 1n,
+        },
+        activate: async () => {
+          hostActivateCalls++;
+          if (failHostActivate) {
+            throw new CommunityError("web2_private_practice_activation_plan_missing", 409);
+          }
+          return hashText("refusal-activation-digest-1");
+        },
+      },
+      pinConfiguration: async (pin) => {
+        rev2Uri = pin.uri;
+        rev2Sha = pin.sha256;
+        ipfsStore.set(pin.uri.slice("ipfs://".length), pin.bytes);
+      },
+      activateRuntime: async () => {
+        runtimeActivateCalls++;
+        return { restartElapsedMs: 456 };
+      },
+      now: () => Number(nowSec),
+    });
+
+  const setup = await openSetup();
+  await setup.act("activation-prepare", {}, draft);
+  const sidecarPath = join(dir, "web2-activation-sidecar.json");
+  const cleanSidecarText = await readFile(sidecarPath, "utf8");
+  const cleanSidecar = JSON.parse(cleanSidecarText) as {
+    validFromSeconds: number;
+    expiresAtSeconds: number;
+    commandId: Hex;
+    commandHash: Hex;
+    transactionHash: Hex | null;
+  };
+  validFromSaved = BigInt(cleanSidecar.validFromSeconds);
+  expiresAtSaved = BigInt(cleanSidecar.expiresAtSeconds);
+  commandIdSaved = cleanSidecar.commandId;
+  commandHashSaved = cleanSidecar.commandHash;
+
+  const assertSidecarUnmutated = async () => {
+    const onDisk = JSON.parse(await readFile(sidecarPath, "utf8")) as {
+      transactionHash: Hex | null;
+      confirmedOnChain: boolean;
+      activationPending: boolean;
+      live: boolean;
+    };
+    assert.equal(onDisk.transactionHash, null);
+    assert.equal(onDisk.confirmedOnChain, false);
+    assert.equal(onDisk.activationPending, false);
+    assert.equal(onDisk.live, false);
+    assert.equal(hostActivateCalls, 0);
+    assert.equal(runtimeActivateCalls, 0);
+  };
+
+  // 1. Chain still at rev 1 at safe block -> 409 web2_activation_transaction_required.
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_transaction_required",
+  );
+  await assertSidecarUnmutated();
+
+  // Advance safe head to block 25 for negative/ambiguity checks.
+  safeHead = 25n;
+
+  // 2. Missing CommandAppliedV2 in rev-2 receipt (non-atomic / split tx).
+  resetFaults();
+  omitDanceEvent = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_onchain_effect_incomplete",
+  );
+  await assertSidecarUnmutated();
+
+  // 3. Duplicate CommandAppliedV2 logs in rev-2 receipt (ambiguity).
+  resetFaults();
+  duplicateDanceEvent = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_onchain_effect_incomplete",
+  );
+  await assertSidecarUnmutated();
+
+  // 4. Mismatched DanceVerdictsV2.ownerContext window.
+  resetFaults();
+  wrongOwnerExpiry = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_onchain_effect_incomplete",
+  );
+  await assertSidecarUnmutated();
+
+  // 5. Mismatched DanceVerdictsV2.commandReceipts commandHash.
+  resetFaults();
+  wrongCommandReceiptHash = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_onchain_effect_incomplete",
+  );
+  await assertSidecarUnmutated();
+
+  // 6. Spoofed receipt absent from canonical block transactions.
+  resetFaults();
+  omitCanonicalTx = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 503 &&
+      err.code === "canonical_transaction_missing",
+  );
+  await assertSidecarUnmutated();
+
+  // 7. Ambiguous duplicate rev-2 ConfigurationPublished logs from RPC.
+  resetFaults();
+  duplicateRev2Log = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 503 &&
+      err.code === "configuration_history_conflict",
+  );
+  await assertSidecarUnmutated();
+
+  // 8. Tampered DanceVerdictsV2 runtime bytecode hash.
+  resetFaults();
+  wrongDanceBytecode = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_contracts_not_deployed",
+  );
+  await assertSidecarUnmutated();
+
+  // 9. Mismatched DanceVerdictsV2.sourceHash() on-chain.
+  resetFaults();
+  wrongDanceSourceHash = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_onchain_effect_incomplete",
+  );
+  await assertSidecarUnmutated();
+
+  // 10. Mismatched rev-2 configuration document/URI on-chain.
+  resetFaults();
+  useAltRev2Config = true;
+  await assert.rejects(
+    () => setup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_configuration_mismatch",
+  );
+  await assertSidecarUnmutated();
+
+  // 11. Unadmitted deployment (chain.deployment disagrees with draft profile).
+  resetFaults();
+  const wrongDeploySetup = await openSetup({
+    ...dirDeployment,
+    deploymentBlock: "99",
+  });
+  await assert.rejects(
+    () => wrongDeploySetup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_template_mismatch",
+  );
+  await assertSidecarUnmutated();
+
+  // 12. Tampered sidecar original commitment on disk -> 409 web2_activation_sidecar_changed.
+  await writeFile(
+    sidecarPath,
+    canonical({
+      ...cleanSidecar,
+      commandId: hashText("tampered-command-id"),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const tamperedSetup = await openSetup();
+  await assert.rejects(
+    () => tamperedSetup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_activation_sidecar_changed",
+  );
+  assert.equal(hostActivateCalls, 0);
+  assert.equal(runtimeActivateCalls, 0);
+
+  // Restore exact clean sidecar.
+  await writeFile(sidecarPath, cleanSidecarText, { mode: 0o600 });
+
+  // 13. Host activation failure after verified recovery persists verified txHash
+  //     and retries cleanly to live: true without a second signature.
+  resetFaults();
+  failHostActivate = true;
+  const hostFailSetup = await openSetup();
+  await assert.rejects(
+    () => hostFailSetup.act("activation-reconcile", {}, draft),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 409 &&
+      err.code === "web2_private_practice_activation_plan_missing",
+  );
+  assert.equal(hostFailSetup.snapshot()?.transactionHash, actTxHash);
+  assert.equal(hostFailSetup.snapshot()?.confirmedOnChain, true);
+  assert.equal(hostFailSetup.snapshot()?.pending, true);
+  assert.equal(hostFailSetup.snapshot()?.live, false);
+  assert.equal(hostActivateCalls, 1);
+  assert.equal(runtimeActivateCalls, 0);
+
+  failHostActivate = false;
+  const retrySetup = await openSetup();
+  await retrySetup.act("activation-reconcile", {}, draft);
+  assert.equal(retrySetup.snapshot()?.transactionHash, actTxHash);
+  assert.equal(retrySetup.snapshot()?.confirmedOnChain, true);
+  assert.equal(retrySetup.snapshot()?.pending, false);
+  assert.equal(retrySetup.snapshot()?.live, true);
+  assert.equal(retrySetup.snapshot()?.restartElapsedMs, 456);
+  assert.equal(hostActivateCalls, 2);
   assert.equal(runtimeActivateCalls, 1);
 });

@@ -23,14 +23,15 @@ import {
 import { readFile, writeFile, lstat, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { privateKeyToAccount } from "viem/accounts";
 import { infisicalAuth } from "../apps/community-wizard/server/infisical-auth.ts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import {
-  cfLoginToken,
-  operatorEnvironment,
-  type OperatorOptions,
-} from "../apps/community-wizard/server/operator.ts";
+  runnerCloudflareToken,
+  type RunnerCloudflareTokenPorts,
+} from "./cloudflare-runner-token.ts";
 import { privateDirectory } from "../apps/community-wizard/server/state.ts";
 import { inspectPrivateFiles } from "../apps/community-wizard/server/state-inspection.ts";
 import {
@@ -120,20 +121,7 @@ async function main() {
     await observeLearningV4Release(megaethReadClient(), learningV4);
   const safe = operatorEnvironment(process.env),
     state = profile.stateProtection,
-    options: OperatorOptions = {
-      directory: communityBase,
-      projectId: state.projectId,
-      environment: "staging",
-      secretPath: state.path,
-      site: "https://app.infisical.com",
-      profile: "",
-      mode: "cf-login",
-      cfProfile: "default",
-      port: "8791",
-      accountId: communityAccount,
-      check: false,
-    },
-    token = await cfLoginToken(options, safe),
+    token = await communityReleaseCloudflareToken(state.projectId, safe),
     cloudEnv = {
       ...safe,
       CLOUDFLARE_ACCOUNT_ID: communityAccount,
@@ -487,23 +475,43 @@ async function main() {
     await unlink(lockPath);
   }
 }
-main().catch((error) => {
-  if (process.env.PIRATE_RELEASE_DEBUG === "1" && error instanceof Error)
-    console.error(
-      JSON.stringify({
-        type: error.name,
-        frames: error.stack
-          ?.split("\n")
-          .filter((line) => /^\s+at /.test(line))
-          .slice(0, 6),
-      }),
-    );
-  console.error(
-    error instanceof CommunityError
-      ? error.code
-      : error instanceof DeploymentFailure
-        ? error.message
-        : "community_application_release_failed; preserve state and reconcile",
+export async function communityReleaseCloudflareToken(
+  projectId: string,
+  safe: Record<string, string> = operatorEnvironment(process.env),
+  ports?: RunnerCloudflareTokenPorts,
+) {
+  return runnerCloudflareToken(
+    {
+      projectId,
+      accountId: communityAccount,
+      env: safe,
+    },
+    ports,
   );
-  process.exitCode = 1;
-});
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main().catch((error) => {
+    if (process.env.PIRATE_RELEASE_DEBUG === "1" && error instanceof Error)
+      console.error(
+        JSON.stringify({
+          type: error.name,
+          frames: error.stack
+            ?.split("\n")
+            .filter((line) => /^\s+at /.test(line))
+            .slice(0, 6),
+        }),
+      );
+    console.error(
+      error instanceof CommunityError
+        ? error.code
+        : error instanceof DeploymentFailure
+          ? error.message
+          : "community_application_release_failed; preserve state and reconcile",
+    );
+    process.exitCode = 1;
+  });
+}

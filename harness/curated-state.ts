@@ -30,7 +30,7 @@ export interface CuratedState {
   application: Record<string, { count: number; sha256: string }>;
   managed: Record<string, { count: number; sha256: string }>;
 }
-/** Existing approved cf-login token only; no new credential or write surface. */
+/** Existing approved staging /runner CLOUDFLARE_API_TOKEN only; no new credential or write surface. */
 export function readOnlyRemoteDb(
   token: string,
   accountId: string,

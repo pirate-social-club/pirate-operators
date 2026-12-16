@@ -1,7 +1,6 @@
-import { execFile } from "node:child_process";
 import { access, lstat, readFile, realpath } from "node:fs/promises";
 import { constants } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { object, settingsFrom } from "./model.ts";
 import { siteOrigin } from "./infisical-auth.ts";
@@ -9,13 +8,13 @@ import { siteOrigin } from "./infisical-auth.ts";
 export const operatorUsage = `Usage: npm run start:operator --
   --state-dir /absolute/existing/state --runner-secrets-path /community-runner
   [--project-id UUID --environment staging] [--port 8789]
-  [--cloudflare-auth api-token|cf-login] [--cf-profile default]
+  [--cloudflare-auth api-token]
   [--infisical-profile PROFILE --infisical-site https://app.infisical.com] [--check]
 
 Save initial settings with npm start first. Project/environment default to those
-settings; managed communities must specify them. API-token mode is the default:
+settings; managed communities must specify them. API-token mode is required:
 the dedicated Infisical folder must contain PIRATE_WIZARD_STATE_PASSWORD and
-CLOUDFLARE_API_TOKEN. cf-login explicitly uses the selected personal cf profile.
+CLOUDFLARE_API_TOKEN.
 --check validates nonsecret launch settings only; it does not authenticate or
 start the runner. This command never deploys or removes a lock/state file.`;
 
@@ -71,7 +70,6 @@ export async function operatorOptions(args: string[], env: NodeJS.ProcessEnv) {
       environment: { type: "string" },
       port: { type: "string" },
       "cloudflare-auth": { type: "string" },
-      "cf-profile": { type: "string" },
       "infisical-profile": { type: "string" },
       "infisical-site": { type: "string" },
       check: { type: "boolean" },
@@ -159,13 +157,14 @@ export async function operatorOptions(args: string[], env: NodeJS.ProcessEnv) {
       "Use the Infisical instance already bound to this state.",
     );
   const mode = text("cloudflare-auth") || "api-token";
-  if (mode !== "api-token" && mode !== "cf-login")
+  if (mode === "cf-login")
     throw new OperatorError(
-      "Cloudflare authentication must be api-token or cf-login.",
+      "Cloudflare cf-login authentication is removed. Use api-token with CLOUDFLARE_API_TOKEN in the folder given to --runner-secrets-path.",
     );
-  const cfProfile = text("cf-profile") || "default";
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(cfProfile))
-    throw new OperatorError("Choose an existing cf profile name.");
+  if (mode !== "api-token")
+    throw new OperatorError(
+      "Cloudflare authentication must be api-token.",
+    );
   const profile = text("infisical-profile") || env.INFISICAL_PROFILE || "";
   if (profile.length > 128 || /[\x00-\x1f]/.test(profile))
     throw new OperatorError("Invalid Infisical profile.");
@@ -180,7 +179,6 @@ export async function operatorOptions(args: string[], env: NodeJS.ProcessEnv) {
     site,
     profile,
     mode,
-    cfProfile,
     port,
     accountId: settings.accountId,
     check: values.check === true,
@@ -202,61 +200,6 @@ export async function executable(name: string, env: NodeJS.ProcessEnv) {
       return path;
   }
   throw new OperatorError(`Install ${name} on the operator's PATH.`);
-}
-
-export async function cfLoginToken(
-  options: OperatorOptions,
-  env: NodeJS.ProcessEnv,
-) {
-  try {
-    const cf = await executable("cf", env);
-    const output = await new Promise<string>((done, fail) => {
-      const child = execFile(
-        cf,
-        ["auth", "whoami", "--profile", options.cfProfile],
-        {
-          cwd: options.directory,
-          env: operatorEnvironment(env),
-          encoding: "utf8",
-          timeout: 30000,
-          killSignal: "SIGKILL",
-          maxBuffer: 65536,
-        },
-        (error, stdout) => (error ? fail(new Error()) : done(stdout)),
-      );
-      child.stdin?.end();
-    });
-    const status = object(JSON.parse(output));
-    const prefix = "OAuth token from ";
-    if (
-      status.authenticated !== true ||
-      status.tokenValid !== true ||
-      !Array.isArray(status.accounts) ||
-      !status.accounts.some(
-        (a: { id?: string }) => a?.id === options.accountId,
-      ) ||
-      typeof status.authSource !== "string" ||
-      !status.authSource.startsWith(prefix)
-    )
-      throw new Error();
-    // cf owns location/profile resolution and refresh. Read only the selected
-    // file it reports; do not fall back to another profile or ambient token.
-    const file = status.authSource.slice(prefix.length);
-    if (!isAbsolute(file) || basename(file) !== `${options.cfProfile}.json`)
-      throw new Error();
-    const login = await privateJson(file);
-    if (
-      typeof login.expiration_time !== "string" ||
-      !Number.isFinite(Date.parse(login.expiration_time)) ||
-      Date.parse(login.expiration_time) <= Date.now() + 60000
-    )
-      throw new Error();
-    return credential(login.oauth_token);
-  } catch {
-    throw new OperatorError(
-      "Could not refresh and verify the selected cf login for this account. Sign in with cf outside the launcher and retry; CLI output is withheld.",
-    );
-  }
 }
 
 export function credential(value: unknown): string {

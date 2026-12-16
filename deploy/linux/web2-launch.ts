@@ -62,7 +62,11 @@ import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
   approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
+  createStaleSafeWaitingError,
+  isStaleSafeError,
   readWeb2HostAdmission,
+  WEB2_STALE_SAFE_MAX_WAIT_MS,
+  WEB2_STALE_SAFE_POLL_INTERVAL_MS,
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
 import {
@@ -166,6 +170,9 @@ const launchErrors = new Set([
   "deployment_in_maintenance_reconcile_original_operation",
   "web2_host_admission_binding_changed", "web2_host_admission_expired",
   "web2_install_plan_revoked", "install_safe_view_unavailable",
+  "web2_safe_block_stale", "web2_waiting_network_confirmation",
+  "install_directory_unavailable",
+  "install_authority_expired_during_read",
   "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
   "web2_telegram_bot_token_invalid", "web2_telegram_webhook_secret_invalid",
   "community_telegram_socket_required",
@@ -211,17 +218,120 @@ function launchDiagnostics() {
   };
 }
 
-export async function runWeb2Native(configPath: string) {
+export const DEFAULT_STALE_SAFE_POLL_MS = WEB2_STALE_SAFE_POLL_INTERVAL_MS;
+export const DEFAULT_STALE_SAFE_MAX_WAIT_MS = WEB2_STALE_SAFE_MAX_WAIT_MS;
+
+export interface Web2StaleSafeWaitOptions {
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+  signal?: AbortSignal;
+  nowMs?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onWait?: (info: {
+    attempt: number;
+    code: string;
+    elapsedMs: number;
+    waitMs: number;
+  }) => void;
+}
+
+export function isTransientStaleSafeLaunchError(error: unknown): boolean {
+  return isStaleSafeError(error);
+}
+
+async function defaultStaleSafeSleep(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await delay(ms, undefined, signal ? { signal } : undefined);
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+    throw error;
+  }
+}
+
+export async function waitForFreshWeb2Enrollment<T>(
+  authenticate: () => Promise<T>,
+  options: Web2StaleSafeWaitOptions = {},
+): Promise<T> {
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_STALE_SAFE_POLL_MS;
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_STALE_SAFE_MAX_WAIT_MS;
+  const nowMs = options.nowMs ?? Date.now;
+  const sleep = options.sleep ?? defaultStaleSafeSleep;
+  const signal = options.signal;
+  assert(
+    Number.isFinite(pollIntervalMs) && pollIntervalMs > 0,
+    "invalid_stale_safe_poll_interval",
+  );
+  assert(
+    Number.isFinite(maxWaitMs) && maxWaitMs >= 0,
+    "invalid_stale_safe_max_wait",
+  );
+  const startedAt = nowMs();
+  let attempt = 0;
+  for (;;) {
+    if (signal?.aborted) {
+      throw signal.reason ?? Error("web2_native_cancelled");
+    }
+    attempt += 1;
+    try {
+      return await authenticate();
+    } catch (error) {
+      if (signal?.aborted) {
+        throw signal.reason ?? Error("web2_native_cancelled");
+      }
+      if (!isTransientStaleSafeLaunchError(error)) {
+        throw error;
+      }
+      const elapsedMs = Math.max(0, nowMs() - startedAt);
+      const remainingMs = maxWaitMs - elapsedMs;
+      if (remainingMs <= 0) {
+        throw createStaleSafeWaitingError({
+          waitedMs: elapsedMs,
+          budgetMs: maxWaitMs,
+          ...(typeof (error as { code?: unknown }).code === "string"
+            ? { lastCode: (error as { code: string }).code }
+            : {}),
+        });
+      }
+      const waitMs = Math.min(pollIntervalMs, remainingMs);
+      options.onWait?.({
+        attempt,
+        code: (error as { code: string }).code,
+        elapsedMs,
+        waitMs,
+      });
+      try {
+        await sleep(waitMs, signal);
+      } catch (sleepError) {
+        if (signal?.aborted) {
+          throw signal.reason ?? Error("web2_native_cancelled");
+        }
+        throw sleepError;
+      }
+    }
+  }
+}
+
+export async function runWeb2Native(
+  configPath: string,
+  options?: Web2StaleSafeWaitOptions,
+) {
   const progress = launchDiagnostics();
   try {
-    await launch(configPath, progress);
+    await launch(configPath, progress, options);
   } catch (error) {
     if (!progress.reported) progress.failure(error);
     throw error;
   }
 }
 
-async function launch(configPath: string, progress: ReturnType<typeof launchDiagnostics>) {
+async function launch(
+  configPath: string,
+  progress: ReturnType<typeof launchDiagnostics>,
+  options?: Web2StaleSafeWaitOptions,
+) {
   const config = await readPrivateJSON<Web2LaunchConfiguration>(
     configPath,
     16 * 1024 ** 2,
@@ -387,6 +497,10 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
   const client = createPublicClient({
     transport: http(deployment.rpcUrl, { retryCount: 0, fetchFn: send }),
   });
+  const launchAbort = new AbortController();
+  const waitSignal = options?.signal
+    ? AbortSignal.any([launchAbort.signal, options.signal])
+    : launchAbort.signal;
   const current = async (stage: "preflight" | "pre-config" | "pre-spawn" | "post-ready") => {
     progress.step = stage + "-maintenance";
     await assertStartAllowed(config.maintenanceDirectory);
@@ -457,28 +571,62 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
       };
     })();
     progress.step = stage + "-enrollment";
-    await authenticateWeb2InstallEnrollment(
-      {
-        client,
-        send: communityIpfsTransport(deployment, send),
-        now: () => BigInt(Math.floor(Date.now() / 1000)),
-        maxSafeBlockAgeSeconds: BigInt(
-          plan.registrationAuthority.maxSafeBlockAgeSeconds,
-        ),
-        deployment: directory,
-        registrar: plan.registrationAuthority.registrar,
-        registrarRevision: BigInt(plan.registrationAuthority.registrarRevision),
-        ...(privatePracticeBinding
-          ? { privatePracticeRevision: privatePracticeBinding }
-          : {}),
+    await waitForFreshWeb2Enrollment(
+      async () => {
+        await assertStartAllowed(config.maintenanceDirectory);
+        await admission();
+        return authenticateWeb2InstallEnrollment(
+          {
+            client,
+            send: communityIpfsTransport(deployment, send),
+            now: () => BigInt(Math.floor(Date.now() / 1000)),
+            maxSafeBlockAgeSeconds: BigInt(
+              plan.registrationAuthority.maxSafeBlockAgeSeconds,
+            ),
+            deployment: directory,
+            registrar: plan.registrationAuthority.registrar,
+            registrarRevision: BigInt(plan.registrationAuthority.registrarRevision),
+            ...(privatePracticeBinding
+              ? { privatePracticeRevision: privatePracticeBinding }
+              : {}),
+          },
+          plan.draft,
+          undefined,
+          approvalAcceptedAt(plan),
+        );
       },
-      plan.draft,
-      undefined,
-      approvalAcceptedAt(plan),
+      {
+        ...options,
+        signal: waitSignal,
+      },
     );
     progress.step = stage + "-admission-recheck";
     await admission();
   };
+  let stopped = false,
+    active: { stop(): Promise<void>; absent(): boolean } | undefined,
+    custodyCleared: (() => void) | undefined;
+  const stop = () => {
+    stopped = true;
+    launchAbort.abort(Error("web2_native_cancelled"));
+    const owner = active;
+    void owner?.stop().then(
+      () => custodyCleared?.(),
+      () => {
+        process.exitCode = 1;
+        if (owner.absent()) {
+          custodyCleared?.();
+          return;
+        }
+        process.stderr.write(
+          "Native process custody remains held; correct the failure before signalling cleanup again.\n",
+        );
+      },
+    );
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  try {
   await current("preflight");
   progress.step = "state-roots";
   for (const root of Object.values(graph.stateRoots))
@@ -558,28 +706,6 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
-  let stopped = false,
-    active: { stop(): Promise<void>; absent(): boolean } | undefined,
-    custodyCleared: (() => void) | undefined;
-  const stop = () => {
-    stopped = true;
-    const owner = active;
-    void owner?.stop().then(
-      () => custodyCleared?.(),
-      () => {
-        process.exitCode = 1;
-        if (owner.absent()) {
-          custodyCleared?.();
-          return;
-        }
-        process.stderr.write(
-          "Native process custody remains held; correct the failure before signalling cleanup again.\n",
-        );
-      },
-    );
-  };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
   async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
     progress.step = "start";
@@ -851,6 +977,7 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
       }
     }
     throw error;
+  }
   } finally {
     process.removeListener("SIGTERM", stop);
     process.removeListener("SIGINT", stop);

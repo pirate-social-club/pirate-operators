@@ -22,6 +22,41 @@ ARCHIVE = "release-primary.tar"
 IMAGE = "image.tar"
 CLI = "web2-release-shipment-cli.py"
 NAMES = {MANIFEST, BOOT, ARCHIVE, IMAGE, CLI}
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
+OCI_LAYER = "application/vnd.oci.image.layer.v1.tar"
+SNAPSHOTTER_TYPE = "io.containerd.snapshotter.v1"
+DIGEST_RE = re.compile("sha256:[0-9a-f]{64}")
+INSPECT_BASE = {"Id", "Os", "Architecture", "User", "Entrypoint", "Cmd"}
+
+
+def same(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if type(actual) is dict:
+        return actual.keys() == expected.keys() and all(same(actual[k], v) for k, v in expected.items())
+    if type(actual) is list:
+        return len(actual) == len(expected) and all(same(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
+def classify_store_mode(driver, driver_status):
+    require(type(driver) is str and len(driver) > 0, "docker_store_mode_ambiguous")
+    driver_types = []
+    if driver_status is not None:
+        require(type(driver_status) is list, "docker_store_mode_ambiguous")
+        for pair in driver_status:
+            require(type(pair) is list and len(pair) == 2
+                    and type(pair[0]) is str and type(pair[1]) is str, "docker_store_mode_ambiguous")
+            if pair[0] == "driver-type":
+                driver_types.append(pair[1])
+    if driver_types:
+        require(driver == "overlayfs" and all(t == SNAPSHOTTER_TYPE for t in driver_types),
+                "docker_store_mode_ambiguous")
+        return "containerd-snapshotter"
+    require(driver == "overlay2", "docker_store_mode_ambiguous")
+    return "classic"
 
 
 def require(condition, code="shipment_invalid"):
@@ -115,16 +150,101 @@ def image_metadata(archive, expected):
     require("sha256:" + digest(raw) == expected["Id"], "image_id_mismatch")
     image = parse(raw)
     require(image["os"] == "linux" and image["architecture"] == "amd64" and
-            all(image["config"][k] == expected[k] for k in ("User", "Entrypoint", "Cmd")), "image_config_mismatch")
+            all(same(image["config"][k], expected[k]) for k in ("User", "Entrypoint", "Cmd")), "image_config_mismatch")
+    root_fs_layers = None
+    if "rootfs" in image:
+        rootfs = image["rootfs"]
+        require(type(rootfs) is dict and set(rootfs) == {"type", "diff_ids"} and rootfs["type"] == "layers"
+                and type(rootfs["diff_ids"]) is list and len(rootfs["diff_ids"]) > 0
+                and all(type(d) is str and DIGEST_RE.fullmatch(d) for d in rootfs["diff_ids"]), "image_rootfs_invalid")
+        root_fs_layers = rootfs["diff_ids"]
+    derived = None
     if "index.json" in members:
-        item, = parse(read("index.json"))["manifests"]
-        require(not {"org.opencontainers.image.ref.name", "io.containerd.image.name"}.intersection(
-            item.get("annotations", {})), "image_tag_refused")
-        ref = item["digest"]
-        require(re.fullmatch("sha256:[0-9a-f]{64}", ref))
+        require("oci-layout" in members and same(parse(read("oci-layout")), {"imageLayoutVersion": "1.0.0"})
+                and root_fs_layers is not None, "image_index_mismatch")
+        index = parse(read("index.json"))
+        require(type(index) is dict and same(index.get("schemaVersion"), 2)
+                and index.get("mediaType") == OCI_INDEX and type(index.get("manifests")) is list
+                and len(index["manifests"]) == 1, "image_index_mismatch")
+        item = index["manifests"][0]
+        require(type(item) is dict, "image_index_mismatch")
+        annotations = item.get("annotations")
+        require(annotations is None or (type(annotations) is dict and not {
+            "org.opencontainers.image.ref.name", "io.containerd.image.name"}.intersection(annotations)),
+            "image_tag_refused")
+        ref = item.get("digest")
+        require(item.get("mediaType") == OCI_MANIFEST and type(ref) is str and DIGEST_RE.fullmatch(ref)
+                and type(item.get("size")) is int and item["size"] > 0, "image_index_mismatch")
         payload = read("blobs/sha256/" + ref[7:])
-        require("sha256:" + digest(payload) == ref and parse(payload)["config"]["digest"] == expected["Id"],
+        require("sha256:" + digest(payload) == ref and len(payload) == item["size"], "image_index_mismatch")
+        manifest = parse(payload)
+        require(type(manifest) is dict and set(manifest) == {"schemaVersion", "mediaType", "config", "layers"}
+                and same(manifest["schemaVersion"], 2) and manifest["mediaType"] == OCI_MANIFEST
+                and same(manifest["config"], {"mediaType": OCI_CONFIG, "digest": expected["Id"], "size": len(raw)}),
                 "image_index_mismatch")
+        layers = manifest["layers"]
+        require(type(layers) is list and len(layers) == len(root_fs_layers), "image_index_mismatch")
+        layer_paths = []
+        for layer, diff_id in zip(layers, root_fs_layers):
+            require(type(layer) is dict and set(layer) == {"mediaType", "digest", "size"}
+                    and layer["mediaType"] == OCI_LAYER and layer["digest"] == diff_id
+                    and type(layer["size"]) is int and layer["size"] > 0, "image_index_mismatch")
+            path = "blobs/sha256/" + diff_id[7:]
+            require(path in members and members[path].isfile() and members[path].size == layer["size"],
+                    "image_index_mismatch")
+            with archive.extractfile(members[path]) as src:
+                require("sha256:" + transfer(src) == diff_id, "image_layer_digest_mismatch")
+            layer_paths.append(path)
+        require(row["Config"] == "blobs/sha256/" + expected["Id"][7:] and row["Layers"] == layer_paths,
+                "image_index_mismatch")
+        binding = {
+            "schema": "pirate.docker-oci-image-binding/1",
+            "configDigest": expected["Id"],
+            "configSize": len(raw),
+            "configJson": raw.decode("utf-8"),
+            "manifestDigest": ref,
+            "manifestMediaType": OCI_MANIFEST,
+            "manifestSize": len(payload),
+            "manifestJson": payload.decode("utf-8"),
+            "os": "linux",
+            "architecture": "amd64",
+            "user": expected["User"],
+            "entrypoint": expected["Entrypoint"],
+            "cmd": expected["Cmd"],
+            "rootFsLayers": root_fs_layers,
+        }
+        derived = {"digest": ref, "mediaType": OCI_MANIFEST, "size": len(payload),
+                   "rootFsLayers": root_fs_layers, "configSize": len(raw), "binding": binding}
+    return {"configDigest": expected["Id"], "configSize": len(raw),
+            "rootFsLayers": root_fs_layers, "derivedManifest": derived}
+
+
+def verify_inspect(observed, expected, image_meta):
+    require(type(observed) is dict, "inspect_mismatch")
+    if observed.keys() == INSPECT_BASE:
+        require(same(observed, expected), "inspect_mismatch")
+        return "classic"
+    require(INSPECT_BASE | {"Driver"} <= observed.keys() <= INSPECT_BASE | {"Driver", "DriverStatus", "Descriptor", "RootFS"},
+            "inspect_mismatch")
+    store_mode = classify_store_mode(observed["Driver"], observed.get("DriverStatus"))
+    require(all(same(observed[k], expected[k]) for k in ("Os", "Architecture", "User", "Entrypoint", "Cmd")),
+            "inspect_mismatch")
+    if store_mode == "classic":
+        require(observed["Id"] == expected["Id"] and observed.get("Descriptor") is None, "inspect_mismatch")
+        if "RootFS" in observed:
+            require(image_meta["rootFsLayers"] is not None
+                    and same(observed["RootFS"], {"Type": "layers", "Layers": image_meta["rootFsLayers"]}),
+                    "inspect_mismatch")
+        return "classic"
+    derived = image_meta["derivedManifest"]
+    require(derived is not None and observed["Id"] == derived["digest"]
+            and "Descriptor" in observed and same(observed["Descriptor"], {
+                "mediaType": OCI_MANIFEST, "digest": derived["digest"], "size": derived["size"],
+            })
+            and "RootFS" in observed and same(observed["RootFS"], {
+                "Type": "layers", "Layers": derived["rootFsLayers"],
+            }), "inspect_mismatch")
+    return "containerd-snapshotter"
 
 
 def identities(m, body):
@@ -174,8 +294,8 @@ def verify(inbox, pin):
     require(files[ARCHIVE]["sha256"] == pair["primaryArchiveSha256"] == pair["pairedArchiveSha256"], "pair_mismatch")
     expected = identities(m, body)
     with checked(inbox / IMAGE, limit=TAR_LIMIT) as f, tarfile.open(fileobj=f, mode="r:") as archive:
-        image_metadata(archive, expected)
-    return m, body, expected, files
+        image_meta = image_metadata(archive, expected)
+    return m, body, expected, files, image_meta
 
 
 def target(cfg, body, plan, expected):
@@ -292,15 +412,51 @@ def walk(root, files, layout):
     require(seen == files.keys() and folders == dirs, "tree_incomplete")
 
 
-def install(action, inbox, m, body, expected, args, receipt):
+def persist_or_check_binding(action, resource_dir, binding):
+    binding_path = resource_dir / ("oci-image-binding-" + binding["configDigest"][7:] + ".json")
+    body_bytes = (json.dumps(binding, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if action == "import":
+        try:
+            fd = os.open(binding_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            with checked(binding_path) as existing:
+                require(existing.read() == body_bytes, "oci_binding_conflict")
+        else:
+            with os.fdopen(fd, "wb") as dst:
+                dst.write(body_bytes)
+                dst.flush()
+                os.fsync(dst.fileno())
+            sync_dir(resource_dir)
+    with checked(binding_path) as f:
+        persisted = f.read()
+    require(persisted == body_bytes, "oci_binding_readback_mismatch")
+    require(same(parse(persisted), binding), "oci_binding_readback_mismatch")
+    return str(binding_path), digest(persisted)
+
+
+def install(action, inbox, m, body, expected, image_meta, args, receipt):
     config, config_pin, inspect, inspect_pin = args
     cfg = pinned_json(canonical(config), config_pin)
-    require(pinned_json(canonical(inspect), inspect_pin) == expected, "inspect_mismatch")
+    store_mode = verify_inspect(pinned_json(canonical(inspect), inspect_pin), expected, image_meta)
     target(cfg, body, m["oci"]["planDirectory"], expected)
-    receipt.update(provisionSha256=config_pin, inspectSha256=inspect_pin)
+    receipt.update(provisionSha256=config_pin, inspectSha256=inspect_pin, storeMode=store_mode)
     root = canonical(body["root"])
     private_dir(root.parent)
     require(inbox != root and inbox not in root.parents)
+    resource_dir = None
+    if store_mode == "containerd-snapshotter":
+        raw_res_dir = cfg["bindingPolicyBody"]["target"].get("resourceDirectory")
+        require(type(raw_res_dir) is str, "resource_dir_required")
+        resource_dir = canonical(raw_res_dir)
+        private_dir(resource_dir)
+        require(resource_dir != root and root not in resource_dir.parents and resource_dir not in root.parents
+                and resource_dir != inbox and inbox not in resource_dir.parents, "resource_dir_invalid")
+        if action == "import":
+            binding = image_meta["derivedManifest"]["binding"]
+            pre_path = resource_dir / ("oci-image-binding-" + binding["configDigest"][7:] + ".json")
+            if os.path.lexists(pre_path):
+                with checked(pre_path) as existing:
+                    require(existing.read() == (json.dumps(binding, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"), "oci_binding_conflict")
     for ancestor in (root, *root.parents):
         for name in (".git", "node_modules"):
             require(not os.path.lexists(ancestor / name), "checkout_refused")
@@ -320,6 +476,11 @@ def install(action, inbox, m, body, expected, args, receipt):
         require(rename(-100, os.fsencode(stage), -100, os.fsencode(root), 1) == 0, "promotion_refused")
         sync_dir(root.parent)
     walk(root, body["files"], layout)
+    if store_mode == "containerd-snapshotter":
+        binding_file, binding_sha = persist_or_check_binding(
+            action, resource_dir, image_meta["derivedManifest"]["binding"],
+        )
+        receipt.update(ociBindingFile=binding_file, ociBindingSha256=binding_sha)
 
 
 def main():
@@ -330,14 +491,17 @@ def main():
     require((action == "verify" and not args) or (action in ("import", "check") and len(args) == 4))
     inbox = canonical(directory)
     require(Path(__file__).resolve() == inbox / CLI)
-    m, body, expected, files = verify(inbox, pin)
+    m, body, expected, files, image_meta = verify(inbox, pin)
     receipt = dict(action=action, shipmentSha256=pin, imageId=expected["Id"],
                    imageSha256=files[IMAGE]["sha256"], fileCount=len(body["files"]),
                    bootstrapSha256=files[BOOT]["sha256"], daemonChecked=False)
+    if image_meta["derivedManifest"] is not None:
+        receipt["derivedManifest"] = image_meta["derivedManifest"]["digest"]
+        receipt["derivedManifestSize"] = image_meta["derivedManifest"]["size"]
     if action == "verify":
         release_tar(inbox / ARCHIVE, body["files"], m["fileModesDigest"])
     else:
-        install(action, inbox, m, body, expected, args, receipt)
+        install(action, inbox, m, body, expected, image_meta, args, receipt)
     print(json.dumps(receipt, separators=(",", ":")))
 
 

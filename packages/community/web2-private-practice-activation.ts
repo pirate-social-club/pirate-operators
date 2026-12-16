@@ -9,6 +9,9 @@ import {
 } from "../../deploy/linux/web2-private-practice-release.ts";
 
 export const MAX_OWNER_CONTEXT_EXPIRES_AT_SECONDS = 9_007_199_254_740;
+// Changing this duration requires a migration rule for prepared installations
+// that are still awaiting activation. Otherwise the saved proposal fails with
+// web2_activation_sidecar_changed.
 export const TEN_YEAR_OWNER_WINDOW_SECONDS = 10 * 365 * 86_400;
 
 export interface Web2PrivatePracticeActivation {

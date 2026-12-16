@@ -88,7 +88,7 @@ if (args[0]!=="--host" || args[1]!=="unix://"+${JSON.stringify(socket)} || args[
 const cmd=args.slice(4);
 fs.appendFileSync(${JSON.stringify(calls)},cmd.slice(0,2).join(" ")+"\\n");
 const rows=JSON.parse(fs.readFileSync(${JSON.stringify(state)},"utf8"));
-if(cmd[0]==="info")console.log(JSON.stringify({ID:"renewal-fixture",Name:os.hostname()}));
+if(cmd[0]==="info")console.log(JSON.stringify({ID:"renewal-fixture",Name:os.hostname(),Driver:"overlay2"}));
 else if(cmd[0]==="container" && cmd[1]==="ls")for(const r of rows)console.log(r.Id);
 else if(cmd[0]==="inspect")for(const r of rows)console.log(JSON.stringify(r));
 else process.exit(3);

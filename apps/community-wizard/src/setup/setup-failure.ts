@@ -38,6 +38,22 @@ export function isActivationPendingError(error: unknown): boolean {
   return code === "web2_activation_transaction_pending" || code === "web2_activation_safe_block_pending";
 }
 
+export function isStaleSafeObserveError(error: unknown): boolean {
+  if (httpStatus(error) !== 503) return false;
+  const candidate = error as { code?: unknown; cause?: unknown };
+  if (
+    candidate.code === "web2_safe_block_stale" ||
+    candidate.code === "web2_waiting_network_confirmation"
+  )
+    return true;
+  const cause = candidate.cause;
+  return Boolean(
+    cause &&
+      typeof cause === "object" &&
+      (cause as { reason?: unknown }).reason === "safe_block_stale",
+  );
+}
+
 /** Expected chain lag leaves the bounded observation's outage budget intact. */
 export function classifyObserveFailure(input: {
   key: string;
@@ -46,7 +62,10 @@ export function classifyObserveFailure(input: {
   temporaryLimit: number;
 }): { tolerate: boolean; nextTemporaryCount: number } {
   const { key, error, temporaryCount, temporaryLimit } = input;
-  if (key === "activation-reconcile" && isActivationPendingError(error)) {
+  if (
+    (key === "activation-reconcile" && isActivationPendingError(error)) ||
+    isStaleSafeObserveError(error)
+  ) {
     return { tolerate: true, nextTemporaryCount: temporaryCount };
   }
   const nextTemporaryCount = temporaryCount + 1;

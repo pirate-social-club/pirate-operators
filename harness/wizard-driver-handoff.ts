@@ -337,11 +337,37 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
       assert(admission && !publishingIdentity);
       await createJSON(directory, "publishing-prepare", { admission });
     },
-    async beginPrompt(v: Row) {
+    async beginPrompt(v: Row, stillReserved: () => boolean) {
       assert(registered && admission && publishingIdentity && prepared(v));
       await delivery(registered);
-      await unchanged(v);
+      const read = await browser.readState();
+      if (read.ok ? read.snapshot.sessionRemainingSeconds === 0 : read.status === 401 || read.status === 403)
+        return "session_ended" as const;
+      assert(read.ok && hashJson(read.snapshot.view) === hashJson(v));
+      const { validFrom, expiresAt } = v.publishing.authorization;
+      const serverTime = read.snapshot.serverTimeSeconds;
+      const capturedWallMs = Date.now();
+      const capturedMonoMs = performance.now();
+      const wallOffsetMs = serverTime !== undefined ? capturedWallMs - serverTime * 1000 : 0;
+      const wallBaselineMs =
+        serverTime !== undefined && wallOffsetMs > 0 && wallOffsetMs <= 2000
+          ? serverTime * 1000
+          : capturedWallMs;
+      const nowSeconds = () => {
+        if (serverTime === undefined) return Date.now() / 1000;
+        const elapsedMs = Math.max(0, Date.now() - wallBaselineMs, performance.now() - capturedMonoMs);
+        return serverTime + elapsedMs / 1000;
+      };
+      const current = () =>
+        stillReserved() &&
+        Number.isSafeInteger(validFrom) &&
+        Number.isSafeInteger(expiresAt) &&
+        validFrom <= nowSeconds() &&
+        nowSeconds() < expiresAt;
+      assert(current());
+      // A lost commit after this exclusive, synced write is never replayable.
       await createJSON(directory, "publishing-prompt", { admission, publishingIdentity });
+      assert(current());
       browser.allowMutations("publish", verifies);
     },
     async health(v: Row) {

@@ -59,6 +59,52 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 
+export const WEB2_STALE_SAFE_POLL_INTERVAL_MS = 5_000;
+export const WEB2_STALE_SAFE_MAX_WAIT_MS = 600_000;
+export const WEB2_STALE_SAFE_WAITING_CODE =
+  "web2_waiting_network_confirmation";
+
+export function createStaleSafeWaitingError(details: {
+  waitedMs: number;
+  budgetMs: number;
+  lastCode?: string;
+}): CommunityError {
+  const error = new CommunityError(WEB2_STALE_SAFE_WAITING_CODE, 503);
+  error.cause = {
+    reason: "safe_block_stale" as const,
+    ...details,
+  };
+  return error;
+}
+
+export function isStaleSafeError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    cause?: unknown;
+  };
+  const status =
+    typeof candidate.status === "number"
+      ? candidate.status
+      : typeof candidate.statusCode === "number"
+        ? candidate.statusCode
+        : undefined;
+  if (status !== 503) return false;
+  if (
+    candidate.code === "web2_safe_block_stale" ||
+    candidate.code === WEB2_STALE_SAFE_WAITING_CODE
+  )
+    return true;
+  const cause = candidate.cause;
+  return Boolean(
+    cause &&
+      typeof cause === "object" &&
+      (cause as { reason?: unknown }).reason === "safe_block_stale",
+  );
+}
+
 /** Host-issued admission, stored privately. Never accepted from a browser. */
 export interface Web2HostAdmission {
   schema: "pirate.linux-web2-host-admission/1";
@@ -419,11 +465,13 @@ export async function authenticateWeb2Enrollment(
     throw new CommunityError("directory_registration_event_mismatch", 503);
   }
   // An unlisted community is installable. Unavailable evidence is not authority.
-  insist(
-    current.eligibility.status === "available",
-    "install_directory_unavailable",
-    503,
-  );
+  if (current.eligibility.status !== "available") {
+    const error = new CommunityError("install_directory_unavailable", 503);
+    if (current.eligibility.reason === "safe_block_stale") {
+      error.cause = current.eligibility;
+    }
+    throw error;
+  }
   const c = current.config;
   const rev1 = current.history[0];
   const zeroAddress = "0x0000000000000000000000000000000000000000";
@@ -476,13 +524,21 @@ export async function authenticateWeb2Enrollment(
     503,
   );
   const now = authority.now();
-  insist(
-    now >= current.verificationSnapshot.capturedAt &&
-      now >= safe.timestamp &&
-      now - safe.timestamp <= authority.maxSafeBlockAgeSeconds,
-    "install_authority_expired_during_read",
-    503,
-  );
+  if (now < current.verificationSnapshot.capturedAt || now < safe.timestamp) {
+    throw new CommunityError("install_authority_expired_during_read", 503);
+  }
+  if (now - safe.timestamp > authority.maxSafeBlockAgeSeconds) {
+    const error = new CommunityError(
+      "install_authority_expired_during_read",
+      503,
+    );
+    error.cause = {
+      reason: "safe_block_stale",
+      evaluatedAt: now,
+      safeBlockAgeSeconds: now - safe.timestamp,
+    };
+    throw error;
+  }
   onRegistration?.(raw);
   return {
     schema: "pirate.linux-web2-enrollment-evidence/1",
@@ -512,11 +568,19 @@ async function safeInstallBlock(
     block.number !== null &&
       block.number >= profile.deploymentBlock &&
       block.hash !== null &&
-      block.timestamp <= now &&
-      now - block.timestamp <= authority.maxSafeBlockAgeSeconds,
+      block.timestamp <= now,
     "install_safe_view_unavailable",
     503,
   );
+  if (now - block.timestamp > authority.maxSafeBlockAgeSeconds) {
+    const error = new CommunityError("install_safe_view_unavailable", 503);
+    error.cause = {
+      reason: "safe_block_stale",
+      evaluatedAt: now,
+      safeBlockAgeSeconds: now - block.timestamp,
+    };
+    throw error;
+  }
   return block;
 }
 
@@ -577,12 +641,16 @@ async function authorizeAt(
     409,
   );
   const now = authority.now();
-  insist(
-    block.timestamp <= now &&
-      now - block.timestamp <= authority.maxSafeBlockAgeSeconds,
-    "install_safe_view_unavailable",
-    503,
-  );
+  insist(block.timestamp <= now, "install_safe_view_unavailable", 503);
+  if (now - block.timestamp > authority.maxSafeBlockAgeSeconds) {
+    const error = new CommunityError("install_safe_view_unavailable", 503);
+    error.cause = {
+      reason: "safe_block_stale",
+      evaluatedAt: now,
+      safeBlockAgeSeconds: now - block.timestamp,
+    };
+    throw error;
+  }
   insist(
     BigInt(enrollment.expiresAt) >
       (acceptedAt !== undefined && acceptedAt < now ? acceptedAt : now),

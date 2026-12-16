@@ -117,8 +117,9 @@ test("constants match 5-year floor and shared 10-year owner window from web2-hos
   assert.equal(MIN_LIFECYCLE_WINDOW_SECONDS, 157_680_000);
   assert.equal(MIN_LIFECYCLE_WINDOW_MS, 157_680_000_000);
   assert.equal(TEN_YEAR_OWNER_WINDOW_SECONDS, 315_360_000);
-  assert.equal(NAMED_ONE_USE_EXEMPTIONS.length, 17);
+  assert.equal(NAMED_ONE_USE_EXEMPTIONS.length, 18);
   for (const name of [
+    "web2_dns_challenge",
     "hns_directory_verification",
     "reward_claim_expiry_30d",
     "reward_offer_window",
@@ -129,6 +130,9 @@ test("constants match 5-year floor and shared 10-year owner window from web2-hos
   ]) {
     assert(NAMED_ONE_USE_EXEMPTIONS.some((e) => e.name === name), `missing exemption ${name}`);
   }
+  const dnsChallenge = NAMED_ONE_USE_EXEMPTIONS.find((e) => e.name === "web2_dns_challenge");
+  assert.equal(dnsChallenge?.capSeconds, 604_800);
+  assert.equal(dnsChallenge?.impact, "discovery");
 });
 
 test("10-year X.509 certs and 10-year binding policy, grant, Approval 4, and registrar pass", async (t) => {
@@ -176,6 +180,11 @@ test("10-year X.509 certs and 10-year binding policy, grant, Approval 4, and reg
     report.exemptions.find((e) => e.name === "web2_directory_verification")?.detail,
     "on-chain 30d MAX_WEB2_AGE cap; requires Directory recheck runner",
   );
+  const dnsChallengeRow = report.exemptions.find((e) => e.name === "web2_dns_challenge");
+  assert.equal(dnsChallengeRow?.status, "EXEMPT_ONE_USE");
+  assert.equal(dnsChallengeRow?.notBeforeIso, null);
+  assert.equal(dnsChallengeRow?.notAfterIso, null);
+  assert.equal(dnsChallengeRow?.detail, "one-use 7d DNS ownership verification challenge");
   assert.equal(
     report.exemptions.find((e) => e.name === "hns_directory_verification")?.detail,
     "on-chain 1d HNS verification cap; requires Directory recheck runner",

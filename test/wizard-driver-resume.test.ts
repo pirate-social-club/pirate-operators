@@ -355,8 +355,11 @@ test("a committed unsigned HTTP prepare survives restart with one authorization 
         current = await f.send("installation-observe", {});
         return true;
       },
-      async clickButtonAndWaitPopup(label) {
+      async clickButtonAndWaitPopup(label, _timeout, checkpoint) {
         assert.equal(label, "Approve");
+        assert(checkpoint);
+        assert.equal(await gate.permit("publishing-authorize", async () => true), false);
+        await checkpoint(() => true);
         assert.equal(mounted, current.revision);
         assert.deepEqual(current.publishing, original);
         prompts++;

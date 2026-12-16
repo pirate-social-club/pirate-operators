@@ -4,11 +4,11 @@ import { homedir } from "node:os";
 import { build } from "esbuild";
 import { sha256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import {
-  cfLoginToken,
-  operatorEnvironment,
-  type OperatorOptions,
-} from "../apps/community-wizard/server/operator.ts";
+  runnerCloudflareToken,
+  type RunnerCloudflareTokenPorts,
+} from "./cloudflare-runner-token.ts";
 import {
   canonical,
   hashJson,
@@ -42,23 +42,18 @@ export const curatedBase = join(
     ".local/state/pirate-first-song-managed-20261105",
   ),
   curatedReleaseDirectory = join(curatedBase, "curated-release");
-export async function curatedCloudContext() {
+export async function curatedCloudContext(ports?: RunnerCloudflareTokenPorts) {
   const safe = operatorEnvironment(process.env),
-    options: OperatorOptions = {
-      directory: curatedBase,
-      projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
-      environment: "staging",
-      secretPath: "/communities/first-song-20261105-runner",
-      site: "https://app.infisical.com",
-      profile: "",
-      mode: "cf-login",
-      cfProfile: "default",
-      port: "8791",
-      accountId: "08a4c22cf52e2ecae883e36f80a33f4a",
-      check: false,
-    },
-    token = await cfLoginToken(options, safe);
-  return { token, accountId: options.accountId };
+    accountId = "08a4c22cf52e2ecae883e36f80a33f4a",
+    token = await runnerCloudflareToken(
+      {
+        projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
+        accountId,
+        env: safe,
+      },
+      ports,
+    );
+  return { token, accountId };
 }
 export async function curatedReleasePlan() {
   const json = async (path: string) => JSON.parse(await readFile(path, "utf8")),
