@@ -358,7 +358,7 @@ export async function createBranchBInstallation(t: TestContext) {
       hashText(origin) as Hex,
     ],
   });
-  await hosted.mine();
+  await hosted.mine([revised]);
   assert.equal(
     (await hosted.client.getTransactionReceipt({ hash: revised })).status,
     "success",

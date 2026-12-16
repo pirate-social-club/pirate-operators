@@ -17,7 +17,7 @@ import {
   type Socket,
 } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as delay } from "node:timers/promises";
+import { acceptedSends, mineAfterInclusion } from "./anvil-confirmation.ts";
 import { promisify } from "node:util";
 import {
   chmod,
@@ -1033,45 +1033,6 @@ async function renderUploadedMp4WithProductionProcessor(
   }
 }
 
-// Anvil can reply to a raw send before including it. Mining on that reply
-// can mine the post itself, leaving the confirmed head one block behind.
-export async function minePostConfirmation(
-  hashes: string[],
-  rpc: (method: string, params: unknown[], signal: AbortSignal) => Promise<unknown>,
-  signal = AbortSignal.timeout(5_000),
-) {
-  if (!hashes.length) return;
-  const blocks = new Map<bigint, string>();
-  for (const hash of hashes) {
-    for (;;) {
-      const receipt = await rpc("eth_getTransactionReceipt", [hash], signal) as
-        { transactionHash: string; status: string; blockNumber: string; blockHash: string } | null;
-      if (receipt === null) {
-        await delay(20, undefined, { signal });
-        continue;
-      }
-      assert(
-        receipt?.transactionHash === hash && receipt.status === "0x1" &&
-        /^0x[0-9a-f]+$/i.test(receipt.blockNumber) &&
-        /^0x[0-9a-f]{64}$/i.test(receipt.blockHash),
-        "fixture_post_receipt_invalid",
-      );
-      const height = BigInt(receipt.blockNumber);
-      assert(!blocks.has(height) || blocks.get(height) === receipt.blockHash,
-        "fixture_post_receipt_invalid");
-      blocks.set(height, receipt.blockHash);
-      break;
-    }
-  }
-  await rpc("evm_mine", [], signal);
-  for (const [height, parent] of blocks) {
-    const number = "0x" + (height + 1n).toString(16);
-    const child = await rpc("eth_getBlockByNumber", [number, false], signal) as
-      { number: string; parentHash: string } | null;
-    assert(child?.number === number && child.parentHash === parent, "fixture_post_successor_missing");
-  }
-}
-
 async function startLocalExternalFixtures(options: {
   peer: string;
   rpcUpstreamUrl: string;
@@ -1102,7 +1063,7 @@ async function startLocalExternalFixtures(options: {
         const subPath = reqUrl.pathname.slice("/fixture/rpc".length) || "/";
         let forwardBody: Buffer | undefined =
           req.method === "GET" || req.method === "HEAD" ? undefined : body;
-        const postRequestIds = new Set<unknown>();
+        const posts: { id?: unknown; method?: string; params?: unknown[] }[] = [];
         if (forwardBody && forwardBody.byteLength > 0) {
           try {
             const parsed = JSON.parse(forwardBody.toString("utf8")) as
@@ -1120,7 +1081,7 @@ async function startLocalExternalFixtures(options: {
                 typeof call.params?.[0] === "string" &&
                 parseTransaction(call.params[0] as Hex).to?.toLowerCase() === options.postsContract
               ) {
-                postRequestIds.add(call.id);
+                posts.push(call);
               }
               if (
                 call.method === "eth_getBlockByNumber" &&
@@ -1166,15 +1127,9 @@ async function startLocalExternalFixtures(options: {
           },
         );
         const replyBytes = Buffer.from(await upstream.arrayBuffer());
-        if (postRequestIds.size && upstream.ok) {
-          const reply = JSON.parse(replyBytes.toString("utf8"));
-          const accepted = (Array.isArray(reply) ? reply : [reply]).filter(
-            (item) =>
-              postRequestIds.has(item.id) &&
-              !item.error &&
-              /^0x[0-9a-f]{64}$/i.test(item.result),
-          );
-          if (accepted.length) await options.mineConfirmation(accepted.map((item) => item.result));
+        if (posts.length && upstream.ok) {
+          const accepted = acceptedSends(posts, replyBytes.toString("utf8"));
+          if (accepted.length) await options.mineConfirmation(accepted);
         }
         res.writeHead(upstream.status, {
           "content-type":
@@ -2056,7 +2011,7 @@ export async function startPackagedDanceCommunity(options: {
       peer: fixturePeer,
       rpcUpstreamUrl: anvil.rpcUrl,
       postsContract: chain.deployment.posts.address,
-      mineConfirmation: (hashes) => minePostConfirmation(hashes, anvil.rpc),
+      mineConfirmation: (hashes) => mineAfterInclusion(hashes, anvil.rpc, {}, []),
       ipfsDocs: chain.ipfsDocs,
       rewardsExternal,
       canonicalSong: {

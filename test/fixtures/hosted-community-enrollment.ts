@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { object } from "../../packages/community/common.ts";
+import { pendingSends } from "./anvil-confirmation.ts";
 import { ownedManagedPackageDependencies } from "./managed-package-dependencies.ts";
 import { hostedCommunityPackage, writeHostedCommunityPackage } from "../../harness/managed-package.ts";
 import assert from "node:assert/strict";
@@ -151,6 +152,15 @@ const ANVIL_LISTENING_LINE = /^\s*Listening on 127\.0\.0\.1:(\d+)\s*$/;
 const ANVIL_MAX_STDOUT_LINE_BYTES = 4096;
 const ANVIL_MAX_STDERR_BYTES = 2048;
 
+/** Exit fields stay null until the owned child has actually exited. */
+export interface AnvilChildRecord {
+  pid: number | undefined;
+  port: number | null;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+}
+
 export function parseAnvilListeningLine(line: string): number | null {
   const match = ANVIL_LISTENING_LINE.exec(line);
   if (!match) return null;
@@ -273,21 +283,28 @@ export async function startHostedAnvil(options: {
     return stopPromise;
   };
 
-  // Keep only a bounded rolling stderr tail during startup and scan stdout
-  // line-by-line (never buffering unbounded output or emitting Anvil's
-  // development-key startup banner in error messages).
+  // Keep only a bounded rolling stderr tail for the child's lifetime and scan
+  // startup stdout line-by-line (never buffering unbounded output or emitting
+  // Anvil's development-key startup banner in error messages).
   let pendingStdoutLine = "";
   let stdoutLineTruncated = false;
   let stderrTail = "";
+  let port: number | null = null;
+  const childRecord = (): AnvilChildRecord => ({
+    pid: child.pid,
+    port,
+    exitCode: child.exitCode,
+    signal: child.signalCode,
+    stderr: stderrTail,
+  });
   try {
-    const port = await new Promise<number>((resolve, reject) => {
+    port = await new Promise<number>((resolve, reject) => {
       let done = false;
       const finish = (fn: () => void) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         child.stdout.off("data", onStdout);
-        child.stderr.off("data", onStderr);
         child.off("error", onError);
         // Drain streams after startup so Anvil cannot block on full pipes.
         child.stdout.resume();
@@ -317,7 +334,6 @@ export async function startHostedAnvil(options: {
         }
       };
       const onStderr = (chunk: Buffer) => {
-        if (done) return;
         stderrTail = (stderrTail + chunk.toString("utf8")).slice(
           -ANVIL_MAX_STDERR_BYTES,
         );
@@ -347,11 +363,12 @@ export async function startHostedAnvil(options: {
     });
 
     const url = `http://127.0.0.1:${port}`;
-    const rpc = async (method: string, params: unknown[] = []) => {
+    const rpc = async (method: string, params: unknown[] = [], signal?: AbortSignal) => {
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal,
       });
       const result = (await response.json()) as {
         result: unknown;
@@ -421,9 +438,11 @@ export async function startHostedAnvil(options: {
       local,
       rpc,
       stop,
+      childRecord,
     };
   } catch (err) {
     await stop();
+    if (err instanceof Error) Object.assign(err, { anvilChild: childRecord() });
     throw err;
   }
 }
@@ -462,6 +481,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     throw error;
   }
   const pins = new Map<string, Uint8Array>(),
+    pending = pendingSends(),
     installations = new Map<string, { config: Web2CommunityConfig; publisherAccount: (typeof fixtureAccounts)[number] }>(),
     state = {
       dropSend: 0,
@@ -542,6 +562,10 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       body,
     });
     let text = await response.text();
+    // Remember what the node accepted before any simulated reply loss below.
+    const calls = Array.isArray(parsed) ? parsed : [parsed];
+    if (response.ok && calls.some((call) => call?.method === "eth_sendRawTransaction"))
+      pending.observe(calls, text);
     if (state.corruptRevert && parsed.method === "eth_call") {
       const upstream = JSON.parse(text);
       if (upstream.error) {
@@ -624,8 +648,9 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       args: [registrar.address, 1800086400n, 100n, 0n],
     });
     await local.waitForTransactionReceipt({ hash: configure });
-    const mine = async () => {
-      await rpc("anvil_mine", ["0x4"]);
+    // Every accepted send is included first. Expected hashes must also succeed.
+    const mine = async (expected: readonly Hex[] = []) => {
+      await pending.mine(rpc, { method: "anvil_mine", params: ["0x4"] }, expected);
       state.clock = Number((await local.getBlock()).timestamp) + 30;
     };
     await mine();

@@ -3,6 +3,7 @@
 // private-v2 on the production host FFmpeg Unix socket, and cold restart.
 // Rewards and Telegram remain disabled. No manual D1 or R2 song seeding occurs.
 import assert from "node:assert/strict";
+import { acceptedSends, mineAfterInclusion } from "./anvil-confirmation.ts";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
@@ -306,8 +307,9 @@ async function startLocalAnvil(port: number) {
   }
   assert.equal(await client.getChainId(), MOUNTED_CHAIN_ID, "anvil did not start");
 
-  async function rpc(method: string, params: unknown[] = []) {
+  async function rpc(method: string, params: unknown[] = [], signal?: AbortSignal) {
     const res = await fetch(rpcUrl, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -340,7 +342,7 @@ async function startLocalAnvil(port: number) {
 
 async function startSafeMappingRpcProxy(
   anvilRpcUrl: string,
-  mineConfirmation: () => Promise<unknown>,
+  mineConfirmation: (hashes: string[]) => Promise<void>,
 ) {
   const server = createHttpServer(async (req, res) => {
     try {
@@ -382,7 +384,17 @@ async function startSafeMappingRpcProxy(
       });
       const reply = Buffer.from(await upstream.arrayBuffer());
       if (sentTx && upstream.ok) {
-        await mineConfirmation().catch(() => {});
+        const accepted = acceptedSends(calls, reply.toString("utf8"));
+        if (accepted.length) {
+          try {
+            await mineConfirmation(accepted);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "";
+            console.error(/^fixture_(receipt_invalid|successor_missing|transaction_hash_invalid)$/.test(message)
+              ? message : "fixture_confirmation_failed");
+            throw error;
+          }
+        }
       }
       res
         .writeHead(upstream.status, {
@@ -828,8 +840,8 @@ export async function startMountedThreeActivityCommunity() {
 
     const anvil = await startLocalAnvil(anvilPort);
     cleanups.push(() => anvil.stop());
-    const rpcProxy = await startSafeMappingRpcProxy(anvil.rpcUrl, () =>
-      anvil.rpc("evm_mine", []),
+    const rpcProxy = await startSafeMappingRpcProxy(anvil.rpcUrl, (hashes) =>
+      mineAfterInclusion(hashes, anvil.rpc, {}, []),
     );
     cleanups.push(() => rpcProxy.close());
 

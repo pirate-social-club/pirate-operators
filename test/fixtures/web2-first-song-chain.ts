@@ -1,10 +1,8 @@
 // Actual disposable RPC/contracts. Only public test keys are used.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createServer as httpServer } from "node:http";
-import { createServer } from "node:net";
 import {
   createPublicClient,
   createWalletClient,
@@ -16,6 +14,8 @@ import {
   type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { pendingSends } from "./anvil-confirmation.ts";
+import type { AnvilChildRecord } from "./hosted-community-enrollment.ts";
 import { canonical, hashText } from "../../packages/community/common.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
@@ -51,22 +51,38 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       "fixture history limit must be between 1024 and 20000 states");
   }
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion/first-song";
-  const portReservation = createServer();
-  portReservation.listen(0, "127.0.0.1");
-  await once(portReservation, "listening");
-  const port = (portReservation.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) =>
-    portReservation.close((e) => (e ? reject(e) : resolve())),
-  );
   const startedAt = new Date().toISOString(),
     timestamp = Math.floor(Date.now() / 1000) - 300;
-  const child = spawn(
-    "anvil",
-    [
+  async function recordChild(child: AnvilChildRecord) {
+    await mkdir(evidenceDirectory, { recursive: true });
+    await writeFile(
+      `${evidenceDirectory}/anvil-${child.pid}-${child.port}-${startedAt.replace(/[^0-9]/g,"")}.json`,
+      JSON.stringify(
+        {
+          pid: child.pid,
+          startedAt,
+          port: child.port,
+          exitCode: child.exitCode,
+          signal: child.signal,
+          stderr: child.stderr,
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  // Loaded here because many tests import this module only for its accounts.
+  const { startHostedAnvil } = await import("./hosted-community-enrollment.ts");
+  const anvil = await startHostedAnvil({
+    chainId: 6343,
+    initialTimestamp: timestamp,
+    stopGraceMs: 2000,
+    // No --silent: the bound port is read from Anvil's listening line.
+    args: [
       "--host",
       "127.0.0.1",
       "--port",
-      String(port),
+      "0",
       "--chain-id",
       "6343",
       "--timestamp",
@@ -77,14 +93,12 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       "1000000",
       "--disable-min-priority-fee",
       ...(options.historyLimit === undefined ? [] : ["--prune-history", String(options.historyLimit)]),
-      "--silent",
     ],
-    { stdio: ["ignore", "ignore", "pipe"] },
-  );
-  let stderr = "";
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
+  }).catch(async (error) => {
+    if (error?.anvilChild) await recordChild(error.anvilChild);
+    throw error;
   });
+  const { port } = anvil;
   const network = defineChain({
       id: 6343,
       name: "Disposable Web2 integration",
@@ -108,6 +122,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     holdReadsAfterBroadcast = false;
   let afterVerification: (()=>Promise<void>) | undefined;
   const broadcastTransactions: Hex[] = [];
+  const sends = pendingSends();
   const gateway = httpServer(async (req, res) => {
     try {
       if (req.url === "/rpc") {
@@ -145,6 +160,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
           body,
         });
         const bytes = Buffer.from(await response.arrayBuffer());
+        // Record genuine acceptance before any simulated reply loss. An
+        // unreadable reply accepts nothing and is still passed on unchanged.
+        if (broadcast && response.ok)
+          sends.observe(Array.isArray(calls) ? calls : [calls], bytes.toString());
         if ((Array.isArray(calls) ? calls : [calls]).some(c=>c.method === "eth_call") && afterVerification) {
           const after=afterVerification;afterVerification=undefined;await after();
         }
@@ -182,59 +201,21 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       gateway.closeAllConnections();
       await new Promise<void>((resolve) => gateway.close(() => resolve()));
     }
-    if (child.exitCode === null && child.signalCode === null) {
-      const terminal = once(child, "exit");
-      // Only this owned child handle may be signalled; unrelated services stay untouched.
-      const deadline = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null)
-          child.kill("SIGKILL");
-      }, 2000);
-      try {
-        child.kill("SIGTERM");
-        await terminal;
-      } finally {
-        clearTimeout(deadline);
-      }
-    }
-    await mkdir(evidenceDirectory, { recursive: true });
-    await writeFile(
-      `${evidenceDirectory}/anvil-${child.pid}-${port}-${startedAt.replace(/[^0-9]/g,"")}.json`,
-      JSON.stringify(
-        {
-          pid: child.pid,
-          startedAt,
-          port,
-          exitCode: child.exitCode,
-          signal: child.signalCode,
-          stderr,
-        },
-        null,
-        2,
-      ),
-    );
+    // Only this owned child handle may be signalled; unrelated services stay untouched.
+    await anvil.stop();
+    await recordChild(anvil.childRecord());
   }
   try {
-    let ready = false;
-    for (let i = 0; i < 100; i++) {
-      if (child.exitCode !== null) throw Error("owned_anvil_exited: " + stderr);
-      try {
-        assert.equal(await client.getChainId(), 6343);
-        ready = true;
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 30));
-      }
-    }
-    assert.ok(ready, "actual owned Anvil must become ready");
     gateway.listen(0, "127.0.0.1");
     await once(gateway, "listening");
     gatewayStarted = true;
     const gatewayOrigin = `http://127.0.0.1:${(gateway.address() as { port: number }).port}`;
-    async function rpc(method: string, params: unknown[] = []) {
+    async function rpc(method: string, params: unknown[] = [], signal?: AbortSignal) {
       const response = await fetch(direct, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal,
       });
       const value = (await response.json()) as {
         result: unknown;
@@ -438,6 +419,9 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       enrolled,
       close,
       rpc,
+      /** Mine once every accepted send has a receipt. `expected` must also succeed. */
+      mine: (options: Parameters<typeof sends.mine>[1] = {}, expected?: readonly string[]) =>
+        sends.mine(rpc, options, expected),
       broadcastTransactions,
       /** Accept the next transaction without sending it to the chain. */
       dropNextBroadcast: () => {
