@@ -40,7 +40,9 @@ The publisher address must be lowercase before the host policy is signed. Host p
 
 The preflight bundle must describe this launch. Its `dns.hostname` must be the site, its `signingHelper.signingOrigin` must be the plan's signing origin, and its `wizard.origin` and `signingHelper.openerOrigin` must be the local Wizard address. Otherwise the run ends as `bundle_origin_mismatch`.
 
-The bundle and the three song files are checked before a window opens. A missing or different song file ends as `song_files_mismatch`.
+The mix, vocals and instrumental must each be an MP3 of at most 25 MiB and one hour. No other format is accepted, and renaming a file does not convert it. Export all three as MP3 before their sizes and hashes go into the plan. A new export is a different file, so it needs a new plan and a new approval.
+
+The bundle and the three song files are checked before a window opens. A missing or different song file ends as `song_files_mismatch`. A pinned file that is not a whole MP3 ends as `song_files_not_mp3`. The drive checks the files again before it uploads and then reports `file_not_mp3`.
 
 ## Start
 

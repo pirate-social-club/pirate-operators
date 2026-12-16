@@ -36,7 +36,13 @@ export const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 export const TRACKS = ["mix", "vocals", "instrumental"] as const;
 type Track = (typeof TRACKS)[number];
-export const AUDIO = Object.fromEntries(TRACKS.map((track) => [track, Buffer.from("synthetic " + track)])) as Record<Track, Buffer>;
+/** Ten whole MP3 frames, built as in dance-song-projection.test.ts, with one byte that differs for each track. */
+function mp3(tag: string) {
+  const bytes = Buffer.alloc(10 * 384);
+  for (let at = 0; at < bytes.length; at += 384) bytes.set([0xff, 0xfb, 0x94, 0, tag.charCodeAt(0)], at);
+  return bytes;
+}
+export const AUDIO = Object.fromEntries(TRACKS.map((track) => [track, mp3(track)])) as Record<Track, Buffer>;
 export const SONG = {
   title: "Synthetic song", lyrics: "First synthetic line\nSecond synthetic line",
   files: Object.fromEntries(TRACKS.map((track) => [track, { bytes: AUDIO[track].byteLength, sha256: sha256(AUDIO[track]) }])),
