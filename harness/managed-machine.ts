@@ -57,6 +57,17 @@ async function protectedStep<T>(code: string, run: () => Promise<T>) {
   }
 }
 
+/** Machine login returns the project as workspace, other SDK shapes as workspaceId.
+ * Require at least one, and every one present must name the requested project. */
+export function requireSecretMatch(received: object, locator: Locator) {
+  const item = received as Record<string, unknown>;
+  const projects = ["workspaceId", "workspace"].filter(key => key in item);
+  insist(item.secretKey === locator.secretName && item.environment === locator.environment &&
+    item.secretPath === locator.secretPath && projects.length > 0 &&
+    projects.every(key => item[key] === locator.projectId) &&
+    !item.secretValueHidden, unavailable);
+}
+
 async function targetFor(request: Request) {
   const { operation, projectId, config, commitment } = request;
   insist(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/.test(projectId), changed);
@@ -186,9 +197,7 @@ async function main() {
         check(end) { assertManagedInfisicalLifetime(sdk, end); },
         async read(locator) {
           const item = await sdk.secrets().getSecret(locator);
-          insist(item.secretKey === locator.secretName && item.environment === locator.environment &&
-            item.secretPath === locator.secretPath && item.workspaceId === locator.projectId &&
-            !item.secretValueHidden, unavailable);
+          requireSecretMatch(item, locator);
           return item.secretValue;
         },
       };
