@@ -68,6 +68,7 @@ export type EnsCheckOutcome = "found" | "missing" | "elsewhere" | "unavailable";
 export type EnsPublishOutageCode =
   | "ens_mirror_ipns_key_missing"
   | "ens_mirror_ipns_key_custody_conflict"
+  | "ens_mirror_ipns_quota_exceeded"
   | "ens_mirror_storage_auth_failed"
   | "ens_mirror_publish_unavailable";
 
@@ -301,6 +302,9 @@ export function classifyEnsPublishOutage(error: unknown): EnsPublishOutageCode {
     )
   ) {
     return "ens_mirror_ipns_key_missing";
+  }
+  if (message === "ens_ipns_quota_exceeded") {
+    return "ens_mirror_ipns_quota_exceeded";
   }
   if (
     message === "ens_filebase_auth_failed" ||

@@ -66,6 +66,9 @@ export function ensPublishAlert(
   if (code === "ens_mirror_ipns_key_missing") {
     return "The configured IPNS key isn’t available in Filebase. Verify the configured key on the server, then try again.";
   }
+  if (code === "ens_mirror_ipns_quota_exceeded") {
+    return "Filebase IPNS name limit reached. Remove an unused IPNS name or upgrade your Filebase plan, then try again.";
+  }
   if (code === "ens_mirror_storage_auth_failed") {
     return "Filebase declined the saved storage key. Update the storage key and try again.";
   }
@@ -110,6 +113,9 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
     if (code === "ens_mirror_ipns_key_missing") {
       return "IPNS refresh is overdue. The Filebase key is missing.";
     }
+    if (code === "ens_mirror_ipns_quota_exceeded") {
+      return "IPNS refresh is overdue. Filebase IPNS name limit reached.";
+    }
     if (code === "ens_mirror_storage_auth_failed") {
       return "IPNS refresh is overdue. Filebase declined the saved storage key.";
     }
@@ -120,6 +126,9 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   }
   if (code === "ens_mirror_ipns_key_missing") {
     return "Filebase key missing. Retrying IPNS refresh.";
+  }
+  if (code === "ens_mirror_ipns_quota_exceeded") {
+    return "Filebase IPNS name limit reached. Retrying IPNS refresh.";
   }
   if (code === "ens_mirror_storage_auth_failed") {
     return "Filebase declined the storage key. Retrying IPNS refresh.";
