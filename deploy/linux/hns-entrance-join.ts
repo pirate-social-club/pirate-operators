@@ -23,6 +23,7 @@ import type { DnskeyRecord, DsRecord } from "../../packages/community-names/hns-
 import {
   createPowerDnsCustodyChallengePublisher,
   entranceTlsaOwner,
+  EntranceReconcileError,
   parseEntranceHostname,
   probeEntranceDnssecChain,
   reconcileEntranceRecords,
@@ -56,6 +57,7 @@ import {
   hnsRedirectEntranceFrom,
   startHnsRedirectEntrance,
   verifyHnsEntranceTlsFiles,
+  verifyHnsRedirectDestination,
   verifyHnsRedirectEntrance,
   type HnsRedirectEntrance,
   type HnsRedirectEntranceVerification,
@@ -146,7 +148,10 @@ export interface HnsEntranceReconcileSummary {
   minCertValidTo: string;
 }
 
+type ListenerStatus = "hns_entrance_listener_stopped" | "hns_entrance_listener_stop_unconfirmed";
+
 export class HnsEntranceJoinError extends Error {
+  readonly listenerStatus?: ListenerStatus;
   readonly code: string;
   readonly reconcile: HnsEntranceReconcileSummary | null;
 
@@ -154,11 +159,14 @@ export class HnsEntranceJoinError extends Error {
     code: string;
     reconcile: HnsEntranceReconcileSummary | null;
     cause?: unknown;
+    listenerStatus?: ListenerStatus;
   }) {
     const reconcileTag = options.reconcile
       ? ` (reconcileAction=${options.reconcile.action}, serial=${options.reconcile.serial}, attempts=${options.reconcile.attempts})`
       : "";
-    super(`${options.code}${reconcileTag}`, { cause: options.cause });
+    const listenerTag = options.listenerStatus ? ` (${options.listenerStatus})` : "";
+    super(`${options.code}${reconcileTag}${listenerTag}`, { cause: options.cause });
+    this.listenerStatus = options.listenerStatus;
     this.name = "HnsEntranceJoinError";
     this.code = options.code;
     this.reconcile = options.reconcile;
@@ -700,6 +708,17 @@ async function verifyEntranceWhenReady(
       await delay(50);
     }
   }
+}
+
+function joinFailureCode(error: unknown): string {
+  if (error instanceof HnsEntranceJoinError || error instanceof HnsCustodyGatherError ||
+      error instanceof EntranceReconcileError) return error.code;
+  if (isTransientConnectError(error)) return "hns_entrance_connection_failed";
+  // Assertions can append a diff, and custody checks can append reasons.
+  // Keep the code and the cause without printing a provider response.
+  const line = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "";
+  return /^([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?=:|$)/.exec(line ?? "")?.[1]
+    ?? "hns_entrance_join_verification_failed";
 }
 
 async function runJoinedVerification(input: {
@@ -1475,9 +1494,8 @@ export async function verifyJoinedHnsEntrance(
   });
 }
 
-/** Reconcile PowerDNS entrance records, then verify authoritative UDP/TCP
- * DNSSEC/TLSA chains and the live Caddy HNS redirect entrance end to end.
- * Validates all local TLS/cert preconditions before invoking any custody hooks. */
+/** Check the running redirect and destination before any custody or zone
+ * write. Prove the full DNSSEC, TLSA and redirect join again afterwards. */
 export async function reconcileAndVerifyHnsEntrance(
   options: ReconcileAndVerifyHnsEntranceOptions,
 ): Promise<Readonly<HnsEntranceE2eReceipt>> {
@@ -1492,6 +1510,12 @@ export async function reconcileAndVerifyHnsEntrance(
     options.nowMs,
     options.minCertRemainingValidityMs,
   );
+  // Resolving anchored custody may itself publish a DNSKEY and TXT pair.
+  try {
+    await verifyHnsRedirectEntrance(entrance, options.verifyOptions);
+  } catch (cause) {
+    throw new HnsEntranceJoinError({ code: joinFailureCode(cause), reconcile: null, cause });
+  }
   const { parentDs, source: parentDsSource } = await resolveEntranceParentDs(
     options,
     parsedHost.zone,
@@ -1528,9 +1552,8 @@ export async function reconcileAndVerifyHnsEntrance(
   });
 }
 
-/** Enforce port availability before spawn, optionally reconcile PowerDNS,
- * start isolated pinned Caddy, and verify the full DNSSEC + TLSA + TLS 1.3
- * redirect join with guaranteed teardown on any verification failure. */
+/** Check the destination before starting the isolated listener, then prove
+ * the redirect before any zone write. Keep the listener only on success. */
 export async function startAndVerifyHnsEntrance(
   options: StartAndVerifyHnsEntranceOptions,
 ): Promise<{
@@ -1555,34 +1578,11 @@ export async function startAndVerifyHnsEntrance(
     options.nowMs,
     options.minCertRemainingValidityMs,
   );
-  const { parentDs, source: parentDsSource } = await resolveEntranceParentDs(
-    options,
-    parsedHost.zone,
-  );
-
-  let reconcileSummary: HnsEntranceReconcileSummary | null = null;
-  if (options.pdns) {
-    const writeIpv4 = options.ipv4Addresses ?? options.expectedIpv4;
-    const writeIpv6 = options.ipv6Addresses ?? options.expectedIpv6;
-    assertExplicitAddressFamilies(writeIpv4, writeIpv6);
-    const reconcileReceipt = await reconcileEntranceRecords(options.pdns, {
-      hostname: entrance.hnsHostname,
-      ipv4Addresses: writeIpv4,
-      ipv6Addresses: writeIpv6,
-      certs: loadedCerts.certBuffers,
-      ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
-      port: entrance.httpsPort,
-      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-      minCertRemainingValidityMs:
-        options.minCertRemainingValidityMs ?? DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS,
-      ...(options.maxConcurrentRetries !== undefined
-        ? { maxConcurrentRetries: options.maxConcurrentRetries }
-        : {}),
-      requireExistingZone: true,
-    });
-    reconcileSummary = summarizeReconcileReceipt(reconcileReceipt);
+  try {
+    await verifyHnsRedirectDestination(entrance, options.verifyOptions);
+  } catch (cause) {
+    throw new HnsEntranceJoinError({ code: joinFailureCode(cause), reconcile: null, cause });
   }
-
   const assertCurrent =
     options.assertCurrent ?? (() => options.lease.assertHeld());
   const handle = await startHnsRedirectEntrance(
@@ -1590,8 +1590,36 @@ export async function startAndVerifyHnsEntrance(
     options.lease,
     assertCurrent,
   );
-  let verified = false;
+  let reconcileSummary: HnsEntranceReconcileSummary | null = null;
   try {
+    await verifyEntranceWhenReady(entrance, options.verifyOptions, options.startupTimeoutMs ?? 8000);
+    const { parentDs, source: parentDsSource } = await resolveEntranceParentDs(
+      options,
+      parsedHost.zone,
+    );
+
+    if (options.pdns) {
+      const writeIpv4 = options.ipv4Addresses ?? options.expectedIpv4;
+      const writeIpv6 = options.ipv6Addresses ?? options.expectedIpv6;
+      assertExplicitAddressFamilies(writeIpv4, writeIpv6);
+      const reconcileReceipt = await reconcileEntranceRecords(options.pdns, {
+        hostname: entrance.hnsHostname,
+        ipv4Addresses: writeIpv4,
+        ipv6Addresses: writeIpv6,
+        certs: loadedCerts.certBuffers,
+        ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
+        port: entrance.httpsPort,
+        ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        minCertRemainingValidityMs:
+          options.minCertRemainingValidityMs ?? DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS,
+        ...(options.maxConcurrentRetries !== undefined
+          ? { maxConcurrentRetries: options.maxConcurrentRetries }
+          : {}),
+        requireExistingZone: true,
+      });
+      reconcileSummary = summarizeReconcileReceipt(reconcileReceipt);
+    }
+
     const receipt = await runJoinedVerification({
       entrance,
       parentDsSource,
@@ -1608,15 +1636,21 @@ export async function startAndVerifyHnsEntrance(
       minRrsigMarginSeconds: options.minRrsigMarginSeconds,
       startupTimeoutMs: options.startupTimeoutMs ?? 8000,
     });
-    verified = true;
     return { handle, receipt };
-  } finally {
-    if (!verified) {
-      await stopAndVerifyHnsEntranceReleased(
-        handle,
-        bindHost,
-        entrance.httpsPort,
-      );
+  } catch (error) {
+    const code = joinFailureCode(error);
+    try {
+      await stopAndVerifyHnsEntranceReleased(handle, bindHost, entrance.httpsPort);
+    } catch (stopError) {
+      throw new HnsEntranceJoinError({
+        code, reconcile: reconcileSummary,
+        listenerStatus: "hns_entrance_listener_stop_unconfirmed",
+        cause: new AggregateError([error, stopError]),
+      });
     }
+    throw new HnsEntranceJoinError({
+      code, reconcile: reconcileSummary,
+      listenerStatus: "hns_entrance_listener_stopped", cause: error,
+    });
   }
 }

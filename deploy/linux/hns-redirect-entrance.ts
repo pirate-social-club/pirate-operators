@@ -755,6 +755,41 @@ async function readDestinationClientConfig(
   return object(parsed);
 }
 
+/** Check the registered community before starting a redirect or writing DNS.
+ * Read it again in each full verification, even if an earlier check passed. */
+export async function verifyHnsRedirectDestination(
+  value: unknown,
+  options: VerifyHnsRedirectEntranceOptions = {},
+): Promise<HnsRedirectEntranceVerification["destination"]> {
+  const p = hnsRedirectEntranceFrom(value);
+  const clientConfig = await readDestinationClientConfig(
+    p.canonicalOrigin,
+    options,
+    options.timeoutMs ?? 5000,
+  );
+  assert(
+    clientConfig.fixture !== true &&
+      clientConfig.schema === "pirate.community-client-config/1",
+    "hns_destination_schema_invalid",
+  );
+  assert(
+    typeof clientConfig.communityId === "string" &&
+      clientConfig.communityId.toLowerCase() === p.communityId.toLowerCase(),
+    "hns_destination_community_mismatch",
+  );
+  assert.equal(
+    clientConfig.canonicalOrigin,
+    p.canonicalOrigin,
+    "hns_destination_origin_mismatch",
+  );
+
+  return {
+    schema: "pirate.community-client-config/1",
+    communityId: bytes32(clientConfig.communityId.toLowerCase()),
+    canonicalOrigin: p.canonicalOrigin,
+  };
+}
+
 /** Read-only verification of an isolated HNS redirect entrance:
  * checks TLS 1.3, exact SNI/SAN, peer SPKI pin without WebPKI CA trust,
  * fixed 302 redirect stripping path/query/Cookie/Authorization with zero
@@ -917,28 +952,6 @@ export async function verifyHnsRedirectEntrance(
     "hns_entrance_wrong_host_redirected",
   );
 
-  // 5. Destination /.well-known/pirate-client.json communityId & canonicalOrigin continuity.
-  const clientConfig = await readDestinationClientConfig(
-    p.canonicalOrigin,
-    options,
-    timeoutMs,
-  );
-  assert(
-    clientConfig.fixture !== true &&
-      clientConfig.schema === "pirate.community-client-config/1",
-    "hns_destination_schema_invalid",
-  );
-  assert(
-    typeof clientConfig.communityId === "string" &&
-      clientConfig.communityId.toLowerCase() === p.communityId.toLowerCase(),
-    "hns_destination_community_mismatch",
-  );
-  assert.equal(
-    clientConfig.canonicalOrigin,
-    p.canonicalOrigin,
-    "hns_destination_origin_mismatch",
-  );
-
   return {
     schema: "pirate.hns-redirect-entrance-verification/1",
     installationId: p.installationId,
@@ -957,10 +970,6 @@ export async function verifyHnsRedirectEntrance(
       wrongHostRefused: true,
       strippedInputsRefusedEcho: true,
     },
-    destination: {
-      schema: "pirate.community-client-config/1",
-      communityId: bytes32(clientConfig.communityId.toLowerCase()),
-      canonicalOrigin: p.canonicalOrigin,
-    },
+    destination: await verifyHnsRedirectDestination(p, options),
   };
 }

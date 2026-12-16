@@ -27,7 +27,7 @@ import { createServer as createHttpsServer } from "node:https";
 import {
   createConnection,
   createServer as createTcpServer,
-  type Server as TcpServer,
+  Server as TcpServer,
 } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
@@ -42,6 +42,7 @@ import {
   assertEntrancePortAvailable,
   HNS_ENTRANCE_E2E_RECEIPT_SCHEMA,
   HnsEntranceJoinError,
+  reconcileAndVerifyHnsEntrance,
   startAndVerifyHnsEntrance,
   stopAndVerifyHnsEntranceReleased,
   verifyCustodyEvidenceForParentDs,
@@ -777,13 +778,22 @@ test(
     const communityId = ("0x" + "7a".repeat(32)) as Hex;
     const wrongCommunityId = ("0x" + "7b".repeat(32)) as Hex;
     let servedClientConfig: Record<string, unknown> = {};
+    let registered = true;
+    let readbacks = 0;
+    let mismatchAfterPatch: number | undefined;
 
     const destination = createHttpsServer(
       { key: destTls.key, cert: destTls.cert },
       (req, res) => {
         if (req.url === "/.well-known/pirate-client.json") {
+          readbacks += 1;
+          if (!registered) {
+            res.writeHead(404).end();
+            return;
+          }
+          const changed = mismatchAfterPatch !== undefined && liveDns.patchCalls() > mismatchAfterPatch;
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(servedClientConfig));
+          res.end(JSON.stringify(changed ? { ...servedClientConfig, communityId: wrongCommunityId } : servedClientConfig));
           return;
         }
         res.writeHead(404).end();
@@ -875,8 +885,173 @@ test(
       const custodyEvidenceFile = join(root, "plans", "custody-evidence.json");
       await writeFile(custodyEvidenceFile, JSON.stringify(custodyEvidence), { mode: 0o600 });
 
+      const joinOptions = {
+        pdns,
+        ipv4Addresses: ["127.0.0.1"],
+        ipv6Addresses: [],
+        expectedIpv4: ["127.0.0.1"],
+        expectedIpv6: [],
+        ttl: 300,
+        dnsAuthority: liveDns.dnsAuthority,
+        custodyEvidence,
+        verifyOptions,
+      };
+
+      async function checkUnavailableCommunity(
+        entrance: HnsRedirectEntrance,
+        path: "start" | "running",
+        fault: "unregistered" | "wrong-origin",
+      ) {
+        const patches = liveDns.patchCalls();
+        const rectifies = liveDns.rectifyCalls();
+        const reads = readbacks;
+        let custodyReads = 0;
+        let publications = 0;
+        let starts = 0;
+        const { custodyEvidence: raw, ...common } = joinOptions;
+        const options = {
+          ...common,
+          entrance,
+          // The changed address requires a PATCH even on a populated zone.
+          ipv4Addresses: ["127.0.0.2"],
+          expectedIpv4: ["127.0.0.2"],
+          ...(fault === "unregistered" ? { custodyEvidence: raw } : {
+            anchoredCustody: {
+              mode: "retain" as const,
+              expectedNsTargets: ["ns1.hns-test."],
+              hsdNode: {
+                expectedNetwork: "regtest" as const,
+                nodeUrl: liveDns.pdnsBaseUrl,
+                fetcher: async () => { custodyReads += 1; throw new Error("unexpected_custody_read"); },
+              },
+              publishChallenge: async () => { publications += 1; },
+            },
+          }),
+          lease,
+          assertCurrent: async () => {
+            starts += 1;
+            await lease.assertHeld();
+          },
+        };
+        registered = fault !== "unregistered";
+        if (registered) servedClientConfig.canonicalOrigin = "https://other.example";
+        try {
+          await assert.rejects(
+            async () => {
+              if (path === "start") await startAndVerifyHnsEntrance(options);
+              else await reconcileAndVerifyHnsEntrance(options);
+            },
+            (err: unknown) => {
+              assert.ok(err instanceof HnsEntranceJoinError);
+              assert.equal(err.code, fault === "unregistered"
+                ? "hns_destination_readback_unavailable" : "hns_destination_origin_mismatch");
+              assert.equal(err.reconcile, null);
+              assert.equal(err.listenerStatus, undefined);
+              return true;
+            },
+          );
+          assert.equal(readbacks, reads + 1);
+          assert.equal(starts, 0);
+          assert.equal(custodyReads, 0);
+          assert.equal(publications, 0);
+          assert.equal(liveDns.patchCalls(), patches);
+          assert.equal(liveDns.rectifyCalls(), rectifies);
+        } finally {
+          registered = true;
+          servedClientConfig.canonicalOrigin = canonicalOrigin;
+        }
+      }
+
+      for (const fault of ["unregistered", "wrong-origin"] as const) {
+        await t.test(fault + " community prevents listener start and all zone writes", async () => {
+          const entrance = makeEntrance(
+            "install-hns-unregistered", leaf1, [leaf1.spkiSha256], "Caddyfile.unregistered", "data1",
+          );
+          await checkUnavailableCommunity(entrance, "start", fault);
+          await assertEntrancePortAvailable("127.0.0.1", httpsPort);
+        });
+      }
+
+      await t.test("invalid custody keeps the original refusal after listener cleanup", async () => {
+        const entrance = makeEntrance(
+          "install-hns-custody", leaf1, [leaf1.spkiSha256], "Caddyfile.custody", "data1",
+        );
+        const patches = liveDns.patchCalls();
+        await assert.rejects(
+          () => startAndVerifyHnsEntrance({
+            ...joinOptions, entrance, lease,
+            custodyEvidence: { ...custodyEvidence, nowSeconds: custodyIssuedAtSeconds + 301 },
+          }),
+          (err: unknown) => {
+            assert.ok(err instanceof HnsEntranceJoinError);
+            assert.equal(err.code, "hns_entrance_custody_proof_failed");
+            assert.ok(err.cause instanceof Error);
+            assert.match(err.cause.message, /challenge_expired/);
+            assert.equal(err.listenerStatus, "hns_entrance_listener_stopped");
+            return true;
+          },
+        );
+        assert.equal(liveDns.patchCalls(), patches);
+        await assertEntrancePortAvailable("127.0.0.1", httpsPort);
+      });
+
+      await t.test("a failed write keeps its cause and reports the verified listener release", async () => {
+        const entrance = makeEntrance(
+          "install-hns-write-failure", leaf1, [leaf1.spkiSha256], "Caddyfile.write-failure", "data1",
+        );
+        const failingPdns = makePdnsClient(liveDns.pdnsBaseUrl, pdnsAuth);
+        const failure = new Error("hns_custody_pdns_timeout");
+        const reads = readbacks;
+        let attempts = 0;
+        failingPdns.patchZone = async () => {
+          attempts += 1;
+          assert.equal(readbacks, reads + 2); // Before start and through the verified redirect.
+          throw failure;
+        };
+        await assert.rejects(
+          () => startAndVerifyHnsEntrance({ ...joinOptions, entrance, lease, pdns: failingPdns }),
+          (err: unknown) => {
+            assert.ok(err instanceof HnsEntranceJoinError);
+            assert.equal(err.cause, failure);
+            assert.equal(err.code, "hns_custody_pdns_timeout");
+            assert.equal(err.listenerStatus, "hns_entrance_listener_stopped");
+            assert.match(err.message, /hns_entrance_listener_stopped/);
+            return true;
+          },
+        );
+        assert.equal(attempts, 1);
+        await assertEntrancePortAvailable("127.0.0.1", httpsPort);
+      });
+
+      await t.test("a failed release probe keeps both causes and never reports a stopped listener", async (t) => {
+        const entrance = makeEntrance(
+          "install-hns-release-probe", leaf1, [leaf1.spkiSha256], "Caddyfile.release-probe", "data1",
+        );
+        const failingPdns = makePdnsClient(liveDns.pdnsBaseUrl, pdnsAuth);
+        const failure = new Error("PowerDNS API error with provider text");
+        const probeFailure = new Error("release_probe_failed");
+        failingPdns.patchZone = async () => {
+          // Only the release probe is left to bind. Fail it without racing another listener.
+          t.mock.method(TcpServer.prototype, "listen", () => { throw probeFailure; }, { times: 1 });
+          throw failure;
+        };
+        await assert.rejects(
+          () => startAndVerifyHnsEntrance({ ...joinOptions, entrance, lease, pdns: failingPdns }),
+          (err: unknown) => {
+            assert.ok(err instanceof HnsEntranceJoinError);
+            assert.equal(err.listenerStatus, "hns_entrance_listener_stop_unconfirmed");
+            assert.doesNotMatch(err.message, /hns_entrance_listener_stopped|provider text/);
+            assert.ok(err.cause instanceof AggregateError);
+            assert.deepEqual(err.cause.errors, [failure, probeFailure]);
+            return true;
+          },
+        );
+        t.mock.restoreAll();
+        await assertEntrancePortAvailable("127.0.0.1", httpsPort);
+      });
+
       // 1. Positive E2E single-pin flow + CLI verify + deterministic receipt + clean port release.
-      await t.test("single-pin E2E flow, CLI receipt parity, and clean port release", async () => {
+      await t.test("single-pin E2E flow, CLI receipt parity, and clean port release", async (t) => {
         const entrance = makeEntrance(
           "install-hns-e2e-1",
           leaf1,
@@ -885,21 +1060,14 @@ test(
           "data1",
         );
 
-        const started = await startAndVerifyHnsEntrance({
-          entrance,
-          lease,
-          pdns,
-          ipv4Addresses: ["127.0.0.1"],
-          ipv6Addresses: [],
-          expectedIpv4: ["127.0.0.1"],
-          expectedIpv6: [],
-          ttl: 300,
-          dnsAuthority: liveDns.dnsAuthority,
-          custodyEvidence,
-          verifyOptions,
-        });
+        const started = await startAndVerifyHnsEntrance({ ...joinOptions, entrance, lease });
 
         try {
+          for (const fault of ["unregistered", "wrong-origin"] as const) {
+            await t.test(fault + " community prevents all zone writes with a running listener", async () => {
+              await checkUnavailableCommunity(entrance, "running", fault);
+            });
+          }
           const { receipt } = started;
           assert.equal(receipt.schema, HNS_ENTRANCE_E2E_RECEIPT_SCHEMA);
           assert(Object.isFrozen(receipt));
@@ -1236,10 +1404,8 @@ test(
           "Caddyfile.dest-mismatch",
           "data1",
         );
-        servedClientConfig = {
-          ...servedClientConfig,
-          communityId: wrongCommunityId,
-        };
+        // Change the destination only after the write, so the final check must catch it.
+        mismatchAfterPatch = liveDns.patchCalls();
         try {
           await assert.rejects(
             () =>
@@ -1259,6 +1425,7 @@ test(
             (err: unknown) => {
               assert.ok(err instanceof HnsEntranceJoinError);
               assert.equal(err.code, "hns_destination_community_mismatch");
+              assert.equal(err.listenerStatus, "hns_entrance_listener_stopped");
               assert.ok(err.reconcile !== null);
               assert.equal(err.reconcile.action, "patched");
               assert.ok(err.reconcile.serial > 10);
@@ -1268,10 +1435,7 @@ test(
           );
           await assertEntrancePortAvailable("127.0.0.1", httpsPort);
         } finally {
-          servedClientConfig = {
-            ...servedClientConfig,
-            communityId,
-          };
+          mismatchAfterPatch = undefined;
         }
       });
     } finally {
