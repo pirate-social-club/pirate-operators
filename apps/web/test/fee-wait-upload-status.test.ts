@@ -93,7 +93,7 @@ function input(): SongReleaseInput {
   };
 }
 
-test("CommunitySongController projects reasonCode='publication_fee_exceeds_cap' on processing status only for that exact errorCode and clears otherwise", async () => {
+test("CommunitySongController projects the fee and funds wait reasonCodes on processing status only for those exact errorCodes and clears otherwise", async () => {
   let reserved = false;
   let master = false;
   let sealed = false;
@@ -213,4 +213,24 @@ test("CommunitySongController projects reasonCode='publication_fee_exceeds_cap' 
     submissionId,
     phase: "publish",
   });
+
+  // 4) Observe while publishing funds are low -> that exact reasonCode.
+  errorCode = "publication_publisher_balance_low";
+  phase = "publication";
+  assert.deepEqual(await controller.observe(), {
+    status: "processing",
+    submissionId,
+    phase: "publish",
+    reasonCode: "publication_publisher_balance_low",
+  });
+
+  // 5) Any other code, or a cleared one, carries no reasonCode.
+  for (const other of ["publication_operator_not_quiescent", null]) {
+    errorCode = other;
+    assert.deepEqual(await controller.observe(), {
+      status: "processing",
+      submissionId,
+      phase: "publish",
+    });
+  }
 });

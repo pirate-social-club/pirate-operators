@@ -54,6 +54,9 @@ const MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_SQLITE_SNAPSHOT_BYTES = 512 * 1024 * 1024;
 const RPC_TIMEOUT_MS = 5_000;
 const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
+const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
+const RPC_UINT256_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
+const LOW_BALANCE_CODE = "publication_publisher_balance_low";
 const SAFE_CODE_RE = /^[a-z0-9_]{1,100}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9:_-]{1,200}$/;
 const KNOWN_PHASES = new Set([
@@ -88,7 +91,7 @@ const ALLOWED_ERROR_CODES = new Set([
   "reconcile_receipt_not_found", "reconcile_block_not_found", "reconcile_error",
   "posts_not_confirmed", "posts_code_changed", "posts_directory_changed", "wrong_posts_profile",
   "pin_operation_changed", "receipt_operation_changed", "receipt_check_cannot_send",
-  "step_outside_job_sequence", "unsupported_post_event",
+  "step_outside_job_sequence", "unsupported_post_event", LOW_BALANCE_CODE,
 ]);
 
 export type InspectErrorCode =
@@ -444,6 +447,17 @@ async function loadBootstrapChain(configurationFile: string) {
   await requirePrivateDir(policy.bindingDirectory, "journals", "bindingDirectory");
   await requirePrivateDir(policy.target.maintenanceDirectory, "leases", "maintenanceDirectory");
   return { config, release, runtime, backend, policy };
+}
+
+/** The signed policy is the only source; an absent selection is never inferred. */
+function signedPublisherAddress(policy: Web2RuntimeBindingPolicy): string | null {
+  if (!Object.hasOwn(policy, "publisherCustody")) return null;
+  const publisher = (policy.publisherCustody as { publisher?: unknown } | null | undefined)?.publisher;
+  if (typeof publisher !== "string" || !NONZERO_ADDRESS_RE.test(publisher)) {
+    throw new Web2HostInspectError("configuration_schema_invalid", "policy", "bindingPolicy.publisherCustody.publisher",
+      "Signed publisher custody does not carry a valid publisher address.");
+  }
+  return publisher.toLowerCase();
 }
 
 async function loadSignedHostRecords(
@@ -856,6 +870,30 @@ async function inspectPublications(
   const countsByPhase: Record<string, number> = {};
   let foundJob: ReturnType<typeof buildJobView> | null = null;
   let foundCount = 0;
+  let jobTableRead = false;
+  let latestLowBalanceAt: number | null = null;
+  const lowBalanceJobIds = new Set<string>();
+
+  function collectLowBalanceJobs(db: DatabaseSync) {
+    const rows = db.prepare(
+      `SELECT job_id, authority_json, updated_at FROM publication_jobs
+       WHERE error_code=? AND phase NOT IN ('published','failed')`,
+    ).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
+    for (const row of rows) {
+      const auth = parseDbJsonObject(row.authority_json, "publisher", "publication_jobs.authority_json");
+      if (typeof auth.communityId !== "string" || auth.communityId.toLowerCase() !== expectedCommunityId) continue;
+      if (!Number.isSafeInteger(row.updated_at) || row.updated_at < 0) {
+        throw new Web2HostInspectError("sqlite_integrity_failed", "publisher", "publication_jobs.updated_at",
+          "Low balance publication job has an invalid updated_at.");
+      }
+      if (lowBalanceJobIds.has(row.job_id)) {
+        throw new Web2HostInspectError("identity_mismatch", "database", "publication_jobs.job_id",
+          "Duplicate publication job found across multiple database files.");
+      }
+      lowBalanceJobIds.add(row.job_id);
+      latestLowBalanceAt = Math.max(latestLowBalanceAt ?? 0, row.updated_at);
+    }
+  }
 
   function buildJobView(db: DatabaseSync, tables: ReadonlySet<string>, targetId: string) {
     const row = db.prepare(
@@ -1078,6 +1116,8 @@ async function inspectPublications(
         countsByPhase[key] = (countsByPhase[key] ?? 0) + Number(r.c);
         totalJobs += Number(r.c);
       }
+      jobTableRead = true;
+      if (expectedCommunityId !== null) collectLowBalanceJobs(db);
       if (!jobId) return;
       const candidate = buildJobView(db, tables, jobId);
       if (candidate) {
@@ -1094,7 +1134,22 @@ async function inspectPublications(
     throw new Web2HostInspectError("publication_job_not_found", "publication_job", "jobId",
       "Requested publication job was not found in stateRoots.database.");
   }
-  return { publications: { databasePresent: dbFiles.length > 0, totalJobs, countsByPhase }, job: foundJob as ReturnType<typeof buildJobView> | null };
+  const lowCount = lowBalanceJobIds.size;
+  if (lowCount > 0) {
+    explanations.push({
+      stage: "publisher", field: "publication_jobs.error_code", code: LOW_BALANCE_CODE,
+      explanation: `Publisher balance is low for ${lowCount} current publication job${lowCount === 1 ? "" : "s"}.`,
+    });
+  }
+  return {
+    publications: { databasePresent: dbFiles.length > 0, totalJobs, countsByPhase },
+    job: foundJob as ReturnType<typeof buildJobView> | null,
+    // Null means unknown: no signed community to match, or no job table to read.
+    lowBalanceJobs: {
+      count: expectedCommunityId !== null && jobTableRead ? lowCount : null,
+      latestUpdatedAt: latestLowBalanceAt as number | null,
+    },
+  };
 }
 
 async function readBoundedResponseText(res: Response): Promise<{ ok: true; text: string } | { ok: false; code: string }> {
@@ -1120,7 +1175,7 @@ async function readBoundedResponseText(res: Response): Promise<{ ok: true; text:
 }
 
 async function readOnlyRpcCall(
-  rpcUrl: string, method: "eth_chainId" | "eth_getBlockByNumber" | "eth_getTransactionReceipt",
+  rpcUrl: string, method: "eth_chainId" | "eth_getBlockByNumber" | "eth_getTransactionReceipt" | "eth_getBalance",
   params: unknown[], transport: (request: Request) => Promise<Response>,
 ): Promise<{ ok: true; result: unknown } | { ok: false; code: string }> {
   const req = new Request(rpcUrl, {
@@ -1252,6 +1307,24 @@ async function verifyChainRead(
   return { status: "verified" as const, chainId: Number(EXPECTED_CHAIN_ID), blockNumber: safeNum.toString(), blockHash: safeHash, errorCode: null as string | null };
 }
 
+/** Runs only after verifyChainRead confirmed the chain ID and safe block. */
+async function readPublisherBalance(
+  rpcUrl: string | undefined, address: string | null,
+  safeHead: { status: string; blockNumber: string | null },
+  transport: (request: Request) => Promise<Response>,
+) {
+  const view = (status: "not_checked" | "available" | "empty" | "unavailable", blockNumber: string | null = null, wei: string | null = null) =>
+    ({ status, blockNumber, wei });
+  if (address === null || safeHead.status === "offline_not_checked") return view("not_checked");
+  if (rpcUrl === undefined || safeHead.status !== "verified" || safeHead.blockNumber === null) return view("unavailable");
+  const res = await readOnlyRpcCall(
+    rpcUrl, "eth_getBalance", [address, "0x" + BigInt(safeHead.blockNumber).toString(16)], transport,
+  );
+  if (!res.ok || typeof res.result !== "string" || !RPC_UINT256_RE.test(res.result)) return view("unavailable");
+  const wei = BigInt(res.result);
+  return view(wei === 0n ? "empty" : "available", safeHead.blockNumber, wei.toString());
+}
+
 export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   const nowMs = (options.now ?? Date.now)();
   const nowSec = Math.floor(nowMs / 1000);
@@ -1268,6 +1341,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   }
 
   const { config, release, runtime, backend, policy } = await loadBootstrapChain(configurationFile);
+  const publisherAddress = signedPublisherAddress(policy);
   const { originalPlan, admissionBody, pubActBody, ppActBody } = await loadSignedHostRecords(
     config.trust, runtime.installationId, policy, nowMs, explanations,
   );
@@ -1299,13 +1373,15 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     );
   }
 
-  const { publications, job } = await inspectPublications(
+  const { publications, job, lowBalanceJobs } = await inspectPublications(
     policy.graph.stateRoots.database, jobId, communityId, nowMs, fundedPinStates, explanations, options.afterSnapshotCopyHook,
   );
 
+  const chainTransport = options.chainTransport ?? ((r: Request) => fetch(r));
   const safeHead = chainReadEnabled
-    ? await verifyChainRead(backend.rpcTransportUrl, job, options.chainTransport ?? ((r) => fetch(r)), explanations)
+    ? await verifyChainRead(backend.rpcTransportUrl, job, chainTransport, explanations)
     : { status: "offline_not_checked" as const, chainId: null as number | null, blockNumber: null as string | null, blockHash: null as string | null, errorCode: null as string | null };
+  const publisherBalance = await readPublisherBalance(backend.rpcTransportUrl, publisherAddress, safeHead, chainTransport);
 
   const planRevision = typeof enrollment?.configurationRevision === "number" ? enrollment.configurationRevision
     : typeof draftCfg?.configurationRevision === "number" ? draftCfg.configurationRevision : null;
@@ -1408,6 +1484,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
       danceOwnerContextExpiresAtSeconds: typeof ppActBody?.danceOwnerContextExpiresAtSeconds === "number" ? ppActBody.danceOwnerContextExpiresAtSeconds : null,
     },
     queue,
+    publisher: { address: publisherAddress, balance: publisherBalance, lowBalanceJobs },
     publications,
     job,
     ...(continuity !== undefined ? { continuity } : {}),

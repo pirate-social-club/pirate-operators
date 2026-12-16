@@ -11,6 +11,7 @@ import { assertHostedSchema } from "../packages/community/hosted-enrollment-stor
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { checkStoredService } from "./enrollment-origin-alchemy.ts";
 import type { StockPackage } from "./enrollment-origin-package.ts";
+import { workersList } from "./enrollment-bootstrap-alchemy.ts";
 import type { BootstrapTransport, Scope } from "./enrollment-bootstrap.ts";
 
 export async function permission(io: BootstrapTransport, policy: HostedPolicy) {
@@ -44,36 +45,57 @@ export async function permission(io: BootstrapTransport, policy: HostedPolicy) {
   return views[0]!;
 }
 
-// Truncation is not proof of absence. Never look up an existing stack to
-// import it. On recovery the encrypted IDs must already be known.
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/;
+const matches = (value: unknown, pattern: RegExp) => typeof value === "string" && pattern.test(value);
+const timestamp = (value: unknown) =>
+  matches(value, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)(?![\s\S])/) &&
+  !Number.isNaN(Date.parse(value as string));
+const workerRow = (row: Record<string, unknown>) => matches(row.id, /^[a-f0-9]{32}(?![\s\S])/) &&
+  matches(row.name, /^\S{1,255}(?![\s\S])/) && timestamp(row.created_on) && timestamp(row.updated_on) &&
+  (row.deployed_on === null || timestamp(row.deployed_on));
+const databaseRow = (row: Record<string, unknown>) => matches(row.uuid, uuid) && matches(row.name, /^\S{1,255}(?![\s\S])/);
+const record = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Truncation is not proof of absence, and neither is a list without page
+// information. Never look up an existing stack to import it. On recovery the
+// encrypted IDs must already be known.
 export async function inventory(io: BootstrapTransport, scope: Scope, policy: HostedPolicy,
   expected?: { workerId: string; databaseId: string }) {
   const { prefix } = scope;
-  async function page(path: string) {
+  async function page(path: string, messages: null | [], id: string, valid: (row: Record<string, unknown>) => boolean) {
     const response = await io.get(path);
-    const rows = response.result, info = object(response.result_info);
-    insist(Array.isArray(rows) && rows.length <= 100 && info.page === 1 && info.count === rows.length &&
-      info.total_count === rows.length && (info.total_pages === 1 || !rows.length && info.total_pages === 0) &&
-      !info.cursor && !info.cursors, "bootstrap_inventory_incomplete");
-    return rows.map(object);
+    const rows = response.result, info = response.result_info;
+    insist(Array.isArray(rows) && rows.length < 100 && same(response.messages, messages) && record(info) &&
+      info.page === 1 && info.per_page === 100 && info.count === rows.length && info.total_count === rows.length &&
+      (!Object.hasOwn(info, "total_pages") || info.total_pages === 1 || !rows.length && info.total_pages === 0) &&
+      !Object.hasOwn(info, "cursor") && !Object.hasOwn(info, "cursors") &&
+      rows.every(row => record(row) && valid(row)) && new Set(rows.map(row => row[id])).size === rows.length,
+      "bootstrap_inventory_incomplete");
+    return rows as Record<string, unknown>[];
   }
-  const [domain, scripts, databases] = await Promise.all([
-    io.get("/workers/subdomain"), page("/workers/scripts?per_page=100&page=1"),
-    page("/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1"),
+  const [domain, services, databases] = await Promise.all([
+    io.get("/workers/subdomain"), page(workersList, null, "id", workerRow),
+    page("/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1", [], "uuid", databaseRow),
   ]);
+  insist(new Set(services.map(row => row.name)).size === services.length, "bootstrap_inventory_incomplete");
   const subdomain = text(object(domain.result).subdomain);
   insist(/^[a-z0-9-]{1,63}(?![\s\S])/.test(subdomain) &&
     policy.serviceOrigin === "https://" + prefix + "." + subdomain + ".workers.dev",
     "bootstrap_inventory_origin_changed");
-  const workers = scripts.filter(row => text(row.id).toLowerCase() === prefix);
+  const workers = services.filter(row => text(row.name).toLowerCase() === prefix);
   insist(databases.every(row => row.name === prefix + "-hosted-db"), "bootstrap_inventory_ambiguous");
   if (!expected) {
-    // Leave one slot for the new Worker on the single verifiable page.
-    insist(scripts.length < 100, "bootstrap_inventory_full");
+    // A verifiable page has at most 99 rows. Leave one for the new Worker.
+    insist(services.length < 99, "bootstrap_inventory_full");
     insist(!workers.length && !databases.length, "bootstrap_resource_collision");
+    // Two separate reads, one after the other, then the validated origin.
+    await io.scriptAbsent(prefix);
+    await io.scriptAbsent(prefix);
+    await io.originAbsent(policy.serviceOrigin);
     return;
   }
-  insist(workers.length === 1 && workers[0]!.id === prefix && workers[0]!.tag === expected.workerId &&
+  insist(workers.length === 1 && workers[0]!.name === prefix && workers[0]!.id === expected.workerId &&
     databases.length === 1 && databases[0]!.uuid === expected.databaseId, "bootstrap_inventory_changed");
 }
 
@@ -102,7 +124,6 @@ async function stored(directory: string, pkg: StockPackage, material: string) {
   pins.output = hashText(await readPrivateText(join(root, relative, "__stack_output__.json")));
   const database = object(db.attr), worker = object(service.attr), props = object(service.props);
   const databaseId = text(database.databaseId), workerId = text(worker.workerId), versionId = text(worker.versionId);
-  const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/;
   insist(uuid.test(databaseId) && uuid.test(versionId) && /^[a-f0-9]{32}(?![\s\S])/.test(workerId) &&
     same(db.bindings, []) && same(db.props, { name: pkg.prefix + "-hosted-db", migrations: "./migrations" }) &&
     props.main === "./worker/worker.mjs" && props.bundle === false && props.name === pkg.prefix &&

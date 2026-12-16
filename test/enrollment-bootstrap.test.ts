@@ -12,7 +12,7 @@ import { createPublicClient, http } from "viem";
 import { seal, unseal } from "../apps/managed-moderation/protected-data.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { bootstrapCommand, type BootstrapTransport } from "../harness/enrollment-bootstrap.ts";
-import { requireCreatePlan } from "../harness/enrollment-bootstrap-alchemy.ts";
+import { cloudflareReader, requireCreatePlan } from "../harness/enrollment-bootstrap-alchemy.ts";
 import { verifyStockPackage, type StockPackage } from "../harness/enrollment-origin-package.ts";
 import { runOrigin } from "../harness/enrollment-origin.ts";
 import { hashJson, hashText, publicId } from "../packages/community/common.ts";
@@ -115,23 +115,57 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
         return (await (params.length ? statement.bind(...params) : statement).all()).results;
       },
     };
-    // The new Worker fills the final slot on the only supported page.
-    const unrelated = Array.from({ length: 99 }, (_, index) => ({ id: "other-" + index, tag: publicId().slice(2, 34) }));
+    // Synthetic values in the captured reply shapes, served to the real reader.
+    // Three undeployed Workers have no script but still reserve their names.
+    const time = "2026-12-01T00:00:00.000000Z";
+    const workerRow = (name: string, id = publicId().slice(2, 34), deployed_on: string | null = time) =>
+      ({ id, name, tags: [], observability: {}, logpush: false, created_on: time, updated_on: time,
+        deployed_on, references: {}, subdomain: {}, tail_consumers: [] });
+    // The new Worker fills the last slot that a later readback can verify.
+    const unrelated = Array.from({ length: 98 }, (_, index) =>
+      workerRow("other-" + index, undefined, index < 3 ? null : time));
+    const databaseRow = { name: prefix + "-hosted-db", uuid: databaseId as string };
+    const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    const listed = (empty: null | [], result: unknown[], info: object = {}) => ({ success: true, errors: empty,
+      messages: empty, result, result_info: { page: 1, per_page: 100, count: result.length, total_count: result.length, ...info } });
+    const workersReply = (rows: unknown[], info?: object) => reply(listed(null, rows, info));
+    const databasesReply = (rows: unknown[], info?: object) => reply(listed([], rows, info));
+    const missing = { success: false, errors: [{ code: 10007, message: "provider detail" }], messages: [], result: null };
+    const api = "https://api.cloudflare.com/client/v4/accounts/" + accountId;
+    const endpoints: Record<string, string> = {
+      [api + "/workers/subdomain"]: "subdomain",
+      [api + "/workers/workers?per_page=100&page=1"]: "workers",
+      [api + "/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1"]: "databases",
+      [api + "/workers/scripts/" + prefix]: "script",
+      [serviceOrigin + "/"]: "origin",
+    };
+    const lists = ["subdomain", "workers", "databases"], fresh = [...lists, "script", "script", "origin"];
+    const calls: string[] = [], violations: string[] = [];
+    let override: Record<string, (attempt: number) => Response> = {};
+    const send: typeof fetch = async (input, init) => {
+      const url = String(input), kind = endpoints[url];
+      const authorization = new Headers(init?.headers).get("authorization");
+      // The reader hides failures, so record a bad request for a later assertion.
+      if (!kind || init?.redirect !== "error" || init.cache !== "no-store" || !init.signal || init.body ||
+        (init.method ?? "GET") !== "GET" || authorization !== (kind === "origin" ? null : "Bearer fixture-access")) {
+        violations.push(url);
+      }
+      calls.push(kind!);
+      const custom = override[kind!];
+      if (custom) return custom(calls.filter(call => call === kind).length);
+      if (kind === "subdomain") return reply({ success: true, errors: [], messages: [], result: { subdomain: "fixture" } });
+      if (kind === "databases") return databasesReply(fault === "database" || applies ? [databaseRow] : []);
+      if (kind === "script") return fault === "script" || applies ? new Response("provider detail") : reply(missing, 404);
+      if (kind === "origin") return new Response("provider detail", { status: fault === "origin" ? 200 : 404 });
+      const workers = [...unrelated];
+      if (fault === "full") workers.push(workerRow("other-98"));
+      if (fault === "worker") workers.pop();
+      if (fault === "worker" || applies) workers.push(workerRow(prefix, workerId, applies ? time : null));
+      return workersReply(workers, fault === "truncated" ? { total_pages: 2 } : {});
+    };
     const transport: BootstrapTransport = {
       state, client: createPublicClient({ cacheTime: 0, transport: http(f.proxyUrl, { retryCount: 0 }) }), now: f.runtime.now,
-      async get(path) {
-        if (path === "/workers/subdomain") return { result: { subdomain: "fixture" } };
-        const scripts = path.startsWith("/workers/scripts?");
-        assert(scripts || path.startsWith("/d1/database?"));
-        const workers = [...unrelated];
-        if (fault === "full") workers.push({ id: "other-99", tag: "c".repeat(32) });
-        if (fault === "worker") workers.pop();
-        if (fault === "worker" || applies) workers.push({ id: prefix, tag: workerId });
-        const result = scripts ? workers :
-          (fault === "database" || applies ? [{ name: prefix + "-hosted-db", uuid: databaseId }] : []);
-        return { result, result_info: { page: 1, count: result.length, total_count: result.length,
-          total_pages: scripts && fault === "truncated" ? 2 : 1 } };
-      },
+      ...cloudflareReader(accountId, "fixture-access", send),
       async create(deployment, pkg, authorize) {
         // Simulate only the plan nodes. Keep the stock binding data, resource
         // references and SDK expressions intact through the admission check.
@@ -158,6 +192,8 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
         if (fault === "wrong-property") replaceBinding("DB", { databaseId: database.databaseName });
         if (fault === "late") fault = "database";
         if (fault === "late-full") fault = "full";
+        if (fault === "late-script") fault = "script";
+        if (fault === "late-origin") fault = "origin";
         await authorize(snapshot, Output);
         applies++;
         assert.equal(applies, 1);
@@ -193,16 +229,105 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     await assert.rejects(plan(), /permission/);
     await configure(8n);
     await f.mine();
-    for (const collision of ["worker", "database", "truncated", "full"]) {
-      fault = collision;
-      await assert.rejects(plan(), /inventory|collision/);
+    const initial = { worker: "resource_collision", database: "resource_collision", truncated: "inventory_incomplete",
+      full: "inventory_full", script: "resource_collision", origin: "absence_unconfirmed" };
+    for (const [condition, code] of Object.entries(initial)) {
+      fault = condition;
+      await assert.rejects(plan(), { message: "bootstrap_" + code }, condition);
     }
     fault = "";
+    const rows = unrelated.slice(0, 59), first = rows[0]!;
+    const legacy = { success: true, errors: [], messages: [],
+      result: rows.slice(0, 56).map(row => ({ id: row.name, tag: row.id })) };
+    const offline = () => { throw Error("provider detail"); };
+    const changed = (row: object) => () => workersReply([{ ...first, ...row }, ...rows.slice(1)]);
+    const incomplete: [string, string, () => Response][] = [
+      ["legacy list", "workers", () => reply(legacy)],
+      ["legacy rows", "workers", () => reply({ ...legacy, errors: null, messages: null })],
+      ["no page information", "workers", () => reply({ ...listed(null, rows), result_info: undefined })],
+      ["empty without page information", "workers", () => reply({ ...listed(null, []), result_info: undefined })],
+      ["worker error list", "workers", () => reply({ ...listed(null, rows), errors: [] })],
+      ["worker message list", "workers", () => reply({ ...listed(null, rows), messages: [] })],
+      ["worker failure", "workers", () => reply({ ...listed(null, rows), success: false })],
+      ["not JSON", "workers", () => new Response("provider detail")],
+      ["full page", "workers", () => workersReply([...unrelated, workerRow("other-98"), workerRow("other-99")])],
+      ["no pages with rows", "workers", () => workersReply(rows, { total_pages: 0 })],
+      ["uppercase id", "workers", changed({ id: "A".repeat(32) })],
+      ["no name", "workers", changed({ name: undefined })],
+      ["bad creation time", "workers", changed({ created_on: "yesterday" })],
+      ["no deployment state", "workers", changed({ deployed_on: undefined })],
+      ["repeated id", "workers", changed({ id: rows[1]!.id })],
+      ["repeated name", "workers", changed({ name: rows[1]!.name })],
+      ["row is not an object", "workers", () => workersReply([null])],
+      ["database null errors", "databases", () => reply({ ...listed([], []), errors: null })],
+      ["database null messages", "databases", () => reply({ ...listed([], []), messages: null })],
+      ["database without page information", "databases", () => reply({ ...listed([], []), result_info: undefined })],
+      ["database id", "databases", () => databasesReply([{ ...databaseRow, uuid: "unknown" }])],
+    ];
+    for (const info of [{ page: 2 }, { per_page: 50 }, { per_page: undefined }, { count: 58 }, { total_count: 60 },
+      { total_pages: 2 }, { cursor: "next" }, { cursors: {} }]) {
+      const label = JSON.stringify(info);
+      incomplete.push(["workers " + label, "workers", () => workersReply(rows, info)],
+        ["databases " + label, "databases", () => databasesReply([], info)]);
+    }
+    const unconfirmed: [string, string, (attempt: number) => Response][] = [
+      ["other code", "script", () => reply({ ...missing, errors: [{ code: 10000, message: "provider detail" }] }, 404)],
+      ["two errors", "script", () => reply({ ...missing, errors: [...missing.errors, ...missing.errors] }, 404)],
+      ["no message", "script", () => reply({ ...missing, errors: [{ code: 10007 }] }, 404)],
+      ["claimed success", "script", () => reply({ ...missing, success: true }, 404)],
+      ["forbidden", "script", () => reply(missing, 403)],
+      ["server error", "script", () => reply(missing, 500)],
+      ["redirect", "script", () => new Response(null, { status: 302 })],
+      ["partial", "script", () => new Response(JSON.stringify(missing), {
+        status: 404, headers: { "content-range": "bytes 0-32/64" },
+      })],
+      ["empty reply", "script", () => new Response(null, { status: 404 })],
+      ["not JSON", "script", () => new Response("provider detail", { status: 404 })],
+      ["offline", "script", offline],
+      ["second read offline", "script", attempt => attempt === 1 ? reply(missing, 404) : offline()],
+      ["redirect", "origin", () => new Response(null, { status: 302, headers: { location: "https://other.example/" } })],
+      ["empty stream", "origin", () => new Response("", { status: 404 })],
+      ["no body", "origin", () => new Response(null, { status: 404 })],
+      ["forbidden", "origin", () => new Response("provider detail", { status: 403 })],
+      ["server error", "origin", () => new Response("provider detail", { status: 500 })],
+      ["oversized", "origin", () => new Response("x".repeat(65537), { status: 404 })],
+      ["offline", "origin", offline],
+    ];
+    const collisions: typeof unconfirmed = [
+      ["undeployed name", "workers", () => workersReply([...rows, workerRow(prefix, workerId, null)])],
+      ["already deployed", "script", () => new Response("provider detail", { status: 200 })],
+      ["appears on the second read", "script", attempt => attempt === 1 ? reply(missing, 404) : new Response("provider detail")],
+    ];
+    // Exact messages also prove that no provider text is copied into an error.
+    for (const [code, cases] of [["inventory_incomplete", incomplete], ["absence_unconfirmed", unconfirmed],
+      ["resource_collision", collisions], ["inventory_unavailable", [["offline", "workers", offline]]]] as
+      [string, typeof unconfirmed][]) {
+      for (const [label, kind, response] of cases) {
+        calls.length = 0;
+        override = { [kind]: response };
+        await assert.rejects(plan(), { message: "bootstrap_" + code }, kind + " " + label);
+      }
+    }
+    // An origin outside the account subdomain is refused before it is contacted.
+    calls.length = 0;
+    override = { subdomain: () => reply({ success: true, errors: [], messages: [], result: { subdomain: "other" } }) };
+    await assert.rejects(plan(), { message: "bootstrap_inventory_origin_changed" });
+    assert.deepEqual(calls, lists);
+    override = {};
+    assert.deepEqual(await readdir(directory), []);
     await save({ ...request, policy: { ...request.policy, registrarRevision: "8" } });
     await assert.rejects(plan());
     await save(request);
+    calls.length = 0;
     const preview = await plan();
     assert.equal(preview.phase, "planned");
+    assert.deepEqual(calls, [...fresh, ...fresh]);
+    // Repeat with the captured count of 59 rows, three of them undeployed.
+    calls.length = 0;
+    override = { workers: () => workersReply(rows) };
+    assert.deepEqual(await plan(), preview);
+    assert.deepEqual(calls, fresh);
+    override = {};
     const manifest = await readFile(join(preview.deployment, "managed-web2-package.json"), "utf8");
     await checkBindingMetadata(preview.deployment, JSON.parse(manifest));
     const create = () => invoke("create", file, preview.review);
@@ -212,6 +337,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     await save(request);
     const refusals = {
       "late-full": "inventory_full", late: "resource_collision",
+      "late-script": "resource_collision", "late-origin": "absence_unconfirmed",
       update: "alchemy_resource", adopt: "alchemy_resource", "no-policy": "alchemy_resource",
       adopting: "alchemy_resource", extra: "binding_changed", name: "alchemy_database",
       "worker-name": "alchemy_profile", "db-ref": "binding_reference", payload: "binding_payload",
@@ -225,7 +351,9 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     }
     assert.equal(applies, 0);
     fault = "";
+    calls.length = 0;
     await assert.rejects(create(), /disconnected/);
+    assert.deepEqual(calls, [...fresh, ...fresh]);
     await assert.rejects(create(), /unconfirmed/);
     await assert.rejects(plan());
     assert.equal(applies, 1);
@@ -243,13 +371,33 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     fault = "truncated";
     await assert.rejects(create(), /inventory/);
     fault = "";
+    // Recovery accepts only the pinned pair and never repeats the fresh probes.
+    const known = [...rows.slice(0, 58), workerRow(prefix, workerId)];
+    const mismatches: [string, string, () => Response][] = [
+      ["inventory_incomplete", "workers", () => reply(legacy)],
+      ["inventory_changed", "workers", () => workersReply(rows)],
+      ["inventory_changed", "workers", () => workersReply([...rows.slice(0, 58), workerRow(prefix)])],
+      ["inventory_changed", "databases", () => databasesReply([])],
+      ["inventory_changed", "databases", () => databasesReply([{ ...databaseRow, uuid: randomUUID() }])],
+    ];
+    for (const [code, kind, response] of mismatches) {
+      calls.length = 0;
+      override = { [kind]: response };
+      await assert.rejects(create(), { message: "bootstrap_" + code }, kind);
+      assert.deepEqual(calls, lists);
+    }
+    override = {};
     observedVersion = randomUUID();
     await assert.rejects(create(), /bootstrap_worker_changed/);
     observedVersion = versionId;
     fault = "armed";
     await assert.rejects(create(), /bootstrap_worker_changed/);
     fault = "";
+    calls.length = 0;
+    override = { workers: () => workersReply(known) };
     const result = await create();
+    assert.deepEqual(calls, lists);
+    override = {};
     assert(result.phase === "disarmed");
     assert.deepEqual(await create(), result);
     assert.deepEqual(result.target, { accountId, workerId, databaseId, projectId: request.projectId,
@@ -285,6 +433,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       await assert.rejects(create(), /stock_bundle_changed/);
     } finally { await writeFile(bundle, original); }
     assert.equal(applies, 1);
+    assert.deepEqual(violations, []);
     const evidence = { simulation: true, applies, preview, result, registration };
     assert(!JSON.stringify(evidence).includes(state));
     await writeFile(join(root, "evidence.json"), JSON.stringify(evidence), { mode: 0o600, flag: "wx" });

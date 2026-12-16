@@ -30,7 +30,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("PendingSongs and PostedSong render exact fee-wait sentence on publication_fee_exceeds_cap and clear back to normal processing copy", async () => {
+test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sentences and clear back to normal processing copy", async () => {
   const submissionId = "11111111-1111-4111-8111-111111111111";
   const feeWaitItem: SongSubmissionItem = {
     submissionId,
@@ -104,4 +104,30 @@ test("PendingSongs and PostedSong render exact fee-wait sentence on publication_
     expect(pendingBarCleared?.getAttribute("aria-valuetext")).toBe("Processing your song");
     expect(postedHeadingCleared?.textContent).toBe("Processing your song");
   });
+
+  const shows = (status: string, ariaValue: string, heading: string) =>
+    vi.waitFor(() => {
+      const pending = root.querySelector('[data-surface="pending"]');
+      const posted = root.querySelector('[data-surface="posted"]');
+      expect(pending?.querySelector('[role="status"]')?.textContent).toBe(status);
+      expect(
+        pending?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext"),
+      ).toBe(ariaValue);
+      expect(posted?.querySelector("h3")?.textContent).toBe(heading);
+    });
+
+  setItem({
+    ...feeWaitItem,
+    view: {
+      status: "processing",
+      submissionId,
+      phase: "publish",
+      reasonCode: "publication_publisher_balance_low",
+    },
+  });
+  const funds = "Waiting for publishing funds.";
+  await shows(funds, funds, funds);
+
+  setItem(normalProcessingItem);
+  await shows("Processing your song.", "Processing your song", "Processing your song");
 });

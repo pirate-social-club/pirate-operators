@@ -24,7 +24,9 @@ export type SongSubmissionView =
         | "analysis"
         | "decision"
         | "publish";
-      readonly reasonCode?: "publication_fee_exceeds_cap";
+      readonly reasonCode?:
+        | "publication_fee_exceeds_cap"
+        | "publication_publisher_balance_low";
     }
   | {
       readonly status: "action_required";

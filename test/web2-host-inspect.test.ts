@@ -48,11 +48,21 @@
  *    - Accepting wrong eth_chainId (must be 6343), redirects, oversized responses,
  *      receipt above safe head, reverted receipt, missing/duplicate tx hash, or
  *      block transactionIndex slot mismatch.
+ *
+ * 7. Publisher balance and low balance job facts:
+ *    - Taking the publisher address from anything but the signed binding policy's
+ *      publisherCustody.publisher, or accepting a tampered or malformed selection.
+ *    - Emitting the custody keyReference, a raw RPC error or an unbounded quantity.
+ *    - Reading a balance offline, before chain 6343 is confirmed, or at a block
+ *      other than the reported safe block.
+ *    - Presenting a failed or malformed read as an empty balance.
+ *    - Counting another community's jobs, finished jobs or other error codes, or
+ *      reporting zero when the community or job table is unknown.
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -86,6 +96,8 @@ const SECRET_SIGNED_TX = "0x02f870deadbeefcafebabe00112233445566778899aabbccddee
 const SECRET_QUEUE_BODY = "secret-queue-payload-never-emit";
 const SECRET_LYRICS = "secret-unreleased-lyrics-line-one";
 const SECRET_KEY_AUTH_CONTENT = "secret-key-agent-auth-token-xyz";
+const CUSTODY_REFERENCE_SENTINEL = "publisher-key-reference-never-emit";
+const RAW_RPC_ERROR = "raw-provider-error-never-emit";
 
 const SAMPLE_TX_HASH =
   "0x" + "11".repeat(32);
@@ -100,6 +112,10 @@ const SAMPLE_POST_ID =
 const SAMPLE_COMMUNITY_ID =
   "0x" + "66".repeat(32);
 const SAMPLE_PUBLISHER = "0x00000000000000000000000000000000000000aa";
+// Differs from the install plan publisher so a wrong source is visible.
+const CUSTODY_PUBLISHER = "0x00000000000000000000000000000000000000Ee";
+const SAMPLE_CUSTODY = { keyReference: CUSTODY_REFERENCE_SENTINEL, generation: 1, publisher: CUSTODY_PUBLISHER };
+const LOW_BALANCE_CODE = "publication_publisher_balance_low";
 const SAMPLE_CONTROLLER = "0x00000000000000000000000000000000000000bb";
 const SAMPLE_POSTS_CONTRACT = "0x00000000000000000000000000000000000000cc";
 const SAMPLE_LEARNING_CONTRACT = "0x00000000000000000000000000000000000000dd";
@@ -133,6 +149,7 @@ interface HostFixtureOptions {
   includeReceiptCheck?: boolean;
   leaveUncheckpointedWal?: boolean;
   extraQueuePending?: boolean;
+  publisherCustody?: unknown;
 }
 
 async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
@@ -284,6 +301,7 @@ async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
     bindingDirectory: bindingDir,
     nativeRuntimeDirectory: join(root, "native-runtime"),
     ...(opts.includePrivatePractice ? { privatePractice: { enabled: true } } : {}),
+    ...(opts.publisherCustody !== undefined ? { publisherCustody: opts.publisherCustody } : {}),
   };
   const signedBindingPolicy = signRecord(bindingPolicyBody, trust, pkcs8);
 
@@ -824,6 +842,8 @@ function assertNoSecrets(report: unknown) {
     SECRET_QUEUE_BODY,
     SECRET_LYRICS,
     SECRET_KEY_AUTH_CONTENT,
+    CUSTODY_REFERENCE_SENTINEL,
+    RAW_RPC_ERROR,
     "never-leak-provider-receipt",
   ]) {
     assert(
@@ -843,9 +863,12 @@ function makeFixtureRpcTransport(
     fullBlock?: Record<string, unknown> | null;
     redirect?: boolean;
     oversized?: boolean;
+    balance?: unknown;
+    balanceResponse?: () => Response;
   },
 ) {
   const methods: string[] = [];
+  const balanceParams: unknown[] = [];
   const transport = async (request: Request): Promise<Response> => {
     assert.equal(request.url, expectedUrl, "must only call installed backend rpcTransportUrl");
     assert.equal(request.method, "POST");
@@ -888,6 +911,10 @@ function makeFixtureRpcTransport(
               transactionIndex: "0x1",
               status: "0x1",
             };
+    } else if (body.method === "eth_getBalance") {
+      balanceParams.push(body.params);
+      if (handlers.balanceResponse) return handlers.balanceResponse();
+      result = handlers.balance;
     } else {
       throw new Error(`unexpected RPC method: ${body.method}`);
     }
@@ -896,8 +923,271 @@ function makeFixtureRpcTransport(
       headers: { "content-type": "application/json" },
     });
   };
-  return { transport, methods };
+  return { transport, methods, balanceParams };
 }
+
+function insertPublicationJob(
+  dbPath: string,
+  job: { id: string; updatedAt: number; communityId?: string; phase?: string; errorCode?: string; authorityJson?: string },
+) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare(
+      `INSERT INTO publication_jobs(job_id, submission_id, input_hash, authority_json, phase, due_at, error_code, created_at, updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      job.id,
+      `sub-${job.id}`,
+      "0x" + "12".repeat(32),
+      job.authorityJson ?? canonical({ communityId: job.communityId ?? SAMPLE_COMMUNITY_ID }),
+      job.phase ?? "publication",
+      job.updatedAt,
+      job.errorCode ?? LOW_BALANCE_CODE,
+      job.updatedAt,
+      job.updatedAt,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+test("publisher address comes only from signed custody and stays offline without chain read", async () => {
+  const fx = await createInstalledHostFixture({ publisherCustody: SAMPLE_CUSTODY });
+  try {
+    let rpcCalled = false;
+    const report = await inspectWeb2Host({
+      configurationFile: fx.configFile,
+      now: () => fx.nowMs,
+      chainTransport: async () => {
+        rpcCalled = true;
+        throw new Error("should_not_call_rpc_offline");
+      },
+    });
+    assert.equal(rpcCalled, false);
+    assertNoSecrets(report);
+    assert.deepEqual(report.publisher, {
+      address: CUSTODY_PUBLISHER.toLowerCase(),
+      balance: { status: "not_checked", blockNumber: null, wei: null },
+      lowBalanceJobs: { count: 0, latestUpdatedAt: null },
+    });
+
+    const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, fx.configFile], {
+      env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR },
+    });
+    const cliReport = JSON.parse(stdout) as Web2HostInspectionReport;
+    assertNoSecrets(cliReport);
+    assert.deepEqual(cliReport.publisher, report.publisher);
+  } finally {
+    await fx.cleanup();
+  }
+
+  // Custody absent: the install plan publisher must not be substituted or queried.
+  const bare = await createInstalledHostFixture();
+  try {
+    const rpc = makeFixtureRpcTransport(bare.rpcUrl, { balance: "0x1" });
+    const report = await inspectWeb2Host({
+      configurationFile: bare.configFile,
+      chainRead: true,
+      now: () => bare.nowMs,
+      chainTransport: rpc.transport,
+    });
+    assert.equal(report.publisher.address, null);
+    assert.equal(report.publisher.balance.status, "not_checked");
+    assert.deepEqual(rpc.methods, ["eth_chainId", "eth_getBlockByNumber"]);
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test("chain read reports the publisher balance at the safe block and never shows a failed read as empty", async (t) => {
+  const fx = await createInstalledHostFixture({ publisherCustody: SAMPLE_CUSTODY });
+  const inspect = async (handlers: Parameters<typeof makeFixtureRpcTransport>[1]) => {
+    const rpc = makeFixtureRpcTransport(fx.rpcUrl, handlers);
+    const report = await inspectWeb2Host({
+      configurationFile: fx.configFile,
+      chainRead: true,
+      now: () => fx.nowMs,
+      chainTransport: rpc.transport,
+    });
+    assertNoSecrets(report);
+    return { report, rpc };
+  };
+  const unavailable = { status: "unavailable", blockNumber: null, wei: null };
+  try {
+    const funded = await inspect({ balance: "0xde0b6b3a7640001" });
+    assert.deepEqual(funded.rpc.methods, ["eth_chainId", "eth_getBlockByNumber", "eth_getBalance"]);
+    assert.deepEqual(funded.rpc.balanceParams, [[CUSTODY_PUBLISHER.toLowerCase(), "0x69"]]);
+    assert.deepEqual(funded.report.publisher.balance, {
+      status: "available", blockNumber: "105", wei: "1000000000000000001",
+    });
+    t.diagnostic(`publisher report artifact ${JSON.stringify(funded.report.publisher)}`);
+
+    const empty = await inspect({ balance: "0x0" });
+    assert.deepEqual(empty.report.publisher.balance, { status: "empty", blockNumber: "105", wei: "0" });
+
+    for (const balance of [null, "0x", "0", 0, "0x00", "-0x1", "0x1" + "0".repeat(64), RAW_RPC_ERROR]) {
+      const bad = await inspect({ balance });
+      assert.equal(bad.report.safeHead.status, "verified");
+      assert.deepEqual(bad.report.publisher.balance, unavailable, `malformed balance ${String(balance).slice(0, 12)}`);
+    }
+
+    const failures: Array<() => Response> = [
+      () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: RAW_RPC_ERROR } }),
+      () => new Response(RAW_RPC_ERROR, { status: 500 }),
+      () => new Response(RAW_RPC_ERROR, { status: 200 }),
+      () => new Response(null, { status: 302, headers: { location: "https://evil.example" } }),
+      () => new Response("x".repeat(5 * 1024 * 1024), { status: 200 }),
+      () => { throw new Error(RAW_RPC_ERROR); },
+    ];
+    for (const balanceResponse of failures) {
+      const failed = await inspect({ balanceResponse });
+      assert.deepEqual(failed.report.publisher.balance, unavailable);
+    }
+
+    const wrongChain = await inspect({ chainId: "0x1", balance: "0x1" });
+    assert.deepEqual(wrongChain.rpc.methods, ["eth_chainId"]);
+    assert.deepEqual(wrongChain.report.publisher.balance, unavailable);
+
+    const badHead = await inspect({ safeBlockHash: "0x0", balance: "0x1" });
+    assert.deepEqual(badHead.rpc.methods, ["eth_chainId", "eth_getBlockByNumber"]);
+    assert.deepEqual(badHead.report.publisher.balance, unavailable);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("low balance facts cover only current jobs in this community and add one readable line", async () => {
+  const fx = await createInstalledHostFixture({ publisherCustody: SAMPLE_CUSTODY });
+  try {
+    const latest = fx.nowMs - 2_000;
+    insertPublicationJob(fx.d1Path, { id: "low-1", updatedAt: latest - 5_000 });
+    insertPublicationJob(fx.d1Path, { id: "low-2", updatedAt: latest });
+    insertPublicationJob(fx.d1Path, { id: "other-community", updatedAt: latest + 1, communityId: "0x" + "ef".repeat(32) });
+    insertPublicationJob(fx.d1Path, { id: "no-community", updatedAt: latest + 1, authorityJson: "{}" });
+    insertPublicationJob(fx.d1Path, { id: "other-code", updatedAt: latest + 1, errorCode: "catalog_pending" });
+    insertPublicationJob(fx.d1Path, { id: "done", updatedAt: latest + 1, phase: "published" });
+    insertPublicationJob(fx.d1Path, { id: "ended", updatedAt: latest + 1, phase: "failed" });
+
+    const report = await inspectWeb2Host({ configurationFile: fx.configFile, jobId: "low-2", now: () => fx.nowMs });
+    assertNoSecrets(report);
+    assert.deepEqual(report.publisher.lowBalanceJobs, { count: 2, latestUpdatedAt: latest });
+    assert.equal(report.job?.errorCode, LOW_BALANCE_CODE);
+    const lines = report.explanations.filter((e) => e.code === LOW_BALANCE_CODE);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0]!.explanation, /balance is low.*\b2\b/i);
+    assert(lines[0]!.explanation.length <= 120);
+
+    // Without a signed community the jobs cannot be attributed, so unknown is not zero.
+    await rm(join(fx.root, "binding", "web2-original.json"));
+    await rm(join(fx.root, "admission", "web2-host-admission.json"));
+    const unscoped = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+    assert.deepEqual(unscoped.publisher.lowBalanceJobs, { count: null, latestUpdatedAt: null });
+    assert(!unscoped.explanations.some((e) => e.code === LOW_BALANCE_CODE));
+  } finally {
+    await fx.cleanup();
+  }
+
+  const noTable = await createInstalledHostFixture();
+  try {
+    const db = new DatabaseSync(noTable.d1Path);
+    db.exec("DROP TABLE publication_jobs");
+    db.close();
+    const report = await inspectWeb2Host({ configurationFile: noTable.configFile, now: () => noTable.nowMs });
+    assert.deepEqual(report.publisher.lowBalanceJobs, { count: null, latestUpdatedAt: null });
+  } finally {
+    await noTable.cleanup();
+  }
+});
+
+test("refuses malformed or tampered custody and unreadable low balance jobs before any RPC", async () => {
+  const refuses = async (fx: Awaited<ReturnType<typeof createInstalledHostFixture>>, code: string) => {
+    let rpcCalled = false;
+    await assert.rejects(
+      () =>
+        inspectWeb2Host({
+          configurationFile: fx.configFile,
+          chainRead: true,
+          now: () => fx.nowMs,
+          chainTransport: async () => {
+            rpcCalled = true;
+            throw new Error("rpc_must_not_run");
+          },
+        }),
+      (err: unknown) => {
+        assert(err instanceof Web2HostInspectError);
+        assert.equal(err.code, code);
+        assert(!err.message.includes(CUSTODY_REFERENCE_SENTINEL));
+        return true;
+      },
+    );
+    assert.equal(rpcCalled, false);
+  };
+
+  for (const publisherCustody of [
+    null,
+    [],
+    "0x" + "ab".repeat(20),
+    { keyReference: CUSTODY_REFERENCE_SENTINEL, generation: 1 },
+    { ...SAMPLE_CUSTODY, publisher: "0x" + "ab".repeat(19) },
+    { ...SAMPLE_CUSTODY, publisher: CUSTODY_REFERENCE_SENTINEL },
+    { ...SAMPLE_CUSTODY, publisher: "0x" + "00".repeat(20) },
+  ]) {
+    const fx = await createInstalledHostFixture({ publisherCustody });
+    try {
+      await refuses(fx, "configuration_schema_invalid");
+    } finally {
+      await fx.cleanup();
+    }
+  }
+
+  const tampered = await createInstalledHostFixture({ publisherCustody: SAMPLE_CUSTODY });
+  try {
+    const raw = await readFile(tampered.backendFile, "utf8");
+    const changed = raw.replaceAll(CUSTODY_PUBLISHER, "0x" + "ab".repeat(20));
+    assert.notEqual(changed, raw);
+    await writeFile(tampered.backendFile, changed, { mode: 0o600 });
+    await refuses(tampered, "signature_verification_failed");
+  } finally {
+    await tampered.cleanup();
+  }
+
+  const unreadable: Array<{ code: string; change: (fx: Awaited<ReturnType<typeof createInstalledHostFixture>>) => void }> = [
+    {
+      code: "sqlite_integrity_failed",
+      change: (fx) => insertPublicationJob(fx.d1Path, { id: "bad-json", updatedAt: fx.nowMs, authorityJson: "{bad" }),
+    },
+    {
+      code: "sqlite_integrity_failed",
+      change: (fx) => insertPublicationJob(fx.d1Path, { id: "bad-time", updatedAt: -1 }),
+    },
+    {
+      code: "sqlite_integrity_failed",
+      change: (fx) => {
+        const db = new DatabaseSync(fx.d1Path);
+        db.exec("ALTER TABLE publication_jobs RENAME COLUMN error_code TO unknown_code");
+        db.close();
+      },
+    },
+    {
+      code: "identity_mismatch",
+      change: (fx) => {
+        insertPublicationJob(fx.d1Path, { id: "low-dup", updatedAt: fx.nowMs });
+        const source = new DatabaseSync(fx.d1Path);
+        source.prepare("VACUUM INTO ?").run(join(fx.root, "state", "database", "duplicate.sqlite"));
+        source.close();
+      },
+    },
+  ];
+  for (const { code, change } of unreadable) {
+    const fx = await createInstalledHostFixture({ publisherCustody: SAMPLE_CUSTODY });
+    try {
+      change(fx);
+      await refuses(fx, code);
+    } finally {
+      await fx.cleanup();
+    }
+  }
+});
 
 test("offline inspection reads DB+WAL via private snapshots without mutating originals, correlates job and hides secrets", async () => {
   const fx = await createInstalledHostFixture({
