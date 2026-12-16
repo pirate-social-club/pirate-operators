@@ -153,6 +153,48 @@ function reconcileErrorCode(error: unknown): string {
   return "reconcile_error";
 }
 
+// Further fixed codes this repository throws while a step executes. A code that
+// a remote service names is recorded only if it is one of these literals.
+const ALLOWED_EXECUTE_ERROR_CODES: ReadonlySet<string> = new Set([
+  // Posting. A failed send also ends as publication_pending.
+  "publication_pending",
+  "publication_nonce_conflict",
+  "publication_nonce_unavailable",
+  "publication_operator_not_quiescent",
+  "publication_signed_intent_changed",
+  "publication_fee_receipt_changed",
+  "publication_actual_fee_exceeds_cap",
+  // Authority, window and lease.
+  "publication_authority_changed",
+  "publication_window_expired",
+  "publication_lease_lost",
+  "publication_operation_input_changed",
+  "owner_authorization_outside_window",
+  // Catalog and managed release service.
+  "catalog_promotion_pending",
+  "recognition_authority_changed",
+  "recognition_intent_changed",
+  "release_result_pending",
+  "release_response_scope_mismatch",
+  "managed_service_unavailable",
+  // Read-only checks in the job service.
+  "receipt_check_cannot_send",
+  "receipt_operation_changed",
+  "pin_status_check_cannot_execute",
+  "pin_operation_changed",
+]);
+
+/** Fixed diagnostic code for an execute failure, under the same rules as reconcileErrorCode. */
+function executeErrorCode(error: unknown): string {
+  if (
+    error instanceof CommunityError &&
+    ALLOWED_EXECUTE_ERROR_CODES.has(error.code)
+  ) {
+    return error.code;
+  }
+  return reconcileErrorCode(error).replace(/^reconcile_/, "execute_");
+}
+
 /** How one operation ended. The job itself has not moved yet. */
 type StepEnd =
   | { kind: "confirmed"; value: Record<string, unknown> }
@@ -161,6 +203,7 @@ type StepEnd =
       phase: "uncertain" | "held" | "failed";
       code: string;
       reconcileErrorCode?: string;
+      executeErrorCode?: string;
     };
 const settled = (result: Extract<OperationResult, { kind: "held" | "rejected" }>): StepEnd => ({
   kind: "parked",
@@ -170,11 +213,13 @@ const settled = (result: Extract<OperationResult, { kind: "held" | "rejected" }>
 const uncertain = (
   step: PublicationStep,
   reconcileCode?: string,
+  executeCode?: string,
 ): StepEnd => ({
   kind: "parked",
   phase: "uncertain",
   code: step === "catalog_reserve" || step === "catalog_confirm" ? "catalog_pending" : "external_result_uncertain",
   ...(reconcileCode ? { reconcileErrorCode: reconcileCode } : {}),
+  ...(executeCode ? { executeErrorCode: executeCode } : {}),
 });
 
 async function accept(
@@ -358,14 +403,14 @@ async function performStep(
   let result: OperationResult;
   try {
     result = await driver.execute(operation, job);
-  } catch {
+  } catch (error) {
     await db
       .prepare(
         "UPDATE external_operations SET status='uncertain',error_code='external_result_uncertain' WHERE operation_id=? AND status='running'",
       )
       .bind(operation.operation_id)
       .run();
-    return uncertain(step);
+    return uncertain(step, undefined, executeErrorCode(error));
   }
   const end = await accept(db, job, operation, driver, result, clock);
   await hooks.boundary?.("confirmed", operation);
@@ -415,6 +460,12 @@ export function publicationStep(
         } else {
           delete progress.reconcileErrorCode;
         }
+        // The cause of a lost execution stays until its outcome is known.
+        if (end.executeErrorCode) {
+          progress.executeErrorCode = end.executeErrorCode;
+        } else if (end.phase !== "uncertain") {
+          delete progress.executeErrorCode;
+        }
         await parkJob(
           db,
           { ...job, progress_json: canonical(progress) },
@@ -426,6 +477,7 @@ export function publicationStep(
       }
       const progress = object(JSON.parse(job.progress_json));
       delete progress.reconcileErrorCode;
+      delete progress.executeErrorCode;
       await advanceJob(
         db,
         { ...job, progress_json: canonical(progress) },
