@@ -2,6 +2,7 @@
 // the stock dry run and the canonical factory code. The fee oracle is stand-in code
 // and the safe block is chosen by the test. Needs `anvil` and `forge build`. Every
 // key is made in memory. It does not prove how a public chain numbers its blocks.
+// The saved result then goes unchanged to the check made before the fourth approval.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -10,7 +11,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createPublicClient, createWalletClient, defineChain, http, keccak256, padHex, stringToHex, type Abi, type Address, type Hex } from "viem";
+import { createPublicClient, createWalletClient, defineChain, http, keccak256, padHex, stringToHex, zeroAddress, type Abi, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
 import { launchContractsMain } from "../harness/launch-contracts.ts";
@@ -18,8 +19,11 @@ import { launchSigner } from "../harness/launch-contracts-signer.ts";
 import {
   CANONICAL_CREATE2_FACTORY, CANONICAL_CREATE2_FACTORY_RUNTIME, deployCommunityActivation,
 } from "../harness/megaeth/deploy-community-activation.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
 import { danceVerdictsAbi, danceVerdictsBuild } from "../packages/dance-chain/v2/abi.ts";
 import { learningResultsV5Build } from "../packages/protocol/generated/learning-results-v5.ts";
+import { base, batchFor, copyOf, uri } from "./fixtures/launch-approval4.ts";
+import { launchFiles, refused, runLaunch } from "./fixtures/launch-cli.ts";
 
 const root = join(import.meta.dirname, "..");
 const ORACLE = "0x420000000000000000000000000000000000000f" as Address;
@@ -181,6 +185,31 @@ test("the command deploys and proves both real contracts on a local chain", { ti
     assert.equal(result[name].runtimeCodeHash, stock[name].runtimeCodeHash);
   }
   assert.deepEqual(result.source, stock.source);
+
+  // The check before the fourth approval reads the same saved result and plan files,
+  // with the digests that their own commands returned. Only the batch is synthetic.
+  const batch = batchFor({
+    communityId, directory: directory.address, learning: stock.learningRecords.address, dance: stock.danceVerdicts.address,
+  });
+  const copy = await (await launchFiles(t)).json("batch.json", copyOf(batch));
+  const before = (format: string) => runLaunch("launch-approval4.ts", [
+    "before", "--result", dance.verified.resultFile, "--result-sha256", dance.verified.resultSha256,
+    "--result-format", format, ...planFile, "--batch", copy.path, "--batch-sha256", copy.sha256,
+    "--controller", base.controller,
+  ]);
+  const accepted = await before("stock");
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.deepEqual(JSON.parse(accepted.stdout), {
+    ok: true, check: "before-approval-4", requestDigest: hashJson(batch), communityId, directory: directory.address,
+    learning: stock.learningRecords.address, dance: stock.danceVerdicts.address, controller: base.controller,
+    compareByHand: {
+      publisher: base.publisher, operatorPayments: zeroAddress, configurationUri: uri,
+      configurationSha256: hashText("configuration"), originSha256: hashText("https://community.example"),
+      commandId: hashText("command"), validFromSeconds: "1796000000", expiresAtSeconds: "1796003600",
+    },
+  });
+  assert.deepEqual(await before("nested"), refused("result_format_unexpected"));
+
   t.diagnostic(JSON.stringify({
     states, learningGas: String(learning.receipt.gasUsed), danceGas: String(dance.receipt.gasUsed),
     resultSha256: dance.verified.resultSha256,
