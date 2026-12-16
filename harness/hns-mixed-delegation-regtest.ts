@@ -98,7 +98,7 @@ async function startPowerDnsContainer(opts: {
     "-p", "127.0.0.1:0:8081", "-p", "127.0.0.1:0:5353/udp",
     "-v", `${opts.dataDir}:/var/lib/powerdns`,
     "--entrypoint", "pdns_server", PDNS_IMAGE,
-    "--launch=gsqlite3", "--gsqlite3-database=/var/lib/powerdns/pdns.sqlite3", "--gsqlite3-dnssec=yes",
+    "--launch=gsqlite3", "--gsqlite3-database=/var/lib/powerdns/pdns.sqlite3", "--gsqlite3-dnssec=yes", "--direct-dnskey=yes",
     "--api=yes", `--api-key=${opts.apiKey}`,
     "--webserver=yes", "--webserver-address=0.0.0.0", "--webserver-port=8081", "--webserver-allow-from=0.0.0.0/0",
     "--local-address=0.0.0.0:53,0.0.0.0:5353", "--daemon=no", "--guardian=no",

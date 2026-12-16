@@ -3,6 +3,10 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { isIPv4, isIPv6 } from "node:net";
 import {
+  deriveCustodyChallengeDnskey,
+  type CustodyChallengeMarker,
+} from "./hns-custody-verifier.ts";
+import {
   computeDsFromDnskey,
   formatDsString,
   parseDnskeyString,
@@ -1073,6 +1077,603 @@ export async function reconcileEntranceRecords(
     attempts: maxRetries + 1,
     retryEvidence,
   });
+}
+
+const STRICT_CHALLENGE_NONCE_RE = /^[0-9a-f]{48}$/;
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+
+export interface PriorCustodyChallengeRef {
+  issuedAtSeconds: number;
+  nonceHex: string;
+}
+
+export interface PowerDnsCustodyChallengeOptions {
+  expectedZone: string;
+  challenge: CustodyChallengeMarker;
+  ttl?: number;
+  expectedAnchoredDs?: readonly DsRecord[];
+  expectedNsTargets?: readonly string[];
+  priorChallenge?: PriorCustodyChallengeRef;
+  priorChallenges?: readonly PriorCustodyChallengeRef[];
+  beforePatch?: (
+    candidate: PriorCustodyChallengeRef,
+    matchedPrior: PriorCustodyChallengeRef | null,
+  ) => Promise<void> | void;
+  afterCommit?: (candidate: PriorCustodyChallengeRef) => Promise<void> | void;
+}
+
+export interface PowerDnsCustodyChallengeReceipt {
+  zone: string;
+  action: "patched" | "unchanged";
+  txtOwner: string;
+  dnskeyRecord: string;
+  txtRecord: string;
+  ttl: number;
+  beforeSerial: number;
+  serial: number;
+  preservedRrsetCount: number;
+  dsRecords: DsRecord[];
+  activeKeyTags: number[];
+}
+
+interface ValidatedChallengeZoneSnapshot {
+  serial: number;
+  soaNonSerial: string;
+  apexDnskey: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null;
+  custodyTxt: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null;
+  preserved: Map<string, ZoneRrset>;
+}
+
+function validateChallengeZoneSnapshot(
+  data: {
+    name?: unknown;
+    serial?: unknown;
+    dnssec?: unknown;
+    rrsets?: unknown;
+  } | null,
+  zone: string,
+  txtOwner: string,
+  phase: "pre" | "post",
+): ValidatedChallengeZoneSnapshot {
+  const snapErr = phase === "pre" ? "pdns_zone_snapshot_invalid" : "post_challenge_zone_snapshot_invalid";
+  const soaErr = phase === "pre" ? "pdns_zone_soa_invalid" : "post_challenge_soa_invalid";
+  if (!data || typeof data.name !== "string" || normalizeFqdn(data.name) !== zone) {
+    throw new Error(`${snapErr}: zone name mismatch for ${zone}`);
+  }
+  if (data.dnssec !== true) {
+    throw new Error(
+      phase === "pre"
+        ? `unsigned_existing_zone_refused: existing zone ${zone} does not have DNSSEC enabled`
+        : `post_challenge_dnssec_disabled: DNSSEC disabled on ${zone} after challenge publish`,
+    );
+  }
+  if (typeof data.serial !== "number" || !Number.isSafeInteger(data.serial) || data.serial <= 0) {
+    throw new Error(`${snapErr}: invalid zone serial for ${zone}`);
+  }
+  if (!Array.isArray(data.rrsets)) {
+    throw new Error(`${snapErr}: missing rrsets array for ${zone}`);
+  }
+
+  let apexDnskey: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null = null;
+  let custodyTxt: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null = null;
+  let soaFound = false;
+  let soaNonSerial = "";
+  const preserved = new Map<string, ZoneRrset>();
+
+  for (const rawRr of data.rrsets) {
+    const rr = rawRr as {
+      name?: unknown;
+      type?: unknown;
+      ttl?: unknown;
+      records?: unknown;
+    };
+    if (
+      !rr ||
+      typeof rr.name !== "string" ||
+      typeof rr.type !== "string" ||
+      typeof rr.ttl !== "number" ||
+      !Number.isSafeInteger(rr.ttl) ||
+      rr.ttl < 0 ||
+      !Array.isArray(rr.records)
+    ) {
+      throw new Error(`${snapErr}: malformed rrset entry in ${zone}`);
+    }
+    const name = normalizeFqdn(rr.name);
+    const type = rr.type.toUpperCase();
+    const records = rr.records.map((entry) => {
+      const rec = entry as { content?: unknown; disabled?: unknown };
+      if (!rec || typeof rec.content !== "string" || typeof rec.disabled !== "boolean") {
+        throw new Error(`${snapErr}: malformed record entry for ${name} ${type}`);
+      }
+      return { content: rec.content.trim(), disabled: rec.disabled };
+    });
+
+    if (name === zone && type === "DNSKEY") {
+      if (apexDnskey !== null) throw new Error(`${snapErr}: duplicate apex DNSKEY rrset`);
+      apexDnskey = { ttl: rr.ttl, records };
+      continue;
+    }
+    if (name === txtOwner && type === "TXT") {
+      if (custodyTxt !== null) throw new Error(`${snapErr}: duplicate custody TXT rrset`);
+      custodyTxt = { ttl: rr.ttl, records };
+      continue;
+    }
+    if (name === zone && type === "SOA") {
+      if (soaFound || records.length !== 1 || records[0]!.disabled) {
+        throw new Error(`${soaErr}: expected single enabled apex SOA for ${zone}`);
+      }
+      const parsedSoa = parseSoaContent(records[0]!.content);
+      if (!parsedSoa || Number(parsedSoa.serial) !== data.serial) {
+        throw new Error(`${soaErr}: apex SOA serial does not match zone serial for ${zone}`);
+      }
+      soaFound = true;
+      soaNonSerial = `${parsedSoa.mname} ${parsedSoa.rname} ${parsedSoa.refresh} ${parsedSoa.retry} ${parsedSoa.expire} ${parsedSoa.minimum}`;
+      preserved.set(`${name}|${type}`, { name, type, ttl: rr.ttl, records: [soaNonSerial] });
+      continue;
+    }
+    const key = `${name}|${type}`;
+    if (preserved.has(key)) throw new Error(`${snapErr}: duplicate preserved rrset ${key}`);
+    preserved.set(key, {
+      name,
+      type,
+      ttl: rr.ttl,
+      records: records.map((r) => `${r.disabled ? "1" : "0"}:${r.content}`).sort(),
+    });
+  }
+
+  if (!soaFound) {
+    throw new Error(`${soaErr}: missing apex SOA for ${zone}`);
+  }
+  return { serial: data.serial, soaNonSerial, apexDnskey, custodyTxt, preserved };
+}
+
+function isExactSingleEnabledRrset(
+  rr: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null,
+  expectedContent: string,
+  expectedTtl: number,
+): boolean {
+  return (
+    rr !== null &&
+    rr.ttl === expectedTtl &&
+    rr.records.length === 1 &&
+    !rr.records[0]!.disabled &&
+    rr.records[0]!.content === expectedContent
+  );
+}
+
+function findVerifiedPriorCustodyMatch(
+  zone: string,
+  priorCandidates: readonly PriorCustodyChallengeRef[],
+  apexDnskey: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null,
+  custodyTxt: { ttl: number; records: Array<{ content: string; disabled: boolean }> } | null,
+): PriorCustodyChallengeRef | null {
+  if (
+    priorCandidates.length === 0 ||
+    !apexDnskey ||
+    !custodyTxt ||
+    apexDnskey.records.length !== 1 ||
+    custodyTxt.records.length !== 1 ||
+    apexDnskey.records[0]!.disabled ||
+    custodyTxt.records[0]!.disabled
+  ) {
+    return null;
+  }
+  const seen = new Set<string>();
+  for (const priorChallenge of priorCandidates) {
+    if (
+      !priorChallenge ||
+      !Number.isSafeInteger(priorChallenge.issuedAtSeconds) ||
+      priorChallenge.issuedAtSeconds <= 0 ||
+      typeof priorChallenge.nonceHex !== "string" ||
+      !STRICT_CHALLENGE_NONCE_RE.test(priorChallenge.nonceHex)
+    ) {
+      continue;
+    }
+    const dedupeKey = `${priorChallenge.issuedAtSeconds}:${priorChallenge.nonceHex}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    let derivedPrior: CustodyChallengeMarker;
+    try {
+      derivedPrior = deriveCustodyChallengeDnskey({
+        root: zone.slice(0, -1),
+        issuedAtSeconds: priorChallenge.issuedAtSeconds,
+        nonceHex: priorChallenge.nonceHex,
+      });
+    } catch {
+      continue;
+    }
+    if (
+      apexDnskey.records[0]!.content === derivedPrior.dnskeyString &&
+      custodyTxt.records[0]!.content === `"${derivedPrior.txtValue}"`
+    ) {
+      return { issuedAtSeconds: priorChallenge.issuedAtSeconds, nonceHex: priorChallenge.nonceHex };
+    }
+  }
+  return null;
+}
+
+function extractEligibleAlg13KskDsPairs(
+  zone: string,
+  keys: readonly PowerDnsCryptokey[],
+): Array<{ dnskey: DnskeyRecord; ds2: DsRecord; ds4: DsRecord }> {
+  const pairs: Array<{ dnskey: DnskeyRecord; ds2: DsRecord; ds4: DsRecord }> = [];
+  for (const key of keys) {
+    if (key.active !== true) continue;
+    let parsedKey: DnskeyRecord;
+    try {
+      parsedKey = parseDnskeyString(key.dnskey);
+    } catch {
+      continue;
+    }
+    if (
+      parsedKey.flags !== 257 ||
+      parsedKey.protocol !== 3 ||
+      parsedKey.algorithm !== 13 ||
+      Buffer.from(parsedKey.publicKeyBase64, "base64").length !== 64
+    ) {
+      continue;
+    }
+    pairs.push({
+      dnskey: parsedKey,
+      ds2: computeDsFromDnskey(zone, parsedKey, 2),
+      ds4: computeDsFromDnskey(zone, parsedKey, 4),
+    });
+  }
+  return pairs;
+}
+
+export const HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED = "hns_custody_pdns_direct_dnskey_required";
+
+/** PowerDNS only serves the marker DNSKEY from zone records when `direct-dnskey`
+ * is on. Require its sole, exact affirmative setting, and never surface the
+ * config, response body or request failure, which can carry credentials. */
+async function assertPowerDnsDirectDnskeyEnabled(pdns: PowerDnsClient): Promise<void> {
+  let enabled = false;
+  try {
+    const { status, data } = await pdns.request<unknown>("/config", {
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (status === 200 && Array.isArray(data)) {
+      const settings = data as Array<{ type?: unknown; name?: unknown; value?: unknown } | null>;
+      const wellFormed = settings.every((entry) => typeof entry?.name === "string");
+      const matches = settings.filter((entry) => entry?.name === "direct-dnskey");
+      enabled =
+        wellFormed &&
+        matches.length === 1 &&
+        matches[0]?.type === "ConfigSetting" &&
+        matches[0].value === "yes";
+    }
+  } catch {
+    enabled = false;
+  }
+  if (!enabled) throw new Error(HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED);
+}
+
+/** Publish a Handshake custody challenge marker (`flags=0` DNSKEY at zone apex
+ * plus `_custody.<root>.` TXT nonce) into the install's own pre-existing signed
+ * PowerDNS zone, rectifying DNSSEC and asserting zero key rotation, zero drift,
+ * strict ownership/disabled-record refusal, TTL equality, and serial progression. */
+export async function publishCustodyChallengeToPowerDns(
+  pdns: PowerDnsClient,
+  options: PowerDnsCustodyChallengeOptions,
+): Promise<PowerDnsCustodyChallengeReceipt> {
+  const zone = normalizeFqdn(options.expectedZone);
+  const ttl = options.ttl ?? 60;
+  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86_400) {
+    throw new Error(`hns_custody_challenge_ttl_invalid: ${ttl}`);
+  }
+  const challenge = options.challenge;
+  const challengeZone = normalizeFqdn(challenge.root);
+  if (challengeZone !== zone) {
+    throw new Error(`hns_custody_challenge_zone_mismatch: ${challengeZone} != ${zone}`);
+  }
+  const expectedTxtOwner = `_custody.${zone}`;
+  const txtOwner = normalizeFqdn(challenge.txtOwner);
+  if (txtOwner !== expectedTxtOwner) {
+    throw new Error(`hns_custody_challenge_txt_owner_mismatch: ${txtOwner} != ${expectedTxtOwner}`);
+  }
+  if (
+    typeof challenge.nonceHex !== "string" ||
+    typeof challenge.txtValue !== "string" ||
+    !STRICT_CHALLENGE_NONCE_RE.test(challenge.nonceHex) ||
+    challenge.txtValue !== challenge.nonceHex
+  ) {
+    throw new Error("hns_custody_challenge_nonce_invalid");
+  }
+  let expectedChallenge: CustodyChallengeMarker;
+  let parsedMarker: DnskeyRecord;
+  try {
+    expectedChallenge = deriveCustodyChallengeDnskey({
+      root: challenge.root,
+      issuedAtSeconds: challenge.issuedAtSeconds,
+      nonceHex: challenge.nonceHex,
+    });
+    parsedMarker = parseDnskeyString(challenge.dnskeyString);
+  } catch {
+    throw new Error("hns_custody_challenge_marker_invalid");
+  }
+  const keyBytes = Buffer.from(parsedMarker.publicKeyBase64, "base64");
+  const markerContent = expectedChallenge.dnskeyString;
+  if (
+    challenge.counter !== expectedChallenge.counter ||
+    challenge.keyTag !== expectedChallenge.keyTag ||
+    challenge.dnskey.flags !== 0 ||
+    challenge.dnskey.protocol !== 3 ||
+    challenge.dnskey.algorithm !== 13 ||
+    parsedMarker.flags !== 0 ||
+    parsedMarker.protocol !== 3 ||
+    parsedMarker.algorithm !== 13 ||
+    parsedMarker.publicKeyBase64 !== expectedChallenge.dnskey.publicKeyBase64 ||
+    challenge.dnskey.publicKeyBase64 !== expectedChallenge.dnskey.publicKeyBase64 ||
+    keyBytes.length !== 64 ||
+    challenge.dnskeyString.trim() !== markerContent ||
+    txtOwner !== expectedChallenge.txtOwner ||
+    challenge.txtValue !== expectedChallenge.txtValue
+  ) {
+    throw new Error("hns_custody_challenge_marker_invalid");
+  }
+
+  await assertPowerDnsDirectDnskeyEnabled(pdns);
+
+  const existing = await pdns.getZone(zone);
+  if (existing.status === 404 || !existing.data) {
+    throw new Error(`existing_zone_required: refusing to auto-create missing signed zone ${zone}`);
+  }
+  const before = validateChallengeZoneSnapshot(existing.data, zone, txtOwner, "pre");
+  const beforeCryptokeys = await pdns.getCryptokeys(zone);
+  const beforeKeys = extractVerifiedActiveDs(zone, beforeCryptokeys);
+
+  if (options.expectedAnchoredDs !== undefined) {
+    if (options.expectedAnchoredDs.length === 0) {
+      throw new Error(`hns_custody_challenge_anchored_ds_required: empty anchored DS for ${zone}`);
+    }
+    if (options.expectedAnchoredDs.some((ds) => ds.digestType !== 2 && ds.digestType !== 4)) {
+      throw new Error(`hns_custody_challenge_anchored_ds_incomplete: unsupported DS digest type for ${zone}`);
+    }
+    const hasSha256 = options.expectedAnchoredDs.some((ds) => ds.digestType === 2);
+    const hasSha384 = options.expectedAnchoredDs.some((ds) => ds.digestType === 4);
+    if (!hasSha256 || !hasSha384) {
+      throw new Error(`hns_custody_challenge_anchored_ds_incomplete: both SHA-256 and SHA-384 DS required for ${zone}`);
+    }
+    const eligiblePairs = extractEligibleAlg13KskDsPairs(zone, beforeCryptokeys);
+    const allAnchoredMatch = options.expectedAnchoredDs.every((anchored) =>
+      eligiblePairs.some((pair) => sameDs(anchored, pair.ds2) || sameDs(anchored, pair.ds4)),
+    );
+    const hasCompleteSameKskPair = eligiblePairs.some(
+      (pair) =>
+        options.expectedAnchoredDs!.some((a) => sameDs(a, pair.ds2)) &&
+        options.expectedAnchoredDs!.some((a) => sameDs(a, pair.ds4)),
+    );
+    if (!allAnchoredMatch || !hasCompleteSameKskPair) {
+      throw new Error(`hns_custody_challenge_anchored_ds_mismatch: PowerDNS active eligible alg13 KSK pair does not match anchored parent DS for ${zone}`);
+    }
+  }
+  if (options.expectedNsTargets !== undefined) {
+    const expectedNs = options.expectedNsTargets.map(normalizeFqdn).sort();
+    const apexNs = before.preserved.get(`${zone}|NS`);
+    const actualNs = (apexNs?.records ?? [])
+      .filter((r) => r.startsWith("0:"))
+      .map((r) => normalizeFqdn(r.slice(2)))
+      .sort();
+    if (
+      expectedNs.length === 0 ||
+      actualNs.length !== expectedNs.length ||
+      actualNs.some((ns, idx) => ns !== expectedNs[idx])
+    ) {
+      throw new Error(`hns_custody_challenge_ns_mismatch: PowerDNS apex NS does not match expected NS targets for ${zone}`);
+    }
+  }
+
+  const desiredTxtRecord = `"${challenge.txtValue}"`;
+  if (before.apexDnskey?.records.some((r) => r.disabled) || before.custodyTxt?.records.some((r) => r.disabled)) {
+    throw new Error(`hns_custody_challenge_disabled_record_refused: disabled record on target rrset in ${zone}`);
+  }
+  const dnskeyMatches = isExactSingleEnabledRrset(before.apexDnskey, markerContent, ttl);
+  const txtMatches = isExactSingleEnabledRrset(before.custodyTxt, desiredTxtRecord, ttl);
+  const priorCandidates: PriorCustodyChallengeRef[] = [
+    ...(options.priorChallenge ? [options.priorChallenge] : []),
+    ...(options.priorChallenges ?? []),
+  ];
+  const matchedPrior = findVerifiedPriorCustodyMatch(
+    zone,
+    priorCandidates,
+    before.apexDnskey,
+    before.custodyTxt,
+  );
+  const replaceablePriorPair = matchedPrior !== null;
+  if (before.apexDnskey !== null && before.apexDnskey.records.length > 0 && !dnskeyMatches && !replaceablePriorPair) {
+    throw new Error(`hns_custody_challenge_existing_dnskey_conflict: refusing to overwrite unowned apex DNSKEY in ${zone}`);
+  }
+  if (before.custodyTxt !== null && before.custodyTxt.records.length > 0 && !txtMatches && !replaceablePriorPair) {
+    throw new Error(`hns_custody_challenge_existing_txt_conflict: refusing to overwrite existing TXT at ${txtOwner}`);
+  }
+
+  const patchRrsets: Array<{
+    name: string;
+    type: string;
+    ttl: number;
+    changetype: "REPLACE";
+    records: Array<{ content: string; disabled: boolean }>;
+  }> = [];
+  if (!dnskeyMatches) {
+    patchRrsets.push({
+      name: zone,
+      type: "DNSKEY",
+      ttl,
+      changetype: "REPLACE",
+      records: [{ content: markerContent, disabled: false }],
+    });
+  }
+  if (!txtMatches) {
+    patchRrsets.push({
+      name: txtOwner,
+      type: "TXT",
+      ttl,
+      changetype: "REPLACE",
+      records: [{ content: desiredTxtRecord, disabled: false }],
+    });
+  }
+
+  const candidateRef: PriorCustodyChallengeRef = {
+    issuedAtSeconds: challenge.issuedAtSeconds,
+    nonceHex: challenge.nonceHex,
+  };
+  const action: "patched" | "unchanged" = patchRrsets.length > 0 ? "patched" : "unchanged";
+  if (action === "patched") {
+    if (options.beforePatch) {
+      await options.beforePatch(candidateRef, matchedPrior);
+    }
+    await pdns.patchZone(zone, patchRrsets);
+    await pdns.rectifyZone(zone);
+  }
+
+  const afterKeys = extractVerifiedActiveDs(zone, await pdns.getCryptokeys(zone));
+  const beforeDsStrings = beforeKeys.dsRecords.map(formatDsString).sort();
+  const afterDsStrings = afterKeys.dsRecords.map(formatDsString).sort();
+  if (
+    beforeDsStrings.length !== afterDsStrings.length ||
+    beforeDsStrings.some((val, idx) => val !== afterDsStrings[idx])
+  ) {
+    throw new Error(`key_rotation_invariant_violated: active DS pair changed during custody challenge publish for ${zone}`);
+  }
+
+  const updated = await pdns.getZone(zone);
+  if (updated.status === 404 || !updated.data) {
+    throw new Error(`post_challenge_readback_missing: zone ${zone} missing on post-publish readback`);
+  }
+  const after = validateChallengeZoneSnapshot(updated.data, zone, txtOwner, "post");
+  if (action === "patched" && after.serial <= before.serial) {
+    throw new Error(`post_challenge_serial_did_not_advance: ${before.serial} -> ${after.serial}`);
+  }
+  if (action === "unchanged" && after.serial !== before.serial) {
+    throw new Error(`post_challenge_noop_serial_changed: ${before.serial} -> ${after.serial}`);
+  }
+  if (after.apexDnskey?.records.some((r) => r.disabled) || after.custodyTxt?.records.some((r) => r.disabled)) {
+    throw new Error(`post_challenge_disabled_record_refused: disabled record on target rrset in ${zone}`);
+  }
+  if (!after.apexDnskey || after.apexDnskey.ttl !== ttl) {
+    throw new Error(`post_challenge_dnskey_ttl_mismatch: expected ${ttl}, got ${after.apexDnskey?.ttl ?? "missing"}`);
+  }
+  if (!isExactSingleEnabledRrset(after.apexDnskey, markerContent, ttl)) {
+    throw new Error(`post_challenge_dnskey_readback_mismatch: marker DNSKEY readback mismatch for ${zone}`);
+  }
+  if (!after.custodyTxt || after.custodyTxt.ttl !== ttl) {
+    throw new Error(`post_challenge_txt_ttl_mismatch: expected ${ttl}, got ${after.custodyTxt?.ttl ?? "missing"}`);
+  }
+  if (!isExactSingleEnabledRrset(after.custodyTxt, desiredTxtRecord, ttl)) {
+    throw new Error(`post_challenge_txt_readback_mismatch: ${txtOwner} TXT readback mismatch`);
+  }
+  const preservedDiff = diffPreservedRrsets(before.preserved, after.preserved);
+  if (preservedDiff.length > 0) {
+    throw new Error(
+      `post_challenge_preserved_rrset_drifted: ${preservedDiff.map((c) => `${c.change}:${c.name}:${c.type}`).join(",")}`,
+    );
+  }
+
+  if (options.afterCommit) {
+    await options.afterCommit(candidateRef);
+  }
+
+  return {
+    zone,
+    action,
+    txtOwner,
+    dnskeyRecord: markerContent,
+    txtRecord: desiredTxtRecord,
+    ttl,
+    beforeSerial: before.serial,
+    serial: after.serial,
+    preservedRrsetCount: after.preserved.size,
+    dsRecords: afterKeys.dsRecords,
+    activeKeyTags: afterKeys.activeKeyTags,
+  };
+}
+
+/** Build a zone-scoped retain-only `publishChallenge` callback backed by the
+ * install's own PowerDNS zone. Requires a valid synced CLOSED anchor and
+ * matching retain target evidence (complete eligible alg13 KSK DS pair + NS
+ * targets) before any PATCH. Only replaces an existing marker+TXT pair when
+ * prior ownership is cryptographically verified via `(zone, issuedAtSeconds, nonceHex)`. */
+export function createPowerDnsCustodyChallengePublisher(options: {
+  pdns: PowerDnsClient;
+  expectedZone: string;
+  ttl?: number;
+  priorChallenge?: PriorCustodyChallengeRef;
+  priorChallenges?: readonly PriorCustodyChallengeRef[];
+  withLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  loadPriorChallenges?: () => Promise<readonly PriorCustodyChallengeRef[]>;
+  beforePatch?: (
+    candidate: PriorCustodyChallengeRef,
+    matchedPrior: PriorCustodyChallengeRef | null,
+  ) => Promise<void> | void;
+  afterCommit?: (candidate: PriorCustodyChallengeRef) => Promise<void> | void;
+}): (
+  challenge: CustodyChallengeMarker,
+  anchor: { synced: boolean; nameState: string; resourceSha256: string },
+  target?: {
+    mode: "retain" | "replace";
+    root: string;
+    expectedNsTargets: readonly string[];
+    anchoredDs: readonly DsRecord[];
+  },
+) => Promise<void> {
+  const zone = normalizeFqdn(options.expectedZone);
+  if (
+    options.ttl !== undefined &&
+    (!Number.isSafeInteger(options.ttl) || options.ttl < 1 || options.ttl > 86_400)
+  ) {
+    throw new Error(`hns_custody_challenge_ttl_invalid: ${options.ttl}`);
+  }
+  let ownedPriorChallenge: PriorCustodyChallengeRef | undefined = options.priorChallenge
+    ? { issuedAtSeconds: options.priorChallenge.issuedAtSeconds, nonceHex: options.priorChallenge.nonceHex }
+    : undefined;
+  return async (challenge, anchor, target): Promise<void> => {
+    if (
+      !anchor ||
+      anchor.synced !== true ||
+      anchor.nameState !== "CLOSED" ||
+      typeof anchor.resourceSha256 !== "string" ||
+      !HEX_64_RE.test(anchor.resourceSha256)
+    ) {
+      throw new Error("hns_custody_challenge_anchor_invalid");
+    }
+    if (
+      !target ||
+      target.mode !== "retain" ||
+      normalizeFqdn(target.root) !== zone ||
+      !Array.isArray(target.anchoredDs) ||
+      target.anchoredDs.length === 0 ||
+      !Array.isArray(target.expectedNsTargets) ||
+      target.expectedNsTargets.length === 0
+    ) {
+      throw new Error("hns_custody_challenge_target_invalid");
+    }
+    const runLocked = async (): Promise<void> => {
+      const loadedPriors = options.loadPriorChallenges ? await options.loadPriorChallenges() : [];
+      const combinedPriors: PriorCustodyChallengeRef[] = [
+        ...(ownedPriorChallenge !== undefined ? [ownedPriorChallenge] : []),
+        ...(options.priorChallenges ?? []),
+        ...loadedPriors,
+      ];
+      await publishCustodyChallengeToPowerDns(options.pdns, {
+        expectedZone: zone,
+        challenge,
+        expectedAnchoredDs: target.anchoredDs,
+        expectedNsTargets: target.expectedNsTargets,
+        ...(combinedPriors.length > 0 ? { priorChallenges: combinedPriors } : {}),
+        ...(options.beforePatch ? { beforePatch: options.beforePatch } : {}),
+        ...(options.afterCommit ? { afterCommit: options.afterCommit } : {}),
+        ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
+      });
+      ownedPriorChallenge = { issuedAtSeconds: challenge.issuedAtSeconds, nonceHex: challenge.nonceHex };
+    };
+    if (options.withLock) {
+      await options.withLock(runLocked);
+    } else {
+      await runLocked();
+    }
+  };
 }
 
 function verifyOneRrset(options: {
