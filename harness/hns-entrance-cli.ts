@@ -2,11 +2,15 @@
 // read-only verification against PowerDNS, UDP/TCP DNSSEC/TLSA, and Caddy.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { isAbsolute, normalize } from "node:path";
 import {
+  HnsEntranceJoinError,
   reconcileAndVerifyHnsEntrance,
   verifyJoinedHnsEntrance,
+  type HnsEntranceCustodyEvidenceInput,
   type HnsEntranceDnsAuthority,
   type HnsEntranceE2eReceipt,
+  type HnsEntranceReconcileSummary,
 } from "../deploy/linux/hns-entrance-join.ts";
 import {
   hnsRedirectEntranceFrom,
@@ -14,10 +18,6 @@ import {
   type VerifyHnsRedirectEntranceOptions,
 } from "../deploy/linux/hns-redirect-entrance.ts";
 import { exact, integer, object, text } from "../packages/community/common.ts";
-import {
-  parseDsString,
-  type DsRecord,
-} from "../packages/community-names/hns-ds-lifecycle.ts";
 import { PowerDnsClient } from "../packages/community-names/pirate-zone-publisher.ts";
 
 export const HNS_ENTRANCE_PLAN_SCHEMA = "pirate.hns-entrance-plan/1" as const;
@@ -43,12 +43,17 @@ export interface HnsEntrancePlan {
   entrance: HnsRedirectEntrance;
   pdns?: HnsEntrancePdnsPlan;
   dnsAuthority: HnsEntranceDnsAuthority;
-  parentDs: DsRecord[];
-  expectedIpv4?: string[];
-  expectedIpv6?: string[];
+  /** Path to raw Handshake custody proof input JSON verified in-process via G3. */
+  custodyEvidenceFile: string;
+  /** Explicit IPv4 expectations (pass `[]` for IPv6-only). */
+  expectedIpv4: string[];
+  /** Explicit IPv6 expectations (pass `[]` for IPv4-only). */
+  expectedIpv6: string[];
   ttl?: number;
   rotationCertFiles?: string[];
   minRrsigMarginSeconds?: number;
+  minCertRemainingValidityMs?: number;
+  maxConcurrentRetries?: number;
   verifyOptions?: HnsEntranceCliVerifyOptionsPlan;
 }
 
@@ -57,10 +62,10 @@ export interface HnsEntranceCliResult {
   stdout: string;
   stderr: string;
   receipt?: Readonly<HnsEntranceE2eReceipt>;
+  reconcile?: HnsEntranceReconcileSummary | null;
 }
 
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-const HEX_DIGEST_PATTERN = /^[0-9a-f]{40,128}$/;
 const LOOPBACK_PDNS_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 function parseStringList(value: unknown, code: string): string[] {
@@ -72,20 +77,16 @@ function parseStringList(value: unknown, code: string): string[] {
   });
 }
 
-function parseDsEntry(value: unknown): DsRecord {
-  if (typeof value === "string") {
-    return parseDsString(value);
-  }
-  const row = object(value);
-  exact(row, ["keyTag", "algorithm", "digestType", "digest"]);
-  const digest = text(row.digest, 128).trim().toLowerCase();
-  assert(HEX_DIGEST_PATTERN.test(digest), "hns_entrance_plan_invalid_ds");
-  return {
-    keyTag: integer(row.keyTag, 0, 65535),
-    algorithm: integer(row.algorithm, 1, 255),
-    digestType: integer(row.digestType, 1, 255),
-    digest,
-  };
+function parseCanonicalFilePath(value: unknown, code: string): string {
+  const filePath = text(value, 1024).trim();
+  assert(
+    isAbsolute(filePath) &&
+      normalize(filePath) === filePath &&
+      filePath !== "/" &&
+      !/[\x00-\x1f\x7f]/.test(filePath),
+    code,
+  );
+  return filePath;
 }
 
 function parsePdnsPlan(value: unknown): HnsEntrancePdnsPlan {
@@ -130,121 +131,82 @@ function parsePdnsPlan(value: unknown): HnsEntrancePdnsPlan {
   };
 }
 
-function parseVerifyOptionsPlan(
-  value: unknown,
-): HnsEntranceCliVerifyOptionsPlan {
+function parseVerifyOptionsPlan(value: unknown): HnsEntranceCliVerifyOptionsPlan {
   const row = object(value);
-  const optionalKeys = [
-    "connectHost",
-    "connectPort",
-    "destinationCaFile",
-    "destinationConnectHost",
-    "timeoutMs",
-  ];
-  const presentKeys = optionalKeys.filter((k) => Object.hasOwn(row, k));
-  exact(row, presentKeys);
+  const optionalKeys = ["connectHost", "connectPort", "destinationCaFile", "destinationConnectHost", "timeoutMs"];
+  exact(row, optionalKeys.filter((k) => Object.hasOwn(row, k)));
   const out: HnsEntranceCliVerifyOptionsPlan = {};
   if (Object.hasOwn(row, "connectHost")) {
     out.connectHost = text(row.connectHost, 256).trim();
     assert(out.connectHost.length > 0, "hns_entrance_plan_verify_opt_invalid");
   }
-  if (Object.hasOwn(row, "connectPort")) {
-    out.connectPort = integer(row.connectPort, 1, 65535);
-  }
+  if (Object.hasOwn(row, "connectPort")) out.connectPort = integer(row.connectPort, 1, 65535);
   if (Object.hasOwn(row, "destinationCaFile")) {
     out.destinationCaFile = text(row.destinationCaFile, 1024).trim();
-    assert(
-      out.destinationCaFile.length > 0,
-      "hns_entrance_plan_verify_opt_invalid",
-    );
+    assert(out.destinationCaFile.length > 0, "hns_entrance_plan_verify_opt_invalid");
   }
   if (Object.hasOwn(row, "destinationConnectHost")) {
     out.destinationConnectHost = text(row.destinationConnectHost, 256).trim();
-    assert(
-      out.destinationConnectHost.length > 0,
-      "hns_entrance_plan_verify_opt_invalid",
-    );
+    assert(out.destinationConnectHost.length > 0, "hns_entrance_plan_verify_opt_invalid");
   }
-  if (Object.hasOwn(row, "timeoutMs")) {
-    out.timeoutMs = integer(row.timeoutMs, 100, 60000);
-  }
+  if (Object.hasOwn(row, "timeoutMs")) out.timeoutMs = integer(row.timeoutMs, 100, 60000);
   return out;
 }
 
 export function parseHnsEntrancePlan(value: unknown): HnsEntrancePlan {
   const row = object(value);
   const optionalKeys = [
-    "pdns",
-    "expectedIpv4",
-    "expectedIpv6",
-    "ttl",
-    "rotationCertFiles",
-    "minRrsigMarginSeconds",
-    "verifyOptions",
+    "pdns", "ttl", "rotationCertFiles", "minRrsigMarginSeconds",
+    "minCertRemainingValidityMs", "maxConcurrentRetries", "verifyOptions",
   ];
   const expectedKeys = [
-    "schema",
-    "entrance",
-    "dnsAuthority",
-    "parentDs",
+    "schema", "entrance", "dnsAuthority", "custodyEvidenceFile", "expectedIpv4", "expectedIpv6",
     ...optionalKeys.filter((k) => Object.hasOwn(row, k)),
   ];
   exact(row, expectedKeys);
-  assert(
-    row.schema === HNS_ENTRANCE_PLAN_SCHEMA,
-    "unknown_hns_entrance_plan_schema",
-  );
+  assert(row.schema === HNS_ENTRANCE_PLAN_SCHEMA, "unknown_hns_entrance_plan_schema");
 
   const entrance = hnsRedirectEntranceFrom(row.entrance);
   const dnsRow = object(row.dnsAuthority);
   exact(dnsRow, ["host", "port"]);
   const dnsHost = text(dnsRow.host, 256).trim();
   assert(dnsHost.length > 0, "hns_entrance_plan_dns_host_invalid");
-  const dnsAuthority: HnsEntranceDnsAuthority = {
-    host: dnsHost,
-    port: integer(dnsRow.port, 1, 65535),
-  };
+  const dnsAuthority: HnsEntranceDnsAuthority = { host: dnsHost, port: integer(dnsRow.port, 1, 65535) };
 
-  assert(
-    Array.isArray(row.parentDs) && row.parentDs.length > 0,
-    "hns_entrance_plan_parent_ds_required",
-  );
-  const parentDs = row.parentDs.map(parseDsEntry);
+  const custodyEvidenceFile = parseCanonicalFilePath(row.custodyEvidenceFile, "hns_entrance_plan_custody_file_invalid");
+  const expectedIpv4 = parseStringList(row.expectedIpv4, "hns_entrance_plan_ipv4_invalid");
+  const expectedIpv6 = parseStringList(row.expectedIpv6, "hns_entrance_plan_ipv6_invalid");
+  assert(expectedIpv4.length > 0 || expectedIpv6.length > 0, "hns_entrance_plan_address_required");
 
   const pdns = Object.hasOwn(row, "pdns") ? parsePdnsPlan(row.pdns) : undefined;
-  const expectedIpv4 = Object.hasOwn(row, "expectedIpv4")
-    ? parseStringList(row.expectedIpv4, "hns_entrance_plan_ipv4_invalid")
-    : undefined;
-  const expectedIpv6 = Object.hasOwn(row, "expectedIpv6")
-    ? parseStringList(row.expectedIpv6, "hns_entrance_plan_ipv6_invalid")
-    : undefined;
-  const ttl = Object.hasOwn(row, "ttl")
-    ? integer(row.ttl, 1, 86400)
-    : undefined;
+  const ttl = Object.hasOwn(row, "ttl") ? integer(row.ttl, 1, 86400) : undefined;
   const rotationCertFiles = Object.hasOwn(row, "rotationCertFiles")
-    ? parseStringList(
-        row.rotationCertFiles,
-        "hns_entrance_plan_rotation_certs_invalid",
-      )
+    ? parseStringList(row.rotationCertFiles, "hns_entrance_plan_rotation_certs_invalid")
     : undefined;
   const minRrsigMarginSeconds = Object.hasOwn(row, "minRrsigMarginSeconds")
     ? integer(row.minRrsigMarginSeconds, 0, 86400 * 30)
     : undefined;
-  const verifyOptions = Object.hasOwn(row, "verifyOptions")
-    ? parseVerifyOptionsPlan(row.verifyOptions)
+  const minCertRemainingValidityMs = Object.hasOwn(row, "minCertRemainingValidityMs")
+    ? integer(row.minCertRemainingValidityMs, 0, 86400 * 365 * 1000)
     : undefined;
+  const maxConcurrentRetries = Object.hasOwn(row, "maxConcurrentRetries")
+    ? integer(row.maxConcurrentRetries, 0, 5)
+    : undefined;
+  const verifyOptions = Object.hasOwn(row, "verifyOptions") ? parseVerifyOptionsPlan(row.verifyOptions) : undefined;
 
   return {
     schema: HNS_ENTRANCE_PLAN_SCHEMA,
     entrance,
     ...(pdns !== undefined ? { pdns } : {}),
     dnsAuthority,
-    parentDs,
-    ...(expectedIpv4 !== undefined ? { expectedIpv4 } : {}),
-    ...(expectedIpv6 !== undefined ? { expectedIpv6 } : {}),
+    custodyEvidenceFile,
+    expectedIpv4,
+    expectedIpv6,
     ...(ttl !== undefined ? { ttl } : {}),
     ...(rotationCertFiles !== undefined ? { rotationCertFiles } : {}),
     ...(minRrsigMarginSeconds !== undefined ? { minRrsigMarginSeconds } : {}),
+    ...(minCertRemainingValidityMs !== undefined ? { minCertRemainingValidityMs } : {}),
+    ...(maxConcurrentRetries !== undefined ? { maxConcurrentRetries } : {}),
     ...(verifyOptions !== undefined ? { verifyOptions } : {}),
   };
 }
@@ -335,6 +297,9 @@ export async function runHnsEntranceCli(
   try {
     const rawPlan = await readFile(parsedArgs.planFile, "utf8");
     const plan = parseHnsEntrancePlan(JSON.parse(rawPlan) as unknown);
+    const custodyEvidence = JSON.parse(
+      await readFile(plan.custodyEvidenceFile, "utf8"),
+    ) as HnsEntranceCustodyEvidenceInput;
     const verifyOptions = await resolveVerifyOptions(plan.verifyOptions);
 
     let receipt: Readonly<HnsEntranceE2eReceipt>;
@@ -343,11 +308,12 @@ export async function runHnsEntranceCli(
         entrance: plan.entrance,
         rotationCertFiles: plan.rotationCertFiles,
         dnsAuthority: plan.dnsAuthority,
-        parentDs: plan.parentDs,
+        custodyEvidence,
         expectedIpv4: plan.expectedIpv4,
         expectedIpv6: plan.expectedIpv6,
         verifyOptions,
         minRrsigMarginSeconds: plan.minRrsigMarginSeconds,
+        minCertRemainingValidityMs: plan.minCertRemainingValidityMs,
       });
     } else {
       assert(plan.pdns !== undefined, "hns_entrance_plan_pdns_required");
@@ -365,22 +331,36 @@ export async function runHnsEntranceCli(
         ipv6Addresses: plan.expectedIpv6,
         ttl: plan.ttl,
         dnsAuthority: plan.dnsAuthority,
-        parentDs: plan.parentDs,
+        custodyEvidence,
         expectedIpv4: plan.expectedIpv4,
         expectedIpv6: plan.expectedIpv6,
         verifyOptions,
         minRrsigMarginSeconds: plan.minRrsigMarginSeconds,
+        minCertRemainingValidityMs: plan.minCertRemainingValidityMs,
+        maxConcurrentRetries: plan.maxConcurrentRetries,
       });
     }
 
+    const warningLines = receipt.reconcile?.warnings ?? [];
+    const stderr =
+      warningLines.length > 0
+        ? `${warningLines.map((w) => `warning:${w}`).join("\n")}\n`
+        : "";
     return {
       exitCode: 0,
       stdout: `${JSON.stringify(receipt, null, 2)}\n`,
-      stderr: "",
+      stderr,
       receipt,
     };
   } catch (error) {
-    return { exitCode: 1, stdout: "", stderr: `${conciseErrorCode(error)}\n` };
+    const reconcile =
+      error instanceof HnsEntranceJoinError ? error.reconcile : undefined;
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `${conciseErrorCode(error)}\n`,
+      ...(reconcile !== undefined ? { reconcile } : {}),
+    };
   }
 }
 

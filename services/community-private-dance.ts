@@ -37,6 +37,10 @@ import {
 import { DanceReviewService } from "./dance-review.ts";
 import type { DanceSelectedCatalogue } from "./dance-production.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
+import {
+  classifyDanceGuardRefusal,
+  type PrivateMediaRetentionLookup,
+} from "./dance-guard-refusal.ts";
 import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
@@ -227,14 +231,28 @@ export class CommunityPrivateDance {
       headers,
     );
     if (dance) { await this.current?.(); return dance; }
+    let guardAccountId: string | null = null;
+    let guardCaptureId: string | null = null;
+    let guardPrivateMedia: PrivateMediaRetentionLookup | null = null;
     const response = await communityMediaApi(request, this.media, {
       origin: context.origin,
+      mapError: (error) =>
+        classifyDanceGuardRefusal({
+          db: this.db,
+          store: new DanceStore(this.db),
+          communityId: this.communityId,
+          accountId: guardAccountId,
+          captureId: guardCaptureId,
+          privateMedia: guardPrivateMedia,
+          error,
+        }),
       actor: async (r, write) => {
         try {
           const session = write
             ? await authenticatedWrite(r, this.db, context)
             : await accountSession(r, this.db, context);
           const actor = { accountId: session.account_id };
+          guardAccountId = actor.accountId;
           if (this.source3) {
             const expectedAccount = r.headers.get("x-dance-account");
             if (expectedAccount !== null)
@@ -250,6 +268,7 @@ export class CommunityPrivateDance {
                 insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
                 const id = r.headers.get("x-dance-capture-id"), hash = r.headers.get("x-dance-capture-hash");
                 insist(id && hash, "dance_source3_capture_witness_missing", 403);
+                guardCaptureId = id;
                 await this.source3.bindIntent(actor, id, hash, intent);
               }
             } else {
@@ -258,6 +277,13 @@ export class CommunityPrivateDance {
                 const isBrowserPlayback =
                   (r.method === "GET" || r.method === "HEAD") &&
                   recordMatch[2] === "playback";
+                if (isBrowserPlayback) {
+                  guardPrivateMedia = {
+                    communityId: this.communityId,
+                    accountId: actor.accountId,
+                    mediaId: recordMatch[1]!,
+                  };
+                }
                 const existing = await this.media.ports.repository.get(recordMatch[1]!).catch(() => null);
                 if (existing?.purpose === "private-review" && !isBrowserPlayback)
                   insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
@@ -315,6 +341,47 @@ export class CommunityPrivateDance {
         )
         .bind(this.communityId, after)
         .run();
+    }
+    if (this.privateV2 && this.verdictPublisher) {
+      const decisionCursorKey = `dance-decisions:${this.communityId}`;
+      const previousDecision = await this.db
+        .prepare(
+          "SELECT after_id,revision FROM community_media_recovery WHERE community_id=?",
+        )
+        .bind(decisionCursorKey)
+        .first<{ after_id: string; revision: number }>();
+      const decisionResult =
+        await DancePrivateReviewService.reconcilePendingDecisions({
+          db: this.db,
+          communityId: this.communityId,
+          catalogue: this.privateV2,
+          media: this.media,
+          verdictPublisher: this.verdictPublisher,
+          now: this.now,
+          current: this.current,
+          afterReviewId: previousDecision?.after_id,
+        });
+      await this.current?.();
+      if (previousDecision) {
+        await this.db
+          .prepare(
+            "UPDATE community_media_recovery SET after_id=?,revision=revision+1 WHERE community_id=? AND revision=?",
+          )
+          .bind(
+            decisionResult.nextAfterReviewId,
+            decisionCursorKey,
+            previousDecision.revision,
+          )
+          .run();
+      } else {
+        await this.db
+          .prepare(
+            "INSERT INTO community_media_recovery VALUES(?,?,0) ON CONFLICT DO NOTHING",
+          )
+          .bind(decisionCursorKey, decisionResult.nextAfterReviewId)
+          .run();
+      }
+      await this.current?.();
     }
   }
 

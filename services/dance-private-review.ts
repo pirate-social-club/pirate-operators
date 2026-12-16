@@ -81,6 +81,7 @@ import {
 } from "./dance-private-session.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
+import { classifyDanceGuardRefusal } from "./dance-guard-refusal.ts";
 
 export type DancePrivateReview = DanceReview<PrivateCaptureV2>;
 
@@ -350,1191 +351,38 @@ async function loadPrivateReview(
   };
 }
 
-export class DancePrivateReviewService {
-  private readonly store: DanceStore;
+class DanceDecisionReconciler {
   private readonly db: D1Database;
-  private readonly session: DancePrivateRequestSession;
+  private readonly store: DanceStore;
   private readonly catalogue: ReturnType<typeof createDancePrivateCatalogue>;
   private readonly media: CommunityMedia;
-  private readonly source3: DanceSource3Bindings;
   private readonly communityId: Hex;
   private readonly now?: () => number;
   private readonly verdictPublisher?: DancePrivateVerdictPublisher;
 
   constructor(input: {
     db: D1Database;
-    session: DancePrivateRequestSession;
+    store: DanceStore;
     catalogue: ReturnType<typeof createDancePrivateCatalogue>;
     media: CommunityMedia;
-    source3: DanceSource3Bindings;
-    communityId: string;
+    communityId: Hex;
     now?: () => number;
     verdictPublisher?: DancePrivateVerdictPublisher;
   }) {
-    insist(
-      input.session instanceof DancePrivateRequestSession,
-      "dance_private_session_required",
-      409,
-    );
     this.db = input.db;
-    this.store = new DanceStore(input.db);
-    this.session = input.session;
+    this.store = input.store;
     this.catalogue = input.catalogue;
     this.media = input.media;
-    this.source3 = input.source3;
-    this.communityId = bytes32(input.communityId);
-    this.now = input.now ?? input.catalogue.now;
+    this.communityId = input.communityId;
+    this.now = input.now;
     this.verdictPublisher = input.verdictPublisher;
   }
 
-  private async observed<T>(operation: Promise<T>): Promise<T> {
-    let result: T;
-    try {
-      result = await operation;
-    } catch (error) {
-      await this.session.check();
-      throw error;
-    }
-    await this.session.check();
-    return result;
-  }
-
-  private operatorDisclosure(): DanceOperatorDisclosure | undefined {
-    return undefined;
-  }
-
-  private async clockNow(): Promise<number> {
+  async clockNow(): Promise<number> {
     return this.now ? this.now() : this.store.now();
   }
 
-  async submit(raw: unknown): Promise<DanceReceipt> {
-    const body = object(raw);
-    exact(body, [
-      "commandId",
-      "captureId",
-      "mediaId",
-      "recordingSha256",
-      "showPubliclyIfPassed",
-      ...(body.publicationConsent === VIDEO_CONSENT ? ["publicationConsent"] : []),
-    ]);
-    const commandId = danceId(body.commandId);
-    const captureId = bytes32(body.captureId);
-    insist(
-      typeof body.mediaId === "string" && UUID_RE.test(body.mediaId),
-      "dance_media_invalid",
-      400,
-    );
-    const mediaId = body.mediaId;
-    const recordingSha256 = bytes32(body.recordingSha256);
-    insist(
-      typeof body.showPubliclyIfPassed === "boolean",
-      "dance_public_choice_required",
-      400,
-    );
-    const showPubliclyIfPassed = body.showPubliclyIfPassed;
-    const consent = body.publicationConsent === VIDEO_CONSENT
-      ? {publicationConsent: VIDEO_CONSENT} as const : {};
-    if (this.media.ports.video && showPubliclyIfPassed)
-      insist(body.publicationConsent === VIDEO_CONSENT,"dance_public_choice_required",400);
-
-    await this.session.check();
-    const actor = this.session.actor;
-    const requestHash = DanceStore.request("private-submit-v2", {
-      captureId,
-      mediaId,
-      recordingSha256,
-      ...consent,
-      showPubliclyIfPassed,
-    });
-    const prior = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    if (prior) {
-      await this.observed(this.store.assert([...this.session.fences]));
-      return prior;
-    }
-    if (showPubliclyIfPassed)
-      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
-
-    const stored = await this.observed(this.store.storedCapture(captureId));
-    insist(
-      stored.version === "pirate.dance/2",
-      "dance_private_capture_version_unavailable",
-      409,
-    );
-    const capture = parseDanceCaptureV2(stored, true);
-    insist(
-      capture.communityId === this.communityId &&
-        capture.learner.accountId === actor.accountId &&
-        capture.learner.wallet === actor.wallet,
-      "dance_not_found",
-      404,
-    );
-    insist(
-      capture.publication.kind === "private" && capture.canonical === null,
-      "dance_publication_capture_unavailable",
-      503,
-    );
-    const privateCapture = capture as PrivateCaptureV2;
-
-    const existingReview = await this.observed(
-      this.db
-        .prepare("SELECT review_id FROM dance_reviews WHERE review_id=?")
-        .bind(captureId)
-        .first<{ review_id: string }>(),
-    );
-    insist(!existingReview, "dance_submission_already_exists", 409);
-
-    const mediaRow = await this.observed(
-      this.db
-        .prepare(
-          "SELECT body,revision FROM community_media WHERE id=? AND community_id=? AND account_id=?",
-        )
-        .bind(mediaId, this.communityId, actor.accountId)
-        .first<{ body: string; revision: number }>(),
-    );
-    insist(mediaRow, "dance_media_not_found", 404);
-    const record = JSON.parse(mediaRow.body) as MediaRecord;
-    insist(!record.submissionId, "dance_submission_already_exists", 409);
-    insist(
-      record.purpose === "private-review" &&
-        record.state === "ready" &&
-        !record.erasePending,
-      "dance_media_not_ready",
-      409,
-    );
-    insist(
-      record.recordingSha256 === recordingSha256.slice(2),
-      "dance_source3_media_changed",
-      409,
-    );
-
-    const bindingRow = await this.observed(
-      this.db
-        .prepare(
-          `SELECT capture_id,capture_hash,intent_json FROM dance_source3_requests
-           WHERE community_id=? AND account_id=? AND request_id=?`,
-        )
-        .bind(this.communityId, actor.accountId, record.requestId)
-        .first<{ capture_id: string; capture_hash: string; intent_json: string }>(),
-    );
-    insist(
-      bindingRow &&
-        bindingRow.capture_id === captureId &&
-        bindingRow.capture_hash === privateCapture.captureHash,
-      "dance_source3_original_missing",
-      403,
-    );
-
-    await this.observed(
-      this.source3.assertUploaderMedia(
-        mediaId,
-        { accountId: actor.accountId },
-        recordingSha256,
-      ),
-    );
-    const readyCheck = await this.observed(
-      this.media.readyForSubmission(
-        mediaId,
-        {
-          communityId: this.communityId,
-          accountId: actor.accountId,
-          songKey: privateCapture.songKey,
-          songRevision: privateCapture.songRevision,
-          audioSha256: privateCapture.audioSha256.slice(2),
-          recordingSha256: recordingSha256.slice(2),
-          startSample: privateCapture.startSample,
-          durationSamples: privateCapture.durationSamples,
-          mediaPolicyVersion: privateCapture.mediaPolicyVersion,
-        },
-        { accountId: actor.accountId },
-      ),
-    );
-    insist(
-      readyCheck.witness.revision === mediaRow.revision,
-      "dance_media_changed",
-      409,
-    );
-
-    const sealedAtMs = record.sealedAt;
-    insist(
-      typeof sealedAtMs === "number" && Number.isSafeInteger(sealedAtMs),
-      "dance_media_seal_missing",
-      409,
-    );
-    insist(
-      sealedAtMs >= privateCapture.reservedAtMs &&
-        sealedAtMs < privateCapture.expiresAtMs &&
-        sealedAtMs < record.uploadExpiresAt,
-      "dance_media_seal_invalid",
-      409,
-    );
-    const reviewDeadlineMs = sealedAtMs + REVIEW_WINDOW_MS;
-    const now = await this.observed(this.clockNow());
-    insist(now >= sealedAtMs, "dance_clock_unavailable", 503);
-    // Spec 021 §15.4: before Submit, bounded capture/session expiry still applies,
-    // alongside unsubmitted media retention and the 7-day seal deadline.
-    insist(
-      now < privateCapture.expiresAtMs &&
-        now < reviewDeadlineMs &&
-        now < record.expiresAt,
-      "dance_capture_expired",
-      410,
-    );
-
-    const catalogueFences = checkedFences(
-      await this.observed(this.catalogue.current(actor, privateCapture)),
-    );
-
-    const bindingCommitment = hashJson({
-      version: "pirate.dance-private-submission/2",
-      communityId: this.communityId,
-      captureId,
-      captureHash: privateCapture.captureHash,
-      mediaId,
-      recordingSha256,
-      sealedAtMs,
-      ...consent,
-      showPubliclyIfPassed,
-    });
-    const nextMediaRevision = readyCheck.witness.revision + 1;
-    const danceMedia: DanceMediaBinding = {
-      communityId: this.communityId,
-      accountId: actor.accountId,
-      songKey: privateCapture.songKey,
-      songRevision: privateCapture.songRevision,
-      audioSha256: privateCapture.audioSha256,
-      mediaPolicyVersion: privateCapture.mediaPolicyVersion,
-      recordingSha256,
-      startSample: privateCapture.startSample,
-      durationSamples: privateCapture.durationSamples,
-    };
-    const submissionReceipt: DanceMediaSubmissionReceipt = {
-      submissionId: captureId,
-      communityId: this.communityId,
-      accountId: actor.accountId,
-      mediaId,
-      bindingCommitment,
-      sealedAtMs,
-      trustedSubmittedAtMs: now,
-      reviewDeadlineMs,
-      mediaRevision: nextMediaRevision,
-      ...consent,
-      showPubliclyIfPassed,
-    };
-
-    const nowSql = this.now ? "?" : DANCE_DB_NOW;
-    const nowValues = this.now ? [now] : [];
-    const fences: DanceFence[] = [
-      ...this.session.fences,
-      ...catalogueFences,
-      {
-        sql: `EXISTS(SELECT 1 FROM dance_captures c JOIN dance_consents s ON s.capture_id=c.capture_id
-          WHERE c.capture_id=? AND c.community_id=? AND c.account_id=? AND c.capture_json=? AND s.consent_json=?
-            AND json_extract(c.capture_json,'$.expiresAtMs')>${nowSql})`,
-        values: [
-          privateCapture.captureId,
-          this.communityId,
-          actor.accountId,
-          JSON.stringify({ ...privateCapture, consent: null }),
-          JSON.stringify(privateCapture.consent),
-          ...nowValues,
-        ],
-      },
-      {
-        sql: `EXISTS(SELECT 1 FROM dance_source3_requests
-          WHERE community_id=? AND account_id=? AND request_id=? AND capture_id=? AND capture_hash=? AND intent_json=?)`,
-        values: [
-          this.communityId,
-          actor.accountId,
-          record.requestId,
-          captureId,
-          privateCapture.captureHash,
-          bindingRow.intent_json,
-        ],
-      },
-      {
-        sql: `EXISTS(SELECT 1 FROM community_media
-          WHERE id=? AND community_id=? AND account_id=? AND request_id=? AND revision=?
-            AND state='ready' AND purpose='private-review' AND body=?
-            AND COALESCE(json_extract(body,'$.erasePending'),0)=0
-            AND json_extract(body,'$.submissionId') IS NULL
-            AND json_extract(body,'$.sealedAt')=?
-            AND expires_at>${nowSql}
-            AND json_extract(body,'$.sealedAt')+${REVIEW_WINDOW_MS}>${nowSql})`,
-        values: [
-          mediaId,
-          this.communityId,
-          actor.accountId,
-          record.requestId,
-          readyCheck.witness.revision,
-          mediaRow.body,
-          sealedAtMs,
-          ...nowValues,
-          ...nowValues,
-        ],
-      },
-    ];
-
-    const statements = [
-      this.store.stmt(
-        `UPDATE community_media SET
-          revision=revision+1,
-          expires_at=?,
-          body=json_set(body,
-            '$.revision',revision+1,
-            '$.expiresAt',?,
-            '$.submissionId',?,
-            '$.submissionBindingCommitment',?,
-            '$.trustedSubmittedAtMs',?,
-            '$.reviewDeadlineMs',?,
-            '$.showPubliclyIfPassed',json(?))
-         WHERE id=? AND community_id=? AND account_id=? AND revision=?
-           AND state='ready' AND purpose='private-review'
-           AND json_extract(body,'$.submissionId') IS NULL
-           AND json_extract(body,'$.sealedAt')=?
-           AND json_extract(body,'$.recordingSha256')=?`,
-        reviewDeadlineMs,
-        reviewDeadlineMs,
-        captureId,
-        bindingCommitment,
-        now,
-        reviewDeadlineMs,
-        showPubliclyIfPassed ? "true" : "false",
-        mediaId,
-        this.communityId,
-        actor.accountId,
-        readyCheck.witness.revision,
-        sealedAtMs,
-        recordingSha256.slice(2),
-      ),
-      this.store.changed(),
-      this.store.stmt(
-        `INSERT INTO dance_reviews(review_id,community_id,account_id,media_id,recording_digest,media_json,receipt_json,state)
-         VALUES(?,?,?,?,?,?,?,'awaiting_review')`,
-        captureId,
-        this.communityId,
-        actor.accountId,
-        mediaId,
-        recordingSha256,
-        canonical(danceMedia),
-        canonical(submissionReceipt),
-      ),
-      this.store.changed(),
-      this.store.stmt(
-        `INSERT INTO dance_private_visibility(review_id,community_id,account_id,show_publicly_if_passed,choice_revision,updated_at_ms)
-         VALUES(?,?,?,?,1,?)`,
-        captureId,
-        this.communityId,
-        actor.accountId,
-        showPubliclyIfPassed ? 1 : 0,
-        now,
-      ),
-      this.store.changed(),
-      this.store.saveReceipt(
-        this.communityId,
-        actor.accountId,
-        commandId,
-        requestHash,
-        captureId,
-      ),
-      this.store.changed(),
-    ];
-
-    try {
-      await this.observed(this.store.atomic(fences, statements));
-    } catch (error) {
-      await this.session.check();
-      const recovered = await this.observed(
-        this.store.receipt(
-          this.communityId,
-          actor.accountId,
-          commandId,
-          requestHash,
-        ),
-      );
-      if (recovered) return recovered;
-      throw error;
-    }
-    const receipt = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    insist(receipt, "dance_outcome_unknown", 503);
-    return receipt;
-  }
-
-  /** Account-private participant detail only. Operators must use the separate
-   * blind operator projection route GET /api/dance/queue/:id. */
-  async get(reviewId: string): Promise<DancePrivateReview> {
-    bytes32(reviewId);
-    await this.session.check();
-    const actor = this.session.actor;
-    const review = await this.observed(
-      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      actor.accountId === review.capture.learner.accountId &&
-        actor.wallet === review.capture.learner.wallet,
-      "dance_review_forbidden",
-      403,
-    );
-    const authFences = [
-      ...(await this.observed(this.catalogue.context())),
-      await this.observed(this.catalogue.account(actor)),
-    ];
-    const now = await this.observed(this.clockNow());
-    const expired =
-      review.state === "awaiting_review" &&
-      now >= review.receipt.reviewDeadlineMs;
-    await this.observed(
-      this.store.assert([...this.session.fences, ...authFences]),
-    );
-    return expired
-      ? {
-          ...review,
-          state: "expired",
-          publicationChoice: review.publicationChoice
-            ? { ...review.publicationChoice, closed: true }
-            : undefined,
-        }
-      : review;
-  }
-
-  /** Current authorized non-self operator detail. Enforces reviewable state,
-   * expiry, media readiness, and non-self authority, and returns only the
-   * minimal blind projection (no participant identity or video choice). */
-  async operatorReview(reviewId: string): Promise<DanceOperatorReview> {
-    bytes32(reviewId);
-    await this.session.check();
-    const actor = this.session.actor;
-    const op = await this.observed(this.catalogue.operator(actor));
-    insist(op.allowed, "dance_reviewer_forbidden", 403);
-
-    const review = await this.observed(
-      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      review.capture.learner.accountId !== actor.accountId,
-      "dance_self_review_forbidden",
-      403,
-    );
-    const now = await this.observed(this.clockNow());
-    insist(
-      review.state === "awaiting_review" && !review.localDenied,
-      "dance_review_unavailable",
-      410,
-    );
-    insist(
-      now < review.receipt.reviewDeadlineMs,
-      "dance_review_expired",
-      410,
-    );
-    const mediaRow = await this.observed(
-      this.db
-        .prepare(
-          `SELECT body,expires_at,revision,state FROM community_media
-           WHERE id=? AND community_id=? AND account_id=?`,
-        )
-        .bind(
-          review.receipt.mediaId,
-          this.communityId,
-          review.capture.learner.accountId,
-        )
-        .first<{
-          body: string;
-          expires_at: number;
-          revision: number;
-          state: string;
-        }>(),
-    );
-    insist(
-      mediaRow &&
-        mediaRow.state === "ready" &&
-        mediaRow.revision === review.receipt.mediaRevision &&
-        now < mediaRow.expires_at,
-      "dance_media_unavailable",
-      410,
-    );
-    const parsedMedia = JSON.parse(mediaRow.body) as MediaRecord;
-    insist(
-      !parsedMedia.erasePending && parsedMedia.submissionId === review.reviewId,
-      "dance_media_unavailable",
-      410,
-    );
-
-    const nowSql = this.now ? "?" : DANCE_DB_NOW;
-    const nowValues = this.now ? [now] : [];
-    const finalOp = await this.observed(this.catalogue.operator(actor));
-    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
-    await this.observed(
-      this.store.assert([
-        ...this.session.fences,
-        ...checkedFences(finalOp.fences),
-        {
-          sql: `EXISTS(SELECT 1 FROM dance_reviews
-            WHERE review_id=? AND community_id=? AND revision=? AND local_denied=0 AND state='awaiting_review'
-              AND json_extract(receipt_json,'$.mediaId')=?
-              AND json_extract(receipt_json,'$.mediaRevision')=?
-              AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})`,
-          values: [
-            review.reviewId,
-            this.communityId,
-            review.revision,
-            review.receipt.mediaId,
-            review.receipt.mediaRevision,
-            ...nowValues,
-          ],
-        },
-        {
-          sql: `EXISTS(SELECT 1 FROM community_media
-            WHERE id=? AND community_id=? AND account_id=? AND revision=? AND state='ready'
-              AND purpose='private-review' AND COALESCE(json_extract(body,'$.erasePending'),0)=0
-              AND expires_at>${nowSql})`,
-          values: [
-            review.receipt.mediaId,
-            this.communityId,
-            review.capture.learner.accountId,
-            review.receipt.mediaRevision,
-            ...nowValues,
-          ],
-        },
-      ]),
-    );
-    return projectOperatorReview(review, this.operatorDisclosure());
-  }
-
-  async latest(
-    target: DanceProductionTarget,
-  ): Promise<DancePrivateReview | null> {
-    await this.session.check();
-    const actor = this.session.actor;
-    const row = await this.observed(
-      this.db
-        .prepare(
-          `SELECT r.review_id FROM dance_reviews r
-           JOIN dance_captures c ON c.capture_id=r.review_id
-           WHERE r.community_id=? AND r.account_id=?
-             AND json_extract(c.capture_json,'$.version')='pirate.dance/2'
-             AND json_extract(c.capture_json,'$.songKey')=?
-             AND json_extract(c.capture_json,'$.songRevision')=?
-             AND json_extract(c.capture_json,'$.audioSha256')=?
-             AND json_extract(c.capture_json,'$.reference.id') IS ?
-             AND json_extract(c.capture_json,'$.reference.revision') IS ?
-             AND json_extract(c.capture_json,'$.offer.offerId') IS ?
-           ORDER BY json_extract(r.receipt_json,'$.trustedSubmittedAtMs') DESC, r.review_id DESC
-           LIMIT 1`,
-        )
-        .bind(
-          this.communityId,
-          actor.accountId,
-          target.songKey,
-          target.songRevision,
-          target.audioSha256,
-          target.reference?.id ?? null,
-          target.reference?.revision ?? null,
-          target.offerId,
-        )
-        .first<{ review_id: string }>(),
-    );
-    if (!row) {
-      await this.observed(
-        this.store.assert([
-          ...this.session.fences,
-          ...(await this.observed(this.catalogue.context())),
-          await this.observed(this.catalogue.account(actor)),
-        ]),
-      );
-      return null;
-    }
-    const review = await this.get(row.review_id);
-    insist(
-      sameDanceTarget(targetOfCapture(review.capture), target),
-      "dance_target_mismatch",
-      409,
-    );
-    return review;
-  }
-
-  async queue(
-    cursor: string | null = null,
-    limit = 25,
-  ): Promise<DanceOperatorQueue> {
-    if (cursor !== null) danceId(cursor);
-    integer(limit, 1, 50);
-    await this.session.check();
-    const actor = this.session.actor;
-    const initialOp = await this.observed(this.catalogue.operator(actor));
-    insist(initialOp.allowed, "dance_reviewer_forbidden", 403);
-
-    const items: DanceOperatorReview[] = [];
-    const reasons: Record<string, number> = {};
-    let skipped = 0,
-      scanned = 0,
-      after = cursor,
-      more = true;
-
-    while (items.length < limit && scanned < 200 && more) {
-      const page = await this.observed(
-        this.store.scan(this.communityId, after, Math.min(50, 200 - scanned)),
-      );
-      more = page.hasMore;
-      for (let i = 0; i < page.ids.length; i++) {
-        const id = page.ids[i]!;
-        after = id;
-        scanned++;
-        try {
-          const item = await this.operatorReview(id);
-          items.push(item);
-        } catch (error) {
-          if (!(error instanceof CommunityError)) throw error;
-          skipped++;
-          reasons[error.code] = (reasons[error.code] ?? 0) + 1;
-        }
-        if (items.length === limit || scanned === 200) {
-          more = more || i < page.ids.length - 1;
-          break;
-        }
-      }
-      if (page.ids.length === 0) break;
-    }
-
-    const finalOp = await this.observed(this.catalogue.operator(actor));
-    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
-    await this.observed(
-      this.store.assert([
-        ...this.session.fences,
-        ...checkedFences(finalOp.fences),
-      ]),
-    );
-    const reviewDisclosure = this.operatorDisclosure();
-    return {
-      version: "pirate.dance-operator-queue/1",
-      items,
-      cursor: more ? after : null,
-      skipped: { count: skipped, reasons },
-      ...(reviewDisclosure ? { reviewDisclosure } : {}),
-    };
-  }
-
-  async withdraw(
-    commandId: string,
-    reviewId: string,
-    revision: number,
-  ): Promise<DanceReceipt> {
-    danceId(commandId);
-    bytes32(reviewId);
-    integer(revision, 1, Number.MAX_SAFE_INTEGER);
-    await this.session.check();
-    const actor = this.session.actor;
-    const review = await this.observed(
-      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      actor.accountId === review.capture.learner.accountId &&
-        actor.wallet === review.capture.learner.wallet,
-      "dance_withdraw_forbidden",
-      403,
-    );
-    const requestHash = DanceStore.request("private-withdraw-v2", {
-      reviewId,
-      revision,
-    });
-    const prior = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    if (prior) {
-      await this.observed(this.store.assert([...this.session.fences]));
-      return prior;
-    }
-    insist(
-      review.state === "awaiting_review" &&
-        !review.decision &&
-        !review.canonical &&
-        !review.localDenied,
-      "dance_review_closed",
-      409,
-    );
-    insist(
-      review.revision === revision && !review.localDenied,
-      "dance_revision_conflict",
-      409,
-    );
-    const fences: DanceFence[] = [
-      ...this.session.fences,
-      ...(await this.observed(this.catalogue.context())),
-      await this.observed(this.catalogue.account(actor)),
-    ];
-    try {
-      return await this.observed(
-        this.store.stageWithdrawal({
-          review: review as unknown as DanceReview,
-          actor: actor.accountId,
-          commandId,
-          requestHash,
-          fences,
-        }),
-      );
-    } catch (error) {
-      const recovered = await this.observed(
-        this.store.receipt(
-          this.communityId,
-          actor.accountId,
-          commandId,
-          requestHash,
-        ),
-      );
-      if (recovered) return recovered;
-      throw error;
-    }
-  }
-
-  /** Spec 021 §15.3.1: dancer-only pending visibility choice edit. Preserves
-   * immutable Submit receipt bytes, bumps dance_reviews.revision so any racing
-   * verdict with a stale revision must reload, and closes at verdict or expiry. */
-  async updateVisibility(
-    commandId: string,
-    reviewId: string,
-    revision: number,
-    showPubliclyIfPassed: boolean,
-  ): Promise<DanceReceipt> {
-    danceId(commandId);
-    bytes32(reviewId);
-    integer(revision, 1, Number.MAX_SAFE_INTEGER);
-    insist(
-      typeof showPubliclyIfPassed === "boolean",
-      "dance_public_choice_required",
-      400,
-    );
-    await this.session.check();
-    const actor = this.session.actor;
-    const review = await this.observed(
-      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      actor.accountId === review.capture.learner.accountId &&
-        actor.wallet === review.capture.learner.wallet,
-      "dance_review_forbidden",
-      403,
-    );
-    if (this.media.ports.video && showPubliclyIfPassed)
-      insist(review.receipt.publicationConsent === VIDEO_CONSENT,"publication_choice_closed",409);
-    const requestHash = DanceStore.request("private-visibility-v2", {
-      reviewId,
-      revision,
-      showPubliclyIfPassed,
-    });
-    const prior = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    if (prior) {
-      await this.observed(this.store.assert([...this.session.fences]));
-      return prior;
-    }
-    if (showPubliclyIfPassed)
-      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
-    insist(
-      review.state === "awaiting_review" &&
-        !review.localDenied &&
-        !review.decision &&
-        !review.canonical,
-      "publication_choice_closed",
-      409,
-    );
-    const now = await this.observed(this.clockNow());
-    insist(
-      now < review.receipt.reviewDeadlineMs,
-      "dance_review_expired",
-      410,
-    );
-    insist(review.revision === revision, "dance_revision_conflict", 409);
-
-    const nextRevision = revision + 1;
-    const nowSql = this.now ? "?" : DANCE_DB_NOW;
-    const nowValues = this.now ? [now] : [];
-    const fences: DanceFence[] = [
-      ...this.session.fences,
-      ...(await this.observed(this.catalogue.context())),
-      await this.observed(this.catalogue.account(actor)),
-      {
-        sql: `EXISTS(SELECT 1 FROM dance_reviews
-          WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
-            AND state='awaiting_review' AND local_denied=0
-            AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})
-          AND NOT EXISTS(SELECT 1 FROM dance_decision_intents WHERE review_id=?)`,
-        values: [
-          reviewId,
-          this.communityId,
-          actor.accountId,
-          revision,
-          ...nowValues,
-          reviewId,
-        ],
-      },
-    ];
-    const statements = [
-      this.store.stmt(
-        `UPDATE dance_reviews SET revision=revision+1
-         WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
-           AND state='awaiting_review' AND local_denied=0
-           AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql}`,
-        reviewId,
-        this.communityId,
-        actor.accountId,
-        revision,
-        ...nowValues,
-      ),
-      this.store.changed(),
-      this.store.stmt(
-        `INSERT INTO dance_private_visibility(review_id,community_id,account_id,show_publicly_if_passed,choice_revision,updated_at_ms)
-         VALUES(?,?,?,?,?,?)
-         ON CONFLICT(review_id) DO UPDATE SET
-           show_publicly_if_passed=excluded.show_publicly_if_passed,
-           choice_revision=excluded.choice_revision,
-           updated_at_ms=excluded.updated_at_ms`,
-        reviewId,
-        this.communityId,
-        actor.accountId,
-        showPubliclyIfPassed ? 1 : 0,
-        nextRevision,
-        now,
-      ),
-      this.store.changed(),
-      this.store.saveReceipt(
-        this.communityId,
-        actor.accountId,
-        commandId,
-        requestHash,
-        reviewId,
-      ),
-      this.store.changed(),
-    ];
-    try {
-      await this.observed(this.store.atomic(fences, statements));
-    } catch (error) {
-      const recovered = await this.observed(
-        this.store.receipt(
-          this.communityId,
-          actor.accountId,
-          commandId,
-          requestHash,
-        ),
-      );
-      if (recovered) return recovered;
-      throw error;
-    }
-    const receipt = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    insist(receipt, "dance_outcome_unknown", 503);
-    return receipt;
-  }
-
-  /** Authorized non-self operator verdict commit. Atomically binds current
-   * operator authority, admitted versioned operator disclosure, exact review
-   * revision, seal-based 7-day deadline, and latest accepted visibility choice,
-   * publishes the wallet-linked public verdict through the configured
-   * publisher, and reconciles optional separate ordinary video Post release
-   * for eligible public-on passes. */
-  async decide(
-    commandId: string,
-    reviewId: string,
-    revision: number,
-    verdict: DanceVerdict,
-    consentVersion?: string,
-  ): Promise<DanceReceipt> {
-    danceId(commandId);
-    bytes32(reviewId);
-    integer(revision, 1, Number.MAX_SAFE_INTEGER);
-    insist(
-      verdict === "pass" || verdict === "not_passed",
-      "dance_verdict_invalid",
-      400,
-    );
-    insist(this.verdictPublisher, "dance_v2_verdict_unavailable", 503);
-
-    await this.session.check();
-    const actor = this.session.actor;
-    const requestHash = DanceStore.request("private-verdict-v2", {
-      reviewId,
-      revision,
-      verdict,
-      consentVersion: consentVersion ?? null,
-    });
-    const prior = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    if (prior) {
-      await this.reconcileVerdictPublication(reviewId);
-      await this.reconcileVideoRelease(reviewId);
-      await this.observed(this.store.assert([...this.session.fences]));
-      return prior;
-    }
-
-    const op = await this.observed(this.catalogue.operator(actor));
-    insist(op.allowed, "dance_reviewer_forbidden", 403);
-
-    const review = await this.observed(
-      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
-    );
-    insist(
-      review.capture.learner.accountId !== actor.accountId &&
-        review.capture.learner.wallet.toLowerCase() !==
-          actor.wallet.toLowerCase(),
-      "dance_self_review_forbidden",
-      403,
-    );
-    insist(
-      !review.decision && !review.canonical,
-      "dance_decision_already_pending",
-      409,
-    );
-    insist(
-      review.state === "awaiting_review" && !review.localDenied,
-      "dance_review_unavailable",
-      410,
-    );
-    insist(review.revision === revision, "dance_revision_conflict", 409);
-
-    const now = await this.observed(this.clockNow());
-    insist(
-      now < review.receipt.reviewDeadlineMs,
-      "dance_review_expired",
-      410,
-    );
-
-    const mediaRow = await this.observed(
-      this.db
-        .prepare(
-          `SELECT body,expires_at,revision,state FROM community_media
-           WHERE id=? AND community_id=? AND account_id=?`,
-        )
-        .bind(
-          review.receipt.mediaId,
-          this.communityId,
-          review.capture.learner.accountId,
-        )
-        .first<{
-          body: string;
-          expires_at: number;
-          revision: number;
-          state: string;
-        }>(),
-    );
-    insist(
-      mediaRow &&
-        mediaRow.state === "ready" &&
-        mediaRow.revision === review.receipt.mediaRevision &&
-        now < mediaRow.expires_at,
-      "dance_media_unavailable",
-      410,
-    );
-    const parsedMedia = JSON.parse(mediaRow.body) as MediaRecord;
-    insist(
-      !parsedMedia.erasePending && parsedMedia.submissionId === review.reviewId,
-      "dance_media_unavailable",
-      410,
-    );
-
-    const visRow = await this.observed(
-      this.db
-        .prepare(
-          `SELECT show_publicly_if_passed,choice_revision
-           FROM dance_private_visibility
-           WHERE review_id=? AND community_id=?`,
-        )
-        .bind(reviewId, this.communityId)
-        .first<{ show_publicly_if_passed: number; choice_revision: number }>(),
-    );
-    const choiceSnapshot = visRow
-      ? {
-          showPubliclyIfPassed: visRow.show_publicly_if_passed === 1,
-          choiceRevision: visRow.choice_revision,
-        }
-      : {
-          showPubliclyIfPassed: Boolean(review.receipt.showPubliclyIfPassed),
-          choiceRevision: 1,
-        };
-    insist(
-      choiceSnapshot.choiceRevision === revision,
-      "dance_revision_conflict",
-      409,
-    );
-
-    const reviewerCommitment = hashJson({
-      schema: "pirate.dance-private-reviewer/2",
-      communityId: this.communityId,
-      accountId: actor.accountId,
-      wallet: actor.wallet.toLowerCase(),
-    });
-    const reviewer: ReviewerContext = {
-      accountId: actor.accountId,
-      wallet: actor.wallet,
-      identityEpoch: 1,
-      groupId: reviewerCommitment,
-      groupEpoch: 1,
-      authorizationId: actor.bindingId,
-      knownAliases: [],
-      authority: "owner",
-      ownerEpoch: review.capture.expected.configurationRevision,
-      roleEpoch: review.capture.expected.configurationRevision,
-      accountCommitment: reviewerCommitment,
-      expectedConfigurationRevision:
-        review.capture.expected.configurationRevision,
-      expectedRulesEpoch: review.capture.expected.rulesEpoch,
-      expectedMediaEpoch: review.capture.expected.mediaEpoch,
-      consentVersion: consentVersion ?? "community-terms",
-      publicityPolicyHash:
-        review.capture.consent?.publicityPolicyHash ?? zeroHash,
-      consentAccepted: true,
-    };
-    const preimage: DecisionIntentPreimage = {
-      version: DANCE_SOURCE,
-      operation: "CommitVerdict",
-      commandId,
-      submissionId: review.reviewId,
-      capture: review.capture as unknown as DecisionIntentPreimage["capture"],
-      media: review.media,
-      mediaId: review.receipt.mediaId,
-      mediaGeneration: review.receipt.mediaRevision,
-      mediaBindingHash: review.receipt.bindingCommitment,
-      trustedSubmittedAtMs: review.receipt.trustedSubmittedAtMs,
-      reviewDeadlineMs: review.receipt.reviewDeadlineMs,
-      reviewer,
-      verdict,
-      intentAcceptedAtMs: now,
-      publicationChoiceSnapshot: choiceSnapshot,
-      publicationMode: this.verdictPublisher.mode,
-    };
-    const intent: DanceDecisionIntent = {
-      intentId: commandId,
-      commandId,
-      preimage,
-      localIntegrityHash: decisionIntegrityHash(preimage),
-    };
-    const preimageJson = decisionEvidencePreimage(preimage);
-
-    const finalOp = await this.observed(this.catalogue.operator(actor));
-    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
-    const policyFences = await this.observed(this.catalogue.context());
-
-    const nowSql = this.now ? "?" : DANCE_DB_NOW;
-    const nowValues = this.now ? [now] : [];
-    const fences: DanceFence[] = [
-      ...this.session.fences,
-      ...policyFences,
-      ...checkedFences(finalOp.fences),
-      {
-        sql: `EXISTS(SELECT 1 FROM dance_reviews
-          WHERE review_id=? AND community_id=? AND revision=? AND local_denied=0 AND state='awaiting_review'
-            AND json_extract(receipt_json,'$.mediaId')=?
-            AND json_extract(receipt_json,'$.mediaRevision')=?
-            AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})
-          AND NOT EXISTS(SELECT 1 FROM dance_decision_intents WHERE review_id=?)`,
-        values: [
-          reviewId,
-          this.communityId,
-          revision,
-          review.receipt.mediaId,
-          review.receipt.mediaRevision,
-          ...nowValues,
-          reviewId,
-        ],
-      },
-      visRow
-        ? {
-            sql: `EXISTS(SELECT 1 FROM dance_private_visibility
-              WHERE review_id=? AND community_id=? AND choice_revision=? AND show_publicly_if_passed=?)`,
-            values: [
-              reviewId,
-              this.communityId,
-              choiceSnapshot.choiceRevision,
-              choiceSnapshot.showPubliclyIfPassed ? 1 : 0,
-            ],
-          }
-        : {
-            sql: `NOT EXISTS(SELECT 1 FROM dance_private_visibility WHERE review_id=? AND community_id=?)`,
-            values: [reviewId, this.communityId],
-          },
-      {
-        sql: `EXISTS(SELECT 1 FROM community_media
-          WHERE id=? AND community_id=? AND account_id=? AND revision=? AND state='ready'
-            AND purpose='private-review' AND COALESCE(json_extract(body,'$.erasePending'),0)=0
-            AND expires_at>${nowSql})`,
-        values: [
-          review.receipt.mediaId,
-          this.communityId,
-          review.capture.learner.accountId,
-          review.receipt.mediaRevision,
-          ...nowValues,
-        ],
-      },
-    ];
-    const statements = [
-      this.store.stmt(
-        `UPDATE dance_reviews SET state='decision_pending',revision=revision+1
-         WHERE review_id=? AND community_id=? AND revision=? AND state='awaiting_review' AND local_denied=0
-           AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql}`,
-        reviewId,
-        this.communityId,
-        revision,
-        ...nowValues,
-      ),
-      this.store.changed(),
-      this.store.stmt(
-        `INSERT INTO dance_decision_intents VALUES(?,?,?,?)`,
-        reviewId,
-        commandId,
-        preimageJson,
-        intent.localIntegrityHash,
-      ),
-      this.store.stmt(
-        `INSERT INTO dance_outbox VALUES(?,?,?,'decision',?,?,'held')`,
-        commandId,
-        this.communityId,
-        reviewId,
-        preimageJson,
-        intent.localIntegrityHash,
-      ),
-      this.store.saveReceipt(
-        this.communityId,
-        actor.accountId,
-        commandId,
-        requestHash,
-        reviewId,
-      ),
-      this.store.changed(),
-    ];
-
-    try {
-      await this.observed(this.store.atomic(fences, statements));
-    } catch (error) {
-      const recovered = await this.observed(
-        this.store.receipt(
-          this.communityId,
-          actor.accountId,
-          commandId,
-          requestHash,
-        ),
-      );
-      if (recovered) {
-        await this.reconcileVerdictPublication(reviewId);
-        await this.reconcileVideoRelease(reviewId);
-        return recovered;
-      }
-      throw error;
-    }
-
-    await this.reconcileVerdictPublication(reviewId);
-    await this.reconcileVideoRelease(reviewId);
-
-    const receipt = await this.observed(
-      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
-    );
-    insist(receipt, "dance_outcome_unknown", 503);
-    return receipt;
-  }
-
-  private async reconcileVerdictPublication(reviewId: string) {
+  async reconcileVerdictPublication(reviewId: string) {
     insist(this.verdictPublisher, "dance_v2_verdict_unavailable", 503);
     const review = await loadPrivateReview(
       this.store,
@@ -1565,13 +413,6 @@ export class DancePrivateReviewService {
     await this.store.observe(review.reviewId, review.decision, evidence);
   }
 
-  /** Explicit resumable entrypoint for workers/reconcilers to retry a pending
-   * video release after a transient permission, storage, or D1 interruption. */
-  async reconcilePendingRelease(reviewId: string): Promise<void> {
-    bytes32(reviewId);
-    await this.reconcileVideoRelease(reviewId);
-  }
-
   /** Idempotently and resumably reconciles the separate ordinary public-feed
    * video Post after a canonical Pass verdict with showPubliclyIfPassed === true.
    * All attempts for (reviewId, verdictCommandId) share one deterministic
@@ -1584,7 +425,7 @@ export class DancePrivateReviewService {
    *   preserving only the committed renditionKey (if any), so any late/delayed
    *   `put` from a displaced crashed writer is still discovered and removed on
    *   subsequent reconciliation without requiring that writer to resume. */
-  private async reconcileVideoRelease(reviewId: string): Promise<void> {
+  async reconcileVideoRelease(reviewId: string): Promise<void> {
     const loadReleaseRow = () =>
       this.db
         .prepare(
@@ -2596,6 +1437,1374 @@ export class DancePrivateReviewService {
       await disarmOwnSlot(myGen, renditionKey, classified.code);
       throw new CommunityError(classified.code, 503);
     }
+  }
+}
+
+export class DancePrivateReviewService {
+  private readonly store: DanceStore;
+  private readonly db: D1Database;
+  private readonly session: DancePrivateRequestSession;
+  private readonly catalogue: ReturnType<typeof createDancePrivateCatalogue>;
+  private readonly media: CommunityMedia;
+  private readonly source3: DanceSource3Bindings;
+  private readonly communityId: Hex;
+  private readonly now?: () => number;
+  private readonly verdictPublisher?: DancePrivateVerdictPublisher;
+  private readonly reconciler: DanceDecisionReconciler;
+
+  constructor(input: {
+    db: D1Database;
+    session: DancePrivateRequestSession;
+    catalogue: ReturnType<typeof createDancePrivateCatalogue>;
+    media: CommunityMedia;
+    source3: DanceSource3Bindings;
+    communityId: string;
+    now?: () => number;
+    verdictPublisher?: DancePrivateVerdictPublisher;
+  }) {
+    insist(
+      input.session instanceof DancePrivateRequestSession,
+      "dance_private_session_required",
+      409,
+    );
+    this.db = input.db;
+    this.store = new DanceStore(input.db);
+    this.session = input.session;
+    this.catalogue = input.catalogue;
+    this.media = input.media;
+    this.source3 = input.source3;
+    this.communityId = bytes32(input.communityId);
+    this.now = input.now ?? input.catalogue.now;
+    this.verdictPublisher = input.verdictPublisher;
+    this.reconciler = new DanceDecisionReconciler({
+      db: this.db,
+      store: this.store,
+      catalogue: this.catalogue,
+      media: this.media,
+      communityId: this.communityId,
+      now: this.now,
+      verdictPublisher: this.verdictPublisher,
+    });
+  }
+
+  private async observed<T>(operation: Promise<T>): Promise<T> {
+    let result: T;
+    try {
+      result = await operation;
+    } catch (error) {
+      await this.session.check();
+      throw error;
+    }
+    await this.session.check();
+    return result;
+  }
+
+  private operatorDisclosure(): DanceOperatorDisclosure | undefined {
+    return undefined;
+  }
+
+  private async clockNow(): Promise<number> {
+    return this.reconciler.clockNow();
+  }
+
+  async submit(raw: unknown): Promise<DanceReceipt> {
+    const body = object(raw);
+    exact(body, [
+      "commandId",
+      "captureId",
+      "mediaId",
+      "recordingSha256",
+      "showPubliclyIfPassed",
+      ...(body.publicationConsent === VIDEO_CONSENT ? ["publicationConsent"] : []),
+    ]);
+    const commandId = danceId(body.commandId);
+    const captureId = bytes32(body.captureId);
+    insist(
+      typeof body.mediaId === "string" && UUID_RE.test(body.mediaId),
+      "dance_media_invalid",
+      400,
+    );
+    const mediaId = body.mediaId;
+    const recordingSha256 = bytes32(body.recordingSha256);
+    insist(
+      typeof body.showPubliclyIfPassed === "boolean",
+      "dance_public_choice_required",
+      400,
+    );
+    const showPubliclyIfPassed = body.showPubliclyIfPassed;
+    const consent = body.publicationConsent === VIDEO_CONSENT
+      ? {publicationConsent: VIDEO_CONSENT} as const : {};
+    if (this.media.ports.video && showPubliclyIfPassed)
+      insist(body.publicationConsent === VIDEO_CONSENT,"dance_public_choice_required",400);
+
+    await this.session.check();
+    const actor = this.session.actor;
+    const requestHash = DanceStore.request("private-submit-v2", {
+      captureId,
+      mediaId,
+      recordingSha256,
+      ...consent,
+      showPubliclyIfPassed,
+    });
+    const privateMedia = {
+      communityId: this.communityId,
+      accountId: actor.accountId,
+      mediaId,
+    };
+    let activeCapture: PrivateCaptureV2 | null = null;
+    let extraExpiryMs: number[] | undefined;
+    try {
+    const prior = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    if (prior) {
+      await this.observed(this.store.assert([...this.session.fences]));
+      return prior;
+    }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
+
+    const stored = await this.observed(this.store.storedCapture(captureId));
+    insist(
+      stored.version === "pirate.dance/2",
+      "dance_private_capture_version_unavailable",
+      409,
+    );
+    const capture = parseDanceCaptureV2(stored, true);
+    insist(
+      capture.communityId === this.communityId &&
+        capture.learner.accountId === actor.accountId &&
+        capture.learner.wallet === actor.wallet,
+      "dance_not_found",
+      404,
+    );
+    insist(
+      capture.publication.kind === "private" && capture.canonical === null,
+      "dance_publication_capture_unavailable",
+      503,
+    );
+    const privateCapture = capture as PrivateCaptureV2;
+    activeCapture = privateCapture;
+
+    const existingReview = await this.observed(
+      this.db
+        .prepare("SELECT review_id FROM dance_reviews WHERE review_id=?")
+        .bind(captureId)
+        .first<{ review_id: string }>(),
+    );
+    insist(!existingReview, "dance_submission_already_exists", 409);
+
+    const mediaRow = await this.observed(
+      this.db
+        .prepare(
+          "SELECT body,revision FROM community_media WHERE id=? AND community_id=? AND account_id=?",
+        )
+        .bind(mediaId, this.communityId, actor.accountId)
+        .first<{ body: string; revision: number }>(),
+    );
+    insist(mediaRow, "dance_media_not_found", 404);
+    const record = JSON.parse(mediaRow.body) as MediaRecord;
+    insist(!record.submissionId, "dance_submission_already_exists", 409);
+    insist(
+      record.purpose === "private-review" &&
+        record.state === "ready" &&
+        !record.erasePending,
+      "dance_media_not_ready",
+      409,
+    );
+    insist(
+      record.recordingSha256 === recordingSha256.slice(2),
+      "dance_source3_media_changed",
+      409,
+    );
+
+    const bindingRow = await this.observed(
+      this.db
+        .prepare(
+          `SELECT capture_id,capture_hash,intent_json FROM dance_source3_requests
+           WHERE community_id=? AND account_id=? AND request_id=?`,
+        )
+        .bind(this.communityId, actor.accountId, record.requestId)
+        .first<{ capture_id: string; capture_hash: string; intent_json: string }>(),
+    );
+    insist(
+      bindingRow &&
+        bindingRow.capture_id === captureId &&
+        bindingRow.capture_hash === privateCapture.captureHash,
+      "dance_source3_original_missing",
+      403,
+    );
+
+    await this.observed(
+      this.source3.assertUploaderMedia(
+        mediaId,
+        { accountId: actor.accountId },
+        recordingSha256,
+      ),
+    );
+    const readyCheck = await this.observed(
+      this.media.readyForSubmission(
+        mediaId,
+        {
+          communityId: this.communityId,
+          accountId: actor.accountId,
+          songKey: privateCapture.songKey,
+          songRevision: privateCapture.songRevision,
+          audioSha256: privateCapture.audioSha256.slice(2),
+          recordingSha256: recordingSha256.slice(2),
+          startSample: privateCapture.startSample,
+          durationSamples: privateCapture.durationSamples,
+          mediaPolicyVersion: privateCapture.mediaPolicyVersion,
+        },
+        { accountId: actor.accountId },
+      ),
+    );
+    insist(
+      readyCheck.witness.revision === mediaRow.revision,
+      "dance_media_changed",
+      409,
+    );
+
+    const sealedAtMs = record.sealedAt;
+    insist(
+      typeof sealedAtMs === "number" && Number.isSafeInteger(sealedAtMs),
+      "dance_media_seal_missing",
+      409,
+    );
+    insist(
+      sealedAtMs >= privateCapture.reservedAtMs &&
+        sealedAtMs < privateCapture.expiresAtMs &&
+        sealedAtMs < record.uploadExpiresAt,
+      "dance_media_seal_invalid",
+      409,
+    );
+    const reviewDeadlineMs = sealedAtMs + REVIEW_WINDOW_MS;
+    extraExpiryMs = [reviewDeadlineMs, record.expiresAt];
+    const now = await this.observed(this.clockNow());
+    insist(now >= sealedAtMs, "dance_clock_unavailable", 503);
+    // Spec 021 §15.4: before Submit, bounded capture/session expiry still applies,
+    // alongside unsubmitted media retention and the 7-day seal deadline.
+    insist(
+      now < privateCapture.expiresAtMs &&
+        now < reviewDeadlineMs &&
+        now < record.expiresAt,
+      "dance_capture_expired",
+      410,
+    );
+
+    const catalogueFences = checkedFences(
+      await this.observed(this.catalogue.current(actor, privateCapture)),
+    );
+
+    const bindingCommitment = hashJson({
+      version: "pirate.dance-private-submission/2",
+      communityId: this.communityId,
+      captureId,
+      captureHash: privateCapture.captureHash,
+      mediaId,
+      recordingSha256,
+      sealedAtMs,
+      ...consent,
+      showPubliclyIfPassed,
+    });
+    const nextMediaRevision = readyCheck.witness.revision + 1;
+    const danceMedia: DanceMediaBinding = {
+      communityId: this.communityId,
+      accountId: actor.accountId,
+      songKey: privateCapture.songKey,
+      songRevision: privateCapture.songRevision,
+      audioSha256: privateCapture.audioSha256,
+      mediaPolicyVersion: privateCapture.mediaPolicyVersion,
+      recordingSha256,
+      startSample: privateCapture.startSample,
+      durationSamples: privateCapture.durationSamples,
+    };
+    const submissionReceipt: DanceMediaSubmissionReceipt = {
+      submissionId: captureId,
+      communityId: this.communityId,
+      accountId: actor.accountId,
+      mediaId,
+      bindingCommitment,
+      sealedAtMs,
+      trustedSubmittedAtMs: now,
+      reviewDeadlineMs,
+      mediaRevision: nextMediaRevision,
+      ...consent,
+      showPubliclyIfPassed,
+    };
+
+    const nowSql = this.now ? "?" : DANCE_DB_NOW;
+    const nowValues = this.now ? [now] : [];
+    const fences: DanceFence[] = [
+      ...this.session.fences,
+      ...catalogueFences,
+      {
+        sql: `EXISTS(SELECT 1 FROM dance_captures c JOIN dance_consents s ON s.capture_id=c.capture_id
+          WHERE c.capture_id=? AND c.community_id=? AND c.account_id=? AND c.capture_json=? AND s.consent_json=?
+            AND json_extract(c.capture_json,'$.expiresAtMs')>${nowSql})`,
+        values: [
+          privateCapture.captureId,
+          this.communityId,
+          actor.accountId,
+          JSON.stringify({ ...privateCapture, consent: null }),
+          JSON.stringify(privateCapture.consent),
+          ...nowValues,
+        ],
+      },
+      {
+        sql: `EXISTS(SELECT 1 FROM dance_source3_requests
+          WHERE community_id=? AND account_id=? AND request_id=? AND capture_id=? AND capture_hash=? AND intent_json=?)`,
+        values: [
+          this.communityId,
+          actor.accountId,
+          record.requestId,
+          captureId,
+          privateCapture.captureHash,
+          bindingRow.intent_json,
+        ],
+      },
+      {
+        sql: `EXISTS(SELECT 1 FROM community_media
+          WHERE id=? AND community_id=? AND account_id=? AND request_id=? AND revision=?
+            AND state='ready' AND purpose='private-review' AND body=?
+            AND COALESCE(json_extract(body,'$.erasePending'),0)=0
+            AND json_extract(body,'$.submissionId') IS NULL
+            AND json_extract(body,'$.sealedAt')=?
+            AND expires_at>${nowSql}
+            AND json_extract(body,'$.sealedAt')+${REVIEW_WINDOW_MS}>${nowSql})`,
+        values: [
+          mediaId,
+          this.communityId,
+          actor.accountId,
+          record.requestId,
+          readyCheck.witness.revision,
+          mediaRow.body,
+          sealedAtMs,
+          ...nowValues,
+          ...nowValues,
+        ],
+      },
+    ];
+
+    const statements = [
+      this.store.stmt(
+        `UPDATE community_media SET
+          revision=revision+1,
+          expires_at=?,
+          body=json_set(body,
+            '$.revision',revision+1,
+            '$.expiresAt',?,
+            '$.submissionId',?,
+            '$.submissionBindingCommitment',?,
+            '$.trustedSubmittedAtMs',?,
+            '$.reviewDeadlineMs',?,
+            '$.showPubliclyIfPassed',json(?))
+         WHERE id=? AND community_id=? AND account_id=? AND revision=?
+           AND state='ready' AND purpose='private-review'
+           AND json_extract(body,'$.submissionId') IS NULL
+           AND json_extract(body,'$.sealedAt')=?
+           AND json_extract(body,'$.recordingSha256')=?`,
+        reviewDeadlineMs,
+        reviewDeadlineMs,
+        captureId,
+        bindingCommitment,
+        now,
+        reviewDeadlineMs,
+        showPubliclyIfPassed ? "true" : "false",
+        mediaId,
+        this.communityId,
+        actor.accountId,
+        readyCheck.witness.revision,
+        sealedAtMs,
+        recordingSha256.slice(2),
+      ),
+      this.store.changed(),
+      this.store.stmt(
+        `INSERT INTO dance_reviews(review_id,community_id,account_id,media_id,recording_digest,media_json,receipt_json,state)
+         VALUES(?,?,?,?,?,?,?,'awaiting_review')`,
+        captureId,
+        this.communityId,
+        actor.accountId,
+        mediaId,
+        recordingSha256,
+        canonical(danceMedia),
+        canonical(submissionReceipt),
+      ),
+      this.store.changed(),
+      this.store.stmt(
+        `INSERT INTO dance_private_visibility(review_id,community_id,account_id,show_publicly_if_passed,choice_revision,updated_at_ms)
+         VALUES(?,?,?,?,1,?)`,
+        captureId,
+        this.communityId,
+        actor.accountId,
+        showPubliclyIfPassed ? 1 : 0,
+        now,
+      ),
+      this.store.changed(),
+      this.store.saveReceipt(
+        this.communityId,
+        actor.accountId,
+        commandId,
+        requestHash,
+        captureId,
+      ),
+      this.store.changed(),
+    ];
+
+    try {
+      await this.observed(this.store.atomic(fences, statements));
+    } catch (error) {
+      await this.session.check();
+      const recovered = await this.observed(
+        this.store.receipt(
+          this.communityId,
+          actor.accountId,
+          commandId,
+          requestHash,
+        ),
+      );
+      if (recovered) return recovered;
+      throw error;
+    }
+    const receipt = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    insist(receipt, "dance_outcome_unknown", 503);
+    return receipt;
+    } catch (error) {
+      throw await classifyDanceGuardRefusal({
+        db: this.db,
+        store: this.store,
+        communityId: this.communityId,
+        accountId: actor.accountId,
+        capture: activeCapture,
+        captureId,
+        privateMedia,
+        extraExpiryMs,
+        error,
+        observe: () => this.session.check(),
+      });
+    }
+  }
+
+  /** Account-private participant detail only. Operators must use the separate
+   * blind operator projection route GET /api/dance/queue/:id. */
+  async get(reviewId: string): Promise<DancePrivateReview> {
+    bytes32(reviewId);
+    await this.session.check();
+    const actor = this.session.actor;
+    const review = await this.observed(
+      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
+    );
+    insist(
+      actor.accountId === review.capture.learner.accountId &&
+        actor.wallet === review.capture.learner.wallet,
+      "dance_review_forbidden",
+      403,
+    );
+    const authFences = [
+      ...(await this.observed(this.catalogue.context())),
+      await this.observed(this.catalogue.account(actor)),
+    ];
+    const now = await this.observed(this.clockNow());
+    const expired =
+      review.state === "awaiting_review" &&
+      now >= review.receipt.reviewDeadlineMs;
+    await this.observed(
+      this.store.assert([...this.session.fences, ...authFences]),
+    );
+    return expired
+      ? {
+          ...review,
+          state: "expired",
+          publicationChoice: review.publicationChoice
+            ? { ...review.publicationChoice, closed: true }
+            : undefined,
+        }
+      : review;
+  }
+
+  /** Current authorized non-self operator detail. Enforces reviewable state,
+   * expiry, media readiness, and non-self authority, and returns only the
+   * minimal blind projection (no participant identity or video choice). */
+  async operatorReview(reviewId: string): Promise<DanceOperatorReview> {
+    bytes32(reviewId);
+    await this.session.check();
+    const actor = this.session.actor;
+    const op = await this.observed(this.catalogue.operator(actor));
+    insist(op.allowed, "dance_reviewer_forbidden", 403);
+
+    const review = await this.observed(
+      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
+    );
+    insist(
+      review.capture.learner.accountId !== actor.accountId,
+      "dance_self_review_forbidden",
+      403,
+    );
+    const now = await this.observed(this.clockNow());
+    insist(
+      review.state === "awaiting_review" && !review.localDenied,
+      "dance_review_unavailable",
+      410,
+    );
+    insist(
+      now < review.receipt.reviewDeadlineMs,
+      "dance_review_expired",
+      410,
+    );
+    const mediaRow = await this.observed(
+      this.db
+        .prepare(
+          `SELECT body,expires_at,revision,state FROM community_media
+           WHERE id=? AND community_id=? AND account_id=?`,
+        )
+        .bind(
+          review.receipt.mediaId,
+          this.communityId,
+          review.capture.learner.accountId,
+        )
+        .first<{
+          body: string;
+          expires_at: number;
+          revision: number;
+          state: string;
+        }>(),
+    );
+    insist(
+      mediaRow &&
+        mediaRow.state === "ready" &&
+        mediaRow.revision === review.receipt.mediaRevision &&
+        now < mediaRow.expires_at,
+      "dance_media_unavailable",
+      410,
+    );
+    const parsedMedia = JSON.parse(mediaRow.body) as MediaRecord;
+    insist(
+      !parsedMedia.erasePending && parsedMedia.submissionId === review.reviewId,
+      "dance_media_unavailable",
+      410,
+    );
+
+    const nowSql = this.now ? "?" : DANCE_DB_NOW;
+    const nowValues = this.now ? [now] : [];
+    const finalOp = await this.observed(this.catalogue.operator(actor));
+    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
+    await this.observed(
+      this.store.assert([
+        ...this.session.fences,
+        ...checkedFences(finalOp.fences),
+        {
+          sql: `EXISTS(SELECT 1 FROM dance_reviews
+            WHERE review_id=? AND community_id=? AND revision=? AND local_denied=0 AND state='awaiting_review'
+              AND json_extract(receipt_json,'$.mediaId')=?
+              AND json_extract(receipt_json,'$.mediaRevision')=?
+              AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})`,
+          values: [
+            review.reviewId,
+            this.communityId,
+            review.revision,
+            review.receipt.mediaId,
+            review.receipt.mediaRevision,
+            ...nowValues,
+          ],
+        },
+        {
+          sql: `EXISTS(SELECT 1 FROM community_media
+            WHERE id=? AND community_id=? AND account_id=? AND revision=? AND state='ready'
+              AND purpose='private-review' AND COALESCE(json_extract(body,'$.erasePending'),0)=0
+              AND expires_at>${nowSql})`,
+          values: [
+            review.receipt.mediaId,
+            this.communityId,
+            review.capture.learner.accountId,
+            review.receipt.mediaRevision,
+            ...nowValues,
+          ],
+        },
+      ]),
+    );
+    return projectOperatorReview(review, this.operatorDisclosure());
+  }
+
+  async latest(
+    target: DanceProductionTarget,
+  ): Promise<DancePrivateReview | null> {
+    await this.session.check();
+    const actor = this.session.actor;
+    const row = await this.observed(
+      this.db
+        .prepare(
+          `SELECT r.review_id FROM dance_reviews r
+           JOIN dance_captures c ON c.capture_id=r.review_id
+           WHERE r.community_id=? AND r.account_id=?
+             AND json_extract(c.capture_json,'$.version')='pirate.dance/2'
+             AND json_extract(c.capture_json,'$.songKey')=?
+             AND json_extract(c.capture_json,'$.songRevision')=?
+             AND json_extract(c.capture_json,'$.audioSha256')=?
+             AND json_extract(c.capture_json,'$.reference.id') IS ?
+             AND json_extract(c.capture_json,'$.reference.revision') IS ?
+             AND json_extract(c.capture_json,'$.offer.offerId') IS ?
+           ORDER BY json_extract(r.receipt_json,'$.trustedSubmittedAtMs') DESC, r.review_id DESC
+           LIMIT 1`,
+        )
+        .bind(
+          this.communityId,
+          actor.accountId,
+          target.songKey,
+          target.songRevision,
+          target.audioSha256,
+          target.reference?.id ?? null,
+          target.reference?.revision ?? null,
+          target.offerId,
+        )
+        .first<{ review_id: string }>(),
+    );
+    if (!row) {
+      await this.observed(
+        this.store.assert([
+          ...this.session.fences,
+          ...(await this.observed(this.catalogue.context())),
+          await this.observed(this.catalogue.account(actor)),
+        ]),
+      );
+      return null;
+    }
+    const review = await this.get(row.review_id);
+    insist(
+      sameDanceTarget(targetOfCapture(review.capture), target),
+      "dance_target_mismatch",
+      409,
+    );
+    return review;
+  }
+
+  async queue(
+    cursor: string | null = null,
+    limit = 25,
+  ): Promise<DanceOperatorQueue> {
+    if (cursor !== null) danceId(cursor);
+    integer(limit, 1, 50);
+    await this.session.check();
+    const actor = this.session.actor;
+    const initialOp = await this.observed(this.catalogue.operator(actor));
+    insist(initialOp.allowed, "dance_reviewer_forbidden", 403);
+
+    const items: DanceOperatorReview[] = [];
+    const reasons: Record<string, number> = {};
+    let skipped = 0,
+      scanned = 0,
+      after = cursor,
+      more = true;
+
+    while (items.length < limit && scanned < 200 && more) {
+      const page = await this.observed(
+        this.store.scan(this.communityId, after, Math.min(50, 200 - scanned)),
+      );
+      more = page.hasMore;
+      for (let i = 0; i < page.ids.length; i++) {
+        const id = page.ids[i]!;
+        after = id;
+        scanned++;
+        try {
+          const item = await this.operatorReview(id);
+          items.push(item);
+        } catch (error) {
+          if (!(error instanceof CommunityError)) throw error;
+          skipped++;
+          reasons[error.code] = (reasons[error.code] ?? 0) + 1;
+        }
+        if (items.length === limit || scanned === 200) {
+          more = more || i < page.ids.length - 1;
+          break;
+        }
+      }
+      if (page.ids.length === 0) break;
+    }
+
+    const finalOp = await this.observed(this.catalogue.operator(actor));
+    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
+    await this.observed(
+      this.store.assert([
+        ...this.session.fences,
+        ...checkedFences(finalOp.fences),
+      ]),
+    );
+    const reviewDisclosure = this.operatorDisclosure();
+    return {
+      version: "pirate.dance-operator-queue/1",
+      items,
+      cursor: more ? after : null,
+      skipped: { count: skipped, reasons },
+      ...(reviewDisclosure ? { reviewDisclosure } : {}),
+    };
+  }
+
+  async withdraw(
+    commandId: string,
+    reviewId: string,
+    revision: number,
+  ): Promise<DanceReceipt> {
+    danceId(commandId);
+    bytes32(reviewId);
+    integer(revision, 1, Number.MAX_SAFE_INTEGER);
+    await this.session.check();
+    const actor = this.session.actor;
+    const review = await this.observed(
+      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
+    );
+    insist(
+      actor.accountId === review.capture.learner.accountId &&
+        actor.wallet === review.capture.learner.wallet,
+      "dance_withdraw_forbidden",
+      403,
+    );
+    const requestHash = DanceStore.request("private-withdraw-v2", {
+      reviewId,
+      revision,
+    });
+    const prior = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    if (prior) {
+      await this.observed(this.store.assert([...this.session.fences]));
+      return prior;
+    }
+    insist(
+      review.state === "awaiting_review" &&
+        !review.decision &&
+        !review.canonical &&
+        !review.localDenied,
+      "dance_review_closed",
+      409,
+    );
+    insist(
+      review.revision === revision && !review.localDenied,
+      "dance_revision_conflict",
+      409,
+    );
+    const fences: DanceFence[] = [
+      ...this.session.fences,
+      ...(await this.observed(this.catalogue.context())),
+      await this.observed(this.catalogue.account(actor)),
+    ];
+    try {
+      return await this.observed(
+        this.store.stageWithdrawal({
+          review: review as unknown as DanceReview,
+          actor: actor.accountId,
+          commandId,
+          requestHash,
+          fences,
+        }),
+      );
+    } catch (error) {
+      const recovered = await this.observed(
+        this.store.receipt(
+          this.communityId,
+          actor.accountId,
+          commandId,
+          requestHash,
+        ),
+      );
+      if (recovered) return recovered;
+      throw error;
+    }
+  }
+
+  /** Spec 021 §15.3.1: dancer-only pending visibility choice edit. Preserves
+   * immutable Submit receipt bytes, bumps dance_reviews.revision so any racing
+   * verdict with a stale revision must reload, and closes at verdict or expiry. */
+  async updateVisibility(
+    commandId: string,
+    reviewId: string,
+    revision: number,
+    showPubliclyIfPassed: boolean,
+  ): Promise<DanceReceipt> {
+    danceId(commandId);
+    bytes32(reviewId);
+    integer(revision, 1, Number.MAX_SAFE_INTEGER);
+    insist(
+      typeof showPubliclyIfPassed === "boolean",
+      "dance_public_choice_required",
+      400,
+    );
+    await this.session.check();
+    const actor = this.session.actor;
+    const review = await this.observed(
+      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
+    );
+    insist(
+      actor.accountId === review.capture.learner.accountId &&
+        actor.wallet === review.capture.learner.wallet,
+      "dance_review_forbidden",
+      403,
+    );
+    if (this.media.ports.video && showPubliclyIfPassed)
+      insist(review.receipt.publicationConsent === VIDEO_CONSENT,"publication_choice_closed",409);
+    const requestHash = DanceStore.request("private-visibility-v2", {
+      reviewId,
+      revision,
+      showPubliclyIfPassed,
+    });
+    const prior = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    if (prior) {
+      await this.observed(this.store.assert([...this.session.fences]));
+      return prior;
+    }
+    if (showPubliclyIfPassed)
+      insist(this.media.publishingAvailable(), "media_publishing_unavailable", 503);
+    insist(
+      review.state === "awaiting_review" &&
+        !review.localDenied &&
+        !review.decision &&
+        !review.canonical,
+      "publication_choice_closed",
+      409,
+    );
+    const now = await this.observed(this.clockNow());
+    insist(
+      now < review.receipt.reviewDeadlineMs,
+      "dance_review_expired",
+      410,
+    );
+    insist(review.revision === revision, "dance_revision_conflict", 409);
+
+    const nextRevision = revision + 1;
+    const nowSql = this.now ? "?" : DANCE_DB_NOW;
+    const nowValues = this.now ? [now] : [];
+    const fences: DanceFence[] = [
+      ...this.session.fences,
+      ...(await this.observed(this.catalogue.context())),
+      await this.observed(this.catalogue.account(actor)),
+      {
+        sql: `EXISTS(SELECT 1 FROM dance_reviews
+          WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
+            AND state='awaiting_review' AND local_denied=0
+            AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})
+          AND NOT EXISTS(SELECT 1 FROM dance_decision_intents WHERE review_id=?)`,
+        values: [
+          reviewId,
+          this.communityId,
+          actor.accountId,
+          revision,
+          ...nowValues,
+          reviewId,
+        ],
+      },
+    ];
+    const statements = [
+      this.store.stmt(
+        `UPDATE dance_reviews SET revision=revision+1
+         WHERE review_id=? AND community_id=? AND account_id=? AND revision=?
+           AND state='awaiting_review' AND local_denied=0
+           AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql}`,
+        reviewId,
+        this.communityId,
+        actor.accountId,
+        revision,
+        ...nowValues,
+      ),
+      this.store.changed(),
+      this.store.stmt(
+        `INSERT INTO dance_private_visibility(review_id,community_id,account_id,show_publicly_if_passed,choice_revision,updated_at_ms)
+         VALUES(?,?,?,?,?,?)
+         ON CONFLICT(review_id) DO UPDATE SET
+           show_publicly_if_passed=excluded.show_publicly_if_passed,
+           choice_revision=excluded.choice_revision,
+           updated_at_ms=excluded.updated_at_ms`,
+        reviewId,
+        this.communityId,
+        actor.accountId,
+        showPubliclyIfPassed ? 1 : 0,
+        nextRevision,
+        now,
+      ),
+      this.store.changed(),
+      this.store.saveReceipt(
+        this.communityId,
+        actor.accountId,
+        commandId,
+        requestHash,
+        reviewId,
+      ),
+      this.store.changed(),
+    ];
+    try {
+      await this.observed(this.store.atomic(fences, statements));
+    } catch (error) {
+      const recovered = await this.observed(
+        this.store.receipt(
+          this.communityId,
+          actor.accountId,
+          commandId,
+          requestHash,
+        ),
+      );
+      if (recovered) return recovered;
+      throw error;
+    }
+    const receipt = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    insist(receipt, "dance_outcome_unknown", 503);
+    return receipt;
+  }
+
+  /** Authorized non-self operator verdict commit. Atomically binds current
+   * operator authority, admitted versioned operator disclosure, exact review
+   * revision, seal-based 7-day deadline, and latest accepted visibility choice,
+   * publishes the wallet-linked public verdict through the configured
+   * publisher, and reconciles optional separate ordinary video Post release
+   * for eligible public-on passes. */
+  async decide(
+    commandId: string,
+    reviewId: string,
+    revision: number,
+    verdict: DanceVerdict,
+    consentVersion?: string,
+  ): Promise<DanceReceipt> {
+    danceId(commandId);
+    bytes32(reviewId);
+    integer(revision, 1, Number.MAX_SAFE_INTEGER);
+    insist(
+      verdict === "pass" || verdict === "not_passed",
+      "dance_verdict_invalid",
+      400,
+    );
+    insist(this.verdictPublisher, "dance_v2_verdict_unavailable", 503);
+
+    await this.session.check();
+    const actor = this.session.actor;
+    const requestHash = DanceStore.request("private-verdict-v2", {
+      reviewId,
+      revision,
+      verdict,
+      consentVersion: consentVersion ?? null,
+    });
+    const prior = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    if (prior) {
+      await this.reconcileVerdictPublication(reviewId);
+      await this.reconcileVideoRelease(reviewId);
+      await this.observed(this.store.assert([...this.session.fences]));
+      return prior;
+    }
+
+    const op = await this.observed(this.catalogue.operator(actor));
+    insist(op.allowed, "dance_reviewer_forbidden", 403);
+
+    const review = await this.observed(
+      loadPrivateReview(this.store, this.db, this.communityId, reviewId),
+    );
+    insist(
+      review.capture.learner.accountId !== actor.accountId &&
+        review.capture.learner.wallet.toLowerCase() !==
+          actor.wallet.toLowerCase(),
+      "dance_self_review_forbidden",
+      403,
+    );
+    insist(
+      !review.decision && !review.canonical,
+      "dance_decision_already_pending",
+      409,
+    );
+    insist(
+      review.state === "awaiting_review" && !review.localDenied,
+      "dance_review_unavailable",
+      410,
+    );
+    insist(review.revision === revision, "dance_revision_conflict", 409);
+
+    const now = await this.observed(this.clockNow());
+    insist(
+      now < review.receipt.reviewDeadlineMs,
+      "dance_review_expired",
+      410,
+    );
+
+    const mediaRow = await this.observed(
+      this.db
+        .prepare(
+          `SELECT body,expires_at,revision,state FROM community_media
+           WHERE id=? AND community_id=? AND account_id=?`,
+        )
+        .bind(
+          review.receipt.mediaId,
+          this.communityId,
+          review.capture.learner.accountId,
+        )
+        .first<{
+          body: string;
+          expires_at: number;
+          revision: number;
+          state: string;
+        }>(),
+    );
+    insist(
+      mediaRow &&
+        mediaRow.state === "ready" &&
+        mediaRow.revision === review.receipt.mediaRevision &&
+        now < mediaRow.expires_at,
+      "dance_media_unavailable",
+      410,
+    );
+    const parsedMedia = JSON.parse(mediaRow.body) as MediaRecord;
+    insist(
+      !parsedMedia.erasePending && parsedMedia.submissionId === review.reviewId,
+      "dance_media_unavailable",
+      410,
+    );
+
+    const visRow = await this.observed(
+      this.db
+        .prepare(
+          `SELECT show_publicly_if_passed,choice_revision
+           FROM dance_private_visibility
+           WHERE review_id=? AND community_id=?`,
+        )
+        .bind(reviewId, this.communityId)
+        .first<{ show_publicly_if_passed: number; choice_revision: number }>(),
+    );
+    const choiceSnapshot = visRow
+      ? {
+          showPubliclyIfPassed: visRow.show_publicly_if_passed === 1,
+          choiceRevision: visRow.choice_revision,
+        }
+      : {
+          showPubliclyIfPassed: Boolean(review.receipt.showPubliclyIfPassed),
+          choiceRevision: 1,
+        };
+    insist(
+      choiceSnapshot.choiceRevision === revision,
+      "dance_revision_conflict",
+      409,
+    );
+
+    const reviewerCommitment = hashJson({
+      schema: "pirate.dance-private-reviewer/2",
+      communityId: this.communityId,
+      accountId: actor.accountId,
+      wallet: actor.wallet.toLowerCase(),
+    });
+    const reviewer: ReviewerContext = {
+      accountId: actor.accountId,
+      wallet: actor.wallet,
+      identityEpoch: 1,
+      groupId: reviewerCommitment,
+      groupEpoch: 1,
+      authorizationId: actor.bindingId,
+      knownAliases: [],
+      authority: "owner",
+      ownerEpoch: review.capture.expected.configurationRevision,
+      roleEpoch: review.capture.expected.configurationRevision,
+      accountCommitment: reviewerCommitment,
+      expectedConfigurationRevision:
+        review.capture.expected.configurationRevision,
+      expectedRulesEpoch: review.capture.expected.rulesEpoch,
+      expectedMediaEpoch: review.capture.expected.mediaEpoch,
+      consentVersion: consentVersion ?? "community-terms",
+      publicityPolicyHash:
+        review.capture.consent?.publicityPolicyHash ?? zeroHash,
+      consentAccepted: true,
+    };
+    const preimage: DecisionIntentPreimage = {
+      version: DANCE_SOURCE,
+      operation: "CommitVerdict",
+      commandId,
+      submissionId: review.reviewId,
+      capture: review.capture as unknown as DecisionIntentPreimage["capture"],
+      media: review.media,
+      mediaId: review.receipt.mediaId,
+      mediaGeneration: review.receipt.mediaRevision,
+      mediaBindingHash: review.receipt.bindingCommitment,
+      trustedSubmittedAtMs: review.receipt.trustedSubmittedAtMs,
+      reviewDeadlineMs: review.receipt.reviewDeadlineMs,
+      reviewer,
+      verdict,
+      intentAcceptedAtMs: now,
+      publicationChoiceSnapshot: choiceSnapshot,
+      publicationMode: this.verdictPublisher.mode,
+    };
+    const intent: DanceDecisionIntent = {
+      intentId: commandId,
+      commandId,
+      preimage,
+      localIntegrityHash: decisionIntegrityHash(preimage),
+    };
+    const preimageJson = decisionEvidencePreimage(preimage);
+
+    const finalOp = await this.observed(this.catalogue.operator(actor));
+    insist(finalOp.allowed, "dance_reviewer_forbidden", 403);
+    const policyFences = await this.observed(this.catalogue.context());
+
+    const nowSql = this.now ? "?" : DANCE_DB_NOW;
+    const nowValues = this.now ? [now] : [];
+    const fences: DanceFence[] = [
+      ...this.session.fences,
+      ...policyFences,
+      ...checkedFences(finalOp.fences),
+      {
+        sql: `EXISTS(SELECT 1 FROM dance_reviews
+          WHERE review_id=? AND community_id=? AND revision=? AND local_denied=0 AND state='awaiting_review'
+            AND json_extract(receipt_json,'$.mediaId')=?
+            AND json_extract(receipt_json,'$.mediaRevision')=?
+            AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql})
+          AND NOT EXISTS(SELECT 1 FROM dance_decision_intents WHERE review_id=?)`,
+        values: [
+          reviewId,
+          this.communityId,
+          revision,
+          review.receipt.mediaId,
+          review.receipt.mediaRevision,
+          ...nowValues,
+          reviewId,
+        ],
+      },
+      visRow
+        ? {
+            sql: `EXISTS(SELECT 1 FROM dance_private_visibility
+              WHERE review_id=? AND community_id=? AND choice_revision=? AND show_publicly_if_passed=?)`,
+            values: [
+              reviewId,
+              this.communityId,
+              choiceSnapshot.choiceRevision,
+              choiceSnapshot.showPubliclyIfPassed ? 1 : 0,
+            ],
+          }
+        : {
+            sql: `NOT EXISTS(SELECT 1 FROM dance_private_visibility WHERE review_id=? AND community_id=?)`,
+            values: [reviewId, this.communityId],
+          },
+      {
+        sql: `EXISTS(SELECT 1 FROM community_media
+          WHERE id=? AND community_id=? AND account_id=? AND revision=? AND state='ready'
+            AND purpose='private-review' AND COALESCE(json_extract(body,'$.erasePending'),0)=0
+            AND expires_at>${nowSql})`,
+        values: [
+          review.receipt.mediaId,
+          this.communityId,
+          review.capture.learner.accountId,
+          review.receipt.mediaRevision,
+          ...nowValues,
+        ],
+      },
+    ];
+    const statements = [
+      this.store.stmt(
+        `UPDATE dance_reviews SET state='decision_pending',revision=revision+1
+         WHERE review_id=? AND community_id=? AND revision=? AND state='awaiting_review' AND local_denied=0
+           AND json_extract(receipt_json,'$.reviewDeadlineMs')>${nowSql}`,
+        reviewId,
+        this.communityId,
+        revision,
+        ...nowValues,
+      ),
+      this.store.changed(),
+      this.store.stmt(
+        `INSERT INTO dance_decision_intents VALUES(?,?,?,?)`,
+        reviewId,
+        commandId,
+        preimageJson,
+        intent.localIntegrityHash,
+      ),
+      this.store.stmt(
+        `INSERT INTO dance_outbox VALUES(?,?,?,'decision',?,?,'held')`,
+        commandId,
+        this.communityId,
+        reviewId,
+        preimageJson,
+        intent.localIntegrityHash,
+      ),
+      this.store.saveReceipt(
+        this.communityId,
+        actor.accountId,
+        commandId,
+        requestHash,
+        reviewId,
+      ),
+      this.store.changed(),
+    ];
+
+    try {
+      await this.observed(this.store.atomic(fences, statements));
+    } catch (error) {
+      const recovered = await this.observed(
+        this.store.receipt(
+          this.communityId,
+          actor.accountId,
+          commandId,
+          requestHash,
+        ),
+      );
+      if (recovered) {
+        await this.reconcileVerdictPublication(reviewId);
+        await this.reconcileVideoRelease(reviewId);
+        return recovered;
+      }
+      throw error;
+    }
+
+    await this.reconcileVerdictPublication(reviewId);
+    await this.reconcileVideoRelease(reviewId);
+
+    const receipt = await this.observed(
+      this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
+    );
+    insist(receipt, "dance_outcome_unknown", 503);
+    return receipt;
+  }
+
+  private async reconcileVerdictPublication(reviewId: string) {
+    return this.reconciler.reconcileVerdictPublication(reviewId);
+  }
+
+  /** Explicit resumable entrypoint for workers/reconcilers to retry a pending
+   * video release after a transient permission, storage, or D1 interruption. */
+  async reconcilePendingRelease(reviewId: string): Promise<void> {
+    bytes32(reviewId);
+    await this.reconcileVideoRelease(reviewId);
+  }
+
+  private async reconcileVideoRelease(reviewId: string): Promise<void> {
+    return this.reconciler.reconcileVideoRelease(reviewId);
+  }
+
+  /** Bounded, session-free scheduled reconciler that drains persisted
+   * dance_decision_intents whose latest observation is not canonical and
+   * non-removed, or whose video release row is missing, pending, or failed.
+   * Reuses DanceDecisionReconciler without any session state, checks current()
+   * before each publication, between publication and video release, and after
+   * the sweep, advances an optional afterReviewId cursor to prevent starvation
+   * past stuck reviews, and isolates per-review errors. */
+  static async reconcilePendingDecisions(input: {
+    db: D1Database;
+    communityId: string;
+    catalogue: ReturnType<typeof createDancePrivateCatalogue>;
+    media: CommunityMedia;
+    verdictPublisher: DancePrivateVerdictPublisher;
+    now?: () => number;
+    current?: () => Promise<void>;
+    limit?: number;
+    afterReviewId?: string;
+  }): Promise<{
+    scanned: number;
+    reconciled: number;
+    failed: number;
+    errors: Array<{
+      reviewId: string;
+      stage: "verdict" | "release";
+      code: string;
+    }>;
+    nextAfterReviewId: string;
+  }> {
+    const communityId = bytes32(input.communityId);
+    const rawLimit = input.limit ?? 20;
+    const limit = Math.max(
+      1,
+      Math.min(50, Math.trunc(Number.isFinite(rawLimit) ? rawLimit : 20)),
+    );
+    const afterReviewId = input.afterReviewId ?? "";
+    await input.current?.();
+    const rows = await input.db
+      .prepare(
+        `SELECT r.review_id
+         FROM dance_reviews r
+         JOIN dance_decision_intents i ON i.review_id = r.review_id
+         LEFT JOIN dance_private_video_releases v
+           ON v.review_id = r.review_id AND v.community_id = r.community_id
+         WHERE r.community_id = ?
+           AND (? = '' OR r.review_id > ?)
+           AND (
+             NOT EXISTS (
+               SELECT 1
+               FROM dance_chain_observations o
+               WHERE o.review_id = r.review_id
+                 AND o.rowid = (
+                   SELECT o2.rowid
+                   FROM dance_chain_observations o2
+                   WHERE o2.review_id = r.review_id
+                   ORDER BY o2.rowid DESC
+                   LIMIT 1
+                 )
+                 AND o.command_id = i.command_id
+                 AND json_extract(o.evidence_json, '$.canonical') = 1
+                 AND COALESCE(json_extract(o.evidence_json, '$.removed'), 0) = 0
+             )
+             OR v.review_id IS NULL
+             OR v.release_state = 'pending'
+           )
+         ORDER BY r.review_id ASC
+         LIMIT ?`,
+      )
+      .bind(communityId, afterReviewId, afterReviewId, limit)
+      .all<{ review_id: string }>();
+
+    const reconciler = new DanceDecisionReconciler({
+      db: input.db,
+      store: new DanceStore(input.db),
+      catalogue: input.catalogue,
+      media: input.media,
+      communityId,
+      now: input.now ?? input.catalogue.now,
+      verdictPublisher: input.verdictPublisher,
+    });
+
+    const errorCodeOf = (error: unknown): string =>
+      error instanceof CommunityError
+        ? error.code
+        : "dance_recovery_failed";
+
+    let reconciled = 0;
+    let failed = 0;
+    const errors: Array<{
+      reviewId: string;
+      stage: "verdict" | "release";
+      code: string;
+    }> = [];
+    for (const row of rows.results) {
+      await input.current?.();
+      let verdictOk = false;
+      try {
+        await reconciler.reconcileVerdictPublication(row.review_id);
+        verdictOk = true;
+      } catch (error) {
+        failed++;
+        errors.push({
+          reviewId: row.review_id,
+          stage: "verdict",
+          code: errorCodeOf(error),
+        });
+      }
+      if (!verdictOk) continue;
+      await input.current?.();
+      try {
+        await reconciler.reconcileVideoRelease(row.review_id);
+        reconciled++;
+      } catch (error) {
+        failed++;
+        errors.push({
+          reviewId: row.review_id,
+          stage: "release",
+          code: errorCodeOf(error),
+        });
+      }
+    }
+    await input.current?.();
+    const nextAfterReviewId =
+      rows.results.length === limit
+        ? rows.results[rows.results.length - 1]!.review_id
+        : "";
+    return {
+      scanned: rows.results.length,
+      reconciled,
+      failed,
+      errors,
+      nextAfterReviewId,
+    };
   }
 
   /** Public, signed-out-readable wallet-linked verdict readback backed

@@ -5,6 +5,7 @@ import type { DanceCapture } from "../capture.ts";
 import {
   hasDanceExpiredOutcome,
   sameOriginalCommand,
+  type DanceExpiredOutcome,
   type DanceJournalEntry,
 } from "../journal.ts";
 import type { DanceJourneyHandle } from "./journey-store.ts";
@@ -166,9 +167,9 @@ export async function reconcileSubmissionExpiry(
   command: DanceJournalEntry,
   guard: () => void,
   held?: DanceJourneyHandle,
-): Promise<boolean> {
+): Promise<DanceExpiredOutcome | null> {
   const stored = await expiredOriginal(options, command, guard);
-  if (!stored) return false;
+  if (!stored || !hasDanceExpiredOutcome(stored)) return null;
   if (stored.path !== "reviews") throw Error("dance_original_command_changed");
   const use = async (handle: DanceJourneyHandle) => {
     guard();
@@ -189,24 +190,30 @@ export async function reconcileSubmissionExpiry(
       throw Error("dance_original_command_changed");
     assertCapture(entry.capture, options.scope);
     if (
-      entry.submission === "none" &&
-      entry.terminal === "expired" &&
-      (!entry.commands?.submit || hasDanceExpiredOutcome(entry.commands.submit))
-    )
-      return true;
-    await handle.save({
-      submission: "none",
-      terminal: "expired",
-      // Historical commands can retain their original pre-metadata shape.
-      // Their durable outcome stays in the command journal; never manufacture
-      // targetKey/requestJson just to fit the prepared-command copy codec.
-      commands:
-        stored.targetKey && stored.requestJson
-          ? { ...entry.commands, submit: stored }
-          : entry.commands,
-    });
-    guard();
-    return true;
+      !(
+        entry.submission === "none" &&
+        entry.terminal === "expired" &&
+        (!entry.commands?.submit || hasDanceExpiredOutcome(entry.commands.submit))
+      )
+    ) {
+      await handle.save({
+        submission: "none",
+        terminal: "expired",
+        // Historical commands can retain their original pre-metadata shape.
+        // Their durable outcome stays in the command journal; never manufacture
+        // targetKey/requestJson just to fit the prepared-command copy codec.
+        commands:
+          stored.targetKey && stored.requestJson
+            ? { ...entry.commands, submit: stored }
+            : entry.commands,
+      });
+      guard();
+    }
+    if (stored.targetKey && stored.requestJson) {
+      await options.client.acknowledgeRecovery(stored.commandId);
+      guard();
+    }
+    return stored.outcome;
   };
   return held
     ? use(held)
@@ -219,9 +226,9 @@ export async function reconcileCaptureExpiry(
   command: DanceJournalEntry,
   guard: () => void,
   handle: DanceJourneyHandle,
-): Promise<boolean> {
+): Promise<DanceExpiredOutcome | null> {
   const stored = await expiredOriginal(options, command, guard);
-  if (!stored) return false;
+  if (!stored || !hasDanceExpiredOutcome(stored)) return null;
   assertCaptureCommand(stored, options);
   const entry = handle.read();
   if (
@@ -237,5 +244,5 @@ export async function reconcileCaptureExpiry(
   guard();
   await options.client.acknowledgeRecovery(stored.commandId);
   guard();
-  return true;
+  return stored.outcome;
 }

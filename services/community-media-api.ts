@@ -18,6 +18,7 @@ export interface MediaHttpAuthorization {
   /** Existing accountSession / authenticatedWrite. No new authentication system. */
   actor(request: Request, write: boolean): Promise<MediaActor | null>;
   origin: string;
+  mapError?(error: unknown): Promise<unknown>;
 }
 export async function communityMediaApi(
   request: Request,
@@ -183,11 +184,26 @@ export async function communityMediaApi(
     }
     throw new MediaError("method_not_allowed", 405);
   } catch (error) {
-    const known =
-      error instanceof MediaError || error instanceof CommunityError;
+    let mapped: unknown = error;
+    if (auth.mapError) {
+      try {
+        mapped = await auth.mapError(error);
+      } catch {
+        mapped = error;
+      }
+    }
+    const knownError =
+      mapped instanceof MediaError || mapped instanceof CommunityError
+        ? mapped
+        : null;
     return Response.json(
-      { error: known ? error.code : "media_service_unavailable" },
-      { status: known ? error.status : 503, headers },
+      {
+        ...(mapped instanceof CommunityError && mapped.details
+          ? mapped.details
+          : {}),
+        error: knownError ? knownError.code : "media_service_unavailable",
+      },
+      { status: knownError ? knownError.status : 503, headers },
     );
   }
 }

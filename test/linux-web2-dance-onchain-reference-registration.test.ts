@@ -24,7 +24,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { decodeEventLog, type Hex } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  TransactionReceiptNotFoundError,
+  decodeEventLog,
+  type Hex,
+} from "viem";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -145,10 +151,13 @@ async function postNewDanceRoutine(input: {
   });
   assert.equal(uploadRes.status, 200, await uploadRes.clone().text());
 
-  const deadline = Date.now() + 60_000;
+  const uploadDoneAt = Date.now();
+  const deadline = uploadDoneAt + 60_000;
   let state = "";
   let failure: string | undefined;
+  let polls = 0;
   while (Date.now() < deadline) {
+    polls += 1;
     const statusRes = await community.call(`/api/media/${mediaId}`, {
       headers: { cookie: actor.cookieHeader },
     });
@@ -158,6 +167,295 @@ async function postNewDanceRoutine(input: {
     failure = body.error;
     if (state === "ready" || state === "failed") break;
     await new Promise((r) => setTimeout(r, 250));
+  }
+  const wallMs = Date.now() - uploadDoneAt;
+  const routineRole: "owner" | "member" =
+    actor === community.operator ? "owner" : "member";
+  const KNOWN_MEDIA_STATES = new Set([
+    "uploading",
+    "receiving",
+    "queued",
+    "processing",
+    "publishing",
+    "ready",
+    "failed",
+    "withdrawn",
+    "erased",
+    "expired",
+  ]);
+  const KNOWN_MEDIA_ERRORS = new Set([
+    "media_publication_pending",
+    "media_worker_interrupted",
+    "media_processing_lease_expired",
+    "media_public_posting_not_permitted",
+    "media_processor_unavailable",
+    "media_source_missing",
+    "media_recording_mismatch",
+    "media_rendition_mismatch",
+    "media_rendition_invalid",
+    "media_state_changed",
+    "media_publication_unavailable",
+    "dance_routine_projection_unavailable",
+  ]);
+  const classifyState = (value: unknown): string | null =>
+    value === undefined || value === null
+      ? null
+      : typeof value === "string" && KNOWN_MEDIA_STATES.has(value)
+        ? value
+        : "unknown";
+  const classifyError = (value: unknown): string | null =>
+    value === undefined || value === null
+      ? null
+      : typeof value === "string" && KNOWN_MEDIA_ERRORS.has(value)
+        ? value
+        : "unknown";
+  const safeInt = (value: unknown): number | null =>
+    typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+  if (state !== "ready") {
+    const diagNowMs = Date.now();
+    const expectedPostId = hashJson({
+      schema: "pirate.video-id/1",
+      communityId: community.communityId,
+      mediaId,
+    });
+    let mediaRowStatus: "present" | "absent" | "read_error" = "read_error";
+    let mediaRow:
+      | {
+          revision: number;
+          state: string;
+          ready_at: number;
+          expires_at: number;
+          body: string;
+        }
+      | undefined;
+    try {
+      mediaRow = await community.readSqliteRow<{
+        revision: number;
+        state: string;
+        ready_at: number;
+        expires_at: number;
+        body: string;
+      }>(
+        "SELECT revision, state, ready_at, expires_at, body FROM community_media WHERE id=?",
+        [mediaId],
+      );
+      mediaRowStatus = mediaRow ? "present" : "absent";
+    } catch {
+      mediaRowStatus = "read_error";
+    }
+    let mediaBodyStatus: "parsed" | "absent" | "parse_error" =
+      mediaRowStatus === "present" ? "parse_error" : "absent";
+    let parsedBody: {
+      attempts?: unknown;
+      error?: unknown;
+      claim?: unknown;
+      leaseUntil?: unknown;
+      videoPost?: {
+        routinePending?: unknown;
+        transactionHash?: unknown;
+        operation?: {
+          prepared_json?: unknown;
+          retryAt?: unknown;
+        };
+      };
+    } | null = null;
+    if (mediaRowStatus === "present" && typeof mediaRow?.body === "string") {
+      try {
+        const parsed = JSON.parse(mediaRow.body) as unknown;
+        if (parsed && typeof parsed === "object") {
+          parsedBody = parsed as NonNullable<typeof parsedBody>;
+          mediaBodyStatus = "parsed";
+        }
+      } catch {
+        parsedBody = null;
+        mediaBodyStatus = "parse_error";
+      }
+    }
+    let songPublicationJobsCount: number | null = null;
+    try {
+      const pubJobsCountRow = await community.readSqliteRow<{ count: number }>(
+        "SELECT count(*) AS count FROM publication_jobs",
+        [],
+      );
+      songPublicationJobsCount = safeInt(pubJobsCountRow?.count);
+    } catch {
+      songPublicationJobsCount = null;
+    }
+    const videoPost = parsedBody?.videoPost;
+    const op = videoPost?.operation;
+    const retryAtState:
+      | "no_operation"
+      | "missing"
+      | "null"
+      | "set"
+      | "unknown" = !op
+      ? "no_operation"
+      : !Object.hasOwn(op, "retryAt") || op.retryAt === undefined
+        ? "missing"
+        : op.retryAt === null
+          ? "null"
+          : typeof op.retryAt === "number" && Number.isSafeInteger(op.retryAt)
+            ? "set"
+            : "unknown";
+    const hex32 = (value: unknown): Hex | null =>
+      typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value)
+        ? (value as Hex)
+        : null;
+    const savedTxHash = hex32(videoPost?.transactionHash);
+    let preparedReplayKind:
+      | "absent"
+      | "same_signed_transaction"
+      | "never"
+      | "unknown" = "absent";
+    let preparedTxHash: Hex | null = null;
+    let alreadyPublishedHash: Hex | null = null;
+    if (typeof op?.prepared_json === "string") {
+      try {
+        const prepared = JSON.parse(op.prepared_json) as {
+          replay?: { kind?: unknown; transactionHash?: unknown };
+          payload?: { alreadyPublishedHash?: unknown };
+        };
+        if (prepared.replay?.kind === "same_signed_transaction") {
+          preparedReplayKind = "same_signed_transaction";
+          preparedTxHash = hex32(prepared.replay.transactionHash);
+        } else if (prepared.replay?.kind === "never") {
+          preparedReplayKind = "never";
+          alreadyPublishedHash = hex32(prepared.payload?.alreadyPublishedHash);
+        } else {
+          preparedReplayKind = "unknown";
+        }
+      } catch {
+        preparedReplayKind = "unknown";
+      }
+    }
+    const candidateTxHash = savedTxHash ?? preparedTxHash ?? alreadyPublishedHash;
+    const tipBlock = await community.anvilClient
+      .getBlockNumber({ cacheTime: 0 })
+      .catch(() => null);
+    const tipMinusOne = tipBlock !== null && tipBlock > 0n ? tipBlock - 1n : null;
+    const latestBlock = await community.anvilClient
+      .getBlock({ blockTag: "latest" })
+      .catch(() => null);
+    const postTimeoutLatestBlockSkewSec =
+      latestBlock !== null
+        ? Math.floor(diagNowMs / 1000) - Number(latestBlock.timestamp)
+        : null;
+    const [publisherNonceLatest, publisherNoncePending] = await Promise.all([
+      community.anvilClient
+        .getTransactionCount({
+          address: community.publisherWallet,
+          blockTag: "latest",
+        })
+        .catch(() => null),
+      community.anvilClient
+        .getTransactionCount({
+          address: community.publisherWallet,
+          blockTag: "pending",
+        })
+        .catch(() => null),
+    ]);
+    let expectedPostExists: boolean | null = null;
+    let expectedPostKind: number | null = null;
+    let expectedPostRevision: number | null = null;
+    try {
+      const postView = await community.anvilClient.readContract({
+        address: community.postsContract,
+        abi: postsAbi,
+        functionName: "getPost",
+        args: [community.communityId, expectedPostId],
+      });
+      expectedPostExists = true;
+      expectedPostKind = Number(postView.kind);
+      expectedPostRevision = Number(postView.revision);
+    } catch (error) {
+      const cause =
+        error instanceof BaseError
+          ? error.walk((e) => e instanceof ContractFunctionRevertedError)
+          : null;
+      expectedPostExists =
+        cause instanceof ContractFunctionRevertedError &&
+        cause.data?.errorName === "UnknownPost"
+          ? false
+          : null;
+    }
+    let receiptFound: boolean | null = null;
+    let receiptSuccess: boolean | null = null;
+    let receiptConfirmedAtTipMinusOne: boolean | null = null;
+    if (candidateTxHash) {
+      try {
+        const receipt = await community.anvilClient.getTransactionReceipt({
+          hash: candidateTxHash,
+        });
+        receiptFound = true;
+        receiptSuccess = receipt.status === "success";
+        receiptConfirmedAtTipMinusOne =
+          tipMinusOne !== null ? receipt.blockNumber <= tipMinusOne : null;
+      } catch (error) {
+        receiptFound =
+          error instanceof TransactionReceiptNotFoundError ? false : null;
+      }
+    }
+    const leaseUntil = safeInt(parsedBody?.leaseUntil);
+    console.error(
+      JSON.stringify({
+        event: "dance-routine-media-failure-diag",
+        routineRole,
+        httpState: classifyState(state),
+        httpError: classifyError(failure),
+        polls,
+        wallMs,
+        renderedUploadsCount: community.renderedUploads().length,
+        mediaRowStatus,
+        mediaBodyStatus,
+        durableState:
+          mediaRowStatus === "present" ? classifyState(mediaRow?.state) : null,
+        revision: mediaRowStatus === "present" ? safeInt(mediaRow?.revision) : null,
+        attempts:
+          mediaBodyStatus === "parsed" ? safeInt(parsedBody?.attempts) : null,
+        durableError:
+          mediaBodyStatus === "parsed" ? classifyError(parsedBody?.error) : null,
+        claimPresent:
+          mediaBodyStatus === "parsed" ? Boolean(parsedBody?.claim) : null,
+        leaseRemainingMs: leaseUntil !== null ? leaseUntil - diagNowMs : null,
+        readyAtSet:
+          mediaRowStatus === "present"
+            ? Boolean(mediaRow && mediaRow.ready_at > 0)
+            : null,
+        videoPostPresent:
+          mediaBodyStatus === "parsed" ? Boolean(videoPost) : null,
+        routinePending:
+          typeof videoPost?.routinePending === "boolean"
+            ? videoPost.routinePending
+            : null,
+        operationPresent: mediaBodyStatus === "parsed" ? Boolean(op) : null,
+        retryAtState: mediaBodyStatus === "parsed" ? retryAtState : null,
+        retryAtRemainingMs:
+          retryAtState === "set" && typeof op?.retryAt === "number"
+            ? op.retryAt - diagNowMs
+            : null,
+        savedTxHashPresent:
+          mediaBodyStatus === "parsed" ? Boolean(savedTxHash) : null,
+        preparedReplayKind:
+          mediaBodyStatus === "parsed" ? preparedReplayKind : null,
+        preparedTxHashPresent:
+          mediaBodyStatus === "parsed" ? Boolean(preparedTxHash) : null,
+        alreadyPublishedHashPresent:
+          mediaBodyStatus === "parsed" ? Boolean(alreadyPublishedHash) : null,
+        songPublicationJobsCount,
+        expectedPostExists,
+        expectedPostKind,
+        expectedPostRevision,
+        tipBlock: tipBlock !== null ? Number(tipBlock) : null,
+        tipMinusOne: tipMinusOne !== null ? Number(tipMinusOne) : null,
+        postTimeoutLatestBlockSkewSec,
+        publisherNonceLatest,
+        publisherNoncePending,
+        receiptFound,
+        receiptSuccess,
+        receiptConfirmedAtTipMinusOne,
+        scheduledWakeObservableInDb: false,
+      }),
+    );
   }
   assert.equal(state, "ready", `routine media state=${state} error=${failure}`);
 

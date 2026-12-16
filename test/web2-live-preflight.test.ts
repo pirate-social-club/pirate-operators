@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { keccak256, type Hex } from "viem";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
   inspectInstalledLiveReadiness,
@@ -14,6 +16,12 @@ import {
   verifyLiveBroadcastReadback,
 } from "../deploy/linux/web2-live-preflight.ts";
 import { parseLivePreflightCliArgs } from "../deploy/linux/web2-live-preflight-cli.ts";
+import { CommunityError } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { LIVE_BROADCAST_VERSION, type LiveBroadcastView } from "../packages/community/live.ts";
+import { communityLiveApi } from "../services/community-live.ts";
+import { createSwarmLiveTransport, swarmConfiguration } from "../services/community-live-swarm.ts";
+import { communityRuntime } from "./community-runtime.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../deploy/linux/web2-live-preflight-cli.ts", import.meta.url));
 const SYNTHETIC_FEED_KEY = "11".repeat(32);
@@ -263,7 +271,7 @@ test("inspectSwarmNodeAndPostage enforces HTTPS, node-only auth, 0600 token cust
         assert.equal(passReport.peerCount, 2);
         assert.equal(passReport.postage.usable, true);
         assert.equal(passReport.postage.depth, 22);
-        assert.equal(passReport.authHeaderSentToNodeOnly, true);
+        assert.equal("authHeaderSentToNodeOnly" in passReport, false);
         assert.deepEqual(seenAuthHeaders, [
           `Bearer ${SYNTHETIC_AUTH_TOKEN}`,
           `Bearer ${SYNTHETIC_AUTH_TOKEN}`,
@@ -384,6 +392,7 @@ test("verifyLiveBroadcastReadback verifies live, ended, expired, anonymous heade
           assert.equal(liveA.endlistPresent, false);
           assert.equal(liveA.segmentsVerified, 3);
           assert.equal(liveA.publicJsonClean, true);
+          assert.equal("anonymousHeadersEnforced" in liveA, false);
           assert.equal(JSON.stringify(liveA), JSON.stringify(liveB), "verification artifact must be deterministic");
 
           mode = "ended";
@@ -506,6 +515,276 @@ test("verifyLiveBroadcastReadback rejects protocol-relative HLS URI escaping gat
       );
     },
   );
+});
+
+test("verifyLiveBroadcastReadback pins real communityLiveApi and createSwarmLiveTransport playlist output with and without a separate gateway", async (t) => {
+  const LOCAL_COMMUNITY_ID = ("0x" + "66".repeat(32)) as Hex;
+  const SWARM_COMMUNITY_ID = ("0x" + "99".repeat(32)) as Hex;
+  const LOCAL_POST_ID = ("0x" + "77".repeat(32)) as Hex;
+  const SWARM_POST_ID = ("0x" + "88".repeat(32)) as Hex;
+  const INIT_BYTES = new TextEncoder().encode("real-product-init-bytes");
+  const SEG1_BYTES = new TextEncoder().encode("real-product-segment-1-bytes");
+  const PLAYLIST_TEXT = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n';
+  const expectedInitRef = createHash("sha256").update(INIT_BYTES).digest("hex");
+  const expectedSeg1Ref = createHash("sha256").update(SEG1_BYTES).digest("hex");
+
+  const uploads = new Map<string, Buffer>();
+  const socChunks = new Map<string, Buffer>();
+  const feeds = new Map<string, { payload: Buffer; index: number }>();
+  const fetchedPublicSegments: string[] = [];
+  const fetchedGatewaySegments: string[] = [];
+
+  const community = await communityRuntime();
+  let transport: ReturnType<typeof createSwarmLiveTransport> | undefined;
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    transport?.close();
+    await community.dispose();
+  };
+  t.after(cleanup);
+
+  await withHttpServer(
+    (req, res) => {
+      const url = new URL(req.url ?? "/", "http://gateway.fixture");
+      if (req.method === "GET" && url.pathname.startsWith("/bzz/")) {
+        const ref = url.pathname.split("/")[2]!;
+        const data = uploads.get(ref);
+        if (data) {
+          fetchedGatewaySegments.push(url.pathname);
+          res.setHeader("content-type", "video/iso.segment");
+          res.end(data);
+          return;
+        }
+      }
+      res.statusCode = 404;
+      res.end("not_found");
+    },
+    async (gatewayUrl) => {
+      await withHttpServer(
+        (req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+          req.on("end", () => {
+            const url = new URL(req.url ?? "/", "http://bee-node.fixture");
+            const body = Buffer.concat(chunks);
+            if (req.method === "POST" && url.pathname === "/bzz") {
+              const reference = createHash("sha256").update(body).digest("hex");
+              uploads.set(reference, body);
+              res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ reference }));
+              return;
+            }
+            if (req.method === "GET" && url.pathname.startsWith("/bzz/")) {
+              const data = uploads.get(url.pathname.split("/")[2]!);
+              res.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+              return;
+            }
+            if (req.method === "POST" && url.pathname.startsWith("/soc/")) {
+              const owner = url.pathname.split("/")[2]!;
+              const identifier = url.pathname.split("/")[3]!;
+              const signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
+              const prior = feeds.get(owner);
+              const index = prior ? prior.index + 1 : 0;
+              feeds.set(owner, { payload: body.subarray(8), index });
+              if (/^[0-9a-fA-F]{64}$/.test(identifier) && /^[0-9a-fA-F]{40}$/.test(owner) && /^[0-9a-fA-F]{130}$/.test(signature)) {
+                const address = keccak256(`0x${identifier}${owner}` as Hex).slice(2);
+                socChunks.set(address, Buffer.concat([Buffer.from(identifier, "hex"), Buffer.from(signature, "hex"), body]));
+              }
+              res.writeHead(201, { "content-type": "application/json" }).end(
+                JSON.stringify({ reference: createHash("sha256").update(body).digest("hex") }),
+              );
+              return;
+            }
+            if (req.method === "GET" && url.pathname.startsWith("/chunks/")) {
+              const data = socChunks.get(url.pathname.split("/")[2]!);
+              res.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+              return;
+            }
+            if (req.method === "GET" && url.pathname.startsWith("/feeds/")) {
+              const feed = feeds.get(url.pathname.split("/")[2]!);
+              if (!feed) { res.writeHead(404).end(); return; }
+              res.writeHead(200, {
+                "content-type": "application/octet-stream",
+                "swarm-feed-index": feed.index.toString(16).padStart(16, "0"),
+                "swarm-feed-index-next": (feed.index + 1).toString(16).padStart(16, "0"),
+              }).end(feed.payload);
+              return;
+            }
+            res.writeHead(404).end();
+          });
+        },
+        async (nodeUrl) => {
+          const swarmCfg = swarmConfiguration(
+            {
+              LIVE_HOST_WALLET: SYNTHETIC_WALLET,
+              LIVE_SWARM_NODE_URL: nodeUrl,
+              LIVE_SWARM_GATEWAY_URL: gatewayUrl,
+              LIVE_SWARM_POSTAGE_BATCH_ID: SYNTHETIC_BATCH_ID,
+              LIVE_SWARM_FEED_PRIVATE_KEY: SYNTHETIC_FEED_KEY,
+            },
+            { allowLoopbackHttp: true },
+          );
+          assert(swarmCfg, "expected valid Swarm transport configuration");
+          transport = createSwarmLiveTransport(community.db, community.media, swarmCfg, { recoverOnStart: false });
+
+          const now = Date.now();
+          const insertBroadcast = async (broadcast: LiveBroadcastView) => {
+            await community.db.prepare(
+              `INSERT INTO live_broadcasts
+               (community_id,broadcast_id,setup_id,account_id,author_id,post_id,slug,admission_state,broadcast_json,revision,admitted_at_ms,created_at_ms,updated_at_ms)
+               VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?)`,
+            ).bind(
+              broadcast.communityId, broadcast.id, broadcast.setupId, broadcast.accountId, null,
+              broadcast.postId, broadcast.slug, "live", JSON.stringify(broadcast),
+              broadcast.startedAtMs, broadcast.createdAtMs, broadcast.updatedAtMs,
+            ).run();
+          };
+
+          const localBroadcast: LiveBroadcastView = {
+            schema: LIVE_BROADCAST_VERSION,
+            id: "11111111-1111-4111-8111-111111111111",
+            setupId: "22222222-2222-4222-8222-222222222222",
+            communityId: LOCAL_COMMUNITY_ID,
+            accountId: "account-host-1",
+            postId: LOCAL_POST_ID,
+            slug: "live-local-product",
+            postPath: "/posts/live-local-product",
+            title: "Real local-service broadcast",
+            state: "live",
+            startedAtMs: now,
+            replayUntilMs: now + 72 * 3600 * 1000,
+            playlistPath: "live.m3u8",
+            mediaTransport: "local-service",
+            createdAtMs: now,
+            updatedAtMs: now,
+          };
+          await community.media.put(`live/${LOCAL_COMMUNITY_ID}/broadcast/${localBroadcast.id}/media/init.m4s`, INIT_BYTES);
+          await community.media.put(`live/${LOCAL_COMMUNITY_ID}/broadcast/${localBroadcast.id}/media/segment-1.m4s`, SEG1_BYTES);
+          await community.media.put(`live/${LOCAL_COMMUNITY_ID}/broadcast/${localBroadcast.id}/media/live.m3u8`, PLAYLIST_TEXT);
+          await insertBroadcast(localBroadcast);
+
+          const swarmBroadcast: LiveBroadcastView = {
+            schema: LIVE_BROADCAST_VERSION,
+            id: "33333333-3333-4333-8333-333333333333",
+            setupId: "44444444-4444-4444-8444-444444444444",
+            communityId: SWARM_COMMUNITY_ID,
+            accountId: "account-host-1",
+            postId: SWARM_POST_ID,
+            slug: "live-swarm-product",
+            postPath: "/posts/live-swarm-product",
+            title: "Real Swarm broadcast",
+            state: "live",
+            startedAtMs: now,
+            replayUntilMs: now + 72 * 3600 * 1000,
+            playlistPath: "live.m3u8",
+            mediaTransport: "swarm",
+            createdAtMs: now,
+            updatedAtMs: now,
+          };
+          await insertBroadcast(swarmBroadcast);
+          await transport.accept({ broadcast: swarmBroadcast, path: "init.m4s", bytes: INIT_BYTES, contentType: "video/mp4" });
+          await transport.accept({ broadcast: swarmBroadcast, path: "segment-1.m4s", bytes: SEG1_BYTES, contentType: "video/mp4" });
+          await transport.accept({
+            broadcast: swarmBroadcast,
+            path: "live.m3u8",
+            bytes: new TextEncoder().encode(PLAYLIST_TEXT),
+            contentType: "application/vnd.apple.mpegurl",
+          });
+          await transport.drain(swarmBroadcast);
+
+          let publicOrigin = "";
+          await withHttpServer(
+            (req, res) => {
+              const pathname = new URL(req.url ?? "/", publicOrigin).pathname;
+              if (pathname.endsWith(".m4s")) fetchedPublicSegments.push(pathname);
+              void (async () => {
+                try {
+                  const apiRes = await communityLiveApi(
+                    new Request(`${publicOrigin}${pathname}`, { method: req.method ?? "GET" }),
+                    { DB: community.db, MEDIA: community.media },
+                    { communityId: pathname.includes(SWARM_POST_ID) ? SWARM_COMMUNITY_ID : LOCAL_COMMUNITY_ID, origin: publicOrigin },
+                    (body, status = 200) => Response.json(body, { status }),
+                    async () => ({ config: {} as CommunityConfig, ports: { liveTransport: transport, allowLocalDiskFixture: true } }),
+                  );
+                  if (!apiRes) { res.writeHead(404).end("not_found"); return; }
+                  const outHeaders: Record<string, string> = {};
+                  apiRes.headers.forEach((v, k) => { outHeaders[k] = v; });
+                  res.writeHead(apiRes.status, outHeaders).end(Buffer.from(await apiRes.arrayBuffer()));
+                } catch (err) {
+                  if (err instanceof CommunityError) {
+                    res.writeHead(err.status, { "content-type": "application/json" }).end(JSON.stringify({ error: err.code }));
+                  } else {
+                    res.writeHead(500).end("internal_error");
+                  }
+                }
+              })();
+            },
+            async (publicBaseUrl) => {
+              publicOrigin = publicBaseUrl;
+
+              // 1. Real local-service relative playlist without separate gatewayUrl: resolves against playlistUrl on publicBaseUrl.
+              const relNoGw = await verifyLiveBroadcastReadback({
+                publicBaseUrl,
+                postId: LOCAL_POST_ID,
+                expectedState: "live",
+                allowLoopbackHttpForTest: true,
+              });
+              assert.equal(relNoGw.ok, true);
+              assert.equal(relNoGw.segmentsVerified, 2);
+              assert.equal(relNoGw.publicJsonClean, true);
+              assert.deepEqual(fetchedPublicSegments, [
+                `/api/public/live/${LOCAL_POST_ID}/init.m4s`,
+                `/api/public/live/${LOCAL_POST_ID}/segment-1.m4s`,
+              ]);
+              assert.equal(fetchedGatewaySegments.length, 0);
+
+              // 2. Real local-service relative playlist with separate gatewayUrl: resolves against playlistUrl (publicBaseUrl) and fails gateway pinning.
+              const pubBefore = fetchedPublicSegments.length;
+              const relWithGw = await verifyLiveBroadcastReadback({
+                publicBaseUrl,
+                gatewayUrl,
+                postId: LOCAL_POST_ID,
+                expectedState: "live",
+                allowLoopbackHttpForTest: true,
+              });
+              assert.equal(relWithGw.ok, false);
+              assert.equal(relWithGw.checks.find((c) => c.name === "gateway_segments")?.ok, false);
+              assert.equal(fetchedGatewaySegments.length, 0, "relative playlist URIs must not be rewritten onto gatewayUrl");
+              assert.equal(fetchedPublicSegments.length, pubBefore, "off-gateway relative URIs must not be fetched");
+
+              // 3. Real Swarm-rewritten absolute playlist with separate gatewayUrl: matches gatewayUrl.origin and fetches real /bzz/<ref>/.
+              const absWithGw = await verifyLiveBroadcastReadback({
+                publicBaseUrl,
+                gatewayUrl,
+                postId: SWARM_POST_ID,
+                expectedState: "live",
+                allowLoopbackHttpForTest: true,
+              });
+              assert.equal(absWithGw.ok, true);
+              assert.equal(absWithGw.segmentsVerified, 2);
+              assert.equal(absWithGw.publicJsonClean, true);
+              assert.deepEqual(fetchedGatewaySegments, [`/bzz/${expectedInitRef}/`, `/bzz/${expectedSeg1Ref}/`]);
+
+              // 4. Real Swarm-rewritten absolute playlist without separate gatewayUrl: fetches real absolute /bzz/<ref>/ URIs directly.
+              const gwBefore = fetchedGatewaySegments.length;
+              const absNoGw = await verifyLiveBroadcastReadback({
+                publicBaseUrl,
+                postId: SWARM_POST_ID,
+                expectedState: "live",
+                allowLoopbackHttpForTest: true,
+              });
+              assert.equal(absNoGw.ok, true);
+              assert.equal(absNoGw.segmentsVerified, 2);
+              assert.equal(absNoGw.publicJsonClean, true);
+              assert.equal(fetchedGatewaySegments.length, gwBefore + 2);
+            },
+          );
+        },
+      );
+    },
+  );
+  await cleanup();
 });
 
 test("CLI enforces modes, exit codes, 0600 O_EXCL|O_NOFOLLOW --output, and zero secret/path echoes", async () => {

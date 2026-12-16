@@ -47,6 +47,9 @@ import {
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
   classifyObserveFailure,
   isActivationPendingError,
+  isWeb2SessionEnded,
+  isWeb2TransportError,
+  Web2TransportError,
   safeErrorCode,
   stoppedFailureFromError,
   stoppedStatusPresentation,
@@ -174,6 +177,189 @@ test("safe_block_pending observation policy polls across >15s and 12-15m window 
     temporaryLimit: 5,
   });
   assert.equal(reverted.tolerate, false);
+});
+
+test("Web2TransportError is tolerated only for audited read-only observations, refused for activation-reconcile and generic errors", async () => {
+  // Audited read-only keys ("register-host", "install-observe") tolerate Web2TransportError within temporaryLimit (1..5), stop on 6th.
+  for (const key of ["register-host", "install-observe"] as const) {
+    let count = 0;
+    for (let i = 1; i <= 5; i++) {
+      const err = new Web2TransportError("The reply is unknown.");
+      assert.equal(isWeb2TransportError(err), true);
+      const d = classifyObserveFailure({ key, error: err, temporaryCount: count, temporaryLimit: 5 });
+      assert.equal(d.tolerate, true, `${key} attempt ${i}`);
+      assert.equal(d.nextTemporaryCount, i);
+      count = d.nextTemporaryCount;
+    }
+    const sixth = classifyObserveFailure({
+      key,
+      error: new Web2TransportError("The reply is unknown."),
+      temporaryCount: count,
+      temporaryLimit: 5,
+    });
+    assert.equal(sixth.tolerate, false, `${key} 6th must stop`);
+    assert.equal(sixth.nextTemporaryCount, 6);
+  }
+
+  // Side-effecting reconcile keys refuse Web2TransportError immediately while preserving 503 tolerance.
+  for (const key of ["activation-reconcile", "register-confirm", "topup-confirm"] as const) {
+    const refused = classifyObserveFailure({
+      key,
+      error: new Web2TransportError("The reply is unknown."),
+      temporaryCount: 0,
+      temporaryLimit: 5,
+    });
+    assert.equal(refused.tolerate, false, `${key} must refuse transport retry`);
+    const existing503 = classifyObserveFailure({
+      key,
+      error: Object.assign(new Error("rpc down"), { status: 503, code: "web2_activation_directory_unavailable" }),
+      temporaryCount: 0,
+      temporaryLimit: 5,
+    });
+    assert.equal(existing503.tolerate, true, `${key} preserves existing 503 tolerance`);
+  }
+
+  // Generic statusless errors and plain objects are never matched as Web2TransportError.
+  for (const generic of [
+    new Error("The reply is unknown."),
+    new TypeError("Failed to fetch"),
+    Object.assign(new Error("spoofed"), { web2Transport: true }),
+  ]) {
+    assert.equal(isWeb2TransportError(generic), false);
+    assert.equal(
+      classifyObserveFailure({ key: "register-host", error: generic, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+      false,
+    );
+  }
+
+  // Client fetch rejection throws Web2TransportError; stoppedFailureFromError keeps safe fallback.
+  const fetchAbortClient = createWeb2WizardClient(async () => {
+    throw new TypeError("aborted");
+  });
+  await assert.rejects(
+    () => fetchAbortClient.state(),
+    (err: unknown) => {
+      assert.equal(isWeb2TransportError(err), true);
+      assert.deepEqual(stoppedFailureFromError(err), { kind: "stopped", message: "This step did not complete." });
+      return true;
+    },
+  );
+
+  // Interrupted reader.read() after 200 (ok) headers throws Web2TransportError (tolerated for audited reads, refused for activation-reconcile).
+  const bodyAbortClient = createWeb2WizardClient(async () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.error(new TypeError("stream aborted"));
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    ),
+  );
+  await assert.rejects(
+    () => bodyAbortClient.state(),
+    (err: unknown) => {
+      assert.equal(isWeb2TransportError(err), true);
+      assert.equal(
+        classifyObserveFailure({ key: "register-host", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+        true,
+      );
+      assert.equal(
+        classifyObserveFailure({ key: "activation-reconcile", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+        false,
+      );
+      assert.deepEqual(stoppedFailureFromError(err), { kind: "stopped", message: "This step did not complete." });
+      return true;
+    },
+  );
+
+  // Interrupted reader.read() after non-OK HTTP headers (401, 403, 409) always throws Web2TransportError
+  // with .status preserved: 401 still ends the session before transient (web2-wizard.tsx:312);
+  // 409/403 continue on audited register-host/install-observe (within temporaryLimit; followed by api.state() check)
+  // and stop immediately on activation-reconcile.
+  for (const status of [401, 403, 409, 503] as const) {
+    const httpAbortClient = createWeb2WizardClient(async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new TypeError("stream aborted"));
+          },
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await assert.rejects(
+      () => httpAbortClient.state(),
+      (err: unknown) => {
+        assert.equal(isWeb2TransportError(err), true, `HTTP ${status} interrupted body throws Web2TransportError`);
+        assert.equal((err as { status?: number }).status, status);
+        assert.equal(isWeb2SessionEnded(err), status === 401);
+        assert.equal(
+          classifyObserveFailure({ key: "register-host", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+          true,
+        );
+        assert.equal(
+          classifyObserveFailure({ key: "activation-reconcile", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+          false,
+        );
+        return true;
+      },
+    );
+  }
+
+  // A complete (untyped) HTTP 503 on activation-reconcile retains existing 503 tolerance.
+  const complete503Client = createWeb2WizardClient(async () =>
+    new Response(JSON.stringify({ code: "web2_activation_directory_unavailable", error: "Temporary outage." }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    }),
+  );
+  await assert.rejects(
+    () => complete503Client.state(),
+    (err: unknown) => {
+      assert.equal(isWeb2TransportError(err), false);
+      assert.equal((err as { status?: number }).status, 503);
+      assert.equal(
+        classifyObserveFailure({ key: "activation-reconcile", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+        true,
+      );
+      return true;
+    },
+  );
+
+  // Over-limit body and malformed JSON reject distinctly (never Web2TransportError, never tolerated).
+  const overLimitClient = createWeb2WizardClient(async () =>
+    new Response(new Uint8Array(262145), { status: 200, headers: { "content-type": "application/json" } }),
+  );
+  await assert.rejects(
+    () => overLimitClient.state(),
+    (err: unknown) => {
+      assert.equal(isWeb2TransportError(err), false);
+      assert.equal(err instanceof Error && err.message, "The runner response exceeds the setup limit.");
+      assert.equal(
+        classifyObserveFailure({ key: "register-host", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+        false,
+      );
+      return true;
+    },
+  );
+
+  const badJsonClient = createWeb2WizardClient(async () =>
+    new Response("{bad", { status: 200, headers: { "content-type": "application/json" } }),
+  );
+  await assert.rejects(
+    () => badJsonClient.state(),
+    (err: unknown) => {
+      assert.equal(isWeb2TransportError(err), false);
+      assert.equal((err as { status?: number }).status, 200);
+      assert.equal(err instanceof Error && err.message, "The runner reply is incomplete. Reconcile the original request.");
+      assert.equal(
+        classifyObserveFailure({ key: "register-host", error: err, temporaryCount: 0, temporaryLimit: 5 }).tolerate,
+        false,
+      );
+      return true;
+    },
+  );
 });
 
 test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw assertions, and surfaces codes through client", async (t: TestContext) => {

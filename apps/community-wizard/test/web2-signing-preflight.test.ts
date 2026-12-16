@@ -215,3 +215,78 @@ test("createWeb2SigningWindow rejects connected zero-address with web2_wallet_wi
   await assert.rejects(() => w3.connect(), /web2_wallet_signing_unavailable/);
   assert.equal(popupClosedCount, 3);
 });
+
+test("createWeb2SigningWindow waits past 30 minutes after ready, retains 10s ready timeout and closed-window detection", async (t) => {
+  const signingOrigin = "https://signing.fixture.example";
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  let popupClosed = false;
+  let popupCloseCount = 0;
+  let currentPopup: {
+    closed: boolean;
+    close(): void;
+    postMessage(): void;
+  };
+  const fakeWindow = {
+    location: { origin: "http://127.0.0.1:4173" },
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener(type: string, fn: (event: unknown) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    open() {
+      popupClosed = false;
+      currentPopup = {
+        get closed() {
+          return popupClosed;
+        },
+        close() {
+          popupClosed = true;
+          popupCloseCount++;
+        },
+        postMessage() {},
+      };
+      return currentPopup;
+    },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  try {
+    // 1) After ready, default window has no 30-minute cutoff and settles when closed.
+    const wallet = createWeb2SigningWindow({ signingOrigin });
+    let settled = false;
+    const pending = wallet.connect().then(
+      () => {
+        settled = true;
+        return "connected";
+      },
+      (err: unknown) => {
+        settled = true;
+        return err instanceof Error ? err.message : String(err);
+      },
+    );
+    for (const fn of listeners.get("message") ?? []) {
+      fn({ source: currentPopup!, origin: signingOrigin, data: { protocol: MOSS_WINDOW_PROTOCOL, kind: "ready" } });
+    }
+    t.mock.timers.tick(31 * 60_000);
+    await Promise.resolve();
+    assert.equal(settled, false);
+
+    popupClosed = true;
+    t.mock.timers.tick(100);
+    assert.equal(await pending, "web2_wallet_window_cancelled");
+
+    // 2) Without ready, 10s ready deadline still fails closed and closes the popup.
+    const closesBefore = popupCloseCount;
+    const unready = wallet.connect();
+    t.mock.timers.tick(10_000);
+    await assert.rejects(unready, /web2_wallet_signing_unavailable/);
+    assert.equal(popupCloseCount, closesBefore + 1);
+  } finally {
+    t.mock.timers.reset();
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});

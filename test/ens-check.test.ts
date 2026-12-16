@@ -365,3 +365,317 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
     /ens_rpc_redirect_blocked/,
   );
 });
+
+const PARENT_EXTENDED_RESOLVER = "0x3071ad643ce4ed8b3d67b289845b45db82b068a4";
+const ERC165_ABI = parseAbi([
+  "function supportsInterface(bytes4 interfaceID) view returns (bool)",
+]);
+const EXTENDED_RESOLVER_ABI = parseAbi([
+  "function resolve(bytes name, bytes data) view returns (bytes)",
+]);
+
+function dnsEncode(name: string): Hex {
+  const enc = new TextEncoder();
+  const labels = name.split(".").map((l) => enc.encode(l));
+  const out = new Uint8Array(labels.reduce((n, b) => n + 1 + b.byteLength, 1));
+  let offset = 0;
+  for (const label of labels) {
+    out[offset] = label.byteLength;
+    out.set(label, offset + 1);
+    offset += 1 + label.byteLength;
+  }
+  out[offset] = 0;
+  return toHex(out);
+}
+
+function createEnsip10RpcMock(options: {
+  resolversByNode: Record<string, Hex>;
+  supportsExtended?: boolean | "empty";
+  supportsError?: { code: number; message: string; data?: Hex };
+  extendedContenthash?: Hex;
+  rawExtendedResult?: Hex;
+  extendedOuterBytes?: Hex;
+  extendedError?: { code: number; message: string; data?: Hex };
+  onCall?: (to: string, data: Hex) => void;
+}): typeof fetch {
+  return async (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    assert.equal(req.method, "POST");
+    assert.equal(req.redirect, "manual");
+    const body = (await req.json()) as {
+      jsonrpc: string;
+      id: number;
+      method: string;
+      params: unknown[];
+    };
+    if (body.method === "eth_chainId") {
+      return json({ jsonrpc: "2.0", id: body.id, result: "0x1" });
+    }
+    if (body.method === "eth_getBlockByNumber") {
+      assert.deepEqual(body.params, ["safe", false]);
+      return json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { number: SAFE_BLOCK_NUMBER, hash: SAFE_BLOCK_HASH },
+      });
+    }
+    if (body.method === "eth_call") {
+      const [callObj, blockParam] = body.params as [{ to: string; data: Hex }, unknown];
+      assert.deepEqual(blockParam, {
+        blockHash: SAFE_BLOCK_HASH,
+        requireCanonical: true,
+      });
+      const to = callObj.to.toLowerCase();
+      options.onCall?.(to, callObj.data);
+      if (to === ENS_REGISTRY) {
+        const queriedNode = ("0x" + callObj.data.slice(10)).toLowerCase();
+        const addr =
+          options.resolversByNode[queriedNode] ??
+          "0x0000000000000000000000000000000000000000";
+        return json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: encodeAbiParameters([{ type: "address" }], [addr]),
+        });
+      }
+      if (callObj.data.toLowerCase().startsWith("0x01ffc9a7")) {
+        if (options.supportsError) {
+          return json({ jsonrpc: "2.0", id: body.id, error: options.supportsError });
+        }
+        if (options.supportsExtended === "empty") {
+          return json({ jsonrpc: "2.0", id: body.id, result: "0x" });
+        }
+        return json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: encodeAbiParameters(
+            [{ type: "bool" }],
+            [options.supportsExtended ?? true],
+          ),
+        });
+      }
+      if (callObj.data.toLowerCase().startsWith("0x9061b923")) {
+        if (options.extendedError) {
+          return json({ jsonrpc: "2.0", id: body.id, error: options.extendedError });
+        }
+        if (options.rawExtendedResult !== undefined) {
+          return json({ jsonrpc: "2.0", id: body.id, result: options.rawExtendedResult });
+        }
+        const inner =
+          options.extendedOuterBytes ??
+          encodeAbiParameters([{ type: "bytes" }], [options.extendedContenthash ?? "0x"]);
+        return json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: encodeAbiParameters([{ type: "bytes" }], [inner]),
+        });
+      }
+    }
+    throw new Error(`unexpected rpc method ${body.method}`);
+  };
+}
+
+test("checkEnsContent resolves absent leaf via nearest ENSIP-10 parent extended resolver at same canonical safe block", async () => {
+  const leafName = "community-alpha.eth";
+  const leafNode = namehash(leafName);
+  const ethNode = namehash("eth");
+  const calls: Array<{ to: string; data: Hex }> = [];
+
+  const found = await checkEnsContent(
+    baseInput({
+      ens: "Community-Alpha.eth",
+      fetcher: createEnsip10RpcMock({
+        resolversByNode: {
+          [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
+        },
+        extendedContenthash: KEY_A.contenthash,
+        onCall: (to, data) => calls.push({ to, data }),
+      }),
+    }),
+  );
+
+  assert.equal(found, "found");
+  const expectedContenthashCall = encodeFunctionData({
+    abi: RESOLVER_ABI,
+    functionName: "contenthash",
+    args: [leafNode],
+  });
+  assert.deepEqual(calls, [
+    {
+      to: ENS_REGISTRY,
+      data: encodeFunctionData({ abi: REGISTRY_ABI, functionName: "resolver", args: [leafNode] }),
+    },
+    {
+      to: ENS_REGISTRY,
+      data: encodeFunctionData({ abi: REGISTRY_ABI, functionName: "resolver", args: [ethNode] }),
+    },
+    {
+      to: PARENT_EXTENDED_RESOLVER,
+      data: encodeFunctionData({ abi: ERC165_ABI, functionName: "supportsInterface", args: ["0x9061b923"] }),
+    },
+    {
+      to: PARENT_EXTENDED_RESOLVER,
+      data: encodeFunctionData({
+        abi: EXTENDED_RESOLVER_ABI,
+        functionName: "resolve",
+        args: [dnsEncode(leafName), expectedContenthashCall],
+      }),
+    },
+  ]);
+
+  // 3LD stops at nearest non-zero parent without walking to .eth
+  const subName = "sub.community-alpha.eth";
+  const subNode = namehash(subName);
+  const nearestResolver = "0x1111111111111111111111111111111111111111";
+  const subCalls: Array<{ to: string; data: Hex }> = [];
+  const subFound = await checkEnsContent(
+    baseInput({
+      ens: subName,
+      fetcher: createEnsip10RpcMock({
+        resolversByNode: {
+          [leafNode.toLowerCase()]: nearestResolver,
+          [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
+        },
+        extendedContenthash: KEY_A.contenthash,
+        onCall: (to, data) => subCalls.push({ to, data }),
+      }),
+    }),
+  );
+  assert.equal(subFound, "found");
+  assert.equal(subCalls.length, 4);
+  assert.equal(subCalls[0].to, ENS_REGISTRY);
+  assert.equal(subCalls[1].to, ENS_REGISTRY);
+  assert.equal(subCalls[2].to, nearestResolver);
+  assert.equal(subCalls[3].to, nearestResolver);
+  assert.equal(
+    subCalls[3].data,
+    encodeFunctionData({
+      abi: EXTENDED_RESOLVER_ABI,
+      functionName: "resolve",
+      args: [
+        dnsEncode(subName),
+        encodeFunctionData({ abi: RESOLVER_ABI, functionName: "contenthash", args: [subNode] }),
+      ],
+    }),
+  );
+
+  // Absent leaf + parent extended resolver with wrong record -> elsewhere
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: leafName,
+        fetcher: createEnsip10RpcMock({
+          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+          extendedContenthash: KEY_B.contenthash,
+        }),
+      }),
+    ),
+    "elsewhere",
+  );
+
+  // Absent leaf + no resolver anywhere -> missing
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: subName,
+        fetcher: createEnsip10RpcMock({ resolversByNode: {} }),
+      }),
+    ),
+    "missing",
+  );
+
+  // Absent leaf + nearest parent does not support 0x9061b923 -> missing (no walk past nearest)
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: subName,
+        fetcher: createEnsip10RpcMock({
+          resolversByNode: {
+            [leafNode.toLowerCase()]: nearestResolver,
+            [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
+          },
+          supportsExtended: false,
+        }),
+      }),
+    ),
+    "missing",
+  );
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: leafName,
+        fetcher: createEnsip10RpcMock({
+          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+          supportsExtended: "empty",
+        }),
+      }),
+    ),
+    "missing",
+  );
+
+  // Absent leaf + extended resolver returns empty outer or empty inner contenthash -> missing
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: leafName,
+        fetcher: createEnsip10RpcMock({
+          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+          extendedOuterBytes: "0x",
+        }),
+      }),
+    ),
+    "missing",
+  );
+  assert.equal(
+    await checkEnsContent(
+      baseInput({
+        ens: leafName,
+        fetcher: createEnsip10RpcMock({
+          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+          extendedContenthash: "0x",
+        }),
+      }),
+    ),
+    "missing",
+  );
+
+  // Extended resolver OffchainLookup fails closed with ens_ccip_not_supported and zero gateway calls
+  const ccipUrls: string[] = [];
+  const ccipParentMock = createEnsip10RpcMock({
+    resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+    extendedError: {
+      code: 3,
+      message: "execution reverted: OffchainLookup",
+      data: ("0x556f1830" + "00".repeat(64)) as Hex,
+    },
+  });
+  await assert.rejects(
+    () =>
+      checkEnsContent(
+        baseInput({
+          ens: leafName,
+          fetcher: async (input, init) => {
+            ccipUrls.push(input instanceof Request ? input.url : String(input));
+            return ccipParentMock(input, init);
+          },
+        }),
+      ),
+    /ens_ccip_not_supported/,
+  );
+  assert.equal(ccipUrls.every((u) => u === RPC_URL), true);
+
+  // Malformed extended resolver output fails closed with ens_resolver_invalid_response
+  await assert.rejects(
+    () =>
+      checkEnsContent(
+        baseInput({
+          ens: leafName,
+          fetcher: createEnsip10RpcMock({
+            resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
+            rawExtendedResult: "0x",
+          }),
+        }),
+      ),
+    /ens_resolver_invalid_response/,
+  );
+});

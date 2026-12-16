@@ -3,7 +3,11 @@ import type { DanceCapture } from "../capture.ts";
 // Adapted from c7 dance-preparation-controller: original prepare/start/reconcile
 // and closeTerminal ownership, with V5's combined reservation/consent boundary.
 
-import { DanceClientError, privateAccessLost } from "../client.ts";
+import {
+  DanceClientError,
+  isDefiniteCaptureRefusal,
+  privateAccessLost,
+} from "../client.ts";
 import {
   assertCapture,
   assertCurrent,
@@ -294,13 +298,15 @@ export function createDancePreparationController(
           } catch (e) {
             // A definite server expiry is distinguishable; auth/transport
             // refusal does not discard a potentially accepted reservation.
-            if (
-              e instanceof DanceClientError &&
-              e.status === 410 &&
-              e.code === "dance_capture_expired"
-            ) {
-              await reconcileCaptureExpiry(options, command, guard, handle);
+            if (isDefiniteCaptureRefusal(e)) {
+              const settled = await reconcileCaptureExpiry(
+                options,
+                command,
+                guard,
+                handle,
+              );
               guard();
+              if (!settled) throw Error("dance_response_unknown");
             }
             throw e;
           }
@@ -341,11 +347,16 @@ export function createDancePreparationController(
           throw Error("dance_original_command_changed");
         if (!command) command = await client.acceptedCapture();
         guard();
-        if (
-          command?.path === "captures" &&
-          (await reconcileCaptureExpiry(options, command, guard, handle))
-        )
-          throw new DanceClientError("dance_capture_expired", false, 410);
+        if (command?.path === "captures") {
+          const settled = await reconcileCaptureExpiry(
+            options,
+            command,
+            guard,
+            handle,
+          );
+          if (settled)
+            throw new DanceClientError(settled.code, false, settled.status);
+        }
         if (!capture && command?.path === "captures") {
           if (command.receiptJson && !command.targetKey) {
             capture = acceptedCaptureMatches(command, options);
@@ -365,12 +376,16 @@ export function createDancePreparationController(
               guard();
             } catch (error) {
               guard();
-              if (
-                error instanceof DanceClientError &&
-                error.status === 410 &&
-                error.code === "dance_capture_expired"
-              )
-                await reconcileCaptureExpiry(options, command, guard, handle);
+              if (isDefiniteCaptureRefusal(error)) {
+                const settled = await reconcileCaptureExpiry(
+                  options,
+                  command,
+                  guard,
+                  handle,
+                );
+                guard();
+                if (!settled) throw Error("dance_response_unknown");
+              }
               throw error;
             }
           }

@@ -39,6 +39,22 @@ export function pendingSongStatusSelector(submissionId: string): string {
  */
 export const SONG_PROCESSING_TEXT = "Processing your song.";
 
+export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower network fees.";
+
+export function songProcessingStatusText(view: SongSubmissionView): string {
+  return view.status === "processing" &&
+    view.reasonCode === "publication_fee_exceeds_cap"
+    ? FEE_WAIT_PROCESSING_TEXT
+    : SONG_PROCESSING_TEXT;
+}
+
+export function songProcessingAriaValueText(view: SongSubmissionView): string {
+  return view.status === "processing" &&
+    view.reasonCode === "publication_fee_exceeds_cap"
+    ? FEE_WAIT_PROCESSING_TEXT
+    : "Processing your song";
+}
+
 /** How many server phases the progress bar spans. */
 export const SONG_PROCESSING_PHASES = 4;
 
@@ -158,7 +174,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         const statusId = `pending-song-status-${submissionId}`;
         const statusText = () => {
           if (item().view.status === "published") return "Published";
-          if (stage() !== null) return SONG_PROCESSING_TEXT;
+          if (stage() !== null) return songProcessingStatusText(item().view);
           return note()?.text ?? null;
         };
         return (
@@ -215,14 +231,14 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                     role="status"
                     variant="caption"
                   >
-                    {SONG_PROCESSING_TEXT}
+                    {songProcessingStatusText(item().view)}
                   </Type>
                   <div
                     aria-label="Song processing"
                     aria-valuemax={SONG_PROCESSING_PHASES}
                     aria-valuemin={0}
                     aria-valuenow={(stage() ?? 0) + 1}
-                    aria-valuetext="Processing your song"
+                    aria-valuetext={songProcessingAriaValueText(item().view)}
                     class="mt-2 h-1 overflow-hidden rounded-full bg-muted"
                     role="progressbar"
                   >

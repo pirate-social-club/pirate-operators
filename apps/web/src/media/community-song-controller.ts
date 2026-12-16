@@ -657,6 +657,9 @@ export class CommunitySongController {
       phase: ["admission", "catalog_reserve"].includes(job.phase)
         ? "analysis"
         : "publish",
+      ...(job.errorCode === "publication_fee_exceeds_cap"
+        ? { reasonCode: "publication_fee_exceeds_cap" as const }
+        : {}),
     };
   }
   observe(signal?: AbortSignal) {

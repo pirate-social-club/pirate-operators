@@ -933,7 +933,7 @@ test("r2 finding 3 (P2): stale slow final attempt cannot commit or overwrite a t
   assert.equal(typeof failedReceipt.failedAt, "number");
   assert.equal(f.store.get(`update-ready:${receiptKey}`), undefined);
 
-  // Slow attempt 5 returns and must NOT commit outbox rows or flip state back to complete.
+  // Slow attempt 5 returns and must NOT commit its own outbox rows or flip state back to complete.
   homePaused.release();
   await slowAttempt5;
 
@@ -941,8 +941,11 @@ test("r2 finding 3 (P2): stale slow final attempt cannot commit or overwrite a t
   assert.equal(afterLateCommit.state, "failed");
   assert.equal(afterLateCommit.failedAt, failedReceipt.failedAt);
   assert.equal(afterLateCommit.failure, failedReceipt.failure);
-  assert.equal(f.store.entries("outbox:").length, 0);
-  assert.equal(f.store.entries("outbox-ready:").length, 0);
+  const outboxRows = f.store
+    .entries<TelegramOutbound>("outbox:")
+    .map((entry) => entry.value);
+  assert.equal(outboxRows.length, 1);
+  assert.equal(outboxRows[0]!.effectId, `${receiptKey}:failed`);
 });
 
 test("r2 finding 4 (P2): telegramRuntime.nextDueAt schedules immediately when publication.needsInitialization() is true even with future-delayed publication-ready entries", async (t) => {

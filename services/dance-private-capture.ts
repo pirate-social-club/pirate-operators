@@ -26,6 +26,7 @@ import {
   DancePrivateRequestSession,
   type DancePrivateActor,
 } from "./dance-private-session.ts";
+import { classifyDanceGuardRefusal } from "./dance-guard-refusal.ts";
 
 export interface DancePrivateCaptureCatalogue {
   select(
@@ -91,6 +92,7 @@ function freshCaptureId(): Hex {
  * allocation. Reservation and trusted media consent are separate real Store
  * transactions; a lost acknowledgement never creates a replacement intent. */
 export class DancePrivateCaptureService {
+  private readonly db: D1Database;
   private readonly store: DanceStore;
   private readonly session: DancePrivateRequestSession;
   private readonly catalogue: DancePrivateCaptureCatalogue;
@@ -109,6 +111,7 @@ export class DancePrivateCaptureService {
       "dance_private_session_required",
       409,
     );
+    this.db = input.db;
     this.store = new DanceStore(input.db);
     this.session = input.session;
     this.catalogue = input.catalogue;
@@ -188,81 +191,22 @@ export class DancePrivateCaptureService {
 
   async capture(value: CaptureRequestV2): Promise<PrivateCaptureV2> {
     const request = parseCaptureRequestV2(value);
-    await this.session.check();
-    insist(
-      request.publication.kind === "private",
-      "dance_publication_capture_unavailable",
-      503,
-    );
-    insist(
-      request.target.communityId === this.communityId,
-      "dance_not_found",
-      404,
-    );
-    const actor = this.session.actor,
-      hash = DanceStore.request("capture-v2", request);
-    const prior = await this.observed(
-      this.store.findStoredCapture(
-        this.communityId,
-        actor.accountId,
-        request.commandId,
-        hash,
-      ),
-    );
-    if (prior) return this.complete(prior, request);
-    const admitted = await this.observed(
-      this.catalogue.select(actor, request.target),
-    );
-    const selected = structuredClone(admitted.capture),
-      policy = structuredClone(admitted.consentPolicy);
-    const fences = resourceFences(admitted.fences);
-    insist(policy.admission === "admitted", "dance_terms_admission_held", 409);
-    validateConsent(request.consent, policy);
-    insist(
-      selected.communityId === this.communityId &&
-        selected.learner.accountId === actor.accountId &&
-        selected.learner.wallet === actor.wallet &&
-        sameDanceTarget(target(selected), request.target),
-      "dance_capture_binding_mismatch",
-      409,
-    );
-    for (const key of ["captureId", "captureHash", "consent", "reservedAtMs"])
-      insist(
-        !Object.hasOwn(selected, key),
-        "dance_capture_binding_mismatch",
-        409,
-      );
-    const reservedAtMs = await this.observed(this.clockNow());
-    const snapshot = { ...selected, captureId: freshCaptureId(), reservedAtMs };
-    const candidate = parseDanceCaptureV2(
-      {
-        ...snapshot,
-        captureHash: hashPrivateDanceCaptureV2(snapshot),
-        consent: null,
-      },
-      false,
-    );
-    insist(
-      privateCapture(candidate),
-      "dance_publication_capture_unavailable",
-      503,
-    );
+    let activeCapture: PrivateCaptureV2 | null = null;
     try {
-      await this.observed(
-        this.store.reserveCaptureV2(
-          candidate,
-          actor.accountId,
-          request.commandId,
-          hash,
-          [...this.session.fences, ...fences],
-          { kind: "private" },
-        ),
-      );
-    } catch (error) {
-      // Only reconcile this original reservation. A unique-key race or lost
-      // response cannot fall through to another select, ID or reservation.
       await this.session.check();
-      const saved = await this.observed(
+      insist(
+        request.publication.kind === "private",
+        "dance_publication_capture_unavailable",
+        503,
+      );
+      insist(
+        request.target.communityId === this.communityId,
+        "dance_not_found",
+        404,
+      );
+      const actor = this.session.actor,
+        hash = DanceStore.request("capture-v2", request);
+      const prior = await this.observed(
         this.store.findStoredCapture(
           this.communityId,
           actor.accountId,
@@ -270,10 +214,90 @@ export class DancePrivateCaptureService {
           hash,
         ),
       );
-      if (saved) return this.complete(saved, request);
-      throw error;
+      if (prior) {
+        if (prior.version === "pirate.dance/2") activeCapture = prior;
+        return await this.complete(prior, request);
+      }
+      const admitted = await this.observed(
+        this.catalogue.select(actor, request.target),
+      );
+      const selected = structuredClone(admitted.capture),
+        policy = structuredClone(admitted.consentPolicy);
+      const fences = resourceFences(admitted.fences);
+      insist(policy.admission === "admitted", "dance_terms_admission_held", 409);
+      validateConsent(request.consent, policy);
+      insist(
+        selected.communityId === this.communityId &&
+          selected.learner.accountId === actor.accountId &&
+          selected.learner.wallet === actor.wallet &&
+          sameDanceTarget(target(selected), request.target),
+        "dance_capture_binding_mismatch",
+        409,
+      );
+      for (const key of ["captureId", "captureHash", "consent", "reservedAtMs"])
+        insist(
+          !Object.hasOwn(selected, key),
+          "dance_capture_binding_mismatch",
+          409,
+        );
+      const reservedAtMs = await this.observed(this.clockNow());
+      const snapshot = { ...selected, captureId: freshCaptureId(), reservedAtMs };
+      const candidate = parseDanceCaptureV2(
+        {
+          ...snapshot,
+          captureHash: hashPrivateDanceCaptureV2(snapshot),
+          consent: null,
+        },
+        false,
+      );
+      insist(
+        privateCapture(candidate),
+        "dance_publication_capture_unavailable",
+        503,
+      );
+      activeCapture = candidate;
+      try {
+        await this.observed(
+          this.store.reserveCaptureV2(
+            candidate,
+            actor.accountId,
+            request.commandId,
+            hash,
+            [...this.session.fences, ...fences],
+            { kind: "private" },
+          ),
+        );
+      } catch (error) {
+        // Only reconcile this original reservation. A unique-key race or lost
+        // response cannot fall through to another select, ID or reservation.
+        await this.session.check();
+        const saved = await this.observed(
+          this.store.findStoredCapture(
+            this.communityId,
+            actor.accountId,
+            request.commandId,
+            hash,
+          ),
+        );
+        if (saved) {
+          if (saved.version === "pirate.dance/2") activeCapture = saved;
+          return await this.complete(saved, request);
+        }
+        throw error;
+      }
+      return await this.complete(candidate, request, fences);
+    } catch (error) {
+      throw await classifyDanceGuardRefusal({
+        db: this.db,
+        store: this.store,
+        communityId: this.communityId,
+        accountId: this.session.actor.accountId,
+        capture: activeCapture,
+        offerId: request.target.offerId,
+        error,
+        observe: () => this.session.check(),
+      });
     }
-    return this.complete(candidate, request, fences);
   }
 
   async access(captureId: string): Promise<PrivateCaptureV2> {

@@ -1,0 +1,107 @@
+import { render } from "@solidjs/web";
+import { createSignal } from "solid-js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { PendingSongs } from "../src/media/reference/src/features/posts/song-submission/pending-songs.tsx";
+import { PostedSong } from "../src/media/reference/src/features/posts/song-submission/posted-song.tsx";
+import type { SongSubmissionItem } from "../src/media/reference/src/features/posts/song-submission/song-submission-store.tsx";
+
+const disposers: (() => void)[] = [];
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "matchMedia",
+    (query: string) =>
+      ({
+        matches: false,
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        dispatchEvent: () => false,
+        onchange: null,
+      }) as MediaQueryList,
+  );
+});
+
+afterEach(() => {
+  while (disposers.length) disposers.pop()?.();
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+});
+
+test("PendingSongs and PostedSong render exact fee-wait sentence on publication_fee_exceeds_cap and clear back to normal processing copy", async () => {
+  const submissionId = "11111111-1111-4111-8111-111111111111";
+  const feeWaitItem: SongSubmissionItem = {
+    submissionId,
+    accountId: "22222222-2222-4222-8222-222222222222",
+    communityId: "0x" + "1".repeat(64),
+    title: "Fee Wait Song",
+    slow: false,
+    rerunning: false,
+    view: {
+      status: "processing",
+      submissionId,
+      phase: "publish",
+      reasonCode: "publication_fee_exceeds_cap",
+    },
+  };
+  const normalProcessingItem: SongSubmissionItem = {
+    ...feeWaitItem,
+    view: {
+      status: "processing",
+      submissionId,
+      phase: "publish",
+    },
+  };
+
+  const [item, setItem] = createSignal<SongSubmissionItem>(feeWaitItem);
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  disposers.push(
+    render(
+      () => (
+        <div>
+          <div data-surface="pending">
+            <PendingSongs
+              items={[item()]}
+              onCheck={() => {}}
+              onDismiss={() => {}}
+              onRetry={() => {}}
+            />
+          </div>
+          <div data-surface="posted">
+            <PostedSong
+              item={item()}
+              onCheck={() => {}}
+              onClose={() => {}}
+              onDismiss={() => {}}
+              onRetry={() => {}}
+            />
+          </div>
+        </div>
+      ),
+      root,
+    ),
+  );
+
+  await vi.waitFor(() => {
+    const pendingStatus = root.querySelector('[data-surface="pending"] [role="status"]');
+    const pendingBar = root.querySelector('[data-surface="pending"] [role="progressbar"]');
+    const postedHeading = root.querySelector('[data-surface="posted"] h3');
+    expect(pendingStatus?.textContent).toBe("Waiting for lower network fees.");
+    expect(pendingBar?.getAttribute("aria-valuetext")).toBe("Waiting for lower network fees.");
+    expect(postedHeading?.textContent).toBe("Waiting for lower network fees.");
+  });
+
+  setItem(normalProcessingItem);
+
+  await vi.waitFor(() => {
+    const pendingStatusCleared = root.querySelector('[data-surface="pending"] [role="status"]');
+    const pendingBarCleared = root.querySelector('[data-surface="pending"] [role="progressbar"]');
+    const postedHeadingCleared = root.querySelector('[data-surface="posted"] h3');
+    expect(pendingStatusCleared?.textContent).toBe("Processing your song.");
+    expect(pendingBarCleared?.getAttribute("aria-valuetext")).toBe("Processing your song");
+    expect(postedHeadingCleared?.textContent).toBe("Processing your song");
+  });
+});

@@ -50,24 +50,50 @@ export interface ValidatedLeafCertificate {
   dnsNames: string[];
   validFromMs: number;
   validToMs: number;
+  validToIso: string;
 }
 
 export interface BuiltEntranceTlsaSet {
   owner: string;
   records: DaneEeSpkiSha256Tlsa[];
   formatted: string[];
+  minCertValidToMs: number;
+  minCertValidToIso: string;
 }
 
 export interface EntranceReconcileInput {
   hostname: string;
-  ipv4Addresses?: readonly string[];
-  ipv6Addresses?: readonly string[];
+  /** Explicit IPv4 target list (pass `[]` for IPv6-only). */
+  ipv4Addresses: readonly string[];
+  /** Explicit IPv6 target list (pass `[]` for IPv4-only). */
+  ipv6Addresses: readonly string[];
   /** One active leaf certificate or two overlapping rotation leaf certificates. */
   certs: readonly (string | Buffer | Uint8Array | X509Certificate)[];
   ttl?: number;
   port?: number;
   nowMs?: number;
+  minCertRemainingValidityMs?: number;
+  maxConcurrentRetries?: number;
   requireExistingZone?: true;
+}
+
+export interface EntranceReconcileChangedRecord {
+  name: string;
+  type: string;
+  change: "added" | "removed" | "modified";
+  beforeTtl?: number;
+  afterTtl?: number;
+  beforeRecords?: string[];
+  afterRecords?: string[];
+}
+
+export interface EntranceReconcileRetryRecord {
+  attempt: number;
+  action: "patched" | "unchanged";
+  beforeSerial: number;
+  afterSerial: number;
+  reason: string;
+  changedRecords: EntranceReconcileChangedRecord[];
 }
 
 export interface EntranceReconcileReceipt {
@@ -82,6 +108,47 @@ export interface EntranceReconcileReceipt {
   preservedRrsetCount: number;
   dsRecords: DsRecord[];
   activeKeyTags: number[];
+  attempts: number;
+  retryEvidence: EntranceReconcileRetryRecord[];
+  warnings: string[];
+  minCertValidToMs: number;
+  minCertValidToIso: string;
+}
+
+export class EntranceReconcileError extends Error {
+  readonly code: string;
+  readonly zone: string;
+  readonly action: "patched" | "unchanged" | "preflight";
+  readonly writeAttempted: boolean;
+  readonly beforeSerial: number | null;
+  readonly afterSerial: number | null;
+  readonly attempts: number;
+  readonly retryEvidence: EntranceReconcileRetryRecord[];
+
+  constructor(options: {
+    code: string;
+    detail: string;
+    zone: string;
+    action: "patched" | "unchanged" | "preflight";
+    writeAttempted: boolean;
+    beforeSerial: number | null;
+    afterSerial: number | null;
+    attempts: number;
+    retryEvidence?: EntranceReconcileRetryRecord[];
+  }) {
+    super(
+      `${options.code}: ${options.detail} (action=${options.action}, writeAttempted=${options.writeAttempted}, beforeSerial=${String(options.beforeSerial)}, afterSerial=${String(options.afterSerial)}, attempts=${options.attempts})`,
+    );
+    this.name = "EntranceReconcileError";
+    this.code = options.code;
+    this.zone = options.zone;
+    this.action = options.action;
+    this.writeAttempted = options.writeAttempted;
+    this.beforeSerial = options.beforeSerial;
+    this.afterSerial = options.afterSerial;
+    this.attempts = options.attempts;
+    this.retryEvidence = options.retryEvidence ? [...options.retryEvidence] : [];
+  }
 }
 
 export interface EntranceDnssecSnapshot {
@@ -90,8 +157,10 @@ export interface EntranceDnssecSnapshot {
   port?: number;
   parentDs: readonly DsRecord[];
   expectedSpkiSha256: readonly string[];
-  expectedIpv4?: readonly string[];
-  expectedIpv6?: readonly string[];
+  /** Explicit IPv4 expectations (pass `[]` for IPv6-only). */
+  expectedIpv4: readonly string[];
+  /** Explicit IPv6 expectations (pass `[]` for IPv4-only). */
+  expectedIpv6: readonly string[];
   responses: {
     dnskey: DnsQueryResult;
     soa: DnsQueryResult;
@@ -119,6 +188,8 @@ export interface EntranceDnssecVerificationResult {
   observedTlsa: DaneEeSpkiSha256Tlsa[];
   observedIpv4: string[];
   observedIpv6: string[];
+  minRrsigExpiration: number | null;
+  minRrsigValidToIso: string | null;
   errors: string[];
 }
 
@@ -310,6 +381,7 @@ export function validateEntranceLeafCertificate(options: {
   cert: string | Buffer | Uint8Array | X509Certificate;
   expectedHostname: string;
   nowMs?: number;
+  minRemainingValidityMs?: number;
 }): ValidatedLeafCertificate {
   const parsed = parseEntranceHostname(options.expectedHostname);
   const x509 = toX509Certificate(options.cert);
@@ -317,6 +389,10 @@ export function validateEntranceLeafCertificate(options: {
     throw new Error("leaf_cert_is_ca: entrance certificate must be a leaf certificate, not a CA");
   }
   const nowMs = options.nowMs ?? Date.now();
+  const minRemainingMs = options.minRemainingValidityMs ?? 0;
+  if (!Number.isFinite(minRemainingMs) || minRemainingMs < 0) {
+    throw new Error("leaf_cert_invalid_min_remaining_validity");
+  }
   const validFromMs = Date.parse(x509.validFrom);
   const validToMs = Date.parse(x509.validTo);
   if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) {
@@ -324,6 +400,11 @@ export function validateEntranceLeafCertificate(options: {
   }
   if (nowMs < validFromMs || nowMs > validToMs) {
     throw new Error("leaf_cert_not_valid_at_time");
+  }
+  if (minRemainingMs > 0 && validToMs - nowMs < minRemainingMs) {
+    throw new Error(
+      `leaf_cert_validity_margin_too_short: validTo=${new Date(validToMs).toISOString()} remainingMs=${validToMs - nowMs} requiredMs=${minRemainingMs}`,
+    );
   }
   const dnsNames = parseDnsSans(x509.subjectAltName);
   if (dnsNames.length === 0) {
@@ -341,6 +422,7 @@ export function validateEntranceLeafCertificate(options: {
     dnsNames,
     validFromMs,
     validToMs,
+    validToIso: new Date(validToMs).toISOString(),
   };
 }
 
@@ -350,6 +432,7 @@ export function buildEntranceTlsaRecords(options: {
   certs: readonly (string | Buffer | Uint8Array | X509Certificate)[];
   port?: number;
   nowMs?: number;
+  minRemainingValidityMs?: number;
 }): BuiltEntranceTlsaSet {
   const parsed = parseEntranceHostname(options.expectedHostname);
   const owner = entranceTlsaOwner(parsed.hostname, options.port ?? 443);
@@ -357,12 +440,17 @@ export function buildEntranceTlsaRecords(options: {
     throw new Error(`invalid_tlsa_pin_count: expected 1 or 2 leaf certificates, got ${options.certs.length}`);
   }
   const byDigest = new Map<string, DaneEeSpkiSha256Tlsa>();
+  let minCertValidToMs = Number.POSITIVE_INFINITY;
   for (const cert of options.certs) {
     const validated = validateEntranceLeafCertificate({
       cert,
       expectedHostname: parsed.hostname,
       nowMs: options.nowMs,
+      minRemainingValidityMs: options.minRemainingValidityMs,
     });
+    if (validated.validToMs < minCertValidToMs) {
+      minCertValidToMs = validated.validToMs;
+    }
     byDigest.set(validated.spkiSha256, {
       usage: 3,
       selector: 1,
@@ -377,6 +465,8 @@ export function buildEntranceTlsaRecords(options: {
     owner,
     records,
     formatted: records.map(formatTlsaString),
+    minCertValidToMs,
+    minCertValidToIso: new Date(minCertValidToMs).toISOString(),
   };
 }
 
@@ -529,6 +619,46 @@ function sameRrset(a: ZoneRrset | undefined, b: ZoneRrset): boolean {
   return a.records.every((val, idx) => val === b.records[idx]);
 }
 
+function diffPreservedRrsets(
+  before: ReadonlyMap<string, ZoneRrset>,
+  after: ReadonlyMap<string, ZoneRrset>,
+): EntranceReconcileChangedRecord[] {
+  const changes: EntranceReconcileChangedRecord[] = [];
+  const allKeys = Array.from(new Set([...before.keys(), ...after.keys()])).sort();
+  for (const key of allKeys) {
+    const prev = before.get(key);
+    const next = after.get(key);
+    if (!prev && next) {
+      changes.push({
+        name: next.name,
+        type: next.type,
+        change: "added",
+        afterTtl: next.ttl,
+        afterRecords: [...next.records],
+      });
+    } else if (prev && !next) {
+      changes.push({
+        name: prev.name,
+        type: prev.type,
+        change: "removed",
+        beforeTtl: prev.ttl,
+        beforeRecords: [...prev.records],
+      });
+    } else if (prev && next && !sameRrset(prev, next)) {
+      changes.push({
+        name: prev.name,
+        type: prev.type,
+        change: "modified",
+        beforeTtl: prev.ttl,
+        afterTtl: next.ttl,
+        beforeRecords: [...prev.records],
+        afterRecords: [...next.records],
+      });
+    }
+  }
+  return changes;
+}
+
 /** Deterministically reconcile ONLY `<label>.<tld>.` A/AAAA and `_<port>._tcp.<label>.<tld>.` TLSA
  * on a pre-existing signed zone, preserving SOA/NS/unrelated records and asserting unchanged DS pair
  * plus fresh post-reconcile readback verification. */
@@ -542,12 +672,19 @@ export async function reconcileEntranceRecords(
   if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86_400) {
     throw new Error(`invalid_entrance_ttl: ${ttl}`);
   }
+  const maxRetries = input.maxConcurrentRetries ?? 2;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0 || maxRetries > 5) {
+    throw new Error(`invalid_max_concurrent_retries: ${maxRetries}`);
+  }
+  if (!Array.isArray(input.ipv4Addresses) || !Array.isArray(input.ipv6Addresses)) {
+    throw new Error("explicit_address_families_required: both ipv4Addresses and ipv6Addresses arrays are required");
+  }
 
   const ipv4 = Array.from(
-    new Set((input.ipv4Addresses ?? []).map((ip) => ip.trim()).filter(Boolean).map(canonicalizeIpv4)),
+    new Set(input.ipv4Addresses.map((ip) => ip.trim()).filter(Boolean).map(canonicalizeIpv4)),
   ).sort();
   const ipv6 = Array.from(
-    new Set((input.ipv6Addresses ?? []).map((ip) => ip.trim()).filter(Boolean).map(canonicalizeIpv6)),
+    new Set(input.ipv6Addresses.map((ip) => ip.trim()).filter(Boolean).map(canonicalizeIpv6)),
   ).sort();
   if (ipv4.length === 0 && ipv6.length === 0) {
     throw new Error("entrance_address_required: at least one IPv4 or IPv6 address is required");
@@ -558,31 +695,14 @@ export async function reconcileEntranceRecords(
     certs: input.certs,
     port: input.port,
     nowMs: input.nowMs,
+    minRemainingValidityMs: input.minCertRemainingValidityMs,
   });
-
-  const existing = await pdns.getZone(parsed.zone);
-  if (existing.status === 404 || !existing.data) {
-    throw new Error(`existing_zone_required: refusing to auto-create missing signed zone ${parsed.zone}`);
-  }
-  if (!existing.data.dnssec) {
-    throw new Error(`unsigned_existing_zone_refused: existing zone ${parsed.zone} does not have DNSSEC enabled`);
-  }
-
-  const beforeKeys = extractVerifiedActiveDs(parsed.zone, await pdns.getCryptokeys(parsed.zone));
 
   const wildcardOwners = new Set<string>([
     `*.${parsed.zone}`,
     `*.${parsed.fqdn}`,
     `*._tcp.${parsed.fqdn}`,
   ]);
-
-  const beforeState = classifyZoneRrsets({
-    rrsets: existing.data.rrsets ?? [],
-    parsed,
-    tlsaOwner,
-    wildcardOwners,
-    strictManaged: false,
-  });
 
   const desiredRrsets: ZoneRrset[] = [];
   if (ipv4.length > 0) {
@@ -596,160 +716,363 @@ export async function reconcileEntranceRecords(
   const desiredByKey = new Map<string, ZoneRrset>();
   for (const rr of desiredRrsets) desiredByKey.set(`${rr.name}|${rr.type}`, rr);
 
-  const patchRrsets: Array<{
-    name: string;
-    type: string;
-    ttl?: number;
-    changetype: "REPLACE" | "DELETE";
-    records: Array<{ content: string; disabled: boolean }>;
-  }> = [];
+  let writeAttempted = false;
+  let lastAction: "patched" | "unchanged" | "preflight" = "preflight";
+  let lastBeforeSerial: number | null = null;
+  let lastAfterSerial: number | null = null;
+  const retryEvidence: EntranceReconcileRetryRecord[] = [];
 
-  for (const [key, desired] of desiredByKey) {
-    if (!sameRrset(beforeState.managed.get(key), desired)) {
-      patchRrsets.push({
-        name: desired.name,
-        type: desired.type,
-        ttl: desired.ttl,
-        changetype: "REPLACE",
-        records: desired.records.map((content) => ({ content, disabled: false })),
+  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+    const existing = await pdns.getZone(parsed.zone);
+    if (existing.status === 404 || !existing.data) {
+      throw new EntranceReconcileError({
+        code: "existing_zone_required",
+        detail: `refusing to auto-create missing signed zone ${parsed.zone}`,
+        zone: parsed.zone,
+        action: lastAction,
+        writeAttempted,
+        beforeSerial: lastBeforeSerial,
+        afterSerial: lastAfterSerial,
+        attempts: attempt,
       });
     }
-  }
-
-  for (const [key, current] of beforeState.managed) {
-    if (!desiredByKey.has(key)) {
-      patchRrsets.push({
-        name: current.name,
-        type: current.type,
-        changetype: "DELETE",
-        records: [],
+    if (!existing.data.dnssec) {
+      throw new EntranceReconcileError({
+        code: "unsigned_existing_zone_refused",
+        detail: `existing zone ${parsed.zone} does not have DNSSEC enabled`,
+        zone: parsed.zone,
+        action: lastAction,
+        writeAttempted,
+        beforeSerial: existing.data.serial ?? null,
+        afterSerial: lastAfterSerial,
+        attempts: attempt,
       });
     }
-  }
 
-  const action: "patched" | "unchanged" = patchRrsets.length > 0 ? "patched" : "unchanged";
+    const beforeSerial = existing.data.serial;
+    lastBeforeSerial = beforeSerial;
+    const beforeKeys = extractVerifiedActiveDs(parsed.zone, await pdns.getCryptokeys(parsed.zone));
+    const beforeState = classifyZoneRrsets({
+      rrsets: existing.data.rrsets ?? [],
+      parsed,
+      tlsaOwner,
+      wildcardOwners,
+      strictManaged: false,
+    });
 
-  if (action === "patched") {
-    await pdns.patchZone(parsed.zone, patchRrsets);
-    await pdns.rectifyZone(parsed.zone);
-  }
+    const patchRrsets: Array<{
+      name: string;
+      type: string;
+      ttl?: number;
+      changetype: "REPLACE" | "DELETE";
+      records: Array<{ content: string; disabled: boolean }>;
+    }> = [];
 
-  const afterKeys = extractVerifiedActiveDs(parsed.zone, await pdns.getCryptokeys(parsed.zone));
-  const beforeDsStrings = beforeKeys.dsRecords.map(formatDsString).sort();
-  const afterDsStrings = afterKeys.dsRecords.map(formatDsString).sort();
-  if (
-    beforeDsStrings.length !== afterDsStrings.length ||
-    beforeDsStrings.some((val, idx) => val !== afterDsStrings[idx])
-  ) {
-    throw new Error(`key_rotation_invariant_violated: active DS pair changed during entrance reconcile for ${parsed.zone}`);
-  }
-
-  const updated = await pdns.getZone(parsed.zone);
-  if (updated.status === 404 || !updated.data) {
-    throw new Error(`post_reconcile_readback_missing: zone ${parsed.zone} missing on post-reconcile readback`);
-  }
-  if (!updated.data.dnssec) {
-    throw new Error(`post_reconcile_dnssec_disabled: DNSSEC disabled on ${parsed.zone} after reconcile`);
-  }
-  if (
-    typeof updated.data.serial !== "number" ||
-    !Number.isSafeInteger(updated.data.serial) ||
-    updated.data.serial < existing.data.serial
-  ) {
-    throw new Error(
-      `post_reconcile_serial_invalid: invalid post-reconcile serial ${String(updated.data.serial)} (before ${existing.data.serial}) for ${parsed.zone}`,
-    );
-  }
-  if (action === "patched" && updated.data.serial <= existing.data.serial) {
-    throw new Error(
-      `post_reconcile_stale_serial: serial did not advance after patch (${updated.data.serial} <= ${existing.data.serial}) for ${parsed.zone}`,
-    );
-  }
-  if (action === "unchanged" && updated.data.serial !== existing.data.serial) {
-    throw new Error(
-      `post_reconcile_unexpected_serial_change: serial drifted during unchanged reconcile (${existing.data.serial} -> ${updated.data.serial}) for ${parsed.zone}`,
-    );
-  }
-
-  const afterState = classifyZoneRrsets({
-    rrsets: updated.data.rrsets ?? [],
-    parsed,
-    tlsaOwner,
-    wildcardOwners,
-    strictManaged: true,
-  });
-
-  for (const [key, desired] of desiredByKey) {
-    if (!sameRrset(afterState.managed.get(key), desired)) {
-      throw new Error(`post_reconcile_rrset_mismatch: managed RRset ${key} did not match desired state on readback`);
+    for (const [key, desired] of desiredByKey) {
+      if (!sameRrset(beforeState.managed.get(key), desired)) {
+        patchRrsets.push({
+          name: desired.name,
+          type: desired.type,
+          ttl: desired.ttl,
+          changetype: "REPLACE",
+          records: desired.records.map((content) => ({ content, disabled: false })),
+        });
+      }
     }
-  }
-  for (const key of afterState.managed.keys()) {
-    if (!desiredByKey.has(key)) {
-      throw new Error(
-        `post_reconcile_unexpected_managed_rrset: unexpected managed RRset ${key} remained after reconcile`,
-      );
+    for (const [key, current] of beforeState.managed) {
+      if (!desiredByKey.has(key)) {
+        patchRrsets.push({
+          name: current.name,
+          type: current.type,
+          changetype: "DELETE",
+          records: [],
+        });
+      }
     }
-  }
 
-  if (afterState.preservedNonSoa.size !== beforeState.preservedNonSoa.size) {
-    throw new Error(
-      `post_reconcile_preserved_rrset_changed: unrelated RRset count changed (${beforeState.preservedNonSoa.size} -> ${afterState.preservedNonSoa.size}) in ${parsed.zone}`,
+    const action: "patched" | "unchanged" = patchRrsets.length > 0 ? "patched" : "unchanged";
+    lastAction = action;
+
+    if (action === "patched") {
+      writeAttempted = true;
+      await pdns.patchZone(parsed.zone, patchRrsets);
+      await pdns.rectifyZone(parsed.zone);
+    }
+
+    const afterKeys = extractVerifiedActiveDs(parsed.zone, await pdns.getCryptokeys(parsed.zone));
+    const beforeDsStrings = beforeKeys.dsRecords.map(formatDsString).sort();
+    const afterDsStrings = afterKeys.dsRecords.map(formatDsString).sort();
+    if (
+      beforeDsStrings.length !== afterDsStrings.length ||
+      beforeDsStrings.some((val, idx) => val !== afterDsStrings[idx])
+    ) {
+      throw new EntranceReconcileError({
+        code: "key_rotation_invariant_violated",
+        detail: `active DS pair changed during entrance reconcile for ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial: null,
+        attempts: attempt,
+      });
+    }
+
+    const updated = await pdns.getZone(parsed.zone);
+    if (updated.status === 404 || !updated.data) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_readback_missing",
+        detail: `zone ${parsed.zone} missing on post-reconcile readback`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial: null,
+        attempts: attempt,
+      });
+    }
+    const afterSerial = typeof updated.data.serial === "number" ? updated.data.serial : null;
+    lastAfterSerial = afterSerial;
+
+    if (!updated.data.dnssec) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_dnssec_disabled",
+        detail: `DNSSEC disabled on ${parsed.zone} after reconcile`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+      });
+    }
+    if (afterSerial === null || !Number.isSafeInteger(afterSerial) || afterSerial < beforeSerial) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_serial_invalid",
+        detail: `invalid post-reconcile serial ${String(updated.data.serial)} (before ${beforeSerial}) for ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+      });
+    }
+    if (action === "patched" && afterSerial <= beforeSerial) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_stale_serial",
+        detail: `serial did not advance after patch (${afterSerial} <= ${beforeSerial}) for ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+      });
+    }
+
+    const afterState = classifyZoneRrsets({
+      rrsets: updated.data.rrsets ?? [],
+      parsed,
+      tlsaOwner,
+      wildcardOwners,
+      strictManaged: true,
+    });
+
+    const beforeSoaRr = beforeState.soa;
+    const afterSoaRr = afterState.soa;
+    if (
+      !beforeSoaRr ||
+      !afterSoaRr ||
+      beforeSoaRr.ttl !== afterSoaRr.ttl ||
+      beforeSoaRr.records.length !== 1 ||
+      afterSoaRr.records.length !== 1
+    ) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_soa_changed",
+        detail: `zone SOA missing or TTL/record count changed in ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+      });
+    }
+    const beforeSoa = parseSoaContent(beforeSoaRr.records[0]!);
+    const afterSoa = parseSoaContent(afterSoaRr.records[0]!);
+    if (
+      !beforeSoa ||
+      !afterSoa ||
+      beforeSoa.mname !== afterSoa.mname ||
+      beforeSoa.rname !== afterSoa.rname ||
+      beforeSoa.refresh !== afterSoa.refresh ||
+      beforeSoa.retry !== afterSoa.retry ||
+      beforeSoa.expire !== afterSoa.expire ||
+      beforeSoa.minimum !== afterSoa.minimum
+    ) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_soa_changed",
+        detail: `zone SOA fields changed unexpectedly in ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+      });
+    }
+
+    let managedMatched = true;
+    let managedMismatchDetail = "";
+    for (const [key, desired] of desiredByKey) {
+      if (!sameRrset(afterState.managed.get(key), desired)) {
+        managedMatched = false;
+        managedMismatchDetail = `managed RRset ${key} did not match desired state on readback`;
+        break;
+      }
+    }
+    if (managedMatched) {
+      for (const key of afterState.managed.keys()) {
+        if (!desiredByKey.has(key)) {
+          throw new EntranceReconcileError({
+            code: "post_reconcile_unexpected_managed_rrset",
+            detail: `unexpected managed RRset ${key} remained after reconcile`,
+            zone: parsed.zone,
+            action,
+            writeAttempted,
+            beforeSerial,
+            afterSerial,
+            attempts: attempt,
+          });
+        }
+      }
+    }
+
+    const changedRecords = diffPreservedRrsets(beforeState.preservedNonSoa, afterState.preservedNonSoa);
+    const preservedMatched = changedRecords.length === 0;
+    const preservedMismatchDetail = preservedMatched
+      ? ""
+      : `unrelated RRsets changed (${changedRecords.map((c) => `${c.change}:${c.name}:${c.type}`).join(",")}) in ${parsed.zone}`;
+
+    // Detect concurrent external zone changes purely from record comparison (and
+    // serial advance on unchanged) without assuming serial increments by 1 under
+    // PowerDNS SOA-EDIT-API date/EPOCH policies.
+    const serialDriftedOnUnchanged = action === "unchanged" && afterSerial !== beforeSerial;
+    const soaSerialDriftedOnUnchanged = action === "unchanged" && beforeSoa.serial !== afterSoa.serial;
+    const concurrentChangeReason =
+      action === "patched" && !preservedMatched
+        ? "concurrent_unrelated_rrset_change"
+        : action === "unchanged" && (serialDriftedOnUnchanged || soaSerialDriftedOnUnchanged || !preservedMatched || !managedMatched)
+          ? !preservedMatched
+            ? "concurrent_unrelated_rrset_change"
+            : !managedMatched
+              ? "concurrent_managed_rrset_change"
+              : "concurrent_serial_advance"
+          : null;
+
+    if (concurrentChangeReason !== null) {
+      retryEvidence.push({
+        attempt,
+        action,
+        beforeSerial,
+        afterSerial,
+        reason: concurrentChangeReason,
+        changedRecords,
+      });
+      if (attempt <= maxRetries) {
+        continue;
+      }
+      throw new EntranceReconcileError({
+        code: serialDriftedOnUnchanged && preservedMatched && managedMatched
+          ? "post_reconcile_unexpected_serial_change"
+          : !preservedMatched
+            ? "post_reconcile_preserved_rrset_changed"
+            : "post_reconcile_concurrent_change_exhausted",
+        detail: `${concurrentChangeReason} persisted after ${attempt} attempts in ${parsed.zone}`,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+        retryEvidence,
+      });
+    }
+
+    if (!managedMatched) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_rrset_mismatch",
+        detail: managedMismatchDetail,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+        retryEvidence,
+      });
+    }
+    if (!preservedMatched) {
+      throw new EntranceReconcileError({
+        code: "post_reconcile_preserved_rrset_changed",
+        detail: preservedMismatchDetail,
+        zone: parsed.zone,
+        action,
+        writeAttempted,
+        beforeSerial,
+        afterSerial,
+        attempts: attempt,
+        retryEvidence,
+      });
+    }
+
+    const verifiedPublishedRrsets = desiredRrsets.map(
+      (desired) => afterState.managed.get(`${desired.name}|${desired.type}`)!,
     );
-  }
-  for (const [key, beforeRr] of beforeState.preservedNonSoa) {
-    if (!sameRrset(afterState.preservedNonSoa.get(key), beforeRr)) {
-      throw new Error(
-        `post_reconcile_preserved_rrset_changed: unrelated RRset ${key} changed during reconcile in ${parsed.zone}`,
-      );
-    }
+    const verifiedPreservedCount = afterState.preservedNonSoa.size + 1;
+
+    const warnings = retryEvidence.map((entry) => {
+      const changed =
+        entry.changedRecords.length > 0
+          ? entry.changedRecords
+              .map((c) => `${c.change}:${c.name}:${c.type}`)
+              .join(",")
+          : "none";
+      return `concurrent_zone_change_retried:attempt=${entry.attempt}:serial=${entry.beforeSerial}->${entry.afterSerial}:reason=${entry.reason}:changed=${changed}`;
+    });
+
+    return {
+      zone: parsed.zone,
+      hostname: parsed.hostname,
+      fqdn: parsed.fqdn,
+      tlsaOwner,
+      action: writeAttempted ? "patched" : action,
+      serial: afterSerial,
+      changedRrsetCount: patchRrsets.length,
+      publishedRrsets: verifiedPublishedRrsets,
+      preservedRrsetCount: verifiedPreservedCount,
+      dsRecords: afterKeys.dsRecords,
+      activeKeyTags: afterKeys.activeKeyTags,
+      attempts: attempt,
+      retryEvidence: [...retryEvidence],
+      warnings,
+      minCertValidToMs: builtTlsa.minCertValidToMs,
+      minCertValidToIso: builtTlsa.minCertValidToIso,
+    };
   }
 
-  const beforeSoaRr = beforeState.soa;
-  const afterSoaRr = afterState.soa;
-  if (
-    !beforeSoaRr ||
-    !afterSoaRr ||
-    beforeSoaRr.ttl !== afterSoaRr.ttl ||
-    beforeSoaRr.records.length !== 1 ||
-    afterSoaRr.records.length !== 1
-  ) {
-    throw new Error(`post_reconcile_soa_changed: zone SOA missing or TTL/record count changed in ${parsed.zone}`);
-  }
-  const beforeSoa = parseSoaContent(beforeSoaRr.records[0]!);
-  const afterSoa = parseSoaContent(afterSoaRr.records[0]!);
-  if (
-    !beforeSoa ||
-    !afterSoa ||
-    beforeSoa.mname !== afterSoa.mname ||
-    beforeSoa.rname !== afterSoa.rname ||
-    beforeSoa.refresh !== afterSoa.refresh ||
-    beforeSoa.retry !== afterSoa.retry ||
-    beforeSoa.expire !== afterSoa.expire ||
-    beforeSoa.minimum !== afterSoa.minimum ||
-    (action === "unchanged" && beforeSoa.serial !== afterSoa.serial)
-  ) {
-    throw new Error(`post_reconcile_soa_changed: zone SOA fields changed unexpectedly in ${parsed.zone}`);
-  }
-
-  const verifiedPublishedRrsets = desiredRrsets.map(
-    (desired) => afterState.managed.get(`${desired.name}|${desired.type}`)!,
-  );
-  const verifiedPreservedCount = afterState.preservedNonSoa.size + 1;
-
-  return {
+  throw new EntranceReconcileError({
+    code: "post_reconcile_concurrent_change_exhausted",
+    detail: `reconcile did not converge for ${parsed.zone}`,
     zone: parsed.zone,
-    hostname: parsed.hostname,
-    fqdn: parsed.fqdn,
-    tlsaOwner,
-    action,
-    serial: updated.data.serial,
-    changedRrsetCount: patchRrsets.length,
-    publishedRrsets: verifiedPublishedRrsets,
-    preservedRrsetCount: verifiedPreservedCount,
-    dsRecords: afterKeys.dsRecords,
-    activeKeyTags: afterKeys.activeKeyTags,
-  };
+    action: lastAction,
+    writeAttempted,
+    beforeSerial: lastBeforeSerial,
+    afterSerial: lastAfterSerial,
+    attempts: maxRetries + 1,
+    retryEvidence,
+  });
 }
 
 function verifyOneRrset(options: {
@@ -761,7 +1084,12 @@ function verifyOneRrset(options: {
   zone: string;
   nowSeconds: number;
   margin: number;
-}): { verifiedKeyTags: number[]; verifiedSigners: DnskeyRecord[]; errors: string[] } {
+}): {
+  verifiedKeyTags: number[];
+  verifiedSigners: DnskeyRecord[];
+  minExpiration: number | null;
+  errors: string[];
+} {
   const { label, response, owner, rrtype, dnskeys, zone, nowSeconds, margin } = options;
   const matchingRrs = response.answers.filter((r) => r.name === owner && r.type === rrtype);
   const sigs = response.answers
@@ -770,14 +1098,15 @@ function verifyOneRrset(options: {
     .filter((sig) => sig.typeCovered === rrtype);
 
   if (matchingRrs.length === 0) {
-    return { verifiedKeyTags: [], verifiedSigners: [], errors: [`${label}_rrset_missing`] };
+    return { verifiedKeyTags: [], verifiedSigners: [], minExpiration: null, errors: [`${label}_rrset_missing`] };
   }
   if (sigs.length === 0) {
-    return { verifiedKeyTags: [], verifiedSigners: [], errors: [`${label}_rrsig_missing`] };
+    return { verifiedKeyTags: [], verifiedSigners: [], minExpiration: null, errors: [`${label}_rrsig_missing`] };
   }
 
   const verifiedKeyTags: number[] = [];
   const verifiedSigners: DnskeyRecord[] = [];
+  let minExpiration: number | null = null;
   let lastReason = "verification_failed";
 
   for (const sig of sigs) {
@@ -794,17 +1123,26 @@ function verifyOneRrset(options: {
     if (check.valid && check.verifiedKeyTag !== undefined && check.verifiedDnskey) {
       verifiedKeyTags.push(check.verifiedKeyTag);
       verifiedSigners.push(check.verifiedDnskey);
+      if (minExpiration === null || sig.expiration < minExpiration) {
+        minExpiration = sig.expiration;
+      }
     } else if (check.reason) {
       lastReason = check.reason;
     }
   }
 
   if (verifiedKeyTags.length === 0) {
-    return { verifiedKeyTags: [], verifiedSigners: [], errors: [`${label}_rrsig_invalid:${lastReason}`] };
+    return {
+      verifiedKeyTags: [],
+      verifiedSigners: [],
+      minExpiration: null,
+      errors: [`${label}_rrsig_invalid:${lastReason}`],
+    };
   }
   return {
     verifiedKeyTags: Array.from(new Set(verifiedKeyTags)).sort((a, b) => a - b),
     verifiedSigners,
+    minExpiration,
     errors: [],
   };
 }
@@ -829,8 +1167,12 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
     errors.push("expected_spki_invalid");
   }
 
+  if (!Array.isArray(snapshot.expectedIpv4) || !Array.isArray(snapshot.expectedIpv6)) {
+    errors.push("expected_address_families_required");
+  }
+
   let canonicalExpectedIpv4: string[] | undefined;
-  if (snapshot.expectedIpv4 !== undefined) {
+  if (Array.isArray(snapshot.expectedIpv4)) {
     const validV4: string[] = [];
     let hadInvalidV4 = false;
     for (const raw of snapshot.expectedIpv4) {
@@ -847,7 +1189,7 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
   }
 
   let canonicalExpectedIpv6: string[] | undefined;
-  if (snapshot.expectedIpv6 !== undefined) {
+  if (Array.isArray(snapshot.expectedIpv6)) {
     const validV6: string[] = [];
     let hadInvalidV6 = false;
     for (const raw of snapshot.expectedIpv6) {
@@ -864,23 +1206,19 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
   }
 
   const bothExplicitlyEmpty =
-    snapshot.expectedIpv4 !== undefined &&
+    Array.isArray(snapshot.expectedIpv4) &&
     snapshot.expectedIpv4.length === 0 &&
-    snapshot.expectedIpv6 !== undefined &&
+    Array.isArray(snapshot.expectedIpv6) &&
     snapshot.expectedIpv6.length === 0;
   if (bothExplicitlyEmpty) {
     errors.push("expected_address_required");
   }
 
-  const requireA = snapshot.expectedIpv4 !== undefined && snapshot.expectedIpv4.length > 0;
-  const requireAaaa = snapshot.expectedIpv6 !== undefined && snapshot.expectedIpv6.length > 0;
-  const forbidA =
-    (snapshot.expectedIpv4 !== undefined && snapshot.expectedIpv4.length === 0) ||
-    (snapshot.expectedIpv4 === undefined && requireAaaa);
-  const forbidAaaa =
-    (snapshot.expectedIpv6 !== undefined && snapshot.expectedIpv6.length === 0) ||
-    (snapshot.expectedIpv6 === undefined && requireA);
-  const neitherExpected = snapshot.expectedIpv4 === undefined && snapshot.expectedIpv6 === undefined;
+  const requireA = Array.isArray(snapshot.expectedIpv4) && snapshot.expectedIpv4.length > 0;
+  const requireAaaa = Array.isArray(snapshot.expectedIpv6) && snapshot.expectedIpv6.length > 0;
+  const forbidA = Array.isArray(snapshot.expectedIpv4) && snapshot.expectedIpv4.length === 0;
+  const forbidAaaa = Array.isArray(snapshot.expectedIpv6) && snapshot.expectedIpv6.length === 0;
+  const neitherExpected = !Array.isArray(snapshot.expectedIpv4) && !Array.isArray(snapshot.expectedIpv6);
 
   const checkAuth = (label: string, res: DnsQueryResult) => {
     if (!requireAuth) return;
@@ -958,6 +1296,7 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
   errors.push(...nsCheck.errors);
 
   const verifiedAddressKeyTags = new Set<number>();
+  const addressRrsigExpirations: number[] = [];
   const observedIpv4: string[] = [];
   const observedIpv6: string[] = [];
 
@@ -977,6 +1316,7 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
       margin,
     });
     errors.push(...aCheck.errors);
+    if (aCheck.minExpiration !== null) addressRrsigExpirations.push(aCheck.minExpiration);
     for (const tag of aCheck.verifiedKeyTags) verifiedAddressKeyTags.add(tag);
     for (const rr of res.answers) {
       if (rr.name === parsed.fqdn && rr.type === DNS_TYPE_CODES.A && typeof rr.decoded === "string") {
@@ -1046,6 +1386,7 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
       margin,
     });
     errors.push(...aaaaCheck.errors);
+    if (aaaaCheck.minExpiration !== null) addressRrsigExpirations.push(aaaaCheck.minExpiration);
     for (const tag of aaaaCheck.verifiedKeyTags) verifiedAddressKeyTags.add(tag);
     for (const rr of res.answers) {
       if (rr.name === parsed.fqdn && rr.type === DNS_TYPE_CODES.AAAA && typeof rr.decoded === "string") {
@@ -1147,6 +1488,16 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
     }
   }
 
+  const rrsigExpirations: number[] = [...addressRrsigExpirations];
+  const trackExp = (exp: number | null) => {
+    if (exp !== null) rrsigExpirations.push(exp);
+  };
+  trackExp(dnskeyCheck.minExpiration);
+  trackExp(soaCheck.minExpiration);
+  trackExp(nsCheck.minExpiration);
+  trackExp(tlsaCheck.minExpiration);
+  const minRrsigExpiration = rrsigExpirations.length > 0 ? Math.min(...rrsigExpirations) : null;
+
   return {
     valid: errors.length === 0,
     zone,
@@ -1161,6 +1512,8 @@ export function verifyEntranceDnssecChain(snapshot: EntranceDnssecSnapshot): Ent
     observedTlsa,
     observedIpv4,
     observedIpv6,
+    minRrsigExpiration,
+    minRrsigValidToIso: minRrsigExpiration !== null ? new Date(minRrsigExpiration * 1000).toISOString() : null,
     errors,
   };
 }
@@ -1173,37 +1526,25 @@ export async function probeEntranceDnssecChain(options: {
   hostname: string;
   parentDs: readonly DsRecord[];
   expectedSpkiSha256: readonly string[];
-  expectedIpv4?: readonly string[];
-  expectedIpv6?: readonly string[];
+  /** Explicit IPv4 expectations (pass `[]` for IPv6-only). */
+  expectedIpv4: readonly string[];
+  /** Explicit IPv6 expectations (pass `[]` for IPv4-only). */
+  expectedIpv6: readonly string[];
   includeA?: boolean;
   includeAaaa?: boolean;
   tlsaPort?: number;
   nowSeconds?: number;
   minRrsigMarginSeconds?: number;
 }): Promise<EntranceDnssecVerificationResult> {
+  if (!Array.isArray(options.expectedIpv4) || !Array.isArray(options.expectedIpv6)) {
+    throw new Error("expected_address_families_required: both expectedIpv4 and expectedIpv6 arrays are required");
+  }
   const parsed = parseEntranceHostname(options.hostname);
   const tlsaOwner = entranceTlsaOwner(parsed.hostname, options.tlsaPort ?? 443);
   const queryFn = options.transport === "tcp" ? queryDnsTcp : queryDnsUdp;
 
-  const queryA =
-    options.expectedIpv4 !== undefined && options.expectedIpv4.length > 0
-      ? true
-      : options.includeA !== undefined
-        ? options.includeA
-        : options.expectedIpv4 !== undefined && options.expectedIpv4.length === 0
-          ? true
-          : options.expectedIpv6 !== undefined && options.expectedIpv6.length > 0
-            ? false
-            : true;
-
-  const queryAaaa =
-    options.expectedIpv6 !== undefined && options.expectedIpv6.length > 0
-      ? true
-      : options.includeAaaa !== undefined
-        ? options.includeAaaa
-        : options.expectedIpv6 !== undefined && options.expectedIpv6.length === 0
-          ? true
-          : false;
+  const queryA = options.expectedIpv4.length > 0 ? true : (options.includeA ?? true);
+  const queryAaaa = options.expectedIpv6.length > 0 ? true : (options.includeAaaa ?? true);
 
   const [dnskey, soa, ns, a, aaaa, tlsa] = await Promise.all([
     queryFn({ host: options.host, port: options.port, name: parsed.zone, type: "DNSKEY", rd: false, dnssecOk: true }),
@@ -1224,8 +1565,8 @@ export async function probeEntranceDnssecChain(options: {
     ...(options.tlsaPort !== undefined ? { port: options.tlsaPort } : {}),
     parentDs: options.parentDs,
     expectedSpkiSha256: options.expectedSpkiSha256,
-    ...(options.expectedIpv4 !== undefined ? { expectedIpv4: options.expectedIpv4 } : {}),
-    ...(options.expectedIpv6 !== undefined ? { expectedIpv6: options.expectedIpv6 } : {}),
+    expectedIpv4: options.expectedIpv4,
+    expectedIpv6: options.expectedIpv6,
     responses: {
       dnskey,
       soa,

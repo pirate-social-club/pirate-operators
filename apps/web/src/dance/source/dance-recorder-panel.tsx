@@ -16,7 +16,7 @@ import {
   danceScopeKey,
   type DanceSourcePorts,
 } from "./ports.ts";
-import { privateAccessLost } from "../client.ts";
+import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
 import { originalHoldCopy } from "./command-ordering.ts";
 import { createDanceRecorder } from "./dance-recorder.ts";
 import {
@@ -244,6 +244,8 @@ export function DanceRecorderPanel(props: {
     // "Resume recording" saves that same take again (dance-recorder.ts recover).
     if (outOfSpace(error))
       return "Your phone is out of space. Free up some space, then resume saving.";
+    if (isDefiniteCaptureRefusal(error) && error.code === "dance_offer_closed")
+      return "Offer closed.";
     if (
       error instanceof Error &&
       (error.message === "dance_recorder_funded_unavailable" ||

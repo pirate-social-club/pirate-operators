@@ -12,7 +12,6 @@ import {
   LIVE_AFTER_STUDY_MIGRATION_NAME,
   LIVE_AFTER_STUDY_PROFILE_ID,
   LIVE_HOST_LOSS_GRACE_SECONDS,
-  LIVE_TRANSPORT_STABILITY_WINDOW_MS,
   planWeb2LiveUpgrade,
   validateAndMergeExtraAllowedOrigins,
   validateLiveTransportStability,
@@ -209,7 +208,7 @@ test("plans real 23->24 migration gen-1 to gen-2 Live upgrade for Topology A (:4
   assert.notEqual(resultB.planDigest, firstA.planDigest);
 });
 
-test("refuses 0030+ migration ahead of 0029_live.sql and refuses disabling prior Live", async () => {
+test("enforces registered transition profiles without a 0029 ceiling and refuses disabling prior Live", async () => {
   const gen1 = loadRealMigrations(false);
   const gen2 = loadRealMigrations(true);
   const sql0030 = "CREATE TABLE future_probe (id TEXT PRIMARY KEY);\n";
@@ -220,6 +219,7 @@ test("refuses 0030+ migration ahead of 0029_live.sql and refuses disabling prior
     statements: [sql0030],
   };
 
+  // Same-schema without Live migrations is refused by validateLiveMigrations.
   await assert.rejects(
     () =>
       planWeb2LiveUpgrade({
@@ -229,9 +229,10 @@ test("refuses 0030+ migration ahead of 0029_live.sql and refuses disabling prior
         successorLive: makeLivePolicy(),
         extraAllowedOrigins: ["https://bee.live.example"],
       }),
-    /web2_live_upgrade_migration_ahead_of_0029/,
+    /web2_live_migration_missing:/,
   );
 
+  // Unregistered append-only transition (0029 + 0030) is refused by transition profiles.
   await assert.rejects(
     () =>
       planWeb2LiveUpgrade({
@@ -241,7 +242,39 @@ test("refuses 0030+ migration ahead of 0029_live.sql and refuses disabling prior
         successorLive: makeLivePolicy(),
         extraAllowedOrigins: ["https://bee.live.example"],
       }),
-    /web2_live_upgrade_migration_ahead_of_0029/,
+    /web2_upgrade_unreviewed_migration_append_profile/,
+  );
+
+  // Future already-Live same-schema release carrying 0029_live.sql + 0030+ succeeds (no 0029 ceiling).
+  const futureSameSchema = await planWeb2LiveUpgrade({
+    baseGraph: makeBaseGraph(),
+    priorMigrations: [...gen2, migration0030],
+    successorMigrations: [...gen2, migration0030],
+    priorLive: makeLivePolicy(),
+    successorLive: makeLivePolicy(),
+    extraAllowedOrigins: ["https://bee.live.example"],
+    transportStability: {
+      hasActiveLiveBroadcast: false,
+      maxEndedReplayUntilMs: null,
+      nowMs: 1_760_000_000_000,
+    },
+  });
+  assert.equal(futureSameSchema.plan.liveEnabled, true);
+  assert.equal(futureSameSchema.plan.migrationTransition.mode, "same_schema");
+  assert.equal(futureSameSchema.plan.migrationTransition.successorCount, 25);
+
+  // Missing transportStability on already-Live upgrade fails closed.
+  await assert.rejects(
+    () =>
+      planWeb2LiveUpgrade({
+        baseGraph: makeBaseGraph(),
+        priorMigrations: gen2,
+        successorMigrations: gen2,
+        priorLive: makeLivePolicy(),
+        successorLive: makeLivePolicy(),
+        extraAllowedOrigins: ["https://bee.live.example"],
+      }),
+    /web2_live_upgrade_transport_stability_required/,
   );
 
   await assert.rejects(
@@ -302,18 +335,40 @@ test("enforces generation-1 maintenanceConfiguration immutability and reports 60
   );
 });
 
-test("enforces 72-hour Swarm transport stability while permitting postageBatchId and swarmNodeUrl rotation", async () => {
+test("enforces Swarm transport immutability independently for active live broadcasts and maxEndedReplayUntilMs while permitting postageBatchId and swarmNodeUrl rotation", async () => {
   const gen2 = loadRealMigrations(true);
   const priorLive = makeLivePolicy({
     swarmNodeUrl: "https://bee.live.example:8443",
     swarmGatewayUrl: "https://gateway.live.example:8444",
     postageBatchId: POSTAGE_BATCH_A,
   });
-  const baseAt = 1_760_000_000_000;
-  const within72hNow = baseAt + LIVE_TRANSPORT_STABILITY_WINDOW_MS - 60_000;
-  const after72hNow = baseAt + LIVE_TRANSPORT_STABILITY_WINDOW_MS;
+  const maxEndedReplayUntilMs = 1_760_259_200_000;
+  const beforeExpiryNow = maxEndedReplayUntilMs - 60_000;
+  const atExpiryNow = maxEndedReplayUntilMs;
 
-  // Refuses feedOwner change within 72 hours
+  // Fails closed when hasActiveLiveBroadcast or maxEndedReplayUntilMs is omitted/unknown
+  assert.throws(
+    () =>
+      validateLiveTransportStability({
+        priorLive,
+        successorLive: priorLive,
+        maxEndedReplayUntilMs: null,
+        nowMs: beforeExpiryNow,
+      }),
+    /web2_live_upgrade_active_live_state_required/,
+  );
+  assert.throws(
+    () =>
+      validateLiveTransportStability({
+        priorLive,
+        successorLive: priorLive,
+        hasActiveLiveBroadcast: false,
+        nowMs: beforeExpiryNow,
+      }),
+    /web2_live_upgrade_replay_until_required/,
+  );
+
+  // Active live broadcast locks transport even after replayUntilMs expiry (community-live.ts:360-361,391-392)
   assert.throws(
     () =>
       validateLiveTransportStability({
@@ -321,13 +376,45 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
         successorLive: priorLive,
         priorFeedOwner: FEED_OWNER_A,
         successorFeedOwner: FEED_OWNER_B,
-        lastBroadcastAtMs: baseAt,
-        nowMs: within72hNow,
+        hasActiveLiveBroadcast: true,
+        maxEndedReplayUntilMs,
+        nowMs: atExpiryNow + 60_000,
+      }),
+    /web2_live_upgrade_transport_stability_window/,
+  );
+  assert.throws(
+    () =>
+      validateLiveTransportStability({
+        priorLive,
+        successorLive: makeLivePolicy({
+          swarmNodeUrl: "https://bee.live.example:8443",
+          swarmGatewayUrl: "https://gateway.live.example:8444",
+          postageBatchId: POSTAGE_BATCH_A,
+          feedKeyFile: "/etc/pirate/relocated-live-feed.key",
+        }),
+        hasActiveLiveBroadcast: true,
+        maxEndedReplayUntilMs: null,
+        nowMs: atExpiryNow + 60_000,
+      }),
+    /web2_live_upgrade_feed_owner_required/,
+  );
+
+  // Refuses feedOwner change while maxEndedReplayUntilMs is unexpired
+  assert.throws(
+    () =>
+      validateLiveTransportStability({
+        priorLive,
+        successorLive: priorLive,
+        priorFeedOwner: FEED_OWNER_A,
+        successorFeedOwner: FEED_OWNER_B,
+        hasActiveLiveBroadcast: false,
+        maxEndedReplayUntilMs,
+        nowMs: beforeExpiryNow,
       }),
     /web2_live_upgrade_transport_stability_window/,
   );
 
-  // Refuses swarmGatewayUrl change within 72 hours
+  // Refuses swarmGatewayUrl change while maxEndedReplayUntilMs is unexpired
   await assert.rejects(
     () =>
       planWeb2LiveUpgrade({
@@ -344,14 +431,15 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
         transportStability: {
           priorFeedOwner: FEED_OWNER_A,
           successorFeedOwner: FEED_OWNER_A,
-          lastBroadcastAtMs: baseAt,
-          nowMs: within72hNow,
+          hasActiveLiveBroadcast: false,
+          maxEndedReplayUntilMs,
+          nowMs: beforeExpiryNow,
         },
       }),
     /web2_live_upgrade_transport_stability_window/,
   );
 
-  // Permits safe postageBatchId and swarmNodeUrl rotation within 72 hours
+  // Permits safe postageBatchId and swarmNodeUrl rotation while replayUntilMs is unexpired
   // even when baseGraph already carries prior gen-2 LIVE_* bindings including
   // LIVE_SWARM_NODE_AUTH_TOKEN.
   const priorLiveGraph = makeBaseGraph();
@@ -381,11 +469,16 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
     transportStability: {
       priorFeedOwner: FEED_OWNER_A,
       successorFeedOwner: FEED_OWNER_A,
-      lastBroadcastAtMs: baseAt,
-      nowMs: within72hNow,
+      hasActiveLiveBroadcast: false,
+      maxEndedReplayUntilMs,
+      nowMs: beforeExpiryNow,
     },
   });
-  assert.equal(rotated.plan.transportStability.withinStabilityWindow, true);
+  assert.equal(rotated.plan.transportStability.hasActiveLiveBroadcast, false);
+  assert.equal(rotated.plan.transportStability.withinReplayWindow, true);
+  assert.equal(rotated.plan.transportStability.transportLocked, true);
+  assert.equal(rotated.plan.transportStability.maxEndedReplayUntilMs, maxEndedReplayUntilMs);
+  assert.equal(rotated.plan.transportStability.remainingReplayWindowMs, 60_000);
   assert.equal(rotated.plan.transportStability.feedOwnerChanged, false);
   assert.equal(rotated.plan.transportStability.swarmGatewayUrlChanged, false);
   assert.equal(rotated.plan.transportStability.postageBatchIdChanged, true);
@@ -409,7 +502,7 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
     ),
   );
 
-  // Fails closed when feedKeyFile changes within 72h and feedOwners are omitted
+  // Fails closed when feedKeyFile changes while maxEndedReplayUntilMs is unexpired and feedOwners are omitted
   await assert.rejects(
     () =>
       planWeb2LiveUpgrade({
@@ -425,14 +518,15 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
         }),
         extraAllowedOrigins: ["https://bee.live.example:8443"],
         transportStability: {
-          lastBroadcastAtMs: baseAt,
-          nowMs: within72hNow,
+          hasActiveLiveBroadcast: false,
+          maxEndedReplayUntilMs,
+          nowMs: beforeExpiryNow,
         },
       }),
     /web2_live_upgrade_feed_owner_required/,
   );
 
-  // Permits relocated feedKeyFile within 72h when matching feedOwners are supplied
+  // Permits relocated feedKeyFile while maxEndedReplayUntilMs is unexpired when matching feedOwners are supplied
   const relocated = await planWeb2LiveUpgrade({
     baseGraph: priorLiveGraph,
     priorMigrations: gen2,
@@ -448,11 +542,13 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
     transportStability: {
       priorFeedOwner: FEED_OWNER_A,
       successorFeedOwner: FEED_OWNER_A,
-      lastBroadcastAtMs: baseAt,
-      nowMs: within72hNow,
+      hasActiveLiveBroadcast: false,
+      maxEndedReplayUntilMs,
+      nowMs: beforeExpiryNow,
     },
   });
-  assert.equal(relocated.plan.transportStability.withinStabilityWindow, true);
+  assert.equal(relocated.plan.transportStability.withinReplayWindow, true);
+  assert.equal(relocated.plan.transportStability.transportLocked, true);
   assert.equal(relocated.plan.transportStability.feedOwnerChanged, false);
   assert.ok(
     relocated.successorGraph.secretBindings.some(
@@ -460,7 +556,7 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
     ),
   );
 
-  // Permits feedOwner and swarmGatewayUrl change once 72 hours have elapsed
+  // Permits feedOwner and swarmGatewayUrl change once no active live broadcast remains and maxEndedReplayUntilMs has expired
   const afterWindow = validateLiveTransportStability({
     priorLive,
     successorLive: makeLivePolicy({
@@ -470,11 +566,14 @@ test("enforces 72-hour Swarm transport stability while permitting postageBatchId
     }),
     priorFeedOwner: FEED_OWNER_A,
     successorFeedOwner: FEED_OWNER_B,
-    lastBroadcastAtMs: baseAt,
-    nowMs: after72hNow,
+    hasActiveLiveBroadcast: false,
+    maxEndedReplayUntilMs,
+    nowMs: atExpiryNow,
   });
-  assert.equal(afterWindow.withinStabilityWindow, false);
-  assert.equal(afterWindow.remainingWindowMs, 0);
+  assert.equal(afterWindow.hasActiveLiveBroadcast, false);
+  assert.equal(afterWindow.withinReplayWindow, false);
+  assert.equal(afterWindow.transportLocked, false);
+  assert.equal(afterWindow.remainingReplayWindowMs, 0);
   assert.equal(afterWindow.feedOwnerChanged, true);
   assert.equal(afterWindow.swarmGatewayUrlChanged, true);
 });

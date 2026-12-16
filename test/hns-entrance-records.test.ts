@@ -25,6 +25,7 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import {
   buildEntranceTlsaRecords,
+  EntranceReconcileError,
   parseTlsaString,
   probeEntranceDnssecChain,
   reconcileEntranceRecords,
@@ -656,6 +657,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.example",
           ipv4Addresses: ["203.0.113.10"],
+          ipv6Addresses: [],
           certs: [leaf1.der],
         }),
       /existing_zone_required/,
@@ -673,6 +675,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
     const r1 = await reconcileEntranceRecords(pdns, {
       hostname: "portal.example",
       ipv4Addresses: ["203.0.113.10"],
+      ipv6Addresses: [],
       certs: [leaf1.der],
       ttl: 300,
     });
@@ -691,6 +694,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
     const r2 = await reconcileEntranceRecords(pdns, {
       hostname: "portal.example",
       ipv4Addresses: ["203.0.113.10"],
+      ipv6Addresses: [],
       certs: [leaf1.der],
       ttl: 300,
     });
@@ -701,6 +705,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
     const r3 = await reconcileEntranceRecords(pdns, {
       hostname: "portal.example",
       ipv4Addresses: ["203.0.113.10"],
+      ipv6Addresses: [],
       certs: [leaf1.der, leaf2.der],
       ttl: 300,
     });
@@ -723,6 +728,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.cnamezone",
           ipv4Addresses: ["203.0.113.11"],
+          ipv6Addresses: [],
           certs: [leafCname.der],
         }),
       /entrance_cname_collision/,
@@ -743,6 +749,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.wildzone",
           ipv4Addresses: ["203.0.113.12"],
+          ipv6Addresses: [],
           certs: [leafWild.der],
         }),
       /entrance_wildcard_collision/,
@@ -763,6 +770,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.delzone",
           ipv4Addresses: ["203.0.113.13"],
+          ipv6Addresses: [],
           certs: [leafDel.der],
         }),
       /entrance_delegation_collision/,
@@ -781,6 +789,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.bad384",
           ipv4Addresses: ["203.0.113.14"],
+          ipv6Addresses: [],
           certs: [leafBad384.der],
         }),
       /pdns_ds_mismatch/,
@@ -793,6 +802,7 @@ test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and D
         reconcileEntranceRecords(pdns, {
           hostname: "portal.example",
           ipv4Addresses: ["203.0.113.10"],
+          ipv6Addresses: [],
           certs: [leaf2.der],
         }),
       /key_rotation_invariant_violated/,
@@ -871,10 +881,12 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
         parentDs,
         expectedSpkiSha256: [leaf1.spkiSha256],
         expectedIpv4: ["203.0.113.44"],
+        expectedIpv6: [],
         nowSeconds,
       });
       assert.equal(verified.valid, true, `expected valid chain over ${transport}, got ${verified.errors.join(",")}`);
       assert.equal(verified.matchedDsCount, 2);
+      assert.ok(verified.minRrsigExpiration !== null && verified.minRrsigValidToIso !== null);
     }
 
     // Dual-pin rotation overlap over TCP.
@@ -895,6 +907,7 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256, leaf2.spkiSha256],
       expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     assert.equal(dualVerified.valid, true);
@@ -914,6 +927,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     assert.equal(badSelector.valid, false);
@@ -936,6 +951,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     srv.faults.overrideTlsaOwner = undefined;
@@ -951,6 +968,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     srv.faults.expireRrsigType = undefined;
@@ -966,6 +985,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     srv.faults.tamperRrsigType = undefined;
@@ -980,6 +1001,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs: wrongParentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     assert.equal(wrongDsRes.valid, false);
@@ -1003,6 +1026,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     srv.faults.aa = true;
@@ -1027,6 +1052,8 @@ test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and off
       hostname,
       parentDs,
       expectedSpkiSha256: [leaf1.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       nowSeconds,
     });
     srv.faults.ra = false;
@@ -1098,10 +1125,19 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
-      /post_reconcile_readback_missing/,
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_readback_missing");
+        assert.equal(err.action, "patched");
+        assert.equal(err.writeAttempted, true);
+        assert.equal(err.beforeSerial, 10);
+        assert.equal(err.afterSerial, null);
+        return true;
+      },
     );
     stub.setGetZoneHook(undefined);
 
@@ -1119,10 +1155,18 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
-      /post_reconcile_stale_serial/,
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_stale_serial");
+        assert.equal(err.action, "patched");
+        assert.equal(err.beforeSerial, 10);
+        assert.equal(err.afterSerial, 10);
+        return true;
+      },
     );
     stub.setGetZoneHook(undefined);
 
@@ -1142,6 +1186,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1165,6 +1210,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1189,6 +1235,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1202,6 +1249,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
     await reconcileEntranceRecords(pdns, {
       hostname: "portal.readback",
       ipv4Addresses: ["203.0.113.20"],
+      ipv6Addresses: [],
       certs: [leaf.der],
       ttl: 300,
     });
@@ -1223,6 +1271,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
       () =>
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
+          ipv4Addresses: [],
           ipv6Addresses: ["2001:db8::1"],
           certs: [leaf.der],
           ttl: 300,
@@ -1231,7 +1280,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
     );
     stub.setGetZoneHook(undefined);
 
-    // 7. Unexpectedly changed readback: unrelated TXT mutated.
+    // 7. Unexpectedly changed readback: unrelated TXT mutated (with retries disabled).
     stub.zones.set("readback.", seedSignedZone("readback.").zone);
     stub.resetGetZoneCalls();
     stub.setGetZoneHook((_name, zone, callNum) => {
@@ -1248,14 +1297,32 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
+          maxConcurrentRetries: 0,
         }),
-      /post_reconcile_preserved_rrset_changed/,
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_preserved_rrset_changed");
+        assert.equal(err.retryEvidence.length, 1);
+        assert.deepEqual(err.retryEvidence[0]!.changedRecords, [
+          {
+            name: "unrelated.readback.",
+            type: "TXT",
+            change: "modified",
+            beforeTtl: 300,
+            afterTtl: 300,
+            beforeRecords: ['"keep-untouched"'],
+            afterRecords: ['"mutated"'],
+          },
+        ]);
+        return true;
+      },
     );
     stub.setGetZoneHook(undefined);
 
-    // 8. Unexpectedly changed readback: unrelated TXT deleted.
+    // 8. Unexpectedly changed readback: unrelated TXT deleted (with retries disabled).
     stub.zones.set("readback.", seedSignedZone("readback.").zone);
     stub.resetGetZoneCalls();
     stub.setGetZoneHook((_name, zone, callNum) => {
@@ -1271,14 +1338,22 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
+          maxConcurrentRetries: 0,
         }),
-      /post_reconcile_preserved_rrset_changed/,
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_preserved_rrset_changed");
+        assert.equal(err.retryEvidence.length, 1);
+        assert.equal(err.retryEvidence[0]!.changedRecords[0]!.change, "removed");
+        return true;
+      },
     );
     stub.setGetZoneHook(undefined);
 
-    // 9. Unexpectedly changed readback: unexpected extra unrelated RRset inserted.
+    // 9. Unexpectedly changed readback: unexpected extra unrelated RRset inserted (with retries disabled).
     stub.zones.set("readback.", seedSignedZone("readback.").zone);
     stub.resetGetZoneCalls();
     stub.setGetZoneHook((_name, zone, callNum) => {
@@ -1299,10 +1374,19 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
+          maxConcurrentRetries: 0,
         }),
-      /post_reconcile_preserved_rrset_changed/,
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_preserved_rrset_changed");
+        assert.equal(err.retryEvidence.length, 1);
+        assert.equal(err.retryEvidence[0]!.changedRecords[0]!.name, "rogue.readback.");
+        assert.equal(err.retryEvidence[0]!.changedRecords[0]!.change, "added");
+        return true;
+      },
     );
     stub.setGetZoneHook(undefined);
 
@@ -1325,6 +1409,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1346,6 +1431,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1358,6 +1444,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
     const baseline = await reconcileEntranceRecords(pdns, {
       hostname: "portal.readback",
       ipv4Addresses: ["203.0.113.20"],
+      ipv6Addresses: [],
       certs: [leaf.der],
       ttl: 300,
     });
@@ -1371,6 +1458,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
         }),
@@ -1392,8 +1480,10 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
+          maxConcurrentRetries: 0,
         }),
       /post_reconcile_preserved_rrset_changed/,
     );
@@ -1410,8 +1500,10 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
         reconcileEntranceRecords(pdns, {
           hostname: "portal.readback",
           ipv4Addresses: ["203.0.113.20"],
+          ipv6Addresses: [],
           certs: [leaf.der],
           ttl: 300,
+          maxConcurrentRetries: 0,
         }),
       /post_reconcile_unexpected_serial_change/,
     );
@@ -1422,6 +1514,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
     stub.zones.set("v6only.", seedSignedZone("v6only.").zone);
     const v6Patch = await reconcileEntranceRecords(pdns, {
       hostname: "portal.v6only",
+      ipv4Addresses: [],
       ipv6Addresses: ["2001:0DB8:0000:0000:0000:0000:0000:0001"],
       certs: [v6Leaf.der],
       ttl: 300,
@@ -1436,6 +1529,7 @@ test("Post-reconcile readback verification rejects missing, stale, partial, muta
 
     const v6Repeat = await reconcileEntranceRecords(pdns, {
       hostname: "portal.v6only",
+      ipv4Addresses: [],
       ipv6Addresses: ["2001:db8::0001"],
       certs: [v6Leaf.der],
       ttl: 300,
@@ -1566,6 +1660,7 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
       parentDs,
       expectedSpkiSha256: [leaf.spkiSha256],
       expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
       includeAaaa: true,
       nowSeconds,
     });
@@ -1592,7 +1687,7 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
     assert.equal(unexpectedAaaa.valid, false);
     assert.ok(unexpectedAaaa.errors.includes("unexpected_aaaa_records"));
 
-    // 4. IPv6-only: server has AAAA + TLSA and NO A. Succeeds over UDP and TCP without unconditionally querying A.
+    // 4. IPv6-only: server has AAAA + TLSA and NO A. Succeeds over UDP and TCP with explicit expectedIpv4: [].
     rrsets.delete(`${fqdn}|${DNS_TYPE_CODES.A}`);
     for (const transport of ["udp", "tcp"] as const) {
       srv.clearQueried();
@@ -1603,7 +1698,9 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
         hostname,
         parentDs,
         expectedSpkiSha256: [leaf.spkiSha256],
+        expectedIpv4: [],
         expectedIpv6: ["2001:0DB8:0000:0000:0000:0000:0000:0001"],
+        includeA: false,
         nowSeconds,
       });
       assert.equal(v6Only.valid, true, `expected valid IPv6-only over ${transport}, got ${v6Only.errors.join(",")}`);
@@ -1611,7 +1708,7 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
       assert.equal(srv.queried.some((q) => q.type === DNS_TYPE_CODES.A), false);
     }
 
-    // IPv6-only with explicit expectedIpv4: [] or includeA: true succeeds on clean NODATA.
+    // IPv6-only with explicit expectedIpv4: [] succeeds on active clean NODATA query.
     const v6CleanNodata = await probeEntranceDnssecChain({
       host: srv.host,
       port: srv.port,
@@ -1625,7 +1722,7 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
     });
     assert.equal(v6CleanNodata.valid, true, `expected valid IPv6-only NODATA, got ${v6CleanNodata.errors.join(",")}`);
 
-    // IPv6-only fails when A is unexpectedly present and expectedIpv4: [] or includeA: true is passed.
+    // IPv6-only fails when A is unexpectedly present and expectedIpv4: [] is checked.
     rrsets.set(`${fqdn}|${DNS_TYPE_CODES.A}`, {
       name: fqdn,
       type: DNS_TYPE_CODES.A,
@@ -1634,7 +1731,7 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
     });
     for (const opts of [
       { expectedIpv4: [] as readonly string[] },
-      { includeA: true },
+      { expectedIpv4: [] as readonly string[], includeA: true },
     ]) {
       const unexpectedA = await probeEntranceDnssecChain({
         host: srv.host,
@@ -1751,5 +1848,191 @@ test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only N
     assert.ok(wrongPortTlsa.errors.some((e) => e.includes("tlsa_wrong_owner")));
   } finally {
     await srv.close();
+  }
+});
+
+test("G5 pre-use gates: explicit address arrays, concurrent-change retry + exhaustion, and leaf cert validTo margin", async () => {
+  const stub = await startPowerDnsStub("stub-pdns-auth");
+  const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+  try {
+    const nowMs = Date.now();
+    const shortLeaf = makeLeafX509Der({
+      commonName: "portal.retry",
+      dnsSans: ["portal.retry"],
+      notBeforeMs: nowMs - 60_000,
+      notAfterMs: nowMs + 1_800_000,
+    });
+
+    // 1. Explicit validTo margin refusal vs acceptance.
+    const validatedShort = validateEntranceLeafCertificate({
+      cert: shortLeaf.der,
+      expectedHostname: "portal.retry",
+      nowMs,
+      minRemainingValidityMs: 600_000,
+    });
+    assert.ok(validatedShort.validToIso.endsWith("Z"));
+    assert.throws(
+      () =>
+        validateEntranceLeafCertificate({
+          cert: shortLeaf.der,
+          expectedHostname: "portal.retry",
+          nowMs,
+          minRemainingValidityMs: 3_600_000,
+        }),
+      /leaf_cert_validity_margin_too_short/,
+    );
+
+    // 2. Explicit IPv4 and IPv6 arrays required at runtime.
+    stub.zones.set("retry.", seedSignedZone("retry.").zone);
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.retry",
+          ipv4Addresses: ["203.0.113.30"],
+          ipv6Addresses: undefined as unknown as readonly string[],
+          certs: [shortLeaf.der],
+          nowMs,
+        }),
+      /explicit_address_families_required/,
+    );
+
+    // 3a. Non-+1 SOA-EDIT-API serial jump (EPOCH / YYYYMMDDnn) with no record drift succeeds on attempt 1.
+    const setZoneSerial = (z: { name: string; serial: number; rrsets: Array<{ name: string; type: string; records: Array<{ content: string; disabled: boolean }> }> }, serial: number) => {
+      z.serial = serial;
+      const soa = z.rrsets.find((r) => r.name === z.name && r.type === "SOA");
+      if (soa?.records[0]) {
+        const parts = soa.records[0].content.trim().split(/\s+/);
+        if (parts.length === 7) {
+          parts[2] = String(serial);
+          soa.records[0] = { ...soa.records[0], content: parts.join(" ") };
+        }
+      }
+    };
+    stub.zones.set("epoch.", seedSignedZone("epoch.").zone);
+    const epochLeaf = makeLeafX509Der({
+      commonName: "portal.epoch",
+      dnsSans: ["portal.epoch"],
+      notBeforeMs: nowMs - 60_000,
+      notAfterMs: nowMs + 1_800_000,
+    });
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        setZoneSerial(zone, 2026121601);
+        return { status: 200, body: structuredClone(zone) };
+      }
+      return undefined;
+    });
+    const epochOk = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.epoch",
+      ipv4Addresses: ["203.0.113.31"],
+      ipv6Addresses: [],
+      certs: [epochLeaf.der],
+      ttl: 300,
+      nowMs,
+      minCertRemainingValidityMs: 600_000,
+      maxConcurrentRetries: 2,
+    });
+    stub.setGetZoneHook(undefined);
+    assert.equal(epochOk.action, "patched");
+    assert.equal(epochOk.attempts, 1);
+    assert.equal(epochOk.serial, 2026121601);
+    assert.deepEqual(epochOk.retryEvidence, []);
+    assert.deepEqual(epochOk.warnings, []);
+
+    // 3b. Concurrent external zone change with non-+1 EPOCH serial jump retries via record comparison
+    // and preserves the exact changed record in retryEvidence.
+    let concurrentInjected = false;
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone && !concurrentInjected) {
+        concurrentInjected = true;
+        setZoneSerial(zone, 1_797_399_005);
+        zone.rrsets.push({
+          name: "concurrent.retry.",
+          type: "TXT",
+          ttl: 300,
+          records: [{ content: '"external-writer"', disabled: false }],
+        });
+        return { status: 200, body: structuredClone(zone) };
+      }
+      return undefined;
+    });
+    const retried = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.retry",
+      ipv4Addresses: ["203.0.113.30"],
+      ipv6Addresses: [],
+      certs: [shortLeaf.der],
+      ttl: 300,
+      nowMs,
+      minCertRemainingValidityMs: 600_000,
+      maxConcurrentRetries: 2,
+    });
+    stub.setGetZoneHook(undefined);
+    assert.equal(retried.action, "patched");
+    assert.equal(retried.attempts, 2);
+    assert.equal(retried.serial, 1_797_399_005);
+    assert.equal(retried.preservedRrsetCount, 4);
+    assert.equal(retried.minCertValidToIso, validatedShort.validToIso);
+    assert.equal(retried.retryEvidence.length, 1);
+    assert.equal(retried.retryEvidence[0]!.attempt, 1);
+    assert.equal(retried.retryEvidence[0]!.action, "patched");
+    assert.equal(retried.retryEvidence[0]!.beforeSerial, 10);
+    assert.equal(retried.retryEvidence[0]!.afterSerial, 1_797_399_005);
+    assert.equal(retried.retryEvidence[0]!.reason, "concurrent_unrelated_rrset_change");
+    assert.deepEqual(retried.retryEvidence[0]!.changedRecords, [
+      {
+        name: "concurrent.retry.",
+        type: "TXT",
+        change: "added",
+        afterTtl: 300,
+        afterRecords: ['"external-writer"'],
+      },
+    ]);
+    assert.equal(retried.warnings.length, 1);
+    assert.match(
+      retried.warnings[0]!,
+      /concurrent_zone_change_retried:attempt=1:serial=10->1797399005:reason=concurrent_unrelated_rrset_change:changed=added:concurrent\.retry\.:TXT/,
+    );
+
+    // 4. Persistent concurrent change exhausts bounded retries with EntranceReconcileError + retryEvidence.
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum % 2 === 0 && zone) {
+        const copy = structuredClone(zone);
+        setZoneSerial(copy, zone.serial + 17);
+        const txt = copy.rrsets.find((r) => r.name === "concurrent.retry." && r.type === "TXT");
+        if (txt) txt.records = [{ content: `"external-writer-${callNum}"`, disabled: false }];
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.retry",
+          ipv4Addresses: ["203.0.113.30"],
+          ipv6Addresses: [],
+          certs: [shortLeaf.der],
+          ttl: 300,
+          nowMs,
+          maxConcurrentRetries: 1,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof EntranceReconcileError);
+        assert.equal(err.code, "post_reconcile_preserved_rrset_changed");
+        assert.equal(err.action, "unchanged");
+        assert.equal(err.attempts, 2);
+        assert.equal(err.beforeSerial, 1_797_399_005);
+        assert.equal(err.afterSerial, 1_797_399_022);
+        assert.equal(err.retryEvidence.length, 2);
+        assert.equal(err.retryEvidence[0]!.changedRecords[0]!.name, "concurrent.retry.");
+        assert.equal(err.retryEvidence[1]!.changedRecords[0]!.afterRecords?.[0], '"external-writer-4"');
+        return true;
+      },
+    );
+    stub.setGetZoneHook(undefined);
+  } finally {
+    await stub.close();
   }
 });

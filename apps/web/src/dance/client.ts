@@ -92,12 +92,33 @@ export class DanceClientError extends Error {
   readonly code: string;
   readonly unknown: boolean;
   readonly status?: number;
-  constructor(code: string, unknown = false, status?: number) {
+  readonly keptPrivately?: boolean;
+  constructor(
+    code: string,
+    unknown = false,
+    status?: number,
+    keptPrivately?: boolean,
+  ) {
     super(code);
     this.code = code;
     this.unknown = unknown;
     this.status = status;
+    if (typeof keptPrivately === "boolean") this.keptPrivately = keptPrivately;
   }
+}
+export function isDefiniteCaptureRefusal(
+  error: unknown,
+): error is DanceClientError &
+  (
+    | { status: 410; code: "dance_capture_expired" }
+    | { status: 409; code: "dance_offer_closed" }
+  ) {
+  return (
+    error instanceof DanceClientError &&
+    !error.unknown &&
+    ((error.status === 410 && error.code === "dance_capture_expired") ||
+      (error.status === 409 && error.code === "dance_offer_closed"))
+  );
 }
 export function privateAccessLost(e: unknown) {
   return (
@@ -240,10 +261,18 @@ export function createDanceClient(options: {
         typeof v.error === "string"
           ? v.error
           : "dance_request_failed";
+      const keptPrivately =
+        v &&
+        typeof v === "object" &&
+        "keptPrivately" in v &&
+        typeof v.keptPrivately === "boolean"
+          ? v.keptPrivately
+          : undefined;
       throw new DanceClientError(
         code,
         write && response.status >= 500,
         response.status,
+        keptPrivately,
       );
     }
     return v;
@@ -256,7 +285,7 @@ export function createDanceClient(options: {
     )
       throw new DanceClientError("dance_account_changed");
     if (hasDanceExpiredOutcome(e))
-      throw new DanceClientError("dance_capture_expired", false, 410);
+      throw new DanceClientError(e.outcome.code, false, e.outcome.status);
     let response: Response;
     try {
       response = await fetcher("/api/dance/" + e.path, {
@@ -287,12 +316,15 @@ export function createDanceClient(options: {
       value = await readResponse(response, true);
     } catch (error) {
       if (
-        error instanceof DanceClientError &&
-        error.status === 410 &&
-        error.code === "dance_capture_expired" &&
+        isDefiniteCaptureRefusal(error) &&
         ["captures", "reviews"].includes(e.path)
       )
-        await journal.rejectExpired(e);
+        await journal.rejectExpired(
+          e,
+          error.status === 409
+            ? { status: 409, code: "dance_offer_closed" }
+            : { status: 410, code: "dance_capture_expired" },
+        );
       throw error;
     }
     if (e.path === "captures" && captureProfile) {
@@ -388,12 +420,20 @@ export function createDanceClient(options: {
     if (!original || !sameOriginalCommand(original, e))
       throw new DanceClientError("dance_original_command_changed");
     if (hasDanceExpiredOutcome(original))
-      throw new DanceClientError("dance_capture_expired", false, 410);
+      throw new DanceClientError(
+        original.outcome.code,
+        false,
+        original.outcome.status,
+      );
     if (original.receiptJson) return JSON.parse(original.receiptJson);
     const admitted = await journal.markDispatch(original);
     current();
     if (hasDanceExpiredOutcome(admitted))
-      throw new DanceClientError("dance_capture_expired", false, 410);
+      throw new DanceClientError(
+        admitted.outcome.code,
+        false,
+        admitted.outcome.status,
+      );
     if (admitted.receiptJson) return JSON.parse(admitted.receiptJson);
     return send(admitted, signal);
   }

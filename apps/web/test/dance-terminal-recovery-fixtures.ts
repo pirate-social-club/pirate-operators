@@ -57,11 +57,17 @@ export function simulatedTerminalJourney() {
       | "accepted"
       | "lost_before_acceptance"
       | "expired"
+      | "offer_closed"
+      | "fence_changed"
       | "auth401"
       | "auth403"
       | "server500"
       | "other410"
       | "text410",
+    captureMode: "accepted" as
+      | "accepted"
+      | "lost_before_acceptance"
+      | "offer_closed",
     outcomeBoundary: (() => {}) as () => void,
   };
   const clientFor = (s: DanceScope) =>
@@ -82,6 +88,15 @@ export function simulatedTerminalJourney() {
         }
         const body = JSON.parse(String(init.body));
         if (path.endsWith("captures")) {
+          if (transport.captureMode === "lost_before_acceptance")
+            throw TypeError("SIMULATED capture transport before acceptance");
+          if (transport.captureMode === "offer_closed") {
+            transport.outcomeBoundary();
+            return Response.json(
+              { keptPrivately: false, error: "dance_offer_closed" },
+              { status: 409 },
+            );
+          }
           const c = captures.get(danceTargetKey(s));
           if (!c) throw Error("SIMULATED capture missing");
           c.consent = { ...c.consent!, receiptId: body.commandId };
@@ -94,6 +109,19 @@ export function simulatedTerminalJourney() {
           return Response.json(
             { error: "dance_capture_expired" },
             { status: 410 },
+          );
+        }
+        if (transport.mode === "offer_closed") {
+          transport.outcomeBoundary();
+          return Response.json(
+            { keptPrivately: true, error: "dance_offer_closed" },
+            { status: 409 },
+          );
+        }
+        if (transport.mode === "fence_changed") {
+          return Response.json(
+            { keptPrivately: true, error: "dance_fence_changed" },
+            { status: 409 },
           );
         }
         if (transport.mode === "auth401" || transport.mode === "auth403")
