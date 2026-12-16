@@ -28,6 +28,8 @@ export interface BootstrapTransport {
   client: PublicClient;
   now(): number;
   get(path: string): Promise<Record<string, unknown>>;
+  scriptAbsent(prefix: string): Promise<void>;
+  originAbsent(origin: string): Promise<void>;
   create(deployment: string, pkg: StockPackage, authorize: (snapshot: unknown, output: OutputGuards) => Promise<void>): Promise<void>;
   origin(deployment: string, target: Omit<OriginPorts["target"], "prefix"> &
     Pick<Scope, "projectId" | "registrarReference">): Promise<Pick<OriginPorts, "inspect" | "query">>;

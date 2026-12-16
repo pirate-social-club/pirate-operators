@@ -63,6 +63,7 @@ export function danceError(e: unknown) {
     return "This recording is unavailable with your current access.";
   if (
     code === "dance_chain_time_pending" ||
+    code === "dance_canonical_tx_pending" ||
     code === "dance_verdict_finality_pending"
   )
     return "Waiting for chain confirmation. Retry the same decision in a moment.";

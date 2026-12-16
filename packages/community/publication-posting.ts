@@ -236,11 +236,11 @@ export async function preparePosting(
       gas <= amount(ports.bounds.maximumGas) &&
       gasPrice > 0n &&
       gasPrice <= amount(ports.bounds.maximumGasPrice) &&
-      maximumFee <= amount(ports.bounds.maximumTotalFee) &&
-      balance >= maximumFee,
+      maximumFee <= amount(ports.bounds.maximumTotalFee),
     "publication_fee_exceeds_cap",
     409,
   );
+  insist(balance >= maximumFee, "publication_publisher_balance_low", 409);
   await beforeSign?.(maximumFee.toString());
   const raw = await ports.publisher.signTransaction({
     type: "legacy",

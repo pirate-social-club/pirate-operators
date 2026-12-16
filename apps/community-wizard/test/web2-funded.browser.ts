@@ -187,7 +187,11 @@ test("funded enrollment observes registration and top-up to completion without a
     const recipients = (await f.state()).recipients.length;
     expect(recipients).toBeGreaterThan(0);
     await expect.poll(() => posts("topup"), { timeout: 15000 }).toBe(1);
-    await expect.poll(() => topupReplies).toEqual(["200 unknown"]);
+    // Playwright's default assertion timeout (5s) is too tight here: the request
+    // is counted when sent, but its reply waits for the real funding handler.
+    // The fixture then throws in place of the acknowledgement, which the hosted
+    // client reports at once as unknown; its 60s deadline does not elapse.
+    await expect.poll(() => topupReplies, { timeout: 15000 }).toEqual(["200 unknown"]);
     await page.unroute("**/api/web2/topup");
     // A refused top-up stops setup; report the server's reason if so.
     await expect

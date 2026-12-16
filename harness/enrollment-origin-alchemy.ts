@@ -138,7 +138,8 @@ export async function changeRegistrar(change: Change) {
         "enrollment_stack_identity_changed");
       const native = snapshot.native, app = native.resources.HostedService;
       function validate() {
-        insist(same(snapshot.stack, expected) && same(snapshot.summary, { create: 0, update: 1, adopted: 0,
+        insist(same(snapshot.stack, { name: target.prefix, stage: "managed" }) &&
+          same(snapshot.summary, { create: 0, update: 1, adopted: 0,
           replace: 0, delete: 0, orphaned: 0, run: 0, noop: 1 }) &&
           same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
           native.selectedFqns === undefined && native.cycleMembers.size === 0 &&

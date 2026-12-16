@@ -659,7 +659,9 @@ export class CommunitySongController {
         : "publish",
       ...(job.errorCode === "publication_fee_exceeds_cap"
         ? { reasonCode: "publication_fee_exceeds_cap" as const }
-        : {}),
+        : job.errorCode === "publication_publisher_balance_low"
+          ? { reasonCode: "publication_publisher_balance_low" as const }
+          : {}),
     };
   }
   observe(signal?: AbortSignal) {

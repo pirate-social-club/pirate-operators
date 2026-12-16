@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual as same } from "node:util";
 import { createPublicClient, http } from "viem";
 import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
-import { canonical, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, hashText, insist, object } from "../packages/community/common.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { managedCustody } from "./enrollment-origin-alchemy.ts";
@@ -25,7 +25,7 @@ export interface OutputGuards {
 }
 export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: OutputGuards) {
   const { native } = snapshot;
-  insist(same(snapshot.stack, { stack: pkg.prefix, stage: "managed" }) &&
+  insist(same(snapshot.stack, { name: pkg.prefix, stage: "managed" }) &&
     same(snapshot.summary, { create: 2, update: 0, adopted: 0, replace: 0, delete: 0, orphaned: 0, run: 0, noop: 0 }) &&
     same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
     native.selectedFqns === undefined && native.cycleMembers.size === 0 &&
@@ -36,7 +36,10 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
     insist(node.action === "create" && node.mode === "live" && resource.FQN === id &&
       resource.Type === (index ? "Cloudflare.Worker" : "Cloudflare.D1Database") &&
       resource.Adopt === false && !resource.FormerFqns?.length && !node.state && !node.renamedFrom && !node.adopting &&
-      !node.deferredAdoption && !node.adoptionBlocked, "bootstrap_alchemy_resource");
+      // Only the Worker has unresolved props. The DB reference is checked below.
+      // beta.85 must refuse adoption when it resolves that reference at apply.
+      (index ? same(node.deferredAdoption, { adopt: false }) : node.deferredAdoption === undefined) &&
+      !node.adoptionBlocked, "bootstrap_alchemy_resource");
   }
   const db = native.resources.HostedDatabase, app = native.resources.HostedService;
   const database = { name: pkg.prefix + "-hosted-db", migrations: "./migrations" };
@@ -86,6 +89,53 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
   }
 }
 
+// Includes undeployed Workers, which reserve a name without having a script.
+export const workersList = "/workers/workers?per_page=100&page=1";
+
+// Read-only. Every failure becomes a fixed code, without provider or parser text.
+export function cloudflareReader(accountId: string, access: string, send: typeof fetch = fetch):
+  Pick<BootstrapTransport, "get" | "scriptAbsent" | "originAbsent"> {
+  const api = "https://api.cloudflare.com/client/v4/accounts/" + accountId;
+  const absence = "bootstrap_absence_unconfirmed";
+  async function read(url: string, expected: number, limit: number, code: string, headers?: Record<string, string>) {
+    try {
+      const response = await send(url, { method: "GET", headers, signal: AbortSignal.timeout(20000),
+        redirect: "error", credentials: "omit", cache: "no-store" });
+      if (response.status !== expected || response.redirected || response.headers.has("content-range")) {
+        await response.body?.cancel().catch(() => {});
+        return { status: response.status };
+      }
+      return { status: response.status, body: await readBounded(response, limit, expected !== 404) };
+    } catch { throw new CommunityError(code); }
+  }
+  async function json(path: string, expected: number, limit: number, unavailable: string, invalid: string) {
+    const { status, body } = await read(api + path, expected, limit, unavailable, { authorization: "Bearer " + access });
+    insist(expected !== 404 || status !== 200, "bootstrap_resource_collision");
+    insist(body, unavailable);
+    try {
+      return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)));
+    } catch { throw new CommunityError(invalid); }
+  }
+  return {
+    async get(path) {
+      const data = await json(path, 200, 8388608, "bootstrap_inventory_unavailable", "bootstrap_inventory_incomplete");
+      insist(data.success === true && (path === workersList ? data.errors === null : same(data.errors, [])),
+        "bootstrap_inventory_incomplete");
+      return data;
+    },
+    async scriptAbsent(prefix) {
+      const data = await json("/workers/scripts/" + prefix, 404, 65536, absence, absence);
+      const message = Array.isArray(data.errors) ? data.errors[0]?.message : undefined;
+      insist(data.success === false && typeof message === "string" && same(data.errors, [{ code: 10007, message }]) &&
+        data.result == null, absence);
+    },
+    async originAbsent(origin) {
+      const { body } = await read(origin + "/", 404, 65536, absence);
+      insist(body && body.byteLength > 0, absence);
+    },
+  };
+}
+
 export async function nativeTransport(
   scope: Scope,
   ports?: RunnerCloudflareTokenPorts & {
@@ -106,16 +156,7 @@ export async function nativeTransport(
     client: createPublicClient({ cacheTime: 0, transport: http(scope.rpcUrl, {
       retryCount: 0, timeout: 10000, fetchOptions: { redirect: "error" },
     }) }),
-    async get(path) {
-      const response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + accountId + path, {
-        headers: { authorization: "Bearer " + access }, signal: AbortSignal.timeout(20000),
-        redirect: "error", cache: "no-store",
-      });
-      insist(response.status === 200 && !response.headers.has("content-range"), "bootstrap_inventory_unavailable");
-      const data = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBounded(response, 8388608))));
-      insist(data.success === true && Array.isArray(data.errors) && !data.errors.length, "bootstrap_inventory_invalid");
-      return data;
-    },
+    ...cloudflareReader(accountId, access),
     origin: (deployment, target) => originProvider(deployment, target, true),
     async create(deployment, pkg, authorize) {
       const modules = await realpath(join(deployment, "node_modules"));

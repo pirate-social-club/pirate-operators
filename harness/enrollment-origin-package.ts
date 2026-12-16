@@ -1,4 +1,4 @@
-import { readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { sha256, type Hex } from "viem";
@@ -10,6 +10,22 @@ import { managedDependencyModules, verifyManagedDependencies } from "./community
 import { managedFreshStackIdentity, type hostedCommunityPackage, type ManagedPackageDependencyInput } from "./managed-package.ts";
 
 export type StockPackage = Awaited<ReturnType<typeof hostedCommunityPackage>>["profile"];
+
+// Alchemy creates its default profile directory even with no saved provider
+// documents. Admit that empty tree only, never cached credentials or links.
+async function emptyAlchemyProfile(directory: string) {
+  const profiles = join(directory, "profiles"), current = join(profiles, "default");
+  try {
+    for (const path of [profiles, current]) {
+      await privateDirectory(path);
+      if (((await lstat(path)).mode & 0o7777) !== 0o700) return false;
+    }
+    const entries = await readdir(profiles);
+    return entries.length === 1 && entries[0] === "default" && (await readdir(current)).length === 0;
+  } catch {
+    return false;
+  }
+}
 
 // Require the operator's reviewed, already installed stock package. Never
 // adopt another stack or run an entrypoint supplied by a previous deployment.
@@ -40,7 +56,12 @@ export async function verifyStockPackage(directory: string, digest: Hex, rebuild
   else await verifyManagedDependencies();
   const allowed = ["worker", "migrations", "package.json", "managed-web2-package.json",
     "node_modules", "alchemy.run.ts", "protected-data.ts", "encrypted-state.ts", ".alchemy"];
-  insist((await readdir(directory)).every(name => allowed.includes(name)) &&
+  const files = await readdir(directory);
+  if (files.includes("profiles")) {
+    insist(await emptyAlchemyProfile(directory), "stock_package_files_changed");
+    allowed.push("profiles");
+  }
+  insist(files.every(name => allowed.includes(name)) &&
     String(await file("package.json")) === '{"private":true,"type":"module"}\n', "stock_package_files_changed");
   for (const name of ["alchemy.run.ts", "protected-data.ts", "encrypted-state.ts"]) {
     const expected = await readFile(join("apps/managed-moderation", name));
