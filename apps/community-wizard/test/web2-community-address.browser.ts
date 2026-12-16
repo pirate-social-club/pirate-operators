@@ -64,7 +64,11 @@ async function runner(
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  after(() => new Promise<void>((resolve) => {
+    // The page outlives this fixture. Stop accepting requests before closing its connections.
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
   const target = server.address();
   if (!target || typeof target === "string") throw Error("missing fixture port");
   const local = "http://127.0.0.1:" + target.port;
