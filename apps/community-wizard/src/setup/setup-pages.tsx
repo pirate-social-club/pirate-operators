@@ -238,9 +238,11 @@ export function ConnectWalletPage(props: {
   connecting?: boolean;
   address?: string;
   addressError?: string;
-  error?: "not-finished" | "popup-blocked";
+  error?: "not-finished" | "popup-blocked" | "signing-unavailable";
+  preflight?: "idle" | "checking" | "ready" | "unavailable" | "missing";
   onBack?: () => void;
   onConnect?: () => void;
+  onRetryPreflight?: () => void;
 }) {
   return (
     <SetupShell step="approve">
@@ -257,8 +259,34 @@ export function ConnectWalletPage(props: {
         )}
       </Show>
       <Show when={props.addressError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
-      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
-      <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
+      <Show
+        when={props.preflight === "missing"}
+        fallback={
+          <Show
+            when={props.preflight === "unavailable"}
+            fallback={
+              <Show
+                when={props.preflight === "idle" || props.preflight === "checking"}
+                fallback={
+                  <>
+                    <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
+                    <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
+                  </>
+                }
+              >
+                <p class="text-base leading-6 text-muted-foreground" role="status">
+                  Checking signing window…
+                </p>
+              </Show>
+            }
+          >
+            <SetupAlert>{APPROVAL_ERRORS["signing-unavailable"]}</SetupAlert>
+            <SetupAction label="Try again" onClick={props.onRetryPreflight} />
+          </Show>
+        }
+      >
+        <SetupAlert>Signing window is unavailable.</SetupAlert>
+      </Show>
     </SetupShell>
   );
 }
@@ -273,6 +301,7 @@ const APPROVALS = {
 export const APPROVAL_ERRORS = {
   "not-finished": "Approval didn’t finish. Try again.",
   "popup-blocked": "Allow pop-ups for this page, then try again.",
+  "signing-unavailable": "Signing window is unavailable. Try again.",
   "wrong-wallet": "Approve with the wallet you connected.",
   expired: "This approval expired. Approve again.",
 } as const;

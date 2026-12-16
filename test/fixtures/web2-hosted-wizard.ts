@@ -110,6 +110,9 @@ export async function hostedWizardFixture(
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
     signingOrigin?:string;
+    signingClosureSha256?: string;
+    signingPreflightTransport?: typeof fetch;
+    checkSigningOrigin?: (input: { signingOrigin: string; openerOrigin: string }) => Promise<void>;
     observeInstallationAttempts?:boolean;
     scriptedInstallation?: boolean;
     /** The scripted host refuses an expired approval before it plans an install. */
@@ -743,6 +746,9 @@ export async function hostedWizardFixture(
       policy,
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
+      ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),
+      ...(options.signingPreflightTransport ? { signingPreflightTransport: options.signingPreflightTransport } : {}),
+      ...(options.signingPreflightTransport ? {} : { checkSigningOrigin: options.checkSigningOrigin ?? (async () => {}) }),
       notice,
       hostInstallationId:hostInstallationId,
       ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),

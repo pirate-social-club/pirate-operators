@@ -1,13 +1,14 @@
 import { web2RequestTimeoutMs } from "../packages/community-setup/web2-request-timeout.ts";
 import type { DriverBrowserSession, PublishingCheckpoint } from "./wizard-driver-flow.ts";
 import type { PairedStateSnapshot } from "./wizard-driver-protocol.ts";
-import { createDriverPostGate } from "./wizard-driver-post.ts";
+import { createDriverPostGate, driverViewAllowsAction } from "./wizard-driver-post.ts";
 
 interface PwLocator {
   count(): Promise<number>;
   first(): PwLocator;
   fill(value: string, options?: { timeout?: number }): Promise<void>;
   click(options?: { timeout?: number }): Promise<void>;
+  waitFor(options?: { state?: "visible"; timeout?: number }): Promise<void>;
   textContent(options?: { timeout?: number }): Promise<string | null>;
 }
 
@@ -109,12 +110,7 @@ export async function bindWizardBrowser(
         const state = await session.readState();
         if (!state.ok) return false;
         const view = state.snapshot.view as Record<string, any>;
-        if (view.busy !== false || view.registrationRetryRequired !== false ||
-            view.installationUnconfirmed !== false || !verify?.(view, action)) return false;
-        if (action !== "reconcile") return true;
-        const ops = view.enrollment?.operations;
-        return view.enrollmentStep === "settle" && Array.isArray(ops) && ops.length === 1 &&
-          ops[0].kind === "registration" && ops[0].state === "dispatched" && !!ops[0].transactionHash;
+        return driverViewAllowsAction(action, view) && Boolean(verify?.(view, action));
       }).catch(() => false);
       if (allowed) return route.continue();
     }
@@ -149,6 +145,7 @@ export async function bindWizardBrowser(
       verify = check;
     },
     activationHeld: gate.activationHeld,
+    preflightHeld: gate.preflightHeld,
     observeInstallation: snapshot => postCheckpoint("installation-observe", snapshot),
     preparePublishing: snapshot => postCheckpoint("publishing-prepare", snapshot),
     async goto(url: string) {
@@ -252,9 +249,18 @@ export async function bindWizardBrowser(
         }
       }
       const deadline = Date.now() + timeoutMs;
+      const button = page.getByRole("button", { name: label, exact: true });
+      if (label === "Connect wallet") {
+        const alert = page.locator('[data-reason], [role="alert"]').first();
+        const ready = await Promise.race([
+          button.waitFor({ state: "visible", timeout: Math.min(timeoutMs, 10_000) }).then(() => "button" as const),
+          alert.waitFor({ state: "visible", timeout: Math.min(timeoutMs, 10_000) }).then(() => "alert" as const),
+        ]).catch(() => "timeout" as const);
+        if (ready !== "button") return false;
+      }
       const [popup] = await Promise.all([
-        page.waitForEvent("popup", { timeout: timeoutMs }).catch(() => null),
-        page.getByRole("button", { name: label, exact: true }).click({ timeout: 10_000 }),
+        page.waitForEvent("popup", { timeout: Math.max(1, deadline - Date.now()) }).catch(() => null),
+        button.click({ timeout: Math.max(1, Math.min(10_000, deadline - Date.now())) }),
       ]);
       if (!popup || popup.isClosed()) return false;
       try {

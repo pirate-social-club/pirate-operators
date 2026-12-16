@@ -22,6 +22,7 @@ export type PublishingCheckpoint = (stillReserved: () => boolean) => Promise<voi
 export interface DriverBrowserSession {
   allowMutations(scope: DriverScope, verify?: (view: ViewObj, action: string) => boolean): void;
   activationHeld(): boolean;
+  preflightHeld?(): boolean;
   observeInstallation(snapshot: PairedStateSnapshot): Promise<boolean>;
   preparePublishing(snapshot: PairedStateSnapshot): Promise<boolean>;
   goto(url: string): Promise<void>;
@@ -141,7 +142,15 @@ export async function runWizardDriverFlow(
     if (supervised && !handoffs.verifies(view)) return "identity_mismatch";
     // An ordinary consumed generation also advertises offline reselection.
     // Only the original above may pass. No scope permits the reselect action.
-    const held = browser.activationHeld() && view.publishing?.attached && heading === "Setup stopped";
+    const preflightBlocked =
+      Boolean(browser.preflightHeld?.()) &&
+      input.mode === "fresh" &&
+      heading === "Connect your wallet" &&
+      !view.selection &&
+      view.phase === "empty";
+    const held =
+      (browser.activationHeld() && view.publishing?.attached && heading === "Setup stopped") ||
+      preflightBlocked;
     const alert = !held && await browser.hasStoppedAlert();
     const hazard = checkHazardState(supervised ? { ...view, installationReselectionAvailable: false } : view,
       held ? null : heading, alert);
@@ -215,7 +224,20 @@ export async function runWizardDriverFlow(
       await browser.goto(mountedUrl);
       if (await waitForHeadingChange(null) !== "Turn on publishing") return block("delivery", "setup_stopped");
     }
-  } else browser.allowMutations("setup", activationIdle);
+  } else {
+    const remountPreConnect =
+      Boolean(browser.preflightHeld?.()) &&
+      input.mode === "fresh" &&
+      initialHeading === "Connect your wallet" &&
+      !initialView.selection;
+    browser.allowMutations("setup", activationIdle);
+    if (remountPreConnect) {
+      await browser.goto(mountedUrl);
+      if ((await waitForHeadingChange(null)) !== "Connect your wallet") {
+        return block("connect_wallet", "step_timeout");
+      }
+    }
+  }
 
   const opened = new Set<NativeGateKind>();
   const waitNativeGate = async (
@@ -247,10 +269,12 @@ export async function runWizardDriverFlow(
     if (popupOpened === "session_ended") return block(step, "session_ended");
     if (refused) return block(step, refused);
     if (!popupOpened) {
-      if (publishing) {
+      if (publishing || gate === "connect_wallet") {
         const heading = await browser.currentHeading();
         if (heading === "Setup session ended") return block(step, "session_ended");
-        if (heading === "Setup stopped") return block(step, "setup_stopped");
+        if (heading === "Setup stopped" || (gate === "connect_wallet" && await browser.hasStoppedAlert())) {
+          return block(step, "setup_stopped");
+        }
       }
       return block(step, "popup_blocked");
     }
