@@ -298,8 +298,8 @@ export function Web2Wizard() {
     try {
       const next = await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
       if (attempt !== signingPreflightAttempt) return;
-      setSnapshot(next);
       if (next.view.signingOrigin !== targetOrigin) {
+        setRawSnapshot((prev) => (prev ? { ...prev, view: { ...prev.view, signingOrigin: next.view.signingOrigin } } : prev));
         setSigningPreflightOrigin(null);
         setSigningPreflight(next.view.signingOrigin ? "idle" : "missing");
         return;
@@ -1046,7 +1046,12 @@ export function Web2Wizard() {
       signingPreflightOrigin() !== currentOrigin
     ) return;
     const draft = supportedDraft();
-    if (addressDraft() ? !draft : !dnsVerified()) return go("addresses");
+    if (addressDraft() ? !draft : !dnsVerified()) {
+      const displacedByDomain = Boolean(addressDraft() && dnsVerified());
+      go("addresses");
+      if (displacedByDomain) setAddressError(addressCorrection("web2_verified_domain_selected"));
+      return;
+    }
     setConnectError(undefined);
     setAddressError(undefined);
     await perform(async () => {
