@@ -3,9 +3,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from "node:crypto";
 import dgram from "node:dgram";
+import { once } from "node:events";
 import http from "node:http";
 import net from "node:net";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   gatherAndVerifyHnsCustodyProof,
   HnsCustodyGatherError,
@@ -24,6 +25,9 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
+import { observe } from "./fixtures/hns-advisory-observer.ts";
+const observer = observe("transport");
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_NS = ["ns1.example-dns.test."];
@@ -181,17 +185,22 @@ async function startDualDns(
     return buildWire(req, []);
   };
 
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
-    udp.send(render(req, "udp"), rinfo.port, rinfo.address);
-  });
-  await new Promise<void>((r) => udp.bind(0, "127.0.0.1", () => r()));
-  const port = udp.address().port;
-
-  let tcp: net.Server | null = null;
-  if (!opts.disableTcp) {
-    tcp = net.createServer((sock) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    observer.watch("udp", udp);
+    udp.on("message", (msg, rinfo) => {
+      const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
+      udp.send(render(req, "udp"), rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => {
+    const tcp = makeTcp();
+    observer.watch("tcp", tcp);
+    return tcp;
+  };
+  const makeTcp = (): net.Server =>
+    net.createServer((sock) => {
       let buf = Buffer.alloc(0);
       sock.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
@@ -208,17 +217,9 @@ async function startDualDns(
         }
       });
     });
-    await new Promise<void>((r) => tcp!.listen(port, "127.0.0.1", () => r()));
-  }
 
-  return {
-    port,
-    counts,
-    close: async () => {
-      await new Promise<void>((r) => udp.close(() => r()));
-      if (tcp) await new Promise<void>((r) => tcp!.close(() => r()));
-    },
-  };
+  const { port, close } = await bindLoopbackDnsPair({ createUdp, createTcp: opts.disableTcp ? undefined : createTcp });
+  return { port, counts, close };
 }
 
 async function startMockHsd(resource: HsdResource) {
@@ -226,6 +227,7 @@ async function startMockHsd(resource: HsdResource) {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      observer.step("rpc");
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { method: string; params: unknown[] };
       let result: unknown = null;
       if (parsed.method === "getblockchaininfo") {
@@ -242,9 +244,9 @@ async function startMockHsd(resource: HsdResource) {
       res.end(JSON.stringify({ result }));
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-  const addr = server.address() as net.AddressInfo;
-  return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  observer.watch("http", server);
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 function makeSignedSlice(ksk: EphemeralKey, zsk: EphemeralKey, challenge: CustodyChallengeMarker, opts: {
@@ -277,6 +279,114 @@ function makeSignedSlice(ksk: EphemeralKey, zsk: EphemeralKey, challenge: Custod
     tcDnskey: opts.tcDnskey,
   };
 }
+
+// Real sockets whose first `collisions` TCP listens hit a port already held by another listener.
+function makeCollidingPair(t: TestContext, collisions: number) {
+  const unreleased = new Set<dgram.Socket | net.Server>();
+  const seen = { attempts: 0 };
+  const occupyTcpPort = async (port: number): Promise<void> => {
+    const blocker = net.createServer();
+    observer.watch("tcp", blocker);
+    t.after(() => new Promise<void>((r) => blocker.close(() => r())));
+    await new Promise<void>((resolve, reject) => {
+      // An outside holder may vanish. Hand a collision to the retry loop immediately.
+      blocker.once("error", reject);
+      blocker.listen(port, "127.0.0.1", () => resolve());
+    });
+  };
+  const createUdp = (): dgram.Socket => {
+    assert.equal(unreleased.size, 0, "a failed attempt must be fully closed before the next one starts");
+    seen.attempts += 1;
+    const udp = dgram.createSocket("udp4");
+    observer.watch("udp", udp);
+    unreleased.add(udp);
+    udp.once("close", () => unreleased.delete(udp));
+    udp.on("message", (msg, rinfo) => udp.send(`udp:${msg.toString()}`, rinfo.port, rinfo.address));
+    return udp;
+  };
+  const createTcp = async (port: number): Promise<net.Server> => {
+    if (seen.attempts <= collisions) await occupyTcpPort(port);
+    const tcp = net.createServer((sock) => {
+      sock.on("data", (chunk: Buffer) => sock.write(`tcp:${chunk.toString()}`));
+    });
+    observer.watch("tcp", tcp);
+    unreleased.add(tcp);
+    tcp.once("close", () => unreleased.delete(tcp));
+    return tcp;
+  };
+  return { unreleased, seen, createUdp, createTcp };
+}
+
+test("loopback DNS pair retries a real TCP port collision, serves both transports, and closes an active TCP client", { timeout: 10_000 }, async (t) => {
+  const { unreleased, seen, createUdp, createTcp } = makeCollidingPair(t, 1);
+  const pair = await bindLoopbackDnsPair({ createUdp, createTcp });
+  t.after(() => pair.close());
+  // At least one forced collision. An unrelated process may add another, which the helper also absorbs.
+  assert.ok(seen.attempts >= 2);
+  assert.equal(unreleased.size, 2);
+
+  const udpClient = dgram.createSocket("udp4");
+  observer.watch("udp", udpClient);
+  t.after(() => new Promise<void>((r) => udpClient.close(() => r())));
+  const udpReply = once(udpClient, "message");
+  udpClient.send("ping", pair.port, "127.0.0.1");
+  assert.equal(String((await udpReply)[0]), "udp:ping");
+
+  const tcpClient = net.connect(pair.port, "127.0.0.1");
+  t.after(() => { tcpClient.destroy(); });
+  const tcpReply = once(tcpClient, "data");
+  tcpClient.write("ping");
+  assert.equal(String((await tcpReply)[0]), "tcp:ping");
+
+  // The client never hangs up, so close can only finish by ending the accepted connection itself.
+  const tcpClientClosed = new Promise<void>((r) => tcpClient.once("close", () => r()));
+  tcpClient.on("error", () => {});
+  tcpClient.resume();
+  await pair.close();
+  await tcpClientClosed;
+  assert.equal(unreleased.size, 0);
+});
+
+// If a refusal unexpectedly succeeds, use the same idempotent teardown as a normal pair.
+async function bindExpectingFailure(t: TestContext, options: Parameters<typeof bindLoopbackDnsPair>[0]) {
+  const pair = await bindLoopbackDnsPair(options);
+  t.after(() => pair.close());
+}
+
+test("loopback DNS pair stops after its attempt limit and releases every socket", { timeout: 10_000 }, async (t) => {
+  const { unreleased, seen, createUdp, createTcp } = makeCollidingPair(t, Number.POSITIVE_INFINITY);
+  await assert.rejects(
+    () => bindExpectingFailure(t, { createUdp, createTcp, maxAttempts: 3 }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message === "loopback_dns_pair_unavailable_after_3_attempts" &&
+      (err.cause as NodeJS.ErrnoException).code === "EADDRINUSE",
+  );
+  assert.equal(seen.attempts, 3);
+  assert.equal(unreleased.size, 0);
+});
+
+test("loopback DNS pair rejects a non-collision listen failure without retrying and releases every socket", { timeout: 10_000 }, async (t) => {
+  const { unreleased, seen, createUdp, createTcp } = makeCollidingPair(t, 0);
+  await assert.rejects(
+    () =>
+      bindExpectingFailure(t, {
+        createUdp,
+        createTcp: async (port) => {
+          const tcp = await createTcp(port);
+          // Already listening elsewhere, so the pair's own listen fails for a reason a new port cannot fix.
+          await new Promise<void>((resolve, reject) => {
+            tcp.once("error", reject);
+            tcp.listen(0, "127.0.0.1", () => resolve());
+          });
+          return tcp;
+        },
+      }),
+    (err: unknown) => (err as NodeJS.ErrnoException).code === "ERR_SERVER_ALREADY_LISTEN",
+  );
+  assert.equal(seen.attempts, 1);
+  assert.equal(unreleased.size, 0);
+});
 
 test("post-publish gather verifies signed marker DNSKEY + TXT over both UDP and TCP", async (t) => {
   const ksk = makeP256Key(257);

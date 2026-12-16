@@ -4,7 +4,7 @@ import { errorMonitor, type EventEmitter } from "node:events";
 import { writeSync } from "node:fs";
 import { after, afterEach, beforeEach } from "node:test";
 
-export function observe(file: "gather" | "anchored") {
+export function observe(file: "gather" | "anchored" | "spv" | "transport") {
   const started = Date.now();
   let ordinal = 0;
   let phase = "module";

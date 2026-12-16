@@ -12,8 +12,6 @@ import dgram from "node:dgram";
 import http from "node:http";
 import net from "node:net";
 import { test } from "node:test";
-import { observe } from "./fixtures/hns-advisory-observer.ts";
-const observer = observe("gather");
 import {
   gatherAndVerifyHnsCustodyProof,
   HnsCustodyGatherError,
@@ -35,6 +33,9 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
+import { observe } from "./fixtures/hns-advisory-observer.ts";
+const observer = observe("gather");
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_NS = ["ns1.example-dns.test."];
@@ -255,16 +256,21 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
     return buildDnsWireResponse({ request: req, aa: state.aa, answers });
   };
 
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const reply = answerFor(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), false);
-    udp.send(reply, rinfo.port, rinfo.address);
-  });
-  observer.watch("udp", udp);
-  await new Promise<void>((resolve) => udp.bind(0, "127.0.0.1", () => resolve()));
-  const port = udp.address().port;
-
-  const tcp = net.createServer((socket) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    observer.watch("udp", udp);
+    udp.on("message", (msg, rinfo) => {
+      const reply = answerFor(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), false);
+      udp.send(reply, rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => {
+    const tcp = makeTcp();
+    observer.watch("tcp", tcp);
+    return tcp;
+  };
+  const makeTcp = (): net.Server => net.createServer((socket) => {
     let buf: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -279,16 +285,8 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
       socket.end(framed);
     });
   });
-  observer.watch("tcp", tcp);
-  await new Promise<void>((resolve) => tcp.listen(port, "127.0.0.1", () => resolve()));
 
-  return {
-    port,
-    close: async () => {
-      await new Promise<void>((resolve) => udp.close(() => resolve()));
-      await new Promise<void>((resolve) => tcp.close(() => resolve()));
-    },
-  };
+  return bindLoopbackDnsPair({ createUdp, createTcp });
 }
 
 async function startLoopbackHsdNode(
@@ -310,12 +308,8 @@ async function startLoopbackHsdNode(
     });
   });
   observer.watch("http", server);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address() as net.AddressInfo;
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 function buildStandardHsdHandler(params: {

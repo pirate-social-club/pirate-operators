@@ -17,8 +17,6 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { observe } from "./fixtures/hns-advisory-observer.ts";
-const observer = observe("anchored");
 import {
   gatherAndVerifyHnsCustodyProof,
   HnsCustodyGatherError,
@@ -60,6 +58,9 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
+import { observe } from "./fixtures/hns-advisory-observer.ts";
+const observer = observe("anchored");
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_SIBLING = "siblingtld";
@@ -287,15 +288,21 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
     }
     return buildDnsWireResponse(req, answers);
   };
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
-    udp.send(answerWire(req), rinfo.port, rinfo.address);
-  });
-  observer.watch("udp", udp);
-  await new Promise<void>((r) => udp.bind(0, "127.0.0.1", () => r()));
-  const port = udp.address().port;
-  const tcp = net.createServer((sock) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    observer.watch("udp", udp);
+    udp.on("message", (msg, rinfo) => {
+      const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
+      udp.send(answerWire(req), rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => {
+    const tcp = makeTcp();
+    observer.watch("tcp", tcp);
+    return tcp;
+  };
+  const makeTcp = (): net.Server => net.createServer((sock) => {
     let buf = Buffer.alloc(0);
     sock.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -312,15 +319,7 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
       }
     });
   });
-  observer.watch("tcp", tcp);
-  await new Promise<void>((r) => tcp.listen(port, "127.0.0.1", () => r()));
-  return {
-    port,
-    close: async () => {
-      await new Promise<void>((r) => udp.close(() => r()));
-      await new Promise<void>((r) => tcp.close(() => r()));
-    },
-  };
+  return bindLoopbackDnsPair({ createUdp, createTcp });
 }
 
 interface HsdState {
@@ -365,9 +364,8 @@ async function startStatefulLoopbackHsd(getState: () => HsdState): Promise<{ url
     });
   });
   observer.watch("http", server);
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-  const addr = server.address() as net.AddressInfo;
-  return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 test("resolveAnchoredCustodyEvidenceForParentDs wires retain proof into hsd_anchored_proof", async (t) => {
@@ -1124,6 +1122,7 @@ async function startLoopbackMockPdns(
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      observer.step("rpc");
       const url = req.url ?? "/";
       const method = req.method ?? "GET";
       if (url === "/api/v1/servers/localhost/config" && method === "GET") {
@@ -1170,7 +1169,6 @@ async function startLoopbackMockPdns(
           res.end(state.failPatchWith.body);
           return;
         }
-      observer.step("rpc");
         const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
           rrsets: Array<{
             name: string;
@@ -1222,12 +1220,8 @@ async function startLoopbackMockPdns(
     });
   });
   observer.watch("http", server);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address() as net.AddressInfo;
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 function makeMockPdnsStateForKsk(zoneName: string, ksk: ReturnType<typeof makeP256Key>): MockPdnsState {
@@ -2087,7 +2081,7 @@ test("retain-only PowerDNS publishChallenge wires end-to-end with zero publishCh
   );
 });
 
-test("file-journal restart recovery persists write-ahead priorChallenge beside plan across fresh builders, loss before/after PATCH, lock serialization, and CLI foreign-journal refusal", async (t) => {
+test("file-journal restart recovery persists write-ahead priorChallenge beside plan across fresh builders, loss before/after PATCH, lock serialization, and CLI foreign-journal refusal", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "hns-restart-recovery-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -2355,25 +2349,51 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
   });
   const savedOnPatchStart = pdnsState.onPatchStart;
   pdnsState.onPatchStart = async () => {
-    notifyPatchEntered();
     observer.step("patchBlocked");
+    notifyPatchEntered();
     await patchGate;
   };
   const run7Promise = runFreshProcess(c7.issuedAtSeconds, c7.nonceHex);
-  observer.step("awaitEntry");
-  await patchEntered;
-  const patchCountDuringLock = pdnsState.patchCalls.length;
-  await assert.rejects(
-    () => runFreshProcess(c8.issuedAtSeconds, c8.nonceHex),
-    (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
-  );
-  assert.equal(pdnsState.patchCalls.length, patchCountDuringLock);
-  observer.step("patchRelease");
-  releasePatchGate();
-  observer.step("awaitResult");
-  const r7 = await run7Promise;
-  assert.equal(r7.anchoredProof.nonceHex, c7.nonceHex);
-  pdnsState.onPatchStart = savedOnPatchStart;
+  let patchEnteredTimer: NodeJS.Timeout | undefined;
+  try {
+    observer.step("awaitEntry");
+    // Run 7 failing or finishing before its PATCH must end the wait instead of hanging the suite.
+    await Promise.race([
+      patchEntered,
+      run7Promise.then(() => {
+        throw new Error("run7_settled_before_patch_entered");
+      }),
+      new Promise<never>((_resolve, reject) => {
+        patchEnteredTimer = setTimeout(() => reject(new Error("run7_patch_not_entered")), 10_000);
+      }),
+    ]);
+    const patchCountDuringLock = pdnsState.patchCalls.length;
+    await assert.rejects(
+      () => runFreshProcess(c8.issuedAtSeconds, c8.nonceHex),
+      (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
+    );
+    assert.equal(pdnsState.patchCalls.length, patchCountDuringLock);
+    observer.step("patchRelease");
+    releasePatchGate();
+    observer.step("awaitResult");
+    const r7 = await run7Promise;
+    assert.equal(r7.anchoredProof.nonceHex, c7.nonceHex);
+  } finally {
+    clearTimeout(patchEnteredTimer);
+    releasePatchGate();
+    pdnsState.onPatchStart = savedOnPatchStart;
+    let cleanupTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([run7Promise]),
+        new Promise<never>((_resolve, reject) => {
+          cleanupTimer = setTimeout(() => reject(new Error("run7_cleanup_timeout")), 10_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(cleanupTimer);
+    }
+  }
   assert.deepEqual(await readHnsCustodyChallengeJournal(journalPath, zoneName), {
     schema: HNS_CUSTODY_CHALLENGE_JOURNAL_SCHEMA,
     zone: zoneName,
