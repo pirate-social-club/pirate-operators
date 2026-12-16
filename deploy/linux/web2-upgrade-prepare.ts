@@ -44,6 +44,7 @@ import {
   type MigrationPlanEntry,
 } from "./web2-append-only-migrations.ts";
 import { verifyAppendOnlySchemaEquivalence } from "./web2-append-only-backup.ts";
+import { defaultOwnerWindowMs } from "./web2-host-provision.ts";
 import {
   selectWeb2PrivateDance,
   validateWeb2SchemaPlan,
@@ -193,7 +194,7 @@ export interface Web2UpgradePrepareConfiguration {
     privatePractice?: Web2PrivatePracticePolicySelection;
     extraStateRoots?: Record<string, string>;
     issuedAt: number;
-    expiresAt: number;
+    expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
     readback?: Web2UpgradeReadbackExpectation;
     signingAdmissionPaths?: {
@@ -2147,17 +2148,24 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_approval_restart_deadline_expired",
     409,
   );
+  const { issuedAt: candidateIssuedAt, expiresAt: candidateExpiresAt } =
+    defaultOwnerWindowMs(cfg.candidate.issuedAt, cfg.candidate.expiresAt);
   insist(
-    Number.isSafeInteger(cfg.candidate.issuedAt) &&
-      Number.isSafeInteger(cfg.candidate.expiresAt) &&
-      cfg.candidate.issuedAt <= nowMs &&
-      nowMs < cfg.candidate.expiresAt,
+    candidateIssuedAt <= nowMs && nowMs < candidateExpiresAt,
     "web2_prepare_candidate_window_invalid",
     409,
   );
+  if (priorPolicy.expiresAt > nowMs || priorAdmission.expiresAt > nowMs) {
+    const priorFloorMs = Math.max(priorPolicy.expiresAt, priorAdmission.expiresAt);
+    insist(
+      candidateExpiresAt >= priorFloorMs,
+      "web2_prepare_candidate_lifetime_shortened",
+      409,
+    );
+  }
   insist(
-    cfg.candidate.issuedAt < approval.restartDeadlineAt &&
-      approval.restartDeadlineAt <= cfg.candidate.expiresAt,
+    candidateIssuedAt < approval.restartDeadlineAt &&
+      approval.restartDeadlineAt <= candidateExpiresAt,
     "web2_prepare_restart_deadline_outside_admission_window",
     409,
   );
@@ -2279,8 +2287,8 @@ export async function prepareWeb2UpgradeCandidate(
     ...(cfg.candidate.extraStateRoots !== undefined
       ? { extraStateRoots: cfg.candidate.extraStateRoots }
       : {}),
-    issuedAt: cfg.candidate.issuedAt,
-    expiresAt: cfg.candidate.expiresAt,
+    issuedAt: candidateIssuedAt,
+    expiresAt: candidateExpiresAt,
   });
 
   insist(
@@ -2407,8 +2415,8 @@ export async function prepareWeb2UpgradeCandidate(
       : undefined;
 
   const candidateParametersDigest = canonicalDigest({
-    issuedAt: cfg.candidate.issuedAt,
-    expiresAt: cfg.candidate.expiresAt,
+    issuedAt: candidateIssuedAt,
+    expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
     mirrors: cfg.candidate.mirrors ?? null,
     privatePractice: cfg.candidate.privatePractice ?? null,
@@ -2863,7 +2871,7 @@ export async function prepareWeb2UpgradeCandidate(
     409,
   );
   insist(
-    writeNowMs < cfg.candidate.expiresAt,
+    writeNowMs < candidateExpiresAt,
     "web2_prepare_candidate_window_invalid",
     409,
   );

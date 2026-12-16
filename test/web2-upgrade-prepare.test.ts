@@ -40,6 +40,7 @@ import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import type { InstalledTarget } from "../deploy/linux/local-target-controller.ts";
 import type { Web2SigningAdmission } from "../deploy/linux/managed-key-channel.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { TEN_YEAR_OWNER_WINDOW_MS } from "../deploy/linux/web2-host-provision.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
   web2TargetDigest,
@@ -366,7 +367,12 @@ interface SyntheticFixtureOptions {
   originalGeneration?: number;
   writePriorUpgradeLineage?: boolean;
   writeCurrentAdmission?: boolean;
+  priorPolicyOverrides?: Partial<Web2RuntimeBindingPolicy>;
   priorAdmissionOverrides?: Partial<Web2HostAdmission>;
+  candidateIssuedAt?: number;
+  candidateExpiresAt?: number;
+  omitCandidateExpiresAt?: boolean;
+  restartDeadlineAt?: number;
   appendMigration?: boolean;
   includeSpeechInBackend?: boolean;
   gzipArchive?: boolean;
@@ -629,6 +635,7 @@ async function createSyntheticFixture(
     currentAdmissionFile,
     bindingDirectory: bindingDir,
     nativeRuntimeDirectory: nativeRuntimeDir,
+    ...(opts.priorPolicyOverrides ?? {}),
   };
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
@@ -1175,9 +1182,10 @@ async function createSyntheticFixture(
     ingress,
     nativeRuntimeDir,
   );
-  const candidateIssuedAt = BASE_TIME - 10_000;
-  const candidateExpiresAt = BASE_TIME + 7_200_000;
-  const restartDeadlineAt = BASE_TIME + 3_600_000;
+  const candidateIssuedAt = opts.candidateIssuedAt ?? BASE_TIME - 10_000;
+  const candidateExpiresAt =
+    opts.candidateExpiresAt ?? candidateIssuedAt + TEN_YEAR_OWNER_WINDOW_MS;
+  const restartDeadlineAt = opts.restartDeadlineAt ?? BASE_TIME + 3_600_000;
   const expectedParametersDigest = canonicalDigest({
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
@@ -1317,7 +1325,7 @@ async function createSyntheticFixture(
       imageId: CANDIDATE_IMAGE_ID,
       successorContainers,
       issuedAt: candidateIssuedAt,
-      expiresAt: candidateExpiresAt,
+      ...(opts.omitCandidateExpiresAt ? {} : { expiresAt: candidateExpiresAt }),
       signingAdmissionPaths: {
         bootstrapFile: join(root, "signed-bootstrap.json"),
         bindingPolicyFile: join(root, "signed-policy.json"),
@@ -1354,6 +1362,7 @@ async function createSyntheticFixture(
     pairedBuild,
     candidateEntries,
     candidateSummary,
+    candidateExpiresAt,
     signingAdmissions,
     signingAdmissionsFile,
     priorMigrationPlan,
@@ -1801,7 +1810,7 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
         ...fx.approvalBody,
         parametersDigest: canonicalDigest({
           issuedAt: fx.config.candidate.issuedAt,
-          expiresAt: fx.config.candidate.expiresAt,
+          expiresAt: fx.candidateExpiresAt,
           restartDeadlineAt: fx.approvalBody.restartDeadlineAt,
           mirrors: null,
           privatePractice: null,
@@ -1847,7 +1856,7 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
         requiredControllerSigner: OPERATOR_ACCOUNT.address,
         parametersDigest: canonicalDigest({
           issuedAt: fx.config.candidate.issuedAt,
-          expiresAt: fx.config.candidate.expiresAt,
+          expiresAt: fx.candidateExpiresAt,
           restartDeadlineAt: fx.approvalBody.restartDeadlineAt,
           mirrors: null,
           privatePractice: null,
@@ -1875,11 +1884,11 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     const outsideDeadlineApproval = signRecord(
       {
         ...fx.approvalBody,
-        restartDeadlineAt: fx.config.candidate.expiresAt + 60_000,
+        restartDeadlineAt: fx.candidateExpiresAt + 60_000,
         parametersDigest: canonicalDigest({
           issuedAt: fx.config.candidate.issuedAt,
-          expiresAt: fx.config.candidate.expiresAt,
-          restartDeadlineAt: fx.config.candidate.expiresAt + 60_000,
+          expiresAt: fx.candidateExpiresAt,
+          restartDeadlineAt: fx.candidateExpiresAt + 60_000,
           mirrors: null,
           privatePractice: null,
           extraStateRoots: null,
@@ -2016,6 +2025,162 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
           now: () => BASE_TIME,
         }),
       /web2_prepare_prior_admission_plan_revoked/,
+    );
+  });
+
+  it("defaults omitted candidate.expiresAt to 10 years, preserves short restartDeadlineAt, refuses lifetime shortening and second-scaled timestamps, and prepares expired predecessors", async (t) => {
+    // 1. Omitted candidate.expiresAt defaults to issuedAt + TEN_YEAR_OWNER_WINDOW_MS while keeping short one-use restartDeadlineAt valid.
+    const omittedDefaultFx = await createSyntheticFixture({
+      omitCandidateExpiresAt: true,
+      restartDeadlineAt: BASE_TIME + 3_600_000,
+    });
+    t.after(() => omittedDefaultFx.cleanup());
+    assert.equal(omittedDefaultFx.config.candidate.expiresAt, undefined);
+    const defaultOutcome = await prepareWeb2UpgradeCandidate(
+      omittedDefaultFx.configFile,
+      { now: () => BASE_TIME },
+    );
+    const defaultSigningRequest = await readPrivateJSON<Web2UpgradeSigningRequest>(
+      defaultOutcome.outputPaths.signingRequestFile,
+    );
+    const expectedDefaultExpiresAt =
+      omittedDefaultFx.config.candidate.issuedAt + TEN_YEAR_OWNER_WINDOW_MS;
+    assert.equal(
+      defaultSigningRequest.successorPolicyBody.expiresAt,
+      expectedDefaultExpiresAt,
+    );
+    assert.equal(
+      omittedDefaultFx.approvalBody.restartDeadlineAt,
+      BASE_TIME + 3_600_000,
+    );
+
+    // 2. Explicit candidate.expiresAt shorter than live priorPolicy.expiresAt must refuse.
+    const shortenedVsPolicyFx = await createSyntheticFixture({
+      priorPolicyOverrides: { expiresAt: BASE_TIME + 86_400_000 },
+      priorAdmissionOverrides: { expiresAt: BASE_TIME + 3_600_000 },
+      candidateExpiresAt: BASE_TIME + 7_200_000,
+    });
+    t.after(() => shortenedVsPolicyFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(shortenedVsPolicyFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_prepare_candidate_lifetime_shortened/,
+    );
+
+    // 3. Explicit candidate.expiresAt shorter than live priorAdmission.expiresAt must refuse.
+    const shortenedVsAdmissionFx = await createSyntheticFixture({
+      priorPolicyOverrides: { expiresAt: BASE_TIME + 3_600_000 },
+      priorAdmissionOverrides: { expiresAt: BASE_TIME + 86_400_000 },
+      candidateExpiresAt: BASE_TIME + 7_200_000,
+    });
+    t.after(() => shortenedVsAdmissionFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(shortenedVsAdmissionFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_prepare_candidate_lifetime_shortened/,
+    );
+
+    // 4. Second-scaled candidate timestamps and non-integer candidate.expiresAt must refuse.
+    const secondScaledIssuedAtFx = await createSyntheticFixture({
+      candidateIssuedAt: Math.floor(BASE_TIME / 1_000) - 10,
+      omitCandidateExpiresAt: true,
+    });
+    t.after(() => secondScaledIssuedAtFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(secondScaledIssuedAtFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_provision_owner_window_units_invalid/,
+    );
+
+    const secondScaledExpiresAtFx = await createSyntheticFixture({
+      candidateExpiresAt: Math.floor(BASE_TIME / 1_000) + 3_600,
+    });
+    t.after(() => secondScaledExpiresAtFx.cleanup());
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(secondScaledExpiresAtFx.configFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_provision_owner_window_units_invalid/,
+    );
+
+    const nullExpiresCfgFile = join(omittedDefaultFx.root, "null-expires-config.json");
+    await writePrivateFile(
+      nullExpiresCfgFile,
+      JSON.stringify({
+        ...omittedDefaultFx.config,
+        candidate: {
+          ...omittedDefaultFx.config.candidate,
+          expiresAt: null,
+        },
+        outputs: { outputDirectory: join(omittedDefaultFx.root, "outputs-null-expires") },
+      }) + "\n",
+    );
+    await assert.rejects(
+      () =>
+        prepareWeb2UpgradeCandidate(nullExpiresCfgFile, {
+          now: () => BASE_TIME,
+        }),
+      /web2_provision_owner_window_units_invalid/,
+    );
+
+    // 5. Fully expired predecessor (both priorPolicy and priorAdmission expired) still prepares with 10-year default and with an explicit live window.
+    const expiredDefaultFx = await createSyntheticFixture({
+      priorPolicyOverrides: {
+        issuedAt: BASE_TIME - 7_200_000,
+        expiresAt: BASE_TIME - 60_000,
+      },
+      priorAdmissionOverrides: {
+        issuedAt: BASE_TIME - 7_200_000,
+        expiresAt: BASE_TIME - 60_000,
+      },
+      omitCandidateExpiresAt: true,
+      restartDeadlineAt: BASE_TIME + 3_600_000,
+    });
+    t.after(() => expiredDefaultFx.cleanup());
+    const expiredDefaultOutcome = await prepareWeb2UpgradeCandidate(
+      expiredDefaultFx.configFile,
+      { now: () => BASE_TIME },
+    );
+    const expiredDefaultSigningReq =
+      await readPrivateJSON<Web2UpgradeSigningRequest>(
+        expiredDefaultOutcome.outputPaths.signingRequestFile,
+      );
+    assert.equal(
+      expiredDefaultSigningReq.successorPolicyBody.expiresAt,
+      expiredDefaultFx.config.candidate.issuedAt + TEN_YEAR_OWNER_WINDOW_MS,
+    );
+
+    const expiredExplicitFx = await createSyntheticFixture({
+      priorPolicyOverrides: {
+        issuedAt: BASE_TIME - 7_200_000,
+        expiresAt: BASE_TIME - 60_000,
+      },
+      priorAdmissionOverrides: {
+        issuedAt: BASE_TIME - 7_200_000,
+        expiresAt: BASE_TIME - 60_000,
+      },
+      candidateExpiresAt: BASE_TIME + 7_200_000,
+      restartDeadlineAt: BASE_TIME + 3_600_000,
+    });
+    t.after(() => expiredExplicitFx.cleanup());
+    const expiredExplicitOutcome = await prepareWeb2UpgradeCandidate(
+      expiredExplicitFx.configFile,
+      { now: () => BASE_TIME },
+    );
+    const expiredExplicitSigningReq =
+      await readPrivateJSON<Web2UpgradeSigningRequest>(
+        expiredExplicitOutcome.outputPaths.signingRequestFile,
+      );
+    assert.equal(
+      expiredExplicitSigningReq.successorPolicyBody.expiresAt,
+      BASE_TIME + 7_200_000,
     );
   });
 });
