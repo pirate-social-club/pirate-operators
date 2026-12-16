@@ -1,5 +1,21 @@
 # Fresh Linux Web2 release shipment
 
+Choose the installed paths before the paired build. Use two separate absolute
+directories, for example `/opt/pirate/releases/gen1` and
+`/var/lib/pirate/state/configuration`. Neither may contain the other.
+Every component of `oci.installedReleasePath` and `oci.planDirectory`, including
+their parents, must use only ASCII letters, digits, underscores and hyphens.
+Use single slashes with no trailing slash. A period anywhere in these paths
+will fail, including in `/srv/example.club/gen1`. The restriction does not
+apply to the name of the configuration file or the shipment inbox.
+
+The build reports `web2_release_build_release_path_invalid` or
+`web2_release_build_plan_directory_invalid`. If the packer reports
+`shipment_pack_refused` or the receiver reports `shipment_refused`, check these
+paths against the reviewed build and the host configuration. Those errors
+can also indicate other failed checks. To change an installed path, rebuild
+with the corrected configuration and review the new shipment.
+
 This handoff starts with a reviewed [paired build](../../deploy/linux/README-web2-release-build.md)
 in `build-and-smoke` mode. It ends with one verified release directory and the
 unsigned `bootstrapBody` for [host provisioning](../../deploy/linux/README-web2-host-provision.md).

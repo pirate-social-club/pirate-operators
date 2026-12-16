@@ -2,6 +2,17 @@
 
 This document describes `deploy/linux/web2-release-build.ts` and `deploy/linux/web2-release-build-cli.ts`. The tool runs two fresh serial Linux Web2 builds (`profile: "web2-first-song/1"`), verifies reproducibility across normalized build inputs, on-disk release bytes, exact file permissions, lockfiles, and deterministic GNU tar archive bytes, and renders and verifies the Web2 OCI launch recipe.
 
+## Choose the installed directories
+
+Use two distinct, non-nested absolute paths for `oci.installedReleasePath` and
+`oci.planDirectory`. Each path component must match `[A-Za-z0-9_-]+`. Use one
+slash between components and no trailing slash. Check the parents too.
+For example, `/opt/releases/v1.2` fails while `/opt/releases/v1-2` is valid.
+This check runs even in `recipe-only` mode. An invalid path produces
+`web2_release_build_release_path_invalid` or
+`web2_release_build_plan_directory_invalid`. The configuration filename
+itself can contain a period.
+
 ## Verification Pipeline
 
 1. Private configuration. The CLI reads a single mode-`0600` JSON file inside a mode-`0700` directory via `--config <absolute-path>`. No secrets are accepted in argv, printed to stdout/stderr, or written into the manifest.

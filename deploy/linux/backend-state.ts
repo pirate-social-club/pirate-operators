@@ -3,13 +3,13 @@ import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { installationReference } from "../../packages/community/installation-reference.ts";
+
+export { installationReference };
 
 export const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
 export const safeId = (value: string) => value.length > 0 && value.length <= 128 && !/[^a-zA-Z0-9_-]/.test(value);
 export const rawDigest = (value: string) => value.length === 64 && !/[^a-f0-9]/.test(value);
-/** Preserve the actual opaque installation reference. Durable native scope is
- * a separate explicitly recorded binding; it is never silently hashed here. */
-export const installationReference = (value:string) => typeof value==="string" && value.length>0 && value.length<=200 && !/[\x00-\x1f\x7f]/.test(value);
 export async function privateDirectory(path: string) {
   assert.equal(await realpath(path), path, "backend_path_not_canonical");
   const info = await lstat(path);
@@ -48,8 +48,6 @@ export async function processIdentity(pid: number, mode?: "spawned-child") {
   // Linux proc_ns_readlink can also return EACCES if the task is reaped
   // during lookup. Keep just these two local reads on the spawning event
   // loop so it cannot reap its child mid-syscall. A denial remains fatal.
-  // This host module also supplies shared validation to Worker bundles.
-  // Keep the host-only named import inside the discarded process observer.
   const readNamespace = mode === "spawned-child" ? (await import("node:fs")).readlinkSync : fs.readlink;
   const observed = { hostPid: pid, hostStartTicks: fields[19]!, hostGroup: Number(fields[2]), hostSession: Number(fields[3]),
     uid: (await lstat(prefix)).uid, pidNamespace: await readNamespace(prefix + "/ns/pid"),

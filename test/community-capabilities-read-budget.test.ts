@@ -33,12 +33,11 @@ test(
     const clientRpc = f.chain.rpcMethods.slice(clientStart);
     const baselineLogs = countMethod(clientRpc, "eth_getLogs");
     const baselineReceipts = countMethod(clientRpc, "eth_getTransactionReceipt");
-    assert.ok(baselineLogs > 0, "baseline client config must read directory logs");
+    assert.equal(baselineLogs, 1, "cold client config must discover directory history once");
     assert.ok(baselineReceipts > 0, "baseline client config must verify receipts");
 
-    // One GET /api/capabilities must perform the exact same single directory
-    // read (no redundant configuration(true) re-reads), while still reporting
-    // upload and publication active.
+    // Both capabilities requests must authenticate the same receipts as the
+    // cold read. Only the search at the already proven head is redundant.
     const cap1Start = f.chain.rpcMethods.length;
     const cap1Res = await f.application.fetch("/api/capabilities");
     assert.equal(cap1Res.status, 200, await cap1Res.clone().text());
@@ -49,8 +48,8 @@ test(
     assert.equal(cap1.publication, true);
     assert.equal(
       countMethod(cap1Rpc, "eth_getLogs"),
-      baselineLogs,
-      "GET /api/capabilities must make exactly one directory log scan, not multiple",
+      0,
+      "the unchanged head needs no second log scan",
     );
     assert.equal(
       countMethod(cap1Rpc, "eth_getTransactionReceipt"),
@@ -64,7 +63,7 @@ test(
     const cap2Res = await f.application.fetch("/api/capabilities");
     assert.equal(cap2Res.status, 200, await cap2Res.clone().text());
     const cap2Rpc = f.chain.rpcMethods.slice(cap2Start);
-    assert.equal(countMethod(cap2Rpc, "eth_getLogs"), baselineLogs);
+    assert.equal(countMethod(cap2Rpc, "eth_getLogs"), 0);
     assert.equal(countMethod(cap2Rpc, "eth_getTransactionReceipt"), baselineReceipts);
 
     // Advancing chain revision is observed immediately on the next request,

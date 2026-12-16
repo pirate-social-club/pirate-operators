@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import {createPublicKey, verify, sign, createPrivateKey} from "node:crypto";
+import {createPublicKey, sign, createPrivateKey} from "node:crypto";
 import {join} from "node:path";
 import {privateFile, createJSON, hash, type OperationLease} from "./backend-state.ts";
 import {profileDigest} from "./profile-canonical.ts";
+import {verifyRecord, type SignedRecord, type TrustAnchor} from "./record-verification.ts";
 
-export interface SignedRecord<T> { schema: "pirate.local-signed-record/1"; keyId: string; body: T; signature: string }
-export interface TrustAnchor { keyId: string; spki: string }
+export {verifyRecord, type SignedRecord, type TrustAnchor};
 export const canonicalDigest = profileDigest;
 export async function readPrivateText(path: string,maxBytes=2**20): Promise<string> {
   assert(Number.isSafeInteger(maxBytes) && maxBytes>0 && maxBytes<=16*1024**2,"private_record_bound_invalid");
@@ -18,14 +18,6 @@ export async function readPrivateText(path: string,maxBytes=2**20): Promise<stri
 }
 export async function readPrivateJSON<T>(path: string,maxBytes=2**20): Promise<T> {
   return JSON.parse(await readPrivateText(path,maxBytes)) as T;
-}
-export function verifyRecord<T>(record: SignedRecord<T>, trust: TrustAnchor): T {
-  assert(record?.schema==="pirate.local-signed-record/1" && record.keyId===trust.keyId, "record_issuer_mismatch");
-  const signature=Buffer.from(record.signature,"base64url");
-  assert(signature.length===64 && signature.toString("base64url")===record.signature, "record_signature_encoding");
-  const key=createPublicKey({key:Buffer.from(trust.spki,"base64"),format:"der",type:"spki"});
-  assert(key.asymmetricKeyType==="ed25519" && verify(null,Buffer.from(canonicalDigest(record.body),"hex"),key,signature), "record_signature_invalid");
-  return record.body;
 }
 export function signRecord<T>(body:T, trust:TrustAnchor, privateKey:Uint8Array):SignedRecord<T> {
   const key=createPrivateKey({key:Buffer.from(privateKey),format:"der",type:"pkcs8"});

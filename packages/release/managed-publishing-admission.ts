@@ -17,8 +17,9 @@ import {
   type OwnerBudgetGrant,
   type OwnerBudgetAsset,
 } from "./owner-grant.ts";
-import { installationReference, type OperationLease } from "../../deploy/linux/backend-state.ts";
-import { verifyRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import { installationReference } from "../community/installation-reference.ts";
+import type { OperationLease } from "../../deploy/linux/backend-state.ts";
+import { verifyRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/record-verification.ts";
 import type { ConfiguredGrantSelection, GrantAttachmentObservation, OwnerGrantScope } from "../../deploy/linux/web2-operator-inputs.ts";
 import { configuredGrantSelection } from "../../deploy/linux/web2-publishing-attachment.ts";
 import { isWeb2Deployment, validateCommunityDeploymentProfile, type Web2CommunityDeploymentProfile } from "../../services/community-deployment-profile.ts";
