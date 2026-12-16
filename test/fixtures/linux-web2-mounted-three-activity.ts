@@ -1470,14 +1470,14 @@ export async function startMountedThreeActivityCommunity() {
         alignmentCalls += 1;
         const form = await request.formData();
         const text = String(form.get("text") ?? MOUNTED_SONG_LYRICS);
-        const compactAlignment: SimulatedAlignment = {
+        const realisticAlignment: SimulatedAlignment = {
           ...DEFAULT_ALIGNMENT,
-          startMs: 200,
-          charMs: 3,
-          spaceMs: 2,
-          lineGapMs: 40,
+          startMs: 1000,
+          charMs: 95,
+          spaceMs: 80,
+          lineGapMs: 1200,
         };
-        return Response.json(simulatedAlignment(text, compactAlignment));
+        return Response.json(simulatedAlignment(text, realisticAlignment));
       }
       if (url.pathname === "/v1/speech-to-text") {
         studySttCalls += 1;

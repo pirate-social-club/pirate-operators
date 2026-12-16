@@ -296,11 +296,13 @@ test(
       // 3. Verify automatic Karaoke alignment completes without any manual
       //    POST /api/operator/song-alignment call.
       let karaokeManifest: KaraokeManifest | undefined;
+      let alignmentFinishedAtMs: number | null = null;
       const alignDeadline = Date.now() + 45_000;
       while (Date.now() < alignDeadline) {
         const alignRes = await community.call(`/api/public/posts/${postId}/karaoke`);
         if (alignRes.status === 200) {
           karaokeManifest = (await alignRes.json()) as KaraokeManifest;
+          alignmentFinishedAtMs = Date.now();
           break;
         }
         await new Promise((r) => setTimeout(r, 200));
@@ -498,18 +500,31 @@ test(
       };
       const ticketId = ticketData.ticket.body.ticketId;
 
+      const speechWsHitsBeforeSocket = community.metrics().speechWsHits;
       const attemptSocket = await community.openKaraokeSocket(
         ticketId,
         ticketData.proof,
       );
+      const attemptSocketReadyAtMs = Date.now();
       const attemptStart = attemptSocket.ready.attemptStart as {
         body: { attemptId: Hex; startedAt: number };
       };
       assert.ok(attemptStart?.body?.attemptId);
-      const lastLineEndMs = karaokeManifest.lines.at(-1)!.endMs;
+      const lastLine = karaokeManifest.lines.at(-1)!;
+      const lastLineStartMs = lastLine.startMs;
+      const lastLineEndMs = lastLine.endMs;
+      assert.ok(
+        lastLineEndMs >= 15_000,
+        `expected realistic song lyrics >= 15000ms, got ${lastLineEndMs}`,
+      );
+      const expectedChunkCount = Math.floor((lastLineEndMs + 500) / 100) + 1;
       let seq = 0;
+      let firstAudioFrameAtMs: number | null = null;
+      let lastAudioFrameAtMs: number | null = null;
+      const streamOriginMs = Date.now();
       for (let ms = 0; ms <= lastLineEndMs + 500; ms += 100) {
         seq += 1;
+        if (firstAudioFrameAtMs === null) firstAudioFrameAtMs = Date.now();
         attemptSocket.ws.send(
           Buffer.from(
             encodeKaraokeBinaryFrame({
@@ -526,46 +541,211 @@ test(
             }),
           ),
         );
-        await new Promise((r) => setTimeout(r, 5));
+        lastAudioFrameAtMs = Date.now();
+        const nextFrameTargetMs = streamOriginMs + seq * 100;
+        if (nextFrameTargetMs > Date.now()) {
+          await new Promise((r) => setTimeout(r, nextFrameTargetMs - Date.now()));
+        }
       }
-      const songEndAtMs =
-        attemptStart.body.startedAt * 1000 + Math.ceil(lastLineEndMs) + 250;
+      // Whole-second cutoff granularity (packages/protocol/payments.ts:232-236):
+      // finish > 1s after last line start and past ceil(lastLineEndMs/1000) whole second.
+      const requiredElapsedSec = Math.ceil(lastLineEndMs / 1000);
+      const songEndAtMs = Math.max(
+        attemptStart.body.startedAt * 1000 + requiredElapsedSec * 1000 + 1_000,
+        attemptStart.body.startedAt * 1000 + Math.ceil(lastLineStartMs) + 1_500,
+      );
       if (songEndAtMs > Date.now()) {
         await new Promise((r) => setTimeout(r, songEndAtMs - Date.now()));
       }
+      // Match apps/web/src/karaoke/page.tsx:764-801: keep socket open after finish,
+      // poll /api/karaoke/attempt immediately then every 1000ms until finished,
+      // and close the socket only after observing the final result.
+      const finishSentAtMs = Date.now();
       attemptSocket.sendJson({ type: "finish" });
-      await new Promise((r) => setTimeout(r, 500));
-      await attemptSocket.close();
 
       let karaokeFinished:
         | { state: string; result: { body: KaraokeResultBody } }
         | undefined;
-      const karaokeDeadline = Date.now() + 40_000;
-      while (Date.now() < karaokeDeadline) {
-        const res = await community.call(`/api/karaoke/attempt?postId=${postId}`, {
-          headers: {
-            cookie: learner.cookie,
-            "x-study-account": learner.wallet,
-          },
-        });
-        assert.equal(res.status, 200, await res.clone().text());
-        const view = (await res.json()) as {
-          state: string;
-          result?: { body: KaraokeResultBody };
-        };
-        if (view.state === "finished" && view.result) {
-          karaokeFinished = { state: view.state, result: view.result };
-          break;
+      let karaokePolls = 0;
+      let pollFinishedAtMs = finishSentAtMs;
+      let speechWsHitsAtFinished = community.metrics().speechWsHits;
+      let closeStartedAtMs = finishSentAtMs;
+      let socketClosedAtMs = finishSentAtMs;
+      let speechWsHitsAfterClose = community.metrics().speechWsHits;
+      try {
+        const karaokeDeadline = Date.now() + 90_000;
+        while (karaokePolls < 90 && Date.now() < karaokeDeadline) {
+          karaokePolls += 1;
+          const res = await community.call(`/api/karaoke/attempt?postId=${postId}`, {
+            headers: {
+              cookie: learner.cookie,
+              "x-study-account": learner.wallet,
+            },
+          });
+          assert.equal(res.status, 200, await res.clone().text());
+          const view = (await res.json()) as {
+            state: string;
+            result?: { body: KaraokeResultBody };
+          };
+          if (
+            view.state === "finished" &&
+            view.result &&
+            view.result.body.ticketId === ticketId
+          ) {
+            karaokeFinished = { state: view.state, result: view.result };
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
         }
-        await new Promise((r) => setTimeout(r, 400));
+        pollFinishedAtMs = Date.now();
+        speechWsHitsAtFinished = community.metrics().speechWsHits;
+      } finally {
+        closeStartedAtMs = Date.now();
+        await attemptSocket.close();
+        socketClosedAtMs = Date.now();
+        speechWsHitsAfterClose = community.metrics().speechWsHits;
       }
+      const KNOWN_ALIGNMENT_STATES = new Set([
+        "pending",
+        "processing",
+        "complete",
+        "failed",
+      ]);
+      const KNOWN_RESULT_STATUSES = new Set([
+        "completed",
+        "abandoned",
+        "expired",
+        "payment_missing",
+      ]);
+      const KNOWN_LINE_STATUSES = new Set([
+        "assessed",
+        "silent",
+        "unpaid",
+        "unmeasured",
+        "unattempted",
+      ]);
+      const safeInt = (value: unknown): number | null =>
+        typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+      const krBody = karaokeFinished?.result.body ?? null;
+      const allLinesPassed = krBody
+        ? krBody.lines.every(
+            (l) => l.status === "assessed" && (l.scoreBps ?? 0) >= 8000,
+          )
+        : false;
+      console.log(
+        JSON.stringify({
+          event: "d1-mounted-karaoke-diag",
+          reachedFinished: Boolean(karaokeFinished),
+          allLinesPassed,
+          alignmentState:
+            alignmentRow === undefined
+              ? "absent"
+              : KNOWN_ALIGNMENT_STATES.has(alignmentRow.state)
+                ? alignmentRow.state
+                : "unknown",
+          alignmentCalls: safeInt(community.metrics().alignmentCalls),
+          alignmentFinishedAtMs,
+          attemptStartedAtSec: safeInt(attemptStart.body.startedAt),
+          attemptSocketReadyAtMs,
+          firstAudioFrameAtMs,
+          lastAudioFrameAtMs,
+          finishSentAtMs,
+          socketClosedAtMs,
+          pollFinishedAtMs,
+          expectedChunkCount,
+          expectedAudioCoverageMs: expectedChunkCount * 100,
+          expectedLastFrameSongEndMs: expectedChunkCount * 100,
+          expectedSongEndAtMs: safeInt(songEndAtMs),
+          expectedManifestLineCount: karaokeManifest.lines.length,
+          expectedManifestWordCount: karaokeManifest.lines.reduce(
+            (sum, line) => sum + line.words.length,
+            0,
+          ),
+          sentChunkCount: seq,
+          observedAudioCoverageMs: seq * 100,
+          observedLastFrameSongEndMs: seq > 0 ? seq * 100 : null,
+          streamWallMs:
+            firstAudioFrameAtMs !== null && lastAudioFrameAtMs !== null
+              ? lastAudioFrameAtMs - firstAudioFrameAtMs
+              : null,
+          firstFrameMinusAttemptStartMs:
+            firstAudioFrameAtMs !== null
+              ? firstAudioFrameAtMs - attemptStart.body.startedAt * 1000
+              : null,
+          finishMinusAttemptStartMs:
+            finishSentAtMs - attemptStart.body.startedAt * 1000,
+          finishMinusSongEndAtMs: finishSentAtMs - songEndAtMs,
+          finishToObservedFinalMs: pollFinishedAtMs - finishSentAtMs,
+          closeDurationMs: socketClosedAtMs - closeStartedAtMs,
+          finishToCloseMs: socketClosedAtMs - finishSentAtMs,
+          finishToFinishedMs: pollFinishedAtMs - finishSentAtMs,
+          karaokePolls,
+          speechWsHitsBeforeSocket: safeInt(speechWsHitsBeforeSocket),
+          speechWsHitsAfterClose: safeInt(speechWsHitsAfterClose),
+          speechWsHitsAtFinished: safeInt(speechWsHitsAtFinished),
+          speechStubInternalsObservable: false,
+          resultStatus: krBody
+            ? KNOWN_RESULT_STATUSES.has(krBody.status)
+              ? krBody.status
+              : "unknown"
+            : null,
+          serverStartedAtSec: krBody ? safeInt(krBody.startedAt) : null,
+          serverLastAudioAtSec: krBody ? safeInt(krBody.lastAudioAt) : null,
+          serverPerformanceEndedAtSec: krBody
+            ? safeInt(krBody.performanceEndedAt)
+            : null,
+          serverEndedAtSec: krBody ? safeInt(krBody.endedAt) : null,
+          linesTotal: krBody ? safeInt(krBody.linesTotal) : null,
+          unmeasuredCount: krBody ? safeInt(krBody.unmeasuredCount) : null,
+          summaryScoreBps: krBody ? safeInt(krBody.summary.scoreBps) : null,
+          summaryCoverageBps: krBody
+            ? safeInt(krBody.summary.coverageBps)
+            : null,
+          lineOutcomes: krBody
+            ? krBody.lines.slice(0, 16).map((l, index) => {
+                const mLine = karaokeManifest.lines[index];
+                return {
+                  index,
+                  status: KNOWN_LINE_STATUSES.has(l.status)
+                    ? l.status
+                    : "unknown",
+                  scoreBps: safeInt(l.scoreBps),
+                  manifestStartMs: mLine
+                    ? safeInt(Math.round(mLine.startMs))
+                    : null,
+                  manifestEndMs: mLine
+                    ? safeInt(Math.round(mLine.endMs))
+                    : null,
+                  manifestWordCount: mLine ? mLine.words.length : null,
+                };
+              })
+            : null,
+        }),
+      );
       assert.ok(karaokeFinished, "Karaoke attempt did not reach finished");
       assert.ok(community.metrics().speechWsHits >= 1);
+      assert.equal(allLinesPassed, true);
       assert.equal(
-        karaokeFinished.result.body.lines.every(
-          (l) => l.status === "assessed" && (l.scoreBps ?? 0) >= 8000,
-        ),
-        true,
+        karaokeFinished.result.body.summary.coverageBps,
+        10000,
+        "expected 100% Karaoke line coverage",
+      );
+      assert.equal(
+        karaokeFinished.result.body.unmeasuredCount,
+        0,
+        "expected zero unmeasured Karaoke lines",
+      );
+      const serverElapsedSec =
+        karaokeFinished.result.body.performanceEndedAt -
+        karaokeFinished.result.body.startedAt;
+      assert.ok(
+        serverElapsedSec >= requiredElapsedSec,
+        `expected server elapsed seconds (${serverElapsedSec}) >= ${requiredElapsedSec}`,
+      );
+      assert.ok(
+        karaokeFinished.result.body.endedAt >=
+          karaokeFinished.result.body.performanceEndedAt,
+        "expected endedAt >= performanceEndedAt",
       );
 
       const karaokeHistoryRes = await community.call("/api/karaoke/history", {
