@@ -29,18 +29,18 @@ node harness/launch-safe-block.ts connect --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts prompt --rpc https://carrot.megaeth.com/rpc
 ```
 
-Use `connect` before Connect wallet, after every other check and once the owner is present. It notes the current safe block, waits for a higher one, then checks the chain and reads the block again. Use `prompt` immediately before each later approval and the sign-in.
+Use `connect` before Connect wallet and again before Approvals 1 and 2. Run it after the other checks with the owner present. It waits for a higher safe block, then checks the chain and reads the block again. Use `prompt` immediately before Approvals 3 and 4 and site sign-in.
 
 | Last line | Exit | Next |
 | --- | --- | --- |
-| `connect_allowed` | 0 | Invite Connect before the `invite_before` time |
+| `connect_allowed` | 0 | Invite Connect or Approval 1 or 2 before `invite_before`, after checking any enrollment margin |
 | `connect_held` | Still running | Invite nobody. It waits for another new block |
 | `prompt_allowed` | 0 | Invite before the `invite_before` time |
 | `prompt_held` | 2 | Invite nobody. Wait for a newer block and run it again |
 | `chain_mismatch` or `safe_clock_invalid` | 1 | Stop and ask the reviewer |
 | `safe_read_failed` | 1 | Invite nobody. Run it again |
 
-Connect needs an age below 150 seconds. Later prompts need 400 or less. The product's own 600-second policy is separate, and these commands neither read nor change it. They also do not check the enrollment time left.
+`connect` needs a new safe block under 150 seconds old. `prompt` accepts an age of at most 400 seconds. The product limit remains 600 seconds. Check the remaining enrollment time after each wait. Require at least 900 seconds for Approval 1 and 600 seconds for Approval 2.
 
 ## Digests
 
@@ -131,7 +131,7 @@ node harness/launch-registration-export.ts \
 
 The output folder must have mode 700, and the new file name must end in `.json`. An existing file is never replaced. The result is the `registrationOriginal` object that the registration command expects.
 
-Check that the printed `rpcOrigin` is the expected endpoint, because it comes from the deployment record. `registration_export_observation_changed` can mean that the journal does not show the registration as consumed yet. Let the page refresh, make a new projection and run it again. If it repeats, stop. If the command says `launch_output_unconfirmed`, keep the file and ask the reviewer.
+Check that the printed `rpcOrigin` is the expected endpoint, because it comes from the deployment record. `registration_export_observation_changed` can mean that the journal does not show the registration as consumed yet. Keep the setup tab open without reloading it. Wait for the journal to advance, make a new projection and run the check again. If it repeats, stop. If the command says `launch_output_unconfirmed`, keep the file and ask the reviewer.
 
 ## Activation batch
 
