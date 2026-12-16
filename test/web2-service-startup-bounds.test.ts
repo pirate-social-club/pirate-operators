@@ -1121,6 +1121,14 @@ if (cmd[0] === "info") {
   await writeFile(configurationFile, JSON.stringify(config) + "\n", {
     mode: 0o600,
   });
+  // The service start reads the signed policy here before it opens the backend.
+  const secretsDir = join(sandbox, "service-secrets");
+  await mkdir(secretsDir, { mode: 0o700 });
+  await writeFile(
+    join(secretsDir, "backend.json"),
+    JSON.stringify({ bindingPolicy: signedPolicy }) + "\n",
+    { mode: 0o600 },
+  );
 
   // Thin adapter around the real installed-release.ts so openWeb2ServiceInputs
   // runs genuine Ed25519 + SHA-256 disk verification and real scope enforcement
