@@ -9,9 +9,49 @@ import { canonical, hashText, publicId } from "../packages/community/common.ts";
 import { allOperations } from "../packages/community/hosted-enrollment-store.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { seal } from "../apps/managed-moderation/protected-data.ts";
+import { enrollmentBindingState } from "../harness/enrollment-origin-provider.ts";
 import { checkStoredService } from "../harness/enrollment-origin-alchemy.ts";
 import { verifyStockPackage } from "../harness/enrollment-origin-package.ts";
 import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
+
+// Live version and settings shapes from beta.85, with synthetic identities.
+test("enrollment readback pins all five runtime fields before and after arming", () => {
+  const prefix = "fixture-enrollment", accountId = "a".repeat(32), databaseId = randomUUID();
+  const configuration = { profile: "fixture" }, raw = canonical(configuration);
+  const text = (name: string, value: string) => ({ name, type: "plain_text", text: value });
+  const metadata = [
+    text("ALCHEMY_CLOUDFLARE_ACCOUNT_ID", accountId),
+    text("ALCHEMY_PHASE", "runtime"),
+    text("ALCHEMY_STACK_NAME", prefix),
+    text("ALCHEMY_STAGE", "managed"),
+    text("ALCHEMY_WORKER_NAME", prefix),
+  ];
+  const db = { name: "DB", type: "d1", id: databaseId, database_id: databaseId };
+  const fixed = [db, text("HOSTED_COMMUNITY_CONFIGURATION_JSON", raw),
+    text("HOSTED_COMMUNITY_CONFIGURATION_SHA256", hashText(raw)), text("HOSTED_COMMUNITY_PROFILE", "hosted-enrollment")];
+  const signer = { name: "HOSTED_REGISTRAR_PRIVATE_KEY", type: "secret_text" };
+  const read = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration });
+  const refuse = (rows: unknown[]) => assert.throws(() => read(rows), { message: "worker_authority_changed" });
+  for (const armed of [false, true]) {
+    const app = armed ? [...fixed, signer] : fixed;
+    const bindings = [...metadata, ...app];
+    assert.equal(read(bindings), armed);
+    assert.equal(read([...bindings].reverse()), armed);
+    refuse(app);
+    refuse([...bindings, text("ALCHEMY_EXTRA", "extra")]);
+    for (const field of metadata) {
+      const replace = (row: unknown) => bindings.map(item => item === field ? row : item);
+      refuse(replace({ ...field, text: "wrong" }));
+      refuse(replace({ ...field, type: "json" }));
+      refuse(replace({ ...field, name: "ALCHEMY_UNKNOWN" }));
+      refuse(replace({ ...field, name: "DB" }));
+    }
+    refuse(bindings.map(item => item === db ? { ...db, database_id: randomUUID() } : item));
+    assert.throws(() => read(bindings.map(item => item.name === "HOSTED_COMMUNITY_PROFILE"
+      ? text(item.name, "other") : item)), { message: "worker_configuration_changed" });
+  }
+  refuse([...metadata, ...fixed, text(signer.name, "unexpected")]);
+});
 
 // Real packaged Worker, persistent D1, signatures and Directory. Only the
 // provider's binding update is replaced by a local Worker restart.
