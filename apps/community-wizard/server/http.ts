@@ -336,10 +336,13 @@ function codedAssertionError(error: unknown): string | null {
   if (!isAssertion) return null;
   const generated = (error as { generatedMessage?: unknown }).generatedMessage;
   if (generated === true) return null;
+  // The one known upper-case code, matched whole. Anything else stays withheld.
+  if (error.message === "backend_HOME_changed") return "backend_home_changed";
   return SAFE_ERROR_CODE.test(error.message) ? error.message : null;
 }
 
 const web2Corrections: Record<string,string> = {
+  backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
   web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
