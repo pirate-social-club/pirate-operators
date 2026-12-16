@@ -4,9 +4,17 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, normalize } from "node:path";
 import {
+  parseHnsAnchoredCustodyPlan,
+  type HnsAnchoredCustodyPlan,
+} from "../deploy/linux/hns-custody-gather.ts";
+import {
+  buildAnchoredCustodyOptionsFromPlan,
+  custodyChallengeJournalPathForPlan,
   HnsEntranceJoinError,
+  readHnsCustodyChallengeJournal,
   reconcileAndVerifyHnsEntrance,
   verifyJoinedHnsEntrance,
+  type HnsEntranceAnchoredCustodyHooks,
   type HnsEntranceCustodyEvidenceInput,
   type HnsEntranceDnsAuthority,
   type HnsEntranceE2eReceipt,
@@ -18,6 +26,7 @@ import {
   type VerifyHnsRedirectEntranceOptions,
 } from "../deploy/linux/hns-redirect-entrance.ts";
 import { exact, integer, object, text } from "../packages/community/common.ts";
+import { parseEntranceHostname } from "../packages/community-names/hns-entrance-records.ts";
 import { PowerDnsClient } from "../packages/community-names/pirate-zone-publisher.ts";
 
 export const HNS_ENTRANCE_PLAN_SCHEMA = "pirate.hns-entrance-plan/1" as const;
@@ -44,7 +53,9 @@ export interface HnsEntrancePlan {
   pdns?: HnsEntrancePdnsPlan;
   dnsAuthority: HnsEntranceDnsAuthority;
   /** Path to raw Handshake custody proof input JSON verified in-process via G3. */
-  custodyEvidenceFile: string;
+  custodyEvidenceFile?: string;
+  /** Tool-anchored single-run Handshake custody gatherer config (mutually exclusive with custodyEvidenceFile). */
+  anchoredCustody?: HnsAnchoredCustodyPlan;
   /** Explicit IPv4 expectations (pass `[]` for IPv6-only). */
   expectedIpv4: string[];
   /** Explicit IPv6 expectations (pass `[]` for IPv4-only). */
@@ -56,6 +67,8 @@ export interface HnsEntrancePlan {
   maxConcurrentRetries?: number;
   verifyOptions?: HnsEntranceCliVerifyOptionsPlan;
 }
+
+export type HnsEntranceCliCustodyHooks = HnsEntranceAnchoredCustodyHooks;
 
 export interface HnsEntranceCliResult {
   exitCode: number;
@@ -156,15 +169,20 @@ function parseVerifyOptionsPlan(value: unknown): HnsEntranceCliVerifyOptionsPlan
 export function parseHnsEntrancePlan(value: unknown): HnsEntrancePlan {
   const row = object(value);
   const optionalKeys = [
-    "pdns", "ttl", "rotationCertFiles", "minRrsigMarginSeconds",
-    "minCertRemainingValidityMs", "maxConcurrentRetries", "verifyOptions",
+    "pdns", "custodyEvidenceFile", "anchoredCustody", "ttl", "rotationCertFiles",
+    "minRrsigMarginSeconds", "minCertRemainingValidityMs", "maxConcurrentRetries", "verifyOptions",
   ];
   const expectedKeys = [
-    "schema", "entrance", "dnsAuthority", "custodyEvidenceFile", "expectedIpv4", "expectedIpv6",
+    "schema", "entrance", "dnsAuthority", "expectedIpv4", "expectedIpv6",
     ...optionalKeys.filter((k) => Object.hasOwn(row, k)),
   ];
   exact(row, expectedKeys);
   assert(row.schema === HNS_ENTRANCE_PLAN_SCHEMA, "unknown_hns_entrance_plan_schema");
+
+  const hasFile = Object.hasOwn(row, "custodyEvidenceFile");
+  const hasAnchored = Object.hasOwn(row, "anchoredCustody");
+  assert(hasFile || hasAnchored, "hns_entrance_plan_custody_required");
+  assert(!(hasFile && hasAnchored), "hns_entrance_plan_custody_ambiguous");
 
   const entrance = hnsRedirectEntranceFrom(row.entrance);
   const dnsRow = object(row.dnsAuthority);
@@ -173,7 +191,10 @@ export function parseHnsEntrancePlan(value: unknown): HnsEntrancePlan {
   assert(dnsHost.length > 0, "hns_entrance_plan_dns_host_invalid");
   const dnsAuthority: HnsEntranceDnsAuthority = { host: dnsHost, port: integer(dnsRow.port, 1, 65535) };
 
-  const custodyEvidenceFile = parseCanonicalFilePath(row.custodyEvidenceFile, "hns_entrance_plan_custody_file_invalid");
+  const custodyEvidenceFile = hasFile
+    ? parseCanonicalFilePath(row.custodyEvidenceFile, "hns_entrance_plan_custody_file_invalid")
+    : undefined;
+  const anchoredCustody = hasAnchored ? parseHnsAnchoredCustodyPlan(row.anchoredCustody) : undefined;
   const expectedIpv4 = parseStringList(row.expectedIpv4, "hns_entrance_plan_ipv4_invalid");
   const expectedIpv6 = parseStringList(row.expectedIpv6, "hns_entrance_plan_ipv6_invalid");
   assert(expectedIpv4.length > 0 || expectedIpv6.length > 0, "hns_entrance_plan_address_required");
@@ -199,7 +220,8 @@ export function parseHnsEntrancePlan(value: unknown): HnsEntrancePlan {
     entrance,
     ...(pdns !== undefined ? { pdns } : {}),
     dnsAuthority,
-    custodyEvidenceFile,
+    ...(custodyEvidenceFile !== undefined ? { custodyEvidenceFile } : {}),
+    ...(anchoredCustody !== undefined ? { anchoredCustody } : {}),
     expectedIpv4,
     expectedIpv6,
     ...(ttl !== undefined ? { ttl } : {}),
@@ -241,16 +263,11 @@ function parseCliArgs(argv: readonly string[]): {
   return { mode, planFile };
 }
 
-function makePowerDnsClient(
-  pdnsPlan: HnsEntrancePdnsPlan,
-  authValue: string,
-): PowerDnsClient {
+function makePowerDnsClient(pdnsPlan: HnsEntrancePdnsPlan, authValue: string): PowerDnsClient {
   return new PowerDnsClient({
     apiBaseUrl: pdnsPlan.apiBaseUrl,
     apiKey: authValue,
-    ...(pdnsPlan.serverId !== undefined
-      ? { serverId: pdnsPlan.serverId }
-      : {}),
+    ...(pdnsPlan.serverId !== undefined ? { serverId: pdnsPlan.serverId } : {}),
   });
 }
 
@@ -286,6 +303,7 @@ function conciseErrorCode(error: unknown): string {
 export async function runHnsEntranceCli(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
+  hooks?: HnsEntranceCliCustodyHooks,
 ): Promise<HnsEntranceCliResult> {
   let parsedArgs: { mode: HnsEntranceCliMode; planFile: string };
   try {
@@ -297,13 +315,14 @@ export async function runHnsEntranceCli(
   try {
     const rawPlan = await readFile(parsedArgs.planFile, "utf8");
     const plan = parseHnsEntrancePlan(JSON.parse(rawPlan) as unknown);
-    const custodyEvidence = JSON.parse(
-      await readFile(plan.custodyEvidenceFile, "utf8"),
-    ) as HnsEntranceCustodyEvidenceInput;
     const verifyOptions = await resolveVerifyOptions(plan.verifyOptions);
 
     let receipt: Readonly<HnsEntranceE2eReceipt>;
     if (parsedArgs.mode === "verify") {
+      assert(plan.anchoredCustody === undefined, "hns_entrance_verify_readonly_anchored_disallowed");
+      const custodyEvidence = JSON.parse(
+        await readFile(plan.custodyEvidenceFile!, "utf8"),
+      ) as HnsEntranceCustodyEvidenceInput;
       receipt = await verifyJoinedHnsEntrance({
         entrance: plan.entrance,
         rotationCertFiles: plan.rotationCertFiles,
@@ -318,11 +337,18 @@ export async function runHnsEntranceCli(
     } else {
       assert(plan.pdns !== undefined, "hns_entrance_plan_pdns_required");
       const authValue = env[plan.pdns.authEnvVar]?.trim();
-      assert(
-        typeof authValue === "string" && authValue.length > 0,
-        `hns_entrance_pdns_env_missing:${plan.pdns.authEnvVar}`,
-      );
+      assert(typeof authValue === "string" && authValue.length > 0, `hns_entrance_pdns_env_missing:${plan.pdns.authEnvVar}`);
       const pdns = makePowerDnsClient(plan.pdns, authValue);
+      let retainChallengePdns: { pdns: PowerDnsClient; expectedZone: string; ttl?: number; journalFile?: string } | undefined;
+      if (plan.anchoredCustody?.mode === "retain") {
+        const expectedZone = parseEntranceHostname(plan.entrance.hnsHostname).zone;
+        const journalFile = custodyChallengeJournalPathForPlan(parsedArgs.planFile);
+        if (!hooks?.publishChallenge) await readHnsCustodyChallengeJournal(journalFile, expectedZone);
+        retainChallengePdns = { pdns, expectedZone, journalFile, ...(plan.ttl !== undefined ? { ttl: plan.ttl } : {}) };
+      }
+      const custodyArgs = plan.anchoredCustody
+        ? { anchoredCustody: buildAnchoredCustodyOptionsFromPlan(plan.anchoredCustody, env, hooks, retainChallengePdns) }
+        : { custodyEvidence: JSON.parse(await readFile(plan.custodyEvidenceFile!, "utf8")) as HnsEntranceCustodyEvidenceInput };
       receipt = await reconcileAndVerifyHnsEntrance({
         entrance: plan.entrance,
         rotationCertFiles: plan.rotationCertFiles,
@@ -331,7 +357,7 @@ export async function runHnsEntranceCli(
         ipv6Addresses: plan.expectedIpv6,
         ttl: plan.ttl,
         dnsAuthority: plan.dnsAuthority,
-        custodyEvidence,
+        ...custodyArgs,
         expectedIpv4: plan.expectedIpv4,
         expectedIpv6: plan.expectedIpv6,
         verifyOptions,
