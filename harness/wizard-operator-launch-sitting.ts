@@ -22,7 +22,7 @@ import {
   type StartHandoff,
 } from "./wizard-operator-launch-drive.ts";
 import type { LaunchPlan } from "./wizard-operator-launch-plan.ts";
-import type { SecondPairing } from "./wizard-operator-pair-again.ts";
+import { PAIRING_UNCONFIRMED, type SecondPairing } from "./wizard-operator-pair-again.ts";
 import type { OperatorSession } from "./wizard-operator-pair-browser.ts";
 import type { OperatorEvent } from "./wizard-operator-pair-flow.ts";
 import { digest, type Ask, type AskForCode, type QuestionStep } from "./wizard-operator-pair-record.ts";
@@ -277,6 +277,11 @@ export async function runLaunchSitting(options: {
       if (reason === null) return;
       facts = { refused: reason };
       emit({ event: "recheck", step: "pair-again", reason });
+      if (reason === PAIRING_UNCONFIRMED) {
+        // The operator may only stop here. Never ask for another code.
+        await ask("finish", { endings: ["hard_stop"], refused: reason }, isHardStop);
+        throw new SittingOver();
+      }
     }
   }
 

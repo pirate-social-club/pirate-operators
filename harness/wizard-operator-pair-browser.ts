@@ -123,6 +123,8 @@ export interface OperatorSession {
    * lost reply or a success ends the permission.
    */
   armSigningCheck(verify: Verify): void;
+  /** Permanently refuse writes, including ones still waiting for verification. */
+  stopWrites(): void;
   /** Throw the first refusal recorded by the guard or the observer. */
   check(): void;
   readState(): Promise<PairedRead>;
@@ -236,6 +238,11 @@ export async function bindOperatorBrowser(origin: string, context: OperatorConte
   return {
     check,
     unbind,
+    stopWrites() {
+      refuse("forbidden_request");
+      armed.clear();
+      signing = undefined;
+    },
     arm(write, verify = async () => {}) {
       armed.set(origin + write, verify);
     },

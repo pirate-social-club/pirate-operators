@@ -15,7 +15,7 @@ Check these on the launch desktop.
 1. `npm ci` has been run at the root and in `apps/community-wizard`, and the Wizard app's Chromium is installed.
 2. `TMPDIR` is the exact external path that `validateExternalTmpdir` in `harness/wizard-driver-protocol.ts` requires. Any other path ends as `invalid_tmpdir`.
 3. Chromium can start with its sandbox. The tool never runs without it.
-4. The owner's passkey works in this kind of fresh profile. Test this before the sitting, since password saving is turned off in the profile.
+4. Password saving is off in the fresh profile. If the wallet does not offer the owner's usual passkey at Connect, stop and tell the reviewer. Do not switch accounts.
 5. The handoff directory is new, empty, owned by the operator and has mode `0700`.
 
 ## The plan
@@ -44,7 +44,7 @@ The bundle and the three song files are checked before a window opens. A missing
 
 ## Start
 
-Open the SSH forward on a fixed local port and start the attended boot. Then run the command with that port.
+Use the operator checkout named in the launch order. The browser tool loads the provisioning evaluator from that checkout. It must match the installed release. Open the SSH forward on a fixed local port and start the attended boot. Then run the command with that port.
 
 ```bash
 node harness/wizard-operator-launch.ts --origin http://127.0.0.1:PORT \
@@ -86,7 +86,9 @@ The receipt has `hostname`, `txtName`, `txtValue`, `serverIpv4` and `routingAddr
 
 ## A stale safe block at the wallet page
 
-The wallet page checks signing as soon as it opens. If the host answers that the safe block is stale, the page waits and sends the same check again. The tool allows one repeat for each such answer, reads the setup state again before each one, and waits up to 600 seconds for Connect wallet. That is the stock preflight's limit. If the block stays stale, the run ends as `step_timeout`.
+The wallet page checks signing as soon as it opens. In `9e4ab587` this checks the signing origin. That release has no automatic retry of the signing check. The separate provisioning preflight still checks the safe block.
+
+On releases whose page repeats the signing check after a stale safe block, the tool allows one repeat per stale reply and reads the setup state before each repeat. It waits up to 600 seconds for Connect wallet. If the block stays stale, the run ends as `step_timeout`.
 
 No other request may be repeated. Any other failed answer ends the run as `signing_unavailable`. A failure in the first moment can be reported as `speech_rejected`, so read the host's own record before blaming the speech key.
 
@@ -104,7 +106,7 @@ Give the answer as one JSON object on stdin.
 node harness/wizard-operator-answer.ts HANDOFF_DIRECTORY REQUEST CHECKPOINT
 ```
 
-A `recheck` event says why an answer or check was refused. The question is then asked again with a new request and checkpoint.
+A `recheck` event says why an answer or check was refused. The question is asked again with a new request and checkpoint unless the outcome is `pairing_unconfirmed`. That ends pairing and leaves only the stop question.
 
 ## Holds after the DNS hold, in order
 
@@ -135,10 +137,10 @@ At `prepared`, the answer tool prints the `controller` and `publisher` addresses
 
 While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-service` reports `armed`. If disarming gives no clear result, do not repeat it and tell the reviewer.
 
-## Before each invitation
+## Before Connect, Approvals 1 through 4 and site sign-in
 
 1. Finish the check that belongs to the hold.
-2. Wait for the safe block to meet the launch order's age limit. The tool does not check its age for an invitation.
+2. Use the separate safe-block check in the launch order. Run `connect` for Connect and Approvals 1 and 2, then `prompt` for Approvals 3 and 4 and site sign-in. The browser tool does not check the age for an invitation.
 3. Before Approvals 1 and 2, run the answer tool once more and read `secondsLeft`. Approval 1 needs 900 seconds and Approval 2 needs 600. The wait in item 2 uses up this time, so an earlier reading does not count.
 4. Report both numbers to the reviewer, who then invites the owner or holds.
 
@@ -159,7 +161,9 @@ Stop the attended service by the host runbook, not with `systemctl stop`. When t
 3. Open the forward again on the same local port. The tool is tied to that address and refuses any other.
 4. Start the attended boot and send the new code with `--code`.
 
-If the forward is not open yet, the tool reports `connection_lost` and does not use the code. The same code can be sent again. If a code has expired and the boot terminal offers it, type `pair` there for a new one.
+At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, use `pair` in the attended boot terminal if it offers that command. Never request a code after `pairing_unconfirmed`.
+
+If the tool cannot establish the result of the click, `pairing_unconfirmed` closes the remaining write permissions. The tool asks for no further code. Keep `finish` open and report the stop to the reviewer. It accepts only `hard_stop`.
 
 The tool accepts the second pairing only when the page opens at Turn on publishing with the same plan, controller and consumed registration. That keeps an unfinished installation from being taken for a finished one. It cannot stop the service itself from continuing an approved installation when it starts, so do not restart the service before `before-delivery` has passed.
 
@@ -175,7 +179,7 @@ The tool keeps a digest of the limits, dates and request that were open at step 
 
 ## Stops that cannot clear
 
-In these cases the question is asked again, but it can never pass. Only `hard_stop` remains.
+Only `hard_stop` remains in these cases. After `pairing_unconfirmed`, `finish` replaces `pair-again`.
 
 | Situation | Where it stops |
 | --- | --- |
@@ -183,6 +187,7 @@ In these cases the question is asked again, but it can never pass. Only `hard_st
 | Fewer than 900 seconds remain before Approval 1 | `prepared`, `approval_time_short` |
 | Approval 1 is signed, but less than 600 seconds remain | `before-install`, `approval_time_short` |
 | The enrollment approval was renewed after `prepared` passed | `before-install`, `identity_mismatch` |
+| The second pairing may have used the code and its outcome is unknown | `finish`, `pairing_unconfirmed` |
 | The limits are opened before the restart | `before-delivery` or `pair-again`, `publishing_too_early` |
 | The limits are opened before `before-publishing` passes | `before-publishing`, `publishing_too_early` |
 | Approval 3 is signed before `before-publishing-approval` passes | `before-publishing-approval`, `setup_not_at_this_step` |
