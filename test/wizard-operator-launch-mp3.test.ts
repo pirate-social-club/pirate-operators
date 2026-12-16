@@ -86,9 +86,9 @@ test("the drive refuses the same files for each track before it asks, reads the 
   for (const track of TRACKS) {
     for (const [label, bytes] of Object.entries(NOT_ACCEPTED)) {
       const { plan, files } = await pinned(t, track, bytes);
-      // Any other use of the page is a TypeError, which ends as unexpected_error.
+      // Creating a locator is lazy. The stub has no methods to read or act on the page.
       const emitter = { on() {}, off() {} };
-      const page = { ...emitter, context: () => emitter } as any;
+      const page = { ...emitter, context: () => emitter, locator: () => ({}) } as any;
       let asked = 0;
       const human = { ask: async () => {
         asked++;
