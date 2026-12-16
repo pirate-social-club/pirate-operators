@@ -1,6 +1,6 @@
 import {web2RequestTimeoutMs} from "../../packages/community-setup/web2-request-timeout.ts";
 import assert from "node:assert/strict";
-import {createServer,request as httpRequest,type IncomingMessage,type Server} from "node:http";
+import {createServer,request as httpRequest,type IncomingMessage,type Server,type ServerResponse} from "node:http";
 import {randomBytes,timingSafeEqual} from "node:crypto";
 import {createLinuxWizardRuntime} from "../../apps/community-wizard/server/linux-runtime.ts";
 import {createLocalTargetImplementation,type LocalTargetInputs,type LocalTargetCreateInputs,type LocalTargetFullInputs} from "./local-target-services.ts";
@@ -43,6 +43,59 @@ export class PairedOperatorStartupFailure extends AggregateError {
     super(errors,"paired_runtime_cleanup_failed");this.close=close;
   }
 }
+const PAIRING_REQUIRED_HTML =
+  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running. Type <code>pair</code> in the server terminal, then open the pairing page.</p><p><a href="/">Open pairing page</a></p></main>';
+
+function isBrowserDocumentPairingDenial(
+  req: IncomingMessage,
+  origin: string,
+  hostChecked: boolean,
+): boolean {
+  if (
+    !hostChecked ||
+    req.headers["sec-fetch-mode"] !== "navigate" ||
+    req.headers["sec-fetch-dest"] !== "document" ||
+    !(req.headers.accept ?? "").toLowerCase().includes("text/html")
+  ) {
+    return false;
+  }
+  let pathname: string;
+  try {
+    pathname = new URL(req.url ?? "/", origin).pathname;
+  } catch {
+    return false;
+  }
+  return (
+    (req.method === "GET" && pathname === "/") ||
+    (req.method === "POST" && pathname === "/pair" && req.headers.origin === origin)
+  );
+}
+
+function writeOperatorDenied(
+  req: IncomingMessage,
+  res: ServerResponse,
+  origin: string,
+  hostChecked: boolean,
+) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  if (isBrowserDocumentPairingDenial(req, origin, hostChecked)) {
+    res
+      .writeHead(403, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "same-origin",
+      })
+      .end(PAIRING_REQUIRED_HTML);
+    return;
+  }
+  res
+    .writeHead(403, { "Content-Type": "application/json" })
+    .end('{"error":"operator_authorization_required"}');
+}
+
 /** Shared transport only. Both explicit profile owners supply their genuine
  * runtime; the browser cannot replace the target, profile or authentication. */
 export async function startPairedOperator(value:PairedOperatorInputs){
@@ -72,11 +125,12 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     await input.assertHeld();
   }
   await runtime.listen(input.innerPort);
-  const proxy=createServer((req,res)=>{void(async()=>{
+  const proxy=createServer((req,res)=>{let hostChecked=false;void(async()=>{
     await input.assertHeld();
     assert(!sessionState.isClosed() && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
     assert(req.headers.host==="127.0.0.1:"+input.frontPort && (!req.headers.origin || req.headers.origin===origin));
     assert(req.headers["sec-fetch-site"]!=="cross-site");
+    hostChecked=true;
     // Ordinary same-origin form navigation needs a non-opaque Origin. With
     // no-referrer Chrome sends Origin:null and the exact-origin guard refuses.
     // same-origin still withholds referrers from every cross-origin destination.
@@ -109,8 +163,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
         // Keep the inner operation running to completion, but never leak a late
         // reply back to an expired or replaced browser session.
         reply.resume();
-        if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');
-        else res.destroy();
+        writeOperatorDenied(req,res,origin,hostChecked);
         return;
       }
       res.writeHead(reply.statusCode!,{...reply.headers,...headers});reply.pipe(res);
@@ -118,7 +171,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     forward.setTimeout(web2RequestTimeoutMs(req.method??"",req.url??""),()=>forward.destroy(new Error("operator_forward_timeout")));
     forward.on("error",()=>res.destroy());
     req.on("error",()=>forward.destroy());req.pipe(forward);
-  })().catch(()=>{if(!res.headersSent)res.writeHead(403,{"Content-Type":"application/json"}).end('{"error":"operator_authorization_required"}');else res.destroy();});});
+  })().catch(()=>{writeOperatorDenied(req,res,origin,hostChecked);});});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
   sessionState.activateInitialPairing();
   let closeWork:Promise<void>|undefined,closeRequested=false,proxyClosed=false,runtimeClosed=false,beforeClosed=false;
