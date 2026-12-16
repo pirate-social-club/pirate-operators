@@ -76,8 +76,19 @@ process.stdout.write("outcome=" + outcome + "\\n");
 process.stdin.destroy();
 `;
 
+const EXPECTED_OUTCOMES: Record<string, string> = {
+  killedHolder: "recovered_with_journal_intact",
+  deadOrMalformed: "reclaimed",
+  livePid: "reclaimed_while_unrelated_process_alive",
+  unsafeEntries: "refused",
+  competingReclaimers: "mutually_exclusive",
+  callbackFailure: "released",
+};
 const outcomes: Record<string, string> = {};
 after(() => {
+  // A failed or filtered-out test leaves its outcome unset, and no receipt may be printed.
+  if (Object.keys(outcomes).length !== Object.keys(EXPECTED_OUTCOMES).length) return;
+  assert.deepEqual(outcomes, EXPECTED_OUTCOMES, "hns_custody_journal_lock_evidence_incomplete");
   const body = JSON.stringify(
     Object.fromEntries(Object.entries(outcomes).sort(([a], [b]) => (a < b ? -1 : 1))),
   );
@@ -226,10 +237,16 @@ test("dead and malformed records are reclaimed, including pids that must never b
     fractionalPid: record(1.5),
     outOfRangePid: record(2 ** 40),
   };
+  // Awaiting t.test does not throw when the subtest fails, so each one reports its own success.
+  const reclaimed: string[] = [];
   for (const [name, content] of Object.entries(records)) {
     writeFileSync(f.lockFile, content, { mode: 0o600 });
-    await t.test(name, () => assertAcquires(f));
+    await t.test(name, async () => {
+      await assertAcquires(f);
+      reclaimed.push(name);
+    });
   }
+  assert.deepEqual(reclaimed, Object.keys(records));
   // A leftover sibling must neither block the next acquisition nor be deleted.
   writeFileSync(`${f.lockFile}.tmp`, "{", { mode: 0o600 });
   await assertAcquires(f);
@@ -280,6 +297,7 @@ test("unsafe lock and mutex entries are refused and left in place", { timeout: 3
   const oversized = (path: string) =>
     writeFileSync(path, reclaimable.padEnd(4097, " "), { mode: 0o600 });
 
+  const refused: string[] = [];
   for (const entry of ["lockFile", "mutexFile"] as const) {
     const cases = entry === "lockFile" ? { ...unsafe, oversized } : unsafe;
     for (const [name, plant] of Object.entries(cases)) {
@@ -293,9 +311,14 @@ test("unsafe lock and mutex entries are refused and left in place", { timeout: 3
         assert.equal(current.mode, before.mode);
         assert.equal(current.size, before.size);
         assert.equal(existsSync(join(f.dir, "absent")), false);
+        refused.push(`${entry} ${name}`);
       });
     }
   }
+  assert.deepEqual(refused, [
+    ...[...Object.keys(unsafe), "oversized"].map((name) => `lockFile ${name}`),
+    ...Object.keys(unsafe).map((name) => `mutexFile ${name}`),
+  ]);
   outcomes.unsafeEntries = "refused";
 });
 

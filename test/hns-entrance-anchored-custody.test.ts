@@ -11,7 +11,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import dgram from "node:dgram";
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -891,26 +891,75 @@ test("harness/hns-entrance-cli validates anchoredCustody plans, XOR with custody
   assert.equal(earlyCommitCalls, 0);
 
   // Precondition gating: reconcileAndVerifyHnsEntrance validates local TLS files BEFORE invoking any callback
-  await assert.rejects(() =>
-    reconcileAndVerifyHnsEntrance({
-      entrance: baseEntrance,
-      pdns: new PowerDnsClient({ apiBaseUrl: "http://127.0.0.1:18081", apiKey: "pdns-fixture" }),
-      ipv4Addresses: ["203.0.113.10"],
-      ipv6Addresses: [],
-      dnsAuthority: { host: "127.0.0.1", port: 15353 },
-      anchoredCustody: {
-        mode: "retain",
-        hsdNode: { nodeUrl: "http://127.0.0.1:1", expectedNetwork: "regtest" },
-        expectedNsTargets: GENERIC_NS,
-        publishChallenge: async () => {
-          earlyPublishCalls += 1;
-        },
-      },
-      expectedIpv4: ["203.0.113.10"],
-      expectedIpv6: [],
-    }),
+  const tlsDir = realpathSync(mkdtempSync(join(tmpdir(), "hns-entrance-tls-gate-")));
+  t.after(() => rmSync(tlsDir, { recursive: true, force: true }));
+  const tlsCertFile = join(tlsDir, "cert.pem");
+  const tlsKeyFile = join(tlsDir, "key.pem");
+  writeFileSync(tlsKeyFile, "fixture-key-bytes", { mode: 0o600 });
+  // Readable, but its digest differs from the pinned tlsCertSha256.
+  writeFileSync(tlsCertFile, "fixture-cert-bytes", { mode: 0o600 });
+
+  const tlsGateKsk = makeP256Key(257);
+  const tlsGateZsk = makeP256Key(256);
+  const tlsGateCalls = { hsd: 0, dns: 0, publish: 0 };
+  const tlsGateHsd = await startStatefulLoopbackHsd(() => {
+    tlsGateCalls.hsd += 1;
+    return {
+      chain: "regtest",
+      blocks: 700,
+      bestblockhash: BLOCK_HASH_BEFORE,
+      resources: { [GENERIC_ROOT]: buildResourceForKsk(GENERIC_ROOT, GENERIC_NS[0]!, tlsGateKsk) },
+    };
+  });
+  t.after(() => tlsGateHsd.close());
+  let tlsGateZone: ZoneState = { dnskeys: [], dnskeyRrsigs: [], txtOwner: `_custody.${GENERIC_ROOT}.`, txtRecords: [], txtRrsigs: [] };
+  const tlsGateDns = await startLoopbackUdpDns(() => {
+    tlsGateCalls.dns += 1;
+    return tlsGateZone;
+  });
+  t.after(() => tlsGateDns.close());
+  const tlsGateAuthority = { host: "127.0.0.1", port: tlsGateDns.port };
+  const tlsGateCustody = {
+    mode: "retain" as const,
+    hsdNode: { nodeUrl: tlsGateHsd.url, expectedNetwork: "regtest" as const },
+    expectedNsTargets: GENERIC_NS,
+    clock: () => 1_790_100_400,
+    publishChallenge: async (challenge: CustodyChallengeMarker) => {
+      tlsGateCalls.publish += 1;
+      tlsGateZone = signZone(tlsGateKsk, tlsGateZsk, challenge);
+    },
+  };
+  await assert.rejects(
+    () =>
+      reconcileAndVerifyHnsEntrance({
+        entrance: { ...baseEntrance, tlsCertFile, tlsKeyFile },
+        pdns: new PowerDnsClient({ apiBaseUrl: "http://127.0.0.1:18081", apiKey: "pdns-fixture" }),
+        ipv4Addresses: ["203.0.113.10"],
+        ipv6Addresses: [],
+        dnsAuthority: tlsGateAuthority,
+        anchoredCustody: tlsGateCustody,
+        expectedIpv4: ["203.0.113.10"],
+        expectedIpv6: [],
+      }),
+    {
+      code: "ERR_ASSERTION",
+      message: /^hns_tls_cert_changed(?:\r?\n|$)/,
+      actual: createHash("sha256").update("fixture-cert-bytes").digest("hex"),
+      expected: baseEntrance.tlsCertSha256,
+    },
   );
-  assert.equal(earlyPublishCalls, 0);
+  assert.deepEqual(tlsGateCalls, { hsd: 0, dns: 0, publish: 0 });
+
+  // The same custody fixture succeeds on its own, so the zero counts above come from the TLS gate.
+  const tlsGateControl = await resolveAnchoredCustodyEvidenceForParentDs({
+    expectedZone: `${GENERIC_ROOT}.`,
+    dnsAuthority: tlsGateAuthority,
+    anchoredCustody: tlsGateCustody,
+  });
+  assert.equal(tlsGateControl.source.mode, "hsd_anchored_proof");
+  assert.equal(tlsGateCalls.publish, 1);
+  assert.ok(tlsGateCalls.hsd > 0);
+  assert.ok(tlsGateCalls.dns > 0);
 
   // Direct public gatherAndVerifyHnsCustodyProof always performs a fresh trusted hsd read
   // and fails closed before publishChallenge when the trusted node is unavailable (even if extra properties are passed).

@@ -760,18 +760,26 @@ test("fails closed on untrusted URLs, missing/low main progress, header mismatch
     | "weird_state"
     | "tip_drift"
     | "oversized"
-    | "http_500" = "network";
-  let tipFlip = 0;
+    | "http_500"
+    | "healthy" = "network";
+  let driftedTips = 0;
+  const heightByTipHash = new Map<string, number>();
 
-  const hsd = await startLoopbackHsdNode((method) => {
+  const hsd = await startLoopbackHsdNode((method, params) => {
     if (mode === "http_500") return { status: 500, body: { error: "internal" } };
     if (mode === "oversized") return { rawText: `{"result":"${"x".repeat(1_048_600)}"}` };
     if (method === "getblockchaininfo") {
-      tipFlip += 1;
+      // Under tip_drift every read sees a new tip, and getblockheader answers for the exact
+      // tip requested, so only the before/after comparison can refuse.
+      if (mode === "tip_drift") driftedTips += 1;
+      const blocks = mode === "tip_drift" ? 360290 + driftedTips : 360290;
+      const bestblockhash =
+        mode === "tip_drift" ? driftedTips.toString(16).padStart(64, "0") : FIXTURE_BLOCK_HASH;
+      heightByTipHash.set(bestblockhash, blocks);
       const base: Record<string, unknown> = {
         chain: mode === "network" ? "arbitrary-remote-chain-echo" : "main",
-        blocks: mode === "tip_drift" ? 360290 + tipFlip : 360290,
-        bestblockhash: mode === "tip_drift" && tipFlip % 2 === 0 ? ALT_BLOCK_HASH : FIXTURE_BLOCK_HASH,
+        blocks,
+        bestblockhash,
       };
       if (mode === "missing_sync") return { body: { result: base } };
       if (mode === "low_progress") {
@@ -779,16 +787,17 @@ test("fails closed on untrusted URLs, missing/low main progress, header mismatch
         base.initialblockdownload = false;
         return { body: { result: base } };
       }
-      base.verificationprogress = mode === "ibd" ? 0.5 : 1;
+      base.verificationprogress = 1;
       base.initialblockdownload = mode === "ibd";
       return { body: { result: base } };
     }
     if (method === "getblockheader") {
+      const requestedHash = String(params[0]);
       return {
         body: {
           result: {
-            hash: mode === "header_mismatch" ? ALT_BLOCK_HASH : FIXTURE_BLOCK_HASH,
-            height: 360290,
+            hash: mode === "header_mismatch" ? ALT_BLOCK_HASH : requestedHash,
+            height: heightByTipHash.get(requestedHash),
             time: FIXTURE_BLOCK_TIME,
           },
         },
@@ -814,6 +823,11 @@ test("fails closed on untrusted URLs, missing/low main progress, header mismatch
       err.code === "hns_custody_hsd_network_mismatch" &&
       !err.message.includes("arbitrary-remote-chain-echo"),
   );
+  // Positive control: without an injected fault this node is accepted.
+  mode = "healthy";
+  const healthy = await readTrustedHsdAnchor({ nodeUrl: hsd.url, expectedNetwork: "main" }, GENERIC_ROOT);
+  assert.equal(healthy.anchor.chainHeight, 360290);
+  assert.equal(healthy.anchor.bestBlockHash, FIXTURE_BLOCK_HASH);
   mode = "missing_sync";
   await assert.rejects(
     () => readTrustedHsdAnchor({ nodeUrl: hsd.url, expectedNetwork: "main" }, GENERIC_ROOT),
