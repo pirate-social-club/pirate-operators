@@ -30,6 +30,7 @@ import {
   reconcileEntranceRecords,
   validateDaneEeSpkiSha256Tlsa,
   validateEntranceLeafCertificate,
+  verifyEntranceDnssecChain,
 } from "../packages/community-names/hns-entrance-records.ts";
 import {
   DNS_TYPE_CODES,
@@ -42,7 +43,7 @@ import {
   probeAuthoritativeZoneHealth,
   type PowerDnsCryptokey,
 } from "../packages/community-names/pirate-zone-publisher.ts";
-import { encodeA, encodeName } from "../packages/community-names/v4-codec.ts";
+import { encodeA, encodeAAAA, encodeName } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Build, sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { parseZoneSyncConfig } from "../services/pirate-zone-sync-runner.ts";
 
@@ -179,11 +180,19 @@ interface StubZoneState {
   cryptokeys: PowerDnsCryptokey[];
 }
 
+type StubGetZoneHook = (
+  zoneName: string,
+  zone: StubZoneState | undefined,
+  getCallNumber: number,
+) => { status: number; body?: unknown } | undefined;
+
 async function startPowerDnsStub(authHeaderValue: string) {
   const zones = new Map<string, StubZoneState>();
   let rectifyCalls = 0;
   let patchCalls = 0;
+  let getZoneCalls = 0;
   let mutateKeyOnPatch = false;
+  let getZoneHook: StubGetZoneHook | undefined;
 
   const server: HttpServer = createHttpServer(async (req, res) => {
     if (req.headers["x-api-key"] !== authHeaderValue) {
@@ -203,6 +212,24 @@ async function startPowerDnsStub(authHeaderValue: string) {
     const zoneName = decodeURIComponent(zoneMatch[1]!);
     const sub = zoneMatch[3];
     const zone = zones.get(zoneName);
+    if (!sub && req.method === "GET") {
+      getZoneCalls += 1;
+      const override = getZoneHook?.(zoneName, zone, getZoneCalls);
+      if (override) {
+        if (override.status === 404) {
+          res.writeHead(404).end("zone not found");
+        } else {
+          res.writeHead(override.status, { "content-type": "application/json" }).end(JSON.stringify(override.body));
+        }
+        return;
+      }
+      if (!zone) {
+        res.writeHead(404).end("zone not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(zone));
+      return;
+    }
     if (!zone) {
       res.writeHead(404).end("zone not found");
       return;
@@ -214,10 +241,6 @@ async function startPowerDnsStub(authHeaderValue: string) {
     if (sub === "rectify" && req.method === "PUT") {
       rectifyCalls += 1;
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result: "Rectified" }));
-      return;
-    }
-    if (!sub && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(zone));
       return;
     }
     if (!sub && req.method === "PATCH") {
@@ -238,6 +261,14 @@ async function startPowerDnsStub(authHeaderValue: string) {
         }
       }
       zone.serial += 1;
+      const soaRr = zone.rrsets.find((r) => r.name === zone.name && r.type === "SOA");
+      if (soaRr && soaRr.records[0]) {
+        const parts = soaRr.records[0].content.trim().split(/\s+/);
+        if (parts.length === 7) {
+          parts[2] = String(zone.serial);
+          soaRr.records[0] = { ...soaRr.records[0], content: parts.join(" ") };
+        }
+      }
       if (mutateKeyOnPatch) {
         const rotated = makeDnssecP256Key();
         const ds2 = computeDsFromDnskey(zone.name, rotated.dnskey, 2);
@@ -271,6 +302,12 @@ async function startPowerDnsStub(authHeaderValue: string) {
     zones,
     rectifyCalls: () => rectifyCalls,
     patchCalls: () => patchCalls,
+    resetGetZoneCalls: () => {
+      getZoneCalls = 0;
+    },
+    setGetZoneHook: (hook: StubGetZoneHook | undefined) => {
+      getZoneHook = hook;
+    },
     setMutateKeyOnPatch: (val: boolean) => {
       mutateKeyOnPatch = val;
     },
@@ -441,16 +478,19 @@ async function startSignedWireServer(options: {
   faults?: WireServerFaults;
 }) {
   const faults: WireServerFaults = { ...(options.faults ?? {}) };
+  const queried: Array<{ name: string; type: number }> = [];
 
   const buildReply = (queryBuf: Buffer): Buffer => {
     const q = parseQueryPacket(queryBuf);
+    queried.push({ name: q.qname, type: q.qtype });
     const key = `${q.qname}|${q.qtype}`;
     const entry = options.rrsets.get(key);
     const aa = faults.aa ?? true;
     const ra = faults.ra ?? false;
     const header = Buffer.alloc(12);
     header.writeUInt16BE(q.id, 0);
-    const rcode = entry ? 0 : 3;
+    const ownerExists = Array.from(options.rrsets.values()).some((r) => r.name === q.qname);
+    const rcode = entry || ownerExists ? 0 : 3;
     const respFlags = 0x8000 | (aa ? 0x0400 : 0) | (q.rd ? 0x0100 : 0) | (ra ? 0x0080 : 0) | rcode;
     header.writeUInt16BE(respFlags, 2);
     header.writeUInt16BE(1, 4);
@@ -531,6 +571,10 @@ async function startSignedWireServer(options: {
     host: "127.0.0.1",
     port,
     faults,
+    queried,
+    clearQueried: () => {
+      queried.length = 0;
+    },
     close: async () => {
       await new Promise<void>((resolve) => udpSocket.close(() => resolve()));
       await new Promise<void>((resolve, reject) => tcpServer.close((err) => (err ? reject(err) : resolve())));
@@ -1037,4 +1081,675 @@ test("Zone sync runner config accepts TLSA in authorityProbe.requiredPayloads", 
   assert.deepEqual(parsed.authorityProbe?.requiredPayloads, [
     { name: "_443._tcp.portal.example.", type: "TLSA" },
   ]);
+});
+
+test("Post-reconcile readback verification rejects missing, stale, partial, mutated, and unchanged readback failures, and canonicalizes IPv6-only reconciles", async () => {
+  const stub = await startPowerDnsStub("stub-pdns-auth");
+  const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+  try {
+    const leaf = makeLeafX509Der({ commonName: "portal.readback", dnsSans: ["portal.readback"] });
+
+    // 1. Missing final zone (404 on post-patch readback) must fail closed, never returning old serial.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, _zone, callNum) => (callNum === 2 ? { status: 404 } : undefined));
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_readback_missing/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 2. Stale serial after patch (serial did not increment).
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        return { status: 200, body: { ...structuredClone(zone), serial: zone.serial - 1 } };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_stale_serial/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 3. Stale RRsets after patch (serial incremented, but pre-patch RRsets returned).
+    const prePatchSeed = seedSignedZone("readback.");
+    const prePatchSnapshot = structuredClone(prePatchSeed.zone);
+    stub.zones.set("readback.", prePatchSeed.zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        return { status: 200, body: { ...structuredClone(prePatchSnapshot), serial: zone.serial } };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_rrset_mismatch/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 4. Partially applied readback: updated A present, but TLSA missing.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        copy.rrsets = copy.rrsets.filter((r) => r.type !== "TLSA");
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_rrset_mismatch/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 5. Partially applied readback: TTL mismatch on managed A RRset.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        const aRr = copy.rrsets.find((r) => r.name === "portal.readback." && r.type === "A");
+        if (aRr) aRr.ttl = 600;
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_rrset_mismatch/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 6. Partially applied readback: leftover deleted A when migrating to IPv6-only.
+    const migrateSeed = seedSignedZone("readback.");
+    stub.zones.set("readback.", migrateSeed.zone);
+    await reconcileEntranceRecords(pdns, {
+      hostname: "portal.readback",
+      ipv4Addresses: ["203.0.113.20"],
+      certs: [leaf.der],
+      ttl: 300,
+    });
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        copy.rrsets.push({
+          name: "portal.readback.",
+          type: "A",
+          ttl: 300,
+          records: [{ content: "203.0.113.20", disabled: false }],
+        });
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv6Addresses: ["2001:db8::1"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_unexpected_managed_rrset/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 7. Unexpectedly changed readback: unrelated TXT mutated.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        const txt = copy.rrsets.find((r) => r.name === "unrelated.readback." && r.type === "TXT");
+        if (txt) txt.records = [{ content: '"mutated"', disabled: false }];
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_preserved_rrset_changed/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 8. Unexpectedly changed readback: unrelated TXT deleted.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        copy.rrsets = copy.rrsets.filter((r) => !(r.name === "unrelated.readback." && r.type === "TXT"));
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_preserved_rrset_changed/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 9. Unexpectedly changed readback: unexpected extra unrelated RRset inserted.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        copy.rrsets.push({
+          name: "rogue.readback.",
+          type: "TXT",
+          ttl: 300,
+          records: [{ content: '"injected"', disabled: false }],
+        });
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_preserved_rrset_changed/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 10. Unexpectedly changed readback: SOA timers altered.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        const soa = copy.rrsets.find((r) => r.name === "readback." && r.type === "SOA");
+        if (soa) {
+          soa.records = [{ content: `ns1.readback. hostmaster.readback. ${copy.serial} 7200 3600 604800 3600`, disabled: false }];
+        }
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_soa_changed/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 11. Unexpectedly changed readback: DNSSEC disabled after patch.
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        return { status: 200, body: { ...structuredClone(zone), dnssec: false } };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_dnssec_disabled/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 12. Unchanged reconciliation readback failures (missing final zone, mutated unrelated record, serial drift).
+    stub.zones.set("readback.", seedSignedZone("readback.").zone);
+    const baseline = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.readback",
+      ipv4Addresses: ["203.0.113.20"],
+      certs: [leaf.der],
+      ttl: 300,
+    });
+    assert.equal(baseline.action, "patched");
+    assert.equal(baseline.serial, 11);
+
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, _zone, callNum) => (callNum === 2 ? { status: 404 } : undefined));
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_readback_missing/,
+    );
+
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        const copy = structuredClone(zone);
+        const txt = copy.rrsets.find((r) => r.name === "unrelated.readback." && r.type === "TXT");
+        if (txt) txt.records = [{ content: '"drifted"', disabled: false }];
+        return { status: 200, body: copy };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_preserved_rrset_changed/,
+    );
+
+    stub.resetGetZoneCalls();
+    stub.setGetZoneHook((_name, zone, callNum) => {
+      if (callNum === 2 && zone) {
+        return { status: 200, body: { ...structuredClone(zone), serial: zone.serial + 1 } };
+      }
+      return undefined;
+    });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.readback",
+          ipv4Addresses: ["203.0.113.20"],
+          certs: [leaf.der],
+          ttl: 300,
+        }),
+      /post_reconcile_unexpected_serial_change/,
+    );
+    stub.setGetZoneHook(undefined);
+
+    // 13. IPv6-only reconciliation with non-canonical input encoding succeeds, canonicalizes, and repeats as unchanged.
+    const v6Leaf = makeLeafX509Der({ commonName: "portal.v6only", dnsSans: ["portal.v6only"] });
+    stub.zones.set("v6only.", seedSignedZone("v6only.").zone);
+    const v6Patch = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.v6only",
+      ipv6Addresses: ["2001:0DB8:0000:0000:0000:0000:0000:0001"],
+      certs: [v6Leaf.der],
+      ttl: 300,
+    });
+    assert.equal(v6Patch.action, "patched");
+    assert.equal(v6Patch.serial, 11);
+    assert.equal(v6Patch.preservedRrsetCount, 3);
+    assert.deepEqual(
+      v6Patch.publishedRrsets.find((r) => r.type === "AAAA")?.records,
+      ["2001:db8::1"],
+    );
+
+    const v6Repeat = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.v6only",
+      ipv6Addresses: ["2001:db8::0001"],
+      certs: [v6Leaf.der],
+      ttl: 300,
+    });
+    assert.equal(v6Repeat.action, "unchanged");
+    assert.equal(v6Repeat.serial, 11);
+    assert.equal(v6Repeat.changedRrsetCount, 0);
+    assert.equal(v6Repeat.preservedRrsetCount, 3);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("Family-aware DNSSEC probe and verifier: dual-stack, IPv6-only, IPv4-only NODATA, canonical IPv6, and intended-port TLSA", async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const zone = "example.";
+  const hostname = "portal.example";
+  const fqdn = "portal.example.";
+  const tlsa443Owner = "_443._tcp.portal.example.";
+  const tlsa8443Owner = "_8443._tcp.portal.example.";
+  const key = makeDnssecP256Key();
+  const parentDs = [
+    computeDsFromDnskey(zone, key.dnskey, 2),
+    computeDsFromDnskey(zone, key.dnskey, 4),
+  ];
+  const leaf = makeLeafX509Der({ commonName: hostname, dnsSans: [hostname] });
+
+  const rrsets = new Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>([
+    [`${zone}|${DNS_TYPE_CODES.DNSKEY}`, { name: zone, type: DNS_TYPE_CODES.DNSKEY, ttl: 3600, rdatas: [dnskeyRdataBytes(key.dnskey)] }],
+    [`${zone}|${DNS_TYPE_CODES.SOA}`, { name: zone, type: DNS_TYPE_CODES.SOA, ttl: 3600, rdatas: [encodeSoaRdata("ns1.example.", "hostmaster.example.", 50)] }],
+    [`${zone}|${DNS_TYPE_CODES.NS}`, { name: zone, type: DNS_TYPE_CODES.NS, ttl: 3600, rdatas: [encodeName("ns1.example.")] }],
+    [`${fqdn}|${DNS_TYPE_CODES.A}`, { name: fqdn, type: DNS_TYPE_CODES.A, ttl: 300, rdatas: [encodeA("203.0.113.44")] }],
+    [`${fqdn}|${DNS_TYPE_CODES.AAAA}`, { name: fqdn, type: DNS_TYPE_CODES.AAAA, ttl: 300, rdatas: [encodeAAAA("2001:db8::1")] }],
+    [`${tlsa443Owner}|${DNS_TYPE_CODES.TLSA}`, { name: tlsa443Owner, type: DNS_TYPE_CODES.TLSA, ttl: 300, rdatas: [encodeTlsaRdata(3, 1, 1, leaf.spkiSha256)] }],
+    [`${tlsa8443Owner}|${DNS_TYPE_CODES.TLSA}`, { name: tlsa8443Owner, type: DNS_TYPE_CODES.TLSA, ttl: 300, rdatas: [encodeTlsaRdata(3, 1, 1, leaf.spkiSha256)] }],
+  ]);
+
+  const srv = await startSignedWireServer({ zone, key, nowSeconds, rrsets });
+  try {
+    // 1. Dual-stack with includeAaaa OMITTED: succeeds over UDP and TCP, and matches canonical IPv6 encodings.
+    for (const transport of ["udp", "tcp"] as const) {
+      for (const ipv6Input of [
+        "2001:0DB8:0000:0000:0000:0000:0000:0001",
+        "2001:db8::0001",
+        "2001:db8::1",
+      ]) {
+        const res = await probeEntranceDnssecChain({
+          host: srv.host,
+          port: srv.port,
+          transport,
+          hostname,
+          parentDs,
+          expectedSpkiSha256: [leaf.spkiSha256],
+          expectedIpv4: ["203.0.113.44"],
+          expectedIpv6: [ipv6Input],
+          nowSeconds,
+        });
+        assert.equal(res.valid, true, `expected valid dual-stack over ${transport} for ${ipv6Input}, got ${res.errors.join(",")}`);
+        assert.deepEqual(res.observedIpv4, ["203.0.113.44"]);
+        assert.deepEqual(res.observedIpv6, ["2001:db8::1"]);
+      }
+    }
+
+    // Wrong IPv6 or wrong IPv4 fails with exact mismatch errors even with includeAaaa omitted.
+    const wrongV6 = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::2"],
+      nowSeconds,
+    });
+    assert.equal(wrongV6.valid, false);
+    assert.ok(wrongV6.errors.includes("aaaa_address_mismatch"));
+
+    const wrongV4 = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "tcp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.99"],
+      expectedIpv6: ["2001:db8::1"],
+      nowSeconds,
+    });
+    assert.equal(wrongV4.valid, false);
+    assert.ok(wrongV4.errors.includes("a_address_mismatch"));
+
+    // 2. Dual-stack with includeAaaa OMITTED must FAIL when AAAA is missing on server (NODATA).
+    rrsets.delete(`${fqdn}|${DNS_TYPE_CODES.AAAA}`);
+    const missingAaaaDual = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::1"],
+      nowSeconds,
+    });
+    assert.equal(missingAaaaDual.valid, false);
+    assert.ok(missingAaaaDual.errors.includes("aaaa_rrset_missing"));
+
+    // 3. IPv4-only with clean NODATA for absent AAAA (expectedIpv6: [] or includeAaaa: true).
+    const v4CleanEmpty = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
+      nowSeconds,
+    });
+    assert.equal(v4CleanEmpty.valid, true, `expected valid IPv4-only NODATA, got ${v4CleanEmpty.errors.join(",")}`);
+
+    const v4CleanIncludeAaaa = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "tcp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      includeAaaa: true,
+      nowSeconds,
+    });
+    assert.equal(v4CleanIncludeAaaa.valid, true, `expected valid IPv4-only includeAaaa NODATA, got ${v4CleanIncludeAaaa.errors.join(",")}`);
+
+    // Unexpected AAAA present on IPv4-only probe must fail.
+    rrsets.set(`${fqdn}|${DNS_TYPE_CODES.AAAA}`, {
+      name: fqdn,
+      type: DNS_TYPE_CODES.AAAA,
+      ttl: 300,
+      rdatas: [encodeAAAA("2001:db8::1")],
+    });
+    const unexpectedAaaa = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: [],
+      nowSeconds,
+    });
+    assert.equal(unexpectedAaaa.valid, false);
+    assert.ok(unexpectedAaaa.errors.includes("unexpected_aaaa_records"));
+
+    // 4. IPv6-only: server has AAAA + TLSA and NO A. Succeeds over UDP and TCP without unconditionally querying A.
+    rrsets.delete(`${fqdn}|${DNS_TYPE_CODES.A}`);
+    for (const transport of ["udp", "tcp"] as const) {
+      srv.clearQueried();
+      const v6Only = await probeEntranceDnssecChain({
+        host: srv.host,
+        port: srv.port,
+        transport,
+        hostname,
+        parentDs,
+        expectedSpkiSha256: [leaf.spkiSha256],
+        expectedIpv6: ["2001:0DB8:0000:0000:0000:0000:0000:0001"],
+        nowSeconds,
+      });
+      assert.equal(v6Only.valid, true, `expected valid IPv6-only over ${transport}, got ${v6Only.errors.join(",")}`);
+      assert.deepEqual(v6Only.observedIpv6, ["2001:db8::1"]);
+      assert.equal(srv.queried.some((q) => q.type === DNS_TYPE_CODES.A), false);
+    }
+
+    // IPv6-only with explicit expectedIpv4: [] or includeA: true succeeds on clean NODATA.
+    const v6CleanNodata = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: [],
+      expectedIpv6: ["2001:db8::1"],
+      nowSeconds,
+    });
+    assert.equal(v6CleanNodata.valid, true, `expected valid IPv6-only NODATA, got ${v6CleanNodata.errors.join(",")}`);
+
+    // IPv6-only fails when A is unexpectedly present and expectedIpv4: [] or includeA: true is passed.
+    rrsets.set(`${fqdn}|${DNS_TYPE_CODES.A}`, {
+      name: fqdn,
+      type: DNS_TYPE_CODES.A,
+      ttl: 300,
+      rdatas: [encodeA("203.0.113.44")],
+    });
+    for (const opts of [
+      { expectedIpv4: [] as readonly string[] },
+      { includeA: true },
+    ]) {
+      const unexpectedA = await probeEntranceDnssecChain({
+        host: srv.host,
+        port: srv.port,
+        transport: "tcp",
+        hostname,
+        parentDs,
+        expectedSpkiSha256: [leaf.spkiSha256],
+        expectedIpv6: ["2001:db8::1"],
+        ...opts,
+        nowSeconds,
+      });
+      assert.equal(unexpectedA.valid, false);
+      assert.ok(unexpectedA.errors.includes("unexpected_a_records"));
+    }
+
+    // 5. Direct verifyEntranceDnssecChain: omitting required responses.aaaa or responses.a fails closed.
+    const [dnskeyRes, soaRes, nsRes, aRes, aaaaRes, tlsaRes, tlsa8443Res] = await Promise.all([
+      queryDnsUdp({ host: srv.host, port: srv.port, name: zone, type: "DNSKEY", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: zone, type: "SOA", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: zone, type: "NS", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: fqdn, type: "A", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: fqdn, type: "AAAA", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: tlsa443Owner, type: "TLSA", rd: false, dnssecOk: true }),
+      queryDnsUdp({ host: srv.host, port: srv.port, name: tlsa8443Owner, type: "TLSA", rd: false, dnssecOk: true }),
+    ]);
+
+    const missingAaaaResp = verifyEntranceDnssecChain({
+      zone,
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::1"],
+      responses: { dnskey: dnskeyRes, soa: soaRes, ns: nsRes, a: aRes, tlsa: tlsaRes },
+      nowSeconds,
+    });
+    assert.equal(missingAaaaResp.valid, false);
+    assert.ok(missingAaaaResp.errors.includes("aaaa_response_missing"));
+
+    const missingAResp = verifyEntranceDnssecChain({
+      zone,
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::1"],
+      responses: { dnskey: dnskeyRes, soa: soaRes, ns: nsRes, aaaa: aaaaRes, tlsa: tlsaRes },
+      nowSeconds,
+    });
+    assert.equal(missingAResp.valid, false);
+    assert.ok(missingAResp.errors.includes("a_response_missing"));
+
+    const bothEmpty = verifyEntranceDnssecChain({
+      zone,
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: [],
+      expectedIpv6: [],
+      responses: { dnskey: dnskeyRes, soa: soaRes, ns: nsRes, a: aRes, aaaa: aaaaRes, tlsa: tlsaRes },
+      nowSeconds,
+    });
+    assert.equal(bothEmpty.valid, false);
+    assert.ok(bothEmpty.errors.includes("expected_address_required"));
+
+    // 6. Intended-port TLSA verification (port 8443) and mismatch rejection when server answers at _443.
+    for (const transport of ["udp", "tcp"] as const) {
+      const port8443 = await probeEntranceDnssecChain({
+        host: srv.host,
+        port: srv.port,
+        transport,
+        hostname,
+        tlsaPort: 8443,
+        parentDs,
+        expectedSpkiSha256: [leaf.spkiSha256],
+        expectedIpv4: ["203.0.113.44"],
+        expectedIpv6: ["2001:db8::1"],
+        nowSeconds,
+      });
+      assert.equal(port8443.valid, true, `expected valid port 8443 TLSA over ${transport}, got ${port8443.errors.join(",")}`);
+      assert.equal(port8443.tlsaOwner, tlsa8443Owner);
+    }
+
+    const directPort8443 = verifyEntranceDnssecChain({
+      zone,
+      hostname,
+      port: 8443,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::1"],
+      responses: { dnskey: dnskeyRes, soa: soaRes, ns: nsRes, a: aRes, aaaa: aaaaRes, tlsa: tlsa8443Res },
+      nowSeconds,
+    });
+    assert.equal(directPort8443.valid, true);
+    assert.equal(directPort8443.tlsaOwner, tlsa8443Owner);
+
+    srv.faults.overrideTlsaOwner = tlsa443Owner;
+    const wrongPortTlsa = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      tlsaPort: 8443,
+      parentDs,
+      expectedSpkiSha256: [leaf.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      expectedIpv6: ["2001:db8::1"],
+      nowSeconds,
+    });
+    srv.faults.overrideTlsaOwner = undefined;
+    assert.equal(wrongPortTlsa.valid, false);
+    assert.ok(wrongPortTlsa.errors.some((e) => e.includes("tlsa_wrong_owner")));
+  } finally {
+    await srv.close();
+  }
 });
