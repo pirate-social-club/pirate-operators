@@ -1,5 +1,5 @@
 import { createSignal, onSettled, Show } from "solid-js";
-import { createWeb2WizardClient, type Web2WizardView } from "./web2-api.ts";
+import { createWeb2WizardClient, type Web2Snapshot, type Web2WizardView } from "./web2-api.ts";
 import { Web2Wizard } from "./web2-wizard.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -29,21 +29,22 @@ function awaitsOwnerApproval(view: Web2WizardView) {
 
 /** Opens the Wizard. The server checks the community contracts before it
  * creates an approval, but a reloaded page can start at a saved one and would
- * ask the wallet first. Check again before that page can appear. */
+ * ask the wallet first. Check again before that page can appear. The Wizard
+ * opens on the last reply read here, so a load reads state only once. */
 export function CheckedWeb2Wizard() {
   const api = createWeb2WizardClient();
-  const [checked, setChecked] = createSignal(false);
+  const [opening, setOpening] = createSignal<Web2Snapshot>();
   const [waiting, setWaiting] = createSignal(false);
   const [failure, setFailure] = createSignal<Failure | null>(null);
   async function check() {
     setFailure(null);
     let read = false;
     try {
-      const current = await api.state();
+      let current = await api.state();
       read = true;
       if (awaitsOwnerApproval(current.view))
-        await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
-      setChecked(true);
+        current = await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
+      setOpening(current);
     } catch (error) {
       if (read && isStaleSafeObserveError(error)) {
         setWaiting(true);
@@ -69,7 +70,7 @@ export function CheckedWeb2Wizard() {
   };
   return (
     <Show
-      when={checked()}
+      when={opening()}
       fallback={
         <div class="web2-setup">
           <Show
@@ -90,7 +91,7 @@ export function CheckedWeb2Wizard() {
         </div>
       }
     >
-      <Web2Wizard />
+      {(snapshot) => <Web2Wizard opening={snapshot()} />}
     </Show>
   );
 }

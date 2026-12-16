@@ -131,7 +131,7 @@ const walletError = (code: string) =>
     code,
   );
 
-export function Web2Wizard() {
+export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const api = createWeb2WizardClient();
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
@@ -407,8 +407,9 @@ export function Web2Wizard() {
   const send = (action: Web2Action, input: Record<string, unknown> = {}) =>
     api.send(action, input, snapshot()!);
 
+  // The opening check has just read this snapshot, so do not read it again.
   onSettled(() => {
-    void perform(() => api.state(), { readOnly: true });
+    void perform(async () => props.opening, { readOnly: true });
   });
   createEffect(
     () => ({
