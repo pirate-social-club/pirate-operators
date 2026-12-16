@@ -7,6 +7,7 @@ export type OperatorReason =
   | BlockedReason
   | "bundle_origin_mismatch"
   | "song_files_mismatch"
+  | "song_files_not_mp3"
   | "forbidden_request"
   | "unexpected_window"
   | "signing_unavailable"

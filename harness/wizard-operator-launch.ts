@@ -51,7 +51,7 @@ import { pathToFileURL } from "node:url";
 import { createJSON } from "../deploy/linux/backend-state.ts";
 import { OPERATOR_SESSION_TTL_MS } from "../deploy/linux/paired-operator-session.ts";
 import { validateExternalTmpdir, validateLoopbackOrigin } from "./wizard-driver-protocol.ts";
-import { verifiedFiles, type LaunchDriveOptions } from "./wizard-operator-launch-drive.ts";
+import { LaunchStop, verifiedFiles, type LaunchDriveOptions } from "./wizard-operator-launch-drive.ts";
 import { keepReviewedBundle, readLaunchPlan, type LaunchPlan } from "./wizard-operator-launch-plan.ts";
 import { runLaunchSitting, type SittingContext } from "./wizard-operator-launch-sitting.ts";
 import { secondPairing } from "./wizard-operator-pair-again.ts";
@@ -197,7 +197,10 @@ export async function runOperatorLaunch(options: OperatorLaunchOptions): Promise
     const bundleFile = await keepReviewedBundle(preflightBundle, plan, origin, directory);
     await readBundle(bundleFile, origin);
     // A wrong song would otherwise stop the run only after all four approvals. The drive checks again before it uploads.
-    await verifiedFiles(plan.song, files).catch(() => { throw new OperatorRefusal("song_files_mismatch"); });
+    await verifiedFiles(plan.song, files).catch((error) => {
+      throw new OperatorRefusal(error instanceof LaunchStop && error.code === "file_not_mp3"
+        ? "song_files_not_mp3" : "song_files_mismatch");
+    });
     profile = await options.makeProfile();
     await createJSON(directory, "profile", { path: profile })
       .catch(() => { throw new OperatorRefusal("handoff_unverified"); });

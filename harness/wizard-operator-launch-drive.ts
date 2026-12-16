@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
 
 export type Track = "mix" | "vocals" | "instrumental";
 export interface LaunchSong {
@@ -251,7 +252,7 @@ function watch(page: OwnerPage, origin: string) {
   };
 }
 
-/** Reads the three files and stops unless each one is exactly the pinned one. */
+/** Reads the three files and stops unless each one is exactly the pinned one and a whole MP3. */
 export async function verifiedFiles(song: LaunchSong, paths: Record<Track, string>): Promise<Record<Track, UploadFile>> {
   const read = async (track: Track): Promise<UploadFile> => {
     if (!isAbsolute(paths[track])) stop("file_path_not_absolute");
@@ -261,6 +262,10 @@ export async function verifiedFiles(song: LaunchSong, paths: Record<Track, strin
       createHash("sha256").update(buffer).digest("hex") !== song.files[track].sha256
     )
       stop("file_does_not_match_pin");
+    // The composer accepts MP3 only, and the label below would hide another format from it.
+    // The probe and both limits are the ones the release applies to each stem.
+    await readMp3Probe(new Blob([buffer]).stream(), 3_600_000, AbortSignal.timeout(30_000))
+      .catch(() => stop("file_not_mp3"));
     // The checked bytes are what the page receives. The local name is not used.
     return { name: `launch-${track}.mp3`, mimeType: "audio/mpeg", buffer };
   };
