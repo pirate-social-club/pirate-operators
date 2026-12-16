@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   canonicalDigest,
   readPrivateJSON,
+  verifyRecord,
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
@@ -53,6 +54,11 @@ import {
   type Web2RuntimeBindingInputs,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
+import {
+  assertWeb2DockerSocketAccess,
+  WEB2_DOCKER_SOCKET_ACCESS_DENIED,
+  WEB2_DOCKER_SOCKET_ACCESS_DENIED_STATUS,
+} from "./web2-docker-socket.ts";
 import {
   createStaleSafeWaitingError,
   isStaleSafeError,
@@ -630,12 +636,38 @@ export async function openForegroundInstallation(
   }
 }
 
+/** Each control lease leaves a boot evidence directory, and a refused unit
+ * restarts every few seconds. Check the signed policy's socket before taking
+ * the lease or opening the key client. Only a service start runs this, so a
+ * local tool that shares openWeb2ServiceInputs needs no Docker access. */
+async function assertServiceDockerAccess(
+  config: Web2LocalInstallationConfiguration,
+  configurationFile: string,
+) {
+  assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
+  let backend: { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
+  try {
+    backend = await readPrivateJSON(
+      join(dirname(configurationFile), "service-secrets/backend.json"),
+      16 * 1024 ** 2,
+    );
+  } catch (error) {
+    // The installed backend reports its own missing configuration.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  await assertWeb2DockerSocketAccess(
+    verifyRecord(backend.bindingPolicy, config.trust).target?.socket,
+  );
+}
+
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
   signal?: AbortSignal,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
 ) {
+  await assertServiceDockerAccess(config, configurationFile);
   const startupScope = createInstalledArtifactVerificationScope();
   const { inputs, runtime, execution } = await openWeb2ServiceInputs(
     config,
@@ -895,6 +927,14 @@ export async function runWeb2ServiceCli(
         "Waiting for network confirmation; service will retry startup.\n",
         () => exit(1),
       );
+      return;
+    }
+    // The unit sends stderr to the journal, so systemctl status shows this line.
+    if (
+      error instanceof CommunityError &&
+      error.code === WEB2_DOCKER_SOCKET_ACCESS_DENIED
+    ) {
+      writeStderr(WEB2_DOCKER_SOCKET_ACCESS_DENIED_STATUS + "\n", () => exit(1));
       return;
     }
     throw error;
