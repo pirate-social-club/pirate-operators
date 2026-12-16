@@ -93,6 +93,46 @@ Unprivileged operator provisioning owns mode-`0700` and mode-`0600` files under 
 2. Privileged host administration (outside this CLI) installs `<provisionStateDirectory>/<unitName>` to `/etc/systemd/system/<unitName>` (mode `0644`) and enables it via `systemctl enable <unitName>`, creating `/etc/systemd/system/multi-user.target.wants/<unitName> -> /etc/systemd/system/<unitName>`.
 3. Unprivileged provisioning rechecks the installed unit and canonical `multi-user.target.wants` symlink strictly read-only (`verifySystemdSystemUnitEnabled`), requiring exact full-content match, non-writable canonical directories and unit file, alphanumeric-start unit names without `..`, and either an absolute or relative symlink resolving to the canonical unit path. It reports `enablementScope: "live"` for `/etc/systemd/system` or `enablementScope: "staged"` for an explicit offline root ending with `/etc/systemd/system`, always with `systemdExecuted: false`. Staged enablement proves `systemdUnit.enabled: true` but never claims live readiness (`pendingReasons` includes `systemd_unit_staged_only`). Read-only `status` reports handoff checks only and always includes `status_read_only_reprovision_required` in `pendingReasons` so readiness is only claimed by a verified `provision` run. When the unit or symlink is not yet installed, it explicitly reports `enabled: false` (pending/disabled) without failing unless `requireEnabled: true` is set. Arbitrary directories without `/etc/systemd/system` are refused.
 
+## Docker Socket Group
+
+On a fresh host the control unit carries one `SupplementaryGroups=` line with the numeric group that owns `bindingPolicyBody.target.socket`. Provisioning reads that group from the socket, so it needs no extra setting. The key agent unit has no such line. `prepare` returns the chosen group as `dockerSocketGid`, so check it before signing.
+
+The control service and the web process it starts, which is the public ingress, both hold Docker access. Access to the Docker socket is equivalent to root on the host, so treat a compromise of either process as a compromise of the host. The same applies to anything else the control service starts on the host, including the Dance renderer when the binding policy selects Dance. A child process inherits the group and cannot give it up. This is accepted for v1.
+
+The first commitment records the group in `commitment.json`. Before that, `status` also needs the live socket. Afterwards `status` uses the recorded group and works while Docker is stopped, but `prepare` and `provision` still read the socket, so start Docker before retrying either one.
+
+A host provisioned before this line existed keeps its original unit, hash and commitment. If its service has no access, an administrator can add a drop-in with `sudo systemctl edit <unitName>` containing the lines below, then restart the unit. The drop-in gives the same child processes the same access. Readback does not inspect drop-ins.
+
+```ini
+[Service]
+SupplementaryGroups=
+SupplementaryGroups=<gid>
+```
+
+A service start without access exits 1 before it takes the control lease. `systemctl status <unitName>` shows `web2_docker_socket_access_denied` and the remedy, and systemd retries every five seconds.
+
+### Recovery
+
+If `commitment.json` is lost after the unit was emitted, the next `prepare` or `provision` rebuilds it. It takes the group from `<provisionStateDirectory>/<unitName>`, so keep that file. A unit without a group stays without one.
+
+If the socket's group id changes after commitment, `prepare` and `provision` refuse with `web2_provision_docker_socket_group_changed`. Restore the original group id to continue. Until then, the drop-in above can return the running service to the new group, because its empty first line clears the old one. There is no supported way to change a committed group.
+
+### Foreground pairing and upgrade commands
+
+A login shell does not receive the unit's group. Stop the unit first, because only one process can hold the control lease. An administrator can then run the foreground pairing start in a temporary unit that has the group. Take the command from the installed unit's `ExecStart=` line.
+
+```sh
+sudo systemctl stop <unitName>
+sudo systemd-run --pty --collect --uid=<serviceUser> \
+  --property=SupplementaryGroups=<gid> --property=UMask=0077 \
+  --setenv=PATH=/usr/bin:/bin \
+  -- <ExecStart command>
+```
+
+The user, group, path, umask and command match the installed unit. Stop the foreground process with Ctrl-C, then run `sudo systemctl start <unitName>`.
+
+Run the upgrade CLI the same way, with its own command after `--`. This route has not been proved. Test it on a disposable host before relying on it, and confirm there that the pairing code does not reach the journal.
+
 ## Failure Analysis
 
 | Failure mode | Detection point | Refusal code | Durable effect |
@@ -116,4 +156,6 @@ Unprivileged operator provisioning owns mode-`0700` and mode-`0600` files under 
 | CLI `--temp-agent-*` overrides disagree with configured `temporaryAgent` identity | Shutdown binding check | `web2_provision_temporary_agent_socket_mismatch` / `web2_provision_temporary_agent_identity_mismatch` | Zero writes |
 | Temporary managed key agent socket still accepts connections or PID still alive | Shutdown confirmation | `web2_provision_temporary_agent_still_running` | Finalization refused; receipt not written |
 | Systemd user-unit/linger path, root user, unsafe argv, missing `web2-service-boot.ts`, or non-`/etc/systemd/system` root | Systemd validation | `web2_provision_systemd_*` / `web2_provision_boot_selector_missing` | Zero writes |
+| Docker socket missing, not canonical, not a socket, or owned by root's group or a group without read and write access | Docker socket check | `web2_provision_docker_socket_unavailable` / `web2_provision_docker_socket_invalid` / `web2_provision_docker_socket_group_refused` | Private directories may exist; no commitment written |
+| Docker socket group differs from the committed group | Docker socket check during `prepare` or `provision` | `web2_provision_docker_socket_group_changed` | Commitment and signed material untouched |
 | Existing output file on disk is corrupted or mismatches target digests | Reuse verification | `web2_provision_existing_material_mismatch` | Existing file untouched; refused fail-closed |
