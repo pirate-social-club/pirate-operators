@@ -632,6 +632,9 @@ async function startLivePowerDnsAndSignedWireServer(options: {
     return { ttl: match.ttl, rdatas };
   };
 
+  // Sign each reply against one validity window for this fixture. A new
+  // expiration on every query changes the receipt when a second rolls over.
+  const nowSeconds = Math.floor(Date.now() / 1000);
   const buildReply = (queryBuf: Buffer): Buffer => {
     const q = parseQueryPacket(queryBuf);
     const entry = lookupLiveRrset(q.qname, q.qtype);
@@ -648,7 +651,6 @@ async function startLivePowerDnsAndSignedWireServer(options: {
       header.writeUInt16BE(0, 6);
       return Buffer.concat([header, q.questionBytes]);
     }
-    const nowSeconds = Math.floor(Date.now() / 1000);
     const rrsigRdata = signRrset({
       ownerName: q.qname,
       rrtype: q.qtype,
