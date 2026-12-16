@@ -438,7 +438,7 @@ test("a publishing action's coded 403 shows its error while the pairing stays ac
     expect(reply.status()).toBe(403);
     await expect(page.locator(`[data-error-code="${code}"]`)).toBeVisible();
     await expect(page.getByText(
-      "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+      "Publishing limits expired. Update the host publishing grant to continue.",
       { exact: true },
     )).toBeVisible();
   } finally {

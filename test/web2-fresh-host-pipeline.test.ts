@@ -317,7 +317,7 @@ async function shipment(root: string, release: string, binding: string) {
     const { stdout } = await execute("/usr/bin/python3", ["-I", "-B", join(output, receiver),
       action, output, shipmentSha256, ...args], options(root));
     assert.deepEqual(JSON.parse(stdout), { action, ...expected,
-      ...(provision && { provisionSha256: provision.sha256, inspectSha256 }) });
+      ...(provision && { provisionSha256: provision.sha256, inspectSha256, storeMode: "classic" }) });
   }
   await receive("verify");
   const bootstrapBody = await readPrivateJSON<Web2BootstrapRelease>(bootstrap);
