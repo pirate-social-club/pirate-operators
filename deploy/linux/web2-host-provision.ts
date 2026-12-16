@@ -932,24 +932,23 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
       const targetWithRoots = cfg.bindingPolicyBody.target as
         | { allowedWritableRoots?: unknown }
         | undefined;
-      if (targetWithRoots?.allowedWritableRoots !== undefined) {
-        assert(
-          Array.isArray(targetWithRoots.allowedWritableRoots) &&
-            targetWithRoots.allowedWritableRoots.every((r) => typeof r === "string"),
-          "web2_provision_telegram_state_root_unwritable",
-        );
-        const allowedRoots = (targetWithRoots.allowedWritableRoots as string[]).map((r) =>
-          absPath(r, "web2_provision_telegram_state_root_unwritable").replace(/\/+$/, ""),
-        );
-        assert(
-          allowedRoots.some(
-            (allowed) =>
-              telegramStateRoot === allowed ||
-              telegramStateRoot.startsWith(allowed + "/"),
-          ),
-          "web2_provision_telegram_state_root_unwritable",
-        );
-      }
+      const rawAllowedRoots = targetWithRoots?.allowedWritableRoots;
+      assert(
+        Array.isArray(rawAllowedRoots) &&
+          rawAllowedRoots.every((r) => typeof r === "string"),
+        "web2_provision_telegram_state_root_unwritable",
+      );
+      const allowedRoots = (rawAllowedRoots as string[]).map((r) =>
+        absPath(r, "web2_provision_telegram_state_root_unwritable").replace(/\/+$/, ""),
+      );
+      assert(
+        allowedRoots.some(
+          (allowed) =>
+            telegramStateRoot === allowed ||
+            telegramStateRoot.startsWith(allowed + "/"),
+        ),
+        "web2_provision_telegram_state_root_unwritable",
+      );
       checkedDirs["stateRoot:telegram"] = telegramStateRoot;
     }
   }

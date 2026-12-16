@@ -49,7 +49,7 @@ import {
   fetchCommunityDanceRendererSocket,
   verifyCommunityDanceRendererSocket,
 } from "./community-dance-renderer-socket.ts";
-import { verifyCommunityTelegramSocket } from "./community-telegram-socket.ts";
+import { waitForCommunityTelegramSocket } from "./community-telegram-socket.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
@@ -487,7 +487,7 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
   await verifyWeb2TelegramSecretCustody(graph);
   if (web2TelegramIsWizardManaged(graph)) {
     progress.step = "telegram-socket";
-    await verifyCommunityTelegramSocket(graph.readbackKeyFile);
+    await waitForCommunityTelegramSocket(graph.readbackKeyFile);
   }
   progress.step = "live-custody";
   await verifyWeb2LiveSecretCustody(graph);

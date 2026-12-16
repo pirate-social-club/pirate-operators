@@ -2,6 +2,7 @@
  * private secret custody enforcement. Kept separate from private-practice
  * release wiring so Telegram remains an explicit operator opt-in. */
 import assert from "node:assert/strict";
+import { relative, resolve } from "node:path";
 import { STUDY_SPEECH_ENDPOINT } from "../../packages/study/speech-transcriber.ts";
 import { telegramId } from "../../packages/telegram/contracts.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
@@ -269,6 +270,17 @@ export function assertNoDirectTelegramGraphBindings(
   );
 }
 
+function pathsOverlap(a: string, b: string): boolean {
+  const left = resolve(a);
+  const right = resolve(b);
+  const ab = relative(left, right);
+  const ba = relative(right, left);
+  const contained = (rel: string) =>
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("/"));
+  return contained(ab) || contained(ba);
+}
+
 export function applyWeb2TelegramToGraph(
   baseGraph: NativeGraph,
   selection?: Web2TelegramPolicySelection,
@@ -292,7 +304,9 @@ export function applyWeb2TelegramToGraph(
     );
   }
   assert(
-    !Object.values(graph.stateRoots).includes(selection.stateRoot),
+    !Object.values(graph.stateRoots).some((existing) =>
+      pathsOverlap(existing, selection.stateRoot),
+    ),
     "web2_telegram_state_root_collision",
   );
 
@@ -434,6 +448,14 @@ export async function verifyWeb2TelegramSecretCustody(
     assert(
       !botTokenBinding && !webhookSecretBinding,
       "web2_telegram_wizard_managed_static_secret_refused",
+    );
+    assert(
+      !graph.applicationBindings.some(
+        (entry) =>
+          entry.name === "TELEGRAM_BOT_ID" ||
+          entry.name === "TELEGRAM_BOT_GENERATION",
+      ),
+      "web2_telegram_wizard_managed_static_binding_refused",
     );
   } else {
     const botId = graph.applicationBindings.find(

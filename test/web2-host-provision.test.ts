@@ -15,6 +15,7 @@ import {
   fetchCommunityTelegramSocket,
   listenCommunityTelegram,
   verifyCommunityTelegramSocket,
+  waitForCommunityTelegramSocket,
 } from "../deploy/linux/community-telegram-socket.ts";
 import {
   canonicalDigest,
@@ -932,6 +933,22 @@ test("telegram policy validation, 0700 stateRoot provisioning, and overlap/unwri
     );
   }
 
+  // Absent allowedWritableRoots fails closed when telegram.enabled is true
+  const missingRootsCfg = structuredClone(f.config);
+  delete (missingRootsCfg.bindingPolicyBody.target as unknown as { allowedWritableRoots?: unknown })
+    .allowedWritableRoots;
+  missingRootsCfg.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: telegramStateRoot,
+  };
+  await f.writeConfig(missingRootsCfg);
+  await assert.rejects(
+    () => runWeb2HostProvision(f.configPath, "prepare"),
+    /web2_provision_telegram_state_root_unwritable/,
+  );
+
   // Unwritable telegram.stateRoot refused when target.allowedWritableRoots is present
   const unwritableCfg = structuredClone(f.config);
   (unwritableCfg.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
@@ -1031,4 +1048,127 @@ test("verifyCommunityTelegramSocket enforces private socket custody and listenCo
   );
   await chmod(sockPath, 0o600);
   await listener2.close();
+});
+
+test("waitForCommunityTelegramSocket bounded wait and custody fail-fast", async (t) => {
+  const dir = await mkdtemp(join(fixtureTempParent ?? tmpdir(), "tgw-"));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const readbackKeyFile = join(dir, "readback.key");
+  const sockPath = communityTelegramSocket(readbackKeyFile);
+
+  // (a) Absent socket appearing after 150ms passes once live listener responds 404 (disconnected)
+  let delayed404: Awaited<ReturnType<typeof listenCommunityTelegram>> | undefined;
+  const timer404 = setTimeout(() => {
+    void listenCommunityTelegram(readbackKeyFile, async (req) => {
+      assert.equal(new URL(req.url).pathname, "/v1/active");
+      return new Response("disconnected", { status: 404 });
+    }).then((listener) => {
+      delayed404 = listener;
+    });
+  }, 150);
+  t.after(async () => {
+    clearTimeout(timer404);
+    await delayed404?.close().catch(() => {});
+  });
+  const waited404 = await waitForCommunityTelegramSocket(readbackKeyFile, {
+    timeoutMs: 2_000,
+    intervalMs: 25,
+  });
+  assert.equal(waited404, sockPath);
+  assert(delayed404);
+
+  // (b) Stale dead socket left on disk after listener close is NOT accepted and times out if unreplaced
+  await delayed404.close();
+  delayed404 = undefined;
+  assert((await lstat(sockPath)).isSocket(), "expected stale dead socket file on disk");
+  await assert.rejects(
+    () =>
+      waitForCommunityTelegramSocket(readbackKeyFile, {
+        timeoutMs: 200,
+        intervalMs: 25,
+      }),
+    /community_telegram_socket_required/,
+  );
+
+  // Stale dead socket passes once atomically replaced by listenCommunityTelegram responding 200
+  let replacement200: Awaited<ReturnType<typeof listenCommunityTelegram>> | undefined;
+  const timer200 = setTimeout(() => {
+    void listenCommunityTelegram(readbackKeyFile, async (req) => {
+      assert.equal(new URL(req.url).pathname, "/v1/active");
+      return new Response("connected", { status: 200 });
+    }).then((listener) => {
+      replacement200 = listener;
+    });
+  }, 100);
+  t.after(async () => {
+    clearTimeout(timer200);
+    await replacement200?.close().catch(() => {});
+  });
+  const waited200 = await waitForCommunityTelegramSocket(readbackKeyFile, {
+    timeoutMs: 2_000,
+    intervalMs: 25,
+  });
+  assert.equal(waited200, sockPath);
+  assert(replacement200);
+
+  // (c) Loose 0644 socket fails IMMEDIATELY (< 150ms, well below 2000ms timeout)
+  await chmod(sockPath, 0o644);
+  const tMode = Date.now();
+  await assert.rejects(
+    () =>
+      waitForCommunityTelegramSocket(readbackKeyFile, {
+        timeoutMs: 2_000,
+        intervalMs: 50,
+      }),
+    /community_telegram_socket_mode_invalid:644/,
+  );
+  assert(Date.now() - tMode < 150, "loose socket mode must fail immediately without waiting");
+  await chmod(sockPath, 0o600);
+  await replacement200.close();
+  replacement200 = undefined;
+  await unlink(sockPath);
+
+  // Regular file at socket path fails IMMEDIATELY (< 150ms)
+  await writeFile(sockPath, "regular-file\n", { mode: 0o600 });
+  const tFile = Date.now();
+  await assert.rejects(
+    () =>
+      waitForCommunityTelegramSocket(readbackKeyFile, {
+        timeoutMs: 2_000,
+        intervalMs: 50,
+      }),
+    /community_telegram_socket_required/,
+  );
+  assert(Date.now() - tFile < 150, "regular file at socket path must fail immediately without waiting");
+  await unlink(sockPath);
+
+  // Symlink at socket path fails IMMEDIATELY (< 150ms)
+  await symlink(join(dir, "dangling.sock"), sockPath);
+  const tSym = Date.now();
+  await assert.rejects(
+    () =>
+      waitForCommunityTelegramSocket(readbackKeyFile, {
+        timeoutMs: 2_000,
+        intervalMs: 50,
+      }),
+    /community_telegram_socket_required/,
+  );
+  assert(Date.now() - tSym < 150, "symlink at socket path must fail immediately without waiting");
+  await unlink(sockPath);
+
+  // Non-0700 parent directory fails IMMEDIATELY (< 150ms)
+  await chmod(dir, 0o755);
+  const tDir = Date.now();
+  await assert.rejects(
+    () =>
+      waitForCommunityTelegramSocket(readbackKeyFile, {
+        timeoutMs: 2_000,
+        intervalMs: 50,
+      }),
+    /backend_private_directory_required/,
+  );
+  assert(Date.now() - tDir < 150, "non-0700 parent directory must fail immediately without waiting");
+  await chmod(dir, 0o700);
 });
