@@ -12,6 +12,8 @@ import dgram from "node:dgram";
 import http from "node:http";
 import net from "node:net";
 import { test } from "node:test";
+import { observe } from "./fixtures/hns-advisory-observer.ts";
+const observer = observe("gather");
 import {
   gatherAndVerifyHnsCustodyProof,
   HnsCustodyGatherError,
@@ -258,6 +260,7 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
     const reply = answerFor(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), false);
     udp.send(reply, rinfo.port, rinfo.address);
   });
+  observer.watch("udp", udp);
   await new Promise<void>((resolve) => udp.bind(0, "127.0.0.1", () => resolve()));
   const port = udp.address().port;
 
@@ -276,6 +279,7 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
       socket.end(framed);
     });
   });
+  observer.watch("tcp", tcp);
   await new Promise<void>((resolve) => tcp.listen(port, "127.0.0.1", () => resolve()));
 
   return {
@@ -294,6 +298,7 @@ async function startLoopbackHsdNode(
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      observer.step("rpc");
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         method: string;
         params: unknown[];
@@ -304,6 +309,7 @@ async function startLoopbackHsdNode(
       res.end(out.rawText ?? JSON.stringify(out.body));
     });
   });
+  observer.watch("http", server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const addr = server.address() as net.AddressInfo;
   return {

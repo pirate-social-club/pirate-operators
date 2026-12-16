@@ -17,6 +17,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { observe } from "./fixtures/hns-advisory-observer.ts";
+const observer = observe("anchored");
 import {
   gatherAndVerifyHnsCustodyProof,
   HnsCustodyGatherError,
@@ -290,6 +292,7 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
     const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
     udp.send(answerWire(req), rinfo.port, rinfo.address);
   });
+  observer.watch("udp", udp);
   await new Promise<void>((r) => udp.bind(0, "127.0.0.1", () => r()));
   const port = udp.address().port;
   const tcp = net.createServer((sock) => {
@@ -309,6 +312,7 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
       }
     });
   });
+  observer.watch("tcp", tcp);
   await new Promise<void>((r) => tcp.listen(port, "127.0.0.1", () => r()));
   return {
     port,
@@ -331,6 +335,7 @@ async function startStatefulLoopbackHsd(getState: () => HsdState): Promise<{ url
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      observer.step("rpc");
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { method: string; params: unknown[] };
       const st = getState();
       let body: unknown;
@@ -359,6 +364,7 @@ async function startStatefulLoopbackHsd(getState: () => HsdState): Promise<{ url
       res.end(JSON.stringify(body));
     });
   });
+  observer.watch("http", server);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const addr = server.address() as net.AddressInfo;
   return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
@@ -1164,6 +1170,7 @@ async function startLoopbackMockPdns(
           res.end(state.failPatchWith.body);
           return;
         }
+      observer.step("rpc");
         const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
           rrsets: Array<{
             name: string;
@@ -1214,6 +1221,7 @@ async function startLoopbackMockPdns(
       res.end("not found");
     });
   });
+  observer.watch("http", server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const addr = server.address() as net.AddressInfo;
   return {
@@ -2348,9 +2356,11 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
   const savedOnPatchStart = pdnsState.onPatchStart;
   pdnsState.onPatchStart = async () => {
     notifyPatchEntered();
+    observer.step("patchBlocked");
     await patchGate;
   };
   const run7Promise = runFreshProcess(c7.issuedAtSeconds, c7.nonceHex);
+  observer.step("awaitEntry");
   await patchEntered;
   const patchCountDuringLock = pdnsState.patchCalls.length;
   await assert.rejects(
@@ -2358,7 +2368,9 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
     (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
   );
   assert.equal(pdnsState.patchCalls.length, patchCountDuringLock);
+  observer.step("patchRelease");
   releasePatchGate();
+  observer.step("awaitResult");
   const r7 = await run7Promise;
   assert.equal(r7.anchoredProof.nonceHex, c7.nonceHex);
   pdnsState.onPatchStart = savedOnPatchStart;
