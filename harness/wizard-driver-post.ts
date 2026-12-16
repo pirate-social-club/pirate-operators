@@ -10,7 +10,7 @@ const effects = {
   activate: ["activation-prepare", "activation-confirm", "telegram-connect"],
 };
 const observations = {
-  setup: ["storage-check", "speech-check"],
+  setup: ["storage-check", "speech-check", "signing-preflight"],
   dns: ["dns-check"],
   install: ["installation-observe"],
   publish: ["publishing-reconcile"],
@@ -21,14 +21,20 @@ export function createDriverPostGate() {
   let scope: DriverScope = false;
   const sent = new Set<string>();
   let held = false;
+  let preflightHeld = false;
   return {
     set(next: DriverScope) {
       scope = next;
       if (next === "activate") held = false;
+      if (next === "setup") preflightHeld = false;
     },
     activationHeld: () => held,
+    preflightHeld: () => preflightHeld,
     async permit(action: string, recorded: () => Promise<boolean> = async () => false) {
-      if (!scope) return false;
+      if (!scope) {
+        if (action === "signing-preflight") preflightHeld = true;
+        return false;
+      }
       // Preparation pins content. Refuse the automatic request outright.
       // The driver remounts the page after scoped health, with a new budget.
       if (action === "activation-prepare" && scope === "publish") {
@@ -50,4 +56,18 @@ export function createDriverPostGate() {
       return true;
     },
   };
+}
+
+// Pre-Connect setup observation must obey paired-state, retry, and pre-selection bounds.
+export function driverViewAllowsAction(action: string, view: Record<string, any>) {
+  if (view.busy !== false || view.registrationRetryRequired !== false ||
+      view.installationUnconfirmed !== false) return false;
+  if (action === "signing-preflight") {
+    return view.selection === null && view.controllerAuthorized === false &&
+      view.installationApproved === false && view.enrollment === null;
+  }
+  if (action !== "reconcile") return true;
+  const ops = view.enrollment?.operations;
+  return view.enrollmentStep === "settle" && Array.isArray(ops) && ops.length === 1 &&
+    ops[0].kind === "registration" && ops[0].state === "dispatched" && !!ops[0].transactionHash;
 }

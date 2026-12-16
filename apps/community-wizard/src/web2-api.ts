@@ -21,6 +21,7 @@ export interface Web2Snapshot {
   serverTimeSeconds?: number;
 }
 export type Web2Action =
+  | "signing-preflight"
   | "prepare"
   | "resume-prepare"
   | "authorize"
@@ -63,6 +64,7 @@ export type Web2Action =
   | "ens-publish"
   | "ens-check";
 const actions: readonly string[] = [
+  "signing-preflight",
   "prepare",
   "resume-prepare",
   "authorize",

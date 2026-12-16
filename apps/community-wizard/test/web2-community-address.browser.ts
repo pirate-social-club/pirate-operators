@@ -47,6 +47,12 @@ async function runner(
     dispose() {},
   };
   f.inputs.signingOrigin = signingOrigin;
+  let holdPreflight: (() => Promise<void>) | undefined;
+  const preflights: { signingOrigin: string; openerOrigin: string }[] = [];
+  f.inputs.checkSigningOrigin = async (input) => {
+    preflights.push(input);
+    if (holdPreflight) await holdPreflight();
+  };
   const web2 = await f.open();
   const server = createWizardServer(
     undefined,
@@ -80,18 +86,29 @@ async function runner(
     }),
   );
   const writes: { action: string; body: unknown }[] = [];
+  const preflightRequests: unknown[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && request.url().startsWith(local + "/api/web2/"))
-      writes.push({
-        action: new URL(request.url()).pathname.split("/").pop()!,
-        body: request.postDataJSON(),
-      });
+    if (request.method() === "POST" && request.url().startsWith(local + "/api/web2/")) {
+      const action = new URL(request.url()).pathname.split("/").pop()!;
+      if (action === "signing-preflight") preflightRequests.push(request.postDataJSON());
+      else writes.push({ action, body: request.postDataJSON() });
+    }
   });
   await page.goto(local + "/?setup=linux-web2");
   await page.getByLabel("Community name").fill("Sound club");
   await button(page, "Continue").click();
   await expect(page.getByRole("heading", { name: kinds.length ? "Domains" : "Addresses" })).toBeVisible();
-  return { ...f, web2, writes };
+  return {
+    ...f,
+    web2,
+    writes,
+    preflights,
+    preflightRequests,
+    local,
+    setHoldPreflight(fn?: () => Promise<void>) {
+      holdPreflight = fn;
+    },
+  };
 }
 
 const test = base.extend<{ start: (kinds: Kind[], dns?: boolean) => ReturnType<typeof runner> }>({
@@ -245,6 +262,8 @@ test("explicitly removing the verified domain allows a named choice and a lost r
     { action: "prepare", body: { revision, ...roles, communityAddress: { kind: "ens", name: "sound.eth" } } },
     { action: "resume-prepare", body: { revision: retained } },
   ]);
+  expect(f.preflightRequests).toEqual([expect.objectContaining({ openerOrigin: f.local })]);
+  expect(f.preflights).toEqual([{ signingOrigin, openerOrigin: f.local }]);
   expect(f.attempts[1]).toEqual(f.attempts[0]);
   expect(f.web2.snapshot().selection?.origin).toBe(origin);
 });
@@ -318,4 +337,61 @@ test("a verified domain in another tab displaces a stale ENS draft before reserv
   await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
   expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
   expect(f.attempts).toHaveLength(0);
+});
+
+test("a held signing preflight across other-tab domain verification still surfaces the notice without preparing the stale ENS draft", async ({
+  page,
+  start,
+}) => {
+  const f = await start(["ens"], true);
+  await button(page, "Add ENS name").click();
+  await page.getByLabel("ENS name").fill("sound.eth");
+  await button(page, "Continue").click();
+  await button(page, "Continue").click();
+  let probeEntered!: () => void;
+  const probeStarted = new Promise<void>((resolve) => {
+    probeEntered = resolve;
+  });
+  let releaseProbe!: () => void;
+  const probeHeld = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
+  f.setHoldPreflight(async () => {
+    probeEntered();
+    await probeHeld;
+  });
+  try {
+    await button(page, "Save").click();
+    await probeStarted;
+    await expect(button(page, "Connect wallet")).toHaveCount(0);
+    await f.web2.send("dns-select", { name: "Sound club", hostname: "audio.example" });
+    await f.web2.send("dns-check", {});
+    f.setHoldPreflight(undefined);
+    releaseProbe();
+    await expect(button(page, "Connect wallet")).toBeVisible();
+    await expect(page.getByText("Connect to verify control of sound.eth.")).toBeVisible();
+    const [prepareResponse] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/api/web2/prepare")),
+      button(page, "Connect wallet").click(),
+    ]);
+    expect(prepareResponse.status()).toBe(409);
+    await expect(page.getByRole("alert")).toContainText("A domain was verified in another window");
+    await expect(page.getByText("audio.example", { exact: true })).toBeVisible();
+    const refusedPrepares = f.writes.filter((w) => w.action === "prepare");
+    expect(refusedPrepares).toHaveLength(1);
+    expect(refusedPrepares[0].body).toEqual(
+      expect.objectContaining({ communityAddress: { kind: "ens", name: "sound.eth" } }),
+    );
+    expect(f.attempts).toHaveLength(0);
+    expect(f.preparations).toHaveLength(0);
+    await button(page, "Continue").click();
+    await button(page, "Save").click();
+    await button(page, "Connect wallet").click();
+    await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
+    expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
+    expect(f.attempts).toHaveLength(0);
+  } finally {
+    f.setHoldPreflight(undefined);
+    releaseProbe();
+  }
 });

@@ -10,7 +10,7 @@ import {
   type CommunityAddress,
   type NameKind,
 } from "./setup/community-address.tsx";
-import { createWeb2MossWindow } from "./web2-moss-window.ts";
+import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
   createPublishingClockAnchor,
@@ -100,7 +100,7 @@ import "./setup/setup.css";
  * which re-derives the page from a fresh snapshot. */
 
 type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
-type ApprovalError = "not-finished" | "popup-blocked" | "wrong-wallet" | "expired";
+type ApprovalError = "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
 type Failure =
@@ -120,11 +120,13 @@ class WalletError extends Error {
 }
 const walletError = (code: string) =>
   new WalletError(
-    /popup_blocked|unavailable/.test(code)
-      ? "popup-blocked"
-      : /account|controller/.test(code)
-        ? "wrong-wallet"
-        : "not-finished",
+    code === "web2_wallet_signing_unavailable"
+      ? "signing-unavailable"
+      : /popup_blocked|unavailable/.test(code)
+        ? "popup-blocked"
+        : /account|controller/.test(code)
+          ? "wrong-wallet"
+          : "not-finished",
     code,
   );
 
@@ -181,7 +183,10 @@ export function Web2Wizard() {
   const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
   const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
   const [telegramSkipped, setTelegramSkipped] = createSignal(skippedTelegramStep());
-  const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked">();
+  const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
+  const [signingPreflight, setSigningPreflight] = createSignal<"idle" | "checking" | "ready" | "unavailable" | "missing">("idle");
+  const [signingPreflightOrigin, setSigningPreflightOrigin] = createSignal<string | null>(null);
+  let signingPreflightAttempt = 0;
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
 
@@ -273,12 +278,40 @@ export function Web2Wizard() {
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
 
-  type PublishingGuard = Parameters<typeof createWeb2MossWindow>[0]["publishing"];
+  type PublishingGuard = Parameters<typeof createWeb2SigningWindow>[0]["publishing"];
   const wallet = (publishing?: PublishingGuard) => {
     const signingOrigin = view()?.signingOrigin;
-    if (!signingOrigin) throw new WalletError("popup-blocked", "The MOSS signing window is unavailable.");
-    return createWeb2MossWindow({ signingOrigin, publishing });
+    if (!signingOrigin) throw new WalletError("signing-unavailable", "web2_wallet_signing_unavailable");
+    return createWeb2SigningWindow({ signingOrigin, publishing });
   };
+  async function checkSigningPreflight() {
+    const current = snapshot();
+    const targetOrigin = current?.view.signingOrigin ?? null;
+    if (!current || !targetOrigin) {
+      setSigningPreflightOrigin(null);
+      setSigningPreflight("missing");
+      return;
+    }
+    const attempt = ++signingPreflightAttempt;
+    setSigningPreflightOrigin(null);
+    setSigningPreflight("checking");
+    try {
+      const next = await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
+      if (attempt !== signingPreflightAttempt) return;
+      if (next.view.signingOrigin !== targetOrigin) {
+        setRawSnapshot((prev) => (prev ? { ...prev, view: { ...prev.view, signingOrigin: next.view.signingOrigin } } : prev));
+        setSigningPreflightOrigin(null);
+        setSigningPreflight(next.view.signingOrigin ? "idle" : "missing");
+        return;
+      }
+      setSigningPreflightOrigin(targetOrigin);
+      setSigningPreflight("ready");
+    } catch {
+      if (attempt !== signingPreflightAttempt) return;
+      setSigningPreflightOrigin(null);
+      setSigningPreflight("unavailable");
+    }
+  }
 
   // The install response can be lost while the server finishes and renews
   // the first approval. Only surface a passive next screen from a saved stop.
@@ -470,6 +503,33 @@ export function Web2Wizard() {
     if (!speechKey.accepted() || speechKey.pending()) return "speech";
     return "wallet";
   };
+  createEffect(
+    () => ({
+      screen: activeScreen(),
+      publisher: Boolean(view()?.serverPublisher),
+      signingOrigin: view()?.signingOrigin ?? null,
+    }),
+    ({ screen: currentScreen, publisher, signingOrigin }) => {
+      if (currentScreen !== "wallet") {
+        signingPreflightAttempt++;
+        setSigningPreflightOrigin(null);
+        setSigningPreflight("idle");
+        return;
+      }
+      if (!publisher) return;
+      if (!signingOrigin) {
+        signingPreflightAttempt++;
+        setSigningPreflightOrigin(null);
+        setSigningPreflight("missing");
+        return;
+      }
+      const state = signingPreflight();
+      const originChanged = state === "ready" && signingPreflightOrigin() !== signingOrigin;
+      if (state === "idle" || state === "missing" || originChanged) {
+        void checkSigningPreflight();
+      }
+    },
+  );
   function go(next: Screen) {
     setFailure(null);
     setDomainError(false);
@@ -976,9 +1036,22 @@ export function Web2Wizard() {
 
   // Wallet and enrollment ------------------------------------------------
   async function connectAndPrepare() {
-    if (continuation() || busy() || view()?.busy) return;
+    const currentOrigin = view()?.signingOrigin ?? null;
+    if (
+      continuation() ||
+      busy() ||
+      view()?.busy ||
+      !currentOrigin ||
+      signingPreflight() !== "ready" ||
+      signingPreflightOrigin() !== currentOrigin
+    ) return;
     const draft = supportedDraft();
-    if (addressDraft() ? !draft : !dnsVerified()) return go("addresses");
+    if (addressDraft() ? !draft : !dnsVerified()) {
+      const displacedByDomain = Boolean(addressDraft() && dnsVerified());
+      go("addresses");
+      if (displacedByDomain) setAddressError(addressCorrection("web2_verified_domain_selected"));
+      return;
+    }
     setConnectError(undefined);
     setAddressError(undefined);
     await perform(async () => {
@@ -1709,8 +1782,14 @@ export function Web2Wizard() {
                       address={supportedDraft() && entrance(supportedDraft()!)}
                       addressError={addressError()}
                       error={connectError()}
+                      preflight={
+                        signingPreflight() === "ready" && signingPreflightOrigin() !== (view()?.signingOrigin ?? null)
+                          ? "checking"
+                          : signingPreflight()
+                      }
                       onBack={() => go("speech")}
                       onConnect={() => void connectAndPrepare()}
+                      onRetryPreflight={() => void checkSigningPreflight()}
                     />
                   </Match>
                 </Switch>

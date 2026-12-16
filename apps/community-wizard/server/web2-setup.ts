@@ -1,4 +1,11 @@
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
+import {
+  OPERATOR_SIGNING_MANIFEST_PATH,
+  OPERATOR_SIGNING_MANIFEST_SCHEMA,
+  SUPPORTED_SIGNING_PURPOSES,
+  parseOperatorSigningManifest,
+} from "../../../packages/community-setup/operator-signing-preflight.ts";
+import { loopbackSigningOpener } from "../src/web2-moss-window.ts";
 import { communityIdentityFrom, type CommunityIdentity } from "../../../packages/community-setup/community-images.ts";
 import {
   hostedOriginSetup,
@@ -218,6 +225,13 @@ export interface Web2SetupInputs {
   policy: HostedPolicy;
   /** Exact public HTTPS helper origin, from authenticated host configuration. */
   signingOrigin?:string;
+  /** Optional pinned helper closure digest when supplied by signed host inputs.
+   * When absent, no Wizard closure pin exists and J9 verifies the release. */
+  signingClosureSha256?: string;
+  /** Optional transport override for read-only signing-origin preflight probes. */
+  signingPreflightTransport?: typeof fetch;
+  /** Optional read-only preflight probe for the configured signing origin. */
+  checkSigningOrigin?: (input: { signingOrigin: string; openerOrigin: string }) => Promise<void>;
   publisherProof?: PublisherProofSigner;
   publishing?: Web2PublishingInputs;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
@@ -1504,8 +1518,107 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  async function readBoundedUtf8(response: Response, maxBytes: number): Promise<string> {
+    if (!response.body) throw new CommunityError("web2_signing_unavailable", 503);
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new CommunityError("web2_signing_unavailable", 503);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    insist(total > 0, "web2_signing_unavailable", 503);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  async function defaultCheckSigningOrigin(probe: { signingOrigin: string; openerOrigin: string }) {
+    const origin = httpsOrigin(probe.signingOrigin);
+    const opener = loopbackSigningOpener(probe.openerOrigin);
+    const sendProbe = input.signingPreflightTransport ?? globalThis.fetch;
+    const manifestRes = await sendProbe(`${origin}${OPERATOR_SIGNING_MANIFEST_PATH}`, {
+      method: "GET",
+      redirect: "error",
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (manifestRes.status !== 200) {
+      await manifestRes.body?.cancel().catch(() => {});
+      throw new CommunityError("web2_signing_unavailable", 503);
+    }
+    const manifestText = await readBoundedUtf8(manifestRes, 65_536);
+    const manifest = parseOperatorSigningManifest(JSON.parse(manifestText));
+    insist(
+      manifest.schema === OPERATOR_SIGNING_MANIFEST_SCHEMA &&
+        manifest.origin === origin &&
+        SUPPORTED_SIGNING_PURPOSES.every((purpose) => manifest.supportedPurposes.includes(purpose)),
+      "web2_signing_unavailable",
+      503,
+    );
+    // When signed host inputs carry an exact helper closure digest, pin it here;
+    // otherwise no Wizard pin exists and J9 provisioning preflight verifies the release.
+    if (input.signingClosureSha256 !== undefined) {
+      insist(
+        manifest.closureSha256.toLowerCase() === input.signingClosureSha256.toLowerCase(),
+        "web2_signing_unavailable",
+        503,
+      );
+    }
+    const htmlRes = await sendProbe(
+      `${origin}/operator-signing?openerOrigin=${encodeURIComponent(opener)}`,
+      {
+        method: "GET",
+        redirect: "error",
+        headers: { accept: "text/html" },
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    try {
+      const contentType = (htmlRes.headers.get("content-type") ?? "").toLowerCase();
+      insist(htmlRes.status === 200 && contentType.includes("text/html"), "web2_signing_unavailable", 503);
+    } finally {
+      await htmlRes.body?.cancel().catch(() => {});
+    }
+  }
+  async function runSigningPreflight(value: unknown) {
+    const body = object(structuredClone(value));
+    delete body.revision;
+    exact(body, ["openerOrigin"]);
+    insist(signingOrigin !== null, "web2_signing_unavailable", 503);
+    let openerOrigin: string;
+    try {
+      openerOrigin = loopbackSigningOpener(String(body.openerOrigin));
+    } catch {
+      throw new CommunityError("web2_signing_unavailable", 503);
+    }
+    try {
+      await (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
+        signingOrigin,
+        openerOrigin,
+      });
+    } catch {
+      throw new CommunityError("web2_signing_unavailable", 503);
+    }
+    return snapshot();
+  }
   const sendAction = (action: string, value: unknown) => {
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
+    if (action === "signing-preflight") return runSigningPreflight(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
     const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")

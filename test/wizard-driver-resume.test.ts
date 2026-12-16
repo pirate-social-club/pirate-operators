@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { hashJson, hashText } from "../packages/community/common.ts";
 import { runWizardDriverFlow, type DriverBrowserSession } from "../harness/wizard-driver-flow.ts";
 import { parseDriverInput, type DriverEvent } from "../harness/wizard-driver-protocol.ts";
-import { createDriverPostGate } from "../harness/wizard-driver-post.ts";
+import { createDriverPostGate, driverViewAllowsAction } from "../harness/wizard-driver-post.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
 const origin = "http://127.0.0.1:8000";
@@ -96,6 +96,47 @@ test("the page cannot auto-install, redeem, reselect or activate across a hold",
   assert(await gate.permit("activation-prepare", verified));
   assert(await gate.permit("activation-confirm", verified));
   assert.equal(await gate.permit("publishing-attach"), false);
+});
+
+test("signing-preflight is admitted only as a pre-Connect setup observation under paired and retry controls", async () => {
+  const gate = createDriverPostGate();
+  const verified = async () => true;
+  const denied = async () => false;
+  assert.equal(gate.preflightHeld(), false);
+  assert.equal(await gate.permit("storage-check", verified), false);
+  assert.equal(gate.preflightHeld(), false);
+  for (const scope of [false, "dns", "install", "publish", "activate"] as const) {
+    gate.set(scope);
+    assert.equal(await gate.permit("signing-preflight", verified), false, String(scope));
+  }
+  assert.equal(gate.preflightHeld(), true);
+  gate.set("setup");
+  assert.equal(gate.preflightHeld(), false);
+  assert.equal(await gate.permit("signing-preflight", denied), false);
+  assert.equal(await gate.permit("signing-preflight", verified), true);
+  assert.equal(await gate.permit("signing-preflight", verified), true);
+
+  const preConnect = {
+    busy: false,
+    registrationRetryRequired: false,
+    installationUnconfirmed: false,
+    selection: null,
+    controllerAuthorized: false,
+    installationApproved: false,
+    enrollment: null,
+  };
+  assert.equal(driverViewAllowsAction("signing-preflight", preConnect), true);
+  for (const blocked of [
+    { selection: { name: "after-connect" } },
+    { controllerAuthorized: true },
+    { installationApproved: true },
+    { enrollment: { enrollmentId: "0x1" } },
+    { busy: true },
+    { registrationRetryRequired: true },
+    { installationUnconfirmed: true },
+  ]) {
+    assert.equal(driverViewAllowsAction("signing-preflight", { ...preConnect, ...blocked }), false, JSON.stringify(blocked));
+  }
 });
 
 test("resume requires a pinned checkpoint and cannot be mixed with observation or setup", () => {
