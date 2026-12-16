@@ -32,6 +32,37 @@ export async function originProviderCustodyAndToken(
   return { custody, access };
 }
 
+// WorkerProvider appends these fields at upload. They are absent from
+// Alchemy's stored application bindings, which checkStoredService checks.
+export function enrollmentBindingState(value: unknown, scope: {
+  accountId: string; databaseId: string; prefix: string; configuration: unknown;
+}) {
+  const { accountId, databaseId, prefix, configuration } = scope;
+  insist(Array.isArray(value), "worker_bindings_missing");
+  const map = new Map(value.map(item => [text(object(item).name), object(item)]));
+  const armed = map.has(registrarBinding);
+  const db = map.get("DB"), raw = canonical(configuration);
+  insist(map.size === value.length && map.size === (armed ? 10 : 9) && db?.type === "d1" &&
+    (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
+    (!armed || map.get(registrarBinding)?.type === "secret_text"), "worker_authority_changed");
+  for (const [name, expected] of Object.entries({
+    ALCHEMY_CLOUDFLARE_ACCOUNT_ID: accountId,
+    ALCHEMY_PHASE: "runtime",
+    ALCHEMY_STACK_NAME: prefix,
+    ALCHEMY_STAGE: "managed",
+    ALCHEMY_WORKER_NAME: prefix,
+  })) {
+    const row = map.get(name);
+    insist(row?.type === "plain_text" && row.text === expected, "worker_authority_changed");
+  }
+  for (const [name, expected] of Object.entries({ HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+    HOSTED_COMMUNITY_CONFIGURATION_JSON: raw, HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(raw) })) {
+    const row = map.get(name);
+    insist(row?.type === "plain_text" && row.text === expected, "worker_configuration_changed");
+  }
+  return armed;
+}
+
 export async function originProvider(directory: string, input: unknown, rebuild: boolean): Promise<OriginPorts> {
   const source = object(input);
   exact(source, ["accountId", "workerId", "databaseId", "projectId", "registrarReference", "packageDigest"]);
@@ -73,21 +104,6 @@ export async function originProvider(directory: string, input: unknown, rebuild:
       active.versions.length === 1 && object(active.versions[0]).percentage === 100, "split_service_deployment");
     return { versionId: identifier(object(active.versions[0]).version_id, uuid), deploymentId: identifier(active.id, uuid) };
   }
-  function bindings(value: unknown) {
-    insist(Array.isArray(value), "worker_bindings_missing");
-    const map = new Map(value.map(item => [text(object(item).name), object(item)]));
-    const armed = map.has(registrarBinding);
-    const db = map.get("DB"), raw = canonical(configuration);
-    insist(map.size === value.length && map.size === (armed ? 5 : 4) && db?.type === "d1" &&
-      (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
-      (!armed || map.get(registrarBinding)?.type === "secret_text"), "worker_authority_changed");
-    for (const [name, expected] of Object.entries({ HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
-      HOSTED_COMMUNITY_CONFIGURATION_JSON: raw, HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(raw) })) {
-      const row = map.get(name);
-      insist(row?.type === "plain_text" && row.text === expected, "worker_configuration_changed");
-    }
-    return armed;
-  }
   async function inspect() {
     const start = await head();
     const [service, db, settings, version, route] = await Promise.all([
@@ -101,8 +117,10 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     const module = object(version.modules[0]);
     insist(module.name === version.main_module && module.content_type === "application/javascript+module" &&
       sha256(Buffer.from(text(module.content_base64, 8388608), "base64")) === pkg.bundleSha256, "worker_bytes_changed");
-    const armed = bindings(version.bindings);
-    insist(bindings(settings.bindings) === armed && canonical(start) === canonical(await head()), "worker_transition_pending");
+    const scope = { accountId, databaseId, prefix, configuration };
+    const armed = enrollmentBindingState(version.bindings, scope);
+    insist(enrollmentBindingState(settings.bindings, scope) === armed &&
+      canonical(start) === canonical(await head()), "worker_transition_pending");
     const observed = { versionId: start.versionId, armed };
     await checkStoredService(directory, target, pkg, custody.state, observed);
     return observed;
