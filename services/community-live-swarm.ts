@@ -12,6 +12,7 @@ export interface SwarmLiveConfig {
   readonly gatewayUrl: string;
   readonly postageBatchId: string;
   readonly feedPrivateKey: string;
+  readonly nodeAuthToken?: string;
 }
 interface PublicationRow {
   communityId: string;
@@ -184,6 +185,7 @@ export interface SwarmConfigEnvironment {
   LIVE_SWARM_GATEWAY_URL?: string;
   LIVE_SWARM_POSTAGE_BATCH_ID?: string;
   LIVE_SWARM_FEED_PRIVATE_KEY?: string;
+  LIVE_SWARM_NODE_AUTH_TOKEN?: string;
 }
 export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
   LIVE_HOST_WALLET?: string;
@@ -193,7 +195,8 @@ export type LiveConfigKey =
   | "LIVE_SWARM_NODE_URL"
   | "LIVE_SWARM_GATEWAY_URL"
   | "LIVE_SWARM_POSTAGE_BATCH_ID"
-  | "LIVE_SWARM_FEED_PRIVATE_KEY";
+  | "LIVE_SWARM_FEED_PRIVATE_KEY"
+  | "LIVE_SWARM_NODE_AUTH_TOKEN";
 export type LiveConfigurationState =
   | { readonly status: "off" }
   | {
@@ -242,6 +245,15 @@ function parseFeedPrivateKey(value: string): PrivateKey | null {
     return null;
   }
 }
+const MAX_NODE_AUTH_TOKEN_BYTES = 1024;
+
+function isValidNodeAuthToken(value: string): boolean {
+  return (
+    value.length >= 1 &&
+    value.length <= MAX_NODE_AUTH_TOKEN_BYTES &&
+    /^[\x21-\x7e]+$/.test(value)
+  );
+}
 export function isValidLiveFeedPrivateKey(value: string): boolean {
   return parseFeedPrivateKey(value) !== null;
 }
@@ -263,7 +275,10 @@ export function inspectLiveConfiguration(
   const gatewayUrl = env.LIVE_SWARM_GATEWAY_URL?.trim() ?? "";
   const postageBatchId = env.LIVE_SWARM_POSTAGE_BATCH_ID?.trim() ?? "";
   const feedPrivateKey = env.LIVE_SWARM_FEED_PRIVATE_KEY?.trim() ?? "";
-  if (!hostWallet && !nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey) {
+  const rawNodeAuthToken = env.LIVE_SWARM_NODE_AUTH_TOKEN;
+  const hasNodeAuthToken = rawNodeAuthToken !== undefined && rawNodeAuthToken !== "";
+  const nodeAuthToken = typeof rawNodeAuthToken === "string" ? rawNodeAuthToken.trim() : "";
+  if (!hostWallet && !nodeUrl && !gatewayUrl && !postageBatchId && !feedPrivateKey && !hasNodeAuthToken) {
     return { status: "off" };
   }
   const missing: LiveConfigKey[] = [];
@@ -278,6 +293,9 @@ export function inspectLiveConfiguration(
   else if (!isNonZeroHex(postageBatchId, 64)) invalid.push("LIVE_SWARM_POSTAGE_BATCH_ID");
   if (!feedPrivateKey) missing.push("LIVE_SWARM_FEED_PRIVATE_KEY");
   else if (!parseFeedPrivateKey(feedPrivateKey)) invalid.push("LIVE_SWARM_FEED_PRIVATE_KEY");
+  if (hasNodeAuthToken && !isValidNodeAuthToken(nodeAuthToken)) {
+    invalid.push("LIVE_SWARM_NODE_AUTH_TOKEN");
+  }
   if (missing.length > 0 || invalid.length > 0) {
     return {
       status: "incomplete",
@@ -289,7 +307,13 @@ export function inspectLiveConfiguration(
   return {
     status: "configured",
     hostWallet: hostWallet.toLowerCase(),
-    swarm: { nodeUrl, gatewayUrl, postageBatchId, feedPrivateKey },
+    swarm: {
+      nodeUrl,
+      gatewayUrl,
+      postageBatchId,
+      feedPrivateKey,
+      ...(hasNodeAuthToken ? { nodeAuthToken } : {}),
+    },
   };
 }
 const reportedLiveConfigErrors = new WeakMap<object, Set<string>>();
@@ -341,8 +365,19 @@ export function createSwarmLiveTransport(
 ): LiveMediaTransport {
   const parsedKey = parseFeedPrivateKey(config.feedPrivateKey);
   if (!parsedKey) throw new Error("invalid_swarm_feed_key");
+  const nodeAuthToken =
+    config.nodeAuthToken === undefined ? undefined : config.nodeAuthToken.trim();
+  if (nodeAuthToken !== undefined && !isValidNodeAuthToken(nodeAuthToken)) {
+    throw new Error("invalid_swarm_node_auth_token");
+  }
+  const nodeAuthHeaders = nodeAuthToken
+    ? { Authorization: `Bearer ${nodeAuthToken}` }
+    : undefined;
   const key: PrivateKey = parsedKey;
-  const bee = new Bee(config.nodeUrl, { timeout: 20_000 });
+  const bee = new Bee(config.nodeUrl, {
+    timeout: 20_000,
+    ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
+  });
   const owner = key.publicKey().address().toHex();
   const runtimes = new Map<string, Runtime>();
   let closed = false;
@@ -812,7 +847,9 @@ export function createSwarmLiveTransport(
       if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
       const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
       const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
+        redirect: "error",
         signal,
+        ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
       });
       if (!response.ok) return null;
       const playlist = new Uint8Array(await response.arrayBuffer());
@@ -1407,7 +1444,9 @@ export function createSwarmLiveTransport(
       if (!row?.reference) return null;
       try {
         const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`, {
+          redirect: "error",
           signal: AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS),
+          ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
         });
         if (response.ok) return new Uint8Array(await response.arrayBuffer());
       } catch {

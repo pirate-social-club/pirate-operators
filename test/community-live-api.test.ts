@@ -326,6 +326,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
   });
   await new Promise<void>((resolve) => bee.listen(0, "127.0.0.1", resolve));
   const community = await communityRuntime();
+  let liveTransport: ReturnType<typeof createSwarmLiveTransport> | undefined;
   try {
     const configuration = validateConfig({
       ...baselineConfiguration,
@@ -366,7 +367,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       LIVE_SWARM_FEED_PRIVATE_KEY: "11".repeat(32),
     };
     const swarm = swarmConfiguration(swarmEnv)!;
-    const liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
+    liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
     const authority = async () => ({ config: configuration, ports: { ownerAuthorization, liveTransport } });
     const call = async (path: string, method = "GET", body?: BodyInit, headers: Record<string, string> = {}) => {
       try {
@@ -443,6 +444,7 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
     await mkdir(directory, { recursive: true });
     await writeFile(`${directory}/swarm-transport-integration.json`, JSON.stringify(artifact, null, 2));
   } finally {
+    liveTransport?.close();
     await community.dispose();
     bee.closeAllConnections();
     await new Promise<void>((resolve) => bee.close(() => resolve()));
@@ -805,6 +807,7 @@ test("legacy public live posts remain visible with and without the admission mig
       JSON.stringify({ schema: "pirate.live-legacy-admission-compatibility/1", postId: `0x${postId}`, slug, withMigration: withMigration.length, withoutMigration: withoutMigration.length }, null, 2),
     );
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -837,6 +840,7 @@ test("Swarm playlist confirmation admits the post without another owner request"
       JSON.stringify({ schema: "pirate.live-admission-durable-confirmation/1", postId: broadcast.postId, admissionObservedMs: admittedAtMs - startedAtMs, feedCount: feed.length }, null, 2),
     );
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -872,6 +876,7 @@ test("one active broadcast is enforced and an empty unpublished start releases t
       JSON.stringify({ schema: "pirate.live-one-active-release/1", secondStartStatus: secondStart!.status, emptyEndStatus: emptyEnd!.status, concurrentStatuses: concurrent.map((response) => response!.status).sort(), activeCount: Number(activeRows?.count) }, null, 2),
     );
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -912,6 +917,7 @@ test("a never-playable partial start can end and immediately releases the commun
       nextStartStatus: nextStart!.status,
     }, null, 2));
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -977,6 +983,7 @@ test("a confirmed playlist survives an admission authority failure and admission
     }, null, 2));
   } finally {
     fixture.holdBzz(false);
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1043,6 +1050,7 @@ test("new starts require the admission migration while an upgraded legacy active
       authority,
     }, null, 2));
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1131,6 +1139,7 @@ test("the Linux scheduler restarts unfinished uploads when the saved publisher l
     }, null, 2));
   } finally {
     fixture.holdBzz(false);
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1165,6 +1174,7 @@ test("a failed final Swarm playlist write does not mark the post ended, and a la
     assert.equal(playlist!.status, 200);
     assert.match(await playlist!.text(), /#EXT-X-ENDLIST/);
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1203,6 +1213,8 @@ test("a cold publisher restart recovers the journaled final playlist through the
     assert.equal(playlist!.status, 200);
     assert.match(await playlist!.text(), /#EXT-X-ENDLIST/);
   } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1231,6 +1243,7 @@ test("enabling Swarm later preserves playback for a broadcast created in local s
     assert.equal(endedBody.broadcast.publication?.mode, "local-service");
     assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 0);
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1271,6 +1284,7 @@ test("later media arrivals fill the available upload slots while the first ackno
     }, null, 2));
   } finally {
     fixture.holdBzz(false);
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1402,6 +1416,8 @@ test("a media backlog still publishes the newest contiguous playable playlist be
       fixtureRequestEvents: fixture.requestEvents,
     }, null, 2));
   } finally {
+    fixture.holdBzz(false);
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1499,6 +1515,7 @@ test("a long Swarm replay playlist is carried by reference while the feed payloa
     assert.equal(await (await read())!.text(), text);
     assert.equal(writes(), before, "viewer reads must not republish");
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -1526,6 +1543,8 @@ test("a recovered feed write first accepts an already-written matching payload w
     const body = await recoveredEnd!.json() as { broadcast: { state: string } };
     assert.equal(body.broadcast.state, "ended");
   } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -2040,6 +2059,7 @@ test("a slow feed write publishes the newest queued playlist and skips the versi
     const finalStatuses = (await rows()).filter((row) => row.path === "live.m3u8").map((row) => row.status);
     assert.equal(finalStatuses.at(-1), "confirmed", "the closing playlist is never skipped");
   } finally {
+    fixture.releaseHeldSoc();
     harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
@@ -2047,9 +2067,21 @@ test("a slow feed write publishes the newest queued playlist and skips the versi
 });
 
 for (const failure of ["stall", "gateway"] as const) {
-  test(`Swarm segment remains retryable after a ${failure} failure`, { timeout: 15_000 }, async () => {
+  test(`Swarm segment remains retryable after a ${failure} failure`, { timeout: 15_000 }, async (t) => {
     const fixture = await startSwarmFixture();
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const h = await swarmServiceHarness(fixture);
+    harnessRef = h;
     try {
       const b = await h.startBroadcast("fixture-media-deadline");
       const viewer = "/api/public/live/" + b.postId;
@@ -2069,9 +2101,7 @@ for (const failure of ["stall", "gateway"] as const) {
       assert.doesNotMatch(unavailable!.headers.get("cache-control") ?? "", /immutable/);
       assert.equal(await (await h.call(viewer + "/segment-1.m4s"))!.text(), "first");
     } finally {
-      h.closeTransport();
-      await h.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
@@ -2096,6 +2126,7 @@ test("a live-only playlist cannot finalize as replay until the closing playlist 
     const retryEnd = await harness.end(broadcast);
     assert.equal(retryEnd!.status, 200);
   } finally {
+    harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
   }
@@ -2608,16 +2639,31 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
 });
 
 for (const admitted of [true, false]) {
-  test(`End fences an in-flight segment on a ${admitted ? "live" : "preparing"} broadcast`, { timeout: 35_000 }, async () => {
+  test(`End fences an in-flight segment on a ${admitted ? "live" : "preparing"} broadcast`, { timeout: 35_000 }, async (t) => {
     const fixture = await startSwarmFixture();
+    let pending: Promise<Response | null> | undefined;
     let held = false, release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      release();
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await pending?.catch(() => undefined);
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const harness = await swarmServiceHarness(fixture, async (operation, key) => {
       if (operation === "put" && key.includes("/swarm-version/") && key.endsWith("/segment-2.m4s")) {
         held = true;
         await gate;
       }
     });
+    harnessRef = harness;
     try {
       const b = await harness.startBroadcast("fixture-live-upload-at-end");
       const base = Date.now();
@@ -2632,7 +2678,7 @@ for (const admitted of [true, false]) {
       const put = () => harness.call(`/api/live/broadcast/${b.id}/file/segment-2.m4s`, "PUT", bytes, {
         ...harness.ownerHeaders, "content-type": "application/octet-stream", "content-length": String(bytes.length),
       });
-      const pending = put();
+      pending = put();
       await waitFor(async () => held, "media write never reached storage");
       if (admitted) await harness.upload(b, "live.m3u8", playlist + "#EXT-X-ENDLIST\n", base + 3);
       assert.equal((await harness.end(b))!.status, 200);
@@ -2648,17 +2694,26 @@ for (const admitted of [true, false]) {
       assert.deepEqual(await response.json(), { error: "live_broadcast_ended" });
       assert.equal((await harness.call("/api/public/live/" + b.postId))!.status, admitted ? 200 : 404);
     } finally {
-      release();
-      harness.closeTransport();
-      await harness.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
 
-test("a sealed replay rejects uploads while End awaits an authority write retry", { timeout: 35_000 }, async () => {
+test("a sealed replay rejects uploads while End awaits an authority write retry", { timeout: 35_000 }, async (t) => {
   const fixture = await startSwarmFixture();
+  let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = () => (cleanupPromise ??= (async () => {
+    harnessRef?.closeTransport();
+    try {
+      await fixture.close();
+    } finally {
+      await harnessRef?.community.dispose();
+    }
+  })());
+  t.after(cleanup);
   const harness = await swarmServiceHarness(fixture);
+  harnessRef = harness;
   try {
     const b = await harness.startBroadcast("fixture-live-sealed-retry");
     await harness.upload(b, "init.m4s", "fixture-init");
@@ -2691,16 +2746,29 @@ test("a sealed replay rejects uploads while End awaits an authority write retry"
     assert.deepEqual(await seal(), before);
     assert.equal(writes(), published);
   } finally {
-    harness.closeTransport();
-    await harness.community.dispose();
-    await fixture.close();
+    await cleanup();
   }
 });
 
-test("End cannot seal a playlist superseded during verification", { timeout: 35_000 }, async () => {
+test("End cannot seal a playlist superseded during verification", { timeout: 35_000 }, async (t) => {
   const fixture = await startSwarmFixture();
+  let pending: Promise<Response | null> | undefined;
   let arm = false, held = false, release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
+  let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = () => (cleanupPromise ??= (async () => {
+    arm = false;
+    release();
+    harnessRef?.closeTransport();
+    try {
+      await fixture.close();
+    } finally {
+      await pending?.catch(() => undefined);
+      await harnessRef?.community.dispose();
+    }
+  })());
+  t.after(cleanup);
   const harness = await swarmServiceHarness(fixture, async (operation, key) => {
     if (arm && operation === "get" && key.endsWith("/00000003/live.m3u8")) {
       arm = false;
@@ -2708,6 +2776,7 @@ test("End cannot seal a playlist superseded during verification", { timeout: 35_
       await gate;
     }
   });
+  harnessRef = harness;
   try {
     const b = await harness.startBroadcast("fixture-live-superseded-end");
     const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n';
@@ -2716,7 +2785,7 @@ test("End cannot seal a playlist superseded during verification", { timeout: 35_
     await harness.upload(b, "live.m3u8", playlist + "#EXT-X-ENDLIST\n");
     await waitFor(async () => (await harness.call("/api/public/live/" + b.postId))?.status === 200, "never admitted");
     arm = true;
-    const pending = harness.end(b);
+    pending = harness.end(b);
     await waitFor(async () => held, "closing playlist never read");
     await harness.upload(b, "segment-2.m4s", "fixture-second");
     await harness.upload(b, "live.m3u8", playlist + "#EXTINF:2.0,\nsegment-2.m4s\n#EXT-X-ENDLIST\n");
@@ -2731,10 +2800,7 @@ test("End cannot seal a playlist superseded during verification", { timeout: 35_
     assert.equal(text.match(/#EXTINF:/g)?.length, 2);
     assert.match(text, /#EXT-X-ENDLIST/);
   } finally {
-    release();
-    harness.closeTransport();
-    await harness.community.dispose();
-    await fixture.close();
+    await cleanup();
   }
 });
 
@@ -2889,7 +2955,20 @@ for (const race of ["duplicate", "competitor", "grace recovery", "database expir
   test(`Live Resume race with ${race} preserves the winning authority`, { timeout: 35_000 }, async (t) => {
     const fixture = await startSwarmFixture();
     const pause = pauseLivePlaylist();
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      pause.next = undefined;
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const h = await swarmServiceHarness(fixture, pause.afterStorage);
+    harnessRef = h;
     try {
       const { host, old, fresh, headers, db, b, revision, expire, recover } = await interruptedLive(h);
       const resume = (id: string) => h.call(host + "/resume", "POST", JSON.stringify({ revision }), headers(id));
@@ -2929,18 +3008,29 @@ for (const race of ["duplicate", "competitor", "grace recovery", "database expir
         assert.equal(row!.admission_state, race === "grace recovery" ? "ended" : "live");
       }
     } finally {
-      h.closeTransport();
-      await h.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
 
 for (const winner of ["Resume", "grace expiry", "replacement failure"] as const) {
-  test(`End racing ${winner} respects the winning capture`, { timeout: 25_000 }, async () => {
+  test(`End racing ${winner} respects the winning capture`, { timeout: 25_000 }, async (t) => {
     const fixture = await startSwarmFixture();
     const pause = pauseLivePlaylist();
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      pause.next = undefined;
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const h = await swarmServiceHarness(fixture, pause.afterStorage);
+    harnessRef = h;
     try {
       const { host, old, fresh, headers, publish, db, b, revision, recover } = await interruptedLive(h);
       const resume = async () => {
@@ -2989,9 +3079,7 @@ for (const winner of ["Resume", "grace expiry", "replacement failure"] as const)
         assert.equal((await h.call(host + "/heartbeat", "POST", '{"failed":false}', headers(fresh)))?.status, 200);
       }
     } finally {
-      h.closeTransport();
-      await h.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
@@ -3083,16 +3171,32 @@ test("a reported Live capture failure interrupts immediately and a stale heartbe
 });
 
 for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short", "tail", "gap", "long"] as const) {
-  test(`host grace expiry preserves the recording boundary for ${shape}`, { timeout: 35_000 }, async () => {
+  test(`host grace expiry preserves the recording boundary for ${shape}`, { timeout: 35_000 }, async (t) => {
     const fixture = await startSwarmFixture();
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let activeRecovery: ReturnType<typeof createSwarmLiveTransport> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      activeRecovery?.close();
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const h = await swarmServiceHarness(fixture);
+    harnessRef = h;
     const { db, media } = h.community;
     const recover = async () => {
       const transport = createSwarmLiveTransport(db, media, h.swarm, { recoverOnStart: false });
+      activeRecovery = transport;
       try {
         await transport.recover();
       } finally {
         transport.close();
+        if (activeRecovery === transport) activeRecovery = undefined;
       }
     };
     try {
@@ -3178,25 +3282,39 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short",
       }
       await h.startBroadcast("fixture-next-after-expiry-" + shape);
     } finally {
-      h.closeTransport();
-      await h.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
 
 for (const [tail, lostInit] of [[false, false], [true, false], [false, true]] as const) {
-  test(`an interrupted host resumes the same Live post across cameras, confirmed tail=${tail}, missing init=${lostInit}`, { timeout: 45_000 }, async () => {
+  test(`an interrupted host resumes the same Live post across cameras, confirmed tail=${tail}, missing init=${lostInit}`, { timeout: 45_000 }, async (t) => {
     const fixture = await startSwarmFixture();
     let pending: Promise<Response | null> | undefined;
     let held = false, release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
+    let harnessRef: Awaited<ReturnType<typeof swarmServiceHarness>> | undefined;
+    let activeRecovery: ReturnType<typeof createSwarmLiveTransport> | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      release();
+      activeRecovery?.close();
+      harnessRef?.closeTransport();
+      try {
+        await fixture.close();
+      } finally {
+        await pending?.catch(() => undefined);
+        await harnessRef?.community.dispose();
+      }
+    })());
+    t.after(cleanup);
     const h = await swarmServiceHarness(fixture, async (operation, key) => {
       if (operation === "put" && key.includes("/swarm-version/") && key.endsWith("/segment-9.m4s")) {
         held = true;
         await gate;
       }
     });
+    harnessRef = h;
     try {
       const setup = await h.createSetup("fixture-return-live-" + tail);
       const old = crypto.randomUUID(), fresh = crypto.randomUUID();
@@ -3262,12 +3380,16 @@ for (const [tail, lostInit] of [[false, false], [true, false], [false, true]] as
           "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
         ).bind(Date.now()-45_000, b.id).run();
         const recovery = createSwarmLiveTransport(db, h.community.media, h.swarm, { recoverOnStart: false });
+        activeRecovery = recovery;
         try {
           await waitFor(async () => {
             await recovery.recover();
             return (await (await h.call(viewer))!.json() as { broadcast: { state: string } }).broadcast.state === "ended";
           }, "not ended");
-        } finally { recovery.close(); }
+        } finally {
+          recovery.close();
+          if (activeRecovery === recovery) activeRecovery = undefined;
+        }
         assert.equal((await h.call(viewer + "/live.m3u8"))?.status, 503);
         return;
       }
@@ -3285,11 +3407,7 @@ for (const [tail, lostInit] of [[false, false], [true, false], [false, true]] as
       assert.equal(await active(), null);
       assert.equal(await visible(), continued + "#EXT-X-ENDLIST\n");
     } finally {
-      release();
-      await pending;
-      h.closeTransport();
-      await h.community.dispose();
-      await fixture.close();
+      await cleanup();
     }
   });
 }
