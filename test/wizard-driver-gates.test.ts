@@ -5,7 +5,7 @@ import { launchManagedMachine } from "../harness/managed-machine.ts";
 import { managedMachineFixture } from "./fixtures/managed-machine.ts";
 import type { DriverEvent } from "../harness/wizard-driver-protocol.ts";
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -109,7 +109,7 @@ const stages = [
 ] as const;
 
 async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
-  fault?: "lost" | "popup" | "directory" | "wallet" | "digest" | "early" | "routing" | "expired" | "activation" | "grant" | "hash" | "review" | "nonce" | "stale" | "arm" | "closed" | "unsafe" | "health" | "observe" | "selection",
+  fault?: "sessionAlert" | "ordinaryAlert" | "driver401" | "driver403" | "driverZero" | "driverDrift" | "markerRace" | "lost" | "popup" | "directory" | "wallet" | "digest" | "early" | "routing" | "expired" | "activation" | "grant" | "hash" | "review" | "nonce" | "stale" | "arm" | "closed" | "unsafe" | "health" | "observe" | "selection",
   machine?: { commitment: string; seal: unknown; attach: unknown; health: unknown }) {
   const commitment = machine?.commitment ?? h("managed-install");
   const receipts = machine ?? {
@@ -119,6 +119,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
   };
   const dir = mkdtempSync(join(tmpdir(), "driver-gates-"));
   let observed = false, reviewed = false, health = false, remounted = false, mountedRevision = 1;
+  let checkingPrompt = false, alertVisible = false;
   let revision = 1, preparations = 0, observations = 0;
   const events: DriverEvent[] = [],
     actions: string[] = [];
@@ -144,15 +145,32 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
     },
     hasPairingForm: async () => true,
     submitPairingCode: async () => true,
-    currentHeading: async () => index === 4 && !remounted ? "Setup stopped" : stages[index]![0],
-    hasStoppedAlert: async () => false,
+    currentHeading: async () => {
+      if (alertVisible && fault === "sessionAlert") return "Setup session ended";
+      return index === 4 && !remounted ? "Setup stopped" : stages[index]![0];
+    },
+    async hasStoppedAlert() {
+      // The paired page transitions after the heading was sampled. Both
+      // a session-ended page and an inline approval error expose an alert.
+      if (index === 3 && open && (fault === "sessionAlert" || fault === "ordinaryAlert")) alertVisible = true;
+      return alertVisible;
+    },
     fillField: unexpected,
     clickButton: unexpected,
     clickButtonAndWaitAction: unexpected,
     close: async () => {},
-    async clickButtonAndWaitPopup(label) {
+    async clickButtonAndWaitPopup(label, _timeout, checkpoint) {
       assert.equal(open, false);
-      if (index === 3) assert(observed && reviewed && mountedRevision === revision);
+      if (index === 3) {
+        assert(observed && reviewed && mountedRevision === revision);
+        assert(checkpoint);
+        // Even a lost commit after navigation release must spend the prompt.
+        checkingPrompt = true;
+        if (fault === "markerRace") writeFileSync(join(dir, "publishing-prompt.json"), "", { flag: "wx", mode: 0o600 });
+        try { await checkpoint(() => true); }
+        catch { return false; }
+        finally { checkingPrompt = false; }
+      } else assert.equal(checkpoint, undefined);
       if (index === 4) assert(health && remounted);
       actions.push(label);
       open = outcome !== "blocked" && !(index === 3 && fault === "popup");
@@ -176,6 +194,8 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
       if (fault === "expired" && index === 2)
         return { ok: true, snapshot: { csrf: "private-csrf", view: { ...plan,
           challenge: { domain, message: { ...message, expiresAt: "1" } } } } };
+      if (checkingPrompt && (fault === "driver401" || fault === "driver403"))
+        return { ok: false, status: fault === "driver401" ? 401 : 403 };
       if (index === 3 && observed) {
         const p = structuredClone(prepared);
         if (fault === "grant") p.selection.grant.ownerWallet = publisher;
@@ -184,7 +204,8 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
         p.requestDigest = fault === "digest" ? h("wrong digest") : hashJson(p.typedData);
         return { ok: true, snapshot: { csrf: "private-csrf", view: { ...running,
           activation: fault === "activation" ? { ...idle, pending: true } : idle,
-          publishing: reviewed ? p : null, revision } } };
+          publishing: reviewed ? p : null, revision: checkingPrompt && fault === "driverDrift" ? revision + 1 : revision },
+          sessionRemainingSeconds: checkingPrompt && fault === "driverZero" ? 0 : undefined } };
       }
       const view =
         open && outcome === "ambiguous" ? { ...fresh, installationUnconfirmed: true } : stages[index]![1];
@@ -265,7 +286,7 @@ async function drive(outcome: "confirmed" | "timeout" | "blocked" | "ambiguous",
       }
     }
     assert.doesNotMatch(JSON.stringify(events), /private-/);
-    return { result, events, actions };
+    return { result, events, actions, spent: existsSync(join(dir, "publishing-prompt.json")) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -343,6 +364,27 @@ test("a replaced native message or digest cannot open Approval 3, even with a se
     const { result, actions } = await drive("confirmed", fault);
     assert.equal(result.exitCode, 3, fault);
     assert.deepEqual(actions, ["Connect wallet", "notify", "Approve", "notify", "Approve", "notify"], fault);
+  }
+});
+
+test("an alert appearing during publishing preserves session expiry and still blocks ordinary errors", async () => {
+  for (const fault of ["sessionAlert", "ordinaryAlert"] as const) {
+    const { result, events, spent } = await drive("confirmed", fault);
+    assert.equal(result.reason, fault === "sessionAlert" ? "session_ended" : "setup_stopped");
+    assert.equal(events.at(-1)?.step, "approve_publish");
+    assert.equal(events.filter(event => event.gate === "enable_publishing").length, 1);
+    assert(spent);
+  }
+});
+
+test("the final driver read distinguishes expired pairing from changed handoff before navigation", async () => {
+  for (const fault of ["driver401", "driver403", "driverZero", "driverDrift", "markerRace"] as const) {
+    const { result, events, actions, spent } = await drive("confirmed", fault);
+    assert.equal(result.reason, fault === "driverDrift" || fault === "markerRace" ? "handoff_unverified" : "session_ended", fault);
+    assert.equal(events.at(-1)?.step, "approve_publish");
+    assert.equal(spent, fault === "markerRace");
+    assert.deepEqual(actions, ["Connect wallet", "notify", "Approve", "notify", "Approve", "notify"]);
+    assert(!events.some(event => event.gate === "enable_publishing"));
   }
 });
 

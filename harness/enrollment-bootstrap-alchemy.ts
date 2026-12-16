@@ -5,9 +5,10 @@ import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual as same } from "node:util";
 import { createPublicClient, http } from "viem";
-import { cfLoginToken, operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
+import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import { canonical, hashJson, hashText, insist, object } from "../packages/community/common.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
+import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { managedCustody } from "./enrollment-origin-alchemy.ts";
 import { originProvider } from "./enrollment-origin-provider.ts";
 import type { StockPackage } from "./enrollment-origin-package.ts";
@@ -85,14 +86,21 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
   }
 }
 
-export async function nativeTransport(scope: Scope): Promise<BootstrapTransport> {
-  const { accountId, directory, projectId, prefix } = scope;
+export async function nativeTransport(
+  scope: Scope,
+  ports?: RunnerCloudflareTokenPorts & {
+    openCustody?: typeof managedCustody;
+  },
+): Promise<BootstrapTransport> {
+  const { accountId, projectId, prefix } = scope;
   const clean = operatorEnvironment(process.env);
   insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
-  const access = await cfLoginToken({ directory, projectId, environment: "staging", secretPath: "/runner",
-    site: "https://app.infisical.com", profile: "", mode: "cf-login", cfProfile: "default", port: "8791",
-    accountId, check: false }, clean);
-  const { state } = await managedCustody(projectId, clean);
+  const custody = await (ports?.openCustody ?? managedCustody)(projectId, clean);
+  const access = await runnerCloudflareToken(
+    { projectId, accountId, env: clean, custody },
+    ports,
+  );
+  const { state } = custody;
   return {
     state, now: () => Math.floor(Date.now() / 1000),
     client: createPublicClient({ cacheTime: 0, transport: http(scope.rpcUrl, {

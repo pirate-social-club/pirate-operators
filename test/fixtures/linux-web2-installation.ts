@@ -332,7 +332,7 @@ export async function installationAuthorityFixture() {
 export async function operatorSigningFixture(
   directory: string,
   policy: import("../../packages/community/hosted-enrollment.ts").HostedPolicy,
-  options:{grantWindowSeconds?:number}={},
+  options:{grantWindowSeconds?:number; grantPostFeeWei?:string}={},
 ) {
   const { createWeb2PublisherProofSigner } = await import("../../deploy/linux/web2-publisher-proof.ts");
   const { hashJson, canonical } = await import("../../packages/community/common.ts");
@@ -370,7 +370,7 @@ export async function operatorSigningFixture(
     async prepare(scope: Scope) {
       const body = {schema:"pirate.owner-publishing-grant/1" as const,communityId:scope.communityId,communityOrigin:scope.origin,
         ownerWallet:scope.ownerWallet,policy:scope.policy,destination:{chainId:scope.chainId,postsContract:scope.postsContract,publisher:scope.publisher},
-        validFrom:from,expiresAt:until,limits:{songs:3,pinAdds:15,pinBytes:"67108864",recognitionRequests:12,postFeeWei:"90000000000000"}};
+        validFrom:from,expiresAt:until,limits:{songs:3,pinAdds:15,pinBytes:"67108864",recognitionRequests:12,postFeeWei:options.grantPostFeeWei ?? "90000000000000"}};
       const grant = validateOwnerGrant({...body,sha256:ownerGrantDigest(body as import("../../packages/release/owner-grant.ts").OwnerBudgetGrant)});
       const value = {schema:"pirate.web2-configured-owner-grant/1" as const,scope,grant,admissionReference:"explicit-local-fixture-admission"};
       const next = {...value,selectionDigest:hashJson(value)};

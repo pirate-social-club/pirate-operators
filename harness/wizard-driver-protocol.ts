@@ -124,6 +124,7 @@ export interface PairedStateSnapshot {
   csrf: string;
   view: Record<string, unknown>;
   sessionRemainingSeconds?: number;
+  serverTimeSeconds?: number;
 }
 
 export const APPROVAL_PURPOSES: Record<NativeGateKind, string> = {

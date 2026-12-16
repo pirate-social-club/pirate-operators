@@ -1240,7 +1240,7 @@ async function communityFetchBusiness(
       origin: deployment.origin,
     };
     const publicReads = ports.publicReads ?? {
-      client: megaethReadClient(),
+      client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
     };
     const checkedConfiguration = (config: CommunityConfig) => {
@@ -3068,7 +3068,7 @@ export async function communityScheduled(
         db: env.DB,
         config,
         reads: ports.publicReads ?? {
-          client: megaethReadClient(),
+          client: megaethReadClient(undefined, deployment.rpcUrl),
           profile: publicPostsProfile(deployment),
         },
         now: ports.now,
@@ -3294,7 +3294,7 @@ export class TelegramSignupFreeStateImplementation {
         enabled: true,
       },
       publicReads = ports.publicReads ?? {
-        client: megaethReadClient(),
+        client: megaethReadClient(undefined, deployment.rpcUrl),
         profile: publicPostsProfile(deployment),
       },
       selfFetch: typeof fetch = (reqInput, init) =>

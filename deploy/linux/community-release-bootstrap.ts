@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { bytesToHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { hashJson, insist } from "../../packages/community/common.ts";
+import { CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import {
@@ -146,11 +146,16 @@ export async function openInstalledCommunityStorage(
             chain,
             parseWeb2ProfileDocument(d.directoryProfile),
           );
-          insist(
-            view.eligibility.status === "available",
-            "community_authority_unavailable",
-            503,
-          );
+          if (view.eligibility.status !== "available") {
+            const error = new CommunityError(
+              view.eligibility.reason === "safe_block_stale"
+                ? "web2_safe_block_stale"
+                : "community_authority_unavailable",
+              503,
+            );
+            error.cause = view.eligibility;
+            throw error;
+          }
           return view.config;
         };
         const address = selected.draft.configuration.publisher;

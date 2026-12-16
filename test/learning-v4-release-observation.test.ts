@@ -287,6 +287,6 @@ test("the release observes V4 before it binds LEARNING_RESULTS_V4_CONTRACT, and 
   assert.ok(observed > 0);
   // After the plan-only return, before credentials, inventory and binding.
   assert.ok(observed > source.indexOf("if (!values.execute && !values.preflight)"));
-  assert.ok(observed < source.indexOf("cfLoginToken(options, safe)"));
+  assert.ok(observed < source.indexOf("communityReleaseCloudflareToken("));
   assert.ok(observed < source.indexOf("LEARNING_RESULTS_V4_CONTRACT:"));
 });

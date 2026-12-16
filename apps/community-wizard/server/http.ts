@@ -125,7 +125,13 @@ export function createWizardServer(
       if (req.method === "GET" && path === "/api/web2/state") {
         if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
         await integrations.authorizeWeb2!(req, "read");
-        json(200, { available: true, csrf, view: integrations.web2.snapshot() });
+        if (typeof integrations.web2.snapshotWithTime === "function") {
+          const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
+          res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
+          json(200, { available: true, csrf, view });
+        } else {
+          json(200, { available: true, csrf, view: integrations.web2.snapshot() });
+        }
         return;
       }
       if (req.method === "GET" && path === "/api/state") {
@@ -149,8 +155,16 @@ export function createWizardServer(
         if (path.startsWith("/api/web2/")) {
           if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
           await integrations.authorizeWeb2!(req, "write");
-          const view = await integrations.web2.send(path.slice("/api/web2/".length), await body(req, 196_608));
-          json(200, { available: true, csrf, view });
+          const action = path.slice("/api/web2/".length);
+          const payload = await body(req, 196_608);
+          if (typeof integrations.web2.sendWithTime === "function") {
+            const { view, serverTimeSeconds } = await integrations.web2.sendWithTime(action, payload);
+            res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
+            json(200, { available: true, csrf, view });
+          } else {
+            const view = await integrations.web2.send(action, payload);
+            json(200, { available: true, csrf, view });
+          }
           return;
         }
         if (path.startsWith("/api/linux/")) {
@@ -255,8 +269,31 @@ export function createWizardServer(
       else throw new SetupError("Not found.", 404);
     } catch (error) {
       const assertionCode = codedAssertionError(error);
-      if (error instanceof CommunityError)
-        json(error.status, { code: error.code, error: web2Corrections[error.code] ?? "This Web2 step did not complete. Retain the original request and reconcile before retrying." });
+      if (error instanceof CommunityError) {
+        const staleSafe =
+          error.status === 503 &&
+          (error.code === "web2_safe_block_stale" ||
+            error.code === "web2_waiting_network_confirmation" ||
+            (Boolean(error.cause) &&
+              typeof error.cause === "object" &&
+              (error.cause as { reason?: unknown }).reason === "safe_block_stale"));
+        if (staleSafe) {
+          json(503, {
+            code: error.code,
+            ...(error.code !== "web2_safe_block_stale"
+              ? { reason: "safe_block_stale" }
+              : {}),
+            error: web2Corrections.web2_safe_block_stale,
+          });
+        } else {
+          json(error.status, {
+            code: error.code,
+            error:
+              web2Corrections[error.code] ??
+              "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+          });
+        }
+      }
       else if (error instanceof LinuxInputError)
         json(error.code === "operator_pairing_required" ? 401 : 409, {
           error: error.correction,
@@ -304,6 +341,7 @@ function codedAssertionError(error: unknown): string | null {
 
 const web2Corrections: Record<string,string> = {
   web2_approval_expired:"This approval expired.",
+  owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
   web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
   web2_activation_safe_block_pending:"The activation transaction is waiting for safe block confirmation on chain. Wait and reconcile before retrying.",
   web2_activation_transaction_reverted:"The activation transaction reverted on chain. Inspect the transaction before retrying.",
@@ -362,6 +400,8 @@ const web2Corrections: Record<string,string> = {
   invalid_invite: "Use the complete 64-character invitation from the pilot service.",
   hosted_invitation_refused: "The service refused this invitation before preparation. You may correct it while keeping this community selection.",
   hosted_authorization_refused: "The service rejected the authorization before new effects. Select the named account and authorize again; the community request is retained.",
+  web2_safe_block_stale: "Waiting for network confirmation. Your progress is saved.",
+  web2_waiting_network_confirmation: "Waiting for network confirmation. Your progress is saved.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

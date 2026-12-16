@@ -24,6 +24,10 @@ import {
   syncDirectory,
   type OperationLease,
 } from "./backend-state.ts";
+import {
+  createStaleSafeWaitingError,
+  isStaleSafeError,
+} from "./web2-profile-authority.ts";
 
 type IngressTerminal = {
   code: number | null;
@@ -447,11 +451,15 @@ export interface CommunityIngressAttemptObservation {
   socketTimeoutObserved: boolean;
 }
 
+export function isTransientStaleSafeIngressError(error: unknown): boolean {
+  return isStaleSafeError(error);
+}
+
 export interface CommunityIngressWaitObservation {
   schema: "pirate.community-ingress-wait-observation/1";
   attempts: number;
   elapsedMs: number;
-  outcome: "ready" | "deadline_exceeded" | "error";
+  outcome: "ready" | "deadline_exceeded" | "waiting_network_confirmation" | "error";
   retryable: {
     connectionRefused: number;
     connectionReset: number;
@@ -460,8 +468,16 @@ export interface CommunityIngressWaitObservation {
     publicIndexCatchingUp: number;
     silentUpstream: number;
   };
+  timing: {
+    assertCurrentCalls: number;
+    assertCurrentMs: number;
+    probeMs: number;
+    sleepMs: number;
+    firstTlsMs: number | null;
+    firstHttpMs: number | null;
+  };
   last?: {
-    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "public_index_catching_up" | "silent_upstream" | "nonretryable";
+    class: "ready" | "connection_refused" | "connection_reset" | "pipe" | "application_boot_pending" | "public_index_catching_up" | "silent_upstream" | "safe_block_stale" | "nonretryable";
     errorName?: string;
     errorCode?: string;
     tlsEstablished: boolean;
@@ -564,26 +580,106 @@ export async function waitForCommunityIngress(
       publicIndexCatchingUp: 0,
       silentUpstream: 0,
     },
+    timing: {
+      assertCurrentCalls: 0,
+      assertCurrentMs: 0,
+      probeMs: 0,
+      sleepMs: 0,
+      firstTlsMs: null,
+      firstHttpMs: null,
+    },
   };
   let finished = false;
   const finish = (outcome: CommunityIngressWaitObservation["outcome"]) => {
     if (finished) return;
     finished = true;
     observation.outcome = outcome;
-    observation.elapsedMs = Date.now() - started;
+    observation.elapsedMs = Math.max(0, Date.now() - started);
     diagnostic.observe?.(structuredClone(observation));
   };
-  const remainingMs = () => effectiveDeadline() - Date.now();
-  for (;;) {
-    if (remainingMs() <= 0) {
-      finish("deadline_exceeded");
-      throw timeoutError();
-    }
+  const checkCurrent = async () => {
+    const checkStarted = Date.now();
+    observation.timing.assertCurrentCalls++;
     try {
       await assertCurrent();
+    } finally {
+      observation.timing.assertCurrentMs += Math.max(0, Date.now() - checkStarted);
+    }
+  };
+  const recordProbeTiming = (
+    probeStarted: number,
+    attempt: CommunityIngressAttemptObservation,
+  ) => {
+    const probeEnded = Date.now();
+    observation.timing.probeMs += Math.max(0, probeEnded - probeStarted);
+    if (observation.timing.firstTlsMs === null && attempt.tlsEstablished) {
+      observation.timing.firstTlsMs = Math.max(0, probeEnded - started);
+    }
+    if (observation.timing.firstHttpMs === null && attempt.httpStatus !== null) {
+      observation.timing.firstHttpMs = Math.max(0, probeEnded - started);
+    }
+  };
+  const remainingMs = () => effectiveDeadline() - Date.now();
+  const failExpired = (): never => {
+    if (observation.last?.class === "safe_block_stale") {
+      finish("waiting_network_confirmation");
+      throw createStaleSafeWaitingError({
+        waitedMs: Math.max(0, Date.now() - started),
+        budgetMs: Math.max(0, effectiveDeadline() - started),
+        ...(observation.last.errorCode
+          ? { lastCode: observation.last.errorCode }
+          : {}),
+      });
+    }
+    finish("deadline_exceeded");
+    throw timeoutError();
+  };
+  const sleepBounded = async (maxDelayMs: number) => {
+    const delayRemaining = remainingMs();
+    if (delayRemaining <= 0) {
+      failExpired();
+    }
+    const sleepStarted = Date.now();
+    const timeoutSignal = AbortSignal.timeout(delayRemaining);
+    try {
+      await delay(Math.min(maxDelayMs, delayRemaining), undefined, {
+        signal: timeoutSignal,
+      });
+    } catch (delayError) {
+      observation.timing.sleepMs += Math.max(0, Date.now() - sleepStarted);
+      if (timeoutSignal.aborted) {
+        failExpired();
+      }
+      finish("deadline_exceeded");
+      throw delayError;
+    }
+    observation.timing.sleepMs += Math.max(0, Date.now() - sleepStarted);
+  };
+  const staleSafeErrorCode = (error: unknown) =>
+    error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  for (;;) {
+    if (remainingMs() <= 0) {
+      failExpired();
+    }
+    try {
+      await checkCurrent();
     } catch (error) {
-      finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
-      throw error;
+      if (!isTransientStaleSafeIngressError(error)) {
+        finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+        throw error;
+      }
+      observation.last = {
+        class: "safe_block_stale",
+        errorName: error instanceof Error ? error.name : undefined,
+        errorCode: staleSafeErrorCode(error),
+        tlsEstablished: false,
+        httpStatus: null,
+        socketTimeoutObserved: false,
+      };
+      await sleepBounded(250);
+      continue;
     }
     const attemptRemaining = remainingMs();
     if (attemptRemaining <= 0) {
@@ -593,6 +689,7 @@ export async function waitForCommunityIngress(
     const attemptSignal = AbortSignal.timeout(attemptRemaining);
     const attempt: CommunityIngressAttemptObservation = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false };
     observation.attempts++;
+    const probeStarted = Date.now();
     try {
       await inspectCommunityIngress(
         ingress,
@@ -604,6 +701,7 @@ export async function waitForCommunityIngress(
         !installation && seenIndexCatchUp ? catchUpProbeTimeoutMs : probeTimeoutMs,
       );
     } catch (error) {
+      recordProbeTiming(probeStarted, attempt);
       const cls = ingressAttemptClass(error, attempt);
       if (cls === "connection_refused") observation.retryable.connectionRefused++;
       else if (cls === "connection_reset") observation.retryable.connectionReset++;
@@ -631,27 +729,28 @@ export async function waitForCommunityIngress(
         finish(attemptSignal.aborted || remainingMs() <= 0 ? "deadline_exceeded" : "error");
         throw error;
       }
-      const delayRemaining = remainingMs();
-      if (delayRemaining <= 0) {
-        finish("deadline_exceeded");
-        throw timeoutError();
-      }
-      try {
-        await delay(Math.min(250, delayRemaining), undefined, {
-          signal: AbortSignal.timeout(delayRemaining),
-        });
-      } catch (delayError) {
-        finish("deadline_exceeded");
-        throw delayError;
-      }
+      await sleepBounded(250);
       continue;
     }
+    recordProbeTiming(probeStarted, attempt);
     observation.last = { class: "ready", tlsEstablished: attempt.tlsEstablished, httpStatus: attempt.httpStatus, socketTimeoutObserved: attempt.socketTimeoutObserved };
     try {
-      await assertCurrent();
+      await checkCurrent();
     } catch (error) {
-      finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
-      throw error;
+      if (!isTransientStaleSafeIngressError(error)) {
+        finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+        throw error;
+      }
+      observation.last = {
+        class: "safe_block_stale",
+        errorName: error instanceof Error ? error.name : undefined,
+        errorCode: staleSafeErrorCode(error),
+        tlsEstablished: attempt.tlsEstablished,
+        httpStatus: attempt.httpStatus,
+        socketTimeoutObserved: attempt.socketTimeoutObserved,
+      };
+      await sleepBounded(250);
+      continue;
     }
     if (remainingMs() <= 0) {
       finish("deadline_exceeded");

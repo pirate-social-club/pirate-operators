@@ -1,4 +1,5 @@
 import { createPublicClient, http, type Hex } from "viem";
+import { readRetryingFetch } from "../packages/community/chain.ts";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
 import { canonical, exact, hashText, insist, object } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
@@ -65,7 +66,7 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
     },
   });
   return { db: env.DB, policy, schemaContext: config.schemaContext,
-    client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" } }) }),
+    client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" }, fetchFn: readRetryingFetch() }) }),
     now: () => Math.floor(Date.now() / 1000), registrar: signer("registrar"), funder: signer("funder"),
     readConfiguration: async uri => {
       insist(/^ipfs:\/\/[a-zA-Z0-9]+(?![\s\S])/.test(uri) && uri.length <= 256, "configuration_pin_unavailable", 503);

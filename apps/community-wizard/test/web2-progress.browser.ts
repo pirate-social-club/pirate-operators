@@ -88,7 +88,21 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     });
     type Entry = { tab: string; action: string; status: number; code?: string };
     const trace: Entry[] = [];
-    const watch = (p: Page, tab: string) =>
+    const inFlightByTab: Record<string, Set<object>> = {};
+    const watch = (p: Page, tab: string) => {
+      const inFlight = (inFlightByTab[tab] = new Set<object>());
+      p.on("framenavigated", (frame) => {
+        if (frame === p.mainFrame()) inFlight.clear();
+      });
+      p.on("request", (req) => {
+        if (new URL(req.url()).pathname.startsWith("/api/web2/")) inFlight.add(req);
+      });
+      p.on("requestfinished", (req) => {
+        inFlight.delete(req);
+      });
+      p.on("requestfailed", (req) => {
+        inFlight.delete(req);
+      });
       p.on("response", async (r) => {
         const url = new URL(r.url());
         if (!url.pathname.startsWith("/api/web2/") || r.request().method() !== "POST") return;
@@ -98,6 +112,15 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
         const body = (await r.json().catch(() => ({}))) as { code?: string };
         if (body.code) entry.code = body.code;
       });
+    };
+    const advancePastStartupBudget = async (pages: Page[], tabs: string[]) => {
+      // Wait for all /api/web2/* requests (including observations and conflict state refreshes)
+      // in the current documents to settle before advancing wall time past the 330s budget.
+      await expect.poll(() => tabs.every((t) => (inFlightByTab[t]?.size ?? 0) === 0), { timeout: 15000 }).toBe(true);
+      const now = await pages[0]!.evaluate(() => Date.now());
+      await context.clock.setSystemTime(now + 331_000);
+      await context.clock.fastForward(3_500);
+    };
     const count = (action: string, status?: number, tab?: string) =>
       trace.filter((t) => t.action === action && (status === undefined || t.status === status) && (tab === undefined || t.tab === tab)).length;
     // Waits are checked at phone width; approvals run at desktop width here.
@@ -154,7 +177,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await expect.poll(() => count("installation-observe", 200)).toBeGreaterThanOrEqual(2);
     expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
     await shot(page, "installing-unavailable");
-    await context.clock.fastForward(331_000);
+    await advancePastStartupBudget([page], ["A"]);
     await expect.poll(() => reason(page), { timeout: 15000 }).toBe("Install was not confirmed.");
     const observedAtStop = count("installation-observe");
     await page.waitForTimeout(4000);
@@ -198,11 +221,18 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     const marked = await f.state();
     expect([marked.observation?.state, marked.registrationRetryRequired]).toEqual(["unavailable", true]);
     const registrationReads = count("registration-status");
+    const observesA = count("installation-observe", 200, "A");
+    const observesB = count("installation-observe", 200, "B");
     await page.reload();
     await b.reload();
     await expect(heading(page, "Registering your community")).toBeVisible();
+    await expect(heading(b, "Registering your community")).toBeVisible();
     await expect.poll(() => count("registration-status")).toBeGreaterThanOrEqual(registrationReads + 2);
-    await context.clock.fastForward(331_000);
+    await expect.poll(
+      () => count("installation-observe", 200, "A") >= observesA + 1 && count("installation-observe", 200, "B") >= observesB + 1,
+      { timeout: 15000 },
+    ).toBe(true);
+    await advancePastStartupBudget([page, b], ["A", "B"]);
     await expect.poll(() => reason(page), { timeout: 15000 }).toBe("Your community is not running on this server.");
     await expect.poll(() => reason(b), { timeout: 15000 }).toBe("Your community is not running on this server.");
     expect(count("install")).toBe(1);
@@ -254,6 +284,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     // new attach), shown as a plain wait: no runner fact separates its steps.
     const plan = (await f.state()).installPlan!;
     restartPlan = { planId: plan.planId, planDigest: plan.planDigest, installationId: plan.installationId };
+    await page.getByRole("button", { name: "Review limits" }).click();
     await initiateWindow("Approve");
     await expect(heading(page, "Setup stopped")).toBeVisible();
     const publishing = (await f.state()).publishing!;

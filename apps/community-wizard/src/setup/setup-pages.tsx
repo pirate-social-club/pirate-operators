@@ -283,7 +283,11 @@ export interface ApprovalPageProps {
    * post-enrollment Study, Karaoke, and Dance activation is enabled). */
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
-  rows: { label: string; value: string }[];
+  rows: { label: string; value: string; detail?: string }[];
+  publishing?: "prepare" | "unavailable" | "expired" | "not-started" | {
+    window: ApprovalPageProps["rows"];
+    limits: ApprovalPageProps["rows"];
+  };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
   onBack?: () => void;
@@ -293,6 +297,7 @@ export interface ApprovalPageProps {
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
+  const terms = () => typeof props.publishing === "object" && props.publishing;
   return (
     <SetupShell step="approve">
       <SetupHeading
@@ -301,20 +306,58 @@ export function ApprovalPage(props: ApprovalPageProps) {
         title={approval().title}
       />
       <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
-      <ApprovalSummary rows={props.rows} />
-      <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
+      <Show
+        when={props.publishing !== "unavailable" && props.publishing !== "expired" && props.publishing !== "not-started"}
+        fallback={
+          <SetupAlert>
+            {props.publishing === "expired"
+              ? "Publishing limits expired. Update the host publishing grant to continue."
+              : props.publishing === "not-started"
+                ? "Publishing window has not started yet. Reload setup to check again."
+                : "Publishing limits could not be verified for the current window. Reload setup to check again."}
+          </SetupAlert>
+        }
+      >
+        <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
+          {(review) => (
+            <div class="flex flex-col gap-4">
+              <section>
+                <h2 class="mb-1 text-base font-semibold">Approval</h2>
+                <ApprovalSummary compact rows={[...props.rows, ...review().window]} />
+              </section>
+              <section>
+                <h2 class="mb-1 text-base font-semibold">Limits</h2>
+                <ApprovalSummary compact rows={review().limits} />
+              </section>
+            </div>
+          )}
+        </Show>
+        <SetupAction
+          label={props.publishing === "prepare" ? "Review limits" : "Approve"}
+          loading={props.approving}
+          onClick={props.onApprove}
+        />
+      </Show>
     </SetupShell>
   );
 }
 
-export function ApprovalSummary(props: Pick<ApprovalPageProps, "rows">) {
+export function ApprovalSummary(props: Pick<ApprovalPageProps, "rows"> & { compact?: boolean }) {
   return (
     <dl class="flex flex-col gap-0 text-base">
       <For each={props.rows}>
         {(row) => (
-          <div class="flex flex-col border-b border-border-soft py-3">
+          <div class={cn("flex border-b border-border-soft", props.compact
+            ? "flex-wrap items-baseline justify-between gap-x-3 py-1"
+            : "flex-col py-3")}>
             <dt class="text-sm font-normal leading-5 text-muted-foreground">{row.label}</dt>
-            <dd class="m-0 text-base leading-6 text-foreground [overflow-wrap:anywhere]">{row.value}</dd>
+            <dd
+              aria-label={row.detail ? `${row.value} (${row.detail})` : undefined}
+              class="m-0 text-base leading-6 text-foreground [overflow-wrap:anywhere]"
+              title={row.detail}
+            >
+              {row.value}
+            </dd>
           </div>
         )}
       </For>

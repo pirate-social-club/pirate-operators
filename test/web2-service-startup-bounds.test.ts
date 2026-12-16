@@ -1,0 +1,1660 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { registerHooks } from "node:module";
+import { createServer as createNetServer } from "node:net";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import {
+  createPublicClient,
+  http,
+  keccak256,
+  toFunctionSelector,
+  zeroAddress,
+  type Address,
+  type Hex,
+} from "viem";
+import type { PairedOperatorRuntime } from "../deploy/linux/bootstrap-local-target.ts";
+import {
+  canonicalDigest,
+  signRecord,
+  type SignedRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type {
+  InstalledArtifactVerificationScope,
+  Web2BootstrapRelease,
+} from "../deploy/linux/installed-release.ts";
+import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
+import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import {
+  web2TargetDigest,
+  type Web2RuntimeBindingInputs,
+  type Web2RuntimeBindingPolicy,
+} from "../deploy/linux/web2-runtime-binding.ts";
+import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
+import {
+  createWeb2BootstrapInstallation,
+  type Web2BootstrapInputs,
+  type Web2LocalInstallationConfiguration,
+} from "../deploy/linux/web2-service.ts";
+import {
+  linuxWeb2DraftFrom,
+  type LinuxWeb2Draft,
+  type LinuxWeb2Installation,
+} from "../packages/community-setup/linux-web2-profile.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { directoryV3Runtime } from "../packages/community/generated/directory-v3.ts";
+import {
+  enrollmentDocument,
+  enrollmentTypedData,
+  parseEnrollment,
+  planDocument,
+} from "../packages/community/hosted-enrollment.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
+import {
+  directoryV3Build,
+  parseWeb2ProfileDocument,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
+import {
+  installationReadbackTypedData,
+  type Web2InstallationReadbackProof,
+} from "../packages/community/web2-installation-readback.ts";
+import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { availablePort } from "./fixtures/linux-web2-installation.ts";
+import { web2Controller, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
+
+const execute = promisify(execFile);
+const sha = (bytes: Uint8Array | string) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+const registrarAddress = ("0x" + "70".repeat(20)) as Address;
+const directoryAddress = ("0x" + "11".repeat(20)) as Address;
+const postsAddress = ("0x" + "22".repeat(20)) as Address;
+const postsRuntimeCode = "0x60016000526001601ff3" as Hex;
+const postsRuntimeCodeHash = keccak256(postsRuntimeCode);
+const directoryRuntimeCode = directoryV3Runtime;
+
+const BACKEND_REGISTRY_KEY = "__pirateStartupBoundsBackends";
+
+function backendRegistry(): Map<string, (backendFile: string) => Promise<Web2BootstrapInputs>> {
+  const g = globalThis as Record<string, unknown>;
+  let map = g[BACKEND_REGISTRY_KEY] as
+    | Map<string, (backendFile: string) => Promise<Web2BootstrapInputs>>
+    | undefined;
+  if (!map) {
+    map = new Map();
+    g[BACKEND_REGISTRY_KEY] = map;
+  }
+  return map;
+}
+
+interface VerificationEvent {
+  phase: "start" | "end";
+  outcome?: "verified" | "refused";
+  elapsedMs?: number;
+  filesVerified?: number;
+  artifactDigest: string;
+}
+
+function captureVerificationEvents() {
+  const events: VerificationEvent[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg === "string" && arg.includes('"installed-artifact-verification"')) {
+        try {
+          const parsed = JSON.parse(arg) as Record<string, unknown>;
+          if (parsed.event === "installed-artifact-verification") {
+            events.push({
+              phase: parsed.phase as "start" | "end",
+              ...(parsed.outcome
+                ? { outcome: parsed.outcome as "verified" | "refused" }
+                : {}),
+              ...(typeof parsed.elapsedMs === "number"
+                ? { elapsedMs: parsed.elapsedMs }
+                : {}),
+              ...(typeof parsed.filesVerified === "number"
+                ? { filesVerified: parsed.filesVerified }
+                : {}),
+              artifactDigest: String(parsed.artifactDigest ?? ""),
+            });
+          }
+        } catch {
+          // Ignore non-JSON stderr output.
+        }
+      }
+    }
+    return originalError.apply(console, args);
+  };
+  return {
+    count(phase: "start" | "end" = "end") {
+      return events.filter((e) => e.phase === phase).length;
+    },
+    reset() {
+      events.length = 0;
+    },
+    restore() {
+      console.error = originalError;
+    },
+  };
+}
+
+async function setTreeModes(root: string, mode: number) {
+  await chmod(root, mode);
+  for (const row of await readdir(root, { withFileTypes: true })) {
+    if (row.isDirectory()) await setTreeModes(join(root, row.name), mode);
+  }
+}
+
+async function createSelfSignedCert(dir: string, name: string) {
+  const keyPath = join(dir, `${name}.key`);
+  const certPath = join(dir, `${name}.pem`);
+  await execute(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:P-256",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:upstream.test,DNS:community.test",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10000, maxBuffer: 65536 },
+  );
+  return {
+    keyPath,
+    certPath,
+    key: await readFile(keyPath),
+    cert: await readFile(certPath),
+  };
+}
+
+async function startFixtureRpcServer() {
+  let blockQueries = 0;
+  const blockTimestamp = Math.floor(Date.now() / 1000) - 5;
+  const blockNumberHex = "0x100";
+  const blockHash = ("0x" + "ab".repeat(32)) as Hex;
+  const server = createHttpServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    req.on("end", () => {
+      const payload = JSON.parse(body) as
+        | { id: number; method: string; params?: unknown[] }
+        | Array<{ id: number; method: string; params?: unknown[] }>;
+      const handleOne = (rpc: { id: number; method: string; params?: unknown[] }) => {
+        if (rpc.method === "eth_chainId") {
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x18c7" };
+        }
+        if (rpc.method === "eth_getBlockByNumber") {
+          blockQueries++;
+          return {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              number: blockNumberHex,
+              hash: blockHash,
+              parentHash: "0x" + "cd".repeat(32),
+              timestamp: "0x" + blockTimestamp.toString(16),
+              nonce: "0x0000000000000000",
+              sha3Uncles: "0x" + "00".repeat(32),
+              logsBloom: "0x" + "00".repeat(256),
+              transactionsRoot: "0x" + "00".repeat(32),
+              stateRoot: "0x" + "00".repeat(32),
+              receiptsRoot: "0x" + "00".repeat(32),
+              miner: "0x" + "00".repeat(20),
+              difficulty: "0x0",
+              totalDifficulty: "0x0",
+              extraData: "0x",
+              size: "0x100",
+              gasLimit: "0x1c9c380",
+              gasUsed: "0x0",
+              transactions: [],
+              uncles: [],
+            },
+          };
+        }
+        if (rpc.method === "eth_getCode") {
+          const target = String(rpc.params?.[0] ?? "").toLowerCase();
+          if (target === postsAddress.toLowerCase()) {
+            return { jsonrpc: "2.0", id: rpc.id, result: postsRuntimeCode };
+          }
+          if (target === directoryAddress.toLowerCase()) {
+            return { jsonrpc: "2.0", id: rpc.id, result: directoryRuntimeCode };
+          }
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x" };
+        }
+        if (rpc.method === "eth_getLogs") {
+          return { jsonrpc: "2.0", id: rpc.id, result: [] };
+        }
+        if (rpc.method === "eth_call") {
+          const call = rpc.params?.[0] as { to?: string; data?: string } | undefined;
+          const data = String(call?.data ?? "");
+          if (data.startsWith("0xf55cafcb")) {
+            return {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: {
+                code: 3,
+                message: "execution reverted",
+                data: toFunctionSelector("UnknownCommunity()"),
+              },
+            };
+          }
+          if (!call?.to) {
+            return { jsonrpc: "2.0", id: rpc.id, result: "0x01" };
+          }
+          return { jsonrpc: "2.0", id: rpc.id, result: "0x" + "00".repeat(32 * 10) };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          error: { code: -32601, message: `unsupported:${rpc.method}` },
+        };
+      };
+      const response = Array.isArray(payload)
+        ? payload.map(handleOne)
+        : handleOne(payload);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(response));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    blockQueries: () => blockQueries,
+    resetCount: () => {
+      blockQueries = 0;
+    },
+    close: () =>
+      new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function createWeb2ReleaseFixture(options: {
+  extraFiles?: number;
+  stateBase: string;
+  listenAddress: string;
+  tlsKeyFile: string;
+  tlsCertFile: string;
+}) {
+  const tempRoot = process.env.TMPDIR;
+  assert(tempRoot, "TMPDIR must be set");
+  const root = await realpath(
+    await mkdtemp(join(tempRoot, "pirate-svc-bounds-rel-")),
+  );
+  const files: Record<string, string> = {};
+  const sourceHashes: Record<string, string> = {};
+  const put = async (rel: string, body: string, mode = 0o444) => {
+    await mkdir(dirname(join(root, rel)), { recursive: true, mode: 0o700 });
+    await writeFile(join(root, rel), body, { flag: "wx", mode });
+    files[rel] = sha(body);
+  };
+  for (const rel of [
+    "application.mjs",
+    "queue.mjs",
+    "maintenance.mjs",
+    "database.worker.js",
+    "bucket.worker.js",
+    "object-entry.worker.js",
+    "shared.worker.js",
+    "zod.worker.js",
+    "assets.worker.mjs",
+    "asset-index.json",
+    "egress-policy.worker.mjs",
+    "deny.worker.mjs",
+    "full-gateway.worker.mjs",
+    "full-startup.worker.mjs",
+    "selected-handler-observer.worker.mjs",
+    "maintenance.bootstrap.mjs",
+    "cold-reconcile.worker.mjs",
+    "full-launch.mjs",
+    "workerd.capnp",
+    "migration-plan.json",
+    "wizard/index.html",
+  ]) {
+    await put(rel, `// INERT FIXTURE: ${rel}\n`);
+  }
+  await put("workerd", "#!/bin/sh\nexit 0\n", 0o555);
+  for (const rel of [
+    "backend.ts",
+    "deploy/linux/local-install-main.ts",
+    "deploy/linux/local-installation.ts",
+    "deploy/linux/web2-local-installation.ts",
+    "deploy/linux/web2-launch.ts",
+    "deploy/linux/web2-service.ts",
+    "deploy/linux/web2-runtime-binding.ts",
+    "packages/community/web2-native-business-binding.ts",
+    "services/community-application.ts",
+    "services/linux-community.ts",
+  ]) {
+    const body = `// INERT AUTHORED FIXTURE: ${rel}\n`;
+    await put("source/" + rel, body, rel === "backend.ts" ? 0o400 : 0o444);
+    sourceHashes[rel] = sha(body);
+  }
+  const sourcePackage = '{"type":"module"}\n';
+  await put("source/package.json", sourcePackage);
+  sourceHashes["package.json"] = sha(sourcePackage);
+  await put("toolchain/node", "INERT NODE FIXTURE\n", 0o555);
+  await put(
+    "toolchain/node_modules/tsx/package.json",
+    '{"name":"tsx","version":"4.20.6"}\n',
+  );
+  await put(
+    "toolchain/node_modules/tsx/dist/loader.mjs",
+    "// INERT LOADER FIXTURE\n",
+  );
+  const extraFiles = options.extraFiles ?? 120;
+  for (let i = 0; i < extraFiles; i++) {
+    await put(
+      `toolchain/node_modules/inert-fixture/file-${String(i).padStart(4, "0")}.js`,
+      `export const index = ${i};\n` + "x".repeat(512) + "\n",
+    );
+  }
+
+  const scope = "a".repeat(64);
+  const bootstrap: Web2BootstrapRelease = {
+    schema: "pirate.linux-web2-bootstrap-release/1",
+    sourceHead: "1".repeat(40),
+    sourceTree: "2".repeat(40),
+    root,
+    sourceRoot: join(root, "source"),
+    execution: {
+      node: "toolchain/node",
+      nodeSha256: files["toolchain/node"]!,
+      nodeVersion: "v24.18.1",
+      loader: "toolchain/node_modules/tsx/dist/loader.mjs",
+      tsxVersion: "4.20.6",
+      backend: "source/backend.ts",
+    },
+    files,
+    sourceHashes,
+    artifactDigest: "0x" + canonicalDigest(files),
+    sourceDigest: "0x" + canonicalDigest(sourceHashes),
+    imageId: "sha256:" + "3".repeat(64),
+  };
+  const baseGraph = {
+    installationId: "fixture-web2-startup-inst",
+    durableScope: scope,
+    releaseRoot: root,
+    schemaPath: join(root, "workerd.capnp"),
+    stateRoots: Object.fromEntries(
+      ["database", "objects", "jobs", "scheduler", "configuration", "readiness"].map(
+        (k) => [k, join(options.stateBase, k)],
+      ),
+    ),
+    socket: "/run/fixture-web2/control.sock",
+    applicationBindings: [],
+    actors: [],
+    requiredRoles: [
+      "application",
+      "database",
+      "objects",
+      "jobs",
+      "scheduler",
+      "assets",
+    ],
+    queueConfiguration: { scope },
+    maintenanceConfiguration: { scope },
+    allowedOrigins: [],
+    secretBindings: [],
+    listenAddress: options.listenAddress,
+    tls: {
+      keyFile: options.tlsKeyFile,
+      certificateFile: options.tlsCertFile,
+    },
+    migrationPlanFile: join(root, "migration-plan.json"),
+    probePlanFile: "/run/fixture-web2/probe.json",
+    readbackKeyFile: "/run/fixture-web2/readback.key",
+  };
+  const keys = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: "public-test-issuer",
+    spki: keys.publicKey
+      .export({ format: "der", type: "spki" })
+      .toString("base64"),
+  };
+  const pkcs8 = keys.privateKey.export({ format: "der", type: "pkcs8" });
+  const sign = <T>(body: T): SignedRecord<T> => signRecord(body, trust, pkcs8);
+  const bootstrapRecord = sign(bootstrap);
+  await setTreeModes(root, 0o555);
+
+  return {
+    root,
+    bootstrap,
+    baseGraph,
+    trust,
+    sign,
+    bootstrapRecord,
+    async tamperFile(rel = "wizard/index.html", content = "TAMPERED\n") {
+      const target = join(root, rel);
+      await chmod(target, 0o600);
+      await writeFile(target, content);
+      await chmod(target, 0o444);
+    },
+    async close() {
+      pkcs8.fill(0);
+      await setTreeModes(root, 0o700);
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function createAuthorizedWeb2Draft(origin: string, rpcUrl: string) {
+  const communityKey = ("0x" + "44".repeat(32)) as Hex;
+  const communityId = directoryInstanceId(6343, communityKey);
+  const installationId = ("0x" + "55".repeat(32)) as Hex;
+  const profile = web2ProfileDocument({
+    schema: "pirate.web2-directory/3",
+    chainId: 6343,
+    directory: directoryAddress,
+    directoryCodeHash: directoryV3Build.runtimeCodeHash,
+    directoryAbiSha256: directoryV3Build.abiSha256,
+    sourceCommit: "a".repeat(40),
+    deploymentBlock: 1n,
+    communityId,
+    communityKey,
+    installationId,
+  });
+  const configuration: Web2CommunityConfig = {
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: directoryAddress,
+    communityId,
+    communityKey,
+    installationId,
+    configurationRevision: 1,
+    postsContract: postsAddress,
+    controller: web2Controller.address.toLowerCase() as Address,
+    publisher: web2Publisher.address.toLowerCase() as Address,
+    operatorPayments: ("0x" + "33".repeat(20)) as Address,
+    learningRecords: zeroAddress,
+    app: {
+      label: "Fixture Community",
+      origin,
+    },
+    feed: {
+      endpoint: `${origin}/api/feed`,
+      signingKeyId: "fixture-key-1",
+    },
+    policies: {
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      moderationSigner: ("0x" + "55".repeat(20)) as Address,
+    },
+    publisherRevocations: [],
+  };
+  const configurationUri =
+    "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+  const parsedProfile = parseWeb2ProfileDocument(profile);
+  const plan = prepareWeb2Registration(
+    parsedProfile,
+    configuration,
+    configurationUri,
+    registrarAddress,
+    1n,
+  );
+  const enrollmentId = hashText(`fixture-startup-enrollment:${origin}`);
+  const enrollment = parseEnrollment({
+    schema: "pirate.hosted-enrollment/1",
+    id: enrollmentId,
+    inviteId: null,
+    allowanceId: null,
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    policyHash: hashText("fixture-policy"),
+    noticeSha256: hashText("fixture-notice"),
+    plan: planDocument(plan),
+  });
+  const controllerSignature = await web2Controller.signTypedData(
+    enrollmentTypedData(enrollment),
+  );
+  const draft: LinuxWeb2Draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1",
+    name: "Fixture Community",
+    origin,
+    configuration,
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId,
+      communityId,
+      installationId,
+      profile,
+      configurationUri,
+      operations: [],
+    },
+    authorization: {
+      enrollment: enrollmentDocument(enrollment),
+      controllerSignature,
+    },
+    deployment: {
+      schema: "pirate.community-deployment/2",
+      origin,
+      name: "Fixture Community",
+      planId: enrollmentId.slice(2),
+      postingPeriod: "86400",
+      rpcUrl,
+      ipfsGateways: ["http://127.0.0.1:9"],
+      managedOrigin: "https://managed.pirate.test",
+      directoryProfile: profile,
+      posts: {
+        address: postsAddress,
+        deploymentBlock: "1",
+        runtimeCodeHash: postsRuntimeCodeHash,
+      },
+      freshness: { maxSafeBlockAgeSeconds: "600" },
+    },
+  });
+  return { draft, configuration };
+}
+
+async function createServiceHarness(t: TestContext) {
+  const rpc = await startFixtureRpcServer();
+  t.after(rpc.close);
+
+  const tempRoot = process.env.TMPDIR;
+  assert(tempRoot, "TMPDIR must be set");
+  const sandbox = await realpath(
+    await mkdtemp(join(tempRoot, "pirate-svc-bounds-")),
+  );
+  await chmod(sandbox, 0o700);
+  const runParent = process.env.PIRATE_TEST_RUN_PARENT;
+  const socketDir =
+    typeof runParent === "string" && runParent.startsWith("/run/")
+      ? await realpath(await mkdtemp(join(runParent, "pw2-svc-")))
+      : sandbox;
+  if (socketDir !== sandbox) await chmod(socketDir, 0o700);
+  t.after(async () => {
+    if (socketDir !== sandbox) {
+      await rm(socketDir, { recursive: true, force: true });
+    }
+    await rm(sandbox, { recursive: true, force: true });
+  });
+
+  const stateBase = join(sandbox, "state");
+  const bindingDir = join(stateBase, "configuration");
+  const wizardDir = join(sandbox, "wizard");
+  const pairingNonceDir = join(sandbox, "pairing-nonces");
+  const controlDir = join(sandbox, "control");
+  const admissionDir = join(sandbox, "admission");
+  const maintenanceDir = join(sandbox, "maintenance");
+  const nativeRuntimeDir = join(sandbox, "native-runtime");
+  const ingressDataDir = join(sandbox, "ingress-data");
+  const ingressConfigDir = join(sandbox, "ingress-config");
+  const dockerConfigDir = join(sandbox, "docker-config");
+  const resourceDir = join(sandbox, "resources");
+  const outputDir = join(sandbox, "output");
+  const homeDir = join(sandbox, "home");
+
+  for (const dir of [
+    stateBase,
+    bindingDir,
+    wizardDir,
+    pairingNonceDir,
+    controlDir,
+    admissionDir,
+    maintenanceDir,
+    nativeRuntimeDir,
+    ingressDataDir,
+    join(ingressDataDir, "pki", "authorities", "local"),
+    ingressConfigDir,
+    dockerConfigDir,
+    resourceDir,
+    outputDir,
+    homeDir,
+    join(stateBase, "database"),
+    join(stateBase, "objects"),
+    join(stateBase, "jobs"),
+    join(stateBase, "scheduler"),
+    join(stateBase, "readiness"),
+  ]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+
+  const upstreamPort = await availablePort();
+  const publicHttpsPort = await availablePort();
+  const publicHttpPort = await availablePort();
+  const frontPort = await availablePort();
+  let innerPort = await availablePort();
+  while (innerPort === frontPort) innerPort = await availablePort();
+  const origin = `https://127.0.0.1:${publicHttpsPort}`;
+
+  const cert = await createSelfSignedCert(sandbox, "tls");
+  await writeFile(
+    join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
+    cert.cert,
+    { mode: 0o600 },
+  );
+
+  const { draft, configuration } = await createAuthorizedWeb2Draft(origin, rpc.url);
+
+  let upstreamRequests = 0;
+  let activePlanMeta: {
+    planId: string;
+    generation: number;
+    durableScope: string;
+    releaseArtifactDigest: Hex;
+    releaseSourceDigest: Hex;
+    targetDigest: string;
+    hostFingerprint: string;
+  } | null = null;
+
+  const handleReadback = async (req: IncomingMessage, res: ServerResponse) => {
+    upstreamRequests++;
+    const parsed = new URL(req.url ?? "/", "https://127.0.0.1");
+    assert(activePlanMeta, "activePlanMeta must be set before readback");
+    const nonce = parsed.searchParams.get("nonce") as Hex;
+    const message: Omit<Web2InstallationReadbackProof, "schema" | "signature"> = {
+      enrollmentId: draft.enrollment.enrollmentId,
+      communityId: configuration.communityId,
+      installationId: configuration.installationId,
+      nonce,
+      generation: activePlanMeta.generation,
+      planId: activePlanMeta.planId,
+      durableScope: activePlanMeta.durableScope,
+      releaseArtifactDigest: activePlanMeta.releaseArtifactDigest,
+      releaseSourceDigest: activePlanMeta.releaseSourceDigest,
+      targetDigest: activePlanMeta.targetDigest,
+      hostFingerprint: activePlanMeta.hostFingerprint,
+      originHash: hashText(configuration.app.origin),
+      configurationDigest: hashText(canonical(configuration)),
+      publisher: configuration.publisher,
+    };
+    const signature = await web2Publisher.signTypedData(
+      installationReadbackTypedData(configuration, message),
+    );
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        schema: "pirate.web2-installation-readback-response/1",
+        configuration,
+        proof: {
+          schema: "pirate.web2-installation-readback/1",
+          ...message,
+          signature,
+        },
+      }),
+    );
+  };
+
+  const upstreamServer = createHttpsServer(
+    { key: cert.key, cert: cert.cert },
+    (req, res) => void handleReadback(req, res),
+  );
+  upstreamServer.listen(upstreamPort, "127.0.0.1");
+  await once(upstreamServer, "listening");
+  t.after(
+    () => new Promise<void>((resolve) => upstreamServer.close(() => resolve())),
+  );
+
+  const fakeCaddyPath = join(sandbox, "fake-caddy.mjs");
+  await writeFile(
+    fakeCaddyPath,
+    `#!${process.execPath}
+import { readFileSync } from "node:fs";
+import { createServer, request } from "node:https";
+
+const key = readFileSync(${JSON.stringify(cert.keyPath)});
+const cert = readFileSync(${JSON.stringify(cert.certPath)});
+const server = createServer({ key, cert }, (req, res) => {
+  const upstreamReq = request(
+    {
+      hostname: "127.0.0.1",
+      port: ${upstreamPort},
+      path: req.url,
+      method: req.method,
+      ca: cert,
+      servername: "upstream.test",
+    },
+    (upstreamRes) => {
+      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      upstreamRes.pipe(res);
+    },
+  );
+  upstreamReq.on("error", () => {
+    res.writeHead(502);
+    res.end();
+  });
+  req.pipe(upstreamReq);
+});
+server.listen(${publicHttpsPort}, "127.0.0.1");
+const stop = () => server.close(() => process.exit(0));
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+`,
+    { mode: 0o700 },
+  );
+  const fakeCaddyResolved = await realpath(fakeCaddyPath);
+  const fakeCaddySha256 = sha(await readFile(fakeCaddyResolved));
+
+  const releaseFixture = await createWeb2ReleaseFixture({
+    extraFiles: 120,
+    stateBase,
+    listenAddress: `127.0.0.1:${upstreamPort}`,
+    tlsKeyFile: cert.keyPath,
+    tlsCertFile: cert.certPath,
+  });
+  t.after(releaseFixture.close);
+
+  const daemonId = "fixture-svc-startup-daemon";
+  const dockerSocketPath = join(socketDir, "docker.sock");
+  const dockerSocketServer = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    dockerSocketServer.once("error", reject);
+    dockerSocketServer.listen(dockerSocketPath, () => resolve());
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve) =>
+        dockerSocketServer.close(() => resolve()),
+      ),
+  );
+
+  const installationId = releaseFixture.baseGraph.installationId;
+  const containerKey = "community";
+  const containerName = "pirate-fixture-svc-community";
+  const nativeLaunchFile = join(bindingDir, "web2-launch.json");
+  const containerArgv = [
+    join(releaseFixture.root, releaseFixture.bootstrap.execution.node),
+    join(releaseFixture.root, "full-launch.mjs"),
+    nativeLaunchFile,
+  ];
+  const containerMounts = [
+    { source: releaseFixture.root, target: releaseFixture.root, readOnly: true },
+    { source: stateBase, target: stateBase, readOnly: false },
+    { source: nativeRuntimeDir, target: nativeRuntimeDir, readOnly: false },
+  ];
+  const configObj = {
+    Labels: {
+      "io.pirate.installation": installationId,
+      "io.pirate.resource": containerKey,
+    },
+    Image: releaseFixture.bootstrap.imageId,
+    Entrypoint: [containerArgv[0]],
+    Cmd: containerArgv.slice(1),
+  };
+  const containerSpec: InstalledContainer = {
+    key: containerKey,
+    name: containerName,
+    imageId: releaseFixture.bootstrap.imageId,
+    argv: containerArgv,
+    configurationDigest: canonicalDigest(configObj),
+    ingress: true,
+    user: "1000:1000",
+    roles: releaseFixture.baseGraph.requiredRoles,
+    network: "a".repeat(64),
+    ports: [{ ip: "127.0.0.1", host: upstreamPort, container: upstreamPort }],
+    mounts: containerMounts,
+  };
+
+  const dockerStatePath = join(sandbox, "docker-state.json");
+  const containerId = sha(`container:${installationId}:${containerKey}`);
+  await writeFile(
+    dockerStatePath,
+    JSON.stringify({
+      created: false,
+      containerId,
+      running: false,
+      pid: 0,
+      startedAt: "",
+      exitCode: 0,
+      startCount: 0,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+
+  const fakeDockerPath = join(sandbox, "fake-docker.mjs");
+  await writeFile(
+    fakeDockerPath,
+    `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+
+const STATE = ${JSON.stringify(dockerStatePath)};
+const SPEC = ${JSON.stringify({
+      name: containerSpec.name,
+      imageId: containerSpec.imageId,
+      network: containerSpec.network,
+      mounts: containerSpec.mounts,
+      configObj,
+      daemonId,
+    })};
+const args = process.argv.slice(2);
+let i = 0;
+while (i < args.length && (args[i] === "--host" || args[i] === "--config")) i += 2;
+const cmd = args.slice(i);
+const load = () => JSON.parse(readFileSync(STATE, "utf8"));
+const save = (s) => writeFileSync(STATE, JSON.stringify(s) + "\\n");
+const isAlive = (pid) => {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+if (cmd[0] === "info") {
+  process.stdout.write(JSON.stringify({
+    ID: SPEC.daemonId,
+    Name: hostname(),
+    OSType: "linux",
+    Architecture: "x86_64",
+    ServerVersion: "27.0.0-fixture",
+    KernelVersion: "6.8.0-fixture",
+    Driver: "overlay2",
+    CgroupVersion: "2",
+  }));
+} else if (cmd[0] === "network" && cmd[1] === "inspect") {
+  process.stdout.write(JSON.stringify([{ Id: SPEC.network, Driver: "bridge", Scope: "local" }]));
+} else if (cmd[0] === "container" && cmd[1] === "ls") {
+  const s = load();
+  if (s.created) process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "create") {
+  const s = load();
+  s.created = true;
+  s.running = false;
+  s.pid = 0;
+  save(s);
+  process.stdout.write(s.containerId + "\\n");
+} else if (cmd[0] === "inspect") {
+  const s = load();
+  const alive = s.running && isAlive(s.pid);
+  if (s.running && !alive) { s.running = false; s.pid = 0; save(s); }
+  const row = {
+    Id: s.containerId,
+    Name: "/" + SPEC.name,
+    Mounts: SPEC.mounts.map((m) => ({ Source: m.source, Destination: m.target, RW: !m.readOnly })),
+    Image: SPEC.imageId,
+    Config: SPEC.configObj,
+    HostConfig: {
+      Privileged: false,
+      ReadonlyRootfs: true,
+      PidMode: "",
+      RestartPolicy: { Name: "no" },
+      CapDrop: ["ALL"],
+    },
+    State: {
+      Status: alive ? "running" : s.startCount > 0 ? "exited" : "created",
+      Running: alive,
+      Paused: false,
+      Restarting: false,
+      Dead: false,
+      Pid: alive ? s.pid : 0,
+      ExitCode: s.exitCode,
+      StartedAt: s.startedAt,
+    },
+  };
+  process.stdout.write(JSON.stringify(cmd.includes("--format") ? row : [row]) + "\\n");
+} else if (cmd[0] === "container" && cmd[1] === "start") {
+  const s = load();
+  if (!s.running) {
+    s.startCount++;
+    s.running = true;
+    s.pid = ${process.pid};
+    s.startedAt = new Date(Date.now() + s.startCount * 1000).toISOString();
+    save(s);
+  }
+  process.stdout.write(s.containerId + "\\n");
+} else {
+  process.exit(1);
+}
+`,
+    { mode: 0o700 },
+  );
+  const fakeDockerResolved = await realpath(fakeDockerPath);
+  const fakeDockerSha256 = sha(await readFile(fakeDockerResolved));
+  const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
+  const hostFingerprint = canonicalDigest({
+    machineId,
+    daemonId,
+    installationId,
+    stateRoot: stateBase,
+  });
+
+  const ingress: PublicIngress = {
+    schema: "pirate.linux-public-ingress/1",
+    origin,
+    upstream: `https://127.0.0.1:${upstreamPort}`,
+    upstreamServerName: "upstream.test",
+    upstreamCaFile: cert.certPath,
+    upstreamCaSha256: sha(cert.cert),
+    executable: fakeCaddyResolved,
+    executableSha256: fakeCaddySha256,
+    configurationFile: join(ingressConfigDir, "Caddyfile"),
+    dataDirectory: ingressDataDir,
+    tls: { kind: "local-fixture-ca" },
+    httpPort: publicHttpPort,
+    httpsPort: publicHttpsPort,
+  };
+
+  const target = {
+    installationId,
+    daemonId,
+    docker: fakeDockerResolved,
+    dockerSha256: fakeDockerSha256,
+    socket: dockerSocketPath,
+    dockerConfig: dockerConfigDir,
+    stateRoot: stateBase,
+    maintenanceDirectory: maintenanceDir,
+    resourceDirectory: resourceDir,
+    outputDirectory: outputDir,
+    cwd: sandbox,
+    environment: {
+      PATH: "/usr/bin:/bin",
+      HOME: process.env.HOME ?? homeDir,
+      TZ: "UTC",
+    },
+    hostWriters: [],
+    allowedReadOnlyRoots: [releaseFixture.root],
+    allowedWritableRoots: [stateBase, nativeRuntimeDir],
+    containers: [containerSpec],
+  };
+
+  const nowMs = Date.now();
+  const policy: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: releaseFixture.bootstrap.artifactDigest,
+    bootstrapSourceDigest: releaseFixture.bootstrap.sourceDigest,
+    installationId,
+    generation: 1,
+    issuedAt: nowMs - 10_000,
+    expiresAt: nowMs + 3_600_000,
+    origin,
+    hostFingerprint,
+    graph: releaseFixture.baseGraph,
+    target,
+    ingress,
+    currentAdmissionFile: join(admissionDir, "web2-host-admission.json"),
+    bindingDirectory: bindingDir,
+    nativeRuntimeDirectory: nativeRuntimeDir,
+  };
+  const signedPolicy = releaseFixture.sign(policy);
+
+  const {
+    communityId: _c,
+    communityKey: _k,
+    installationId: _i,
+    ...directoryDeployment
+  } = draft.deployment.directoryProfile;
+  const client = createPublicClient({
+    transport: http(rpc.url, { retryCount: 0 }),
+  });
+  const chain = {
+    client,
+    send: fetch,
+    now: () => BigInt(Math.floor(Date.now() / 1000)),
+    maxSafeBlockAgeSeconds: 600n,
+    deployment: directoryDeployment,
+    registrar: registrarAddress,
+    registrarRevision: 1n,
+  };
+
+  const targetDigestValue = web2TargetDigest(target, ingress, nativeRuntimeDir);
+
+  let capturedPort: LinuxWeb2Installation | undefined;
+  let cutoverHook: ((wizardDirectory: string) => Promise<void>) | undefined;
+
+  const makeBindingInputs = async (): Promise<{
+    binding: Web2RuntimeBindingInputs;
+    closeControl: () => Promise<void>;
+  }> => {
+    const control = await acquireWeb2ServiceControl(controlDir, installationId);
+    const binding: Web2RuntimeBindingInputs = {
+      bootstrap: releaseFixture.bootstrapRecord,
+      trust: releaseFixture.trust,
+      policy: signedPolicy,
+      lease: control.lease,
+      chain,
+      now: () => Date.now(),
+      signRelease: async (body) => releaseFixture.sign(body),
+      signApplicationRelease: async (body) => releaseFixture.sign(body),
+      signAdmission: async (body) => releaseFixture.sign(body),
+      signProfile: async (body) => releaseFixture.sign(body),
+    };
+    return { binding, closeControl: control.closeControl };
+  };
+
+  const fixtureBackendPath = join(sandbox, "fixture-backend.mjs");
+  const backendKey = `${sandbox}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
+  backendRegistry().set(backendKey, async () => {
+    const { binding, closeControl } = await makeBindingInputs();
+    const resumeRenewalCutover = cutoverHook;
+    return {
+      binding,
+      ...(resumeRenewalCutover ? { resumeRenewalCutover } : {}),
+      closeControl,
+      createWizard: async ({ installation }): Promise<PairedOperatorRuntime> => {
+        capturedPort = installation;
+        const server = createHttpServer((_req, res) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return {
+          server,
+          listen: async (port: number) => {
+            server.listen(port, "127.0.0.1");
+            await once(server, "listening");
+          },
+          close: () =>
+            new Promise<void>((resolve) => server.close(() => resolve())),
+        };
+      },
+    };
+  });
+  t.after(() => {
+    backendRegistry().delete(backendKey);
+  });
+
+  await writeFile(
+    fixtureBackendPath,
+    `export async function createWeb2BootstrapInputs(backendFile) {
+  const registry = globalThis[${JSON.stringify(BACKEND_REGISTRY_KEY)}];
+  const factory = registry?.get(${JSON.stringify(backendKey)});
+  if (typeof factory !== "function") throw new Error("missing_fixture_backend_factory");
+  return factory(backendFile);
+}
+`,
+    { mode: 0o600 },
+  );
+  const resolvedBackendPath = await realpath(fixtureBackendPath);
+
+  const runtimeProfileFile = join(sandbox, "web2-runtime-profile.json");
+  await writeFile(
+    runtimeProfileFile,
+    JSON.stringify({
+      schema: "pirate.linux-web2-runtime/1",
+      installationId,
+      backendConfigurationFile: resolvedBackendPath,
+      wizardDirectory: wizardDir,
+      pairingNonceDirectory: pairingNonceDir,
+      frontPort,
+      innerPort,
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const configurationFile = join(sandbox, "web2-local-installation.json");
+  const config: Web2LocalInstallationConfiguration = {
+    schema: "pirate.web2-local-installation/1",
+    release: releaseFixture.bootstrapRecord,
+    trust: releaseFixture.trust,
+    runtimeProfileFile,
+  };
+  await writeFile(configurationFile, JSON.stringify(config) + "\n", {
+    mode: 0o600,
+  });
+
+  // Thin adapter around the real installed-release.ts so openWeb2ServiceInputs
+  // runs genuine Ed25519 + SHA-256 disk verification and real scope enforcement
+  // while matching the test runner's Node path/version and loader flag.
+  const nodePath = await realpath(process.execPath);
+  const installedReleaseUrl = new URL(
+    "../deploy/linux/installed-release.ts",
+    import.meta.url,
+  ).href;
+  const releaseShimPath = join(sandbox, "installed-release-adapter.mjs");
+  await writeFile(
+    releaseShimPath,
+    `import {
+  verifyWeb2BootstrapRelease as realVerifyWeb2BootstrapRelease,
+  installedExecutionPaths as realInstalledExecutionPaths,
+} from ${JSON.stringify(installedReleaseUrl)};
+
+export async function verifyWeb2BootstrapRelease(record, trust, scope) {
+  const verified = await realVerifyWeb2BootstrapRelease(record, trust, scope);
+  return {
+    ...verified,
+    execution: { ...verified.execution, nodeVersion: process.version },
+  };
+}
+
+export function installedExecutionPaths(release) {
+  const real = realInstalledExecutionPaths({
+    ...release,
+    execution: { ...release.execution, nodeVersion: "v24.18.1" },
+  });
+  return {
+    ...real,
+    node: ${JSON.stringify(nodePath)},
+    loader: "fixture-loader",
+    backend: ${JSON.stringify(resolvedBackendPath)},
+  };
+}
+`,
+    { mode: 0o600 },
+  );
+  const releaseShimUrl = pathToFileURL(await realpath(releaseShimPath)).href;
+
+  const serviceUrl = new URL(
+    `../deploy/linux/web2-service.ts?startup-bounds=${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    import.meta.url,
+  );
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (
+        context.parentURL === serviceUrl.href &&
+        specifier === "./installed-release.ts"
+      ) {
+        return { shortCircuit: true, url: releaseShimUrl };
+      }
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+
+  const serviceMod = (await import(
+    serviceUrl.href
+  )) as typeof import("../deploy/linux/web2-service.ts");
+
+  async function withRuntimeEnv<T>(run: () => Promise<T>): Promise<T> {
+    const previousFlags = process.execArgv;
+    const { NODE_PATH, NODE_OPTIONS } = process.env;
+    try {
+      delete process.env.NODE_PATH;
+      delete process.env.NODE_OPTIONS;
+      process.execArgv = ["--import", "fixture-loader"];
+      return await run();
+    } finally {
+      if (NODE_PATH !== undefined) process.env.NODE_PATH = NODE_PATH;
+      if (NODE_OPTIONS !== undefined) process.env.NODE_OPTIONS = NODE_OPTIONS;
+      process.execArgv = previousFlags;
+    }
+  }
+
+  return {
+    rpc,
+    draft,
+    wizardDir,
+    config,
+    configurationFile,
+    releaseFixture,
+    hostFingerprint,
+    targetDigestValue,
+    serviceMod,
+    withRuntimeEnv,
+    makeBindingInputs,
+    getPort: () => capturedPort,
+    setCutoverHook: (
+      hook: ((wizardDirectory: string) => Promise<void>) | undefined,
+    ) => {
+      cutoverHook = hook;
+    },
+    setActivePlanMeta: (meta: typeof activePlanMeta) => {
+      activePlanMeta = meta;
+    },
+    upstreamRequests: () => upstreamRequests,
+    resetUpstreamRequests: () => {
+      upstreamRequests = 0;
+    },
+  };
+}
+
+test(
+  "web2-service startup and port actions bound installed artifact scans to 1 per operation while preserving live proofs, readback and tamper refusal",
+  { timeout: 120000 },
+  async (t) => {
+    const h = await createServiceHarness(t);
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    // 1. Fresh unbound startup: 1 scan across openWeb2ServiceInputs + binder creation + beforeListen.
+    capture.reset();
+    const session1 = await h.withRuntimeEnv(() =>
+      h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+    );
+    let session1Closed = false;
+    t.after(async () => {
+      if (!session1Closed) await session1.shutdownService();
+    });
+    const freshStartupScans = capture.count();
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-fresh-startup",
+        scans: freshStartupScans,
+      }),
+    );
+    assert.equal(
+      freshStartupScans,
+      1,
+      `expected 1 scan on fresh launchWeb2LocalInstallation, got ${freshStartupScans}`,
+    );
+
+    const port1 = h.getPort();
+    assert(port1, "launchWeb2LocalInstallation must supply installation port");
+
+    // 2. First port.prepare(draft): 1 scan across binder.bind + createWeb2Installation + installation.prepare.
+    capture.reset();
+    h.rpc.resetCount();
+    const summary = await port1.prepare(h.draft);
+    const prepareScans = capture.count();
+    const prepareRpc = h.rpc.blockQueries();
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-port-prepare",
+        scans: prepareScans,
+        rpcBlockQueries: prepareRpc,
+      }),
+    );
+    assert.equal(
+      prepareScans,
+      1,
+      `expected 1 scan in port.prepare(), got ${prepareScans}`,
+    );
+    assert.ok(
+      prepareRpc >= 2,
+      `live chain checks must remain active in port.prepare() (saw ${prepareRpc})`,
+    );
+
+    h.setActivePlanMeta({
+      planId: summary.planId,
+      generation: summary.binding.generation,
+      durableScope: summary.binding.durableScope,
+      releaseArtifactDigest: summary.binding.releaseArtifactDigest,
+      releaseSourceDigest: summary.binding.releaseSourceDigest,
+      targetDigest: h.targetDigestValue,
+      hostFingerprint: h.hostFingerprint,
+    });
+    const selection = { planId: summary.planId, planDigest: summary.planDigest };
+
+    // 3. port.apply(selection): 1 scan across binder.retained + installation.apply (live readback & auth kept).
+    capture.reset();
+    h.rpc.resetCount();
+    h.resetUpstreamRequests();
+    const applyObs = await port1.apply(selection);
+    const applyScans = capture.count();
+    const applyRpc = h.rpc.blockQueries();
+    const applyUpstream = h.upstreamRequests();
+    assert.equal(applyObs.state, "running");
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-port-apply",
+        scans: applyScans,
+        rpcBlockQueries: applyRpc,
+        upstreamRequests: applyUpstream,
+      }),
+    );
+    assert.equal(
+      applyScans,
+      1,
+      `expected 1 scan in port.apply(), got ${applyScans}`,
+    );
+    assert.ok(
+      applyRpc >= 4,
+      `live chain checks must remain active in port.apply() (saw ${applyRpc})`,
+    );
+    assert.ok(
+      applyUpstream >= 2,
+      `independent upstream and ingress readback must remain active (saw ${applyUpstream})`,
+    );
+
+    // 4. Independent port.status(selection): 1 fresh scan (never 0, never 2).
+    capture.reset();
+    h.rpc.resetCount();
+    const statusObs = await port1.status(selection);
+    const statusScans = capture.count();
+    const statusRpc = h.rpc.blockQueries();
+    assert.equal(statusObs.state, "running");
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-port-status",
+        scans: statusScans,
+        rpcBlockQueries: statusRpc,
+      }),
+    );
+    assert.equal(
+      statusScans,
+      1,
+      `expected 1 scan in port.status(), got ${statusScans}`,
+    );
+    assert.ok(
+      statusRpc >= 2,
+      `live chain checks must remain active in port.status() (saw ${statusRpc})`,
+    );
+
+    // 5. Independent port.checkPublishingActivation(selection): 1 fresh scan.
+    capture.reset();
+    h.rpc.resetCount();
+    await port1.checkPublishingActivation!(selection);
+    const checkPubScans = capture.count();
+    const checkPubRpc = h.rpc.blockQueries();
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-port-check-publishing",
+        scans: checkPubScans,
+        rpcBlockQueries: checkPubRpc,
+      }),
+    );
+    assert.equal(
+      checkPubScans,
+      1,
+      `expected 1 scan in port.checkPublishingActivation(), got ${checkPubScans}`,
+    );
+    assert.ok(
+      checkPubRpc >= 2,
+      `live chain checks must remain active in checkPublishingActivation (saw ${checkPubRpc})`,
+    );
+
+    // 6. Clean stop + retained restart: 1 scan across openWeb2ServiceInputs + binder + beforeListen resumeOriginal.
+    await session1.shutdownService();
+    session1Closed = true;
+
+    capture.reset();
+    h.rpc.resetCount();
+    h.resetUpstreamRequests();
+    const session2 = await h.withRuntimeEnv(() =>
+      h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+    );
+    let session2Closed = false;
+    t.after(async () => {
+      if (!session2Closed) await session2.shutdownService();
+    });
+    const retainedStartupScans = capture.count();
+    const retainedStartupRpc = h.rpc.blockQueries();
+    const retainedStartupUpstream = h.upstreamRequests();
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-retained-startup",
+        scans: retainedStartupScans,
+        rpcBlockQueries: retainedStartupRpc,
+        upstreamRequests: retainedStartupUpstream,
+      }),
+    );
+    assert.equal(
+      retainedStartupScans,
+      1,
+      `expected 1 scan on retained launchWeb2LocalInstallation, got ${retainedStartupScans}`,
+    );
+    assert.ok(
+      retainedStartupRpc >= 4,
+      `live chain checks must remain active on retained startup (saw ${retainedStartupRpc})`,
+    );
+    assert.ok(
+      retainedStartupUpstream >= 2,
+      `independent readback must remain active on retained startup (saw ${retainedStartupUpstream})`,
+    );
+
+    // 7. Subsequent port.status(selection) must not inherit startup scope: 1 fresh scan.
+    const port2 = h.getPort();
+    assert(port2);
+    capture.reset();
+    const postRestartStatus = await port2.status(selection);
+    assert.equal(postRestartStatus.state, "running");
+    assert.equal(
+      capture.count(),
+      1,
+      "later port.status() after restart must perform 1 fresh scan",
+    );
+
+    // 8. Tampering a file on disk between operations is caught immediately by every next operation.
+    await h.releaseFixture.tamperFile(
+      "wizard/index.html",
+      "TAMPERED_BETWEEN_OPERATIONS\n",
+    );
+
+    capture.reset();
+    await assert.rejects(
+      port2.status(selection),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      1,
+      "tampered port.status() must perform 1 fresh scan and refuse",
+    );
+
+    capture.reset();
+    await assert.rejects(
+      port2.apply(selection),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      1,
+      "tampered port.apply() must perform 1 fresh scan and refuse",
+    );
+
+    await session2.shutdownService();
+    session2Closed = true;
+
+    capture.reset();
+    await assert.rejects(
+      h.withRuntimeEnv(() =>
+        h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+      ),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      1,
+      "tampered restart must perform 1 fresh scan and refuse",
+    );
+  },
+);
+
+test(
+  "mutable resumeRenewalCutover transition never reuses pre-cutover verification scope and catches post-cutover tamper",
+  { timeout: 120000 },
+  async (t) => {
+    const h = await createServiceHarness(t);
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    // 1. Clean cutover still forces fresh verification after resumeRenewalCutover.
+    let cutoverCalls = 0;
+    h.setCutoverHook(async () => {
+      cutoverCalls++;
+    });
+    capture.reset();
+    const session = await h.withRuntimeEnv(() =>
+      h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+    );
+    await session.shutdownService();
+    assert.equal(cutoverCalls, 1);
+    assert.equal(
+      capture.count(),
+      2,
+      "startup with resumeRenewalCutover must rescan after the mutable cutover transition",
+    );
+
+    // 2. Tamper occurring during resumeRenewalCutover is caught immediately after cutover.
+    h.setCutoverHook(async () => {
+      await h.releaseFixture.tamperFile(
+        "wizard/index.html",
+        "TAMPERED_DURING_CUTOVER\n",
+      );
+    });
+    capture.reset();
+    await assert.rejects(
+      h.withRuntimeEnv(() =>
+        h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+      ),
+      /complete_release_bytes_changed/,
+    );
+    assert.equal(
+      capture.count(),
+      2,
+      "tamper during resumeRenewalCutover must trigger a fresh failing post-cutover scan",
+    );
+  },
+);
+
+test(
+  "standalone openWeb2ServiceInputs and createWeb2BootstrapInstallation bound each independent call to 1 scan",
+  { timeout: 120000 },
+  async (t) => {
+    const h = await createServiceHarness(t);
+    const capture = captureVerificationEvents();
+    t.after(capture.restore);
+
+    // 1. Standalone openWeb2ServiceInputs performs 1 scan (baseline: 2).
+    capture.reset();
+    const opened = await h.withRuntimeEnv(() =>
+      h.serviceMod.openWeb2ServiceInputs(h.config, h.configurationFile),
+    );
+    await opened.inputs.closeControl();
+    assert.equal(
+      capture.count(),
+      1,
+      "standalone openWeb2ServiceInputs must perform 1 scan",
+    );
+
+    // 2. Standalone createWeb2BootstrapInstallation + prepare + apply + standalone resumeOriginal.
+    const control1 = await h.makeBindingInputs();
+    let control1Closed = false;
+    t.after(async () => {
+      if (!control1Closed) await control1.closeControl();
+    });
+    capture.reset();
+    const inst1 = await createWeb2BootstrapInstallation(
+      control1.binding,
+      h.wizardDir,
+    );
+    let inst1Closed = false;
+    t.after(async () => {
+      if (!inst1Closed) await inst1.shutdownService();
+    });
+    assert.equal(
+      capture.count(),
+      1,
+      "standalone createWeb2BootstrapInstallation must perform 1 initial scan",
+    );
+
+    capture.reset();
+    const summary = await inst1.port.prepare(h.draft);
+    assert.equal(capture.count(), 1, "port.prepare() must perform 1 scan");
+    h.setActivePlanMeta({
+      planId: summary.planId,
+      generation: summary.binding.generation,
+      durableScope: summary.binding.durableScope,
+      releaseArtifactDigest: summary.binding.releaseArtifactDigest,
+      releaseSourceDigest: summary.binding.releaseSourceDigest,
+      targetDigest: h.targetDigestValue,
+      hostFingerprint: h.hostFingerprint,
+    });
+    const selection = { planId: summary.planId, planDigest: summary.planDigest };
+
+    capture.reset();
+    const applied = await inst1.port.apply(selection);
+    assert.equal(applied.state, "running");
+    assert.equal(capture.count(), 1, "port.apply() must perform 1 scan");
+
+    await inst1.shutdownService();
+    inst1Closed = true;
+    await control1.closeControl();
+    control1Closed = true;
+
+    // 3. Fresh standalone createWeb2BootstrapInstallation + standalone resumeOriginal: 1 scan each.
+    const control2 = await h.makeBindingInputs();
+    let control2Closed = false;
+    t.after(async () => {
+      if (!control2Closed) await control2.closeControl();
+    });
+    capture.reset();
+    const inst2 = await createWeb2BootstrapInstallation(
+      control2.binding,
+      h.wizardDir,
+    );
+    let inst2Closed = false;
+    t.after(async () => {
+      if (!inst2Closed) await inst2.shutdownService();
+    });
+    assert.equal(capture.count(), 1);
+
+    capture.reset();
+    await inst2.resumeOriginal();
+    const standaloneResumeScans = capture.count();
+    console.error(
+      JSON.stringify({
+        metric: "web2-service-standalone-resume",
+        scans: standaloneResumeScans,
+      }),
+    );
+    assert.equal(
+      standaloneResumeScans,
+      1,
+      `expected 1 scan in standalone resumeOriginal(), got ${standaloneResumeScans}`,
+    );
+
+    capture.reset();
+    const statusObs = await inst2.port.status(selection);
+    assert.equal(statusObs.state, "running");
+    assert.equal(
+      capture.count(),
+      1,
+      "standalone port.status() must perform 1 fresh scan",
+    );
+
+    await inst2.shutdownService();
+    inst2Closed = true;
+    await control2.closeControl();
+    control2Closed = true;
+
+    // 4. Forged verification scopes are refused on all scoped entrypoints.
+    const forgedScope = {} as InstalledArtifactVerificationScope;
+    await assert.rejects(
+      h.withRuntimeEnv(() =>
+        h.serviceMod.openWeb2ServiceInputs(
+          h.config,
+          h.configurationFile,
+          undefined,
+          forgedScope,
+        ),
+      ),
+      /invalid_installed_artifact_verification_scope/,
+    );
+    const control3 = await h.makeBindingInputs();
+    let control3Closed = false;
+    t.after(async () => {
+      if (!control3Closed) await control3.closeControl();
+    });
+    await assert.rejects(
+      createWeb2BootstrapInstallation(
+        control3.binding,
+        h.wizardDir,
+        undefined,
+        forgedScope,
+      ),
+      /invalid_installed_artifact_verification_scope/,
+    );
+    await control3.closeControl();
+    control3Closed = true;
+  },
+);

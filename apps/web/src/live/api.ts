@@ -118,7 +118,12 @@ export async function putAudio(path: string, file: File, csrf: string) {
         "The upload could not complete. Continue with your saved recording.",
     );
 }
+const WAITING_NETWORK_CONFIRMATION =
+  "Waiting for network confirmation. Your release is saved.";
+
 const messages: Record<string, string> = {
+  web2_safe_block_stale: WAITING_NETWORK_CONFIRMATION,
+  web2_waiting_network_confirmation: WAITING_NETWORK_CONFIRMATION,
   study_account_changed:
     "You are signed in with a different account. Reload to continue.",
   karaoke_authorization_pending:

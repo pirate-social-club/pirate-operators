@@ -2,11 +2,12 @@
 /** Explicit persistent host-service entrypoint. Closing the paired setup is
  * separate from stopping this service. No detach, systemd mutation or adoption. */
 import assert from "node:assert/strict";
-import { insist } from "../../packages/community/common.ts";
+import { CommunityError, insist } from "../../packages/community/common.ts";
 import { pathToFileURL } from "node:url";
 import { realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   canonicalDigest,
   readPrivateJSON,
@@ -45,11 +46,20 @@ import {
   type Web2InstalledService,
 } from "./web2-local-installation.ts";
 import {
+  createInstalledArtifactVerificationScope,
   createWeb2RuntimeBinder,
   optionalWeb2Record,
+  type InstalledArtifactVerificationScope,
   type Web2RuntimeBindingInputs,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
+import {
+  createStaleSafeWaitingError,
+  isStaleSafeError,
+  WEB2_STALE_SAFE_MAX_WAIT_MS,
+  WEB2_STALE_SAFE_POLL_INTERVAL_MS,
+  WEB2_STALE_SAFE_WAITING_CODE,
+} from "./web2-profile-authority.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
@@ -122,16 +132,120 @@ export async function resumeWithWeb2Journal(
   }
   await resume(journal);
 }
+export const WEB2_SERVICE_STALE_SAFE_POLL_INTERVAL_MS =
+  WEB2_STALE_SAFE_POLL_INTERVAL_MS;
+export const WEB2_SERVICE_STALE_SAFE_MAX_WAIT_MS = WEB2_STALE_SAFE_MAX_WAIT_MS;
+
+export interface Web2ServiceStaleSafeWaitEvent {
+  attempt: number;
+  elapsedMs: number;
+  remainingMs: number;
+  delayMs: number;
+  error: unknown;
+}
+
+export interface Web2ServiceStaleSafeWaitOptions {
+  pollIntervalMs?: number;
+  maxWaitMs?: number;
+  signal?: AbortSignal;
+  assertHeld?: () => Promise<void> | void;
+  nowMs?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onWait?: (event: Web2ServiceStaleSafeWaitEvent) => void;
+}
+
+export function isTransientStaleSafeServiceError(error: unknown): boolean {
+  return isStaleSafeError(error);
+}
+
+/** Bounded, cancellable wait for transient stale-safe 503 errors during
+ * foreground service startup/resume. Uses a referenced timer so standalone
+ * startup never drains the Node event loop while waiting for freshness. */
+export async function waitForFreshWeb2ServiceResume<T>(
+  action: () => Promise<T>,
+  options: Web2ServiceStaleSafeWaitOptions = {},
+): Promise<T> {
+  const pollIntervalMs =
+    options.pollIntervalMs ?? WEB2_SERVICE_STALE_SAFE_POLL_INTERVAL_MS;
+  const maxWaitMs = options.maxWaitMs ?? WEB2_SERVICE_STALE_SAFE_MAX_WAIT_MS;
+  assert(
+    Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0,
+    "invalid_stale_safe_poll_interval",
+  );
+  assert(
+    Number.isFinite(maxWaitMs) && maxWaitMs >= 0,
+    "invalid_stale_safe_max_wait",
+  );
+  const signal = options.signal;
+  const nowMs = options.nowMs ?? Date.now;
+  const sleep =
+    options.sleep ??
+    (async (ms: number, waitSignal?: AbortSignal) => {
+      try {
+        await delay(
+          ms,
+          undefined,
+          waitSignal ? { signal: waitSignal } : undefined,
+        );
+      } catch (error) {
+        if (waitSignal?.aborted) throw waitSignal.reason ?? error;
+        throw error;
+      }
+    });
+  const startedAt = nowMs();
+  let attempt = 0;
+  for (;;) {
+    signal?.throwIfAborted();
+    if (options.assertHeld) await options.assertHeld();
+    signal?.throwIfAborted();
+    attempt++;
+    try {
+      return await action();
+    } catch (error) {
+      if (signal?.aborted) signal.throwIfAborted();
+      if (!isTransientStaleSafeServiceError(error)) throw error;
+      const elapsedMs = Math.max(0, nowMs() - startedAt);
+      const remainingMs = maxWaitMs - elapsedMs;
+      if (remainingMs <= 0) {
+        throw createStaleSafeWaitingError({
+          waitedMs: elapsedMs,
+          budgetMs: maxWaitMs,
+          ...(typeof (error as { code?: unknown }).code === "string"
+            ? { lastCode: (error as { code: string }).code }
+            : {}),
+        });
+      }
+      const delayMs = Math.min(pollIntervalMs, remainingMs);
+      options.onWait?.({
+        attempt,
+        elapsedMs,
+        remainingMs,
+        delayMs,
+        error,
+      });
+      signal?.throwIfAborted();
+      await sleep(delayMs, signal);
+      signal?.throwIfAborted();
+    }
+  }
+}
+
 /** The setup port is available before enrollment exists. Only its
  * prepare method may bind the real persisted enrollment to a strict runtime. */
 export async function createWeb2BootstrapInstallation(
   inputs: Web2RuntimeBindingInputs,
   wizardDirectory: string,
   signal?: AbortSignal,
+  verificationScope?: InstalledArtifactVerificationScope,
+  staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
 ) {
   const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
   const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
-  const binder = await createWeb2RuntimeBinder(inputs, wizardDirectory);
+  const binder = await createWeb2RuntimeBinder(
+    inputs,
+    wizardDirectory,
+    verificationScope,
+  );
   let installation: Web2InstalledService | undefined,
     closed = false,
     busy = false,
@@ -167,12 +281,13 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(),
+          await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
           503,
         );
-        await installation.checkRegisteredApproval(selection, commitment);
+        await installation.checkRegisteredApproval(selection, commitment, scope);
       }),
     checkReselection: (draft, prior, commitment) =>
       exclusive(async () => {
@@ -181,20 +296,22 @@ export async function createWeb2BootstrapInstallation(
       }),
     prepare: (value, reselection) =>
       exclusive(async () => {
+        const scope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
-        const host = await binder.bind(draft, reselection);
-        installation ??= await createWeb2Installation(host, signal);
-        return installation.prepare(draft);
+        const host = await binder.bind(draft, reselection, scope);
+        installation ??= await createWeb2Installation(host, signal, scope);
+        return installation.prepare(draft, undefined, scope);
       }),
     apply: (selection) =>
       exclusive(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(),
+          await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.apply(selection);
+        return installation.apply(selection, scope);
       }),
     checkPublishingActivation: (selection) =>
       exclusive(async () => {
@@ -203,12 +320,13 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(),
+          await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.checkPublishingActivation(selection);
+        return installation.checkPublishingActivation(selection, scope);
       }),
     activatePublishing: (selection, activationDigest) => {
       const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
@@ -220,12 +338,17 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(),
+          await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.activatePublishing(selection, activationDigest);
+        return installation.activatePublishing(
+          selection,
+          activationDigest,
+          scope,
+        );
       }).finally(() => {
         if (inFlightActivation?.key === key) inFlightActivation = undefined;
       });
@@ -239,12 +362,17 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(undefined, { expectTemplateRevision: true }),
+          await binder.retained(
+            undefined,
+            { expectTemplateRevision: true },
+            scope,
+          ),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.checkPrivatePracticeActivation(selection);
+        return installation.checkPrivatePracticeActivation(selection, scope);
       }),
     activatePrivatePractice: (selection, activationDigest) => {
       const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
@@ -259,12 +387,21 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(undefined, { allowPendingActivation: true }),
+          await binder.retained(
+            undefined,
+            { allowPendingActivation: true },
+            scope,
+          ),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.activatePrivatePractice(selection, activationDigest);
+        return installation.activatePrivatePractice(
+          selection,
+          activationDigest,
+          scope,
+        );
       }).finally(() => {
         if (inFlightPrivatePracticeActivation?.key === key)
           inFlightPrivatePracticeActivation = undefined;
@@ -275,12 +412,17 @@ export async function createWeb2BootstrapInstallation(
     status: (selection) =>
       exclusive(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
+        const scope = createInstalledArtifactVerificationScope();
         insist(
-          await binder.retained(undefined, { allowPendingActivation: true }),
+          await binder.retained(
+            undefined,
+            { allowPendingActivation: true },
+            scope,
+          ),
           "original_web2_runtime_unavailable",
           503,
         );
-        return installation.status(selection);
+        return installation.status(selection, scope);
       }),
     async close() {
       assert(!busy, "web2_setup_operation_not_quiescent");
@@ -290,27 +432,55 @@ export async function createWeb2BootstrapInstallation(
   };
   return {
     port,
-    resumeOriginal: () => resumeWithWeb2Journal(wizardDirectory, recoveryPolicy, async (journal) => {
-      const fence = journal?.installationReselection;
-      const host = await binder.retained(fence, !fence ? { allowPendingActivation: true } : undefined);
-      if (host) {
-        installation = await createWeb2Installation(host, signal);
-        if (fence) {
-          // A completed prepare or interrupted binding does not approve a start.
-          // If an intent exists the Wizard must retain approval for this exact successor.
-          const intent = await optionalWeb2Record<{planId: string; planDigest: string}>(join(host.planDirectory, "web2-start-intent.json"));
-          if (!intent) return;
-          const plan = journal.installPlan;
-          assert(plan && plan.planDigest !== fence.previousPlanDigest &&
-            canonicalDigest(plan.binding) === canonicalDigest(fence.binding) &&
-            plan.planId === intent.planId && plan.planDigest === intent.planDigest &&
-            installation.checkRegisteredApproval, "web2_installation_context_changed");
-          await installation.checkRegisteredApproval({planId: plan.planId, planDigest: plan.planDigest},
-            parseInstallationPlanCommitment(journal.installationCommitment));
-        }
-        await installation.resumeOriginal();
-      }
-    }),
+    resumeOriginal: (resumeVerificationScope?: InstalledArtifactVerificationScope) => {
+      const waitSignal =
+        signal && staleSafeWait?.signal
+          ? AbortSignal.any([signal, staleSafeWait.signal])
+          : (staleSafeWait?.signal ?? signal);
+      return waitForFreshWeb2ServiceResume(
+        () =>
+          resumeWithWeb2Journal(wizardDirectory, recoveryPolicy, async (journal) => {
+            assert(!closed && !signal?.aborted, "web2_setup_closed_or_busy");
+            const scope =
+              resumeVerificationScope ?? createInstalledArtifactVerificationScope();
+            const fence = journal?.installationReselection;
+            const host = await binder.retained(
+              fence,
+              !fence ? { allowPendingActivation: true } : undefined,
+              scope,
+            );
+            if (host) {
+              installation ??= await createWeb2Installation(host, signal, scope);
+              if (fence) {
+                // A completed prepare or interrupted binding does not approve a start.
+                // If an intent exists the Wizard must retain approval for this exact successor.
+                const intent = await optionalWeb2Record<{planId: string; planDigest: string}>(join(host.planDirectory, "web2-start-intent.json"));
+                if (!intent) return;
+                const plan = journal.installPlan;
+                assert(plan && plan.planDigest !== fence.previousPlanDigest &&
+                  canonicalDigest(plan.binding) === canonicalDigest(fence.binding) &&
+                  plan.planId === intent.planId && plan.planDigest === intent.planDigest &&
+                  installation.checkRegisteredApproval, "web2_installation_context_changed");
+                await installation.checkRegisteredApproval(
+                  {planId: plan.planId, planDigest: plan.planDigest},
+                  parseInstallationPlanCommitment(journal.installationCommitment),
+                  scope,
+                );
+              }
+              await installation.resumeOriginal(scope);
+            }
+          }),
+        {
+          ...staleSafeWait,
+          signal: waitSignal,
+          assertHeld: async () => {
+            assert(!closed && !signal?.aborted, "web2_setup_closed_or_busy");
+            await inputs.lease.assertHeld();
+            await staleSafeWait?.assertHeld?.();
+          },
+        },
+      );
+    },
     async shutdownService() {
       closed = true;
       await idle;
@@ -330,6 +500,7 @@ export async function openWeb2ServiceInputs(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
+  verificationScope?: InstalledArtifactVerificationScope,
 ) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
@@ -338,9 +509,12 @@ export async function openWeb2ServiceInputs(
     "schema",
     "trust",
   ]);
+  const scope =
+    verificationScope ?? createInstalledArtifactVerificationScope();
   const release = await verifyWeb2BootstrapRelease(
     config.release,
     config.trust,
+    scope,
   );
   const selected = await readPrivateJSON<Record<string, unknown>>(
     config.runtimeProfileFile,
@@ -416,7 +590,7 @@ export async function openWeb2ServiceInputs(
       selected,
       "web2_launch_selection_changed",
     );
-    await verifyWeb2BootstrapRelease(config.release, config.trust);
+    await verifyWeb2BootstrapRelease(config.release, config.trust, scope);
     return { inputs, runtime, execution };
   } catch (error) {
     await inputs.closeControl();
@@ -430,12 +604,24 @@ export async function openForegroundInstallation(
   inputs: Web2BootstrapInputs,
   directory: string,
   signal?: AbortSignal,
+  verificationScope?: InstalledArtifactVerificationScope,
+  staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
 ) {
   try {
     signal?.throwIfAborted();
-    await inputs.resumeRenewalCutover?.(directory);
+    let bindingScope = verificationScope;
+    if (inputs.resumeRenewalCutover) {
+      await inputs.resumeRenewalCutover(directory);
+      bindingScope = undefined;
+    }
     signal?.throwIfAborted();
-    return await createWeb2BootstrapInstallation(inputs.binding, directory, signal);
+    return await createWeb2BootstrapInstallation(
+      inputs.binding,
+      directory,
+      signal,
+      bindingScope,
+      staleSafeWait,
+    );
   } catch (error) {
     const cleanup = () => inputs.closeControl();
     try { await cleanup(); }
@@ -450,11 +636,19 @@ export async function launchWeb2LocalInstallation(
   signal?: AbortSignal,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
 ) {
-  const { inputs, runtime, execution } = await openWeb2ServiceInputs(config, configurationFile, selectHostedOrigin);
+  const startupScope = createInstalledArtifactVerificationScope();
+  const { inputs, runtime, execution } = await openWeb2ServiceInputs(
+    config,
+    configurationFile,
+    selectHostedOrigin,
+    startupScope,
+  );
+  const hadRenewalCutover = inputs.resumeRenewalCutover !== undefined;
   const installation = await openForegroundInstallation(
       inputs,
       runtime.wizardDirectory,
       signal,
+      hadRenewalCutover ? undefined : startupScope,
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
@@ -505,7 +699,8 @@ export async function launchWeb2LocalInstallation(
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
       assertHeld: () => inputs.binding.lease.assertHeld(),
-      beforeListen: () => installation.resumeOriginal(),
+      beforeListen: () =>
+        installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,
@@ -668,6 +863,43 @@ export async function runWeb2Service(
     process.removeListener("SIGTERM", stop);
   }
 }
+export async function runWeb2ServiceCli(
+  configurationFile: string,
+  options?: {
+    run?: (configurationFile: string) => Promise<void>;
+    writeStderr?: (chunk: string, onDone: () => void) => unknown;
+    exit?: (code: number) => void;
+  },
+): Promise<void> {
+  const run = options?.run ?? runWeb2Service;
+  const writeStderr =
+    options?.writeStderr ??
+    ((chunk: string, onDone: () => void) => {
+      process.stderr.write(chunk, () => onDone());
+    });
+  const exit =
+    options?.exit ??
+    ((code: number) => {
+      process.exit(code);
+    });
+  try {
+    await run(configurationFile);
+  } catch (error) {
+    if (
+      error instanceof CommunityError &&
+      error.status === 503 &&
+      error.code === WEB2_STALE_SAFE_WAITING_CODE &&
+      isStaleSafeError(error)
+    ) {
+      writeStderr(
+        "Waiting for network confirmation; service will retry startup.\n",
+        () => exit(1),
+      );
+      return;
+    }
+    throw error;
+  }
+}
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
@@ -676,5 +908,5 @@ if (
     process.argv.length === 3 && process.argv[2]?.startsWith("/"),
     "supply_private_web2_service_configuration",
   );
-  await runWeb2Service(process.argv[2]);
+  await runWeb2ServiceCli(process.argv[2]);
 }

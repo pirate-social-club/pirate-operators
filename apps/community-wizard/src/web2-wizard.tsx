@@ -1,4 +1,4 @@
-import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
@@ -11,6 +11,16 @@ import {
   type NameKind,
 } from "./setup/community-address.tsx";
 import { createWeb2MossWindow } from "./web2-moss-window.ts";
+import {
+  advancePublishingClockAnchor,
+  createPublishingClockAnchor,
+  isExpiredPreparedPublishing,
+  isFuturePreparedPublishing,
+  publishingClockNow,
+  publishingReview,
+  requireCurrentPublishing,
+  type PublishingClockAnchor,
+} from "./web2-publishing-review.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
 import { createSpeechKey } from "./web2-speech.tsx";
@@ -123,6 +133,7 @@ export function Web2Wizard() {
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
   const [sessionRemaining, setSessionRemaining] = createSignal<number | undefined>(undefined);
+  const [publishingAnchor, setPublishingAnchor] = createSignal<PublishingClockAnchor | null>(null);
   const [recoveringSpeechSave, setRecoveringSpeechSave] = createSignal(false);
   const setSnapshot = (next: Web2Snapshot) => {
     // The recovery read may find the runner still working. Keep the warning
@@ -133,6 +144,14 @@ export function Web2Wizard() {
       setSessionAnchor(anchor);
       setSessionRemaining(anchor.remainingSeconds);
     }
+    if (next.serverTimeSeconds !== undefined) {
+      const serverTime = next.serverTimeSeconds;
+      setPublishingAnchor((prev) =>
+        prev ? advancePublishingClockAnchor(prev, serverTime) : createPublishingClockAnchor(serverTime),
+      );
+    }
+    const pub = next.view.publishing;
+    if (!pub || pub.live) setExpiredGrant(undefined);
     setRawSnapshot(next);
   };
   const [busy, setBusy] = createSignal(false);
@@ -167,6 +186,40 @@ export function Web2Wizard() {
   const attempted = new Set<string>();
 
   const view = () => snapshot()?.view;
+  const [expiredGrant, setExpiredGrant] = createSignal<number>();
+  const review = createMemo(() => {
+    const v = view();
+    if (!v || v.publishing?.authorized === true) return;
+    if (v.publishing === null) return "prepare" as const;
+    const anchor = publishingAnchor();
+    const nowSeconds = anchor ? publishingClockNow(anchor) : Date.now() / 1000;
+    if (isExpiredPreparedPublishing(v, nowSeconds) || expiredGrant() === v.publishing.authorization.expiresAt) {
+      return "expired" as const;
+    }
+    if (isFuturePreparedPublishing(v, nowSeconds)) {
+      return "not-started" as const;
+    }
+    try {
+      return publishingReview(v, nowSeconds);
+    } catch {
+      // An incomplete or inconsistent original cannot be displayed for consent.
+    }
+    return "unavailable" as const;
+  });
+  createEffect(
+    () => {
+      const end = typeof review() === "object" ? view()?.publishing?.authorization.expiresAt : undefined;
+      return end ? { end, anchor: publishingAnchor() } : undefined;
+    },
+    (active) => {
+      if (!active) return;
+      const timer = window.setInterval(() => {
+        const now = active.anchor ? publishingClockNow(active.anchor) : Date.now() / 1000;
+        if (now >= active.end) setExpiredGrant(active.end);
+      }, 1000);
+      return () => window.clearInterval(timer);
+    },
+  );
   const dns = () => view()?.dns ?? null;
   const hostname = () => dns()?.selection?.hostname ?? "";
   const communityName = () => view()?.identity?.name || dns()?.selection?.name || view()?.selection?.name || "";
@@ -220,10 +273,11 @@ export function Web2Wizard() {
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
 
-  const wallet = () => {
+  type PublishingGuard = Parameters<typeof createWeb2MossWindow>[0]["publishing"];
+  const wallet = (publishing?: PublishingGuard) => {
     const signingOrigin = view()?.signingOrigin;
     if (!signingOrigin) throw new WalletError("popup-blocked", "The MOSS signing window is unavailable.");
-    return createWeb2MossWindow({ signingOrigin });
+    return createWeb2MossWindow({ signingOrigin, publishing });
   };
 
   // The install response can be lost while the server finishes and renews
@@ -378,8 +432,8 @@ export function Web2Wizard() {
     },
   );
 
-  async function sign(data: unknown, requestDigest = hashJson(data)): Promise<string> {
-    const result = await wallet().signTypedData({
+  async function sign(data: unknown, requestDigest = hashJson(data), publishing?: PublishingGuard): Promise<string> {
+    const result = await wallet(publishing).signTypedData({
       expectedController: view()!.selection!.controller,
       requestDigest: requestDigest as `0x${string}`,
       data: data as TypedDataDefinition,
@@ -1219,29 +1273,48 @@ export function Web2Wizard() {
       return {
         page: "approve",
         kind: "publish",
-        approve: async () => {
-          const prepared = await send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
-          setSnapshot(prepared);
-          const pub = prepared.view.publishing!;
-          const sig = await sign(pub.typedData, pub.requestDigest);
-          return api.send(
-            "publishing-authorize",
-            { signature: sig, requestDigest: pub.requestDigest, reviewed: true },
-            prepared,
-          );
-        },
+        approve: () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true }),
       };
     }
     if (!publishing.authorized)
       return {
         page: "approve",
         kind: "publish",
-        approve: async () =>
-          send("publishing-authorize", {
-            signature: await sign(publishing.typedData, publishing.requestDigest),
-            requestDigest: publishing.requestDigest,
-            reviewed: true,
-          }),
+        approve: async () => {
+          const { validFrom, expiresAt } = publishing.authorization;
+          let session = sessionAnchor();
+          let clockAnchor = publishingAnchor();
+          const currentNow = () => (clockAnchor ? publishingClockNow(clockAnchor) : Date.now() / 1000);
+          const checkCurrent = () => {
+            if (session && remainingSessionSeconds(session) === 0)
+              throw Object.assign(Error("Setup session expired. Reload the page."), { status: 403 });
+            const now = currentNow();
+            if (now < validFrom || now >= expiresAt || expiredGrant() === expiresAt)
+              throw Error("web2_owner_review_changed");
+          };
+          const fresh = async () => {
+            const current = await api.state();
+            if (current.sessionRemainingSeconds !== undefined)
+              session = createSessionAnchor(current.sessionRemainingSeconds);
+            if (current.serverTimeSeconds !== undefined) {
+              clockAnchor = clockAnchor
+                ? advancePublishingClockAnchor(clockAnchor, current.serverTimeSeconds)
+                : createPublishingClockAnchor(current.serverTimeSeconds);
+            }
+            checkCurrent();
+            requireCurrentPublishing(v, current.view, currentNow());
+            return current;
+          };
+          checkCurrent();
+          const signature = await sign(publishing.typedData, publishing.requestDigest, {
+            beforeNavigation: async () => { await fresh(); },
+            checkCurrent,
+          });
+          const current = await fresh();
+          return api.send("publishing-authorize", {
+            signature, requestDigest: publishing.requestDigest, reviewed: true,
+          }, current);
+        },
       };
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
@@ -1459,11 +1532,10 @@ export function Web2Wizard() {
   const approvalRows = (kind: "register" | "install" | "publish" | "activate") => {
     const v = view()!;
     if (kind === "publish") {
-      const rows = [{ label: "Publisher", value: "This server" }];
-      if (v.publishing?.authorization.ownerWallet) {
-        rows.unshift({ label: "Owner", value: v.publishing.authorization.ownerWallet });
-      }
-      return rows;
+      return [
+        { label: "Owner", value: v.publishing?.authorization?.ownerWallet ?? v.selection!.controller },
+        { label: "Publisher", value: "This server" },
+      ];
     }
     const rows = [
       { label: "Community", value: v.selection!.name },
@@ -1657,6 +1729,7 @@ export function Web2Wizard() {
                       : undefined
                 }
                 kind={s().kind}
+                publishing={s().kind === "publish" ? review() : undefined}
                 onApprove={() => {
                   setFailure(null);
                   const approval = s();

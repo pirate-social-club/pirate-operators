@@ -17,6 +17,8 @@ import type { NotificationPayload } from "./wizard-driver-notify.ts";
 import { activationIdle, driverHandoffs, verifiedDomain } from "./wizard-driver-handoff.ts";
 import type { DriverScope } from "./wizard-driver-post.ts";
 
+export type PublishingCheckpoint = (stillReserved: () => boolean) => Promise<void>;
+
 export interface DriverBrowserSession {
   allowMutations(scope: DriverScope, verify?: (view: ViewObj, action: string) => boolean): void;
   activationHeld(): boolean;
@@ -35,7 +37,7 @@ export interface DriverBrowserSession {
     action: string,
     timeoutMs: number,
   ): Promise<{ ok: boolean; status: number }>;
-  clickButtonAndWaitPopup(label: string, timeoutMs: number): Promise<boolean>;
+  clickButtonAndWaitPopup(label: string, timeoutMs: number, checkpoint?: PublishingCheckpoint): Promise<boolean | "session_ended">;
   promptClosed(): boolean;
   close(): Promise<void>;
 }
@@ -140,8 +142,16 @@ export async function runWizardDriverFlow(
     // An ordinary consumed generation also advertises offline reselection.
     // Only the original above may pass. No scope permits the reselect action.
     const held = browser.activationHeld() && view.publishing?.attached && heading === "Setup stopped";
-    return checkHazardState(supervised ? { ...view, installationReselectionAvailable: false } : view,
-      held ? null : heading, !held && await browser.hasStoppedAlert());
+    const alert = !held && await browser.hasStoppedAlert();
+    const hazard = checkHazardState(supervised ? { ...view, installationReselectionAvailable: false } : view,
+      held ? null : heading, alert);
+    // The paired page can switch to the session-ended alert between the
+    // heading and alert reads. Refine only this generic publishing stop.
+    if (alert && hazard === "setup_stopped" && input.mode === "resume" && view.publishing?.authorized === false) {
+      const latest = await browser.currentHeading().catch(() => null);
+      if (latest === "Setup session ended") return "session_ended";
+    }
+    return hazard;
   };
   if (input.mode === "resume") {
     try { await handoffs.resume(initialView); }
@@ -189,7 +199,6 @@ export async function runWizardDriverFlow(
       if (!handoffs.prepared(current)) return block("delivery", "identity_mismatch");
       publishingRevision = current.revision;
     } else {
-      // The unprepared screen signs immediately on receiving the response.
       // Prepare once outside the SPA, then remount the verified original.
       if (current.publishing !== null) return block("delivery", "identity_mismatch");
       try { await handoffs.beginPrepare(); }
@@ -216,11 +225,36 @@ export async function runWizardDriverFlow(
     isConfirmed: (view: ViewObj) => boolean,
     approvalIndex?: number,
     approvalTotal?: number,
+    publishing?: ViewObj,
   ): Promise<RunWizardDriverFlowResult | null> => {
     if (opened.has(gate)) return block(step, "setup_stopped");
     opened.add(gate);
-    const popupOpened = await browser.clickButtonAndWaitPopup(buttonLabel, Math.min(stepTimeoutMs, 15_000));
-    if (!popupOpened) return block(step, "popup_blocked");
+    // A reservation can close while the independent read or exclusive write
+    // is pending. Retain its diagnosis even when the browser cancels the route.
+    let refused: BlockedReason | undefined;
+    let admitted = false;
+    const checkpoint: PublishingCheckpoint | undefined = publishing && (async stillReserved => {
+      refused = "handoff_unverified";
+      const reason = await handoffs.beginPrompt(publishing, stillReserved);
+      if (reason) {
+        refused = reason;
+        throw Error(reason);
+      }
+      admitted = true;
+      refused = undefined;
+    });
+    const popupOpened = await browser.clickButtonAndWaitPopup(buttonLabel, Math.min(stepTimeoutMs, 15_000), checkpoint);
+    if (popupOpened === "session_ended") return block(step, "session_ended");
+    if (refused) return block(step, refused);
+    if (!popupOpened) {
+      if (publishing) {
+        const heading = await browser.currentHeading();
+        if (heading === "Setup session ended") return block(step, "session_ended");
+        if (heading === "Setup stopped") return block(step, "setup_stopped");
+      }
+      return block(step, "popup_blocked");
+    }
+    if (gate === "enable_publishing" && !admitted) return block(step, "handoff_unverified");
     const purpose = APPROVAL_PURPOSES[gate];
     const title =
       approvalIndex !== undefined && approvalTotal !== undefined
@@ -451,8 +485,6 @@ export async function runWizardDriverFlow(
       if (view.revision !== publishingRevision || !handoffs.prepared(view))
         return block("approve_publish", "identity_mismatch");
       markProgress("approve_publish");
-      try { await handoffs.beginPrompt(view); }
-      catch { return block("approve_publish", "handoff_unverified"); }
       const gateErr = await waitNativeGate(
         "approve_publish",
         "enable_publishing",
@@ -460,6 +492,7 @@ export async function runWizardDriverFlow(
         (v) => v.publishing?.authorized === true,
         3,
         approvalTotal,
+        view,
       );
       if (gateErr) return gateErr;
       continue;

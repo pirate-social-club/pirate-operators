@@ -3,6 +3,7 @@ import { readFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { privateKeyToAccount } from "viem/accounts";
+import type { RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { getAddress } from "viem";
 import {
   hashJson,
@@ -135,6 +136,7 @@ export function operatorEnvironment(
 }
 export function makeLiveOperatorPorts(
   sourceRoot = process.cwd(),
+  tokenPorts?: RunnerCloudflareTokenPorts,
 ): OperatorRunnerPorts {
   let prepared: Awaited<ReturnType<typeof prepareOperatorPackage>> | undefined,
     password: string | undefined,
@@ -189,27 +191,18 @@ export function makeLiveOperatorPorts(
     },
     acquireLock: acquireOperatorLock,
     async loadCloudCredential(profile) {
-      const { cfLoginToken, operatorEnvironment: cloudEnvironment } =
+      const { operatorEnvironment: cloudEnvironment } =
         await import("../apps/community-wizard/server/operator.ts");
+      const { runnerCloudflareToken } =
+        await import("./cloudflare-runner-token.ts");
       const safe = cloudEnvironment(process.env);
-      const token = await cfLoginToken(
+      const token = await runnerCloudflareToken(
         {
-          directory: join(
-            homedir(),
-            ".local/state/pirate-first-song-managed-20261105",
-          ),
           projectId: managedOperatorReferences.state.projectId,
-          environment: "staging",
-          secretPath: managedOperatorReferences.state.path,
-          site: "https://app.infisical.com",
-          profile: "",
-          mode: "cf-login",
-          cfProfile: "default",
-          port: "8791",
           accountId: profile.worker.accountId,
-          check: false,
+          env: safe,
         },
-        safe,
+        tokenPorts,
       );
       return { token, accountId: profile.worker.accountId, safe };
     },

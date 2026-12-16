@@ -122,7 +122,7 @@ export async function createWeb2PublishingSetup(
       return c;
     },
   );
-  function snapshot() {
+  function snapshot(nowSeconds = input.now()) {
     const j = journal.value;
     if (!j) return null;
     insist(chain, "web2_publishing_authority_unavailable", 503);
@@ -144,7 +144,9 @@ export async function createWeb2PublishingSetup(
       authorization: j.authorization,
       typedData,
       requestDigest: hashJson(typedData),
-      live:input.now()>=j.authorization.validFrom&&input.now()<j.authorization.expiresAt,
+      live:
+        nowSeconds >= j.authorization.validFrom &&
+        nowSeconds < j.authorization.expiresAt,
       authorized: Boolean(j.accepted),
       grantAttached: Boolean(j.attachment),
       activationPending: Boolean(j.attachment) && j.attachmentPending,
@@ -241,11 +243,20 @@ export async function createWeb2PublishingSetup(
           "web2_renewal_practice_changed",
           409,
         );
+      if (read.eligibility.status !== "available") {
+        const error = new CommunityError(
+          read.eligibility.reason === "safe_block_stale"
+            ? "web2_safe_block_stale"
+            : "web2_publishing_authority_unavailable",
+          503,
+        );
+        error.cause = read.eligibility;
+        throw error;
+      }
       const rev1 = read.history[0];
       const matches = activePpRev
         ? Boolean(
-            read.eligibility.status === "available" &&
-              rev1 &&
+            rev1 &&
               canonical(rev1) === canonical(config) &&
               rev1.configurationRevision === 1 &&
               rev1.learningRecords === zeroAddress &&
@@ -264,8 +275,7 @@ export async function createWeb2PublishingSetup(
               read.config.learningRecords.toLowerCase() ===
                 activePpRev.learningContract.toLowerCase(),
           )
-        : read.eligibility.status === "available" &&
-          canonical(read.config) === canonical(config);
+        : canonical(read.config) === canonical(config);
       insist(matches, "web2_first_song_configuration_changed", 409);
       return read.config;
     };

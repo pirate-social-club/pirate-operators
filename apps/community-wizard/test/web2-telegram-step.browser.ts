@@ -181,6 +181,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15_000 });
       expect((await f.state()).observation?.state).toBe("running");
       await expectRefusedBeforeLive();
+      await button("Review limits").click();
       await w.approve();
 
       await expect(heading("Connect Telegram")).toBeVisible({ timeout: 15_000 });

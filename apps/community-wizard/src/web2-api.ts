@@ -17,6 +17,8 @@ export interface Web2Snapshot {
   view: Web2ActionView;
   /** Remaining paired-session lifetime from X-Pirate-Session-Remaining-Seconds, when present. */
   sessionRemainingSeconds?: number;
+  /** Server Unix time in seconds from X-Pirate-Server-Time-Seconds, when present. */
+  serverTimeSeconds?: number;
 }
 export type Web2Action =
   | "prepare"
@@ -195,6 +197,9 @@ export function createWeb2WizardClient(
         {
           status: response.status,
           code: record(value) && typeof value.code === "string" ? value.code : undefined,
+          ...(record(value) && value.reason === "safe_block_stale"
+            ? { cause: { reason: "safe_block_stale" as const } }
+            : {}),
         },
       );
     if (
@@ -218,6 +223,13 @@ export function createWeb2WizardClient(
     );
     if (sessionRemainingSeconds !== undefined) {
       snapshot.sessionRemainingSeconds = sessionRemainingSeconds;
+    }
+    const serverTimeRaw = response.headers.get("X-Pirate-Server-Time-Seconds")?.trim();
+    if (serverTimeRaw && /^\d+$/.test(serverTimeRaw)) {
+      const parsed = Number(serverTimeRaw);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        snapshot.serverTimeSeconds = parsed;
+      }
     }
     const { communityAddress, selection } = snapshot.view;
     // Never treat a named reservation as an application URL. A missing

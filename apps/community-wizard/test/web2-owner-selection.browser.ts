@@ -1,6 +1,14 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import { hashJson } from "../../../packages/community/common.ts";
+import type { Web2WizardView } from "../src/web2-api.ts";
 import { fileURLToPath } from "node:url";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { bindWizardBrowser } from "../../../harness/wizard-driver-browser.ts";
+import { runWizardDriverFlow } from "../../../harness/wizard-driver-flow.ts";
+import type { DriverEvent } from "../../../harness/wizard-driver-protocol.ts";
+import { publishingHandoff } from "./publishing-handoff.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
@@ -11,6 +19,7 @@ async function driveToPublishApproval(
   page: import("@playwright/test").Page,
   context: import("@playwright/test").BrowserContext,
   f: Awaited<ReturnType<typeof hostedWizardFixture>>,
+  onSign?: (typed: unknown) => Promise<void>,
 ) {
   const signingOrigin = "https://signing.fixture.example";
   await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
@@ -21,6 +30,7 @@ async function driveToPublishApproval(
     address: f.prepareInput.controller,
   }));
   await context.exposeBinding("wizardFixtureSign", async (_, typed: unknown) => {
+    await onSign?.(typed);
     const signature = await f.sign(typed);
     return { status: "success", signature };
   });
@@ -76,6 +86,31 @@ async function driveToPublishApproval(
   return { heading, initiateWindow };
 }
 
+async function expectTerms(page: Page, view: Web2WizardView) {
+  const { authorization, selection, typedData } = view.publishing!;
+  const instant = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+  expect(typedData.message).toMatchObject({
+    validFrom: String(selection.grant.validFrom), expiresAt: String(selection.grant.expiresAt),
+  });
+  await expect(page.getByText("Approval", { exact: true })).toBeVisible();
+  await expect(page.getByText("Limits", { exact: true })).toBeVisible();
+  await expect(page.getByText("Wallet authorization", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Managed grant limits", { exact: true })).toHaveCount(0);
+  await expect(page.locator("main dt")).toHaveText([
+    "Owner", "Publisher", "Starts", "Ends", "Songs",
+    "Storage", "Uploads", "Song checks", "Post fees",
+  ]);
+  const values = page.locator("main dd");
+  await expect(values).toHaveText([
+    authorization.ownerWallet, "This server", instant(authorization.validFrom), instant(authorization.expiresAt),
+    "3", "0.0625 GiB", "15", "12", "0.009007199254740993 ETH",
+  ]);
+  await expect(values.nth(5)).toHaveAttribute("title", "67108864 bytes");
+  await expect(values.nth(5)).toHaveAttribute("aria-label", "0.0625 GiB (67108864 bytes)");
+  await expect(values.nth(8)).toHaveAttribute("title", "9007199254740993 wei");
+  await expect(values.nth(8)).toHaveAttribute("aria-label", "0.009007199254740993 ETH (9007199254740993 wei)");
+}
+
 test("fresh-install publishing approval omits editable owner input and binds connected controller wallet", async ({
   browser,
 }) => {
@@ -85,19 +120,29 @@ test("fresh-install publishing approval omits editable owner input and binds con
 
   const fDefault = await hostedWizardFixture({
     publishing: true,
+    grantPostFeeWei: "9007199254740993",
     signingOrigin: "https://signing.fixture.example",
     scriptedInstallation: true,
   });
-  const ctx = await browser.newContext();
+  const ctx = await browser.newContext({ timezoneId: "Asia/Tbilisi" });
   const page = await ctx.newPage();
   const prepareBodies: Array<{ ownerWallet?: string }> = [];
+  const authorizations: unknown[] = [];
+  const signed: unknown[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
   page.on("request", (req) => {
+    if (req.method() === "POST" && req.url().endsWith("/api/web2/publishing-authorize"))
+      authorizations.push(req.postDataJSON());
     if (req.method() === "POST" && new URL(req.url()).pathname === "/api/web2/publishing-prepare") {
       prepareBodies.push(JSON.parse(req.postData() ?? "{}") as { ownerWallet?: string });
     }
   });
   try {
-    const { heading, initiateWindow } = await driveToPublishApproval(page, ctx, fDefault);
+    const { heading, initiateWindow } = await driveToPublishApproval(page, ctx, fDefault, async typed => {
+      signed.push(typed);
+      await held;
+    });
     await expect(page.getByLabel("Publishing owner wallet")).toHaveCount(0);
     expect(prepareBodies).toHaveLength(0);
 
@@ -115,17 +160,430 @@ test("fresh-install publishing approval omits editable owner input and binds con
     await expect(page.getByLabel("Publishing owner wallet")).toHaveCount(0);
     expect(prepareBodies).toHaveLength(0);
 
-    await initiateWindow("Approve");
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await expect(approve).toHaveCount(0);
+    let unblock!: () => void;
+    const waiting = new Promise<void>(resolve => { unblock = resolve; });
+    await page.route("**/api/web2/publishing-prepare", async route => {
+      const response = await route.fetch();
+      await waiting;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.getByRole("button", { name: "Review limits" }).click();
+    await expect.poll(async () => Boolean((await fDefault.state()).publishing)).toBe(true);
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByText("Songs", { exact: true })).toHaveCount(0);
+    unblock();
+    await expect(approve).toBeEnabled();
+    const reviewed = await fDefault.state();
+    await expectTerms(page, reviewed);
+    expect(signed).toHaveLength(0);
+    expect(authorizations).toHaveLength(0);
+    for (const [width, height, rail] of [[1440, 900, true], [390, 844, false]] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(setupLayoutProblems, { rail })).toEqual([]);
+    }
+
+    // The driver remounts the previously prepared original with POSTs closed.
+    await page.reload();
+    await expectTerms(page, reviewed);
+    await expect(approve).toBeEnabled();
+    expect(prepareBodies).toHaveLength(1);
+    const signing = initiateWindow("Approve");
+    await expect.poll(() => signed.length).toBe(1);
+    await expectTerms(page, reviewed);
+    expect(signed).toEqual([reviewed.publishing!.typedData]);
+    expect(authorizations).toHaveLength(0);
+    expect((await fDefault.state()).publishing).toEqual(reviewed.publishing);
+    release();
+    await signing;
     await skipTelegramStep(page);
     await expect(heading("Your community is live")).toBeVisible({ timeout: 15000 });
     expect(prepareBodies).toHaveLength(1);
+    expect(authorizations).toEqual([expect.objectContaining({
+      revision: reviewed.revision, requestDigest: reviewed.publishing!.requestDigest, reviewed: true,
+    })]);
+    expect((await fDefault.state()).publishing).toMatchObject({
+      selection: reviewed.publishing!.selection, authorization: reviewed.publishing!.authorization,
+      typedData: reviewed.publishing!.typedData, live: true, authorized: true,
+    });
     expect(prepareBodies[0]!.ownerWallet?.toLowerCase()).toBe(fDefault.prepareInput.controller.toLowerCase());
     expect((await fDefault.state()).publishing?.authorization.ownerWallet.toLowerCase()).toBe(
       fDefault.prepareInput.controller.toLowerCase(),
     );
   } finally {
+    release();
     await ctx.close();
     await fDefault.close();
+    process.chdir(previous);
+  }
+});
+
+for (const change of ["revision", "limits", "expiry", "invalid grant", "wrong window", "during MOSS"] as const) {
+  test(`Approval 3 refuses a changed preparation (${change})`, async ({ page, context }) => {
+    test.setTimeout(180000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const f = await hostedWizardFixture({
+      publishing: true,
+      grantPostFeeWei: "9007199254740993",
+      signingOrigin: "https://signing.fixture.example",
+      scriptedInstallation: true,
+    });
+    try {
+      const { heading } = await driveToPublishApproval(page, context, f, async () => {
+        if (change === "during MOSS") {
+          await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+        }
+      });
+      const approve = page.getByRole("button", { name: "Approve", exact: true });
+      const popups: Page[] = [];
+      let navigations = 0;
+      let posts = 0;
+      page.on("popup", popup => popups.push(popup));
+      context.on("request", req => {
+        if (req.isNavigationRequest() && new URL(req.url()).pathname === "/operator-signing") navigations++;
+      });
+      page.on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith("/api/web2/publishing-authorize")) posts++;
+      });
+      await expect(approve).toHaveCount(0);
+      await page.getByRole("button", { name: "Review limits" }).click();
+      await expect(approve).toBeEnabled();
+      const reviewed = await f.state();
+      await expectTerms(page, reviewed);
+      expect(reviewed.publishing?.authorized).toBe(false);
+      expect(popups).toHaveLength(0);
+
+      if (change === "revision") {
+        // Another tab re-prepares even the same grant. The old review cannot sign.
+        const refreshed = await f.send("publishing-prepare", {
+          ownerWallet: f.prepareInput.controller, rolesReviewed: true,
+        });
+        expect(refreshed.revision).toBeGreaterThan(reviewed.revision);
+        expect(refreshed.publishing).toEqual(reviewed.publishing);
+      } else if (change === "expiry") {
+        await page.clock.setFixedTime(reviewed.publishing!.authorization.expiresAt * 1000);
+      } else if (change !== "during MOSS") {
+        await page.route("**/api/web2/state", async route => {
+          const response = await route.fetch();
+          const body = await response.json();
+          const pub = body.view.publishing;
+          if (change === "wrong window") {
+            pub.typedData.message.expiresAt = String(pub.authorization.expiresAt + 1);
+            pub.requestDigest = hashJson(pub.typedData);
+          } else {
+            pub.selection.grant.limits.songs = 4;
+            if (change === "limits") {
+              // The native request digest does not cover a limits-only replacement.
+              const { sha256: _old, ...grant } = pub.selection.grant;
+              pub.selection.grant.sha256 = hashJson(grant);
+            }
+          }
+          await route.fulfill({ response, json: body });
+        }, { times: 1 });
+      }
+      if (change === "revision" || change === "limits" || change === "during MOSS") {
+        await approve.click();
+        await expect(heading("Setup stopped")).toBeVisible();
+      } else {
+        if (change !== "expiry") await page.reload();
+        await expect(page.getByRole("alert")).toContainText("Publishing limits");
+        await expect(approve).toHaveCount(0);
+      }
+      await expect(page.getByText("Songs", { exact: true })).toHaveCount(0);
+      expect(navigations).toBe(change === "during MOSS" ? 1 : 0);
+      if (change === "revision" || change === "limits" || change === "during MOSS") {
+        expect(popups).toHaveLength(1);
+        await expect.poll(() => popups[0]!.isClosed()).toBe(true);
+        if (change !== "during MOSS") expect(popups[0]!.url()).toBe("about:blank");
+      } else expect(popups).toHaveLength(0);
+      expect(posts).toBe(0);
+      expect((await f.state()).publishing?.authorized).toBe(false);
+    } finally {
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
+function barrier() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const scenario of ["slow", "denied", "changed", "driver denied", "driver drift", "closed", "replaced", "second child", "failed commit", "expires in MOSS", "session after MOSS"] as const) {
+  test(`supervised Approval 3 with real browser and driver (${scenario})`, async ({ page, context }, info) => {
+    test.setTimeout(180_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    const signingOrigin = "https://signing.fixture.example";
+    const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, contractController: true,
+      preVerifyDns: false, preVerifySpeech: true, signingOrigin, grantPostFeeWei: "9007199254740993" });
+    const events: DriverEvent[] = [];
+    const signed: unknown[] = [];
+    const popups: Page[] = [];
+    const notices: string[] = [];
+    const posts: string[] = [];
+    const prompts: boolean[] = [];
+    const release = barrier();
+    const read = barrier();
+    const resumeRead = barrier();
+    let intercept = false, ended = false, pairs = 0;
+    let result: ReturnType<typeof runWizardDriverFlow> | undefined;
+    try {
+      const selected = await f.send("dns-select", { name: f.communityName, hostname: f.communityHostname });
+      const challenge = selected.dns!.challenge!;
+      f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
+      f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
+      expect((await f.send("dns-check", {})).dns?.routing).toBe("answers");
+      const { heading } = await driveToPublishApproval(page, context, f, async typed => {
+        signed.push(typed);
+        await release.promise;
+      });
+      const original = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+      const handoff = publishingHandoff(await mkdtemp(join(f.directory, "handoff-")), original);
+      // Pairing is simulated on the fixture channel. All state and action
+      // requests use the mounted Wizard and the driver's real POST gate.
+      await page.route(f.origin + "/", route => route.fulfill({ contentType: "text/html",
+        body: '<form action="/pair" method="post"><input name="code"><button>Connect</button></form>' }));
+      await page.route(f.origin + "/pair", route => {
+        pairs++;
+        return route.fulfill({ status: 303, headers: { location: "/?setup=linux-web2" } });
+      });
+      await page.route(f.origin + "/api/web2/state", async route => {
+        if (ended) return route.fulfill({ status: 403, json: { error: "operator_authorization_required" } });
+        if (!intercept) return route.continue();
+        intercept = false;
+        read.resolve();
+        await resumeRead.promise;
+        if (scenario === "denied")
+          return route.fulfill({ status: 403, json: { error: "operator_authorization_required" } });
+        if (scenario === "driver denied" || scenario === "driver drift") {
+          // Return the valid HTTP review, then let the independent driver
+          // read see a lost pairing or a newly superseded preparation.
+          const response = await route.fetch();
+          if (scenario === "driver denied") await context.clearCookies();
+          else await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+          return route.fulfill({ response });
+        }
+        if (scenario === "changed") {
+          const response = await route.fetch();
+          const body = await response.json();
+          body.view.revision++;
+          return route.fulfill({ response, json: body });
+        }
+        return route.continue();
+      });
+      await context.route(url => url.origin === signingOrigin && url.pathname === "/operator-signing", async route => {
+        prompts.push(handoff.spent() && handoff.matches());
+        if (scenario === "failed commit") return route.fulfill({ status: 503, contentType: "text/html", body: "Unavailable" });
+        await route.fallback();
+      });
+      page.on("popup", popup => popups.push(popup));
+      page.on("request", req => {
+        if (req.method() === "POST" && req.url().startsWith(f.origin + "/api/web2/"))
+          posts.push(new URL(req.url()).pathname.split("/").pop()!);
+      });
+      const browser = await bindWizardBrowser(f.origin, context);
+      const run = () => runWizardDriverFlow({
+        origin: f.origin, input: handoff.input(), browser, sound: false, pollIntervalMs: 50,
+        stepTimeoutMs: 60_000, promptTimeoutMs: 60_000,
+        emit(event) {
+          events.push(event);
+          if (event.event === "progress" && event.step === "approve_publish") intercept = true;
+          handoff.health(event);
+        },
+        notify: async () => {
+          notices.push(popups[0]?.isClosed() ? "closed" : popups[0]?.url() ?? "missing");
+          return true;
+        },
+      });
+      result = run();
+      await Promise.race([read.promise, result.then(() => { throw Error("driver stopped before pre-sign read"); })]);
+      expect(events.at(-1)?.step).toBe("approve_publish");
+      await expect.poll(() => popups.length).toBe(1);
+      const child = popups[0]!;
+      if (scenario === "slow") await delay(16_000);
+      expect(child.url()).toBe("about:blank");
+      expect(child.isClosed()).toBe(false);
+      expect(handoff.spent()).toBe(false);
+      expect([...prompts, ...notices, ...signed, ...posts]).toEqual([]);
+      await expectTerms(page, original);
+      if (scenario === "closed") await child.close();
+      if (scenario === "replaced") await child.goto("about:blank#replaced");
+      if (scenario === "second child") {
+        const other = page.waitForEvent("popup");
+        await page.evaluate(() => { window.open("about:blank", "_blank"); });
+        await (await other).close();
+      }
+      resumeRead.resolve();
+
+      const reached = scenario === "slow" || scenario === "expires in MOSS" || scenario === "session after MOSS";
+      if (reached) {
+        await expect.poll(() => signed.length, { timeout: 15_000 }).toBe(1);
+        await expect.poll(() => notices).toEqual([signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(f.origin)]);
+        await expectTerms(page, original);
+        expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
+        expect(signed).toEqual([original.publishing!.typedData]);
+        expect(prompts).toEqual([true]);
+        expect(posts).toEqual([]);
+        if (scenario === "expires in MOSS") {
+          await page.clock.setFixedTime(original.publishing!.authorization.expiresAt * 1000);
+          await expect.poll(() => child.isClosed()).toBe(true);
+        }
+        ended = scenario === "session after MOSS";
+        release.resolve();
+      }
+      const outcome = await result;
+      if (scenario === "driver denied" || scenario === "denied" || ended) expect(outcome.reason).toBe("session_ended");
+      if (scenario === "denied" || ended) await expect(heading("Setup session ended")).toBeVisible();
+      if (scenario === "driver drift") expect(outcome.reason).toBe("handoff_unverified");
+      if (scenario === "changed") await expect(heading("Setup stopped")).toBeVisible();
+      if (scenario === "slow") {
+        expect(outcome.exitCode).toBe(0);
+        await expect(heading("Your community is live")).toBeVisible();
+      } else expect(outcome.exitCode).not.toBe(0);
+      await expect.poll(() => child.isClosed()).toBe(true);
+      const spent = reached || scenario === "failed commit";
+      expect(handoff.spent()).toBe(spent);
+      if (spent) expect((await run()).reason).toBe("handoff_unverified");
+      expect(pairs).toBe(1);
+      expect(popups).toHaveLength(scenario === "second child" ? 2 : 1);
+      expect(prompts).toEqual(spent ? [true] : []);
+      expect(notices).toHaveLength(reached ? 1 : 0);
+      expect(signed).toHaveLength(reached ? 1 : 0);
+      expect(events.filter(event => event.event === "waiting").map(event => event.gate))
+        .toEqual(reached ? ["enable_publishing"] : []);
+      expect(posts).toEqual(scenario === "slow" ? ["publishing-authorize", "publishing-attach"] : []);
+      expect(f.attachmentEffects()).toBe(scenario === "slow" ? 1 : 0);
+      expect((await f.state()).publishing).toMatchObject({
+        typedData: original.publishing!.typedData, selection: original.publishing!.selection,
+        authorized: scenario === "slow", attached: scenario === "slow",
+      });
+      await info.attach("supervised-publishing.json", { contentType: "application/json",
+        body: JSON.stringify({ scenario, outcome, pairs, prompts, posts, notices: notices.length,
+          requests: signed.length, events: events.map(({ event, step, gate }) => ({ event, step, gate })) }) });
+    } finally {
+      resumeRead.resolve();
+      release.resolve();
+      if (result) {
+        await page.close();
+        await result.catch(() => {});
+      }
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
+for (const skewMinutes of [-2, 2] as const) {
+  test(`Approval 3 tolerates ${skewMinutes > 0 ? "+2m" : "-2m"} browser clock skew from server preparation`, async ({
+    browser,
+  }) => {
+    test.setTimeout(180_000);
+    const previous = process.cwd();
+    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+    // Use a 90s grant window for +2m so an unanchored +120s browser clock
+    // prematurely trips expiresAt, while -2m trips now < validFrom
+    // (fixture validFrom is serverNow - 60).
+    const f = await hostedWizardFixture({
+      publishing: true,
+      grantWindowSeconds: skewMinutes > 0 ? 90 : 3600,
+      grantPostFeeWei: "9007199254740993",
+      signingOrigin: "https://signing.fixture.example",
+      scriptedInstallation: true,
+    });
+    const ctx = await browser.newContext({ timezoneId: "Asia/Tbilisi" });
+    const page = await ctx.newPage();
+    try {
+      await page.clock.setFixedTime(Date.now() + skewMinutes * 60_000);
+      const { heading, initiateWindow } = await driveToPublishApproval(page, ctx, f);
+      const approve = page.getByRole("button", { name: "Approve", exact: true });
+      await expect(approve).toHaveCount(0);
+      await page.getByRole("button", { name: "Review limits" }).click();
+      await expect(approve).toBeEnabled();
+      const reviewed = await f.state();
+      await expectTerms(page, reviewed);
+      await page.reload();
+      await expectTerms(page, reviewed);
+      await expect(approve).toBeEnabled();
+      await initiateWindow("Approve");
+      await skipTelegramStep(page);
+      await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+      expect((await f.state()).publishing).toMatchObject({
+        authorized: true,
+        attached: true,
+        live: true,
+      });
+    } finally {
+      await ctx.close();
+      await f.close();
+      process.chdir(previous);
+    }
+  });
+}
+
+test("Approval 3 expired unauthorized preparation shows honest expired refusal on reload without auto-POST or stale signing", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({
+    publishing: true,
+    grantWindowSeconds: 30,
+    grantPostFeeWei: "9007199254740993",
+    signingOrigin: "https://signing.fixture.example",
+    scriptedInstallation: true,
+  });
+  const ctx = await browser.newContext({ timezoneId: "Asia/Tbilisi" });
+  const page = await ctx.newPage();
+  const posts: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && req.url().startsWith(f.origin + "/api/web2/")) {
+      posts.push(new URL(req.url()).pathname.split("/").pop()!);
+    }
+  });
+  try {
+    const { heading } = await driveToPublishApproval(page, ctx, f);
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await page.getByRole("button", { name: "Review limits" }).click();
+    await expect.poll(async () => Boolean((await f.state()).publishing)).toBe(true);
+    await f.waitForGrantExpiry();
+    const afterExpiry = await f.state();
+    expect(afterExpiry.publishing).toMatchObject({
+      authorized: false,
+      live: false,
+      attached: false,
+      pending: false,
+      grantAttached: false,
+      activationPending: false,
+    });
+    const postsBeforeReload = posts.length;
+    await page.reload();
+    await expect(heading("Turn on publishing")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText(
+      "Publishing limits expired. Update the host publishing grant to continue.",
+    );
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Review limits", exact: true })).toHaveCount(0);
+    const main = page.getByRole("main");
+    await expect(main.getByText("Songs", { exact: true })).toHaveCount(0);
+    await expect(main.getByText("Storage", { exact: true })).toHaveCount(0);
+    await expect(main.getByText("Limits", { exact: true })).toHaveCount(0);
+    expect(posts.slice(postsBeforeReload)).toEqual([]);
+    for (const [width, height, rail] of [
+      [1440, 900, true],
+      [390, 844, false],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(setupLayoutProblems, { rail }), `expired-reload at ${width}`).toEqual([]);
+    }
+  } finally {
+    await ctx.close();
+    await f.close();
     process.chdir(previous);
   }
 });

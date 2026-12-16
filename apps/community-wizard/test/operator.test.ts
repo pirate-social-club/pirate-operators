@@ -117,11 +117,16 @@ test("operator configuration requires explicit private state and a separate runn
     [],
     ["--state-dir", "relative"],
     [...f.args, "--cloudflare-auth", "other"],
+    [...f.args, "--cf-profile", "default"],
     ["--state-dir", f.state, "--runner-secrets-path", settings.secretPath],
     [...f.args, "--infisical-site", "https://wrong.invalid"],
     [...f.args, "--port", "0"],
   ])
     await assert.rejects(() => operatorOptions(args, f.env));
+  await assert.rejects(
+    () => operatorOptions([...f.args, "--cloudflare-auth", "cf-login"], f.env),
+    /Cloudflare cf-login authentication is removed\. Use api-token with CLOUDFLARE_API_TOKEN in the folder given to --runner-secrets-path\./,
+  );
   await writeFile(join(f.state, "runner.lock"), "1\n", { mode: 0o600 });
   await assert.rejects(() => operatorOptions(f.args, f.env), /locked/);
   assert.equal(await readFile(join(f.state, "runner.lock"), "utf8"), "1\n");
@@ -185,100 +190,108 @@ test("operator --check is nonsecret and does not authenticate, start or mutate s
   assert.ok(!run.output().includes(ambient));
 });
 
-for (const mode of ["api-token", "cf-login"]) {
-  test(`actual launcher starts the real runner with ${mode} and keeps credentials out of argv/output`, async (t) => {
-    const f = await fixture(t);
-    const probe = createServer();
-    await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
-    const address = probe.address();
-    assert.ok(address && typeof address !== "string");
-    const port = address.port;
-    await new Promise<void>((done) => probe.close(() => done()));
-    const run = await start(f, [
-      "--cloudflare-auth",
-      mode,
-      "--port",
-      String(port),
-    ]);
-    t.after(async () => {
-      if (run.child.exitCode === null) run.child.kill("SIGKILL");
-      await run.finished;
-    });
-    const response = await launcherState(run, port);
-    assert.ok(response?.ok, run.output());
-    const state = await response.json();
-    assert.equal(state.capabilities.cloudflare, true);
-    assert.equal(state.capabilities.stateProtection, true);
-    assert.equal(state.settings.name, JSON.parse(f.setup).settings.name);
-    assert.equal(state.deployment, "failed");
-    assert.equal(state.settings.moderationMode, "independent");
-    assert.equal(await readFile(join(f.state, "setup.json"), "utf8"), f.setup);
-    const trace = JSON.parse(await readFile(f.infisicalTrace, "utf8"));
-    assert.equal(trace.cwd, f.state);
-    for (const flag of [
-      "--include-imports=false",
-      "--expand=false",
-      "--recursive=false",
-      "--secret-overriding=false",
-    ])
-      assert.ok(trace.args.includes(flag));
+test("actual launcher starts the real runner with api-token and keeps credentials out of argv/output", async (t) => {
+  const f = await fixture(t);
+  const probe = createServer();
+  await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
+  const address = probe.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((done) => probe.close(() => done()));
+  const run = await start(f, [
+    "--cloudflare-auth",
+    "api-token",
+    "--port",
+    String(port),
+  ]);
+  t.after(async () => {
+    if (run.child.exitCode === null) run.child.kill("SIGKILL");
+    await run.finished;
+  });
+  const response = await launcherState(run, port);
+  assert.ok(response?.ok, run.output());
+  const state = await response.json();
+  assert.equal(state.capabilities.cloudflare, true);
+  assert.equal(state.capabilities.stateProtection, true);
+  assert.equal(state.settings.name, JSON.parse(f.setup).settings.name);
+  assert.equal(state.deployment, "failed");
+  assert.equal(state.settings.moderationMode, "independent");
+  assert.equal(await readFile(join(f.state, "setup.json"), "utf8"), f.setup);
+  const trace = JSON.parse(await readFile(f.infisicalTrace, "utf8"));
+  assert.equal(trace.cwd, f.state);
+  for (const flag of [
+    "--include-imports=false",
+    "--expand=false",
+    "--recursive=false",
+    "--secret-overriding=false",
+  ])
+    assert.ok(trace.args.includes(flag));
+  for (const name of [
+    "CLOUDFLARE_API_TOKEN",
+    "PIRATE_WIZARD_STATE_PASSWORD",
+    "OPENAI_API_KEY",
+    "INFISICAL_TOKEN",
+    "INFISICAL_CLIENT_SECRET",
+  ])
+    assert.ok(!trace.env.includes(name));
+  await assert.rejects(() => access(f.cfTrace));
+  for (const value of [password, token, ambient]) {
+    assert.ok(!JSON.stringify(trace.args).includes(value));
+    assert.ok(!run.output().includes(value));
+    assert.ok(!JSON.stringify(state).includes(value));
+  }
+  // The process replacements retain the runner PID for graceful shutdown.
+  const pid = Number(await readFile(join(f.state, "runner.lock"), "utf8"));
+  assert.equal(pid, run.child.pid);
+  if (process.platform === "linux") {
+    const names = (await readFile(`/proc/${pid}/environ`, "utf8"))
+      .split("\0")
+      .map((entry) => entry.split("=", 1)[0]);
     for (const name of [
-      "CLOUDFLARE_API_TOKEN",
-      "PIRATE_WIZARD_STATE_PASSWORD",
       "OPENAI_API_KEY",
       "INFISICAL_TOKEN",
       "INFISICAL_CLIENT_SECRET",
     ])
-      assert.ok(!trace.env.includes(name));
-    if (mode === "cf-login") {
-      const cf = JSON.parse(await readFile(f.cfTrace, "utf8"));
-      assert.deepEqual(cf.args, ["auth", "whoami", "--profile", "default"]);
-      assert.equal(cf.cwd, f.state);
-      assert.ok(!cf.env.includes("PIRATE_WIZARD_STATE_PASSWORD"));
-      assert.ok(!cf.env.includes("CLOUDFLARE_API_TOKEN"));
-    } else await assert.rejects(() => access(f.cfTrace));
-    for (const value of [password, token, ambient]) {
-      assert.ok(!JSON.stringify(trace.args).includes(value));
-      assert.ok(!run.output().includes(value));
-      assert.ok(!JSON.stringify(state).includes(value));
-    }
-    // The process replacements retain the runner PID for graceful shutdown.
-    const pid = Number(await readFile(join(f.state, "runner.lock"), "utf8"));
-    assert.equal(pid, run.child.pid);
-    if (process.platform === "linux") {
-      const names = (await readFile(`/proc/${pid}/environ`, "utf8"))
-        .split("\0")
-        .map((entry) => entry.split("=", 1)[0]);
-      for (const name of [
-        "OPENAI_API_KEY",
-        "INFISICAL_TOKEN",
-        "INFISICAL_CLIENT_SECRET",
-      ])
-        assert.ok(!names.includes(name));
-    }
-    run.child.kill("SIGTERM");
-    assert.equal(await run.finished, 0);
-    await assert.rejects(() => access(join(f.state, "runner.lock")));
-  });
-}
+      assert.ok(!names.includes(name));
+  }
+  run.child.kill("SIGTERM");
+  assert.equal(await run.finished, 0);
+  await assert.rejects(() => access(join(f.state, "runner.lock")));
+});
 
-test("launcher refuses failed/expired/wrong-account cf sessions and missing injected secrets without leaking CLI output", async (t) => {
-  for (const behavior of [
-    "unauthenticated",
-    "expired",
-    "wrong-account",
-    "error",
-    "missing-password",
-    "missing-token",
-  ]) {
+test("launcher refuses --cloudflare-auth cf-login in plain words and rejects --cf-profile without invoking infisical or cf", async (t) => {
+  const f = await fixture(t);
+  const runCfLogin = await start(f, ["--cloudflare-auth", "cf-login"]);
+  assert.equal(await runCfLogin.finished, 1);
+  assert.match(
+    runCfLogin.output(),
+    /Cloudflare cf-login authentication is removed\. Use api-token with CLOUDFLARE_API_TOKEN in the folder given to --runner-secrets-path\./,
+  );
+  await assert.rejects(() => access(f.infisicalTrace));
+  await assert.rejects(() => access(f.cfTrace));
+  await assert.rejects(() => access(join(f.state, "runner.lock")));
+  assert.equal(await readFile(join(f.state, "setup.json"), "utf8"), f.setup);
+  for (const value of [password, token, ambient])
+    assert.ok(!runCfLogin.output().includes(value));
+
+  const runStaleProfile = await start(f, ["--cf-profile", "default"]);
+  assert.equal(await runStaleProfile.finished, 1);
+  await assert.rejects(() => access(f.infisicalTrace));
+  await assert.rejects(() => access(f.cfTrace));
+  await assert.rejects(() => access(join(f.state, "runner.lock")));
+  assert.equal(await readFile(join(f.state, "setup.json"), "utf8"), f.setup);
+  for (const value of [password, token, ambient])
+    assert.ok(!runStaleProfile.output().includes(value));
+});
+
+test("launcher refuses missing injected api-token secrets without leaking credentials", async (t) => {
+  for (const behavior of ["missing-password", "missing-token"]) {
     const f = await fixture(t, behavior);
-    const run = await start(f, [
-      "--cloudflare-auth",
-      behavior === "missing-token" ? "api-token" : "cf-login",
-    ]);
+    const run = await start(f, ["--cloudflare-auth", "api-token"]);
     assert.equal(await run.finished, 1, behavior);
     for (const value of [password, token, ambient])
       assert.ok(!run.output().includes(value));
+    await assert.rejects(() => access(f.cfTrace));
     await assert.rejects(() => access(join(f.state, "runner.lock")));
     assert.equal(await readFile(join(f.state, "setup.json"), "utf8"), f.setup);
   }

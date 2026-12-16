@@ -2,7 +2,6 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { statePassword } from "../infra/protected-data.ts";
 import {
-  cfLoginToken,
   credential,
   executable,
   operatorEnvironment,
@@ -36,10 +35,6 @@ async function main() {
   const tsx = fileURLToPath(import.meta.resolve("tsx"));
   if (!injected) {
     const infisical = await executable("infisical", env);
-    if (options.mode === "cf-login")
-      console.log(
-        "Using the selected personal cf login. Its account permissions are not restricted to this community's resource prefix.",
-      );
     // No ambient tokens/passwords or Node options enter the injection command.
     // Process replacement preserves terminal signals instead of adding a shell.
     process.chdir(options.directory);
@@ -81,8 +76,6 @@ async function main() {
         options.port,
         "--cloudflare-auth",
         options.mode,
-        "--cf-profile",
-        options.cfProfile,
         "--infisical-site",
         options.site,
         ...(options.profile ? ["--infisical-profile", options.profile] : []),
@@ -91,10 +84,11 @@ async function main() {
     );
   } else {
     const password = statePassword();
-    const token =
-      options.mode === "cf-login"
-        ? await cfLoginToken(options, process.env)
-        : credential(process.env.CLOUDFLARE_API_TOKEN);
+    if (options.mode !== "api-token")
+      throw new OperatorError(
+        "Cloudflare cf-login authentication is removed. Use api-token with CLOUDFLARE_API_TOKEN in the folder given to --runner-secrets-path.",
+      );
+    const token = credential(process.env.CLOUDFLARE_API_TOKEN);
     // The dedicated trusted Infisical folder supplies only the password and,
     // in token mode, a Cloudflare token. Do not forward arbitrary injected keys.
     Object.assign(env, {

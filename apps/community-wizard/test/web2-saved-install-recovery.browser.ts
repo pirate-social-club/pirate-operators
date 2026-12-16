@@ -178,6 +178,7 @@ async function prepareGen2InstallApproval(
 
   // Fresh Approval 3 (Turn on publishing), then gen-2 Approval 2 (Install).
   await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Review limits" }).click();
   await initiateWindow("Approve");
   await expect(heading("Install on this server")).toBeVisible({ timeout: 15_000 });
   const preparedGen2 = await f.state();
@@ -428,7 +429,7 @@ test("a publishing action's coded 403 shows its error while the pairing stays ac
     const denial = page.waitForResponse((response) => response.url().endsWith("/api/web2/publishing-prepare"));
     const stateRead = page.waitForResponse((response) => response.url().endsWith("/api/web2/state") &&
       response.request().method() === "GET" && response.ok(), { timeout: 5_000 });
-    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await page.getByRole("button", { name: "Review limits", exact: true }).click();
     const [reply] = await Promise.all([
       denial,
       stateRead,
@@ -437,7 +438,7 @@ test("a publishing action's coded 403 shows its error while the pairing stays ac
     expect(reply.status()).toBe(403);
     await expect(page.locator(`[data-error-code="${code}"]`)).toBeVisible();
     await expect(page.getByText(
-      "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+      "Publishing limits expired. Update the host publishing grant to continue.",
       { exact: true },
     )).toBeVisible();
   } finally {
