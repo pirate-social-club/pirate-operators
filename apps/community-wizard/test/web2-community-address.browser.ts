@@ -47,6 +47,10 @@ async function runner(
     dispose() {},
   };
   f.inputs.signingOrigin = signingOrigin;
+  const preflights: { signingOrigin: string; openerOrigin: string }[] = [];
+  f.inputs.checkSigningOrigin = async (input) => {
+    preflights.push(input);
+  };
   const web2 = await f.open();
   const server = createWizardServer(
     undefined,
@@ -80,18 +84,19 @@ async function runner(
     }),
   );
   const writes: { action: string; body: unknown }[] = [];
+  const preflightRequests: unknown[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && request.url().startsWith(local + "/api/web2/"))
-      writes.push({
-        action: new URL(request.url()).pathname.split("/").pop()!,
-        body: request.postDataJSON(),
-      });
+    if (request.method() === "POST" && request.url().startsWith(local + "/api/web2/")) {
+      const action = new URL(request.url()).pathname.split("/").pop()!;
+      if (action === "signing-preflight") preflightRequests.push(request.postDataJSON());
+      else writes.push({ action, body: request.postDataJSON() });
+    }
   });
   await page.goto(local + "/?setup=linux-web2");
   await page.getByLabel("Community name").fill("Sound club");
   await button(page, "Continue").click();
   await expect(page.getByRole("heading", { name: kinds.length ? "Domains" : "Addresses" })).toBeVisible();
-  return { ...f, web2, writes };
+  return { ...f, web2, writes, preflights, preflightRequests, local };
 }
 
 const test = base.extend<{ start: (kinds: Kind[], dns?: boolean) => ReturnType<typeof runner> }>({
@@ -245,6 +250,8 @@ test("explicitly removing the verified domain allows a named choice and a lost r
     { action: "prepare", body: { revision, ...roles, communityAddress: { kind: "ens", name: "sound.eth" } } },
     { action: "resume-prepare", body: { revision: retained } },
   ]);
+  expect(f.preflightRequests).toEqual([expect.objectContaining({ openerOrigin: f.local })]);
+  expect(f.preflights).toEqual([{ signingOrigin, openerOrigin: f.local }]);
   expect(f.attempts[1]).toEqual(f.attempts[0]);
   expect(f.web2.snapshot().selection?.origin).toBe(origin);
 });
