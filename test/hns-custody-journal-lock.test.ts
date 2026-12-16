@@ -50,8 +50,14 @@ if (mode === "hold") {
   await journal.withLock(async () => {
     await journal.beforePatch(${JSON.stringify(PENDING)}, null);
     process.stdout.write("held\\n");
-    await new Promise(() => setInterval(() => {}, 1000));
+    // The parent keeps this pipe open until SIGKILL. Its end listener must
+    // retain the suspended callback and the FileHandle holding the flock.
+    await new Promise((resolve) => {
+      process.stdin.once("end", resolve);
+      process.stdin.resume();
+    });
   });
+  process.exit(0);
 }
 process.stdout.write("ready\\n");
 await new Promise((resolve) => process.stdin.once("data", resolve));
