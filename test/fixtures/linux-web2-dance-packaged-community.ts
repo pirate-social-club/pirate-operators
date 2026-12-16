@@ -17,6 +17,7 @@ import {
   type Socket,
 } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   chmod,
@@ -497,8 +498,9 @@ async function startLocalAnvil() {
       "expected anvil genesis timestamp to match this spawned child",
     );
 
-    async function rpc(method: string, params: unknown[] = []) {
+    async function rpc(method: string, params: unknown[] = [], signal?: AbortSignal) {
       const res = await fetch(rpcUrl, {
+        signal,
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -1031,11 +1033,50 @@ async function renderUploadedMp4WithProductionProcessor(
   }
 }
 
+// Anvil can reply to a raw send before including it. Mining on that reply
+// can mine the post itself, leaving the confirmed head one block behind.
+export async function minePostConfirmation(
+  hashes: string[],
+  rpc: (method: string, params: unknown[], signal: AbortSignal) => Promise<unknown>,
+  signal = AbortSignal.timeout(5_000),
+) {
+  if (!hashes.length) return;
+  const blocks = new Map<bigint, string>();
+  for (const hash of hashes) {
+    for (;;) {
+      const receipt = await rpc("eth_getTransactionReceipt", [hash], signal) as
+        { transactionHash: string; status: string; blockNumber: string; blockHash: string } | null;
+      if (receipt === null) {
+        await delay(20, undefined, { signal });
+        continue;
+      }
+      assert(
+        receipt?.transactionHash === hash && receipt.status === "0x1" &&
+        /^0x[0-9a-f]+$/i.test(receipt.blockNumber) &&
+        /^0x[0-9a-f]{64}$/i.test(receipt.blockHash),
+        "fixture_post_receipt_invalid",
+      );
+      const height = BigInt(receipt.blockNumber);
+      assert(!blocks.has(height) || blocks.get(height) === receipt.blockHash,
+        "fixture_post_receipt_invalid");
+      blocks.set(height, receipt.blockHash);
+      break;
+    }
+  }
+  await rpc("evm_mine", [], signal);
+  for (const [height, parent] of blocks) {
+    const number = "0x" + (height + 1n).toString(16);
+    const child = await rpc("eth_getBlockByNumber", [number, false], signal) as
+      { number: string; parentHash: string } | null;
+    assert(child?.number === number && child.parentHash === parent, "fixture_post_successor_missing");
+  }
+}
+
 async function startLocalExternalFixtures(options: {
   peer: string;
   rpcUpstreamUrl: string;
   postsContract: Address;
-  mineConfirmation(): Promise<unknown>;
+  mineConfirmation(hashes: string[]): Promise<void>;
   ipfsDocs: Map<string, Uint8Array>;
   rewardsExternal: SimulatedRewardExternals;
   canonicalSong: {
@@ -1127,13 +1168,13 @@ async function startLocalExternalFixtures(options: {
         const replyBytes = Buffer.from(await upstream.arrayBuffer());
         if (postRequestIds.size && upstream.ok) {
           const reply = JSON.parse(replyBytes.toString("utf8"));
-          const accepted = (Array.isArray(reply) ? reply : [reply]).some(
+          const accepted = (Array.isArray(reply) ? reply : [reply]).filter(
             (item) =>
               postRequestIds.has(item.id) &&
               !item.error &&
               /^0x[0-9a-f]{64}$/i.test(item.result),
           );
-          if (accepted) await options.mineConfirmation();
+          if (accepted.length) await options.mineConfirmation(accepted.map((item) => item.result));
         }
         res.writeHead(upstream.status, {
           "content-type":
@@ -2015,7 +2056,7 @@ export async function startPackagedDanceCommunity(options: {
       peer: fixturePeer,
       rpcUpstreamUrl: anvil.rpcUrl,
       postsContract: chain.deployment.posts.address,
-      mineConfirmation: () => anvil.rpc("evm_mine", []),
+      mineConfirmation: (hashes) => minePostConfirmation(hashes, anvil.rpc),
       ipfsDocs: chain.ipfsDocs,
       rewardsExternal,
       canonicalSong: {

@@ -50,6 +50,7 @@ import { danceOperation } from "../packages/dance-chain/v2/wire-shapes.ts";
 import type { RewardCredit } from "../packages/rewards/contracts.ts";
 import { wireDanceReferenceId } from "../services/dance-verdict-publisher-wire.ts";
 import {
+  minePostConfirmation,
   startPackagedDanceCommunity,
   verifyMediaPlaybackProvenance,
   type PackagedDanceCommunity,
@@ -948,6 +949,62 @@ async function submitWatchAndPassRoutineTake(input: {
   );
   return { reviewId: capture.captureId, mediaId, review };
 }
+
+test("the fixture waits for inclusion before mining a shared successor for a batch of posts", async () => {
+  const first = "0x" + "1".repeat(64);
+  const second = "0x" + "2".repeat(64);
+  const blockHash = "0x" + "a".repeat(64);
+  let delayed = true;
+  let mines = 0;
+  let verified = false;
+  await minePostConfirmation([first, second], async (method, params) => {
+    if (method === "eth_getTransactionReceipt") {
+      assert.equal(mines, 0);
+      if (params[0] === second && delayed) {
+        delayed = false;
+        return null;
+      }
+      return { transactionHash: params[0], status: "0x1", blockNumber: "0x17", blockHash };
+    }
+    if (method === "evm_mine") {
+      assert.equal(delayed, false);
+      mines++;
+      return "0x0";
+    }
+    assert.equal(method, "eth_getBlockByNumber");
+    assert.deepEqual(params, ["0x18", false]);
+    assert.equal(mines, 1);
+    verified = true;
+    return { number: "0x18", parentHash: blockHash };
+  });
+  assert.equal(verified, true);
+  assert.equal(mines, 1);
+});
+
+test("the fixture refuses a different receipt, a timeout and a forked successor", async () => {
+  const hash = "0x" + "a".repeat(64);
+  const blockHash = "0x" + "b".repeat(64);
+  const receipt = { transactionHash: hash, blockNumber: "0x17", blockHash, status: "0x1" };
+  let mines = 0;
+  for (const bad of [{ transactionHash: blockHash }, { status: "0x0" }]) {
+    await assert.rejects(minePostConfirmation([hash], async (method) => {
+      if (method === "evm_mine") mines++;
+      return { ...receipt, ...bad };
+    }), /fixture_post_receipt_invalid/);
+  }
+  const deadline = new AbortController();
+  await assert.rejects(minePostConfirmation([hash], async () => {
+    deadline.abort();
+    return null;
+  }, deadline.signal), { name: "AbortError" });
+  assert.equal(mines, 0);
+  await assert.rejects(minePostConfirmation([hash], async (method) => {
+    if (method === "eth_getTransactionReceipt") return receipt;
+    if (method === "evm_mine") return ++mines;
+    return { number: "0x18", parentHash: hash };
+  }), /fixture_post_successor_missing/);
+  assert.equal(mines, 1);
+});
 
 test(
   "installed Web2 Dance V2 on-chain reference registration: owner routine + offer binding -> Pass + reward credit, and member unrewarded routine -> Pass without deadlock",
