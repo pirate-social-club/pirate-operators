@@ -8,9 +8,9 @@ import {
 import {
   CommunitySongController,
   type CommunitySongDraft,
+  type SongReleaseInput,
 } from "../src/media/community-song-controller.ts";
 import { communityHttp } from "../src/media/community-http.ts";
-import type { SongReleaseInput } from "../src/media/reference/src/features/posts/post-composer/types.ts";
 
 const community = "0x" + "1".repeat(64);
 const author = "0x" + "2".repeat(64);
@@ -94,6 +94,9 @@ function input(): SongReleaseInput {
 }
 
 test("CommunitySongController projects reasonCode='publication_fee_exceeds_cap' on processing status only for that exact errorCode and clears otherwise", async () => {
+  let reserved = false;
+  let master = false;
+  let sealed = false;
   let phase = "publication";
   let errorCode: string | null = "publication_fee_exceeds_cap";
   const stems: Record<
@@ -110,9 +113,26 @@ test("CommunitySongController projects reasonCode='publication_fee_exceeds_cap' 
       assert.equal(headers.get("x-csrf-token"), "csrf-fixture");
     }
     if (path === "/api/uploads" && method === "POST") {
+      reserved = true;
       return Response.json({ submissionId, postId, state: "reserved" });
     }
+    if (path === "/api/uploads") {
+      return Response.json({
+        uploads: reserved
+          ? [
+              {
+                submissionId,
+                postId,
+                title: "Fee Wait Song",
+                state: sealed ? phase : master ? "uploaded" : "reserved",
+                jobId: sealed ? jobId : null,
+              },
+            ]
+          : [],
+      });
+    }
     if (path.endsWith("/audio")) {
+      master = true;
       return Response.json({ uploaded: true });
     }
     if (path.endsWith("/stems")) {
@@ -132,6 +152,7 @@ test("CommunitySongController projects reasonCode='publication_fee_exceeds_cap' 
       return Response.json({ sealed: true });
     }
     if (path.endsWith("/seal")) {
+      sealed = true;
       return Response.json({ jobId, postId });
     }
     if (path.startsWith("/api/jobs/")) {
