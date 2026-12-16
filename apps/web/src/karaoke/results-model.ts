@@ -54,7 +54,7 @@ function lines(count: number): string {
 /**
  * The first completion page for a Karaoke take, built only from the server
  * session summary and the client's own combo count. No number is invented:
- * a missing summary or a take with no recognised lyrics shows no score.
+ * a missing summary or a take with no assessed lines shows no score.
  */
 export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCombo: number): KaraokeResultsView {
   if (summary === null) {
@@ -69,7 +69,9 @@ export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCo
       scorePercent: null,
       ...coverage,
       stats: [],
-      note: "No lyrics were detected this time. Check your microphone and try again.",
+      note: summary.uncertainLineCount > 0
+        ? "This take couldn't be measured. Sing again when you're ready."
+        : "No lyrics were detected this time. Check your microphone and try again.",
     };
   }
   const score = clampResultPercent(summary.finalScore * 100);
