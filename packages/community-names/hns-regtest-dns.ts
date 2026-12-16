@@ -2,7 +2,7 @@
 // DNSSEC RRSIG verification) and authenticated hsd JSON-RPC parent observer.
 import { randomInt } from "node:crypto";
 import dgram from "node:dgram";
-import { isIP } from "node:net";
+import { createConnection, isIP } from "node:net";
 import type { DsRecord, ParentChainObservation } from "./hns-ds-lifecycle.ts";
 import { decodeA, decodeAAAA, decodeTXT, encodeName } from "./v4-codec.ts";
 
@@ -18,9 +18,10 @@ export const DNS_TYPE_CODES = {
   RRSIG: 46,
   DNSKEY: 48,
   NSEC3: 50,
+  TLSA: 52,
 } as const;
 
-export type QueryDnsType = "A" | "NS" | "CNAME" | "SOA" | "TXT" | "AAAA" | "DS" | "DNSKEY";
+export type QueryDnsType = "A" | "NS" | "CNAME" | "SOA" | "TXT" | "AAAA" | "DS" | "DNSKEY" | "TLSA";
 
 const RCODE_NAMES: Record<number, string> = {
   0: "NOERROR",
@@ -44,6 +45,13 @@ export interface ParsedRrsig {
   signature: Uint8Array;
 }
 
+export interface ParsedTlsa {
+  usage: number;
+  selector: number;
+  matchingType: number;
+  certificateAssociationData: string;
+}
+
 export interface ParsedDnsRecord {
   name: string;
   type: number;
@@ -55,6 +63,7 @@ export interface ParsedDnsRecord {
     | string
     | string[]
     | ParsedRrsig
+    | ParsedTlsa
     | DsRecord
     | { flags: number; protocol: number; algorithm: number; publicKeyBase64: string };
 }
@@ -180,6 +189,15 @@ function decodeRecordValue(buf: Uint8Array, type: number, rdataOffset: number, r
         signature: buf.slice(signer.nextOffset, sigEnd),
       };
     }
+    case DNS_TYPE_CODES.TLSA: {
+      if (rdlength < 4) return undefined;
+      return {
+        usage: slice[0]!,
+        selector: slice[1]!,
+        matchingType: slice[2]!,
+        certificateAssociationData: Buffer.from(slice.subarray(3)).toString("hex"),
+      };
+    }
     default:
       return undefined;
   }
@@ -239,8 +257,7 @@ function parseDnsResponse(buf: Uint8Array, expectedId: number): DnsQueryResult {
   };
 }
 
-/** Send one UDP DNS query with EDNS0 DO=1 (DNSSEC OK) and parse the full wire response. */
-export function queryDnsUdp(options: {
+export interface DnsWireQueryOptions {
   host: string;
   port: number;
   name: string;
@@ -248,8 +265,15 @@ export function queryDnsUdp(options: {
   rd?: boolean;
   dnssecOk?: boolean;
   timeoutMs?: number;
-}): Promise<DnsQueryResult> {
-  const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
+}
+
+function buildDnsQueryPacket(options: {
+  name: string;
+  type: QueryDnsType;
+  rd: boolean;
+  dnssecOk: boolean;
+}): { id: number; packet: Uint8Array } {
+  const { name, type, rd, dnssecOk } = options;
   const id = randomInt(1, 0xffff);
   const qname = encodeName(name.toLowerCase());
   const packet = new Uint8Array(12 + qname.length + 4 + 11);
@@ -269,6 +293,13 @@ export function queryDnsUdp(options: {
   view.setUint16(opt + 5, 0);
   view.setUint16(opt + 7, dnssecOk ? 0x8000 : 0);
   view.setUint16(opt + 9, 0);
+  return { id, packet };
+}
+
+/** Send one UDP DNS query with EDNS0 DO=1 (DNSSEC OK) and parse the full wire response. */
+export function queryDnsUdp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
+  const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
+  const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
 
   return new Promise((resolve, reject) => {
     const address = host === "localhost" ? "127.0.0.1" : host;
@@ -296,6 +327,64 @@ export function queryDnsUdp(options: {
       reject(err);
     });
     socket.send(packet, port, address);
+  });
+}
+
+/** Send one RFC 1035 Section 4.2.2 2-byte-framed TCP DNS query with EDNS0 DO=1 and parse the full wire response. */
+export function queryDnsTcp(options: DnsWireQueryOptions): Promise<DnsQueryResult> {
+  const { host, port, name, type, rd = true, dnssecOk = true, timeoutMs = 4000 } = options;
+  const { id, packet } = buildDnsQueryPacket({ name, type, rd, dnssecOk });
+  const framed = new Uint8Array(2 + packet.length);
+  new DataView(framed.buffer).setUint16(0, packet.length);
+  framed.set(packet, 2);
+
+  return new Promise((resolve, reject) => {
+    const address = host === "localhost" ? "127.0.0.1" : host;
+    const socket = createConnection({ host: address, port });
+    let settled = false;
+    let received: Buffer = Buffer.alloc(0);
+
+    const finish = (err: Error | null, result?: DnsQueryResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(result!);
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`DNS TCP timeout querying ${name} ${type} at ${address}:${port}`));
+    }, timeoutMs);
+
+    socket.on("connect", () => {
+      socket.write(framed);
+    });
+    socket.on("data", (chunk: Buffer) => {
+      received = received.length === 0 ? Buffer.from(chunk) : Buffer.concat([received, chunk]);
+      if (received.length < 2) return;
+      const expectedLength = received.readUInt16BE(0);
+      if (expectedLength < 12) {
+        finish(new Error(`malformed DNS TCP frame length ${expectedLength} querying ${name} ${type}`));
+        return;
+      }
+      if (received.length < 2 + expectedLength) return;
+      const payload = received.subarray(2, 2 + expectedLength);
+      try {
+        const parsed = parseDnsResponse(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength), id);
+        finish(null, parsed);
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    socket.on("error", (err) => {
+      finish(err);
+    });
+    socket.on("close", () => {
+      if (!settled) {
+        finish(new Error(`DNS TCP connection closed before full response querying ${name} ${type} at ${address}:${port}`));
+      }
+    });
   });
 }
 

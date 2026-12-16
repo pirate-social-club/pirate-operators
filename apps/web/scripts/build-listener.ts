@@ -23,6 +23,9 @@ import {
 
 const appRoot = fileURLToPath(new URL("..", import.meta.url));
 
+export const LISTENER_REDIRECTS =
+  "# Subdomain and DNSLink gateway fallback.\n/* /not-found/index.html 404\n";
+
 function escapeText(value: string) {
   return value
     .replace(/&/g, "&amp;")
@@ -222,10 +225,7 @@ export async function buildListenerRelease(options: BuildListenerOptions) {
   );
   await writeSite("/index.html", index);
   await writeSite("/not-found/index.html", notFound);
-  await writeSite(
-    "/_redirects",
-    "# Subdomain and DNSLink gateway fallback.\n/* /not-found/index.html 404\n",
-  );
+  await writeSite("/_redirects", LISTENER_REDIRECTS);
 
   const digest = async (
     relativePaths: readonly string[],

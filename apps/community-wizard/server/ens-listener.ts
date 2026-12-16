@@ -27,6 +27,7 @@ export interface PublishEnsListenerInput {
   expectedIpns?: string;
   allowCreate: boolean;
   allowLostPublishRecovery?: boolean;
+  onKeyCreated?: (ipns: string) => Promise<void> | void;
   fetcher?: typeof fetch;
 }
 
@@ -229,7 +230,7 @@ async function resolveKeyCustody(
   expectedIpns: string | undefined,
   allowCreate: boolean,
   fetcher: typeof fetch,
-): Promise<string> {
+): Promise<{ ipns: string; created: boolean }> {
   const existingKeys = await listKeys(token, fetcher);
   const existingIpns = findKeyByLabel(existingKeys, keyLabel);
 
@@ -240,7 +241,7 @@ async function resolveKeyCustody(
     if (existingIpns !== expectedIpns) {
       throw new Error("ens_key_mismatch");
     }
-    return existingIpns;
+    return { ipns: existingIpns, created: false };
   }
 
   if (existingIpns !== undefined) {
@@ -261,7 +262,7 @@ async function resolveKeyCustody(
     if (parsed.Name !== keyLabel || typeof parsed.Id !== "string") {
       throw new Error("ens_key_create_mismatch");
     }
-    return canonicalizeProviderIpns(parsed.Id);
+    return { ipns: canonicalizeProviderIpns(parsed.Id), created: true };
   } catch (error) {
     if (isFatalAuthOrRedirect(error)) {
       throw error;
@@ -277,7 +278,7 @@ async function resolveKeyCustody(
     const refreshedKeys = await listKeys(token, fetcher);
     const recoveredIpns = findKeyByLabel(refreshedKeys, keyLabel);
     if (recoveredIpns !== undefined) {
-      return recoveredIpns;
+      return { ipns: recoveredIpns, created: true };
     }
     throw new Error("ens_key_create_failed");
   }
@@ -598,13 +599,16 @@ export async function publishEnsListener(
   }
   const fetcher = input.fetcher ?? fetch;
 
-  const ipns = await resolveKeyCustody(
+  const { ipns, created } = await resolveKeyCustody(
     token,
     keyLabel,
     expectedIpns,
     input.allowCreate,
     fetcher,
   );
+  if (created && input.onKeyCreated) {
+    await input.onKeyCreated(ipns);
+  }
   await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
   await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher, {
     allowLostPublishRecovery: input.allowLostPublishRecovery ?? true,
