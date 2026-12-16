@@ -371,3 +371,172 @@ test("interactive foreground TTY terminal accepts only explicit pair command whe
     assert.equal(outText, "");
   }
 });
+
+test("browser document navigation on expired pairing or session returns clean 403 HTML recovery page while cross-site and non-navigation requests return clean 403 JSON", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "wizard-pairing-html-403-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { clock, advance } = createManualClock();
+  const frontPort = await availablePort();
+  const innerPort = await availablePort();
+  const pairingSecret = randomBytes(32);
+  const initialCode = pairingSecret.toString("base64url");
+
+  const paired = await startPairedOperator({
+    installationId: "pairing-html-403-host",
+    frontPort,
+    innerPort,
+    setup: "linux-web2",
+    pairingSecret,
+    pairingNonceDirectory: root,
+    clock,
+    assertHeld: async () => {},
+    createRuntime: async () => createEchoRuntime(),
+  });
+  t.after(() => paired.close());
+
+  const assertCleanHtml403 = (res: Response, bodyText: string) => {
+    assert.equal(res.status, 403);
+    assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("referrer-policy"), "same-origin");
+    assert.match(bodyText, /Pairing code required/);
+    assert.match(bodyText, /<a href="\/">Open pairing page<\/a>/);
+    assert.equal(bodyText.includes("operator_authorization_required"), false);
+    for (const name of res.headers.keys()) {
+      assert(
+        !name.toLowerCase().startsWith("x-pirate-session-"),
+        `403 HTML must not expose session metadata header: ${name}`,
+      );
+    }
+  };
+
+  const rawRequest = (
+    method: "GET" | "POST",
+    path: string,
+    headers: Record<string, string>,
+    body?: string,
+  ) =>
+    withTimeout(
+      new Promise<{ res: Response; text: string }>((resolve, reject) => {
+        const reqHeaders: Record<string, string> = {
+          Host: `127.0.0.1:${frontPort}`,
+          ...headers,
+        };
+        if (body !== undefined) {
+          reqHeaders["Content-Type"] = "application/x-www-form-urlencoded";
+          reqHeaders["Content-Length"] = String(Buffer.byteLength(body));
+        }
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: frontPort,
+            path,
+            method,
+            agent: false,
+            headers: reqHeaders,
+          },
+          (incoming) => {
+            let text = "";
+            incoming.setEncoding("utf8");
+            incoming.on("data", (chunk) => {
+              text += chunk;
+            });
+            incoming.on("error", reject);
+            incoming.on("end", () => {
+              const outHeaders = new Headers();
+              for (const [key, value] of Object.entries(incoming.headers)) {
+                if (Array.isArray(value)) {
+                  for (const item of value) outHeaders.append(key, item);
+                } else if (value !== undefined) {
+                  outHeaders.set(key, value);
+                }
+              }
+              resolve({
+                res: new Response(text, { status: incoming.statusCode ?? 0, headers: outHeaders }),
+                text,
+              });
+            });
+          },
+        );
+        req.setTimeout(BOUNDED_WAIT_MS, () => req.destroy(new Error(`rawRequest timeout: ${method} ${path}`)));
+        req.on("error", reject);
+        req.end(body);
+      }),
+      `rawRequest ${method} ${path}`,
+    );
+
+  const navHeaders = {
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    "sec-fetch-site": "same-origin",
+    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  };
+  const encodedInitialCode = new URLSearchParams({ code: initialCode }).toString();
+
+  // Expire the initial 30-minute pairing window.
+  advance(PAIRING_CODE_TTL_MS);
+
+  const expiredPostNav = await rawRequest(
+    "POST",
+    "/pair",
+    { ...navHeaders, Origin: paired.origin },
+    encodedInitialCode,
+  );
+  assertCleanHtml403(expiredPostNav.res, expiredPostNav.text);
+
+  const expiredRootNav = await rawRequest("GET", "/", navHeaders);
+  assertCleanHtml403(expiredRootNav.res, expiredRootNav.text);
+
+  const expiredSetupNav = await rawRequest("GET", "/?setup=linux-web2", navHeaders);
+  assertCleanHtml403(expiredSetupNav.res, expiredSetupNav.text);
+
+  // Cross-site navigation and originless POST /pair must still receive exact JSON 403.
+  const crossSiteRoot = await rawRequest("GET", "/", {
+    ...navHeaders,
+    "sec-fetch-site": "cross-site",
+  });
+  assertClean403(crossSiteRoot.res, crossSiteRoot.text);
+
+  const crossSitePair = await rawRequest(
+    "POST",
+    "/pair",
+    { ...navHeaders, "sec-fetch-site": "cross-site", Origin: paired.origin },
+    encodedInitialCode,
+  );
+  assertClean403(crossSitePair.res, crossSitePair.text);
+
+  const originlessPair = await rawRequest("POST", "/pair", navHeaders, encodedInitialCode);
+  assertClean403(originlessPair.res, originlessPair.text);
+
+  // Non-navigation fetch() and API paths must still receive exact JSON 403.
+  const plainRootFetch = await fetch(paired.origin + "/", {
+    signal: AbortSignal.timeout(BOUNDED_WAIT_MS),
+  });
+  assertClean403(plainRootFetch, await plainRootFetch.text());
+
+  const plainPairFetch = await pairBrowser(paired.origin, initialCode);
+  assertClean403(plainPairFetch, await plainPairFetch.text());
+
+  const apiWithNavHeaders = await rawRequest("GET", "/api/web2/state", navHeaders);
+  assertClean403(apiWithNavHeaders.res, apiWithNavHeaders.text);
+
+  // Reissue, pair, then expire the 7-day operator session and verify navigation reload vs API.
+  const reissued = await paired.reissuePairing();
+  const pairedReply = await pairBrowser(paired.origin, reissued.pairingCode);
+  assert.equal(pairedReply.status, 303);
+  const oldCookie = pairedReply.headers.get("set-cookie")!.split(";")[0]!;
+
+  advance(OPERATOR_SESSION_TTL_MS);
+
+  const expiredReloadNav = await rawRequest("GET", "/?setup=linux-web2", {
+    ...navHeaders,
+    Cookie: oldCookie,
+  });
+  assertCleanHtml403(expiredReloadNav.res, expiredReloadNav.text);
+
+  const expiredApiWithOldCookie = await fetch(paired.origin + "/api/web2/state", {
+    headers: { Cookie: oldCookie },
+    signal: AbortSignal.timeout(BOUNDED_WAIT_MS),
+  });
+  assertClean403(expiredApiWithOldCookie, await expiredApiWithOldCookie.text());
+});

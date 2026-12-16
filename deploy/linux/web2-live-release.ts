@@ -14,6 +14,16 @@ function isValidSecp256k1PrivateKeyHex(value: string): boolean {
   return scalar > 0n && scalar < SECP256K1_CURVE_ORDER;
 }
 
+const MAX_NODE_AUTH_TOKEN_BYTES = 1024;
+
+function isValidNodeAuthToken(value: string): boolean {
+  return (
+    value.length >= 1 &&
+    value.length <= MAX_NODE_AUTH_TOKEN_BYTES &&
+    /^[\x21-\x7e]+$/.test(value)
+  );
+}
+
 export const WEB2_LIVE_REQUIRED_MIGRATIONS = [
   "0025_live_swarm_publication.sql",
   "0026_live_broadcast_admission.sql",
@@ -44,6 +54,7 @@ export type Web2LivePolicySelection =
       swarmGatewayUrl: string;
       postageBatchId: string;
       feedKeyFile: string;
+      nodeAuthTokenFile?: string;
     };
 
 const SECRET_LITERAL_FIELDS = new Set([
@@ -54,6 +65,10 @@ const SECRET_LITERAL_FIELDS = new Set([
   "token",
   "apiKey",
   "password",
+  "nodeAuthToken",
+  "nodeAuth",
+  "authorization",
+  "authHeader",
 ]);
 
 const ENABLED_POLICY_KEYS = new Set([
@@ -64,6 +79,7 @@ const ENABLED_POLICY_KEYS = new Set([
   "swarmGatewayUrl",
   "postageBatchId",
   "feedKeyFile",
+  "nodeAuthTokenFile",
 ]);
 
 const DISABLED_POLICY_KEYS = new Set(["schema", "enabled"]);
@@ -76,6 +92,7 @@ const LIVE_APPLICATION_BINDING_NAMES = [
 ] as const;
 
 const LIVE_FEED_KEY_BINDING = "LIVE_SWARM_FEED_PRIVATE_KEY";
+const LIVE_NODE_AUTH_TOKEN_BINDING = "LIVE_SWARM_NODE_AUTH_TOKEN";
 
 function assertPlainObject(
   value: unknown,
@@ -192,6 +209,16 @@ export function validateWeb2LivePolicy(
     "web2_live_postage_batch_id_invalid",
   );
   assertPrivatePath(selection.feedKeyFile, "web2_live_feed_key_file_invalid");
+  if (selection.nodeAuthTokenFile !== undefined) {
+    assertPrivatePath(
+      selection.nodeAuthTokenFile,
+      "web2_live_node_auth_token_file_invalid",
+    );
+    assert(
+      selection.nodeAuthTokenFile !== selection.feedKeyFile,
+      "web2_live_secret_files_must_be_distinct",
+    );
+  }
 }
 
 export function assertNoDirectLiveGraphBindings(
@@ -248,6 +275,15 @@ export function applyWeb2LiveToGraph(
     !graph.secretBindings.some((entry) => entry.path === selection.feedKeyFile),
     "web2_live_secret_files_must_be_distinct",
   );
+  if (selection.nodeAuthTokenFile !== undefined) {
+    assert(
+      selection.nodeAuthTokenFile !== selection.feedKeyFile &&
+        !graph.secretBindings.some(
+          (entry) => entry.path === selection.nodeAuthTokenFile,
+        ),
+      "web2_live_secret_files_must_be_distinct",
+    );
+  }
 
   graph.applicationBindings = [
     ...graph.applicationBindings,
@@ -259,24 +295,50 @@ export function applyWeb2LiveToGraph(
   graph.secretBindings = [
     ...graph.secretBindings,
     { name: LIVE_FEED_KEY_BINDING, path: selection.feedKeyFile },
+    ...(selection.nodeAuthTokenFile !== undefined
+      ? [
+          {
+            name: LIVE_NODE_AUTH_TOKEN_BINDING,
+            path: selection.nodeAuthTokenFile,
+          },
+        ]
+      : []),
   ];
 
   return { graph, liveEnabled: true };
 }
 
+function sanitizePrivateFileError(error: unknown): Error {
+  if (error instanceof Error) {
+    const firstLine = error.message.split(/\r?\n/, 1)[0] ?? "";
+    if (/^backend_[a-z0-9_]+$/.test(firstLine)) {
+      return new Error(firstLine);
+    }
+  }
+  return new Error("web2_live_secret_file_unreadable");
+}
+
 async function readPrivateSecretText(path: string, maxBytes: number): Promise<string> {
-  const handle = await privateFile(path, maxBytes);
+  let handle: Awaited<ReturnType<typeof privateFile>>;
+  try {
+    handle = await privateFile(path, maxBytes);
+  } catch (error) {
+    throw sanitizePrivateFileError(error);
+  }
   try {
     const raw = (await handle.readFile()).toString("utf8");
     return raw.replace(/\r?\n$/, "");
+  } catch (error) {
+    throw sanitizePrivateFileError(error);
   } finally {
     await handle.close();
   }
 }
 
 /** Verify private file custody (canonical non-symlink 0600 file owned by the
- * current UID), strict HTTPS Swarm endpoints, and complete five-setting Live
- * bindings at launcher startup. Never includes key bytes in error messages. */
+ * current UID), strict HTTPS Swarm endpoints, complete five-setting Live
+ * bindings, and optional node bearer auth token custody at launcher startup.
+ * Never includes paths or secret bytes in error messages. */
 export async function verifyWeb2LiveSecretCustody(
   graph: NativeGraph,
 ): Promise<void> {
@@ -292,19 +354,30 @@ export async function verifyWeb2LiveSecretCustody(
     !appLiveBindings.some((entry) => entry.name === LIVE_FEED_KEY_BINDING),
     "web2_live_feed_key_must_be_secret_binding",
   );
+  assert(
+    !appLiveBindings.some(
+      (entry) => entry.name === LIVE_NODE_AUTH_TOKEN_BINDING,
+    ),
+    "web2_live_node_auth_must_be_secret_binding",
+  );
   const allowedAppNames = new Set<string>(LIVE_APPLICATION_BINDING_NAMES);
+  const allowedSecretNames = new Set<string>([
+    LIVE_FEED_KEY_BINDING,
+    LIVE_NODE_AUTH_TOKEN_BINDING,
+  ]);
   assert(
     appLiveBindings.every((entry) => allowedAppNames.has(entry.name)),
     "web2_live_unknown_application_binding",
   );
   assert(
-    secretLiveBindings.every((entry) => entry.name === LIVE_FEED_KEY_BINDING),
+    secretLiveBindings.every((entry) => allowedSecretNames.has(entry.name)),
     "web2_live_unknown_secret_binding",
   );
   assert(
     new Set(appLiveBindings.map((entry) => entry.name)).size ===
       appLiveBindings.length &&
-      secretLiveBindings.length <= 1,
+      new Set(secretLiveBindings.map((entry) => entry.name)).size ===
+        secretLiveBindings.length,
     "web2_live_duplicate_binding",
   );
 
@@ -315,11 +388,16 @@ export async function verifyWeb2LiveSecretCustody(
       missing.push(name);
     }
   }
-  const feedKeyBinding = secretLiveBindings[0];
+  const feedKeyBinding = secretLiveBindings.find(
+    (entry) => entry.name === LIVE_FEED_KEY_BINDING,
+  );
   if (!feedKeyBinding) missing.push(LIVE_FEED_KEY_BINDING);
   assert(
     missing.length === 0,
     `web2_live_configuration_incomplete:${missing.join(",")}`,
+  );
+  const nodeAuthTokenBinding = secretLiveBindings.find(
+    (entry) => entry.name === LIVE_NODE_AUTH_TOKEN_BINDING,
   );
 
   const hostWallet = appLiveBindings.find(
@@ -360,4 +438,25 @@ export async function verifyWeb2LiveSecretCustody(
     feedKey === feedKey.trim() && isValidSecp256k1PrivateKeyHex(feedKey),
     "web2_live_feed_key_invalid",
   );
+
+  if (nodeAuthTokenBinding) {
+    assertPrivatePath(
+      nodeAuthTokenBinding.path,
+      "web2_live_node_auth_token_file_invalid",
+    );
+    assert(
+      graph.secretBindings.filter(
+        (entry) => entry.path === nodeAuthTokenBinding.path,
+      ).length === 1,
+      "web2_live_secret_files_must_be_distinct",
+    );
+    const nodeAuthToken = await readPrivateSecretText(
+      nodeAuthTokenBinding.path,
+      4096,
+    );
+    assert(
+      isValidNodeAuthToken(nodeAuthToken),
+      "web2_live_node_auth_token_invalid",
+    );
+  }
 }

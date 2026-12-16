@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { insist } from "../../packages/community/common.ts";
+import { httpsOrigin } from "../../packages/community/manifest-core.ts";
 import {
   createWeb2TelegramSetup,
   type Web2TelegramSetup,
@@ -8,7 +9,10 @@ import {
 import { privateDirectory } from "./backend-state.ts";
 import { verifyRecord } from "./installed-records.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
-import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
+import {
+  validateWeb2TelegramPolicy,
+  web2TelegramPolicyIsWizardManaged,
+} from "./web2-telegram-release.ts";
 import { communityTelegramService } from "./community-telegram-service.ts";
 import { listenCommunityTelegram } from "./community-telegram-socket.ts";
 
@@ -60,16 +64,31 @@ export async function openInstalledCommunityTelegram(
     "community_telegram_wizard_managed_required",
     409,
   );
+  validateWeb2TelegramPolicy(policy.telegram);
+  const policyApiOrigin = policy.telegram.apiOrigin
+    ? httpsOrigin(policy.telegram.apiOrigin)
+    : undefined;
+  const callerApiOrigin = telegram.apiOrigin
+    ? httpsOrigin(telegram.apiOrigin)
+    : undefined;
+  if (callerApiOrigin && policyApiOrigin) {
+    insist(
+      callerApiOrigin === policyApiOrigin,
+      "community_telegram_api_origin_mismatch",
+      409,
+    );
+  }
+  const effectiveApiOrigin = callerApiOrigin ?? policyApiOrigin;
   const setup = await openCommunityTelegramSetup({
     stateRoot,
-    ...(telegram.apiOrigin ? { apiOrigin: telegram.apiOrigin } : {}),
+    ...(effectiveApiOrigin ? { apiOrigin: effectiveApiOrigin } : {}),
     ...(telegram.transport ? { transport: telegram.transport } : {}),
   });
   const listener = await listenCommunityTelegram(
     policy.graph.readbackKeyFile,
     communityTelegramService({
       setup,
-      ...(telegram.apiOrigin ? { apiOrigin: telegram.apiOrigin } : {}),
+      ...(effectiveApiOrigin ? { apiOrigin: effectiveApiOrigin } : {}),
       ...(telegram.transport ? { transport: telegram.transport } : {}),
     }),
   );

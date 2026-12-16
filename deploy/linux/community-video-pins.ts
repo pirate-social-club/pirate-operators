@@ -70,7 +70,7 @@ async function removeRoot(
     // Only a structured, root-specific lookup error is negative evidence.
     // A removal error still needs a separate readback.
     if (
-      response.status === 500 &&
+      (response.status === 500 || response.status === 400) &&
       body.Type === "error" &&
       body.Code === 0 &&
       Object.keys(body).length === 3 &&

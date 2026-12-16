@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { readFile, readdir, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { hashJson, hashText } from "../packages/community/common.ts";
+import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -1005,4 +1005,48 @@ test("operator completes only outstanding settlements after an interrupted confi
   assert.deepEqual(f.reservations(true).map(r => r.spent), expected);
   assert.equal(f.provider.adds, 1);
   assert.equal(f.provider.removals, 0);
+});
+
+test("HTTP 400 exact missing-pin on pin/ls completes removal while arbitrary 400 stays video_unpin_pending 503", async (t) => {
+  for (const missingMessage of [
+    `path '/ipfs/${cid}' is not pinned`,
+    `path '${cid}' is not pinned`,
+  ]) {
+    const f = await setup(t);
+    await f.run();
+    f.provider.loseRemove = true;
+    await assert.rejects(f.run(post, true));
+
+    for (const bad400 of [
+      () => Response.json({ Type: "error", Code: 0, Message: "bad request" }, { status: 400 }),
+      () =>
+        Response.json(
+          { Type: "error", Code: 0, Message: `path '/ipfs/${cid}x' is not pinned` },
+          { status: 400 },
+        ),
+      () => Response.json({ Type: "error", Code: 1, Message: missingMessage }, { status: 400 }),
+      () => Response.json({ Type: "warning", Code: 0, Message: missingMessage }, { status: 400 }),
+      () =>
+        Response.json(
+          { Type: "error", Code: 0, Message: missingMessage, Extra: true },
+          { status: 400 },
+        ),
+    ]) {
+      f.provider.list = bad400;
+      await assert.rejects(
+        () => f.run(post, true),
+        (err: unknown) =>
+          err instanceof CommunityError &&
+          err.code === "video_unpin_pending" &&
+          err.status === 503,
+      );
+    }
+
+    f.provider.list = () =>
+      Response.json({ Message: missingMessage, Type: "error", Code: 0 }, { status: 400 });
+    const removed = await f.run(post, true);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(await removed.json(), { removed: true });
+    assert.equal(f.provider.removals, 1);
+  }
 });

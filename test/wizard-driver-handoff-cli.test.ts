@@ -436,8 +436,16 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
     clickButton: unexpected,
     clickButtonAndWaitAction: unexpected,
     close: async () => {},
-    async clickButtonAndWaitPopup() {
-      if (index === 3) assert(observed && reviewed && mountedRevision === revision);
+    async clickButtonAndWaitPopup(_label, _timeout, checkpoint?: (stillReserved: () => boolean) => Promise<void>) {
+      if (index === 3) {
+        assert(observed && reviewed && mountedRevision === revision);
+        if (checkpoint) {
+          try { await checkpoint(() => true); }
+          catch { return false; }
+        }
+      } else {
+        assert.equal(checkpoint, undefined);
+      }
       if (index === 4) assert(healthy && remounted);
       open = true;
       return true;

@@ -1,0 +1,441 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  acquireOperation,
+  processIdentity,
+} from "../deploy/linux/backend-state.ts";
+import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
+import { fetchCommunityTelegramSocket } from "../deploy/linux/community-telegram-socket.ts";
+import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
+import {
+  signRecord,
+  type TrustAnchor,
+} from "../deploy/linux/installed-records.ts";
+import type { InstalledTarget } from "../deploy/linux/local-target-controller.ts";
+import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import {
+  applyWeb2TelegramToGraph,
+  verifyWeb2TelegramSecretCustody,
+  type Web2TelegramPolicySelection,
+} from "../deploy/linux/web2-telegram-release.ts";
+
+const TEST_BOT_ID = "9121969577";
+const TEST_BOT_CREDENTIAL = `${TEST_BOT_ID}:FixturePolicyCheckValue_0123456789`;
+const TEST_REQUEST_ID = "0123456789abcdef0123456789abcdef";
+
+function makeBaseGraph(rootPrefix = "/var/lib/pirate"): NativeGraph {
+  const scope = "a".repeat(64);
+  return {
+    installationId: "inst-telegram-policy-test",
+    durableScope: scope,
+    releaseRoot: `${rootPrefix}/release`,
+    schemaPath: `${rootPrefix}/schema.sql`,
+    stateRoots: {
+      database: `${rootPrefix}/db`,
+      objects: `${rootPrefix}/objects`,
+      jobs: `${rootPrefix}/jobs`,
+      scheduler: `${rootPrefix}/scheduler`,
+    },
+    socket: `${rootPrefix}/runtime.sock`,
+    applicationBindings: [],
+    actors: [],
+    requiredRoles: ["application", "database", "objects", "jobs", "scheduler"],
+    queueConfiguration: { scope },
+    maintenanceConfiguration: { scope },
+    directoryRuntimeBinding: "https://directory.example",
+    allowedOrigins: ["https://api.telegram.org"],
+    secretBindings: [],
+    listenAddress: "127.0.0.1:8443",
+    tls: {
+      keyFile: `${rootPrefix}/tls.key`,
+      certificateFile: `${rootPrefix}/tls.crt`,
+    },
+    migrationPlanFile: `${rootPrefix}/migrations.json`,
+    probePlanFile: `${rootPrefix}/probe.json`,
+    readbackKeyFile: `${rootPrefix}/readback.key`,
+  };
+}
+
+function makeRecordingTransport() {
+  const seenUrls: string[] = [];
+  const transport: typeof fetch = async (input) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    seenUrls.push(url);
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/getMe")) {
+      return Response.json({
+        ok: true,
+        result: {
+          id: Number(TEST_BOT_ID),
+          is_bot: true,
+          username: "policy_test_bot",
+        },
+      });
+    }
+    if (parsed.pathname.endsWith("/setWebhook")) {
+      return Response.json({ ok: true, result: true });
+    }
+    if (parsed.pathname.endsWith("/sendMessage")) {
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  };
+  return { seenUrls, transport };
+}
+
+async function createSignedFixture(
+  telegram: Web2TelegramPolicySelection,
+) {
+  const rawRoot = await mkdtemp(join(tmpdir(), "tgp-"));
+  const root = await realpath(rawRoot);
+  await chmod(root, 0o700);
+  const stateRoot = join(root, "state");
+  const leaseDir = join(root, "lease");
+  await mkdir(stateRoot, { mode: 0o700 });
+  await mkdir(leaseDir, { mode: 0o700 });
+
+  const keys = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: "telegram-policy-issuer-1",
+    spki: keys.publicKey
+      .export({ format: "der", type: "spki" })
+      .toString("base64"),
+  };
+  const signingDer = new Uint8Array(
+    keys.privateKey.export({ format: "der", type: "pkcs8" }),
+  );
+
+  const identity = await processIdentity(process.pid);
+  assert(identity, "process_identity_required");
+  const installationId = "inst-telegram-policy-test";
+  const lease = await acquireOperation(
+    leaseDir,
+    "op-telegram-policy-test",
+    installationId,
+    { test: "telegram-bootstrap-policy" },
+    identity.pidNamespace,
+  );
+
+  const { directoryRuntimeBinding: _ignored, ...policyGraph } =
+    makeBaseGraph(root);
+  const digest = "b".repeat(64);
+  const body: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: digest,
+    bootstrapSourceDigest: digest,
+    installationId,
+    generation: 1,
+    issuedAt: 1_700_000_000_000,
+    expiresAt: 1_800_000_000_000,
+    origin: "https://community.example",
+    hostFingerprint: "host-fp-telegram-policy",
+    graph: policyGraph,
+    target: {} as InstalledTarget,
+    ingress: {} as PublicIngress,
+    currentAdmissionFile: join(root, "admission.json"),
+    bindingDirectory: join(root, "binding"),
+    nativeRuntimeDirectory: join(root, "native"),
+    telegram,
+  };
+  const policy = signRecord(body, trust, signingDer);
+
+  return {
+    root,
+    stateRoot,
+    binding: { policy, trust, lease },
+    async cleanup() {
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function exerciseBootstrapRoundtrip(
+  opened: Awaited<ReturnType<typeof openInstalledCommunityTelegram>>,
+) {
+  const connectPayload = {
+    botToken: TEST_BOT_CREDENTIAL,
+    requestId: TEST_REQUEST_ID,
+    baseGeneration: 0,
+  };
+  const outcome = await opened.setup.act(
+    "telegram-connect",
+    connectPayload,
+    { origin: "https://community.example" },
+  );
+  assert.equal(outcome.action, "telegram-connect");
+  assert.equal(outcome.state, "connected");
+
+  const proxyReply = await fetchCommunityTelegramSocket(
+    opened.socketPath,
+    new Request("https://telegram.internal/v1/bot/sendMessage", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pirate-telegram-bot-id": TEST_BOT_ID,
+        "x-pirate-telegram-generation": String(outcome.generation),
+      },
+      body: JSON.stringify({ chat_id: 1, text: "hello" }),
+    }),
+  );
+  assert.equal(proxyReply.status, 200);
+}
+
+test("bootstrap honors signed policy apiOrigin when caller omits it", async () => {
+  const policyOrigin = "https://policy-api.example";
+  const fixture = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+    apiOrigin: policyOrigin,
+  });
+  const { seenUrls, transport } = makeRecordingTransport();
+  let opened:
+    | Awaited<ReturnType<typeof openInstalledCommunityTelegram>>
+    | undefined;
+  try {
+    opened = await openInstalledCommunityTelegram(
+      fixture.stateRoot,
+      fixture.binding,
+      { transport },
+    );
+    await exerciseBootstrapRoundtrip(opened);
+    assert(seenUrls.length >= 3);
+    assert(seenUrls.some((url) => url.startsWith(`${policyOrigin}/bot`) && url.endsWith("/getMe")));
+    assert(seenUrls.some((url) => url.startsWith(`${policyOrigin}/bot`) && url.endsWith("/setWebhook")));
+    assert(seenUrls.some((url) => url.startsWith(`${policyOrigin}/bot`) && url.endsWith("/sendMessage")));
+    for (const url of seenUrls) {
+      assert.equal(new URL(url).origin, policyOrigin);
+    }
+  } finally {
+    await opened?.close();
+    await fixture.cleanup();
+  }
+});
+
+test("bootstrap allows matching caller and signed policy apiOrigin", async () => {
+  const policyOrigin = "https://policy-api.example";
+  const fixture = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+    apiOrigin: policyOrigin,
+  });
+  const { seenUrls, transport } = makeRecordingTransport();
+  let opened:
+    | Awaited<ReturnType<typeof openInstalledCommunityTelegram>>
+    | undefined;
+  try {
+    opened = await openInstalledCommunityTelegram(
+      fixture.stateRoot,
+      fixture.binding,
+      { apiOrigin: policyOrigin, transport },
+    );
+    await exerciseBootstrapRoundtrip(opened);
+    assert(seenUrls.length >= 3);
+    for (const url of seenUrls) {
+      assert.equal(new URL(url).origin, policyOrigin);
+    }
+  } finally {
+    await opened?.close();
+    await fixture.cleanup();
+  }
+});
+
+test("bootstrap preserves caller apiOrigin when policy omits it", async () => {
+  const callerOrigin = "https://caller-api.example";
+  const fixture = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+  });
+  const { seenUrls, transport } = makeRecordingTransport();
+  let opened:
+    | Awaited<ReturnType<typeof openInstalledCommunityTelegram>>
+    | undefined;
+  try {
+    opened = await openInstalledCommunityTelegram(
+      fixture.stateRoot,
+      fixture.binding,
+      { apiOrigin: callerOrigin, transport },
+    );
+    await exerciseBootstrapRoundtrip(opened);
+    assert(seenUrls.length >= 3);
+    assert(seenUrls.some((url) => url.endsWith("/getMe")));
+    assert(seenUrls.some((url) => url.endsWith("/sendMessage")));
+    for (const url of seenUrls) {
+      assert.equal(new URL(url).origin, callerOrigin);
+    }
+  } finally {
+    await opened?.close();
+    await fixture.cleanup();
+  }
+});
+
+test("bootstrap refuses caller apiOrigin conflicting with signed policy", async () => {
+  const fixture = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+    apiOrigin: "https://policy-api.example",
+  });
+  const { transport } = makeRecordingTransport();
+  try {
+    await assert.rejects(
+      () =>
+        openInstalledCommunityTelegram(fixture.stateRoot, fixture.binding, {
+          apiOrigin: "https://override-api.example",
+          transport,
+        }),
+      (error: unknown) => {
+        const err = error as { message?: string; status?: number };
+        assert.equal(err.message, "community_telegram_api_origin_mismatch");
+        assert.equal(err.status, 409);
+        return true;
+      },
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("openInstalledCommunityTelegram validates signed policy.telegram before opening", async () => {
+  const invalidOriginFixture = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+    apiOrigin: "http://insecure-api.example",
+  });
+  try {
+    await assert.rejects(
+      () =>
+        openInstalledCommunityTelegram(
+          invalidOriginFixture.stateRoot,
+          invalidOriginFixture.binding,
+        ),
+      /web2_telegram_api_origin_invalid/,
+    );
+  } finally {
+    await invalidOriginFixture.cleanup();
+  }
+
+  const unknownFieldPolicy = {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+    unexpectedField: "bad",
+  } as unknown as Web2TelegramPolicySelection;
+  const unknownFieldFixture = await createSignedFixture(unknownFieldPolicy);
+  try {
+    await assert.rejects(
+      () =>
+        openInstalledCommunityTelegram(
+          unknownFieldFixture.stateRoot,
+          unknownFieldFixture.binding,
+        ),
+      /web2_telegram_policy_unknown_field:unexpectedField/,
+    );
+  } finally {
+    await unknownFieldFixture.cleanup();
+  }
+});
+
+test("applyWeb2TelegramToGraph allows disjoint sibling stateRoot", () => {
+  const base = makeBaseGraph();
+  const applied = applyWeb2TelegramToGraph(base, {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/db-telegram",
+  });
+  assert.equal(applied.telegramEnabled, true);
+  assert.equal(applied.graph.stateRoots.telegram, "/var/lib/pirate/db-telegram");
+});
+
+test("applyWeb2TelegramToGraph refuses overlapping stateRoot paths", () => {
+  const base = makeBaseGraph();
+  base.stateRoots.objects = "/var/lib/pirate/objects/";
+
+  const collidingRoots = [
+    "/var/lib/pirate/db",
+    "/var/lib/pirate/db/",
+    "/var/lib/pirate/objects",
+    "/var/lib/pirate/./db",
+    "/var/lib/pirate/db/telegram",
+    "/var/lib/pirate/db/deep/telegram",
+    "/var/lib/pirate/db/..nested",
+    "/var/lib/pirate",
+    "/var/lib",
+  ];
+
+  for (const stateRoot of collidingRoots) {
+    assert.throws(
+      () =>
+        applyWeb2TelegramToGraph(base, {
+          schema: "pirate.web2-telegram-policy/1",
+          enabled: true,
+          mode: "wizard-managed",
+          stateRoot,
+        }),
+      /web2_telegram_state_root_collision/,
+      `expected stateRoot collision for ${stateRoot}`,
+    );
+  }
+});
+
+test("custody check refuses tampered static bindings in wizard mode", async () => {
+  const base = makeBaseGraph();
+  const { graph } = applyWeb2TelegramToGraph(base, {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram",
+  });
+
+  await verifyWeb2TelegramSecretCustody(graph);
+
+  const tamperedBotId = structuredClone(graph);
+  tamperedBotId.applicationBindings.push({
+    name: "TELEGRAM_BOT_ID",
+    text: TEST_BOT_ID,
+  });
+  await assert.rejects(
+    () => verifyWeb2TelegramSecretCustody(tamperedBotId),
+    /web2_telegram_wizard_managed_static_binding_refused/,
+  );
+
+  const tamperedGeneration = structuredClone(graph);
+  tamperedGeneration.applicationBindings.push({
+    name: "TELEGRAM_BOT_GENERATION",
+    text: "1",
+  });
+  await assert.rejects(
+    () => verifyWeb2TelegramSecretCustody(tamperedGeneration),
+    /web2_telegram_wizard_managed_static_binding_refused/,
+  );
+
+  const tamperedStaticSecret = structuredClone(graph);
+  tamperedStaticSecret.secretBindings.push({
+    name: "TELEGRAM_BOT_TOKEN",
+    path: "/var/lib/pirate/tampered-bot-cred",
+  });
+  await assert.rejects(
+    () => verifyWeb2TelegramSecretCustody(tamperedStaticSecret),
+    /web2_telegram_wizard_managed_static_secret_refused/,
+  );
+});

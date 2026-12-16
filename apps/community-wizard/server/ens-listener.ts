@@ -256,6 +256,9 @@ async function resolveKeyCustody(
   try {
     const res = await filebaseRpc(token, genPath, fetcher);
     if (!res.ok) {
+      if (isExplicitIpnsQuotaResponse(res)) {
+        throw new Error("ens_ipns_quota_exceeded");
+      }
       throw new Error("ens_filebase_unavailable");
     }
     const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
@@ -270,7 +273,8 @@ async function resolveKeyCustody(
     if (
       error instanceof Error &&
       (error.message === "ens_key_create_mismatch" ||
-        error.message === "ens_ipns_invalid")
+        error.message === "ens_ipns_invalid" ||
+        error.message === "ens_ipns_quota_exceeded")
     ) {
       throw error;
     }
@@ -284,8 +288,8 @@ async function resolveKeyCustody(
   }
 }
 
-function isExplicitNotPinnedResponse(res: FilebaseRpcResponse): boolean {
-  if (res.status !== 404 && res.status !== 500) {
+function isExplicitIpnsQuotaResponse(res: FilebaseRpcResponse): boolean {
+  if (res.status !== 400) {
     return false;
   }
   let parsed: Record<string, unknown>;
@@ -293,6 +297,38 @@ function isExplicitNotPinnedResponse(res: FilebaseRpcResponse): boolean {
     parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
   } catch {
     return false;
+  }
+  return (
+    parsed.Type === "error" &&
+    parsed.Code === 1 &&
+    Object.keys(parsed).length === 3 &&
+    typeof parsed.Message === "string" &&
+    parsed.Message.trim().toLowerCase() ===
+      "you've reached the maximum number of names for your plan."
+  );
+}
+
+function isExplicitNotPinnedResponse(
+  res: FilebaseRpcResponse,
+  rootCid: string,
+): boolean {
+  if (res.status !== 400 && res.status !== 404 && res.status !== 500) {
+    return false;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseJsonObject(res.text, "ens_filebase_unavailable");
+  } catch {
+    return false;
+  }
+  if (res.status === 400) {
+    return (
+      parsed.Type === "error" &&
+      parsed.Code === 0 &&
+      Object.keys(parsed).length === 3 &&
+      (parsed.Message === `path '${rootCid}' is not pinned` ||
+        parsed.Message === `path '/ipfs/${rootCid}' is not pinned`)
+    );
   }
   if (parsed.Type !== undefined && parsed.Type !== "error") {
     return false;
@@ -334,7 +370,7 @@ async function isRootPinned(
     }
     throw new Error("ens_filebase_invalid_response");
   }
-  if (isExplicitNotPinnedResponse(res)) {
+  if (isExplicitNotPinnedResponse(res, rootCid)) {
     return false;
   }
   throw new Error("ens_filebase_unavailable");

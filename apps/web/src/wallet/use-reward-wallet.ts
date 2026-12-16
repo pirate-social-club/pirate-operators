@@ -35,7 +35,7 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
 ]);
 const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
 const OPENING_RECOVERY_NOTICE =
-  "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.";
+  "That did not open. Press Claim again in a moment.";
 
 function isTerminalClaimUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;

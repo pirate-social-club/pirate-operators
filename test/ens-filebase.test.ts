@@ -955,3 +955,147 @@ test("publishEnsListener awaits onKeyCreated after key/gen or lost-reply recover
   );
   assert.equal(afterKeyCalls, 0);
 });
+
+test("publishEnsListener accepts exact HTTP 400 missing-pin shapes, rejects arbitrary 400 and 401/403, and fails fast on HTTP 400 IPNS quota", async () => {
+  // 1. Exact HTTP 400 missing-pin shapes (bare CID and /ipfs/<cid>) proceed to dag/import.
+  for (const missingMessage of [
+    `path '${ROOT_CID}' is not pinned`,
+    `path '/ipfs/${ROOT_CID}' is not pinned`,
+  ]) {
+    let pinned = false;
+    let importCalls = 0;
+
+    const result = await publishEnsListener(
+      baseInput({
+        expectedIpns: KEY_A.ipns,
+        fetcher: async (input) => {
+          const url = new URL(reqUrl(input));
+          if (url.pathname === "/api/v0/key/list") {
+            return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+          }
+          if (url.pathname === "/api/v0/pin/ls") {
+            if (!pinned) {
+              return json({ Message: missingMessage, Code: 0, Type: "error" }, 400);
+            }
+            return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
+          }
+          if (url.pathname === "/api/v0/dag/import") {
+            importCalls += 1;
+            pinned = true;
+            return filebaseImportNdjson(ROOT_CID, CAR_BYTES.byteLength);
+          }
+          if (url.pathname === "/api/v0/name/publish") {
+            return json({ Name: KEY_A.ipns, Value: `/ipfs/${ROOT_CID}` });
+          }
+          if (url.pathname === "/api/v0/name/resolve") {
+            return json({ Path: `/ipfs/${ROOT_CID}` });
+          }
+          throw new Error(`unexpected ${url.pathname}`);
+        },
+      }),
+    );
+
+    assert.deepEqual(result, { ipns: KEY_A.ipns, rootCid: ROOT_CID });
+    assert.equal(importCalls, 1);
+  }
+
+  // 2. Arbitrary HTTP 400 responses on pin/ls fail closed as ens_filebase_unavailable without uploading.
+  let badImportCalls = 0;
+  const bad400Responses: Array<() => Response> = [
+    () => json({ Message: `path '${OTHER_CID}' is not pinned`, Code: 0, Type: "error" }, 400),
+    () => json({ Message: "not pinned", Code: 0, Type: "error" }, 400),
+    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 1, Type: "error" }, 400),
+    () => json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "warning" }, 400),
+    () =>
+      json(
+        { Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error", Extra: true },
+        400,
+      ),
+    () => new Response("bad request", { status: 400 }),
+  ];
+
+  for (const makeRes of bad400Responses) {
+    await assert.rejects(
+      () =>
+        publishEnsListener(
+          baseInput({
+            expectedIpns: KEY_A.ipns,
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") {
+                return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+              }
+              if (path === "/api/v0/pin/ls") {
+                return makeRes();
+              }
+              if (path === "/api/v0/dag/import") {
+                badImportCalls += 1;
+                throw new Error("must not upload after invalid HTTP 400 pin/ls");
+              }
+              throw new Error(`unexpected ${path}`);
+            },
+          }),
+        ),
+      /ens_filebase_unavailable/,
+    );
+  }
+  assert.equal(badImportCalls, 0);
+
+  // 3. HTTP 401 and 403 stay ens_filebase_auth_failed.
+  for (const status of [401, 403]) {
+    await assert.rejects(
+      () =>
+        publishEnsListener(
+          baseInput({
+            expectedIpns: KEY_A.ipns,
+            fetcher: async (input) => {
+              const path = new URL(reqUrl(input)).pathname;
+              if (path === "/api/v0/key/list") {
+                return json({ Keys: [{ Name: "pirate-ens", Id: KEY_A.ipns }] });
+              }
+              if (path === "/api/v0/pin/ls") {
+                return json({ Message: `path '${ROOT_CID}' is not pinned`, Code: 0, Type: "error" }, status);
+              }
+              throw new Error(`unexpected ${path}`);
+            },
+          }),
+        ),
+      /ens_filebase_auth_failed/,
+    );
+  }
+
+  // 4. Exact HTTP 400 IPNS quota response on key/gen throws ens_ipns_quota_exceeded with zero extra key/list call.
+  let listCalls = 0;
+  let genCalls = 0;
+  await assert.rejects(
+    () =>
+      publishEnsListener(
+        baseInput({
+          keyLabel: "pirate-quota",
+          allowCreate: true,
+          fetcher: async (input) => {
+            const path = new URL(reqUrl(input)).pathname;
+            if (path === "/api/v0/key/list") {
+              listCalls += 1;
+              return json({ Keys: [] });
+            }
+            if (path === "/api/v0/key/gen") {
+              genCalls += 1;
+              return json(
+                {
+                  Message: "You've reached the maximum number of names for your plan.",
+                  Code: 1,
+                  Type: "error",
+                },
+                400,
+              );
+            }
+            throw new Error(`unexpected ${path}`);
+          },
+        }),
+      ),
+    /ens_ipns_quota_exceeded/,
+  );
+  assert.equal(listCalls, 1);
+  assert.equal(genCalls, 1);
+});

@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, lstat, rename } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { privateDirectory } from "./backend-state.ts";
 import { communityTelegramSocket } from "./community-release-path.ts";
 
@@ -28,6 +29,89 @@ export async function verifyCommunityTelegramSocket(
     );
   }
   return file;
+}
+
+function isRetryableTelegramSocketError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = "code" in error ? String(error.code) : undefined;
+  if (
+    code === "ENOENT" ||
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE"
+  ) {
+    return true;
+  }
+  return error.message === "community_telegram_socket_timeout";
+}
+
+/** Bounded stale-safe wait for the host's private community-telegram.sock.
+ *
+ * Retries up to timeoutMs only while the socket file is momentarily absent
+ * (ENOENT) or stale/unlistening (transport error on GET /v1/active). Any
+ * custody violation (non-0700 parent, symlink, non-socket, wrong UID, loose
+ * mode) fails closed immediately without waiting. */
+export async function waitForCommunityTelegramSocket(
+  readbackKeyFile: string,
+  options?: { timeoutMs?: number; intervalMs?: number },
+): Promise<string> {
+  const file = communityTelegramSocket(readbackKeyFile);
+  const parentDir = dirname(file);
+  const timeoutMs = options?.timeoutMs ?? 5_000;
+  const intervalMs = options?.intervalMs ?? 50;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const stepMs = Math.max(1, intervalMs);
+
+  for (;;) {
+    // Parent directory custody is never retried.
+    await privateDirectory(parentDir);
+
+    let socketPath: string;
+    try {
+      socketPath = await verifyCommunityTelegramSocket(readbackKeyFile);
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error
+          ? String(error.code)
+          : undefined;
+      if (code !== "ENOENT") {
+        throw error;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("community_telegram_socket_required");
+      }
+      await delay(Math.min(stepMs, remaining));
+      continue;
+    }
+
+    const remainingBeforeProbe = deadline - Date.now();
+    const probeTimeoutMs = Math.min(2_000, Math.max(50, remainingBeforeProbe));
+    let response: Response;
+    try {
+      response = await fetchCommunityTelegramSocket(
+        socketPath,
+        new Request("https://telegram.internal/v1/active", { method: "GET" }),
+        probeTimeoutMs,
+      );
+    } catch (error) {
+      if (!isRetryableTelegramSocketError(error)) {
+        throw error;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("community_telegram_socket_required");
+      }
+      await delay(Math.min(stepMs, remaining));
+      continue;
+    }
+
+    assert(
+      response.status === 200 || response.status === 404,
+      `community_telegram_socket_status_invalid:${response.status}`,
+    );
+    return socketPath;
+  }
 }
 
 /** Host listener on the private community-telegram.sock Unix socket.
@@ -138,6 +222,7 @@ export async function listenCommunityTelegram(
 export async function fetchCommunityTelegramSocket(
   socketPath: string,
   request: Request,
+  timeoutMs = 30_000,
 ): Promise<Response> {
   const url = new URL(request.url);
   const body =
@@ -171,7 +256,7 @@ export async function fetchCommunityTelegramSocket(
         method: request.method,
         path: `${url.pathname}${url.search}`,
         headers,
-        timeout: 30_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];

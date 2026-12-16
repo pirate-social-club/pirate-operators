@@ -3973,16 +3973,16 @@ test(
       return validateOwnerGrant({ ...base, sha256: hashJson(base) });
     };
     const managedPkgDeps = await ownedManagedPackageDependencies();
-    const grant1NowSec = Math.floor(Date.now() / 1000);
-    const grant1ExpiresAt = grant1NowSec + 60;
-    const grant1 = makeGrant(grant1NowSec - 600, grant1ExpiresAt);
-    const reg1Body: ManagedPublishingRegistration = {
+    const makeManagedRegistration = (
+      grant: OwnerBudgetGrant,
+      admissionReference: string,
+    ): ManagedPublishingRegistration => ({
       schema: "pirate.managed-publishing-registration/1",
       issuerKeyId: managedIssuer.trust.keyId,
-      admissionReference: hashText("branch-b-window-1-admission"),
+      admissionReference,
       serviceOrigin: managedOrigin,
       scope: grantScope,
-      grant: grant1,
+      grant,
       deployment: ctx.deployment,
       configurationSha256: hashJson(ctx.configRev1),
       registrationOriginal: {
@@ -3997,15 +3997,18 @@ test(
         sha256: managedCredentialSha256,
       },
       moderation: { budgetPeriod: "2026-12", requestCap: 100 },
-    };
-    const signedReg1 = signRecord(
-      reg1Body,
+    });
+    const seedReg = signRecord(
+      makeManagedRegistration(
+        makeGrant(nowSec - 600, nowSec + 60),
+        hashText("branch-b-window-1-seed"),
+      ),
       managedIssuer.trust,
       managedIssuer.pkcs8,
     );
 
     let activeRegistrations: SignedRecord<ManagedPublishingRegistration>[] = [
-      signedReg1,
+      seedReg,
     ];
     let managedPrivatePracticeTargets: Record<Hex, Address> | undefined =
       undefined;
@@ -4084,6 +4087,23 @@ test(
       seededLaunch1.hashes[LAUNCH1_ADMISSION_MIGRATION_NAME],
       LAUNCH1_ADMISSION_0005_SHA256,
     );
+
+    // Mint Window 1 grant after the Launch-1 Alchemy migrations finish. A 15 s
+    // live window gives ample margin over the local Window 1 calls while
+    // reclaiming ~45 s of idle sleep at the real wall-clock expiry wait below.
+    const grant1NowSec = Math.floor(Date.now() / 1000);
+    const grant1ExpiresAt = grant1NowSec + 15;
+    const grant1 = makeGrant(grant1NowSec - 600, grant1ExpiresAt);
+    const reg1Body = makeManagedRegistration(
+      grant1,
+      hashText("branch-b-window-1-admission"),
+    );
+    const signedReg1 = signRecord(
+      reg1Body,
+      managedIssuer.trust,
+      managedIssuer.pkcs8,
+    );
+    activeRegistrations = [signedReg1];
 
     // Provision Window 1 while live and attach it via the REAL managed Worker /v1/managed-publishing/prepare + attach!
     await provisionManagedPublishingInputs(

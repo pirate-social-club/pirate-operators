@@ -25,6 +25,10 @@ interface IntentRow {
   state: VerificationIntent["state"];
   expires_at: number;
 }
+// Opening TTL exceeds the 15s provider timeout in very-transport.ts while
+// keeping recovery short after an uncertain open failure.
+const OPENING_INTENT_TTL_MS = 30_000;
+const PENDING_INTENT_TTL_MS = 300_000;
 export class RewardClaims {
   readonly store: RewardStore;
   readonly provider: RewardVerificationProvider;
@@ -192,8 +196,13 @@ export class RewardClaims {
           at,
         )
         .first<IntentRow>();
-      if (open) return { value: { row: open, create: false }, statements: [] };
-      const expires = at + 300000;
+      if (open)
+        return {
+          value: { row: open, create: false, pendingExpires: open.expires_at },
+          statements: [],
+        };
+      const openingExpires = at + OPENING_INTENT_TTL_MS;
+      const pendingExpires = at + PENDING_INTENT_TTL_MS;
       const row: IntentRow = {
         intent_id: intentId,
         account_id: principal.accountId,
@@ -203,11 +212,11 @@ export class RewardClaims {
         provider_id: "",
         launch_url: "",
         state: "opening",
-        expires_at: expires,
+        expires_at: openingExpires,
       };
       const insertGuard = token();
       return {
-        value: { row, create: true },
+        value: { row, create: true, pendingExpires },
         statements: [
           this.store.statement(
             `INSERT INTO reward_verification_intents(intent_id,program_id,account_id,wallet,challenge,key_hex,provider_id,launch_url,state,expires_at)
@@ -225,7 +234,7 @@ export class RewardClaims {
             principal.wallet,
             challenge,
             key,
-            expires,
+            openingExpires,
             this.store.program,
             principal.accountId,
             principal.wallet,
@@ -256,7 +265,7 @@ export class RewardClaims {
         externalNullifier,
         challenge,
         Uint8Array.from(Buffer.from(key, "hex")),
-        selected.row.expires_at,
+        selected.pendingExpires,
       );
       insist(
         /^[a-zA-Z0-9_-]{1,256}$/.test(opened.id) &&
@@ -268,11 +277,13 @@ export class RewardClaims {
         value: null,
         statements: [
           this.store.statement(
-            "UPDATE reward_verification_intents SET provider_id=?,launch_url=?,state='pending' WHERE intent_id=? AND program_id=? AND state='opening'",
+            "UPDATE reward_verification_intents SET provider_id=?,launch_url=?,state='pending',expires_at=? WHERE intent_id=? AND program_id=? AND state='opening' AND expires_at>?",
             opened.id,
             opened.launchUrl,
+            selected.pendingExpires,
             intentId,
             this.store.program,
+            this.now(),
           ),
         ],
       }));

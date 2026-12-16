@@ -807,6 +807,9 @@ test("CLI rejects duplicate/incompatible flags and redacts top-level errors", as
 test("sign refuses output files colliding with enabled telegram.stateRoot", async (t) => {
   const f = await createIssuerAndHostFixture(t);
   const telegramStateRoot = join(f.hostRoot, "sr", "telegram");
+  (f.config.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
+    f.hostRoot,
+  ];
   f.config.bindingPolicyBody.telegram = {
     schema: "pirate.web2-telegram-policy/1",
     enabled: true,

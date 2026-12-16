@@ -27,6 +27,7 @@ import { validateProductionWeb2BootstrapConfiguration } from "../../../deploy/li
 import type { Web2InstallPlan } from "../../../deploy/linux/web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "../../../deploy/linux/web2-runtime-binding.ts";
 import { encodeIpnsContenthash } from "../server/ens-contenthash.ts";
+import { parseRenewalState } from "../server/web2-ens-mirror-renewal.ts";
 import {
   canonicalBareIpnsKey,
   classifyEnsPublishOutage,
@@ -2076,4 +2077,113 @@ test("ensActionErrorAlert maps server action error codes to terse plain copy", (
 
   assert.equal(ensActionErrorAlert(undefined), undefined);
   assert.equal(ensActionErrorAlert("unmapped_code"), undefined);
+});
+
+test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publish/renewal alerts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-quota-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fx = await makeFixtureArtifacts();
+  const storage = makeMediaStorage("filebase-fixture-token-quota-test");
+  let listCalls = 0;
+
+  const setup = await createWeb2EnsMirrorSetup({
+    directory: dir,
+    mediaStorage: storage,
+    checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+    ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async () =>
+        Response.json({
+          schema: "pirate.community-client-config/1",
+          canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID,
+          mirrors: [fx.rootCid],
+        }),
+    }),
+    fetcher: async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.pathname === "/api/v0/key/list") {
+        listCalls += 1;
+        return Response.json({ Keys: [] });
+      }
+      if (url.pathname === "/api/v0/key/gen") {
+        return Response.json(
+          {
+            Message: "You've reached the maximum number of names for your plan.",
+            Code: 1,
+            Type: "error",
+          },
+          { status: 400 },
+        );
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+    clock: () => 1_765_000_000,
+  });
+
+  await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
+  const outcome = await setup.act(
+    "ens-publish",
+    {
+      confirmPublish: true,
+      expectedEns: "harbor.eth",
+      expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256,
+    },
+    fx.selection,
+  );
+  assert.deepEqual(outcome, {
+    action: "ens-publish",
+    state: "unavailable",
+    errorCode: "ens_mirror_ipns_quota_exceeded",
+  });
+  assert.equal(listCalls, 1);
+  if (outcome.action === "ens-publish" && outcome.state === "unavailable") {
+    assert.equal(
+      ensPublishAlert(outcome.errorCode),
+      "Filebase IPNS name limit reached. Remove an unused IPNS name or upgrade your Filebase plan, then try again.",
+    );
+  }
+
+  const parsedRenewal = parseRenewalState({
+    lastAttemptAt: 1_765_090_000,
+    lastSuccessAt: 1_765_000_000,
+    lastFailureAt: 1_765_090_000,
+    lastErrorCode: "ens_mirror_ipns_quota_exceeded",
+    consecutiveFailures: 1,
+    nextRetryAt: 1_765_090_300,
+  });
+  assert.equal(parsedRenewal.lastErrorCode, "ens_mirror_ipns_quota_exceeded");
+
+  const baseView = {
+    state: "published" as const,
+    ens: "harbor.eth",
+    ipns: fx.ipnsKey,
+    canonicalOrigin: CANONICAL_ORIGIN,
+    checkedListener: {
+      rootCid: fx.rootCid,
+      carSha256: fx.carSha256,
+      sourceCommit: SOURCE_COMMIT,
+    },
+    published: {
+      ipns: fx.ipnsKey,
+      rootCid: fx.rootCid,
+      carSha256: fx.carSha256,
+      sourceCommit: SOURCE_COMMIT,
+      publishedAt: 1_765_000_000,
+    },
+    renewal: parsedRenewal,
+    mirrorAdmission: "admitted" as const,
+    check: { outcome: "found" as const, checkedAt: 1_765_000_010 },
+    storageReady: true,
+  };
+  assert.equal(
+    ensRenewalAlert({ ...baseView, publishedStale: true }),
+    "IPNS refresh is overdue. Filebase IPNS name limit reached.",
+  );
+  assert.equal(
+    ensRenewalAlert({ ...baseView, publishedStale: false }),
+    "Filebase IPNS name limit reached. Retrying IPNS refresh.",
+  );
 });

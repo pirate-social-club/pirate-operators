@@ -48,6 +48,7 @@ function isValidOutageCode(value: unknown): value is EnsPublishOutageCode {
   return (
     value === "ens_mirror_ipns_key_missing" ||
     value === "ens_mirror_ipns_key_custody_conflict" ||
+    value === "ens_mirror_ipns_quota_exceeded" ||
     value === "ens_mirror_storage_auth_failed" ||
     value === "ens_mirror_publish_unavailable"
   );
