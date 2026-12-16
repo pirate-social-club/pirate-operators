@@ -501,12 +501,15 @@ export class Web2ServiceStartupFailure extends AggregateError {
     this.shutdownService = shutdownService;
   }
 }
-/** Acquire the verified foreground lease without starting any listeners or jobs. */
+/** Acquire the verified foreground lease without starting any listeners or jobs.
+ * A service start passes the digest of the signed policy its guard read, or null
+ * if the guard found none. Offline tools run no guard and omit it. */
 export async function openWeb2ServiceInputs(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
   verificationScope?: InstalledArtifactVerificationScope,
+  guardedPolicyDigest?: string | null,
 ) {
   assert(config.schema === "pirate.web2-local-installation/1");
   assert.deepEqual(Object.keys(config).sort(), [
@@ -591,6 +594,13 @@ export async function openWeb2ServiceInputs(
         inputs.binding.lease.installationId === runtime.installationId,
       "installed_web2_backend_changed",
     );
+    // The backend read its policy again. Continue only with the exact signed
+    // record the guard checked. A policy that appeared since was never checked.
+    if (guardedPolicyDigest !== undefined)
+      assert(
+        canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
+        "web2_service_policy_changed",
+      );
     assert.deepEqual(
       await readPrivateJSON(config.runtimeProfileFile),
       selected,
@@ -636,14 +646,24 @@ export async function openForegroundInstallation(
   }
 }
 
+const WEB2_SERVICE_HOME_MISMATCH = "web2_service_home_mismatch";
+/** Fixed text, so neither HOME value reaches the journal. */
+const WEB2_SERVICE_HOME_MISMATCH_STATUS =
+  WEB2_SERVICE_HOME_MISMATCH +
+  ": this process did not receive the HOME that its signed target requires. " +
+  "Set that exact value with Environment=HOME= in a drop-in for this unit only, then start it again. " +
+  "An attended start needs the same value for its own unit. Do not change the signed policy.";
+
 /** Each control lease leaves a boot evidence directory, and a refused unit
- * restarts every few seconds. Check the signed policy's socket before taking
- * the lease or opening the key client. Only a service start runs this, so a
- * local tool that shares openWeb2ServiceInputs needs no Docker access. */
+ * restarts every few seconds. Check the signed policy's HOME and socket before
+ * taking the lease or opening the key client. Only a service start runs this,
+ * so a local tool that shares openWeb2ServiceInputs needs no Docker access.
+ * homeMatched is true only if a signed HOME was compared and matched.
+ * policyDigest covers the whole signed record, or is null without a file. */
 async function assertServiceDockerAccess(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
-) {
+): Promise<{ homeMatched: boolean; policyDigest: string | null }> {
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
   let backend: { bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> };
   try {
@@ -653,12 +673,22 @@ async function assertServiceDockerAccess(
     );
   } catch (error) {
     // The installed backend reports its own missing configuration.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return { homeMatched: false, policyDigest: null };
     throw error;
   }
-  await assertWeb2DockerSocketAccess(
-    verifyRecord(backend.bindingPolicy, config.trust).target?.socket,
-  );
+  const target = verifyRecord(backend.bindingPolicy, config.trust).target;
+  // Every Docker command requires this same exact match (backend-command.ts).
+  // Refuse here, before pairing, instead of at the first command after it. A
+  // target without a HOME is not compared. The Docker controller refuses it.
+  const signedHome = target?.environment?.HOME;
+  if (signedHome && signedHome !== process.env.HOME)
+    throw new CommunityError(WEB2_SERVICE_HOME_MISMATCH, 503);
+  await assertWeb2DockerSocketAccess(target?.socket);
+  return {
+    homeMatched: Boolean(signedHome),
+    policyDigest: canonicalDigest(backend.bindingPolicy),
+  };
 }
 
 export async function launchWeb2LocalInstallation(
@@ -667,13 +697,14 @@ export async function launchWeb2LocalInstallation(
   signal?: AbortSignal,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
 ) {
-  await assertServiceDockerAccess(config, configurationFile);
+  const guarded = await assertServiceDockerAccess(config, configurationFile);
   const startupScope = createInstalledArtifactVerificationScope();
   const { inputs, runtime, execution } = await openWeb2ServiceInputs(
     config,
     configurationFile,
     selectHostedOrigin,
     startupScope,
+    guarded.policyDigest,
   );
   const hadRenewalCutover = inputs.resumeRenewalCutover !== undefined;
   const installation = await openForegroundInstallation(
@@ -728,6 +759,7 @@ export async function launchWeb2LocalInstallation(
       frontPort: runtime.frontPort,
       innerPort: runtime.innerPort,
       setup: "linux-web2",
+      serviceHomeMatched: guarded.homeMatched,
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
       assertHeld: () => inputs.binding.lease.assertHeld(),
@@ -935,6 +967,13 @@ export async function runWeb2ServiceCli(
       error.code === WEB2_DOCKER_SOCKET_ACCESS_DENIED
     ) {
       writeStderr(WEB2_DOCKER_SOCKET_ACCESS_DENIED_STATUS + "\n", () => exit(1));
+      return;
+    }
+    if (
+      error instanceof CommunityError &&
+      error.code === WEB2_SERVICE_HOME_MISMATCH
+    ) {
+      writeStderr(WEB2_SERVICE_HOME_MISMATCH_STATUS + "\n", () => exit(1));
       return;
     }
     throw error;

@@ -155,9 +155,29 @@ If `commitment.json` is lost after the unit was emitted, the next `prepare` or `
 
 The committed group cannot be changed. If the socket group changes, stop. The provisioner reports `web2_provision_docker_socket_group_changed` when the new group would otherwise be usable.
 
+## Service HOME
+
+The control service must receive exactly the `HOME` in its signed `bindingPolicyBody.target.environment`. The whole value must match, so even a trailing slash is a difference. A start with any other value exits 1 with `web2_service_home_mismatch`. Do not change the signed policy to make it match.
+
+Neither the emitted unit nor the attended command below sets `HOME`. In the rehearsal, both units received the service account's home directory until a drop-in set the signed value. Before starting either unit, the host administrator places the same file at both of these paths, owned by root with mode `0644`:
+
+- `/etc/systemd/system/<unitName>.d/home.conf`
+- `/etc/systemd/system/pirate-web2-attended.service.d/home.conf`
+
+```ini
+[Service]
+Environment=HOME=<signed-home>
+```
+
+Replace `<signed-home>` with the exact signed value. In the rehearsal it was the installation's signed state root. Once both files are in place, run `sudo systemctl daemon-reload` once, before either start. Do not add this file to the key agent unit.
+
+After every start, confirm that both Node processes, the launcher and the service it starts, have a `HOME` equal to the signed value. Record only whether each one matched. If a comparison is missing or false, stop. Provisioning readback does not inspect drop-ins, so it cannot confirm this.
+
+When its input has a Wizard origin, the provisioning preflight adds one `paired_service` row. It passes only if the running service reports that it compared the two values at this start and they matched. An older service reports nothing, and neither does a service whose signed target has no `HOME`. In both cases the row is `REFUSE_MISSING_EVIDENCE`, and restarting does not change it.
+
 ## Attended Boot for Pairing
 
-The rehearsal on release `9e4ab587` used this exact command with the service account and paths substituted below. It reached Connect wallet with the key agent running and the installed control unit inactive. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
+The rehearsal on release `9e4ab587` used this exact command with the service account and paths substituted below. It reached Connect wallet with the key agent running and the installed control unit inactive. Reaching that page did not show that `HOME` was right, because that release does not compare it before pairing. With the two drop-ins in place, both the boot process and the control service received the signed HOME before and after pairing. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
 
 Confirm all of these first.
 
@@ -168,6 +188,7 @@ Confirm all of these first.
 5. The check in [Before the first prepare](#before-the-first-prepare) shows that the socket's group is named `docker`. If the group has another name, stop, because this command does not cover that case.
 6. The terminal is private and interactive, and its output is not recorded. The setup code appears there.
 7. The administrator is already authorized for `sudo` without a prompt. `sudo -n` fails instead of asking for a password.
+8. Both `home.conf` files in [Service HOME](#service-home) are in place with the signed value, and systemd has been reloaded since they were added.
 
 Replace `<service-user>` with the unit's non-root `User=`, `<release>` with the installed release root and `<service>` with `serviceDirectory`.
 
@@ -215,4 +236,5 @@ This section covers starting the service only. Do not use `systemctl stop` for t
 | Docker socket path not canonical, or not a socket | Docker socket check | `web2_provision_docker_socket_invalid` | Private directories may exist; no new commitment written |
 | Docker socket owned by root's group, or by a group without read and write access | Docker socket check | `web2_provision_docker_socket_group_refused` | Private directories may exist; no new commitment written |
 | Docker socket group differs from the committed group | Docker socket check during `prepare` or `provision` | `web2_provision_docker_socket_group_changed` | Commitment and signed material untouched |
+| Service received a `HOME` other than the signed one | Service start, before pairing | `web2_service_home_mismatch` | Service exits 1; no control lease taken |
 | Existing output file on disk is corrupted or mismatches target digests | Reuse verification | `web2_provision_existing_material_mismatch` | Existing file untouched; refused fail-closed |

@@ -246,7 +246,7 @@ async function createHarness(t: test.TestContext): Promise<TestHarness> {
   const wizardOrigin = await startServer(t, (req, res) => {
     if (req.headers.cookie) state.wizardReceivedCookies.push(req.headers.cookie);
     if (req.url === "/api/web2/state" && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(200, { "content-type": "application/json", "x-pirate-service-home": "matched" });
       res.end(JSON.stringify({ view: state.wizardView }));
       return;
     }
@@ -355,7 +355,7 @@ test("full green pass against real managedPublishingWorker and createHostedEnrol
   assert.deepEqual(fx.wizardReceivedCookies, [COOKIE_SENTINEL]);
   assert.deepEqual(fx.enrollMethods, ["GET"]);
 
-  for (const section of ["lifetimes", "signing_helper", "enrollment", "wizard_providers", "rpc", "dns"]) {
+  for (const section of ["lifetimes", "signing_helper", "enrollment", "wizard_providers", "paired_service", "rpc", "dns"]) {
     assert(report.rows.some((r) => r.section === section && r.status === "PASS"), `expected PASS row in ${section}`);
   }
   const enrollRow = report.rows.find((r) => r.section === "enrollment");

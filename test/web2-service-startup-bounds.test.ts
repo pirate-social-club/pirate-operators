@@ -1032,8 +1032,9 @@ if (cmd[0] === "info") {
 
   let capturedPort: LinuxWeb2Installation | undefined;
   let cutoverHook: ((wizardDirectory: string) => Promise<void>) | undefined;
+  let backendLoadHook: (() => Promise<void>) | undefined;
 
-  const makeBindingInputs = async (): Promise<{
+  const makeBindingInputs = async (bindingPolicy = signedPolicy): Promise<{
     binding: Web2RuntimeBindingInputs;
     closeControl: () => Promise<void>;
   }> => {
@@ -1041,7 +1042,7 @@ if (cmd[0] === "info") {
     const binding: Web2RuntimeBindingInputs = {
       bootstrap: releaseFixture.bootstrapRecord,
       trust: releaseFixture.trust,
-      policy: signedPolicy,
+      policy: bindingPolicy,
       lease: control.lease,
       chain,
       now: () => Date.now(),
@@ -1055,8 +1056,13 @@ if (cmd[0] === "info") {
 
   const fixtureBackendPath = join(sandbox, "fixture-backend.mjs");
   const backendKey = `${sandbox}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
-  backendRegistry().set(backendKey, async () => {
-    const { binding, closeControl } = await makeBindingInputs();
+  backendRegistry().set(backendKey, async (backendFile) => {
+    await backendLoadHook?.();
+    // Read the policy from the file, as the installed backend does.
+    const { bindingPolicy } = JSON.parse(await readFile(backendFile, "utf8")) as {
+      bindingPolicy: typeof signedPolicy;
+    };
+    const { binding, closeControl } = await makeBindingInputs(bindingPolicy);
     const resumeRenewalCutover = cutoverHook;
     return {
       binding,
@@ -1121,6 +1127,16 @@ if (cmd[0] === "info") {
   await writeFile(configurationFile, JSON.stringify(config) + "\n", {
     mode: 0o600,
   });
+  // The service start reads the signed policy here before it opens the backend.
+  const secretsDir = join(sandbox, "service-secrets");
+  await mkdir(secretsDir, { mode: 0o700 });
+  const saveBackendPolicy = (bindingPolicy: typeof signedPolicy) =>
+    writeFile(
+      join(secretsDir, "backend.json"),
+      JSON.stringify({ bindingPolicy }) + "\n",
+      { mode: 0o600 },
+    );
+  await saveBackendPolicy(signedPolicy);
 
   // Thin adapter around the real installed-release.ts so openWeb2ServiceInputs
   // runs genuine Ed25519 + SHA-256 disk verification and real scope enforcement
@@ -1216,6 +1232,11 @@ export function installedExecutionPaths(release) {
       hook: ((wizardDirectory: string) => Promise<void>) | undefined,
     ) => {
       cutoverHook = hook;
+    },
+    signedPolicy,
+    saveBackendPolicy,
+    setBackendLoadHook: (hook: (() => Promise<void>) | undefined) => {
+      backendLoadHook = hook;
     },
     setActivePlanMeta: (meta: typeof activePlanMeta) => {
       activePlanMeta = meta;
@@ -1656,5 +1677,34 @@ test(
     );
     await control3.closeControl();
     control3Closed = true;
+  },
+);
+
+test(
+  "a signed policy replaced between the service guard and the backend load is refused, and the released control lock allows the next start",
+  { timeout: 120000 },
+  async (t) => {
+    const h = await createServiceHarness(t);
+    // The target is unchanged, so the signed HOME is the same.
+    const replacement = h.releaseFixture.sign({
+      ...h.signedPolicy.body,
+      expiresAt: h.signedPolicy.body.expiresAt + 1,
+    });
+    h.setBackendLoadHook(() => h.saveBackendPolicy(replacement));
+    await assert.rejects(
+      h.withRuntimeEnv(() =>
+        h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+      ),
+      { message: "web2_service_policy_changed" },
+    );
+
+    // The backend held the real control lock when the start was refused. A
+    // service never takes over an existing lock, so this start needs its release.
+    h.setBackendLoadHook(undefined);
+    await h.saveBackendPolicy(h.signedPolicy);
+    const session = await h.withRuntimeEnv(() =>
+      h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
+    );
+    await session.shutdownService();
   },
 );

@@ -29,6 +29,8 @@ export interface PairedOperatorRuntime {
 export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
   setup?:"linux"|"linux-web2";
+  /** True only if this service compared the HOME it received with its signed target and they matched. */
+  serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
   assertHeld():Promise<void>;
   /** Run host recovery after the Wizard validates its state, before either listener opens. */
@@ -45,6 +47,8 @@ export class PairedOperatorStartupFailure extends AggregateError {
 }
 const PAIRING_REQUIRED_HTML =
   '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running. Type <code>pair</code> in the server terminal, then open the pairing page.</p><p><a href="/">Open pairing page</a></p></main>';
+/** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
+const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
 function isBrowserDocumentPairingDenial(
   req: IncomingMessage,
@@ -166,7 +170,10 @@ export async function startPairedOperator(value:PairedOperatorInputs){
         writeOperatorDenied(req,res,origin,hostChecked);
         return;
       }
-      res.writeHead(reply.statusCode!,{...reply.headers,...headers});reply.pipe(res);
+      // The Wizard behind this proxy cannot vouch for the service's HOME.
+      const upstream={...reply.headers};delete upstream[SERVICE_HOME_HEADER];
+      if(input.serviceHomeMatched===true && req.method==="GET" && req.url==="/api/web2/state")headers[SERVICE_HOME_HEADER]="matched";
+      res.writeHead(reply.statusCode!,{...upstream,...headers});reply.pipe(res);
     });
     forward.setTimeout(web2RequestTimeoutMs(req.method??"",req.url??""),()=>forward.destroy(new Error("operator_forward_timeout")));
     forward.on("error",()=>res.destroy());

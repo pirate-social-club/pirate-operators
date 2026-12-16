@@ -193,22 +193,34 @@ function evalProviderView(check: "storage_provider" | "speech_provider", label: 
   return mkRow("wizard_providers", check, "REFUSE_MISSING_EVIDENCE", `${label} observation outcome unrecognized`);
 }
 
-async function checkWizardProviders(bundle: ProvisioningInputsBundle, options: ProvisioningInputsPreflightOptions, send: typeof fetch, timeoutMs: number): Promise<ProvisioningPreflightRow[]> {
-  const both = (st: ProvisioningPreflightStatus, msg: string) => [mkRow("wizard_providers", "storage_provider", st, msg), mkRow("wizard_providers", "speech_provider", st, msg)];
-  const rawWizard = asObj(bundle.wizard);
-  if (rawWizard && (Object.hasOwn(rawWizard, "cookieHeader") || Object.hasOwn(rawWizard, "wizardCookie"))) return both("REFUSE_MISMATCH", "cookie fields forbidden in evidence JSON");
+/** Only the paired proxy sets this header, and only after its own service
+ * compared the two values at this start (bootstrap-local-target.ts). */
+function evalServiceHome(indication: string | null): ProvisioningPreflightRow {
+  const mk = (st: ProvisioningPreflightStatus, detail: string) => mkRow("paired_service", "signed_home", st, detail);
+  if (indication === null) return mk("REFUSE_MISSING_EVIDENCE", "the paired service did not report a HOME comparison for this start");
+  if (indication !== "matched") return mk("REFUSE_MISMATCH", "the paired service sent an unrecognized HOME indication");
+  return mk("PASS", "the paired service reports that the HOME it received at this start matches its signed target");
+}
+
+async function checkPairedWizard(bundle: ProvisioningInputsBundle, options: ProvisioningInputsPreflightOptions, send: typeof fetch, timeoutMs: number): Promise<ProvisioningPreflightRow[]> {
   const rawOrigin = asStr(bundle.wizard?.origin), wizardOrigin = rawOrigin ? parseOrigin(rawOrigin) : null;
-  if (!wizardOrigin) return both("REFUSE_MISSING_EVIDENCE", "wizard origin is missing");
+  const providers = (st: ProvisioningPreflightStatus, msg: string) => [mkRow("wizard_providers", "storage_provider", st, msg), mkRow("wizard_providers", "speech_provider", st, msg)];
+  // Without a Wizard origin there is no paired service to ask, so there is no row for it.
+  const all = (st: ProvisioningPreflightStatus, msg: string) => [...providers(st, msg), ...(rawOrigin ? [mkRow("paired_service", "signed_home", st, msg)] : [])];
+  const rawWizard = asObj(bundle.wizard);
+  if (rawWizard && (Object.hasOwn(rawWizard, "cookieHeader") || Object.hasOwn(rawWizard, "wizardCookie"))) return all("REFUSE_MISMATCH", "cookie fields forbidden in evidence JSON");
+  if (!wizardOrigin) return all("REFUSE_MISSING_EVIDENCE", "wizard origin is missing");
   const cookie = asStr(options.cookieHeader) ?? asStr(options.wizardCookie);
-  if (cookie && !isHttpsOrLoopback(wizardOrigin)) return both("REFUSE_MISMATCH", "refusing to send wizard cookie over non-HTTPS non-loopback origin");
+  if (cookie && !isHttpsOrLoopback(wizardOrigin)) return all("REFUSE_MISMATCH", "refusing to send wizard cookie over non-HTTPS non-loopback origin");
   let res: Response;
   try { res = await send(`${wizardOrigin}/api/web2/state`, { method: "GET", redirect: "manual", headers: { accept: "application/json", ...(cookie ? { cookie } : {}) }, signal: AbortSignal.timeout(timeoutMs) }); }
-  catch { return both("REFUSE_UNREACHABLE", "wizard /api/web2/state unreachable"); }
-  if (res.status !== 200) { await res.body?.cancel().catch(() => {}); return both(res.status === 401 || res.status === 403 ? "REFUSE_MISSING_EVIDENCE" : "REFUSE_UNREACHABLE", `wizard /api/web2/state returned HTTP ${res.status}`); }
+  catch { return all("REFUSE_UNREACHABLE", "wizard /api/web2/state unreachable"); }
+  if (res.status !== 200) { await res.body?.cancel().catch(() => {}); return all(res.status === 401 || res.status === 403 ? "REFUSE_MISSING_EVIDENCE" : "REFUSE_UNREACHABLE", `wizard /api/web2/state returned HTTP ${res.status}`); }
+  const home = evalServiceHome(res.headers.get("x-pirate-service-home"));
   let view: Record<string, unknown> | undefined;
   try { view = asObj(asObj(await readBoundedJson(res))?.view); } catch { view = undefined; }
-  if (!view) return both("REFUSE_MISSING_EVIDENCE", "wizard state missing view object");
-  return [evalProviderView("storage_provider", "mediaStorage", asObj(view.mediaStorage), true), evalProviderView("speech_provider", "speechCredential", asObj(view.speechCredential), false)];
+  if (!view) return [...providers("REFUSE_MISSING_EVIDENCE", "wizard state missing view object"), home];
+  return [evalProviderView("storage_provider", "mediaStorage", asObj(view.mediaStorage), true), evalProviderView("speech_provider", "speechCredential", asObj(view.speechCredential), false), home];
 }
 
 async function rpcCall(send: typeof fetch, rpcUrl: string, id: number, method: "eth_chainId" | "eth_getBlockByNumber", params: readonly unknown[], timeoutMs: number): Promise<unknown> {
@@ -320,7 +332,7 @@ export async function evaluateProvisioningInputsPreflight(
     evaluateProvisioningLifetimes(ltBundle, { nowMs: initialNowMs, requireHostAdmission: true }),
     checkSigningHelper(bundle, hostCfg, send, timeoutMs),
     checkEnrollment(bundle, policyObj, send, timeoutMs),
-    checkWizardProviders(bundle, options, send, timeoutMs),
+    checkPairedWizard(bundle, options, send, timeoutMs),
     checkRpc(bundle, hostCfg, policyObj, deploymentObj, nowFn, sleepFn, pollIntervalMs, maxWaitMs, options.onWaitStart, send, timeoutMs),
     checkDns(bundle, hostCfg, bp, resolveDns),
   ]);
