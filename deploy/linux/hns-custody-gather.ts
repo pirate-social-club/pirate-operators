@@ -18,7 +18,10 @@ import {
   type VerifyCustodyProofInput,
 } from "../../packages/community-names/hns-custody-verifier.ts";
 import type { DnskeyRecord, DsRecord } from "../../packages/community-names/hns-ds-lifecycle.ts";
-import { HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED } from "../../packages/community-names/hns-entrance-records.ts";
+import {
+  HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED,
+  HNS_CUSTODY_PDNS_TIMEOUT,
+} from "../../packages/community-names/hns-entrance-records.ts";
 import {
   DNS_TYPE_CODES,
   queryDnsTcp,
@@ -820,8 +823,17 @@ async function gatherAndVerifyHnsCustodyProofInternal(
     if (err instanceof Error && err.message === HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED) {
       throw new HnsCustodyGatherError(HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED);
     }
+    if (err instanceof Error && err.message === HNS_CUSTODY_PDNS_TIMEOUT) {
+      throw new HnsCustodyGatherError(HNS_CUSTODY_PDNS_TIMEOUT);
+    }
     if (err instanceof Error && err.message === "hns_custody_challenge_journal_lock_unavailable") {
       throw new HnsCustodyGatherError("hns_custody_challenge_journal_lock_unavailable");
+    }
+    if (err instanceof Error && err.message === "hns_custody_challenge_existing_dnskey_conflict") {
+      throw new HnsCustodyGatherError("hns_custody_challenge_existing_dnskey_conflict");
+    }
+    if (err instanceof Error && err.message === "hns_custody_challenge_existing_txt_conflict") {
+      throw new HnsCustodyGatherError("hns_custody_challenge_existing_txt_conflict");
     }
     throw new HnsCustodyGatherError("hns_custody_challenge_publish_failed");
   }

@@ -17,6 +17,7 @@ import {
   HnsCustodyGatherError,
   parseTrustedHsdNodeUrl,
   readTrustedHsdAnchor,
+  type HnsCustodyGatherInput,
 } from "../deploy/linux/hns-custody-gather.ts";
 import { verifyCustodyEvidenceForParentDs } from "../deploy/linux/hns-entrance-join.ts";
 import type {
@@ -31,8 +32,11 @@ import {
   dnskeyRdataBytes,
   type DnskeyRecord,
 } from "../packages/community-names/hns-ds-lifecycle.ts";
+import { createPowerDnsCustodyChallengePublisher } from "../packages/community-names/hns-entrance-records.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
+import { PowerDnsClient } from "../packages/community-names/pirate-zone-publisher.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_NS = ["ns1.example-dns.test."];
@@ -253,15 +257,15 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
     return buildDnsWireResponse({ request: req, aa: state.aa, answers });
   };
 
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const reply = answerFor(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), false);
-    udp.send(reply, rinfo.port, rinfo.address);
-  });
-  await new Promise<void>((resolve) => udp.bind(0, "127.0.0.1", () => resolve()));
-  const port = udp.address().port;
-
-  const tcp = net.createServer((socket) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    udp.on("message", (msg, rinfo) => {
+      const reply = answerFor(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), false);
+      udp.send(reply, rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => net.createServer((socket) => {
     let buf: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -276,15 +280,8 @@ async function startLoopbackDnsAuthority(getState: () => ControlledZoneState): P
       socket.end(framed);
     });
   });
-  await new Promise<void>((resolve) => tcp.listen(port, "127.0.0.1", () => resolve()));
 
-  return {
-    port,
-    close: async () => {
-      await new Promise<void>((resolve) => udp.close(() => resolve()));
-      await new Promise<void>((resolve) => tcp.close(() => resolve()));
-    },
-  };
+  return bindLoopbackDnsPair({ createUdp, createTcp });
 }
 
 async function startLoopbackHsdNode(
@@ -304,12 +301,8 @@ async function startLoopbackHsdNode(
       res.end(out.rawText ?? JSON.stringify(out.body));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address() as net.AddressInfo;
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 function buildStandardHsdHandler(params: {
@@ -1066,4 +1059,81 @@ test("fails closed on final TC=true (TCP and injected), non-authoritative DNS, t
       err.reasons.includes("unexpected_hsd_record_type") &&
       !err.message.includes("synth_remote_tag"),
   );
+});
+
+test("surfaces the exact PowerDNS timeout code from a real stalled publish, hides remote detail, and refuses suffixed lookalikes", { timeout: 60_000 }, async (t) => {
+  const sentinel = "stalled-pdns-credential-sentinel-412";
+  const hsd = await startLoopbackHsdNode(
+    buildStandardHsdHandler({ chain: "regtest", blocks: 510, resource: buildResourceForKsk(makeP256Key(257)) }),
+  );
+  t.after(() => hsd.close());
+
+  const pdnsRequests: string[] = [];
+  const stalledPdns = http.createServer((req, res) => {
+    pdnsRequests.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write(`[{"type":"ConfigSetting","name":"${sentinel}"`);
+  });
+  const stalledPdnsListener = await listenLoopbackHttp(stalledPdns);
+  t.after(() => stalledPdnsListener.close());
+
+  let dnsQueries = 0;
+  const gather = (publishChallenge: HnsCustodyGatherInput["publishChallenge"]) =>
+    gatherAndVerifyHnsCustodyProof({
+      mode: "retain",
+      root: GENERIC_ROOT,
+      expectedNsTargets: GENERIC_NS,
+      hsdNode: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
+      dnsAuthority: {
+        host: "127.0.0.1",
+        port: 53,
+        queryDns: async () => {
+          dnsQueries += 1;
+          throw new Error("unexpected_dns_query");
+        },
+      },
+      clock: () => 1_790_005_000,
+      publishChallenge,
+    });
+
+  const startedAt = performance.now();
+  await assert.rejects(
+    () =>
+      gather(
+        createPowerDnsCustodyChallengePublisher({
+          pdns: new PowerDnsClient({
+            apiBaseUrl: `http://127.0.0.1:${stalledPdnsListener.port}`,
+            apiKey: "pdns-fixture",
+          }),
+          expectedZone: `${GENERIC_ROOT}.`,
+        }),
+      ),
+    (err: unknown) =>
+      err instanceof HnsCustodyGatherError &&
+      err.code === "hns_custody_pdns_timeout" &&
+      err.message === "hns_custody_pdns_timeout" &&
+      err.reasons.length === 0 &&
+      err.cause === undefined,
+  );
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs >= 4_900 && elapsedMs < 8_000, `took ${elapsedMs}ms`);
+  assert.deepEqual(pdnsRequests, ["GET /api/v1/servers/localhost/config"]);
+
+  for (const lookalike of [
+    `hns_custody_pdns_timeout: ${sentinel}`,
+    `hns_custody_pdns_timeout_${sentinel}`,
+    `${sentinel} hns_custody_pdns_timeout`,
+  ]) {
+    await assert.rejects(
+      () =>
+        gather(async () => {
+          throw new Error(lookalike);
+        }),
+      (err: unknown) =>
+        err instanceof HnsCustodyGatherError &&
+        err.code === "hns_custody_challenge_publish_failed" &&
+        err.message === "hns_custody_challenge_publish_failed",
+    );
+  }
+  assert.equal(dnsQueries, 0);
 });

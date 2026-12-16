@@ -26,6 +26,7 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_NS = ["rehearsal-v1.hnsnode.dev."];
@@ -181,9 +182,8 @@ async function startMockSpvHsd(
       res.end(JSON.stringify({ result: onRpc(parsed.method, parsed.params) }));
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-  const addr = server.address() as net.AddressInfo;
-  return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 test("mainnet SPV gather sends safe=true for both getnameinfo and getnameresource, binds header, and completes retain proof", async (t) => {
@@ -238,14 +238,15 @@ test("mainnet SPV gather sends safe=true for both getnameinfo and getnameresourc
     }
     return buildDnsWireResponse(req, answers);
   };
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
-    udp.send(answerWire(req), rinfo.port, rinfo.address);
-  });
-  await new Promise<void>((r) => udp.bind(0, "127.0.0.1", () => r()));
-  const dnsPort = udp.address().port;
-  const tcp = net.createServer((sock) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    udp.on("message", (msg, rinfo) => {
+      const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
+      udp.send(answerWire(req), rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => net.createServer((sock) => {
     let buf = Buffer.alloc(0);
     sock.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -262,11 +263,8 @@ test("mainnet SPV gather sends safe=true for both getnameinfo and getnameresourc
       }
     });
   });
-  await new Promise<void>((r) => tcp.listen(dnsPort, "127.0.0.1", () => r()));
-  t.after(async () => {
-    await new Promise<void>((r) => udp.close(() => r()));
-    await new Promise<void>((r) => tcp.close(() => r()));
-  });
+  const dns = await bindLoopbackDnsPair({ createUdp, createTcp });
+  t.after(() => dns.close());
 
   const res = await gatherAndVerifyHnsCustodyProof({
     mode: "retain",
@@ -278,7 +276,7 @@ test("mainnet SPV gather sends safe=true for both getnameinfo and getnameresourc
       maxBlockHeaderAgeSeconds: 3_600,
       clock: () => NOW_SECONDS,
     },
-    dnsAuthority: { host: "127.0.0.1", port: udp.address().port },
+    dnsAuthority: { host: "127.0.0.1", port: dns.port },
     clock: () => NOW_SECONDS,
     publishChallenge: async (challenge: CustodyChallengeMarker) => {
       const rootFqdn = `${GENERIC_ROOT}.`;

@@ -12,9 +12,18 @@ import {
   type KeyObject,
 } from "node:crypto";
 import dgram from "node:dgram";
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  createFileCustodyChallengeJournal,
+  readHnsCustodyChallengeJournal,
+} from "../deploy/linux/hns-entrance-join.ts";
+import { deriveCustodyChallengeDnskey } from "../packages/community-names/hns-custody-verifier.ts";
 import {
   buildRrsigSignedData,
   computeDnskeyTag,
@@ -25,9 +34,11 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import {
   buildEntranceTlsaRecords,
+  createPowerDnsCustodyChallengePublisher,
   EntranceReconcileError,
   parseTlsaString,
   probeEntranceDnssecChain,
+  publishCustodyChallengeToPowerDns,
   reconcileEntranceRecords,
   validateDaneEeSpkiSha256Tlsa,
   validateEntranceLeafCertificate,
@@ -187,6 +198,10 @@ type StubGetZoneHook = (
   getCallNumber: number,
 ) => { status: number; body?: unknown } | undefined;
 
+/** Runs before each routed reply, and as "PATCH applied" once a PATCH has taken effect but is
+ * still unanswered. Returning true leaves the response to the hook. */
+type StubRequestHook = (route: string, res: ServerResponse) => boolean | Promise<boolean>;
+
 async function startPowerDnsStub(authHeaderValue: string) {
   const zones = new Map<string, StubZoneState>();
   let rectifyCalls = 0;
@@ -194,6 +209,7 @@ async function startPowerDnsStub(authHeaderValue: string) {
   let getZoneCalls = 0;
   let mutateKeyOnPatch = false;
   let getZoneHook: StubGetZoneHook | undefined;
+  let requestHook: StubRequestHook | undefined;
 
   const server: HttpServer = createHttpServer(async (req, res) => {
     if (req.headers["x-api-key"] !== authHeaderValue) {
@@ -206,6 +222,14 @@ async function startPowerDnsStub(authHeaderValue: string) {
     const url = req.url ?? "/";
 
     const zoneMatch = /^\/api\/v1\/servers\/localhost\/zones\/([^/]+)(\/(cryptokeys|rectify))?$/.exec(url);
+    const isConfig = url === "/api/v1/servers/localhost/config";
+    if (await requestHook?.(`${req.method} ${isConfig ? "config" : (zoneMatch?.[3] ?? "zone")}`, res)) return;
+    if (isConfig) {
+      res
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify([{ type: "ConfigSetting", name: "direct-dnskey", value: "yes" }]));
+      return;
+    }
     if (!zoneMatch) {
       res.writeHead(404).end("not found");
       return;
@@ -288,6 +312,7 @@ async function startPowerDnsStub(authHeaderValue: string) {
           },
         ];
       }
+      if (await requestHook?.("PATCH applied", res)) return;
       res.writeHead(204).end();
       return;
     }
@@ -309,10 +334,17 @@ async function startPowerDnsStub(authHeaderValue: string) {
     setGetZoneHook: (hook: StubGetZoneHook | undefined) => {
       getZoneHook = hook;
     },
+    setRequestHook: (hook: StubRequestHook | undefined) => {
+      requestHook = hook;
+    },
     setMutateKeyOnPatch: (val: boolean) => {
       mutateKeyOnPatch = val;
     },
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections();
+      }),
   };
 }
 
@@ -2035,4 +2067,261 @@ test("G5 pre-use gates: explicit address arrays, concurrent-change retry + exhau
   } finally {
     await stub.close();
   }
+});
+
+// --- Custody challenge publish deadlines over real loopback HTTP stalls ---
+
+const CUSTODY_ROOT = "exampletld";
+const CUSTODY_ZONE = `${CUSTODY_ROOT}.`;
+const CUSTODY_PUBLISH_ROUTES = [
+  "GET config",
+  "GET zone",
+  "GET cryptokeys",
+  "PATCH zone",
+  "PUT rectify",
+  "GET cryptokeys",
+  "GET zone",
+];
+
+function custodyChallenge(issuedAtSeconds: number, nonceByte: string) {
+  return deriveCustodyChallengeDnskey({ root: CUSTODY_ROOT, issuedAtSeconds, nonceHex: nonceByte.repeat(24) });
+}
+
+function isCustodyPdnsTimeout(err: unknown): boolean {
+  return err instanceof Error && err.message === "hns_custody_pdns_timeout" && err.cause === undefined;
+}
+
+/** "headers" never answers, "body" stops mid-body, "drip" keeps the body alive without ending it. */
+function stallResponse(res: ServerResponse, mode: "headers" | "body" | "drip"): void {
+  if (mode === "headers") return;
+  res.writeHead(200, { "content-type": "application/json" });
+  res.write('[{"detail":"stalled-remote-detail"');
+  if (mode === "drip") {
+    const timer = setInterval(() => res.write(" "), 250);
+    res.once("close", () => clearInterval(timer));
+  }
+}
+
+test("custody challenge publish bounds every PowerDNS call through its body, aborts the socket, and sends nothing after expiry", { timeout: 60_000 }, async (t) => {
+  const stallAt = async (callIndex: number, mode: "headers" | "body" | "drip"): Promise<string> => {
+    const label = `${callIndex + 1}:${CUSTODY_PUBLISH_ROUTES[callIndex]}:${mode}`;
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    stub.zones.set(CUSTODY_ZONE, seedSignedZone(CUSTODY_ZONE).zone);
+    const routes: string[] = [];
+    const journalEffects: string[] = [];
+    let disconnected: Promise<void> | undefined;
+    stub.setRequestHook((route, res) => {
+      if (route === "PATCH applied") return false;
+      routes.push(route);
+      if (routes.length !== callIndex + 1) return false;
+      disconnected = new Promise((resolve) => res.once("close", () => resolve()));
+      stallResponse(res, mode);
+      return true;
+    });
+    try {
+      const startedAt = performance.now();
+      await assert.rejects(
+        () =>
+          publishCustodyChallengeToPowerDns(makePdnsClient(stub.baseUrl, "stub-pdns-auth"), {
+            expectedZone: CUSTODY_ZONE,
+            challenge: custodyChallenge(1_790_300_000, "a1"),
+            beforePatch: () => {
+              journalEffects.push("beforePatch");
+            },
+            afterCommit: () => {
+              journalEffects.push("afterCommit");
+            },
+          }),
+        isCustodyPdnsTimeout,
+        label,
+      );
+      const elapsedMs = performance.now() - startedAt;
+      assert.ok(elapsedMs >= 4_900 && elapsedMs < 8_000, `${label} took ${elapsedMs}ms`);
+      // The server sees the connection drop, so the request was aborted rather than abandoned.
+      await disconnected;
+      await delay(250);
+      assert.deepEqual(routes, CUSTODY_PUBLISH_ROUTES.slice(0, callIndex + 1), label);
+      assert.deepEqual(journalEffects, callIndex < 3 ? [] : ["beforePatch"], label);
+      return label;
+    } finally {
+      await stub.close();
+    }
+  };
+
+  // Seven calls of 800ms outlast one deadline in total, so each call must own its own.
+  const slowButAnswering = async (): Promise<string> => {
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    stub.zones.set(CUSTODY_ZONE, seedSignedZone(CUSTODY_ZONE).zone);
+    const routes: string[] = [];
+    stub.setRequestHook(async (route) => {
+      if (route === "PATCH applied") return false;
+      routes.push(route);
+      await delay(800);
+      return false;
+    });
+    try {
+      const startedAt = performance.now();
+      const receipt = await publishCustodyChallengeToPowerDns(makePdnsClient(stub.baseUrl, "stub-pdns-auth"), {
+        expectedZone: CUSTODY_ZONE,
+        challenge: custodyChallenge(1_790_300_000, "a1"),
+      });
+      assert.equal(receipt.action, "patched");
+      assert.ok(performance.now() - startedAt > 5_000);
+      assert.deepEqual(routes, CUSTODY_PUBLISH_ROUTES);
+      return "slow-but-answering:patched";
+    } finally {
+      await stub.close();
+    }
+  };
+
+  const verified = await Promise.all([
+    ...CUSTODY_PUBLISH_ROUTES.flatMap((_route, index) => [stallAt(index, "headers"), stallAt(index, "body")]),
+    stallAt(1, "drip"),
+    slowButAnswering(),
+  ]);
+  t.diagnostic(JSON.stringify({ custodyPdnsDeadlines: verified }));
+});
+
+test("custody challenge deadlines leave the shared client unbounded and keep caller overrides and cancellation", { timeout: 60_000 }, async () => {
+  const sharedClientUnaffected = async (): Promise<void> => {
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    stub.zones.set("other.", seedSignedZone("other.").zone);
+    stub.setRequestHook(async (route) => {
+      if (route === "GET config") return true;
+      await delay(5_600);
+      return false;
+    });
+    const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+    try {
+      const [sharedRead] = await Promise.all([
+        pdns.getZone("other."),
+        assert.rejects(
+          () =>
+            publishCustodyChallengeToPowerDns(pdns, {
+              expectedZone: CUSTODY_ZONE,
+              challenge: custodyChallenge(1_790_300_000, "a1"),
+            }),
+          isCustodyPdnsTimeout,
+        ),
+      ]);
+      assert.equal(sharedRead.status, 200);
+      assert.equal(sharedRead.data?.name, "other.");
+    } finally {
+      await stub.close();
+    }
+  };
+
+  const overriddenMethod = async (cancel: boolean): Promise<void> => {
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    const caller = new AbortController();
+    const callerReason = new Error("caller_cancelled");
+    const routes: string[] = [];
+    let callerHeader: unknown;
+    stub.setRequestHook((route, res) => {
+      routes.push(route);
+      if (route !== "GET zone") return false;
+      callerHeader = res.req.headers["x-caller"];
+      if (cancel) setTimeout(() => caller.abort(callerReason), 200);
+      return true;
+    });
+    const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+    pdns.getZone = function (this: PowerDnsClient, zoneName: string) {
+      return this.request(`/zones/${encodeURIComponent(zoneName)}`, {
+        signal: caller.signal,
+        headers: { "x-caller": "kept" },
+      });
+    };
+    try {
+      const startedAt = performance.now();
+      await assert.rejects(
+        () =>
+          publishCustodyChallengeToPowerDns(pdns, {
+            expectedZone: CUSTODY_ZONE,
+            challenge: custodyChallenge(1_790_300_000, "a1"),
+          }),
+        (err: unknown) => (cancel ? err === callerReason : isCustodyPdnsTimeout(err)),
+      );
+      const elapsedMs = performance.now() - startedAt;
+      assert.ok(cancel ? elapsedMs < 3_000 : elapsedMs >= 4_900 && elapsedMs < 8_000, `took ${elapsedMs}ms`);
+      assert.equal(callerHeader, "kept");
+      assert.deepEqual(routes, ["GET config", "GET zone"]);
+    } finally {
+      await stub.close();
+    }
+  };
+
+  await Promise.all([sharedClientUnaffected(), overriddenMethod(true), overriddenMethod(false)]);
+});
+
+test("custody challenge PATCH timeout keeps the write-ahead journal pending so a fresh publisher recovers whether or not the PATCH landed", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "hns-custody-pdns-timeout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const recoverAfter = async (stallRoute: "PATCH zone" | "PATCH applied"): Promise<void> => {
+    const landed = stallRoute === "PATCH applied";
+    const journalFile = join(dir, landed ? "landed.json" : "lost.json");
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    const { zone, key } = seedSignedZone(CUSTODY_ZONE);
+    stub.zones.set(CUSTODY_ZONE, zone);
+    let stalled = false;
+    stub.setRequestHook((route) => {
+      if (stalled || route !== stallRoute) return false;
+      stalled = true;
+      return true;
+    });
+    const publishFresh = (challenge: ReturnType<typeof custodyChallenge>) =>
+      createPowerDnsCustodyChallengePublisher({
+        pdns: makePdnsClient(stub.baseUrl, "stub-pdns-auth"),
+        expectedZone: CUSTODY_ZONE,
+        ...createFileCustodyChallengeJournal(journalFile, CUSTODY_ZONE),
+      })(
+        challenge,
+        { synced: true, nameState: "CLOSED", resourceSha256: "a".repeat(64) },
+        {
+          mode: "retain",
+          root: CUSTODY_ROOT,
+          expectedNsTargets: [`ns1.${CUSTODY_ZONE}`],
+          anchoredDs: [
+            computeDsFromDnskey(CUSTODY_ZONE, key.dnskey, 2),
+            computeDsFromDnskey(CUSTODY_ZONE, key.dnskey, 4),
+          ],
+        },
+      );
+    try {
+      const first = custodyChallenge(1_790_300_100, "b2");
+      await assert.rejects(() => publishFresh(first), isCustodyPdnsTimeout, stallRoute);
+      assert.equal(stub.patchCalls(), landed ? 1 : 0, stallRoute);
+      assert.equal(stub.rectifyCalls(), 0, stallRoute);
+      assert.equal(existsSync(`${journalFile}.lock`), false, stallRoute);
+      const interrupted = await readHnsCustodyChallengeJournal(journalFile, CUSTODY_ZONE);
+      assert.equal(interrupted?.committed, null, stallRoute);
+      assert.deepEqual(
+        interrupted?.pending,
+        { issuedAtSeconds: first.issuedAtSeconds, nonceHex: first.nonceHex },
+        stallRoute,
+      );
+
+      const second = custodyChallenge(1_790_300_200, "c3");
+      await publishFresh(second);
+      assert.deepEqual(
+        zone.rrsets
+          .filter((rr) => rr.type === "DNSKEY" || rr.name === `_custody.${CUSTODY_ZONE}`)
+          .map((rr) => rr.records.map((record) => record.content)),
+        [[second.dnskeyString], [`"${second.nonceHex}"`]],
+        stallRoute,
+      );
+      assert.equal(stub.rectifyCalls(), 1, stallRoute);
+      const recovered = await readHnsCustodyChallengeJournal(journalFile, CUSTODY_ZONE);
+      assert.equal(recovered?.pending, null, stallRoute);
+      assert.deepEqual(
+        recovered?.committed,
+        { issuedAtSeconds: second.issuedAtSeconds, nonceHex: second.nonceHex },
+        stallRoute,
+      );
+    } finally {
+      await stub.close();
+    }
+  };
+
+  await Promise.all([recoverAfter("PATCH zone"), recoverAfter("PATCH applied")]);
 });

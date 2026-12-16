@@ -58,6 +58,7 @@ import {
 } from "../packages/community-names/hns-ds-lifecycle.ts";
 import { DNS_TYPE_CODES } from "../packages/community-names/hns-regtest-dns.ts";
 import { encodeName } from "../packages/community-names/v4-codec.ts";
+import { bindLoopbackDnsPair, listenLoopbackHttp } from "./fixtures/hns-loopback-dns.ts";
 
 const GENERIC_ROOT = "exampletld";
 const GENERIC_SIBLING = "siblingtld";
@@ -285,14 +286,15 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
     }
     return buildDnsWireResponse(req, answers);
   };
-  const udp = dgram.createSocket("udp4");
-  udp.on("message", (msg, rinfo) => {
-    const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
-    udp.send(answerWire(req), rinfo.port, rinfo.address);
-  });
-  await new Promise<void>((r) => udp.bind(0, "127.0.0.1", () => r()));
-  const port = udp.address().port;
-  const tcp = net.createServer((sock) => {
+  const createUdp = (): dgram.Socket => {
+    const udp = dgram.createSocket("udp4");
+    udp.on("message", (msg, rinfo) => {
+      const req = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);
+      udp.send(answerWire(req), rinfo.port, rinfo.address);
+    });
+    return udp;
+  };
+  const createTcp = (): net.Server => net.createServer((sock) => {
     let buf = Buffer.alloc(0);
     sock.on("data", (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -309,14 +311,7 @@ async function startLoopbackUdpDns(getZone: () => ZoneState): Promise<{ port: nu
       }
     });
   });
-  await new Promise<void>((r) => tcp.listen(port, "127.0.0.1", () => r()));
-  return {
-    port,
-    close: async () => {
-      await new Promise<void>((r) => udp.close(() => r()));
-      await new Promise<void>((r) => tcp.close(() => r()));
-    },
-  };
+  return bindLoopbackDnsPair({ createUdp, createTcp });
 }
 
 interface HsdState {
@@ -359,9 +354,8 @@ async function startStatefulLoopbackHsd(getState: () => HsdState): Promise<{ url
       res.end(JSON.stringify(body));
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
-  const addr = server.address() as net.AddressInfo;
-  return { url: `http://127.0.0.1:${addr.port}`, close: () => new Promise<void>((r) => server.close(() => r())) };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 test("resolveAnchoredCustodyEvidenceForParentDs wires retain proof into hsd_anchored_proof", async (t) => {
@@ -1214,12 +1208,8 @@ async function startLoopbackMockPdns(
       res.end("not found");
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address() as net.AddressInfo;
-  return {
-    url: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  const { port, close } = await listenLoopbackHttp(server);
+  return { url: `http://127.0.0.1:${port}`, close };
 }
 
 function makeMockPdnsStateForKsk(zoneName: string, ksk: ReturnType<typeof makeP256Key>): MockPdnsState {
@@ -1882,7 +1872,8 @@ test("retain-only PowerDNS publishChallenge wires end-to-end with zero publishCh
         dnsAuthority: { host: "127.0.0.1", port: dns.port },
         anchoredCustody: unverifiedSecondRun,
       }),
-    (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
+    (err: unknown) =>
+      err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_existing_dnskey_conflict",
   );
   assert.equal(pdnsState.patchCalls.length, 1);
   assert.equal(pdnsState.rectifyCalls, 1);
@@ -2079,7 +2070,7 @@ test("retain-only PowerDNS publishChallenge wires end-to-end with zero publishCh
   );
 });
 
-test("file-journal restart recovery persists write-ahead priorChallenge beside plan across fresh builders, loss before/after PATCH, lock serialization, and CLI foreign-journal refusal", async (t) => {
+test("file-journal restart recovery persists write-ahead priorChallenge beside plan across fresh builders, loss before/after PATCH, lock serialization, and CLI foreign-journal refusal", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "hns-restart-recovery-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -2199,13 +2190,31 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
   }
   pdnsState.config = enabledConfig;
 
-  // A missing lock utility must have an actionable reason without disclosing raw command output.
+  // A missing lock utility or an unowned live record must have an actionable reason without disclosing raw detail.
   const lockUnavailable = "hns_custody_challenge_journal_lock_unavailable";
+  const dnskeyConflict = "hns_custody_challenge_existing_dnskey_conflict";
+  const txtConflict = "hns_custody_challenge_existing_txt_conflict";
   const genericFailure = "hns_custody_challenge_publish_failed";
+  const isExactRefusal = (code: string) => (err: unknown): boolean =>
+    err instanceof HnsCustodyGatherError &&
+    err.code === code &&
+    err.message === code &&
+    err.reasons.length === 0 &&
+    err.cause === undefined;
   for (const [reason, expected] of [
     [lockUnavailable, lockUnavailable],
     [lockUnavailable + " " + PDNS_CONFIG_SENTINEL, genericFailure],
     ["hns_custody_pdns_direct_dnskey_required: " + PDNS_CONFIG_SENTINEL, genericFailure],
+    [dnskeyConflict, dnskeyConflict],
+    [`${dnskeyConflict}: ${PDNS_CONFIG_SENTINEL}`, genericFailure],
+    [`${dnskeyConflict}_${PDNS_CONFIG_SENTINEL}`, genericFailure],
+    [`${PDNS_CONFIG_SENTINEL} ${dnskeyConflict}`, genericFailure],
+    [`${dnskeyConflict}\n`, genericFailure],
+    [txtConflict, txtConflict],
+    [`${txtConflict}: ${PDNS_CONFIG_SENTINEL}`, genericFailure],
+    [`${txtConflict}_${PDNS_CONFIG_SENTINEL}`, genericFailure],
+    [`${PDNS_CONFIG_SENTINEL} ${txtConflict}`, genericFailure],
+    [`${txtConflict}\n`, genericFailure],
   ] as const) {
     await assert.rejects(
       () =>
@@ -2226,8 +2235,7 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
             },
           ),
         }),
-      (err: unknown) =>
-        err instanceof HnsCustodyGatherError && err.message === expected && err.code === expected,
+      isExactRefusal(expected),
     );
   }
 
@@ -2351,23 +2359,125 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
     await patchGate;
   };
   const run7Promise = runFreshProcess(c7.issuedAtSeconds, c7.nonceHex);
-  await patchEntered;
-  const patchCountDuringLock = pdnsState.patchCalls.length;
-  await assert.rejects(
-    () => runFreshProcess(c8.issuedAtSeconds, c8.nonceHex),
-    (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
-  );
-  assert.equal(pdnsState.patchCalls.length, patchCountDuringLock);
-  releasePatchGate();
-  const r7 = await run7Promise;
-  assert.equal(r7.anchoredProof.nonceHex, c7.nonceHex);
-  pdnsState.onPatchStart = savedOnPatchStart;
+  let patchEnteredTimer: NodeJS.Timeout | undefined;
+  try {
+    // Run 7 failing or finishing before its PATCH must end the wait instead of hanging the suite.
+    await Promise.race([
+      patchEntered,
+      run7Promise.then(() => {
+        throw new Error("run7_settled_before_patch_entered");
+      }),
+      new Promise<never>((_resolve, reject) => {
+        patchEnteredTimer = setTimeout(() => reject(new Error("run7_patch_not_entered")), 10_000);
+      }),
+    ]);
+    const patchCountDuringLock = pdnsState.patchCalls.length;
+    await assert.rejects(
+      () => runFreshProcess(c8.issuedAtSeconds, c8.nonceHex),
+      (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
+    );
+    assert.equal(pdnsState.patchCalls.length, patchCountDuringLock);
+    releasePatchGate();
+    const r7 = await run7Promise;
+    assert.equal(r7.anchoredProof.nonceHex, c7.nonceHex);
+  } finally {
+    clearTimeout(patchEnteredTimer);
+    releasePatchGate();
+    pdnsState.onPatchStart = savedOnPatchStart;
+    let cleanupTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([run7Promise]),
+        new Promise<never>((_resolve, reject) => {
+          cleanupTimer = setTimeout(() => reject(new Error("run7_cleanup_timeout")), 10_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(cleanupTimer);
+    }
+  }
   assert.deepEqual(await readHnsCustodyChallengeJournal(journalPath, zoneName), {
     schema: HNS_CUSTODY_CHALLENGE_JOURNAL_SCHEMA,
     zone: zoneName,
     committed: c7,
     pending: null,
   });
+
+  // Delayed PATCH A: the client gives up on A at its real deadline, later attempt B replaces A in the journal, and only
+  // then does PowerDNS apply A. The journal no longer vouches for A, so the next attempt must refuse the live A pair
+  // and write nothing, whether or not B's own PATCH landed. Ownership is never inferred from A having been ours once.
+  const beforeDelayed = structuredClone({ serial: pdnsState.serial, rrsets: pdnsState.rrsets });
+  const journalBeforeDelayed = readFileSync(journalPath, "utf8");
+  for (const laterPatchLands of [false, true]) {
+    const label = laterPatchLands ? "B committed" : "B pending";
+    const a = { issuedAtSeconds: 1_790_200_710, nonceHex: "a1".repeat(24) };
+    const b = { issuedAtSeconds: 1_790_200_720, nonceHex: "b1".repeat(24) };
+    let releaseDelayedPatch!: () => void;
+    const delayedPatch = new Promise<void>((resolve) => {
+      releaseDelayedPatch = resolve;
+    });
+    try {
+      pdnsState.onPatchStart = () => delayedPatch;
+      await assert.rejects(
+        () => runFreshProcess(a.issuedAtSeconds, a.nonceHex),
+        isExactRefusal("hns_custody_pdns_timeout"),
+        label,
+      );
+      const journalAfterA = await readHnsCustodyChallengeJournal(journalPath, zoneName);
+      assert.deepEqual([journalAfterA?.committed, journalAfterA?.pending], [c7, a], label);
+
+      pdnsState.onPatchStart = savedOnPatchStart;
+      if (laterPatchLands) {
+        const resolvedB = await runFreshProcess(b.issuedAtSeconds, b.nonceHex);
+        assert.equal(resolvedB.anchoredProof.nonceHex, b.nonceHex, label);
+      } else {
+        pdnsState.failPatchWith = { status: 500, body: PDNS_CONFIG_SENTINEL };
+        await assert.rejects(() => runFreshProcess(b.issuedAtSeconds, b.nonceHex), isExactRefusal(genericFailure), label);
+        pdnsState.failPatchWith = undefined;
+      }
+      assert.deepEqual(observedBeforePatch.at(-1), { committed: c7, pending: b }, label);
+      const journalAfterB = await readHnsCustodyChallengeJournal(journalPath, zoneName);
+      assert.deepEqual(
+        [journalAfterB?.committed, journalAfterB?.pending],
+        laterPatchLands ? [b, null] : [c7, b],
+        label,
+      );
+
+      const delayedPatchApplied = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("late_patch_not_applied")), 5_000);
+        pdnsState.mutateAfterPatch = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+      });
+      releaseDelayedPatch();
+      await delayedPatchApplied;
+    } finally {
+      releaseDelayedPatch();
+      pdnsState.onPatchStart = savedOnPatchStart;
+      pdnsState.failPatchWith = undefined;
+      pdnsState.mutateAfterPatch = undefined;
+    }
+    const liveTxt = pdnsState.rrsets.find((r) => r.name === `_custody.${zoneName}` && r.type === "TXT");
+    assert.equal(liveTxt?.records[0]?.content, `"${a.nonceHex}"`, label);
+
+    const zoneWithLateA: Pick<MockPdnsState, "serial" | "rrsets"> = structuredClone({ serial: pdnsState.serial, rrsets: pdnsState.rrsets });
+    const journalWithLateA = readFileSync(journalPath, "utf8");
+    const writesWithLateA: [number, number] = [pdnsState.patchCalls.length, pdnsState.rectifyCalls];
+    await assert.rejects(
+      () => runFreshProcess(1_790_200_730, "c1".repeat(24)),
+      isExactRefusal(dnskeyConflict),
+      label,
+    );
+    assert.deepEqual([pdnsState.patchCalls.length, pdnsState.rectifyCalls], writesWithLateA, label);
+    assert.deepEqual({ serial: pdnsState.serial, rrsets: pdnsState.rrsets }, zoneWithLateA, label);
+    assert.equal(readFileSync(journalPath, "utf8"), journalWithLateA, label);
+    assert.equal(existsSync(`${journalPath}.lock`), false, label);
+
+    pdnsState.serial = beforeDelayed.serial;
+    pdnsState.rrsets = structuredClone(beforeDelayed.rrsets);
+    writeFileSync(journalPath, journalBeforeDelayed);
+  }
 
   // Foreign live PowerDNS record not matching journal refuses BEFORE beforePatch and BEFORE PATCH (journal untouched, 0 writes)
   const foreignMarker = deriveCustodyChallengeDnskey({
@@ -2388,9 +2498,25 @@ test("file-journal restart recovery persists write-ahead priorChallenge beside p
   const journalBeforeForeign = readFileSync(journalPath, "utf8");
   await assert.rejects(
     () => runFreshProcess(1_790_200_700, "77".repeat(24)),
-    (err: unknown) => err instanceof HnsCustodyGatherError && err.code === "hns_custody_challenge_publish_failed",
+    isExactRefusal(dnskeyConflict),
   );
   assert.equal(pdnsState.patchCalls.length, patchCountBeforeForeign);
+  assert.equal(readFileSync(journalPath, "utf8"), journalBeforeForeign);
+
+  // A foreign custody TXT with no apex DNSKEY refuses with its own label, equally without writes or record content
+  pdnsState.rrsets = pdnsState.rrsets
+    .filter((rr) => !(rr.name === zoneName && rr.type === "DNSKEY"))
+    .map((rr) =>
+      rr.name === `_custody.${zoneName}` && rr.type === "TXT"
+        ? { ...rr, records: [{ content: `"${PDNS_CONFIG_SENTINEL}"`, disabled: false }] }
+        : rr,
+    );
+  const zoneWithForeignTxt = structuredClone({ serial: pdnsState.serial, rrsets: pdnsState.rrsets });
+  const rectifyCountBeforeForeignTxt = pdnsState.rectifyCalls;
+  await assert.rejects(() => runFreshProcess(1_790_200_740, "78".repeat(24)), isExactRefusal(txtConflict));
+  assert.equal(pdnsState.patchCalls.length, patchCountBeforeForeign);
+  assert.equal(pdnsState.rectifyCalls, rectifyCountBeforeForeignTxt);
+  assert.deepEqual({ serial: pdnsState.serial, rrsets: pdnsState.rrsets }, zoneWithForeignTxt);
   assert.equal(readFileSync(journalPath, "utf8"), journalBeforeForeign);
 
   // Refuse foreign/corrupt/bad-mode/hardlink/oversized/symlink journal data BEFORE any PowerDNS or hsd call

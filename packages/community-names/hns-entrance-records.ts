@@ -1323,6 +1323,26 @@ function extractEligibleAlg13KskDsPairs(
 }
 
 export const HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED = "hns_custody_pdns_direct_dnskey_required";
+export const HNS_CUSTODY_PDNS_TIMEOUT = "hns_custody_pdns_timeout";
+const CUSTODY_PDNS_REQUEST_TIMEOUT_MS = 5_000;
+
+/** Forward to `pdns` with a fresh deadline on each request, covering headers and
+ * body. The caller's client is not modified, its method overrides still apply,
+ * and a signal already on the request can still cancel it. Expiry aborts the
+ * request itself and reports only the fixed code. */
+function withCustodyPdnsDeadlines(pdns: PowerDnsClient): PowerDnsClient {
+  const request: PowerDnsClient["request"] = async <T>(path: string, init: RequestInit = {}) => {
+    const deadline = AbortSignal.timeout(CUSTODY_PDNS_REQUEST_TIMEOUT_MS);
+    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+    try {
+      return await pdns.request<T>(path, { ...init, signal });
+    } catch (err) {
+      if (deadline.aborted && signal.reason === deadline.reason) throw new Error(HNS_CUSTODY_PDNS_TIMEOUT);
+      throw err;
+    }
+  };
+  return Object.create(pdns, { request: { value: request } }) as PowerDnsClient;
+}
 
 /** PowerDNS only serves the marker DNSKEY from zone records when `direct-dnskey`
  * is on. Require its sole, exact affirmative setting, and never surface the
@@ -1330,10 +1350,7 @@ export const HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED = "hns_custody_pdns_direct_
 async function assertPowerDnsDirectDnskeyEnabled(pdns: PowerDnsClient): Promise<void> {
   let enabled = false;
   try {
-    const { status, data } = await pdns.request<unknown>("/config", {
-      redirect: "error",
-      signal: AbortSignal.timeout(5_000),
-    });
+    const { status, data } = await pdns.request<unknown>("/config", { redirect: "error" });
     if (status === 200 && Array.isArray(data)) {
       const settings = data as Array<{ type?: unknown; name?: unknown; value?: unknown } | null>;
       const wellFormed = settings.every((entry) => typeof entry?.name === "string");
@@ -1344,7 +1361,8 @@ async function assertPowerDnsDirectDnskeyEnabled(pdns: PowerDnsClient): Promise<
         matches[0]?.type === "ConfigSetting" &&
         matches[0].value === "yes";
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message === HNS_CUSTODY_PDNS_TIMEOUT) throw err;
     enabled = false;
   }
   if (!enabled) throw new Error(HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED);
@@ -1355,9 +1373,10 @@ async function assertPowerDnsDirectDnskeyEnabled(pdns: PowerDnsClient): Promise<
  * PowerDNS zone, rectifying DNSSEC and asserting zero key rotation, zero drift,
  * strict ownership/disabled-record refusal, TTL equality, and serial progression. */
 export async function publishCustodyChallengeToPowerDns(
-  pdns: PowerDnsClient,
+  sharedPdns: PowerDnsClient,
   options: PowerDnsCustodyChallengeOptions,
 ): Promise<PowerDnsCustodyChallengeReceipt> {
+  const pdns = withCustodyPdnsDeadlines(sharedPdns);
   const zone = normalizeFqdn(options.expectedZone);
   const ttl = options.ttl ?? 60;
   if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 86_400) {
@@ -1483,10 +1502,10 @@ export async function publishCustodyChallengeToPowerDns(
   );
   const replaceablePriorPair = matchedPrior !== null;
   if (before.apexDnskey !== null && before.apexDnskey.records.length > 0 && !dnskeyMatches && !replaceablePriorPair) {
-    throw new Error(`hns_custody_challenge_existing_dnskey_conflict: refusing to overwrite unowned apex DNSKEY in ${zone}`);
+    throw new Error("hns_custody_challenge_existing_dnskey_conflict");
   }
   if (before.custodyTxt !== null && before.custodyTxt.records.length > 0 && !txtMatches && !replaceablePriorPair) {
-    throw new Error(`hns_custody_challenge_existing_txt_conflict: refusing to overwrite existing TXT at ${txtOwner}`);
+    throw new Error("hns_custody_challenge_existing_txt_conflict");
   }
 
   const patchRrsets: Array<{
