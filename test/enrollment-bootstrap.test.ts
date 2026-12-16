@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
@@ -48,9 +48,11 @@ async function collect(directory: string, pkg: StockPackage, adopt: boolean | un
     const database = resources.HostedDatabase, service = resources.HostedService;
     const dbPlan = { resource: database, mode: "live", action: "create", props: { ...database.Props }, bindings: [] };
     const env = { ...service.Props.env, DB: Output.of(service.Props.env.DB) };
+    // The beta.85 plan defers ownership checks for the unresolved D1 reference.
     const app = { resource: service, mode: "live", action: "create", props: { ...service.Props, env },
+      deferredAdoption: { adopt: false },
       bindings: bindings.HostedService.map(({ sid, data }) => ({ sid, data, action: "create" })) };
-    const snapshot = { stack: { stack: pkg.prefix, stage: "managed" },
+    const snapshot = { stack: { name: pkg.prefix, stage: "managed" },
       summary: { create: 2, update: 0, replace: 0, delete: 0, run: 0, noop: 0, orphaned: 0, adopted: 0 },
       native: { defaultMode: "live", actions: {}, actionDeletions: {}, deletions: {}, cycleMembers: new Set(),
         resources: { HostedDatabase: dbPlan, HostedService: app } } };
@@ -65,7 +67,22 @@ async function checkBindingMetadata(directory: string, pkg: StockPackage) {
   const { snapshot, Output } = await collect(directory, pkg, false);
   const validate = () => requireCreatePlan(snapshot, pkg, Output);
   validate();
-  const items = snapshot.native.resources.HostedService.bindings;
+  for (const stack of [{ stack: pkg.prefix, stage: "managed" }, { ...snapshot.stack, name: "other" },
+    { ...snapshot.stack, stage: "other" }, { ...snapshot.stack, extra: false }]) {
+    assert.throws(() => requireCreatePlan({ ...snapshot, stack }, pkg, Output), { message: "bootstrap_alchemy_operations" });
+  }
+  const resources = snapshot.native.resources;
+  for (const [id, bad] of [
+    ["HostedDatabase", [{ adopt: false }, { adopt: true }, null, false]],
+    ["HostedService", [undefined, null, {}, { adopt: true }, { adopt: false, extra: 0 }]],
+  ] as const) {
+    for (const deferredAdoption of bad) {
+      const changed = { ...resources, [id]: { ...resources[id], deferredAdoption } };
+      assert.throws(() => requireCreatePlan({ ...snapshot, native: { ...snapshot.native, resources: changed } }, pkg, Output),
+        { message: "bootstrap_alchemy_resource" });
+    }
+  }
+  const items = resources.HostedService.bindings;
   for (const name of ["DB", "HOSTED_COMMUNITY_PROFILE"]) {
     const item = items.find(entry => entry.sid === name)!;
     const original = item.data;
@@ -77,6 +94,39 @@ async function checkBindingMetadata(directory: string, pkg: StockPackage) {
     }
     item.data = original;
   }
+}
+
+// Model the empty SDK profile on create and on lost-reply recovery. A link,
+// relaxed permissions, or a saved provider document must prevent authorization.
+async function checkProfileDirectory(deployment: string, plan: () => Promise<unknown>) {
+  const profiles = join(deployment, "profiles"), current = join(profiles, "default");
+  const outside = await mkdtemp(join(deployment, "..", "..", "empty-profile-"));
+  const refused = () => assert.rejects(plan(), { message: "stock_package_files_changed" });
+  await mkdir(profiles, { mode: 0o700 });
+  await refused();
+  await writeFile(current, "", { mode: 0o600 });
+  await refused();
+  await unlink(current);
+  await mkdir(current, { mode: 0o700 });
+  for (const path of [current, profiles]) {
+    await chmod(path, 0o750);
+    await refused();
+    await chmod(path, 0o700);
+    const saved = join(outside, "saved");
+    await rename(path, saved);
+    await symlink(saved, path);
+    await refused();
+    await unlink(path);
+    await rename(saved, path);
+  }
+  await mkdir(join(profiles, "other"), { mode: 0o700 });
+  await refused();
+  await rmdir(join(profiles, "other"));
+  const doc = join(current, "provider.json");
+  await writeFile(doc, "{}", { mode: 0o600 });
+  await refused();
+  await unlink(doc);
+  await plan();
 }
 
 test("only the reviewed fresh pair can reach the disarmed registration plan after a lost reply", async () => {
@@ -330,6 +380,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     override = {};
     const manifest = await readFile(join(preview.deployment, "managed-web2-package.json"), "utf8");
     await checkBindingMetadata(preview.deployment, JSON.parse(manifest));
+    await checkProfileDirectory(preview.deployment, plan);
     const create = () => invoke("create", file, preview.review);
     await assert.rejects(invoke("create", file, publicId()), /review/);
     await save({ ...request, projectId: randomUUID() });

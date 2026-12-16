@@ -25,7 +25,7 @@ export interface OutputGuards {
 }
 export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: OutputGuards) {
   const { native } = snapshot;
-  insist(same(snapshot.stack, { stack: pkg.prefix, stage: "managed" }) &&
+  insist(same(snapshot.stack, { name: pkg.prefix, stage: "managed" }) &&
     same(snapshot.summary, { create: 2, update: 0, adopted: 0, replace: 0, delete: 0, orphaned: 0, run: 0, noop: 0 }) &&
     same(Object.keys(native.resources).sort(), ids) && native.defaultMode === "live" &&
     native.selectedFqns === undefined && native.cycleMembers.size === 0 &&
@@ -36,7 +36,10 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
     insist(node.action === "create" && node.mode === "live" && resource.FQN === id &&
       resource.Type === (index ? "Cloudflare.Worker" : "Cloudflare.D1Database") &&
       resource.Adopt === false && !resource.FormerFqns?.length && !node.state && !node.renamedFrom && !node.adopting &&
-      !node.deferredAdoption && !node.adoptionBlocked, "bootstrap_alchemy_resource");
+      // Only the Worker has unresolved props. The DB reference is checked below.
+      // beta.85 must refuse adoption when it resolves that reference at apply.
+      (index ? same(node.deferredAdoption, { adopt: false }) : node.deferredAdoption === undefined) &&
+      !node.adoptionBlocked, "bootstrap_alchemy_resource");
   }
   const db = native.resources.HostedDatabase, app = native.resources.HostedService;
   const database = { name: pkg.prefix + "-hosted-db", migrations: "./migrations" };
