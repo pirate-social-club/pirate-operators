@@ -20,19 +20,23 @@ export interface DanceJournalEntry {
   /** Actual HTTP refusal bound to this original preimage, never a local clock. */
   outcome?: DanceExpiredOutcome;
 }
-export interface DanceExpiredOutcome {
-  version: "pirate.dance-command-outcome/1";
-  status: 410;
-  code: "dance_capture_expired";
-}
-export function hasDanceExpiredOutcome(entry: DanceJournalEntry): boolean {
+export type DanceExpiredOutcomePair =
+  | { status: 410; code: "dance_capture_expired" }
+  | { status: 409; code: "dance_offer_closed" };
+export type DanceExpiredOutcome =
+  | ({
+      version: "pirate.dance-command-outcome/1";
+    } & DanceExpiredOutcomePair);
+export function hasDanceExpiredOutcome(
+  entry: DanceJournalEntry,
+): entry is DanceJournalEntry & { outcome: DanceExpiredOutcome } {
   const outcome = entry.outcome;
   return (
     !!outcome &&
     Object.keys(outcome).length === 3 &&
     outcome.version === "pirate.dance-command-outcome/1" &&
-    outcome.status === 410 &&
-    outcome.code === "dance_capture_expired" &&
+    ((outcome.status === 410 && outcome.code === "dance_capture_expired") ||
+      (outcome.status === 409 && outcome.code === "dance_offer_closed")) &&
     !entry.receiptJson &&
     ["captures", "reviews"].includes(entry.path)
   );
@@ -50,7 +54,10 @@ export interface DanceJournal {
     scope: DanceJournalScope,
     expected?: DanceCaptureReset,
   ): Promise<void>;
-  rejectExpired(entry: DanceJournalEntry): Promise<void>;
+  rejectExpired(
+    entry: DanceJournalEntry,
+    outcome?: DanceExpiredOutcomePair,
+  ): Promise<void>;
   command?(
     scope: DanceJournalScope,
     commandId: string,
@@ -280,15 +287,45 @@ export function danceJournalOperations(
         )
           v.latest = undefined;
       }),
-    rejectExpired: (e) =>
+    rejectExpired: (e, outcome) =>
       transact(e.scope, true, (s) => {
+        let resolved: DanceExpiredOutcome;
+        if (outcome === undefined) {
+          resolved = {
+            version: "pirate.dance-command-outcome/1",
+            status: 410,
+            code: "dance_capture_expired",
+          };
+        } else if (
+          outcome.status === 410 &&
+          outcome.code === "dance_capture_expired"
+        ) {
+          resolved = {
+            version: "pirate.dance-command-outcome/1",
+            status: 410,
+            code: "dance_capture_expired",
+          };
+        } else if (
+          outcome.status === 409 &&
+          outcome.code === "dance_offer_closed"
+        ) {
+          resolved = {
+            version: "pirate.dance-command-outcome/1",
+            status: 409,
+            code: "dance_offer_closed",
+          };
+        } else {
+          throw Error("dance_journal_conflict");
+        }
         const previous = entries(s).find(
           (row) => row.commandId === e.commandId,
         );
         if (
           previous &&
           sameOriginalCommand(previous, e) &&
-          hasDanceExpiredOutcome(previous)
+          hasDanceExpiredOutcome(previous) &&
+          previous.outcome.status === resolved.status &&
+          previous.outcome.code === resolved.code
         )
           return;
         if (
@@ -301,11 +338,7 @@ export function danceJournalOperations(
           throw Error("dance_journal_conflict");
         const expired: DanceJournalEntry = {
           ...s.active,
-          outcome: {
-            version: "pirate.dance-command-outcome/1",
-            status: 410,
-            code: "dance_capture_expired",
-          },
+          outcome: resolved,
         };
         s.active = null;
         (s.history ??= {})[e.commandId] = expired;

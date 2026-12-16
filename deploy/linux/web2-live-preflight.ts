@@ -32,7 +32,7 @@ export interface InspectSwarmNodeAndPostageOptions {
 export interface SwarmPostageReport {
   readonly schema: "pirate.web2-live-preflight/1"; readonly mode: "swarm-check";
   readonly ok: boolean; readonly nodeOrigin: string | null; readonly gatewayOrigin: string | null;
-  readonly authHeaderSentToNodeOnly: boolean; readonly peerCount: number | null;
+  readonly peerCount: number | null;
   readonly postage: {
     readonly usable: boolean | null; readonly exists: boolean | null; readonly depth: number | null;
     readonly batchTTL: number | null; readonly utilization: number | null;
@@ -51,7 +51,7 @@ export interface LiveReadbackReport {
   readonly ok: boolean; readonly postId: string | null;
   readonly expectedState: ExpectedLiveReadbackState; readonly observedState: string | null;
   readonly publicOrigin: string | null; readonly gatewayOrigin: string | null;
-  readonly anonymousHeadersEnforced: boolean; readonly endlistPresent: boolean | null;
+  readonly endlistPresent: boolean | null;
   readonly segmentsVerified: number; readonly publicJsonClean: boolean;
   readonly checks: readonly PreflightCheck[];
 }
@@ -273,7 +273,7 @@ export async function inspectSwarmNodeAndPostage(options: InspectSwarmNodeAndPos
   return {
     schema: SCHEMA, mode: "swarm-check", ok: checks.every((c) => c.ok),
     nodeOrigin: nodeUrl?.origin ?? null, gatewayOrigin: gatewayUrl?.origin ?? null,
-    authHeaderSentToNodeOnly: true, peerCount, postage, checks,
+    peerCount, postage, checks,
   };
 }
 
@@ -302,14 +302,8 @@ export async function verifyLiveBroadcastReadback(options: VerifyLiveBroadcastRe
   const allowLoopback = options.allowLoopbackHttpForTest === true;
   const fetchFn = options.fetchImpl ?? defaultFetch;
   const checks: PreflightCheck[] = [];
-  let anonymousHeadersEnforced = true;
-  const anonGet = async (url: string): Promise<FetchResponseLike> => {
-    const headers: Record<string, string> = {};
-    if (Object.keys(headers).some((k) => /^(authorization|cookie)$/i.test(k))) {
-      anonymousHeadersEnforced = false; throw new Error("anonymous_header_violation");
-    }
-    return fetchFn(url, { method: "GET", headers, redirect: "error" });
-  };
+  const anonGet = (url: string): Promise<FetchResponseLike> =>
+    fetchFn(url, { method: "GET", headers: {}, redirect: "error" });
 
   const publicUrl = parseEndpointUrl(options.publicBaseUrl, allowLoopback);
   const gatewayUrl = options.gatewayUrl !== undefined ? parseEndpointUrl(options.gatewayUrl, allowLoopback) : null;
@@ -359,15 +353,10 @@ export async function verifyLiveBroadcastReadback(options: VerifyLiveBroadcastRe
           ...(parsed.initUri ? [parsed.initUri] : []),
           ...(parsed.segments.length > 0 ? [parsed.segments[0]!, parsed.segments[parsed.segments.length - 1]!] : []),
         ];
-        const segBase = gatewayUrl ? gatewayUrl.toString().replace(/\/+$/, "") + "/" : `${metaUrl}/`;
         let allSegmentsOk = parsed.segments.length > 0 && parsed.initUri !== null;
         for (const rawTarget of new Set(rawTargets)) {
           let resolved: URL | null = null;
-          if (/^https?:\/\//i.test(rawTarget)) {
-            resolved = parseEndpointUrl(rawTarget, allowLoopback);
-          } else {
-            try { resolved = parseEndpointUrl(new URL(rawTarget, segBase).toString(), allowLoopback); } catch { resolved = null; }
-          }
+          try { resolved = parseEndpointUrl(new URL(rawTarget, playlistUrl).toString(), allowLoopback); } catch { resolved = null; }
           if (resolved && gatewayUrl && resolved.origin !== gatewayUrl.origin) resolved = null;
           if (!resolved) { allSegmentsOk = false; continue; }
           const segRes = await anonGet(resolved.toString());
@@ -380,9 +369,9 @@ export async function verifyLiveBroadcastReadback(options: VerifyLiveBroadcastRe
     } catch { addCheck(checks, "readback_request", false, "readback_request_failed"); }
   }
   return {
-    schema: SCHEMA, mode: "readback-check", ok: anonymousHeadersEnforced && checks.every((c) => c.ok),
+    schema: SCHEMA, mode: "readback-check", ok: checks.every((c) => c.ok),
     postId, expectedState: options.expectedState, observedState,
     publicOrigin: publicUrl?.origin ?? null, gatewayOrigin: gatewayUrl?.origin ?? null,
-    anonymousHeadersEnforced, endlistPresent, segmentsVerified, publicJsonClean, checks,
+    endlistPresent, segmentsVerified, publicJsonClean, checks,
   };
 }

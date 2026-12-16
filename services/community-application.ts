@@ -1129,7 +1129,7 @@ export async function communityFetch(request:Request,env:CommunityEnv,provided?:
       privateDance:actual.privateDance,
       business:()=>communityFetchBusiness(request,businessEnv,actual,Boolean(provided?.privateDance),timing,images,provided)});
   } catch(error) {
-    if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
+    if(error instanceof CommunityError)return Response.json({...(error.details??{}),error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
     throw error;
   }
 }
@@ -2727,6 +2727,9 @@ async function communityFetchBusiness(
   } catch (error) {
     return reply(
       {
+        ...(error instanceof CommunityError && error.details
+          ? error.details
+          : {}),
         error:
           error instanceof CommunityError || error instanceof StudyError
             ? error.code
@@ -3587,7 +3590,12 @@ export class TelegramSignupFreeStateImplementation {
     } catch (error) {
       if (error instanceof TelegramError || error instanceof CommunityError)
         return Response.json(
-          { error: error.code },
+          {
+            ...(error instanceof CommunityError && error.details
+              ? error.details
+              : {}),
+            error: error.code,
+          },
           { status: error.status, headers: { "cache-control": "no-store" } },
         );
       if (error instanceof StudySpeechError)

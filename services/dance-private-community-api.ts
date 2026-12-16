@@ -19,6 +19,7 @@ import { danceId } from "../packages/dance/validation.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { DancePrivateRequestSession } from "./dance-private-session.ts";
 import { DancePrivateCaptureService } from "./dance-private-capture.ts";
+import { classifyDanceGuardRefusal } from "./dance-guard-refusal.ts";
 import type { createDancePrivateCatalogue } from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
@@ -105,13 +106,28 @@ export async function dancePrivateCommunityApi(
     );
   if (read) {
     insist(request.method === "GET", "method_not_allowed", 405);
-    const capture = await service.access(read[1]);
-    await session.check();
-    return reply(
-      read[2] === "access"
-        ? { version: "pirate.dance-capture-access/2", capture }
-        : await catalogue.guide(session.actor, capture),
-    );
+    let capture: Awaited<ReturnType<DancePrivateCaptureService["access"]>> | null =
+      null;
+    try {
+      capture = await service.access(read[1]);
+      await session.check();
+      return await reply(
+        read[2] === "access"
+          ? { version: "pirate.dance-capture-access/2", capture }
+          : await catalogue.guide(session.actor, capture),
+      );
+    } catch (error) {
+      throw await classifyDanceGuardRefusal({
+        db,
+        store,
+        communityId: context.communityId,
+        accountId: session.actor.accountId,
+        capture,
+        captureId: read[1],
+        error,
+        observe: () => session.check(),
+      });
+    }
   }
   const song = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})$/.exec(url.pathname);
   if (song) {
@@ -199,9 +215,21 @@ export async function dancePrivateCommunityApi(
     }
     const t = requireProductionTarget(target, context.communityId);
     if (url.pathname === "/api/dance/reference") {
-      const selected = await catalogue.select(session.actor, t);
-      insist(selected.referenceGrant, "dance_reference_unavailable", 404);
-      return reply(selected.referenceGrant, selected.fences);
+      try {
+        const selected = await catalogue.select(session.actor, t);
+        insist(selected.referenceGrant, "dance_reference_unavailable", 404);
+        return await reply(selected.referenceGrant, selected.fences);
+      } catch (error) {
+        throw await classifyDanceGuardRefusal({
+          db,
+          store,
+          communityId: context.communityId,
+          accountId: session.actor.accountId,
+          offerId: t.offerId,
+          error,
+          observe: () => session.check(),
+        });
+      }
     }
     if (options.media && options.source3) {
       return reply(await reviewService().latest(t));

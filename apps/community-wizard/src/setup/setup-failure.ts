@@ -6,6 +6,23 @@ export const SAFE_ERROR_CODE = /^[a-z][a-z0-9_]{2,80}$/;
 export const ACTIVATION_OBSERVE_MS = 5_000;
 export const ACTIVATION_SAFE_BLOCK_BUDGET_MS = 15 * 60 * 1_000;
 
+/** Typed marker for fetch/reader.read() transport failures thrown by web2-api.ts.
+ * Preserves HTTP status when non-OK headers arrived before an interrupted body so
+ * 401 still triggers session-ended before transient retry at web2-wizard.tsx:312. */
+export class Web2TransportError extends Error {
+  readonly web2Transport = true as const;
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "Web2TransportError";
+    if (status !== undefined) this.status = status;
+  }
+}
+
+export function isWeb2TransportError(error: unknown): error is Web2TransportError {
+  return error instanceof Web2TransportError;
+}
+
 function httpStatus(error: unknown): unknown {
   return error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
 }
@@ -62,6 +79,16 @@ export function classifyObserveFailure(input: {
   temporaryLimit: number;
 }): { tolerate: boolean; nextTemporaryCount: number } {
   const { key, error, temporaryCount, temporaryLimit } = input;
+  if (isWeb2TransportError(error)) {
+    const nextTemporaryCount = temporaryCount + 1;
+    // Restrict transport-loss retry (including cut 503 bodies) strictly to audited
+    // observation keys safe to repeat on the polling cadence.
+    const transportAllowed = key === "register-host" || key === "install-observe";
+    return {
+      tolerate: transportAllowed && nextTemporaryCount <= temporaryLimit,
+      nextTemporaryCount,
+    };
+  }
   if (
     (key === "activation-reconcile" && isActivationPendingError(error)) ||
     isStaleSafeObserveError(error)
@@ -69,7 +96,10 @@ export function classifyObserveFailure(input: {
     return { tolerate: true, nextTemporaryCount: temporaryCount };
   }
   const nextTemporaryCount = temporaryCount + 1;
-  return { tolerate: httpStatus(error) === 503 && nextTemporaryCount <= temporaryLimit, nextTemporaryCount };
+  return {
+    tolerate: httpStatus(error) === 503 && nextTemporaryCount <= temporaryLimit,
+    nextTemporaryCount,
+  };
 }
 
 export interface StoppedFailureBase {

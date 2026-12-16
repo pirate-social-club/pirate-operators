@@ -6,8 +6,12 @@ import {
 // Commands are delegated to the already admitted durable Dance client journal;
 // visibility/publication is deliberately absent while owner policy is held.
 import type { DanceReceipt } from "../../../../../packages/dance/contracts.ts";
-import { DanceClientError } from "../client.ts";
-import { sameOriginalCommand, type DanceJournalEntry } from "../journal.ts";
+import { DanceClientError, isDefiniteCaptureRefusal } from "../client.ts";
+import {
+  hasDanceExpiredOutcome,
+  sameOriginalCommand,
+  type DanceJournalEntry,
+} from "../journal.ts";
 import { verdictDigest } from "./digests.ts";
 import {
   assertCurrent,
@@ -54,6 +58,7 @@ export function createDanceReviewController(
   let disposed = false;
   let localCaptureId: string | undefined;
   let displayedPrivate: Readonly<PrivateDanceCompletion> | null = null;
+  let observedSubmission = Boolean(options.reviewId);
   const guardFor = (signal: AbortSignal) => () => {
     assertCurrent(options, signal);
     if (disposed) throw Error("dance_review_scope_changed");
@@ -64,6 +69,67 @@ export function createDanceReviewController(
     const value = await options.client.retained();
     guard();
     return value;
+  };
+  const terminalRefusal = (entry: {
+    readonly terminal: null | "canceled" | "expired";
+    readonly commands?: { readonly submit?: DanceJournalEntry };
+  }) => {
+    const submitCmd = entry.commands?.submit;
+    if (submitCmd && hasDanceExpiredOutcome(submitCmd)) {
+      // Persisted command history stores no fresh server retention proof;
+      // omit keptPrivately so remount uses neutral closure copy.
+      return new DanceClientError(
+        submitCmd.outcome.code,
+        false,
+        submitCmd.outcome.status,
+      );
+    }
+    return Error("dance_review_closed");
+  };
+  const bindLocalPrivate = (
+    entry: Awaited<ReturnType<typeof options.journal.read>>,
+  ) => {
+    const capture = entry.capture,
+      upload = entry.upload;
+    if (!capture || !upload?.mediaId)
+      throw Error("dance_original_command_missing");
+    const mediaId = upload.mediaId;
+    if (localCaptureId && localCaptureId !== capture.captureId)
+      throw Error("dance_local_attempt_changed");
+    localCaptureId = capture.captureId;
+    observedSubmission = false;
+    if (
+      capture.version === "pirate.dance/2" &&
+      capture.publication.kind === "private"
+    ) {
+      const commandId = entry.commands?.capture?.commandId;
+      if (!commandId || capture.consent?.receiptId !== commandId)
+        throw Error("dance_original_command_changed");
+      const displayed = Object.freeze({
+        captureId: capture.captureId,
+        captureHash: capture.captureHash,
+        commandId,
+        mediaId,
+        recordingSha256: upload.recordingSha256,
+      });
+      if (
+        displayedPrivate &&
+        JSON.stringify(displayedPrivate) !== JSON.stringify(displayed)
+      )
+        throw Error("dance_private_completion_changed");
+      displayedPrivate ??= displayed;
+    }
+    return { mediaId, recordingSha256: upload.recordingSha256 };
+  };
+  const rebindSettledLocal = async (guard: () => void) => {
+    const settledEntry = await options.journal.read(options.scope, guard);
+    guard();
+    if (
+      settledEntry.submission !== "none" ||
+      settledEntry.terminal !== "expired"
+    )
+      throw Error("dance_original_command_changed");
+    bindLocalPrivate(settledEntry);
   };
   const read = async (signal: AbortSignal): Promise<DanceReviewView> => {
     const guard = guardFor(signal);
@@ -89,44 +155,22 @@ export function createDanceReviewController(
       throw Error("dance_local_attempt_changed");
     localCaptureId = capture.captureId;
     if (entry.submission === "none") {
-      if (!entry.upload?.mediaId) throw Error("dance_original_command_missing");
+      const { mediaId, recordingSha256 } = bindLocalPrivate(entry);
+      if (entry.terminal === "expired") {
+        throw terminalRefusal(entry);
+      }
       await options.captureAccess(capture, signal);
       guard();
-      const status = await options.media.status(
-        capture,
-        entry.upload.mediaId,
-        signal,
-      );
+      const status = await options.media.status(capture, mediaId, signal);
       guard();
       validateDanceMedia(
         status,
         danceSession(capture, options.media.maximumBytes),
-        entry.upload.recordingSha256,
-        entry.upload.mediaId,
+        recordingSha256,
+        mediaId,
       );
       if (!status.ready || status.state !== "ready")
         throw Error("dance_recording_not_ready");
-      if (
-        capture.version === "pirate.dance/2" &&
-        capture.publication.kind === "private"
-      ) {
-        const commandId = entry.commands?.capture?.commandId;
-        if (!commandId || capture.consent?.receiptId !== commandId)
-          throw Error("dance_original_command_changed");
-        const displayed = Object.freeze({
-          captureId: capture.captureId,
-          captureHash: capture.captureHash,
-          commandId,
-          mediaId: entry.upload.mediaId,
-          recordingSha256: entry.upload.recordingSha256,
-        });
-        if (
-          displayedPrivate &&
-          JSON.stringify(displayedPrivate) !== JSON.stringify(displayed)
-        )
-          throw Error("dance_private_completion_changed");
-        displayedPrivate ??= displayed;
-      }
       return {
         result: {
           kind: "local_recording",
@@ -137,6 +181,7 @@ export function createDanceReviewController(
         receipt: null,
       };
     }
+    observedSubmission = true;
     if (!options.client.observe)
       throw Error("dance_source_client_port_unavailable");
     const review = await options.client.observe(capture.captureId, signal);
@@ -181,11 +226,13 @@ export function createDanceReviewController(
       throw Error("dance_legacy_original_missing");
     if (command && commandReviewId(command) === desired) {
       if (command.targetKey) assertCommandTarget(command, options);
-      if (
-        command.path === "reviews" &&
-        (await reconcileSubmissionExpiry(options, command, guard))
-      )
-        throw new DanceClientError("dance_capture_expired", false, 410);
+      if (command.path === "reviews") {
+        const settled = await reconcileSubmissionExpiry(options, command, guard);
+        if (settled) {
+          await rebindSettledLocal(guard);
+          throw new DanceClientError(settled.code, false, settled.status);
+        }
+      }
       if (
         command.path === "reviews" &&
         entry.capture?.captureId === desired &&
@@ -219,13 +266,16 @@ export function createDanceReviewController(
         }
       } catch (error) {
         guard();
-        if (
-          error instanceof DanceClientError &&
-          error.status === 410 &&
-          error.code === "dance_capture_expired" &&
-          command.path === "reviews"
-        )
-          await reconcileSubmissionExpiry(options, command, guard);
+        if (isDefiniteCaptureRefusal(error) && command.path === "reviews") {
+          const settled = await reconcileSubmissionExpiry(
+            options,
+            command,
+            guard,
+          );
+          guard();
+          if (!settled) throw Error("dance_response_unknown");
+          await rebindSettledLocal(guard);
+        }
         throw error;
       }
     }
@@ -276,6 +326,16 @@ export function createDanceReviewController(
     return view;
   };
   return {
+    hasExistingSubmission(): boolean {
+      return observedSubmission;
+    },
+    canFinishPrivate(): boolean {
+      return Boolean(
+        !options.reviewId &&
+          displayedPrivate &&
+          localCaptureId === displayedPrivate.captureId,
+      );
+    },
     async finishPrivate(signal: AbortSignal): Promise<void> {
       const guard = guardFor(signal);
       guard();
@@ -375,6 +435,7 @@ export function createDanceReviewController(
           const isPrivateV2 =
             entry.capture.version === "pirate.dance/2" &&
             entry.capture.publication.kind === "private";
+          if (entry.terminal === "expired") throw terminalRefusal(entry);
           if (isPrivateV2 && typeof intent.showPubliclyIfPassed !== "boolean")
             throw Error("dance_private_recording_not_public");
           const client = requireCommandPorts(options);
@@ -406,13 +467,15 @@ export function createDanceReviewController(
             guard();
           } catch (error) {
             guard();
-            if (
-              error instanceof DanceClientError &&
-              error.status === 410 &&
-              error.code === "dance_capture_expired"
-            ) {
-              await reconcileSubmissionExpiry(options, command, guard, handle);
+            if (isDefiniteCaptureRefusal(error)) {
+              const settled = await reconcileSubmissionExpiry(
+                options,
+                command,
+                guard,
+                handle,
+              );
               guard();
+              if (!settled) throw Error("dance_response_unknown");
             }
             throw error;
           }

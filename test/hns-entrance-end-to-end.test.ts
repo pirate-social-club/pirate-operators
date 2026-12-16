@@ -41,8 +41,10 @@ import {
 import {
   assertEntrancePortAvailable,
   HNS_ENTRANCE_E2E_RECEIPT_SCHEMA,
+  HnsEntranceJoinError,
   startAndVerifyHnsEntrance,
   stopAndVerifyHnsEntranceReleased,
+  verifyCustodyEvidenceForParentDs,
   verifyJoinedHnsEntrance,
 } from "../deploy/linux/hns-entrance-join.ts";
 import {
@@ -54,6 +56,14 @@ import {
   parseHnsEntrancePlan,
   runHnsEntranceCli,
 } from "../harness/hns-entrance-cli.ts";
+import {
+  deriveCustodyChallengeDnskey,
+  verifyNonExportCustodyProof,
+  type CommittedUpdateDiffInput,
+  type CustodyRrsigInput,
+  type HsdResource,
+  type VerifyCustodyProofInput,
+} from "../packages/community-names/hns-custody-verifier.ts";
 import {
   buildRrsigSignedData,
   computeDnskeyTag,
@@ -189,6 +199,137 @@ function encodeTlsaContent(content: string): Uint8Array {
       digest,
     ]),
   );
+}
+
+function encodeTxtWire(strings: readonly string[]): Uint8Array {
+  const parts = strings.map((s) => {
+    const buf = Buffer.from(s, "utf8");
+    return Uint8Array.from([buf.length, ...buf]);
+  });
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function makeCustodyRrsigInput(options: {
+  ownerName: string;
+  rrtype: number;
+  labels: number;
+  rdatas: readonly Uint8Array[];
+  zone: string;
+  key: { keyTag: number; signingKey: KeyObject };
+  inception: number;
+  expiration: number;
+  originalTtl?: number;
+}): CustodyRrsigInput {
+  const meta = {
+    typeCovered: options.rrtype,
+    algorithm: 13,
+    labels: options.labels,
+    originalTtl: options.originalTtl ?? 300,
+    expiration: options.expiration,
+    inception: options.inception,
+    keyTag: options.key.keyTag,
+    signerName: options.zone,
+  };
+  const signedData = buildRrsigSignedData({
+    ownerName: options.ownerName,
+    rrtype: options.rrtype,
+    rrsetCanonicalRdatas: options.rdatas,
+    rrsig: meta,
+  });
+  const sig = cryptoSign("sha256", signedData, {
+    key: options.key.signingKey,
+    dsaEncoding: "ieee-p1363",
+  });
+  return {
+    ...meta,
+    signatureBase64: sig.toString("base64"),
+  };
+}
+
+function buildRawCustodyProofInput(options: {
+  root: string;
+  mode: "retain" | "replace";
+  activeKey: { dnskey: DnskeyRecord; keyTag: number; signingKey: KeyObject };
+  anchoredKey?: { dnskey: DnskeyRecord; keyTag: number; signingKey: KeyObject };
+  issuedAtSeconds: number;
+  nowSeconds: number;
+  nonceHex?: string;
+}): VerifyCustodyProofInput {
+  const zone = `${options.root}.`;
+  const anchored = options.anchoredKey ?? options.activeKey;
+  const ds2 = computeDsFromDnskey(zone, anchored.dnskey, 2);
+  const ds4 = computeDsFromDnskey(zone, anchored.dnskey, 4);
+  const nonceHex = options.nonceHex ?? "ab".repeat(24);
+  const marker = deriveCustodyChallengeDnskey({
+    root: options.root,
+    issuedAtSeconds: options.issuedAtSeconds,
+    nonceHex,
+  });
+  const dnskeys = [marker.dnskey, options.activeKey.dnskey];
+  const inception = options.nowSeconds - 3600;
+  const expiration = inception + 14 * 86_400;
+  const before: HsdResource = {
+    records: [
+      { type: "NS", ns: `ns1.${zone}` },
+      {
+        type: "DS",
+        keyTag: ds2.keyTag,
+        algorithm: ds2.algorithm,
+        digestType: ds2.digestType,
+        digest: ds2.digest,
+      },
+      {
+        type: "DS",
+        keyTag: ds4.keyTag,
+        algorithm: ds4.algorithm,
+        digestType: ds4.digestType,
+        digest: ds4.digest,
+      },
+    ],
+  };
+  return {
+    mode: options.mode,
+    root: options.root,
+    issuedAtSeconds: options.issuedAtSeconds,
+    nowSeconds: options.nowSeconds,
+    nonceHex,
+    expectedNsTargets: [`ns1.${zone}`],
+    before,
+    dnskeys,
+    dnskeyRrsigs: [
+      makeCustodyRrsigInput({
+        ownerName: zone,
+        rrtype: DNS_TYPE_CODES.DNSKEY,
+        labels: 1,
+        rdatas: dnskeys.map((k) => dnskeyRdataBytes(k)),
+        zone,
+        key: options.activeKey,
+        inception,
+        expiration,
+      }),
+    ],
+    custodyTxtRecords: [[marker.txtValue]],
+    custodyTxtRrsigs: [
+      makeCustodyRrsigInput({
+        ownerName: marker.txtOwner,
+        rrtype: DNS_TYPE_CODES.TXT,
+        labels: 2,
+        rdatas: [encodeTxtWire([marker.txtValue])],
+        zone,
+        key: options.activeKey,
+        inception,
+        expiration,
+      }),
+    ],
+    ...(options.mode === "replace" ? { replacementDnskey: options.activeKey.dnskey } : {}),
+  };
 }
 
 function signRrset(options: {
@@ -580,6 +721,7 @@ async function startLivePowerDnsAndSignedWireServer(options: {
     pdnsBaseUrl: `http://127.0.0.1:${pdnsAddr.port}`,
     dnsAuthority: { host: "127.0.0.1", port: dnsPort },
     parentDs: [ds2, ds4] as readonly DsRecord[],
+    key,
     keyTag: key.keyTag,
     faults,
     patchCalls: () => patchCalls,
@@ -715,6 +857,22 @@ test(
         bindAddress: "127.0.0.1",
       });
 
+      // Raw Handshake custody proof input verified in-process via G3.
+      // Single-run 300s challenge zero-race proof: challenge was issued 600s ago
+      // and observed 120s after issuance (within 300s), while live entrance DNSSEC
+      // and Caddy verification runs at current wall-clock time (600s after issuance).
+      const liveNowSeconds = Math.floor(Date.now() / 1000);
+      const custodyIssuedAtSeconds = liveNowSeconds - 600;
+      const custodyEvidence = buildRawCustodyProofInput({
+        root: "hns-test",
+        mode: "retain",
+        activeKey: liveDns.key,
+        issuedAtSeconds: custodyIssuedAtSeconds,
+        nowSeconds: custodyIssuedAtSeconds + 120,
+      });
+      const custodyEvidenceFile = join(root, "plans", "custody-evidence.json");
+      await writeFile(custodyEvidenceFile, JSON.stringify(custodyEvidence), { mode: 0o600 });
+
       // 1. Positive E2E single-pin flow + CLI verify + deterministic receipt + clean port release.
       await t.test("single-pin E2E flow, CLI receipt parity, and clean port release", async () => {
         const entrance = makeEntrance(
@@ -730,9 +888,12 @@ test(
           lease,
           pdns,
           ipv4Addresses: ["127.0.0.1"],
+          ipv6Addresses: [],
+          expectedIpv4: ["127.0.0.1"],
+          expectedIpv6: [],
           ttl: 300,
           dnsAuthority: liveDns.dnsAuthority,
-          parentDs: liveDns.parentDs,
+          custodyEvidence,
           verifyOptions,
         });
 
@@ -743,7 +904,15 @@ test(
           assert(Object.isFrozen(receipt.dnssec));
           assert.equal(receipt.hnsHostname, hnsHostname);
           assert.equal(receipt.httpsPort, httpsPort);
+          assert.equal(receipt.parentDsSource.mode, "operator_supplied_proof");
+          assert.equal(receipt.parentDsSource.branch, "retain");
+          assert.equal(receipt.parentDsSource.root, "hns-test.");
+          assert.equal(receipt.parentDsSource.verifiedKskKeyTag, liveDns.keyTag);
+          assert.equal(receipt.parentDsSource.challengeWindowSeconds, 120);
           assert.equal(receipt.reconcile?.action, "patched");
+          assert.equal(receipt.reconcile?.attempts, 1);
+          assert.deepEqual(receipt.reconcile?.retryEvidence, []);
+          assert.deepEqual(receipt.reconcile?.warnings, []);
           assert.equal(
             receipt.reconcile?.tlsaOwner,
             `_${httpsPort}._tcp.${hnsHostname}.`,
@@ -752,8 +921,13 @@ test(
           assert.deepEqual(receipt.dnssec.tcp.observedTlsa, [leaf1.spkiSha256]);
           assert.deepEqual(receipt.dnssec.udp.observedIpv4, ["127.0.0.1"]);
           assert.deepEqual(receipt.dnssec.tcp.observedIpv4, ["127.0.0.1"]);
+          assert.ok(receipt.dnssec.udp.minRrsigValidTo?.endsWith("Z"));
+          assert.ok(receipt.dnssec.tcp.minRrsigValidTo?.endsWith("Z"));
           assert.equal(receipt.entrance.tlsProtocol, "TLSv1.3");
           assert.equal(receipt.entrance.peerSpkiSha256, leaf1.spkiSha256);
+          assert.ok(receipt.entrance.certValidTo.endsWith("Z"));
+          assert.ok(receipt.entrance.minPinnedCertValidTo.endsWith("Z"));
+          assert.ok(receipt.validTo.endsWith("Z"));
           assert.equal(receipt.entrance.redirectStatus, 302);
           assert.equal(receipt.entrance.redirectLocation, `${canonicalOrigin}/`);
           assert.equal(receipt.entrance.destination.communityId, communityId);
@@ -763,8 +937,9 @@ test(
           const directVerify = await verifyJoinedHnsEntrance({
             entrance,
             dnsAuthority: liveDns.dnsAuthority,
-            parentDs: liveDns.parentDs,
+            custodyEvidence,
             expectedIpv4: ["127.0.0.1"],
+            expectedIpv6: [],
             verifyOptions,
           });
           assert.equal(directVerify.reconcile, null);
@@ -776,8 +951,9 @@ test(
               schema: HNS_ENTRANCE_PLAN_SCHEMA,
               entrance,
               dnsAuthority: liveDns.dnsAuthority,
-              parentDs: liveDns.parentDs.map(formatDsString),
+              custodyEvidenceFile,
               expectedIpv4: ["127.0.0.1"],
+              expectedIpv6: [],
               verifyOptions: {
                 destinationCaFile: destTls.leafCertFile,
                 destinationConnectHost: "127.0.0.1",
@@ -796,12 +972,14 @@ test(
           const parsedCliReceipt = JSON.parse(cliVerify.stdout) as {
             schema: string;
             receiptSha256: string;
+            validTo: string;
           };
           assert.equal(parsedCliReceipt.schema, HNS_ENTRANCE_E2E_RECEIPT_SCHEMA);
           assert.equal(
             parsedCliReceipt.receiptSha256,
             directVerify.receiptSha256,
           );
+          assert.equal(parsedCliReceipt.validTo, directVerify.validTo);
 
           // CLI --mode reconcile-and-verify reads credential strictly from authEnvVar.
           const reconcilePlanPath = join(root, "plans", "reconcile-plan.json");
@@ -815,8 +993,9 @@ test(
                 authEnvVar: "HNS_E2E_PDNS_AUTH",
               },
               dnsAuthority: liveDns.dnsAuthority,
-              parentDs: liveDns.parentDs.map(formatDsString),
+              custodyEvidenceFile,
               expectedIpv4: ["127.0.0.1"],
+              expectedIpv6: [],
               ttl: 300,
               verifyOptions: {
                 destinationCaFile: destTls.leafCertFile,
@@ -841,6 +1020,21 @@ test(
           assert.equal(cliReconcile.exitCode, 0);
           assert.equal(cliReconcile.stderr, "");
           assert.equal(cliReconcile.receipt?.reconcile?.action, "unchanged");
+
+          // Short-remaining-validity leaf refusal (minCertRemainingValidityMs > 1 day).
+          await assert.rejects(
+            () =>
+              verifyJoinedHnsEntrance({
+                entrance,
+                dnsAuthority: liveDns.dnsAuthority,
+                custodyEvidence,
+                expectedIpv4: ["127.0.0.1"],
+                expectedIpv6: [],
+                minCertRemainingValidityMs: 7 * 86_400_000,
+                verifyOptions,
+              }),
+            /leaf_cert_validity_margin_too_short/,
+          );
         } finally {
           await stopAndVerifyHnsEntranceReleased(
             started.handle,
@@ -867,9 +1061,12 @@ test(
           lease,
           pdns,
           ipv4Addresses: ["127.0.0.1"],
+          ipv6Addresses: [],
+          expectedIpv4: ["127.0.0.1"],
+          expectedIpv6: [],
           ttl: 300,
           dnsAuthority: liveDns.dnsAuthority,
-          parentDs: liveDns.parentDs,
+          custodyEvidence,
           verifyOptions,
         });
         try {
@@ -899,9 +1096,12 @@ test(
           lease,
           pdns,
           ipv4Addresses: ["127.0.0.1"],
+          ipv6Addresses: [],
+          expectedIpv4: ["127.0.0.1"],
+          expectedIpv6: [],
           ttl: 300,
           dnsAuthority: liveDns.dnsAuthority,
-          parentDs: liveDns.parentDs,
+          custodyEvidence,
           verifyOptions,
         });
         try {
@@ -942,8 +1142,11 @@ test(
                 lease,
                 pdns,
                 ipv4Addresses: ["127.0.0.1"],
+                ipv6Addresses: [],
+                expectedIpv4: ["127.0.0.1"],
+                expectedIpv6: [],
                 dnsAuthority: liveDns.dnsAuthority,
-                parentDs: liveDns.parentDs,
+                custodyEvidence,
                 verifyOptions,
               }),
             new RegExp(`hns_entrance_port_in_use:127\\.0\\.0\\.1:${httpsPort}`),
@@ -991,8 +1194,9 @@ test(
                 entrance,
                 lease,
                 dnsAuthority: liveDns.dnsAuthority,
-                parentDs: liveDns.parentDs,
+                custodyEvidence,
                 expectedIpv4: ["127.0.0.1"],
+                expectedIpv6: [],
                 verifyOptions,
               }),
             /hns_entrance_dnssec_udp_failed:tlsa_spki_mismatch/,
@@ -1007,8 +1211,9 @@ test(
                 entrance,
                 lease,
                 dnsAuthority: liveDns.dnsAuthority,
-                parentDs: liveDns.parentDs,
+                custodyEvidence,
                 expectedIpv4: ["127.0.0.1"],
+                expectedIpv6: [],
                 dnssecExpectedSpkiSha256: [otherLeaf.spkiSha256],
                 verifyOptions,
               }),
@@ -1020,8 +1225,8 @@ test(
         }
       });
 
-      // 5. Negative control: destination communityId mismatch fails closed and releases port.
-      await t.test("destination communityId mismatch fails closed and releases port", async () => {
+      // 5. Negative control: destination communityId mismatch fails closed, exposes post-write action+serial, and releases port.
+      await t.test("destination communityId mismatch fails closed with visible post-write action and serial", async () => {
         const entrance = makeEntrance(
           "install-hns-dest-mismatch",
           leaf1,
@@ -1041,12 +1246,23 @@ test(
                 lease,
                 pdns,
                 ipv4Addresses: ["127.0.0.1"],
+                ipv6Addresses: [],
+                expectedIpv4: ["127.0.0.1"],
+                expectedIpv6: [],
                 ttl: 300,
                 dnsAuthority: liveDns.dnsAuthority,
-                parentDs: liveDns.parentDs,
+                custodyEvidence,
                 verifyOptions,
               }),
-            /hns_destination_community_mismatch/,
+            (err: unknown) => {
+              assert.ok(err instanceof HnsEntranceJoinError);
+              assert.equal(err.code, "hns_destination_community_mismatch");
+              assert.ok(err.reconcile !== null);
+              assert.equal(err.reconcile.action, "patched");
+              assert.ok(err.reconcile.serial > 10);
+              assert.match(err.message, /reconcileAction=patched, serial=/);
+              return true;
+            },
           );
           await assertEntrancePortAvailable("127.0.0.1", httpsPort);
         } finally {
@@ -1066,7 +1282,7 @@ test(
   },
 );
 
-test("parseHnsEntrancePlan enforces HTTPS or loopback HTTP and rejects URL credentials, query, and hash", () => {
+test("parseHnsEntrancePlan and verifyCustodyEvidenceForParentDs enforce in-process custody proof, explicit IPv4/IPv6 arrays, and URL hygiene", () => {
   const communityId = ("0x" + "7c".repeat(32)) as Hex;
   const spkiPin = hash("pdns-plan-spki");
   const basePlan = {
@@ -1088,14 +1304,9 @@ test("parseHnsEntrancePlan enforces HTTPS or loopback HTTP and rejects URL crede
       httpsPort: 443,
     },
     dnsAuthority: { host: "127.0.0.1", port: 5353 },
-    parentDs: [
-      {
-        keyTag: 12345,
-        algorithm: 13,
-        digestType: 2,
-        digest: hash("pdns-plan-ds"),
-      },
-    ],
+    custodyEvidenceFile: "/state/custody/raw-proof-input.json",
+    expectedIpv4: ["203.0.113.10"],
+    expectedIpv6: [],
   };
 
   for (const allowedUrl of [
@@ -1131,4 +1342,127 @@ test("parseHnsEntrancePlan enforces HTTPS or loopback HTTP and rejects URL crede
       /hns_entrance_plan_pdns_url_invalid/,
     );
   }
+
+  // Raw hand-typed parentDs or pre-computed custodyOutputFile is refused by plan parser.
+  assert.throws(() => {
+    const { custodyEvidenceFile: _omit, ...withoutCustody } = basePlan;
+    parseHnsEntrancePlan({ ...withoutCustody, custodyOutputFile: "/state/custody/result.json" });
+  });
+  assert.throws(() => {
+    const { custodyEvidenceFile: _omit, ...withoutCustody } = basePlan;
+    parseHnsEntrancePlan({ ...withoutCustody, parentDs: [] });
+  });
+
+  // Omitting either expectedIpv4 or expectedIpv6 or passing both empty is refused.
+  assert.throws(() => {
+    const { expectedIpv6: _omitV6, ...missingV6 } = basePlan;
+    parseHnsEntrancePlan(missingV6);
+  });
+  assert.throws(
+    () => parseHnsEntrancePlan({ ...basePlan, expectedIpv4: [], expectedIpv6: [] }),
+    /hns_entrance_plan_address_required/,
+  );
+
+  // In-process cryptographic custody proof verification (operator_supplied_proof; no ready-made ok results trusted).
+  const keyA = makeDnssecP256Key();
+  let keyB = makeDnssecP256Key();
+  while (keyB.keyTag === keyA.keyTag) keyB = makeDnssecP256Key();
+  const issuedAt = 1_760_000_000;
+  const retainInput = buildRawCustodyProofInput({
+    root: "hns-test",
+    mode: "retain",
+    activeKey: keyA,
+    issuedAtSeconds: issuedAt,
+    nowSeconds: issuedAt + 60,
+  });
+
+  // 1. Pre-computed { ok: true, anchoredDs: [...] } result is strictly refused.
+  const precomputedOk = verifyNonExportCustodyProof(retainInput);
+  assert.equal(precomputedOk.ok, true);
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs(precomputedOk, "hns-test."),
+    /hns_entrance_custody_raw_input_required/,
+  );
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs({ custody: precomputedOk }, "hns-test."),
+    /hns_entrance_custody_raw_input_required/,
+  );
+
+  // 2. Raw retain input verified in-process succeeds with explicit operator_supplied_proof label.
+  const retainVerified = verifyCustodyEvidenceForParentDs(retainInput, "hns-test.");
+  assert.equal(retainVerified.parentDs.length, 2);
+  assert.equal(retainVerified.source.mode, "operator_supplied_proof");
+  assert.equal(retainVerified.source.branch, "retain");
+  assert.equal(retainVerified.source.verifiedKskKeyTag, keyA.keyTag);
+  assert.equal(retainVerified.source.challengeWindowSeconds, 60);
+
+  // 3. Tampered custody TXT RRSIG in raw input fails in-process verification.
+  const tamperedSigInput: VerifyCustodyProofInput = {
+    ...retainInput,
+    custodyTxtRrsigs: [
+      {
+        ...retainInput.custodyTxtRrsigs[0]!,
+        signatureBase64: Buffer.alloc(64, 0xaa).toString("base64"),
+      },
+    ],
+  };
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs(tamperedSigInput, "hns-test."),
+    /hns_entrance_custody_proof_failed/,
+  );
+
+  // 4. Expired >300s challenge window fails in-process verification.
+  const expiredWindowInput = buildRawCustodyProofInput({
+    root: "hns-test",
+    mode: "retain",
+    activeKey: keyA,
+    issuedAtSeconds: issuedAt,
+    nowSeconds: issuedAt + 301,
+  });
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs(expiredWindowInput, "hns-test."),
+    /hns_entrance_custody_proof_failed/,
+  );
+
+  // 5. Wrong zone fails closed.
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs(retainInput, "other-root."),
+    /hns_entrance_custody_zone_mismatch/,
+  );
+
+  // 6. Replace branch requiring HSD UPDATE refuses missing commitDiffInput, succeeds when raw commitDiffInput verifies in-process.
+  const replaceInput = buildRawCustodyProofInput({
+    root: "hns-test",
+    mode: "replace",
+    anchoredKey: keyA,
+    activeKey: keyB,
+    issuedAtSeconds: issuedAt,
+    nowSeconds: issuedAt + 90,
+  });
+  assert.throws(
+    () => verifyCustodyEvidenceForParentDs(replaceInput, "hns-test."),
+    /hns_entrance_custody_update_uncommitted/,
+  );
+  const replaceProofPreview = verifyNonExportCustodyProof(replaceInput);
+  assert.equal(replaceProofPreview.ok, true);
+  assert.ok(replaceProofPreview.candidateResource);
+  const siblingResource: HsdResource = {
+    records: [{ type: "NS", ns: "ns1.sibling.example." }],
+  };
+  const commitDiffInput: CommittedUpdateDiffInput = {
+    before: replaceInput.before,
+    candidate: replaceProofPreview.candidateResource,
+    after: replaceProofPreview.candidateResource,
+    siblingBefore: siblingResource,
+    siblingAfter: siblingResource,
+    expectedNsTargets: replaceInput.expectedNsTargets,
+  };
+  const replaceVerified = verifyCustodyEvidenceForParentDs(
+    { proofInput: replaceInput, commitDiffInput },
+    "hns-test.",
+  );
+  assert.equal(replaceVerified.source.mode, "operator_supplied_proof");
+  assert.equal(replaceVerified.source.branch, "replace");
+  assert.equal(replaceVerified.source.verifiedKskKeyTag, keyB.keyTag);
+  assert.deepEqual(replaceVerified.source.keyTags, [keyB.keyTag]);
 });

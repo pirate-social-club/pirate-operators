@@ -12,7 +12,6 @@ import {
   type MossWindowResponse,
 } from "./web2-moss-window.ts";
 
-const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
 // Tunnel measurements: 600 ms popup load, 2652 ms visible wallet; no direct
 // ready timestamp (ready precedes wallet frame). 10s gives >3.7x margin.
 const SIGNING_READY_TIMEOUT_MS = 10_000;
@@ -33,10 +32,17 @@ export function createWeb2SigningWindow(config: {
 }): Web2Wallet {
   const signingOrigin = mossSigningOrigin(config.signingOrigin);
   const openerOrigin = loopbackSigningOpener(window.location.origin);
-  const timeout = config.timeoutMs ?? MOSS_WINDOW_TIMEOUT_MS;
-  const readyTimeout = config.readyTimeoutMs ?? Math.min(SIGNING_READY_TIMEOUT_MS, timeout);
-  insist(Number.isInteger(timeout) && timeout >= 100 && timeout <= MOSS_WINDOW_TIMEOUT_MS, "web2_wallet_timeout_invalid");
-  insist(Number.isInteger(readyTimeout) && readyTimeout >= 100 && readyTimeout <= timeout, "web2_wallet_timeout_invalid");
+  const timeout = config.timeoutMs;
+  if (timeout !== undefined) {
+    insist(Number.isInteger(timeout) && timeout >= 100, "web2_wallet_timeout_invalid");
+  }
+  const readyTimeout =
+    config.readyTimeoutMs ??
+    (timeout !== undefined ? Math.min(SIGNING_READY_TIMEOUT_MS, timeout) : SIGNING_READY_TIMEOUT_MS);
+  insist(
+    Number.isInteger(readyTimeout) && readyTimeout >= 100 && (timeout === undefined || readyTimeout <= timeout),
+    "web2_wallet_timeout_invalid",
+  );
 
   function request(
     input:
@@ -164,10 +170,11 @@ export function createWeb2SigningWindow(config: {
       fail("web2_wallet_window_protocol_changed");
     }
     const url = signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(openerOrigin);
-    const deadline = setTimeout(() => fail("web2_wallet_window_timeout"), timeout);
+    // No default 30-minute cutoff after ready: wait for operator decision, window close, or publishing checkCurrent.
+    const deadline = timeout !== undefined ? setTimeout(() => fail("web2_wallet_window_timeout"), timeout) : undefined;
     const armReady = () => {
       // Preserve shorter explicit timeoutMs priority (e.g. 1000ms tests expect web2_wallet_window_timeout).
-      if (config.readyTimeoutMs === undefined && timeout <= SIGNING_READY_TIMEOUT_MS) return;
+      if (config.readyTimeoutMs === undefined && timeout !== undefined && timeout <= SIGNING_READY_TIMEOUT_MS) return;
       readyDeadline = setTimeout(() => {
         if (!sent) fail("web2_wallet_signing_unavailable");
       }, readyTimeout);

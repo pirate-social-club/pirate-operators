@@ -3,6 +3,7 @@
  * validateWeb2LivePolicy, applyWeb2LiveToGraph, and verifyWeb2LiveSecretCustody
  * without modifying any existing deployment module. */
 import assert from "node:assert/strict";
+import type { LiveBroadcastView } from "../../packages/community/live.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import { canonicalProfile, profileDigest } from "./profile-canonical.ts";
 import {
@@ -12,6 +13,7 @@ import {
 } from "./web2-append-only-migrations.ts";
 import {
   applyWeb2LiveToGraph,
+  validateLiveMigrations,
   validateWeb2LivePolicy,
   verifyWeb2LiveSecretCustody,
   type Web2LivePolicySelection,
@@ -21,7 +23,6 @@ export const LIVE_AFTER_STUDY_PROFILE_ID = "live-after-study-v1";
 export const LIVE_AFTER_STUDY_MIGRATION_NAME = "0029_live.sql";
 export const LIVE_HOST_LOSS_GRACE_SECONDS = 40;
 export const LIVE_MAINTENANCE_INTERVAL_WARNING_THRESHOLD_SECONDS = 60;
-export const LIVE_TRANSPORT_STABILITY_WINDOW_MS = 72 * 60 * 60 * 1000;
 
 const PRIOR_LIVE_APP_BINDINGS = new Set([
   "LIVE_HOST_WALLET",
@@ -62,9 +63,11 @@ export interface Web2LiveMaintenanceAssessment {
 
 export interface Web2LiveTransportStabilityAssessment {
   evaluated: boolean;
-  withinStabilityWindow: boolean;
-  windowMs: number;
-  remainingWindowMs: number;
+  hasActiveLiveBroadcast: boolean;
+  withinReplayWindow: boolean;
+  transportLocked: boolean;
+  maxEndedReplayUntilMs: LiveBroadcastView["replayUntilMs"] | null;
+  remainingReplayWindowMs: number;
   feedOwnerChanged: boolean;
   swarmGatewayUrlChanged: boolean;
   postageBatchIdChanged: boolean;
@@ -82,7 +85,8 @@ export interface Web2LiveUpgradePlanInput {
   transportStability?: {
     priorFeedOwner?: string;
     successorFeedOwner?: string;
-    lastBroadcastAtMs: number | null;
+    hasActiveLiveBroadcast: boolean;
+    maxEndedReplayUntilMs: LiveBroadcastView["replayUntilMs"] | null;
     nowMs: number;
   };
   verifySecretCustody?: boolean;
@@ -139,9 +143,17 @@ function normalizeAddress(value: unknown, code: string): string {
   return value.toLowerCase();
 }
 
-function migrationPrefixNumber(name: string): number | null {
-  const match = /^(\d{4})_[A-Za-z0-9_]+\.sql$/.exec(name);
-  return match ? Number(match[1]) : null;
+function migrationFilesMap(entries: ReadonlyArray<{ name: string; sha256: string }>): Record<string, string> {
+  return Object.fromEntries(entries.map((entry) => ["sql/" + entry.name, entry.sha256]));
+}
+
+function hasLiveSchema(entries: ReadonlyArray<{ name: string; sha256: string }>): boolean {
+  try {
+    validateLiveMigrations(migrationFilesMap(entries));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -200,21 +212,26 @@ export function validateMaintenanceConfigurationImmutability(
   };
 }
 
-/** Enforce the 72-hour Swarm transport stability window from
- * services/community-live-swarm.ts:379-380 when upgrading an already-Live host. */
+/** Enforce Swarm transport immutability from services/community-live-swarm.ts:378-380
+ * and services/community-live.ts:360-361,391-392. Callers upgrading an already-Live host
+ * must pass both hasActiveLiveBroadcast (any broadcast in state === "live", which stays
+ * active even after replayUntilMs) and maxEndedReplayUntilMs (the latest replayUntilMs
+ * across all ended community broadcasts regardless of start order, null only when none
+ * exist); unknown or omitted transport stability fails closed. */
 export function validateLiveTransportStability(input: {
   priorLive?: Web2LivePolicySelection;
   successorLive: Web2LivePolicySelection;
   priorFeedOwner?: string;
   successorFeedOwner?: string;
-  lastBroadcastAtMs?: number | null;
+  hasActiveLiveBroadcast?: boolean;
+  maxEndedReplayUntilMs?: LiveBroadcastView["replayUntilMs"] | null;
   nowMs?: number;
 }): Web2LiveTransportStabilityAssessment {
   if (!input.priorLive?.enabled || !input.successorLive.enabled) {
     return {
-      evaluated: false, withinStabilityWindow: false, windowMs: LIVE_TRANSPORT_STABILITY_WINDOW_MS,
-      remainingWindowMs: 0, feedOwnerChanged: false, swarmGatewayUrlChanged: false,
-      postageBatchIdChanged: false, swarmNodeUrlChanged: false,
+      evaluated: false, hasActiveLiveBroadcast: false, withinReplayWindow: false, transportLocked: false,
+      maxEndedReplayUntilMs: null, remainingReplayWindowMs: 0, feedOwnerChanged: false,
+      swarmGatewayUrlChanged: false, postageBatchIdChanged: false, swarmNodeUrlChanged: false,
     };
   }
   const hasOwners = input.priorFeedOwner !== undefined || input.successorFeedOwner !== undefined;
@@ -225,25 +242,28 @@ export function validateLiveTransportStability(input: {
   const postageBatchIdChanged = normalizeBatchId(input.priorLive.postageBatchId) !== normalizeBatchId(input.successorLive.postageBatchId);
   const swarmNodeUrlChanged = input.priorLive.swarmNodeUrl !== input.successorLive.swarmNodeUrl;
 
-  const { lastBroadcastAtMs, nowMs } = input;
-  if (lastBroadcastAtMs === undefined || lastBroadcastAtMs === null) {
-    return {
-      evaluated: true, withinStabilityWindow: false, windowMs: LIVE_TRANSPORT_STABILITY_WINDOW_MS,
-      remainingWindowMs: 0, feedOwnerChanged, swarmGatewayUrlChanged, postageBatchIdChanged, swarmNodeUrlChanged,
-    };
+  const { hasActiveLiveBroadcast, maxEndedReplayUntilMs, nowMs } = input;
+  if (typeof hasActiveLiveBroadcast !== "boolean") {
+    throw new Error("web2_live_upgrade_active_live_state_required");
   }
-  if (!isSafeInt(lastBroadcastAtMs, 0, Number.MAX_SAFE_INTEGER) || !isSafeInt(nowMs, 0, Number.MAX_SAFE_INTEGER)) {
+  if (maxEndedReplayUntilMs === undefined) {
+    throw new Error("web2_live_upgrade_replay_until_required");
+  }
+  if (!isSafeInt(nowMs, 0, Number.MAX_SAFE_INTEGER)) {
+    throw new Error("web2_live_upgrade_stability_timestamp_invalid");
+  }
+  if (maxEndedReplayUntilMs !== null && !isSafeInt(maxEndedReplayUntilMs, 0, Number.MAX_SAFE_INTEGER)) {
     throw new Error("web2_live_upgrade_stability_timestamp_invalid");
   }
   const feedKeyFileChanged = input.priorLive.feedKeyFile !== input.successorLive.feedKeyFile;
-  const elapsedMs = nowMs - lastBroadcastAtMs;
-  const withinStabilityWindow = elapsedMs < LIVE_TRANSPORT_STABILITY_WINDOW_MS;
-  const remainingWindowMs = withinStabilityWindow ? LIVE_TRANSPORT_STABILITY_WINDOW_MS - Math.max(0, elapsedMs) : 0;
-  assert(!(withinStabilityWindow && feedKeyFileChanged && !hasOwners), "web2_live_upgrade_feed_owner_required");
-  assert(!(withinStabilityWindow && (feedOwnerChanged || swarmGatewayUrlChanged)), "web2_live_upgrade_transport_stability_window");
+  const withinReplayWindow = maxEndedReplayUntilMs !== null && nowMs < maxEndedReplayUntilMs;
+  const remainingReplayWindowMs = withinReplayWindow && maxEndedReplayUntilMs !== null ? maxEndedReplayUntilMs - nowMs : 0;
+  const transportLocked = hasActiveLiveBroadcast || withinReplayWindow;
+  assert(!(transportLocked && feedKeyFileChanged && !hasOwners), "web2_live_upgrade_feed_owner_required");
+  assert(!(transportLocked && (feedOwnerChanged || swarmGatewayUrlChanged)), "web2_live_upgrade_transport_stability_window");
   return {
-    evaluated: true, withinStabilityWindow, windowMs: LIVE_TRANSPORT_STABILITY_WINDOW_MS,
-    remainingWindowMs, feedOwnerChanged, swarmGatewayUrlChanged, postageBatchIdChanged, swarmNodeUrlChanged,
+    evaluated: true, hasActiveLiveBroadcast, withinReplayWindow, transportLocked, maxEndedReplayUntilMs,
+    remainingReplayWindowMs, feedOwnerChanged, swarmGatewayUrlChanged, postageBatchIdChanged, swarmNodeUrlChanged,
   };
 }
 
@@ -290,17 +310,13 @@ export async function planWeb2LiveUpgrade(input: Web2LiveUpgradePlanInput): Prom
   if (input.priorLive !== undefined) validateWeb2LivePolicy(input.priorLive);
   validateWeb2LivePolicy(input.successorLive);
   if (input.priorLive?.enabled) assert(input.successorLive.enabled, "web2_upgrade_live_changed");
-  for (const entry of [...input.priorMigrations, ...input.successorMigrations]) {
-    const prefix = migrationPrefixNumber(entry.name);
-    assert(prefix === null || prefix < 30, "web2_live_upgrade_migration_ahead_of_0029");
-  }
 
   const transition = await validateAppendOnlyMigrationTransition(input.priorMigrations, input.successorMigrations);
+  const priorHasLive = hasLiveSchema(input.priorMigrations);
   if (input.successorLive.enabled) {
-    if (transition.mode === "append_only") {
+    validateLiveMigrations(migrationFilesMap(input.successorMigrations));
+    if (transition.mode === "append_only" && !priorHasLive) {
       assert(transition.profileId === LIVE_AFTER_STUDY_PROFILE_ID, "web2_live_upgrade_migration_profile_invalid");
-    } else {
-      assert(input.successorMigrations.some((m) => m.name === LIVE_AFTER_STUDY_MIGRATION_NAME), "web2_live_upgrade_migration_missing_0029");
     }
   } else {
     assert(transition.profileId !== LIVE_AFTER_STUDY_PROFILE_ID, "web2_live_upgrade_policy_required_for_0029");
@@ -310,12 +326,16 @@ export async function planWeb2LiveUpgrade(input: Web2LiveUpgradePlanInput): Prom
     input.baseGraph.maintenanceConfiguration,
     input.successorMaintenanceConfiguration ?? input.baseGraph.maintenanceConfiguration,
   );
+  if (input.priorLive?.enabled && input.successorLive.enabled) {
+    assert(input.transportStability !== undefined, "web2_live_upgrade_transport_stability_required");
+  }
   const transportStability = validateLiveTransportStability({
     priorLive: input.priorLive,
     successorLive: input.successorLive,
     priorFeedOwner: input.transportStability?.priorFeedOwner,
     successorFeedOwner: input.transportStability?.successorFeedOwner,
-    lastBroadcastAtMs: input.transportStability?.lastBroadcastAtMs,
+    hasActiveLiveBroadcast: input.transportStability?.hasActiveLiveBroadcast,
+    maxEndedReplayUntilMs: input.transportStability?.maxEndedReplayUntilMs,
     nowMs: input.transportStability?.nowMs,
   });
   const origins = validateAndMergeExtraAllowedOrigins(input.baseGraph.allowedOrigins, input.extraAllowedOrigins ?? []);

@@ -1,5 +1,6 @@
 import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
 import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
+import { Web2TransportError } from "./setup/setup-failure.ts";
 import {
   SESSION_REMAINING_HEADER,
   parseSessionRemainingSeconds,
@@ -148,7 +149,7 @@ export function createWeb2WizardClient(
         signal: AbortSignal.timeout(web2RequestTimeoutMs(method, path)),
       });
     } catch {
-      throw Error(
+      throw new Web2TransportError(
         "The reply is unknown. Reload and reconcile the original request before retrying.",
       );
     }
@@ -162,7 +163,15 @@ export function createWeb2WizardClient(
     let size = 0;
     try {
       while (true) {
-        const part = await reader.read();
+        let part: ReadableStreamReadResult<Uint8Array>;
+        try {
+          part = await reader.read();
+        } catch {
+          throw new Web2TransportError(
+            "The reply is unknown. Reload and reconcile the original request before retrying.",
+            response.ok ? undefined : response.status,
+          );
+        }
         if (part.done) break;
         size += part.value.length;
         if (size > 262144) {

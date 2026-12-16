@@ -6,17 +6,29 @@ import { createServer } from "node:net";
 import { isAbsolute, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Hex } from "viem";
-import { canonical } from "../../packages/community/common.ts";
+import { canonical, integer, object, text } from "../../packages/community/common.ts";
+import {
+  MAX_CUSTODY_CHALLENGE_WINDOW_SECONDS,
+  verifyCommittedUpdateDiff,
+  verifyNonExportCustodyProof,
+  type CommittedUpdateDiffInput,
+  type VerifyCustodyProofInput,
+} from "../../packages/community-names/hns-custody-verifier.ts";
 import type { DsRecord } from "../../packages/community-names/hns-ds-lifecycle.ts";
 import {
   entranceTlsaOwner,
+  parseEntranceHostname,
   probeEntranceDnssecChain,
   reconcileEntranceRecords,
   validateEntranceLeafCertificate,
   type EntranceDnssecVerificationResult,
   type EntranceReconcileReceipt,
+  type EntranceReconcileRetryRecord,
 } from "../../packages/community-names/hns-entrance-records.ts";
-import type { PowerDnsClient } from "../../packages/community-names/pirate-zone-publisher.ts";
+import {
+  normalizeFqdn,
+  type PowerDnsClient,
+} from "../../packages/community-names/pirate-zone-publisher.ts";
 import type { OperationLease } from "./backend-state.ts";
 import {
   hnsRedirectEntranceFrom,
@@ -32,11 +44,34 @@ export const HNS_ENTRANCE_E2E_RECEIPT_SCHEMA =
   "pirate.hns-entrance-e2e-receipt/1" as const;
 
 const MAX_CERT_FILE_BYTES = 65536;
+const DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS = 3_600_000;
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
+const HEX_SHA384_RE = /^[0-9a-f]{96}$/;
 
 export interface HnsEntranceDnsAuthority {
   host: string;
   port: number;
 }
+
+export interface HnsEntranceParentDsSource {
+  mode: "operator_supplied_proof";
+  root: string;
+  branch: "retain" | "replace";
+  keyTags: number[];
+  verifiedKskKeyTag: number;
+  verifiedTxtSignerKeyTag: number;
+  issuedAtSeconds: number;
+  observedAtSeconds: number;
+  challengeWindowSeconds: number;
+  custodyEvidenceSha256: string;
+}
+
+export type HnsEntranceCustodyEvidenceInput =
+  | VerifyCustodyProofInput
+  | {
+      proofInput: VerifyCustodyProofInput;
+      commitDiffInput?: CommittedUpdateDiffInput;
+    };
 
 export interface HnsEntranceReconcileSummary {
   action: "patched" | "unchanged";
@@ -44,6 +79,29 @@ export interface HnsEntranceReconcileSummary {
   tlsaOwner: string;
   activeKeyTags: number[];
   preservedRrsetCount: number;
+  attempts: number;
+  retryEvidence: EntranceReconcileRetryRecord[];
+  warnings: string[];
+  minCertValidTo: string;
+}
+
+export class HnsEntranceJoinError extends Error {
+  readonly code: string;
+  readonly reconcile: HnsEntranceReconcileSummary | null;
+
+  constructor(options: {
+    code: string;
+    reconcile: HnsEntranceReconcileSummary | null;
+    cause?: unknown;
+  }) {
+    const reconcileTag = options.reconcile
+      ? ` (reconcileAction=${options.reconcile.action}, serial=${options.reconcile.serial}, attempts=${options.reconcile.attempts})`
+      : "";
+    super(`${options.code}${reconcileTag}`, { cause: options.cause });
+    this.name = "HnsEntranceJoinError";
+    this.code = options.code;
+    this.reconcile = options.reconcile;
+  }
 }
 
 export interface HnsEntranceDnssecProbeSummary {
@@ -59,6 +117,7 @@ export interface HnsEntranceDnssecProbeSummary {
   observedTlsa: string[];
   observedIpv4: string[];
   observedIpv6: string[];
+  minRrsigValidTo: string | null;
 }
 
 export interface HnsEntranceE2eReceipt {
@@ -68,6 +127,7 @@ export interface HnsEntranceE2eReceipt {
   hnsHostname: string;
   canonicalOrigin: string;
   httpsPort: number;
+  parentDsSource: HnsEntranceParentDsSource;
   reconcile: HnsEntranceReconcileSummary | null;
   dnssec: {
     udp: HnsEntranceDnssecProbeSummary;
@@ -76,11 +136,14 @@ export interface HnsEntranceE2eReceipt {
   entrance: {
     tlsProtocol: "TLSv1.3";
     peerSpkiSha256: string;
+    certValidTo: string;
+    minPinnedCertValidTo: string;
     redirectStatus: 302;
     redirectLocation: string;
     negativeControls: HnsRedirectEntranceVerification["negativeControls"];
     destination: HnsRedirectEntranceVerification["destination"];
   };
+  validTo: string;
   receiptSha256: string;
 }
 
@@ -92,22 +155,29 @@ export interface VerifyJoinedHnsEntranceOptions {
   entrance: unknown;
   rotationCertFiles?: readonly string[];
   dnsAuthority: HnsEntranceDnsAuthority;
-  parentDs: readonly DsRecord[];
-  expectedIpv4?: readonly string[];
-  expectedIpv6?: readonly string[];
+  /** Raw Handshake custody proof inputs verified in-process via G3 to derive parent DS. */
+  custodyEvidence: HnsEntranceCustodyEvidenceInput;
+  /** Explicit IPv4 expectations (pass `[]` for IPv6-only). */
+  expectedIpv4: readonly string[];
+  /** Explicit IPv6 expectations (pass `[]` for IPv4-only). */
+  expectedIpv6: readonly string[];
   dnssecExpectedSpkiSha256?: readonly string[];
   verifyOptions?: VerifyHnsRedirectEntranceOptions;
   nowMs?: number;
   nowSeconds?: number;
   minRrsigMarginSeconds?: number;
+  minCertRemainingValidityMs?: number;
 }
 
 export interface ReconcileAndVerifyHnsEntranceOptions
   extends VerifyJoinedHnsEntranceOptions {
   pdns: PowerDnsClient;
-  ipv4Addresses?: readonly string[];
-  ipv6Addresses?: readonly string[];
+  /** Explicit IPv4 target addresses (pass `[]` for IPv6-only). */
+  ipv4Addresses: readonly string[];
+  /** Explicit IPv6 target addresses (pass `[]` for IPv4-only). */
+  ipv6Addresses: readonly string[];
   ttl?: number;
+  maxConcurrentRetries?: number;
 }
 
 export interface StartAndVerifyHnsEntranceOptions
@@ -119,6 +189,7 @@ export interface StartAndVerifyHnsEntranceOptions
   ipv4Addresses?: readonly string[];
   ipv6Addresses?: readonly string[];
   ttl?: number;
+  maxConcurrentRetries?: number;
   startupTimeoutMs?: number;
 }
 
@@ -180,22 +251,219 @@ async function readCanonicalCertFile(filePath: string): Promise<Buffer> {
   }
 }
 
+function parseVerifiedDsRecord(value: unknown): DsRecord {
+  const row = object(value);
+  const keyTag = integer(row.keyTag, 0, 65535);
+  const algorithm = integer(row.algorithm, 1, 255);
+  const digestType = integer(row.digestType, 1, 255);
+  const digest = text(row.digest, 128).trim().toLowerCase();
+  assert(
+    (digestType === 2 && HEX_SHA256_RE.test(digest)) ||
+      (digestType === 4 && HEX_SHA384_RE.test(digest)),
+    "hns_entrance_custody_ds_invalid",
+  );
+  return { keyTag, algorithm, digestType, digest };
+}
+
+function assertNotPrecomputedCustodyResult(row: Record<string, unknown>): void {
+  assert(
+    !Object.hasOwn(row, "ok") &&
+      !Object.hasOwn(row, "anchoredDs") &&
+      !Object.hasOwn(row, "replacementDs") &&
+      !Object.hasOwn(row, "custody") &&
+      !Object.hasOwn(row, "commitDiff"),
+    "hns_entrance_custody_raw_input_required",
+  );
+}
+
+/**
+ * Verify operator-supplied raw Handshake custody inputs in-process via
+ * `verifyNonExportCustodyProof` (and `verifyCommittedUpdateDiff` when `replace`
+ * requires an HSD UPDATE) without trusting any pre-computed `ok` result.
+ *
+ * Evidence boundary (`operator_supplied_proof`):
+ * Neither time nor parent DS is independently anchored by an operator-supplied
+ * signed input alone. Before live use, the live tool must fetch the `hsd`
+ * resource with block height and name state, issue the nonce, take both
+ * timestamps locally, and fetch `DNSKEY`/`TXT`/`RRSIG` in one run under 300s.
+ */
+export function verifyCustodyEvidenceForParentDs(
+  input: unknown,
+  expectedZone: string,
+): { parentDs: DsRecord[]; source: HnsEntranceParentDsSource } {
+  const envelope = object(input);
+  assertNotPrecomputedCustodyResult(envelope);
+
+  let proofInput: VerifyCustodyProofInput;
+  let commitDiffInput: CommittedUpdateDiffInput | undefined;
+  if (Object.hasOwn(envelope, "proofInput")) {
+    const allowedWrapperKeys = Object.hasOwn(envelope, "commitDiffInput")
+      ? ["proofInput", "commitDiffInput"]
+      : ["proofInput"];
+    const actualKeys = Object.keys(envelope);
+    assert(
+      actualKeys.length === allowedWrapperKeys.length &&
+        allowedWrapperKeys.every((key) => Object.hasOwn(envelope, key)),
+      "hns_entrance_custody_evidence_envelope_invalid",
+    );
+    const proofRow = object(envelope.proofInput);
+    assertNotPrecomputedCustodyResult(proofRow);
+    proofInput = proofRow as unknown as VerifyCustodyProofInput;
+    if (envelope.commitDiffInput !== undefined) {
+      const diffRow = object(envelope.commitDiffInput);
+      assert(
+        !Object.hasOwn(diffRow, "ok") &&
+          !Object.hasOwn(diffRow, "reasons") &&
+          !Object.hasOwn(diffRow, "candidateSha256"),
+        "hns_entrance_custody_raw_input_required",
+      );
+      commitDiffInput = diffRow as unknown as CommittedUpdateDiffInput;
+    }
+  } else {
+    proofInput = envelope as unknown as VerifyCustodyProofInput;
+  }
+
+  const proofResult = verifyNonExportCustodyProof(proofInput);
+  assert(
+    proofResult.ok === true && proofResult.reasons.length === 0,
+    `hns_entrance_custody_proof_failed:${proofResult.reasons.join(",")}`,
+  );
+  const root = normalizeFqdn(proofResult.root);
+  const wantedZone = normalizeFqdn(expectedZone);
+  assert(root === wantedZone, "hns_entrance_custody_zone_mismatch");
+
+  const challengeWindowSeconds =
+    proofInput.nowSeconds - proofInput.issuedAtSeconds;
+  assert(
+    Number.isSafeInteger(challengeWindowSeconds) &&
+      challengeWindowSeconds >= 0 &&
+      challengeWindowSeconds <= MAX_CUSTODY_CHALLENGE_WINDOW_SECONDS,
+    "hns_entrance_custody_window_invalid",
+  );
+  assert(
+    typeof proofResult.verifiedKskKeyTag === "number" &&
+      typeof proofResult.verifiedTxtSignerKeyTag === "number",
+    "hns_entrance_custody_signer_tags_missing",
+  );
+
+  let rawDsList: readonly DsRecord[] | undefined;
+  if (proofResult.branch === "retain") {
+    assert(
+      proofResult.updateRequired === false,
+      "hns_entrance_custody_retain_update_unexpected",
+    );
+    rawDsList = proofResult.anchoredDs;
+  } else {
+    rawDsList = proofResult.replacementDs;
+    if (proofResult.updateRequired === true) {
+      assert(
+        commitDiffInput !== undefined,
+        "hns_entrance_custody_update_uncommitted",
+      );
+      const diffResult = verifyCommittedUpdateDiff(commitDiffInput);
+      assert(
+        diffResult.ok === true && diffResult.reasons.length === 0,
+        `hns_entrance_custody_commit_diff_failed:${diffResult.reasons.join(",")}`,
+      );
+      const expectedCandidateSha = text(
+        proofResult.candidateResourceSha256,
+        128,
+      ).toLowerCase();
+      const observedCandidateSha = text(
+        diffResult.candidateSha256,
+        128,
+      ).toLowerCase();
+      assert(
+        expectedCandidateSha === observedCandidateSha,
+        "hns_entrance_custody_commit_diff_mismatch",
+      );
+    }
+  }
+
+  assert(
+    Array.isArray(rawDsList) && rawDsList.length > 0,
+    "hns_entrance_custody_ds_missing",
+  );
+  const byKey = new Map<string, DsRecord>();
+  for (const entry of rawDsList) {
+    const parsed = parseVerifiedDsRecord(entry);
+    byKey.set(
+      `${parsed.keyTag}:${parsed.algorithm}:${parsed.digestType}:${parsed.digest}`,
+      parsed,
+    );
+  }
+  const parentDs = Array.from(byKey.values()).sort((a, b) =>
+    a.keyTag !== b.keyTag
+      ? a.keyTag - b.keyTag
+      : a.digestType !== b.digestType
+        ? a.digestType - b.digestType
+        : a.digest.localeCompare(b.digest),
+  );
+  const keyTags = Array.from(new Set(parentDs.map((d) => d.keyTag))).sort(
+    (a, b) => a - b,
+  );
+  const custodyEvidenceSha256 = createHash("sha256")
+    .update(canonical(input), "utf8")
+    .digest("hex");
+
+  return {
+    parentDs,
+    source: {
+      mode: "operator_supplied_proof",
+      root,
+      branch: proofResult.branch,
+      keyTags,
+      verifiedKskKeyTag: proofResult.verifiedKskKeyTag,
+      verifiedTxtSignerKeyTag: proofResult.verifiedTxtSignerKeyTag,
+      issuedAtSeconds: proofInput.issuedAtSeconds,
+      observedAtSeconds: proofInput.nowSeconds,
+      challengeWindowSeconds,
+      custodyEvidenceSha256,
+    },
+  };
+}
+
+function assertExplicitAddressFamilies(
+  ipv4: readonly string[],
+  ipv6: readonly string[],
+): void {
+  assert(
+    Array.isArray(ipv4) && Array.isArray(ipv6),
+    "hns_entrance_explicit_address_families_required",
+  );
+  assert(
+    ipv4.length > 0 || ipv6.length > 0,
+    "hns_entrance_address_required",
+  );
+}
+
 async function loadAndValidateEntranceCerts(
   entrance: HnsRedirectEntrance,
   rotationCertFiles: readonly string[] | undefined,
   nowMs: number | undefined,
-): Promise<{ certBuffers: Buffer[]; activeSpkiSha256: string }> {
+  minRemainingValidityMs: number | undefined,
+): Promise<{
+  certBuffers: Buffer[];
+  activeSpkiSha256: string;
+  activeCertValidToMs: number;
+  activeCertValidToIso: string;
+  minPinnedCertValidToMs: number;
+  minPinnedCertValidToIso: string;
+}> {
   const extraFiles = rotationCertFiles ?? [];
   assert(
     extraFiles.length <= 1,
     "hns_entrance_rotation_cert_limit_exceeded",
   );
+  const effectiveMinRemainingMs =
+    minRemainingValidityMs ?? DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS;
 
   const activePem = await readCanonicalCertFile(entrance.tlsCertFile);
   const activeValidated = validateEntranceLeafCertificate({
     cert: activePem,
     expectedHostname: entrance.hnsHostname,
     nowMs,
+    minRemainingValidityMs: effectiveMinRemainingMs,
   });
   assert(
     entrance.allowedSpkiSha256.includes(activeValidated.spkiSha256),
@@ -204,6 +472,7 @@ async function loadAndValidateEntranceCerts(
 
   const certBuffers: Buffer[] = [activePem];
   const validatedDigests = new Set<string>([activeValidated.spkiSha256]);
+  let minPinnedCertValidToMs = activeValidated.validToMs;
 
   for (const certFile of extraFiles) {
     const pem = await readCanonicalCertFile(certFile);
@@ -211,7 +480,11 @@ async function loadAndValidateEntranceCerts(
       cert: pem,
       expectedHostname: entrance.hnsHostname,
       nowMs,
+      minRemainingValidityMs: effectiveMinRemainingMs,
     });
+    if (validated.validToMs < minPinnedCertValidToMs) {
+      minPinnedCertValidToMs = validated.validToMs;
+    }
     certBuffers.push(pem);
     validatedDigests.add(validated.spkiSha256);
   }
@@ -224,7 +497,14 @@ async function loadAndValidateEntranceCerts(
     "hns_entrance_cert_pin_set_mismatch",
   );
 
-  return { certBuffers, activeSpkiSha256: activeValidated.spkiSha256 };
+  return {
+    certBuffers,
+    activeSpkiSha256: activeValidated.spkiSha256,
+    activeCertValidToMs: activeValidated.validToMs,
+    activeCertValidToIso: activeValidated.validToIso,
+    minPinnedCertValidToMs,
+    minPinnedCertValidToIso: new Date(minPinnedCertValidToMs).toISOString(),
+  };
 }
 
 function summarizeDnssecProbe(
@@ -246,6 +526,7 @@ function summarizeDnssecProbe(
       .sort(),
     observedIpv4: [...result.observedIpv4],
     observedIpv6: [...result.observedIpv6],
+    minRrsigValidTo: result.minRrsigValidToIso,
   };
 }
 
@@ -258,16 +539,48 @@ function summarizeReconcileReceipt(
     tlsaOwner: receipt.tlsaOwner,
     activeKeyTags: [...receipt.activeKeyTags],
     preservedRrsetCount: receipt.preservedRrsetCount,
+    attempts: receipt.attempts,
+    retryEvidence: receipt.retryEvidence.map((entry) => ({
+      ...entry,
+      changedRecords: entry.changedRecords.map((record) => ({
+        ...record,
+        ...(record.beforeRecords !== undefined
+          ? { beforeRecords: [...record.beforeRecords] }
+          : {}),
+        ...(record.afterRecords !== undefined
+          ? { afterRecords: [...record.afterRecords] }
+          : {}),
+      })),
+    })),
+    warnings: [...receipt.warnings],
+    minCertValidTo: receipt.minCertValidToIso,
   };
+}
+
+function earliestIsoTimestamp(candidates: readonly (string | null)[]): string {
+  const validMs = candidates
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => Date.parse(value))
+    .filter((ms) => Number.isFinite(ms));
+  assert(validMs.length > 0, "hns_entrance_valid_to_missing");
+  return new Date(Math.min(...validMs)).toISOString();
 }
 
 function buildFrozenReceipt(input: {
   entrance: HnsRedirectEntrance;
+  parentDsSource: HnsEntranceParentDsSource;
   reconcile: HnsEntranceReconcileSummary | null;
   udp: HnsEntranceDnssecProbeSummary;
   tcp: HnsEntranceDnssecProbeSummary;
   verification: HnsRedirectEntranceVerification;
+  certValidTo: string;
+  minPinnedCertValidTo: string;
 }): Readonly<HnsEntranceE2eReceipt> {
+  const validTo = earliestIsoTimestamp([
+    input.minPinnedCertValidTo,
+    input.udp.minRrsigValidTo,
+    input.tcp.minRrsigValidTo,
+  ]);
   const body = {
     schema: HNS_ENTRANCE_E2E_RECEIPT_SCHEMA,
     installationId: input.entrance.installationId,
@@ -275,6 +588,10 @@ function buildFrozenReceipt(input: {
     hnsHostname: input.entrance.hnsHostname,
     canonicalOrigin: input.entrance.canonicalOrigin,
     httpsPort: input.entrance.httpsPort,
+    parentDsSource: {
+      ...input.parentDsSource,
+      keyTags: [...input.parentDsSource.keyTags],
+    },
     reconcile: input.reconcile,
     dnssec: {
       udp: input.udp,
@@ -283,11 +600,14 @@ function buildFrozenReceipt(input: {
     entrance: {
       tlsProtocol: input.verification.tlsProtocol,
       peerSpkiSha256: input.verification.peerSpkiSha256,
+      certValidTo: input.certValidTo,
+      minPinnedCertValidTo: input.minPinnedCertValidTo,
       redirectStatus: input.verification.redirectStatus,
       redirectLocation: input.verification.redirectLocation,
       negativeControls: { ...input.verification.negativeControls },
       destination: { ...input.verification.destination },
     },
+    validTo,
   };
   const receiptSha256 = createHash("sha256")
     .update(canonical(body), "utf8")
@@ -321,18 +641,22 @@ async function verifyEntranceWhenReady(
 
 async function runJoinedVerification(input: {
   entrance: HnsRedirectEntrance;
+  parentDsSource: HnsEntranceParentDsSource;
   reconcile: HnsEntranceReconcileSummary | null;
   dnsAuthority: HnsEntranceDnsAuthority;
   parentDs: readonly DsRecord[];
-  expectedIpv4?: readonly string[];
-  expectedIpv6?: readonly string[];
+  expectedIpv4: readonly string[];
+  expectedIpv6: readonly string[];
   dnssecExpectedSpkiSha256?: readonly string[];
   verifyOptions?: VerifyHnsRedirectEntranceOptions;
+  certValidTo: string;
+  minPinnedCertValidTo: string;
   nowSeconds?: number;
   minRrsigMarginSeconds?: number;
   startupTimeoutMs?: number;
 }): Promise<Readonly<HnsEntranceE2eReceipt>> {
   assertDnsAuthority(input.dnsAuthority);
+  assertExplicitAddressFamilies(input.expectedIpv4, input.expectedIpv6);
   const expectedTlsaOwner = entranceTlsaOwner(
     input.entrance.hnsHostname,
     input.entrance.httpsPort,
@@ -340,95 +664,109 @@ async function runJoinedVerification(input: {
   const expectedSpki =
     input.dnssecExpectedSpkiSha256 ?? input.entrance.allowedSpkiSha256;
 
-  const [udpResult, tcpResult] = await Promise.all([
-    probeEntranceDnssecChain({
-      host: input.dnsAuthority.host,
-      port: input.dnsAuthority.port,
-      transport: "udp",
-      hostname: input.entrance.hnsHostname,
-      parentDs: input.parentDs,
-      expectedSpkiSha256: expectedSpki,
-      ...(input.expectedIpv4 !== undefined
-        ? { expectedIpv4: input.expectedIpv4 }
-        : {}),
-      ...(input.expectedIpv6 !== undefined
-        ? { expectedIpv6: input.expectedIpv6 }
-        : {}),
-      tlsaPort: input.entrance.httpsPort,
-      ...(input.nowSeconds !== undefined ? { nowSeconds: input.nowSeconds } : {}),
-      ...(input.minRrsigMarginSeconds !== undefined
-        ? { minRrsigMarginSeconds: input.minRrsigMarginSeconds }
-        : {}),
-    }),
-    probeEntranceDnssecChain({
-      host: input.dnsAuthority.host,
-      port: input.dnsAuthority.port,
-      transport: "tcp",
-      hostname: input.entrance.hnsHostname,
-      parentDs: input.parentDs,
-      expectedSpkiSha256: expectedSpki,
-      ...(input.expectedIpv4 !== undefined
-        ? { expectedIpv4: input.expectedIpv4 }
-        : {}),
-      ...(input.expectedIpv6 !== undefined
-        ? { expectedIpv6: input.expectedIpv6 }
-        : {}),
-      tlsaPort: input.entrance.httpsPort,
-      ...(input.nowSeconds !== undefined ? { nowSeconds: input.nowSeconds } : {}),
-      ...(input.minRrsigMarginSeconds !== undefined
-        ? { minRrsigMarginSeconds: input.minRrsigMarginSeconds }
-        : {}),
-    }),
-  ]);
+  const failWithContext = (code: string, cause?: unknown): never => {
+    throw new HnsEntranceJoinError({
+      code,
+      reconcile: input.reconcile,
+      cause,
+    });
+  };
 
-  if (!udpResult.valid) {
-    throw new Error(
-      `hns_entrance_dnssec_udp_failed:${udpResult.errors.join(",")}`,
+  try {
+    const [udpResult, tcpResult] = await Promise.all([
+      probeEntranceDnssecChain({
+        host: input.dnsAuthority.host,
+        port: input.dnsAuthority.port,
+        transport: "udp",
+        hostname: input.entrance.hnsHostname,
+        parentDs: input.parentDs,
+        expectedSpkiSha256: expectedSpki,
+        expectedIpv4: input.expectedIpv4,
+        expectedIpv6: input.expectedIpv6,
+        tlsaPort: input.entrance.httpsPort,
+        ...(input.nowSeconds !== undefined ? { nowSeconds: input.nowSeconds } : {}),
+        ...(input.minRrsigMarginSeconds !== undefined
+          ? { minRrsigMarginSeconds: input.minRrsigMarginSeconds }
+          : {}),
+      }),
+      probeEntranceDnssecChain({
+        host: input.dnsAuthority.host,
+        port: input.dnsAuthority.port,
+        transport: "tcp",
+        hostname: input.entrance.hnsHostname,
+        parentDs: input.parentDs,
+        expectedSpkiSha256: expectedSpki,
+        expectedIpv4: input.expectedIpv4,
+        expectedIpv6: input.expectedIpv6,
+        tlsaPort: input.entrance.httpsPort,
+        ...(input.nowSeconds !== undefined ? { nowSeconds: input.nowSeconds } : {}),
+        ...(input.minRrsigMarginSeconds !== undefined
+          ? { minRrsigMarginSeconds: input.minRrsigMarginSeconds }
+          : {}),
+      }),
+    ]);
+
+    if (!udpResult.valid) {
+      failWithContext(`hns_entrance_dnssec_udp_failed:${udpResult.errors.join(",")}`);
+    }
+    if (!tcpResult.valid) {
+      failWithContext(`hns_entrance_dnssec_tcp_failed:${tcpResult.errors.join(",")}`);
+    }
+
+    const verification =
+      input.startupTimeoutMs !== undefined
+        ? await verifyEntranceWhenReady(
+            input.entrance,
+            input.verifyOptions,
+            input.startupTimeoutMs,
+          )
+        : await verifyHnsRedirectEntrance(input.entrance, input.verifyOptions);
+
+    const udpSummary = summarizeDnssecProbe("udp", udpResult);
+    const tcpSummary = summarizeDnssecProbe("tcp", tcpResult);
+
+    assert(
+      udpSummary.tlsaOwner === expectedTlsaOwner &&
+        tcpSummary.tlsaOwner === expectedTlsaOwner,
+      "hns_entrance_dnssec_tlsa_owner_mismatch",
     );
-  }
-  if (!tcpResult.valid) {
-    throw new Error(
-      `hns_entrance_dnssec_tcp_failed:${tcpResult.errors.join(",")}`,
+    assert(
+      udpSummary.observedTlsa.length === tcpSummary.observedTlsa.length &&
+        udpSummary.observedTlsa.every(
+          (digest, index) => digest === tcpSummary.observedTlsa[index],
+        ),
+      "hns_entrance_dnssec_udp_tcp_tlsa_divergence",
     );
+    assert(
+      udpSummary.observedTlsa.includes(verification.peerSpkiSha256) &&
+        tcpSummary.observedTlsa.includes(verification.peerSpkiSha256),
+      "hns_entrance_dnssec_tlsa_peer_spki_mismatch",
+    );
+
+    return buildFrozenReceipt({
+      entrance: input.entrance,
+      parentDsSource: input.parentDsSource,
+      reconcile: input.reconcile,
+      udp: udpSummary,
+      tcp: tcpSummary,
+      verification,
+      certValidTo: input.certValidTo,
+      minPinnedCertValidTo: input.minPinnedCertValidTo,
+    });
+  } catch (error) {
+    if (error instanceof HnsEntranceJoinError) {
+      throw error;
+    }
+    const code =
+      error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim().split(/\r?\n/, 1)[0]!
+        : "hns_entrance_join_verification_failed";
+    throw new HnsEntranceJoinError({
+      code,
+      reconcile: input.reconcile,
+      cause: error,
+    });
   }
-
-  const verification =
-    input.startupTimeoutMs !== undefined
-      ? await verifyEntranceWhenReady(
-          input.entrance,
-          input.verifyOptions,
-          input.startupTimeoutMs,
-        )
-      : await verifyHnsRedirectEntrance(input.entrance, input.verifyOptions);
-
-  const udpSummary = summarizeDnssecProbe("udp", udpResult);
-  const tcpSummary = summarizeDnssecProbe("tcp", tcpResult);
-
-  assert(
-    udpSummary.tlsaOwner === expectedTlsaOwner &&
-      tcpSummary.tlsaOwner === expectedTlsaOwner,
-    "hns_entrance_dnssec_tlsa_owner_mismatch",
-  );
-  assert(
-    udpSummary.observedTlsa.length === tcpSummary.observedTlsa.length &&
-      udpSummary.observedTlsa.every(
-        (digest, index) => digest === tcpSummary.observedTlsa[index],
-      ),
-    "hns_entrance_dnssec_udp_tcp_tlsa_divergence",
-  );
-  assert(
-    udpSummary.observedTlsa.includes(verification.peerSpkiSha256) &&
-      tcpSummary.observedTlsa.includes(verification.peerSpkiSha256),
-    "hns_entrance_dnssec_tlsa_peer_spki_mismatch",
-  );
-
-  return buildFrozenReceipt({
-    entrance: input.entrance,
-    reconcile: input.reconcile,
-    udp: udpSummary,
-    tcp: tcpSummary,
-    verification,
-  });
 }
 
 /** Fail closed if `(host, port)` is already occupied so wildcard ingress ports
@@ -483,21 +821,31 @@ export async function verifyJoinedHnsEntrance(
   options: VerifyJoinedHnsEntranceOptions,
 ): Promise<Readonly<HnsEntranceE2eReceipt>> {
   const entrance = hnsRedirectEntranceFrom(options.entrance);
+  assertExplicitAddressFamilies(options.expectedIpv4, options.expectedIpv6);
+  const parsedHost = parseEntranceHostname(entrance.hnsHostname);
+  const { parentDs, source: parentDsSource } = verifyCustodyEvidenceForParentDs(
+    options.custodyEvidence,
+    parsedHost.zone,
+  );
   await verifyHnsEntranceTlsFiles(entrance);
-  await loadAndValidateEntranceCerts(
+  const loadedCerts = await loadAndValidateEntranceCerts(
     entrance,
     options.rotationCertFiles,
     options.nowMs,
+    options.minCertRemainingValidityMs,
   );
   return await runJoinedVerification({
     entrance,
+    parentDsSource,
     reconcile: null,
     dnsAuthority: options.dnsAuthority,
-    parentDs: options.parentDs,
+    parentDs,
     expectedIpv4: options.expectedIpv4,
     expectedIpv6: options.expectedIpv6,
     dnssecExpectedSpkiSha256: options.dnssecExpectedSpkiSha256,
     verifyOptions: options.verifyOptions,
+    certValidTo: loadedCerts.activeCertValidToIso,
+    minPinnedCertValidTo: loadedCerts.minPinnedCertValidToIso,
     nowSeconds: options.nowSeconds,
     minRrsigMarginSeconds: options.minRrsigMarginSeconds,
   });
@@ -509,35 +857,47 @@ export async function reconcileAndVerifyHnsEntrance(
   options: ReconcileAndVerifyHnsEntranceOptions,
 ): Promise<Readonly<HnsEntranceE2eReceipt>> {
   const entrance = hnsRedirectEntranceFrom(options.entrance);
+  assertExplicitAddressFamilies(options.ipv4Addresses, options.ipv6Addresses);
+  assertExplicitAddressFamilies(options.expectedIpv4, options.expectedIpv6);
+  const parsedHost = parseEntranceHostname(entrance.hnsHostname);
+  const { parentDs, source: parentDsSource } = verifyCustodyEvidenceForParentDs(
+    options.custodyEvidence,
+    parsedHost.zone,
+  );
   await verifyHnsEntranceTlsFiles(entrance);
-  const { certBuffers } = await loadAndValidateEntranceCerts(
+  const loadedCerts = await loadAndValidateEntranceCerts(
     entrance,
     options.rotationCertFiles,
     options.nowMs,
+    options.minCertRemainingValidityMs,
   );
   const reconcileReceipt = await reconcileEntranceRecords(options.pdns, {
     hostname: entrance.hnsHostname,
-    ...(options.ipv4Addresses !== undefined
-      ? { ipv4Addresses: options.ipv4Addresses }
-      : {}),
-    ...(options.ipv6Addresses !== undefined
-      ? { ipv6Addresses: options.ipv6Addresses }
-      : {}),
-    certs: certBuffers,
+    ipv4Addresses: options.ipv4Addresses,
+    ipv6Addresses: options.ipv6Addresses,
+    certs: loadedCerts.certBuffers,
     ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
     port: entrance.httpsPort,
     ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    minCertRemainingValidityMs:
+      options.minCertRemainingValidityMs ?? DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS,
+    ...(options.maxConcurrentRetries !== undefined
+      ? { maxConcurrentRetries: options.maxConcurrentRetries }
+      : {}),
     requireExistingZone: true,
   });
   return await runJoinedVerification({
     entrance,
+    parentDsSource,
     reconcile: summarizeReconcileReceipt(reconcileReceipt),
     dnsAuthority: options.dnsAuthority,
-    parentDs: options.parentDs,
-    expectedIpv4: options.expectedIpv4 ?? options.ipv4Addresses,
-    expectedIpv6: options.expectedIpv6 ?? options.ipv6Addresses,
+    parentDs,
+    expectedIpv4: options.expectedIpv4,
+    expectedIpv6: options.expectedIpv6,
     dnssecExpectedSpkiSha256: options.dnssecExpectedSpkiSha256,
     verifyOptions: options.verifyOptions,
+    certValidTo: loadedCerts.activeCertValidToIso,
+    minPinnedCertValidTo: loadedCerts.minPinnedCertValidToIso,
     nowSeconds: options.nowSeconds,
     minRrsigMarginSeconds: options.minRrsigMarginSeconds,
   });
@@ -553,29 +913,40 @@ export async function startAndVerifyHnsEntrance(
   receipt: Readonly<HnsEntranceE2eReceipt>;
 }> {
   const entrance = hnsRedirectEntranceFrom(options.entrance);
+  assertExplicitAddressFamilies(options.expectedIpv4, options.expectedIpv6);
+  const parsedHost = parseEntranceHostname(entrance.hnsHostname);
+  const { parentDs, source: parentDsSource } = verifyCustodyEvidenceForParentDs(
+    options.custodyEvidence,
+    parsedHost.zone,
+  );
   await verifyHnsEntranceTlsFiles(entrance);
   const bindHost = options.bindHost ?? entrance.bindAddress ?? "127.0.0.1";
   await assertEntrancePortAvailable(bindHost, entrance.httpsPort);
-  const { certBuffers } = await loadAndValidateEntranceCerts(
+  const loadedCerts = await loadAndValidateEntranceCerts(
     entrance,
     options.rotationCertFiles,
     options.nowMs,
+    options.minCertRemainingValidityMs,
   );
 
   let reconcileSummary: HnsEntranceReconcileSummary | null = null;
   if (options.pdns) {
+    const writeIpv4 = options.ipv4Addresses ?? options.expectedIpv4;
+    const writeIpv6 = options.ipv6Addresses ?? options.expectedIpv6;
+    assertExplicitAddressFamilies(writeIpv4, writeIpv6);
     const reconcileReceipt = await reconcileEntranceRecords(options.pdns, {
       hostname: entrance.hnsHostname,
-      ...(options.ipv4Addresses !== undefined
-        ? { ipv4Addresses: options.ipv4Addresses }
-        : {}),
-      ...(options.ipv6Addresses !== undefined
-        ? { ipv6Addresses: options.ipv6Addresses }
-        : {}),
-      certs: certBuffers,
+      ipv4Addresses: writeIpv4,
+      ipv6Addresses: writeIpv6,
+      certs: loadedCerts.certBuffers,
       ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
       port: entrance.httpsPort,
       ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      minCertRemainingValidityMs:
+        options.minCertRemainingValidityMs ?? DEFAULT_MIN_CERT_REMAINING_VALIDITY_MS,
+      ...(options.maxConcurrentRetries !== undefined
+        ? { maxConcurrentRetries: options.maxConcurrentRetries }
+        : {}),
       requireExistingZone: true,
     });
     reconcileSummary = summarizeReconcileReceipt(reconcileReceipt);
@@ -592,13 +963,16 @@ export async function startAndVerifyHnsEntrance(
   try {
     const receipt = await runJoinedVerification({
       entrance,
+      parentDsSource,
       reconcile: reconcileSummary,
       dnsAuthority: options.dnsAuthority,
-      parentDs: options.parentDs,
-      expectedIpv4: options.expectedIpv4 ?? options.ipv4Addresses,
-      expectedIpv6: options.expectedIpv6 ?? options.ipv6Addresses,
+      parentDs,
+      expectedIpv4: options.expectedIpv4,
+      expectedIpv6: options.expectedIpv6,
       dnssecExpectedSpkiSha256: options.dnssecExpectedSpkiSha256,
       verifyOptions: options.verifyOptions,
+      certValidTo: loadedCerts.activeCertValidToIso,
+      minPinnedCertValidTo: loadedCerts.minPinnedCertValidToIso,
       nowSeconds: options.nowSeconds,
       minRrsigMarginSeconds: options.minRrsigMarginSeconds,
       startupTimeoutMs: options.startupTimeoutMs ?? 8000,

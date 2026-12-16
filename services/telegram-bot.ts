@@ -1,4 +1,5 @@
 import { digest } from "../packages/protocol/index.ts";
+import { StudyError } from "../packages/study/contracts.ts";
 import {
   TelegramError,
   actorKey,
@@ -28,6 +29,18 @@ import {
 import { telegramScanDue } from "./telegram-store.ts";
 
 export const MAX_UPDATE_TRIES = 5;
+
+const UNUSABLE_SONG_STUDY_ERRORS = new Set([
+  "insufficient_study_lines",
+  "invalid_study_lines",
+  "study_reference_mismatch",
+  "study_manifest_mismatch",
+  "invalid_study_song",
+  "invalid_line_version",
+  "unsupported_line_length",
+  "invalid_study_language",
+  "invalid_manifest_digest",
+]);
 
 const IGNORED_UPDATE_ERRORS = new Set([
   "telegram_update_unsupported",
@@ -81,6 +94,7 @@ export interface UpdateReceipt {
   createdAt: number;
   tries?: number;
   failure?: string | null;
+  failureCause?: string | null;
   failedAt?: number | null;
   preferenceApplied?: {
     key: "reminders" | "rewards" | "dance";
@@ -400,14 +414,13 @@ export class TelegramBot {
       }
       const nextTries = (current.tries ?? 0) + 1;
       if (nextTries > MAX_UPDATE_TRIES) {
-        grants.store.set(key, {
-          ...current,
-          state: "failed",
-          update: scrubTerminalUpdate(current.update),
-          failure: current.failure ?? "telegram_update_retries_exhausted",
-          failedAt: grants.now(),
-        });
-        grants.store.delete(`update-ready:${key}`);
+        this.failUpdate(
+          key,
+          current,
+          update,
+          control,
+          current.failure ?? "telegram_update_retries_exhausted",
+        );
         return false;
       }
       grants.store.set(key, {
@@ -420,11 +433,21 @@ export class TelegramBot {
     });
     if (!claimed) return;
     let messages: TelegramNativeMessage[];
+    let terminalFailure: string | undefined;
+    let terminalFailureCause: string | undefined;
     try {
       messages = await this.commands(update, key);
     } catch (error) {
+      const unusableSongCode =
+        error instanceof StudyError && UNUSABLE_SONG_STUDY_ERRORS.has(error.code)
+          ? error.code
+          : undefined;
       const code =
-        error instanceof TelegramError ? error.code : "telegram_unavailable";
+        error instanceof TelegramError
+          ? error.code
+          : unusableSongCode
+            ? "telegram_song_unusable"
+            : "telegram_unavailable";
       if (code === "telegram_control_stale") messages = [];
       else if (code === "telegram_unavailable") {
         const failure = updateFailureCode(error);
@@ -438,14 +461,7 @@ export class TelegramBot {
             return;
           const tries = current.tries ?? 1;
           if (tries >= MAX_UPDATE_TRIES) {
-            grants.store.set(key, {
-              ...current,
-              state: "failed",
-              update: scrubTerminalUpdate(current.update),
-              failure,
-              failedAt: grants.now(),
-            });
-            grants.store.delete(`update-ready:${key}`);
+            this.failUpdate(key, current, update, control, failure);
           } else {
             grants.store.set(key, {
               ...current,
@@ -456,29 +472,36 @@ export class TelegramBot {
         throw error;
       } else if (code === "telegram_start_required")
         messages = [{ kind: "start-required" }];
-      else
+      else {
+        if (code === "telegram_song_unusable") {
+          terminalFailure = code;
+          terminalFailureCause = unusableSongCode;
+        }
         messages = [
           {
             kind: "text",
             text:
-              code === "telegram_history_expired"
-                ? "This lesson's private history has expired. Use /songs to start a new lesson."
-                : code === "telegram_authority_changed"
-                  ? "Your learning permission changed. Use /resume for a new lesson."
-                  : code === "telegram_reply_to_current_prompt"
-                    ? "Reply to the current lesson line to continue."
-                    : code === "telegram_trial_budget_exhausted"
-                      ? "The daily speech practice limit is reached. Try again tomorrow."
-                      : code === "telegram_choose_song" ||
-                          code === "telegram_button_stale"
-                      ? "Use /songs to continue."
-                      : code === "telegram_answer_pending"
-                        ? "Checking your answer. Your progress is saved."
-                        : code === "telegram_start_required"
-                          ? "Send /start to reconnect this chat."
-                          : "Learning is unavailable right now. Your progress is saved.",
+              code === "telegram_song_unusable"
+                ? "This song is not ready for practice right now. Use /songs to pick another."
+                : code === "telegram_history_expired"
+                  ? "This lesson's private history has expired. Use /songs to start a new lesson."
+                  : code === "telegram_authority_changed"
+                    ? "Your learning permission changed. Use /resume for a new lesson."
+                    : code === "telegram_reply_to_current_prompt"
+                      ? "Reply to the current lesson line to continue."
+                      : code === "telegram_trial_budget_exhausted"
+                        ? "The daily speech practice limit is reached. Try again tomorrow."
+                        : code === "telegram_choose_song" ||
+                            code === "telegram_button_stale"
+                        ? "Use /songs to continue."
+                        : code === "telegram_answer_pending"
+                          ? "Checking your answer. Your progress is saved."
+                          : code === "telegram_start_required"
+                            ? "Send /start to reconnect this chat."
+                            : "Learning is unavailable right now. Your progress is saved.",
           },
         ];
+      }
     }
     let grantGuard: { grantId: string; authorityVersion: string } | undefined;
     const remembered = grants.read(update.actor);
@@ -543,9 +566,38 @@ export class TelegramBot {
         ...current,
         state: "complete",
         update: scrubTerminalUpdate(current.update),
+        ...(terminalFailure ? { failure: terminalFailure } : {}),
+        ...(terminalFailureCause ? { failureCause: terminalFailureCause } : {}),
       });
       grants.store.delete(`update-ready:${key}`);
     });
+  }
+  private failUpdate(
+    key: string,
+    current: UpdateReceipt,
+    update: TelegramUpdate,
+    control: boolean,
+    failure: string,
+  ) {
+    const grants = this.views.linking.grants;
+    if (
+      !control ||
+      grants.store.get<number>(`control:${actorKey(update.actor)}`) ===
+        update.id
+    ) {
+      this.outbox.enqueue(update.actor, `${key}:failed`, {
+        kind: "text",
+        text: "Could not finish that request right now. Please try again later.",
+      });
+    }
+    grants.store.set(key, {
+      ...current,
+      state: "failed",
+      update: scrubTerminalUpdate(current.update),
+      failure,
+      failedAt: grants.now(),
+    });
+    grants.store.delete(`update-ready:${key}`);
   }
   async processWork(id: string) {
     const grants = this.views.linking.grants;

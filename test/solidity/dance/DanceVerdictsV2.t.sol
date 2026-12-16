@@ -660,4 +660,67 @@ contract DanceVerdictsV2Test is DanceV2Fixture {
         vm.expectRevert(DanceCapturePolicyV2.InvalidWindow.selector);
         submit(tooEarly);
     }
+
+    function _assertWindowVerdict(bytes32 subId, uint64 expectedMs, bool expectedWithin) private view {
+        (,,,, uint64 at, uint8 category, bool inWindow) = dance.verdicts(subId);
+        require(at * 1000 == expectedMs && category == 1 && inWindow == expectedWithin);
+    }
+
+    function testOfferWindowExactSecondBoundaries() public {
+        // Pre-open commits do not revert in DanceVerdictsV2.sol:178-194; they commit
+        // as historical Pass (category == 1) with withinFrozenOfferWindow == false.
+        uint64 opens = nowMs() + 1000;
+        uint64 cutoff = opens + 10_000;
+
+        // 1. One second before open (nowMs == opens - 1000): ineligible.
+        {
+            Wire.RegisterSubmission memory preOpen =
+                registration(keccak256("v2-boundary-pre-open"), keccak256("v2-rec-pre-open"), opens, cutoff);
+            submit(preOpen);
+            review(decision(preOpen.submission.submissionId, 1));
+            _assertWindowVerdict(preOpen.submission.submissionId, opens - 1000, false);
+        }
+
+        // 2. Exact open second (nowMs == opens): eligible (inclusive lower bound).
+        vm.warp(opens / 1000);
+        {
+            Wire.RegisterSubmission memory atOpen =
+                registration(keccak256("v2-boundary-at-open"), keccak256("v2-rec-at-open"), opens, cutoff);
+            submit(atOpen);
+            review(decision(atOpen.submission.submissionId, 1));
+            _assertWindowVerdict(atOpen.submission.submissionId, opens, true);
+        }
+
+        // 3. One second before cutoff (nowMs == cutoff - 1000): eligible.
+        // Also register the at-cutoff and after-cutoff takes before cutoff with
+        // reviewer intent accepted prior to cutoff.
+        vm.warp((cutoff - 1000) / 1000);
+        {
+            Wire.RegisterSubmission memory beforeCutoff =
+                registration(keccak256("v2-boundary-before-cutoff"), keccak256("v2-rec-before-cutoff"), opens, cutoff);
+            submit(beforeCutoff);
+            review(decision(beforeCutoff.submission.submissionId, 1));
+            _assertWindowVerdict(beforeCutoff.submission.submissionId, cutoff - 1000, true);
+        }
+
+        Wire.RegisterSubmission memory atCutoff =
+            registration(keccak256("v2-boundary-at-cutoff"), keccak256("v2-rec-at-cutoff"), opens, cutoff);
+        submit(atCutoff);
+        Wire.CommitVerdict memory vAtCutoff = decision(atCutoff.submission.submissionId, 1);
+
+        Wire.RegisterSubmission memory afterCutoff =
+            registration(keccak256("v2-boundary-after-cutoff"), keccak256("v2-rec-after-cutoff"), opens, cutoff);
+        submit(afterCutoff);
+        Wire.CommitVerdict memory vAfterCutoff = decision(afterCutoff.submission.submissionId, 1);
+
+        // 4. Exact cutoff second (nowMs == cutoff): ineligible (exclusive upper bound).
+        vm.warp(cutoff / 1000);
+        review(vAtCutoff);
+        _assertWindowVerdict(atCutoff.submission.submissionId, cutoff, false);
+
+        // 5. One second after cutoff (nowMs == cutoff + 1000): ineligible.
+        vm.warp((cutoff + 1000) / 1000);
+        review(vAfterCutoff);
+        _assertWindowVerdict(afterCutoff.submission.submissionId, cutoff + 1000, false);
+    }
 }

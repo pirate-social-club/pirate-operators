@@ -276,11 +276,37 @@ async function performStep(
     return { kind: "confirmed", value: result.value };
   }
   if (operation.status === "planned") {
+    let prepared: PreparedOperation;
+    try {
+      prepared = await driver.prepare(operation, job);
+    } catch (error) {
+      if (
+        step === job.phase &&
+        error instanceof CommunityError &&
+        error.code === "publication_fee_exceeds_cap"
+      ) {
+        const now = clock.now();
+        await db
+          .prepare(
+            "UPDATE publication_jobs SET error_code=?,updated_at=? WHERE job_id=? AND phase=? AND lease_token IS NOT NULL AND lease_token IS ? AND lease_until>?",
+          )
+          .bind(
+            "publication_fee_exceeds_cap",
+            now,
+            job.job_id,
+            step,
+            job.lease_token,
+            now,
+          )
+          .run();
+      }
+      throw error;
+    }
     operation = await prepareOperation(
       db,
       job,
       operation,
-      await driver.prepare(operation, job),
+      prepared,
       clock.now(),
     );
     await hooks.boundary?.("prepared", operation);

@@ -96,15 +96,31 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
       window.opener.postMessage({...r,kind:"response",status:"connected",requestDigest:"0x"+"ab".repeat(32),address,network:"testnet"},target);},{target:f.origin,address:f.prepareInput.controller});
     await expect(notFinished).toBeVisible();await stillUnconnected();
     // Leave both the opener and the HTTPS signing page waiting past the
-    // former three-minute deadline. Returning tomorrow requires one click,
-    // without an automatic reconnect or a second preparation.
+    // former thirty-minute deadline and past twenty-four hours without cutting
+    // off the operator; explicit close ends the wait, and retrying requires
+    // one click without an automatic reconnect or a second preparation.
     popup=await open("Connect wallet");
     await expect.poll(()=>connectsByPage.get(popup)??0).toBe(1);
     const pendingCalls=connectCalls;
     await page.clock.fastForward(25*60_000);
     await expect(popup.getByRole("button",{name:"Cancel",exact:true})).toBeEnabled();
     await expect(notFinished).toHaveCount(0);
+    expect(popup.isClosed()).toBe(false);
     await page.clock.fastForward(6*60_000);
+    await expect(popup.getByRole("button",{name:"Cancel",exact:true})).toBeEnabled();
+    await expect(notFinished).toHaveCount(0);
+    expect(popup.isClosed()).toBe(false);
+    await stillUnconnected();
+    expect(connectCalls).toBe(pendingCalls);
+    expect(f.broadcasts()).toBe(0);
+    await page.clock.fastForward(24*60*60_000);
+    await expect(popup.getByRole("button",{name:"Cancel",exact:true})).toBeEnabled();
+    await expect(notFinished).toHaveCount(0);
+    expect(popup.isClosed()).toBe(false);
+    await stillUnconnected();
+    expect(connectCalls).toBe(pendingCalls);
+    expect(f.broadcasts()).toBe(0);
+    await popup.close();
     await expect(notFinished).toBeVisible();
     await expect.poll(()=>popup.isClosed()).toBe(true);
     await page.clock.fastForward(24*60*60_000);

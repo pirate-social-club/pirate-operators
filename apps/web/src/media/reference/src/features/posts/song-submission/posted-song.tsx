@@ -17,7 +17,7 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
-import { PendingSongs } from "./pending-songs.tsx";
+import { FEE_WAIT_PROCESSING_TEXT, PendingSongs } from "./pending-songs.tsx";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 /** The song a page's after-Post state names: who posted it, and which one. */
@@ -261,7 +261,10 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             <Spinner class="size-14 text-primary" decorative size="lg" />
             <div class="flex flex-col items-center gap-1">
               <Type as="h3" variant="h3">
-                Processing your song
+                {props.item.view.status === "processing" &&
+                props.item.view.reasonCode === "publication_fee_exceeds_cap"
+                  ? FEE_WAIT_PROCESSING_TEXT
+                  : "Processing your song"}
               </Type>
               <Type class="text-muted-foreground" variant="body">
                 You can leave this page.

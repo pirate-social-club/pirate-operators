@@ -14,9 +14,9 @@ try {
     const response:MossWindowResponse={protocol:MOSS_WINDOW_PROTOCOL,kind:"response",channel:request.channel,requestDigest:request.requestDigest,purpose:request.purpose,network:"testnet",...result};
     opener!.postMessage(response,openerOrigin);status.textContent="Result returned to the paired Wizard. You may close this window.";
   };
-  // Match the maximum wait in createWeb2MossWindow.
-  const MOSS_WINDOW_TIMEOUT_MS = 30 * 60_000;
-  const timer=setTimeout(()=>{if(request)reply({status:"error",code:"web2_wallet_window_timeout"});else unavailable();},MOSS_WINDOW_TIMEOUT_MS);
+  // Bound only the initial opener handshake; once the request arrives, wait for the operator decision or window close.
+  const SIGNING_REQUEST_TIMEOUT_MS = 10_000;
+  const requestTimer=setTimeout(()=>{if(!request)unavailable();},SIGNING_REQUEST_TIMEOUT_MS);
   // The initiating Wizard action already opened this owned HTTPS window.
   // Start the normal native MOSS flow once its exact bound request arrives;
   // no intermediate Pirate consent or synthetic user-activation step.
@@ -43,17 +43,18 @@ try {
         else reply(result);
       }
     } catch(error){reply({status:"error",code:error instanceof Error&&/^web2_wallet_[a-z_]{1,80}$/.test(error.message)?error.message:"web2_wallet_unavailable"});}
-    finally{clearTimeout(timer);}
+    finally{clearTimeout(requestTimer);}
   };
   window.addEventListener("message",event=>{
     if(finished||request||event.source!==opener||event.origin!==openerOrigin)return;
     try {
       request=checkedMossWindowRequest(event.data,openerOrigin,signingOrigin);
+      clearTimeout(requestTimer);
       status.textContent=request.purpose==="connect"?"Opening MOSS…":"Confirm in MOSS…";
       cancel.disabled=false;
       void run(structuredClone(request));
     } catch {unavailable();}
   });
-  cancel.onclick=()=>{clearTimeout(timer);reply({status:"cancelled"});};
+  cancel.onclick=()=>{clearTimeout(requestTimer);reply({status:"cancelled"});};
   opener.postMessage({protocol:MOSS_WINDOW_PROTOCOL,kind:"ready"},openerOrigin);
 } catch {unavailable();}

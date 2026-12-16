@@ -26,7 +26,7 @@ import {
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
-import { privateAccessLost } from "../client.ts";
+import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
 import { assertRequestedReview, originalHoldCopy } from "./command-ordering.ts";
 import {
   createDanceJourneyActor,
@@ -113,6 +113,9 @@ export function DanceReviewPage(props: {
   // arrived. Nothing else gives "Resume submission" anything to resume.
   const [resumable, setResumable] = createSignal(false);
   const [expired, setExpired] = createSignal(false);
+  const [privateTerminal, setPrivateTerminal] = createSignal(false);
+  const [closingPrivate, setClosingPrivate] = createSignal(false);
+  const [retainedConfirmed, setRetainedConfirmed] = createSignal(false);
   const [preview, setPreview] = createSignal<string>();
   const [failedLocalPreview, setFailedLocalPreview] = createSignal<string>();
   const [previewStatus, setPreviewStatus] = createSignal<
@@ -238,7 +241,8 @@ export function DanceReviewPage(props: {
   }
   async function load(recover = false) {
     // A write in flight applies its own result; a read must not replace it.
-    if (!active || phase() === "anonymous" || write) return;
+    if (!active || phase() === "anonymous" || write || (!recover && expired()))
+      return;
     stopObservation();
     request?.abort();
     const attempt = ++revision,
@@ -272,6 +276,28 @@ export function DanceReviewPage(props: {
       }
       // A failed read is only a failed read. It becomes "needs confirmation"
       // when a request really is waiting for its answer: another recording's
+      const existingSubmission =
+        Boolean(props.reviewId) ||
+        ready()?.result.kind === "review" ||
+        controller.hasExistingSubmission();
+      if (!existingSubmission && isDefiniteCaptureRefusal(error)) {
+        setExpired(true);
+        setResumable(false);
+        setRetainedConfirmed(error.keptPrivately === true);
+        setPrivateTerminal(controller.canFinishPrivate());
+        if (ready()) journey.send({ type: "REVIEW_ERROR", error });
+        else setPhase("error");
+        setNotice(
+          error.code === "dance_offer_closed"
+            ? error.keptPrivately === true
+              ? "Offer closed. Your dance was not submitted and stays private."
+              : "Offer closed. Not submitted."
+            : error.keptPrivately === true
+              ? "Session finished. Your dance was not submitted and stays private."
+              : "This recording session has finished.",
+        );
+        return;
+      }
       // original, or this one's submission.
       let otherOriginal = !!originalHoldCopy(error),
         held = otherOriginal;
@@ -314,7 +340,9 @@ export function DanceReviewPage(props: {
     }
   }
   async function finishPrivate() {
-    if(!privatePractice() || busy())return;
+    if ((!privatePractice() && !privateTerminal()) || busy() || closingPrivate())
+      return;
+    setClosingPrivate(true);
     stopObservation();stopPreview();journey.send({type:"REVIEW_WRITE"});
     request?.abort();const pending=new AbortController(),attempt=++revision;request=pending;write=pending;
     try {
@@ -324,9 +352,14 @@ export function DanceReviewPage(props: {
       if(!current(attempt,pending.signal))return;
       if(privateAccessLost(error)){failure(error);return;}
       journey.send({type:"REVIEW_ERROR",error});
-      setNotice("Your private recording is saved. It couldn’t be closed. Try Done again.");
+      setNotice(
+        !expired() || retainedConfirmed()
+          ? "Your private recording is saved. It couldn’t be closed. Try Keep private again."
+          : "Couldn’t close this recording. Try Keep private again.",
+      );
     } finally {
       if(write===pending)write=undefined;
+      setClosingPrivate(false);
     }
   }
   async function act(
@@ -370,12 +403,18 @@ export function DanceReviewPage(props: {
       if (privateAccessLost(error)) failure(error);
       else {
         journey.send({ type: "REVIEW_ERROR", error });
-        if (
-          error instanceof Error &&
-          error.message === "dance_capture_expired"
-        ) {
+        if (operation === "submit" && isDefiniteCaptureRefusal(error)) {
           setExpired(true);
-          setNotice("This recording session has finished.");
+          setRetainedConfirmed(error.keptPrivately === true);
+          setNotice(
+            error.code === "dance_offer_closed"
+              ? error.keptPrivately === true
+                ? "Offer closed. Your dance was not submitted and stays private."
+                : "Offer closed. Not submitted."
+              : error.keptPrivately === true
+                ? "Session finished. Your dance was not submitted and stays private."
+                : "This recording session has finished.",
+          );
         } else if (
           error instanceof Error &&
           error.message === "publication_choice_closed"
@@ -594,17 +633,41 @@ export function DanceReviewPage(props: {
           </Show>
           <Show when={phase() === "error"}>
             <div class="flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center">
-              <ErrorState
-                title="Couldn’t check your recording"
-                description={notice() || undefined}
-                tone="recoverable"
-                error
-              />
-              <div class="flex w-full max-w-xs flex-col gap-2">
-                <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
-                <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
-                <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
-              </div>
+              <Show
+                when={!expired()}
+                fallback={
+                  <>
+                    <p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p>
+                    <div class="flex w-full max-w-xs flex-col gap-2">
+                      <Button
+                        variant={privateTerminal() ? "secondary" : "default"}
+                        disabled={
+                          privateTerminal() && (busy() || closingPrivate())
+                        }
+                        onClick={() =>
+                          privateTerminal()
+                            ? void finishPrivate()
+                            : provided.onBack()
+                        }
+                      >
+                        {privateTerminal() ? "Keep private" : "Done"}
+                      </Button>
+                    </div>
+                  </>
+                }
+              >
+                <ErrorState
+                  title="Couldn’t check your recording"
+                  description={notice() || undefined}
+                  tone="recoverable"
+                  error
+                />
+                <div class="flex w-full max-w-xs flex-col gap-2">
+                  <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
+                  <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
+                  <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
+                </div>
+              </Show>
             </div>
           </Show>
           <Show when={ready()}>{(view) => <>
@@ -619,7 +682,15 @@ export function DanceReviewPage(props: {
                   );
                 })()}
                 <div class="flex flex-col items-center gap-1">
-                  <Type as="h2" variant="h3">{view().result.state === "awaiting_review" ? "Submitted" : danceResultPresentation(view().result).title}</Type>
+                  <Type as="h2" variant="h3">
+                    {view().result.state === "awaiting_review"
+                      ? "Submitted"
+                      : view().result.kind === "local_recording" &&
+                          expired() &&
+                          !retainedConfirmed()
+                        ? "Not submitted"
+                        : danceResultPresentation(view().result).title}
+                  </Type>
                   <Show
                     when={(() => {
                       const res = view().result;
@@ -663,7 +734,13 @@ export function DanceReviewPage(props: {
                       </p>
                     )}
                   </Show>
-                  <p class="max-w-md text-muted-foreground">{danceResultPresentation(view().result).detail}</p>
+                  <p class="max-w-md text-muted-foreground">
+                    {view().result.kind === "local_recording" &&
+                    expired() &&
+                    !retainedConfirmed()
+                      ? "This recording was not submitted for review."
+                      : danceResultPresentation(view().result).detail}
+                  </p>
                 </div>
               </section>
               <Show

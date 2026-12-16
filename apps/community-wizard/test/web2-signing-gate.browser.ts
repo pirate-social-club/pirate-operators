@@ -28,9 +28,11 @@ async function installSigningOrigin(
   f: Fixture,
   mode: () => "fail-503" | "ready",
   connectGate?: Promise<void>,
+  onConnectStart?: () => void,
 ) {
   const penpal = await readFile(new URL(import.meta.resolve("penpal")), "utf8");
   await context.exposeBinding("signingFixtureConnect", async () => {
+    onConnectStart?.();
     if (connectGate) await connectGate;
     return { status: "connected", network: "testnet", address: f.prepareInput.controller };
   });
@@ -381,6 +383,121 @@ test("supervised fresh re-entry on Connect your wallet ends blocked when checkSi
     expect(events.some((e) => e.event === "waiting")).toBe(false);
     expect(events.some((e) => e.event === "blocked" && e.reason === "setup_stopped")).toBe(true);
     expect(popups.length).toBe(0);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("built signing page waits past 30 minutes after request delivery and completes decision via real Penpal", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(60_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const signingOrigin = "https://signing.fixture.example";
+  const f = await hostedWizardFixture({
+    signingOrigin,
+    preVerifyDns: true,
+    preVerifySpeech: true,
+    checkSigningOrigin: async () => {},
+  });
+  try {
+    let releaseConnect!: () => void;
+    const connectGate = new Promise<void>((resolve) => {
+      releaseConnect = resolve;
+    });
+    let markConnectStarted!: () => void;
+    const connectStarted = new Promise<void>((resolve) => {
+      markConnectStarted = resolve;
+    });
+    await preparePreConnect(context, f);
+    await context.clock.install();
+    await installSigningOrigin(context, signingOrigin, f, () => "ready", connectGate, markConnectStarted);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(page.getByRole("button", { name: "Connect wallet", exact: true })).toBeEnabled();
+
+    const popupPromise = page.waitForEvent("popup");
+    await page.getByRole("button", { name: "Connect wallet", exact: true }).click();
+    const popup = await popupPromise;
+    await expect(popup.locator("#status")).toHaveText("Opening MOSS…");
+    await expect(popup.locator("#cancel")).toBeEnabled();
+    await connectStarted;
+
+    // Advance both opener and built signing popup clocks past 30 minutes: no cutoff fires.
+    await context.clock.fastForward(31 * 60_000);
+    expect(popup.isClosed()).toBe(false);
+    await expect(popup.locator("#status")).toHaveText("Opening MOSS…");
+    await expect(popup.locator("#cancel")).toBeEnabled();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+
+    // Complete operator decision via real Penpal path after the 31-minute wait.
+    releaseConnect();
+    await expect.poll(() => popup.isClosed()).toBe(true);
+    await expect(page.getByRole("heading", { level: 1, name: "Register your community" })).toBeVisible();
+    expect((await f.state()).selection?.controller.toLowerCase()).toBe(f.prepareInput.controller.toLowerCase());
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("separate built signing popup without request becomes unavailable at 10s", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(60_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const signingOrigin = "https://signing.fixture.example";
+  const f = await hostedWizardFixture({
+    signingOrigin,
+    preVerifyDns: true,
+    preVerifySpeech: true,
+    checkSigningOrigin: async () => {},
+  });
+  try {
+    await preparePreConnect(context, f);
+    await context.clock.install();
+    await installSigningOrigin(context, signingOrigin, f, () => "ready");
+    await page.goto(f.origin + "/?setup=linux-web2");
+
+    // Open built moss-signing.html directly and synchronize on its real ready postMessage
+    // without replying with any pirate.web2-moss-window/1 request.
+    const popupUrl = signingOrigin + "/operator-signing?openerOrigin=" + encodeURIComponent(f.origin);
+    const popupPromise = page.waitForEvent("popup");
+    const readyPromise = page.evaluate(
+      ({ url, origin }) =>
+        new Promise<void>((resolve) => {
+          const onMessage = (event: MessageEvent) => {
+            if (event.origin === origin && event.data?.protocol === "pirate.web2-moss-window/1" && event.data?.kind === "ready") {
+              window.removeEventListener("message", onMessage);
+              resolve();
+            }
+          };
+          window.addEventListener("message", onMessage);
+          window.open(url, "_blank", "popup,width=520,height=760");
+        }),
+      { url: popupUrl, origin: signingOrigin },
+    );
+    const popup = await popupPromise;
+    await readyPromise;
+    await expect(popup.locator("#status")).toHaveText("Opening MOSS…");
+    await expect(popup.locator("#cancel")).toBeDisabled();
+
+    // Still waiting just before the 10s handshake boundary.
+    await context.clock.fastForward(9_500);
+    await expect(popup.locator("#status")).toHaveText("Opening MOSS…");
+    await expect(popup.locator("#cancel")).toBeDisabled();
+
+    // Crossing 10s marks the unrequested popup unavailable.
+    await context.clock.fastForward(500);
+    await expect(popup.locator("#status")).toHaveText(
+      "This signing window is unavailable. Return to the original paired Wizard and retry.",
+    );
+    await expect(popup.locator("#cancel")).toBeDisabled();
+    await popup.close();
   } finally {
     await f.close();
     process.chdir(previous);

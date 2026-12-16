@@ -29,10 +29,17 @@ export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 export class CommunityError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(code: string, status = 400) {
+  /** Public JSON fields serialized alongside `error` on HTTP replies; never attach private or internal data. */
+  readonly details?: Readonly<Record<string, unknown>>;
+  constructor(
+    code: string,
+    status = 400,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(code);
     this.code = code;
     this.status = status;
+    if (details && Object.keys(details).length > 0) this.details = details;
   }
 }
 export function insist(
