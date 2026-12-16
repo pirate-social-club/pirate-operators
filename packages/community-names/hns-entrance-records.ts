@@ -667,9 +667,10 @@ function diffPreservedRrsets(
  * on a pre-existing signed zone, preserving SOA/NS/unrelated records and asserting unchanged DS pair
  * plus fresh post-reconcile readback verification. */
 export async function reconcileEntranceRecords(
-  pdns: PowerDnsClient,
+  sharedPdns: PowerDnsClient,
   input: EntranceReconcileInput,
 ): Promise<EntranceReconcileReceipt> {
+  const pdns = withCustodyPdnsDeadlines(sharedPdns);
   const parsed = parseEntranceHostname(input.hostname);
   const tlsaOwner = entranceTlsaOwner(parsed.hostname, input.port ?? 443);
   const ttl = input.ttl ?? 300;
@@ -1147,6 +1148,8 @@ function validateChallengeZoneSnapshot(
         : `post_challenge_dnssec_disabled: DNSSEC disabled on ${zone} after challenge publish`,
     );
   }
+  // Only the pre-write read gets this code, so it always means nothing was written.
+  if (phase === "pre" && data.serial === 0) throw new Error(HNS_CUSTODY_PDNS_ZONE_SERIAL_ZERO);
   if (typeof data.serial !== "number" || !Number.isSafeInteger(data.serial) || data.serial <= 0) {
     throw new Error(`${snapErr}: invalid zone serial for ${zone}`);
   }
@@ -1324,6 +1327,7 @@ function extractEligibleAlg13KskDsPairs(
 
 export const HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED = "hns_custody_pdns_direct_dnskey_required";
 export const HNS_CUSTODY_PDNS_TIMEOUT = "hns_custody_pdns_timeout";
+export const HNS_CUSTODY_PDNS_ZONE_SERIAL_ZERO = "hns_custody_pdns_zone_serial_zero";
 const CUSTODY_PDNS_REQUEST_TIMEOUT_MS = 5_000;
 
 /** Forward to `pdns` with a fresh deadline on each request, covering headers and

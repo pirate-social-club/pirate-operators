@@ -2253,6 +2253,71 @@ test("custody challenge deadlines leave the shared client unbounded and keep cal
   await Promise.all([sharedClientUnaffected(), overriddenMethod(true), overriddenMethod(false)]);
 });
 
+test("entrance reconcile bounds every PowerDNS call, sends nothing after expiry, and keeps caller cancellation", { timeout: 60_000 }, async () => {
+  const reconcileRoutes = CUSTODY_PUBLISH_ROUTES.slice(1);
+  const leaf = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+  const reconcile = (pdns: PowerDnsClient) =>
+    reconcileEntranceRecords(pdns, {
+      hostname: "portal.example",
+      ipv4Addresses: ["203.0.113.10"],
+      ipv6Addresses: [],
+      certs: [leaf.der],
+    });
+
+  const stallAt = async (callIndex: number): Promise<void> => {
+    const label = `${callIndex + 1}:${reconcileRoutes[callIndex]}`;
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    stub.zones.set("example.", seedSignedZone("example.").zone);
+    const routes: string[] = [];
+    let disconnected: Promise<void> | undefined;
+    stub.setRequestHook((route, res) => {
+      if (route === "PATCH applied") return false;
+      routes.push(route);
+      if (routes.length !== callIndex + 1) return false;
+      disconnected = new Promise((resolve) => res.once("close", () => resolve()));
+      stallResponse(res, "body");
+      return true;
+    });
+    try {
+      const startedAt = performance.now();
+      await assert.rejects(() => reconcile(makePdnsClient(stub.baseUrl, "stub-pdns-auth")), isCustodyPdnsTimeout, label);
+      const elapsedMs = performance.now() - startedAt;
+      assert.ok(elapsedMs >= 4_900 && elapsedMs < 8_000, `${label} took ${elapsedMs}ms`);
+      await disconnected;
+      await delay(250);
+      assert.deepEqual(routes, reconcileRoutes.slice(0, callIndex + 1), label);
+    } finally {
+      await stub.close();
+    }
+  };
+
+  const callerCancels = async (): Promise<void> => {
+    const stub = await startPowerDnsStub("stub-pdns-auth");
+    const caller = new AbortController();
+    const callerReason = new Error("caller_cancelled");
+    const routes: string[] = [];
+    stub.setRequestHook((route) => {
+      routes.push(route);
+      setTimeout(() => caller.abort(callerReason), 200);
+      return true;
+    });
+    const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+    pdns.getZone = function (this: PowerDnsClient, zoneName: string) {
+      return this.request(`/zones/${encodeURIComponent(zoneName)}`, { signal: caller.signal });
+    };
+    try {
+      const startedAt = performance.now();
+      await assert.rejects(() => reconcile(pdns), (err: unknown) => err === callerReason);
+      assert.ok(performance.now() - startedAt < 3_000);
+      assert.deepEqual(routes, ["GET zone"]);
+    } finally {
+      await stub.close();
+    }
+  };
+
+  await Promise.all([...reconcileRoutes.map((_route, index) => stallAt(index)), callerCancels()]);
+});
+
 test("custody challenge PATCH timeout keeps the write-ahead journal pending so a fresh publisher recovers whether or not the PATCH landed", { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "hns-custody-pdns-timeout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
