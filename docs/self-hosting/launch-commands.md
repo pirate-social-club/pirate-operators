@@ -1,0 +1,233 @@
+# Launch check commands
+
+Five operator commands for a managed Web2 launch on MegaETH testnet, chain 6343.
+
+| Command | Purpose |
+| --- | --- |
+| `harness/launch-safe-block.ts` | Check the safe-block age before an owner invitation |
+| `harness/launch-digest.ts` | Calculate canonical digests and `draftDigest` |
+| `harness/launch-terms.ts` | Compare the accepted launch terms with the files to be signed |
+| `harness/launch-registration-export.ts` | Export the original registration transaction |
+| `harness/launch-approval4.ts` | Compare the saved activation batch with the launch contracts |
+
+None of them signs, sends or takes a key. The age command and the export read the public chain. The export also reads the public configuration from the deployment's gateways, and it is the only command that writes a file.
+
+## Rules for every command
+
+Run from the root of a clean checkout of the reviewed commit, with Node 24 and its own dependency installs at the root and in `apps/community-wizard`. Do not copy these files into an installed release or into the checkout that builds the managed package.
+
+Give absolute paths without links. Every input must be a regular file with one link and mode 600, owned by the account that runs the command. Take its full SHA-256 from the review record. A value calculated from the same copy just before the run proves nothing about where the copy came from.
+
+Exit 0 is the only success. An error is one line, `{"error":"<code>"}`, on standard error. It never includes file content, a path or a provider's reply.
+
+## Safe-block age
+
+Check that the machine's clock is synchronized before the owner arrives. A slow clock makes a block look newer than it is. The command stops with `safe_clock_invalid` when the clock is behind the block, but it cannot detect a smaller error.
+
+```bash
+node harness/launch-safe-block.ts connect --rpc https://carrot.megaeth.com/rpc
+node harness/launch-safe-block.ts prompt --rpc https://carrot.megaeth.com/rpc
+```
+
+Use `connect` before Connect wallet, after every other check and once the owner is present. It notes the current safe block, waits for a higher one, then checks the chain and reads the block again. Use `prompt` immediately before each later approval and the sign-in.
+
+| Last line | Exit | Next |
+| --- | --- | --- |
+| `connect_allowed` | 0 | Invite Connect before the `invite_before` time |
+| `connect_held` | Still running | Invite nobody. It waits for another new block |
+| `prompt_allowed` | 0 | Invite before the `invite_before` time |
+| `prompt_held` | 2 | Invite nobody. Wait for a newer block and run it again |
+| `chain_mismatch` or `safe_clock_invalid` | 1 | Stop and ask the reviewer |
+| `safe_read_failed` | 1 | Invite nobody. Run it again |
+
+Connect needs an age below 150 seconds. Later prompts need 400 or less. The product's own 600-second policy is separate, and these commands neither read nor change it. They also do not check the enrollment time left.
+
+## Digests
+
+```bash
+node harness/launch-digest.ts record --file "$FILE" --sha256 "$FILE_SHA256"
+```
+
+`fileSha256` is the checksum of the bytes. `canonicalDigest` is the stock `hashJson` value, with `0x`. Use the second wherever a record asks for a canonical digest. The file must contain exactly the object to be digested. One tool differs: `--body-digest` of `harness/managed-recognition-signer-cli.ts` takes the same value without `0x`.
+
+After Approval 1, take `planId` and `planDigest` from `.installPlan` in the Wizard's `web2-wizard-original.json`. The plan itself is `web2-original.json` in the host's plan directory. It can contain the owner's enrollment signature, so move it only over the private route.
+
+```bash
+node harness/launch-digest.ts draft --file "$PLAN_COPY" --sha256 "$PLAN_SHA256" \
+  --plan-id "$PLAN_ID" --plan-digest "$PLAN_DIGEST"
+```
+
+The command refuses a plan that does not match both values. `planDigest` has no `0x`, and the printed `draftDigest` has it. A second person runs the same command on their own copy and compares the whole line. The command does not check the plan's signature.
+
+## Launch terms
+
+Write one private terms record when the owner and reviewer have accepted the values. It has exactly these fields. The numbers below are examples, not launch values.
+
+```json
+{
+  "schema": "pirate.managed-launch-terms/1",
+  "limits": {
+    "songs": 10,
+    "pinAdds": 100,
+    "pinBytes": "1073741824",
+    "recognitionRequests": 50,
+    "postFeeWei": "10000000000000000"
+  },
+  "validFrom": 1800000000,
+  "expiresAt": 2115360000,
+  "requestCap": 25,
+  "quotas": { "service": 1000, "community": 1000 }
+}
+```
+
+```bash
+node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
+```
+
+Read the printed terms back to the reviewer and record `termsDigest`. The command checks the form of the record. It does not apply the product's maximums, which the registration command enforces when it signs.
+
+The terms are signed in two files, so there are two comparisons. Run the first on the registration input, just before signing the registration.
+
+```bash
+node harness/launch-terms.ts registration --terms "$TERMS" --terms-sha256 "$TERMS_SHA256" \
+  --terms-digest "$TERMS_DIGEST" --registration "$REGISTRATION_JSON" --registration-sha256 "$REGISTRATION_SHA256"
+```
+
+It compares the five limits, both dates and `requestCap`. The input's `grant` must contain `limits`, `validFrom` and `expiresAt` and nothing else, so the registration command cannot choose a date itself. The quotas are not in this file.
+
+Run the second on the unsigned recognition configuration, just before signing it.
+
+```bash
+node harness/launch-terms.ts recognition --terms "$TERMS" --terms-sha256 "$TERMS_SHA256" \
+  --terms-digest "$TERMS_DIGEST" --configuration "$RECOGNITION_BODY" --configuration-sha256 "$RECOGNITION_SHA256"
+```
+
+It compares both quotas. It also compares the limits, dates and `requestCap` again, this time in the signed registration inside the configuration. It does not check that registration's signature. The recognition signer does.
+
+Any error is a stop before signing. Compare the limits and dates on the owner's page with the same record by hand.
+
+## Original registration
+
+Run this after enrollment is closed and `observe` has saved `registration.json`, and before the activation batch is approved. The stock check requires the community's first configuration to be current, so the export refuses afterwards.
+
+On the host, project the public parts of the Wizard's journal. Do not copy the whole journal, which contains signatures.
+
+```bash
+umask 077
+jq -e '{schema: "pirate.public-registration-input/1", plan, deployment, enrollment}' \
+  "$WIZARD_DIR/web2-wizard-original.json" > "$REGISTRATION_INPUT"
+sha256sum "$REGISTRATION_INPUT"
+```
+
+Move the projection over the private route, then run this on the operator side.
+
+```bash
+node harness/launch-registration-export.ts \
+  --input "$REGISTRATION_INPUT" --input-sha256 "$INPUT_SHA256" \
+  --policy "$ENROLLMENT_POLICY" --policy-sha256 "$POLICY_SHA256" \
+  --observation "$ORIGIN_JOURNAL/registration.json" --observation-sha256 "$OBSERVATION_SHA256" \
+  --output "$REGISTRATION_ORIGINAL"
+```
+
+The output folder must have mode 700, and the new file name must end in `.json`. An existing file is never replaced. The result is the `registrationOriginal` object that the registration command expects.
+
+Check that the printed `rpcOrigin` is the expected endpoint, because it comes from the deployment record. `registration_export_observation_changed` can mean that the journal does not show the registration as consumed yet. Let the page refresh, make a new projection and run it again. If it repeats, stop. If the command says `launch_output_unconfirmed`, keep the file and ask the reviewer.
+
+## Activation batch
+
+This is the owner's fourth approval. Once the page offers it, make a private copy on the host. This form refuses a file with no `transactionHash` field, instead of copying it as empty.
+
+```bash
+umask 077
+jq -e 'if has("transactionHash") then {schema, transactionHash, requestDigest, batch}
+  else error("transaction_hash_absent") end' "$WIZARD_DIR/web2-activation-sidecar.json" > "$BATCH_COPY"
+sha256sum "$BATCH_COPY"
+```
+
+```bash
+node harness/launch-approval4.ts before \
+  --result "$RESULT" --result-sha256 "$RESULT_SHA256" --result-format stock \
+  --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" \
+  --batch "$BATCH_COPY" --batch-sha256 "$BATCH_SHA256" --controller "$CONNECTED_ACCOUNT"
+```
+
+The plan is the dry run of `harness/megaeth/deploy-community-activation.ts`, made before either contract was sent. Look at the result file, then state its format.
+
+| Format | Contracts are at | Where no field may be missing or extra |
+| --- | --- | --- |
+| `stock` | `.learningRecords` and `.danceVerdicts` | Every field of the file, each contract entry and the Dance source |
+| `nested` | `.contracts.learningRecords` and `.contracts.danceVerdicts` | The seven top-level fields and the Dance source |
+
+A `stock` result can come from a deployment or from a dry run repeated after the contracts were sent. The command never tries the other format. The `nested` contract entries may hold extra fields, which are ignored.
+
+Record `requestDigest`. From then on, use `recheck` for every new copy, with the recorded value.
+
+```bash
+node harness/launch-approval4.ts recheck --request-digest "$REQUEST_DIGEST" \
+  --result "$RESULT" --result-sha256 "$RESULT_SHA256" --result-format stock \
+  --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" \
+  --batch "$NEW_COPY" --batch-sha256 "$NEW_SHA256" --controller "$CONNECTED_ACCOUNT"
+```
+
+A page reload always needs a new copy and a `recheck`. `digest_changed` is a stop, even if the new batch would pass `before`. The host saves the batch once, so a different one needs an explanation. Do not run `before` again to get past it.
+
+### Values the command does not verify
+
+`compareByHand` lists every value in the two calls that has no independent source here.
+
+| Field | What is checked | Compare with |
+| --- | --- | --- |
+| `publisher` | Not zero, and the same in both calls | The launch plan |
+| `operatorPayments` | Nothing | The launch plan |
+| `configurationUri` | Starts with `ipfs://` | The content at this address. Its SHA-256, with `0x` in front, must equal `configurationSha256`. No command here fetches it |
+| `configurationSha256` | Not zero | The canonical digest of the configuration below |
+| `originSha256` | Not zero | `printf %s "$ORIGIN" \| sha256sum`, with `0x` in front |
+| `commandId` | Not zero, and part of the rebuilt Dance call | Nothing that the owner or plan supplies. The host derives it from the other values. Record it |
+| `validFromSeconds` | Above zero | The safe-block time when the page prepared the batch |
+| `expiresAtSeconds` | After the start | Exactly 315360000 seconds after `validFromSeconds` |
+
+The activated configuration is the registered one with two changes. Build it from the same projection that the registration export accepted, then digest it with `launch-digest.ts record`.
+
+```bash
+jq -e --arg learning "$LEARNING_ADDRESS" \
+  '.plan.config | .configurationRevision = 2 | .learningRecords = $learning' \
+  "$REGISTRATION_INPUT" > "$ACTIVATED_CONFIGURATION"
+```
+
+Use the lowercase Learning address that the command printed. A matching `configurationSha256` also confirms the publisher, payment address and origin, because the configuration contains them.
+
+### After the approval
+
+Make another copy, then run this.
+
+```bash
+node harness/launch-approval4.ts after --batch "$SECOND_COPY" --batch-sha256 "$SECOND_SHA256" \
+  --request-digest "$REQUEST_DIGEST"
+```
+
+`result_unknown` does not mean that nothing was sent. For that code, `digest_changed` or any other error, do not invite the owner again. Ask the reviewer. A saved hash is not confirmation either. Confirm the transaction at a safe block, with directory revision 2 and both contracts admitted.
+
+## Failures these commands are built to catch
+
+| Area | Wrong result to prevent | Test |
+| --- | --- | --- |
+| All | An unreviewed, shared or linked input is used, or an error prints private text | `launch-digest.test.ts` |
+| Age | An old block counts as new, a limit is off by one, or the second read is ignored | `launch-safe-block.test.ts` |
+| Digests | A file checksum, another plan or a dropped image changes the digest unnoticed | `launch-digest.test.ts` |
+| Terms | A different limit, date, request cap or quota is signed, or a date is filled in by the signer | `launch-terms.test.ts` |
+| Export | The wrong transaction is exported, a file is written on refusal, or an original is replaced | `launch-registration-export.test.ts` |
+| Batch | An empty value is read from the wrong place, or a different contract, owner or community passes | `launch-approval4.test.ts` |
+| Batch | A second valid batch replaces the checked one | `launch-approval4.test.ts` |
+| Batch | An unknown result is read as "not sent" | `launch-approval4.test.ts` |
+
+## Tests
+
+```bash
+npm run typecheck
+node --test test/launch-safe-block.test.ts test/launch-digest.test.ts \
+  test/launch-terms.test.ts test/launch-approval4.test.ts
+forge build
+node --test test/launch-registration-export.test.ts
+```
+
+The safe-block test takes a real five-second wait. The export test starts its own local `anvil` and deploys the real contracts. All inputs are synthetic.
