@@ -679,7 +679,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
             log: badSmokeLog,
           }),
         }),
-      /ca_smoke_exit_1/,
+      { message: "web2_release_build_oci_smoke_start_failed" },
     );
     assert(
       badSmokeLog.some(
@@ -861,5 +861,319 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         }),
       /web2_release_build_oci_user_invalid/,
     );
+  });
+
+  it("classifies OCI build, inspect, and smoke failures into safe literal codes without leaking stderr, arguments, or paths, and retains timeout bounds", async (t) => {
+    const fakeImageId = "sha256:" + "ee".repeat(32);
+    const fakeContainerId = "ff".repeat(32);
+    const makeExecError = (
+      message: string,
+      props: Record<string, unknown>,
+    ): Error => Object.assign(new Error(message), props);
+
+    const cases: Array<{
+      label: string;
+      phase: "build" | "inspect" | "inspect_json" | "smoke_create" | "smoke_start";
+      error?: Error;
+      expectedCode: string;
+      expectContainerRm: boolean;
+    }> = [
+      {
+        label: "build timeout",
+        phase: "build",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker build --tag pirate-web2-candidate:test /secret/build/context",
+          {
+            code: null,
+            killed: true,
+            signal: "SIGTERM",
+            stderr: "secret-stderr-line /secret/build/context",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_build_timeout",
+        expectContainerRm: false,
+      },
+      {
+        label: "build non-zero exit",
+        phase: "build",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker build --tag pirate-web2-candidate:test /secret/build/context",
+          {
+            code: 1,
+            killed: false,
+            signal: null,
+            stderr: "secret-stderr-line /secret/build/context",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_build_exit_failed",
+        expectContainerRm: false,
+      },
+      {
+        label: "build external signal",
+        phase: "build",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker build --tag pirate-web2-candidate:test /secret/build/context",
+          {
+            code: null,
+            killed: false,
+            signal: "SIGKILL",
+            stderr: "secret-stderr-line /secret/build/context",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_build_signaled",
+        expectContainerRm: false,
+      },
+      {
+        label: "build output limit",
+        phase: "build",
+        error: makeExecError("stdout maxBuffer length exceeded", {
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          killed: true,
+          signal: "SIGTERM",
+          stderr: "secret-stderr-line /secret/build/context",
+        }),
+        expectedCode: "web2_release_build_oci_build_output_limit",
+        expectContainerRm: false,
+      },
+      {
+        label: "build spawn failure",
+        phase: "build",
+        error: makeExecError("spawn /usr/bin/docker ENOENT", {
+          code: "ENOENT",
+          syscall: "spawn /usr/bin/docker",
+        }),
+        expectedCode: "web2_release_build_oci_build_spawn_failed",
+        expectContainerRm: false,
+      },
+      {
+        label: "inspect timeout",
+        phase: "inspect",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker image inspect --format {{json .}} sha256:ee",
+          {
+            code: null,
+            killed: true,
+            signal: "SIGTERM",
+            stderr: "secret-stderr-line /secret/inspect",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_inspect_timeout",
+        expectContainerRm: false,
+      },
+      {
+        label: "inspect non-zero exit",
+        phase: "inspect",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker image inspect --format {{json .}} sha256:ee",
+          {
+            code: 1,
+            killed: false,
+            signal: null,
+            stderr: "secret-stderr-line /secret/inspect",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_inspect_exit_failed",
+        expectContainerRm: false,
+      },
+      {
+        label: "inspect invalid json",
+        phase: "inspect_json",
+        expectedCode: "web2_release_build_oci_inspect_invalid_json",
+        expectContainerRm: false,
+      },
+      {
+        label: "smoke create timeout",
+        phase: "smoke_create",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker container create --pull=never /secret/smoke",
+          {
+            code: null,
+            killed: true,
+            signal: "SIGTERM",
+            stderr: "secret-stderr-line /secret/smoke",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_smoke_create_timeout",
+        expectContainerRm: false,
+      },
+      {
+        label: "smoke create non-zero exit",
+        phase: "smoke_create",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker container create --pull=never /secret/smoke",
+          {
+            code: 125,
+            killed: false,
+            signal: null,
+            stderr: "secret-stderr-line /secret/smoke",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_smoke_create_exit_failed",
+        expectContainerRm: false,
+      },
+      {
+        label: "smoke start timeout",
+        phase: "smoke_start",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker container start --attach /secret/smoke",
+          {
+            code: null,
+            killed: true,
+            signal: "SIGTERM",
+            stderr: "secret-stderr-line /secret/smoke",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_smoke_start_timeout",
+        expectContainerRm: true,
+      },
+      {
+        label: "smoke start non-zero exit",
+        phase: "smoke_start",
+        error: makeExecError(
+          "Command failed: /usr/bin/docker container start --attach /secret/smoke",
+          {
+            code: 1,
+            killed: false,
+            signal: null,
+            stderr: "secret-stderr-line /secret/smoke",
+          },
+        ),
+        expectedCode: "web2_release_build_oci_smoke_start_exit_failed",
+        expectContainerRm: true,
+      },
+    ];
+
+    for (const entry of cases) {
+      const fx = await createSyntheticReleaseBuildFixture();
+      t.after(() => fx.cleanup());
+      const cfgFile = join(fx.root, "oci-fail-config.json");
+      await writePrivate(
+        cfgFile,
+        JSON.stringify({
+          ...fx.config,
+          oci: {
+            ...fx.config.oci,
+            mode: "build-and-smoke",
+            imageTag: "pirate-web2-candidate:test",
+          },
+        }) + "\n",
+      );
+
+      const seen: Array<{ argv: string[]; timeout: number }> = [];
+      const commandRunner: Web2CommandRunner = async (
+        executable,
+        argv,
+        options,
+      ) => {
+        assert.equal(executable, "/usr/bin/docker");
+        seen.push({ argv: [...argv], timeout: options.timeout });
+        if (argv[0] === "build") {
+          assert.equal(options.timeout, 600_000);
+          if (entry.phase === "build") throw entry.error!;
+          const iidIdx = argv.indexOf("--iidfile");
+          assert(iidIdx >= 0 && argv[iidIdx + 1]);
+          await writeFile(argv[iidIdx + 1]!, fakeImageId + "\n");
+          return { stdout: "", stderr: "" };
+        }
+        if (argv[0] === "image" && argv[1] === "inspect") {
+          assert.equal(options.timeout, 30_000);
+          if (entry.phase === "inspect") throw entry.error!;
+          if (entry.phase === "inspect_json") {
+            return { stdout: "not-json /secret/inspect", stderr: "" };
+          }
+          return {
+            stdout: JSON.stringify({
+              Id: fakeImageId,
+              Config: {
+                User: "1000:1000",
+                Entrypoint: ["/opt/pirate/releases/gen2/toolchain/node"],
+                Cmd: [
+                  "/opt/pirate/releases/gen2/full-launch.mjs",
+                  "/var/lib/pirate/state/configuration/web2-launch.json",
+                ],
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (argv[0] === "container" && argv[1] === "create") {
+          assert.equal(options.timeout, 30_000);
+          if (entry.phase === "smoke_create") throw entry.error!;
+          return { stdout: fakeContainerId + "\n", stderr: "" };
+        }
+        if (argv[0] === "container" && argv[1] === "start") {
+          assert.equal(options.timeout, 30_000);
+          if (entry.phase === "smoke_start") throw entry.error!;
+          return { stdout: "", stderr: "" };
+        }
+        if (argv[0] === "container" && argv[1] === "rm") {
+          assert.equal(options.timeout, 30_000);
+          return { stdout: "", stderr: "" };
+        }
+        throw new Error("unexpected_docker_command");
+      };
+
+      let caught: unknown;
+      try {
+        await buildAndVerifyWeb2Release(cfgFile, {
+          builder: fx.makeSyntheticBuilder().builder,
+          commandRunner,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      assert(caught instanceof Error, `expected Error for ${entry.label}`);
+      assert.equal(caught.message, entry.expectedCode);
+      assert(!caught.message.includes("Command"));
+      assert(!caught.message.includes("/usr/bin/docker"));
+      assert(!caught.message.includes("--tag"));
+      assert(!caught.message.includes("/secret/"));
+      assert(!caught.message.includes("secret-stderr-line"));
+      const rmCalled = seen.some(
+        (c) =>
+          c.argv[0] === "container" &&
+          c.argv[1] === "rm" &&
+          c.argv[2] === "--force" &&
+          c.argv[3] === fakeContainerId,
+      );
+      assert.equal(rmCalled, entry.expectContainerRm, entry.label);
+    }
+
+    // CLI never leaks first-word prose tokens ("Expected", "ENOENT", "Command") or paths on raw runtime errors.
+    const fxCli = await createSyntheticReleaseBuildFixture();
+    t.after(() => fxCli.cleanup());
+
+    const invalidJsonCfg = join(fxCli.root, "invalid-json-config.json");
+    await writePrivate(invalidJsonCfg, "{not-valid-json\n");
+    const jsonCliErr = await execFileAsync(process.execPath, [
+      CLI_SCRIPT,
+      "--config",
+      invalidJsonCfg,
+    ]).then(
+      () => null,
+      (error) => error as { code?: number; stderr?: string; stdout?: string },
+    );
+    assert(jsonCliErr !== null && jsonCliErr.code === 1);
+    assert.equal(jsonCliErr.stdout, "");
+    assert.deepEqual(JSON.parse(jsonCliErr.stderr ?? ""), {
+      error: "web2_release_build_failed",
+    });
+    assert(!(jsonCliErr.stderr ?? "").includes(fxCli.root));
+
+    const missingCfg = join(fxCli.root, "missing-dir", "secret-config.json");
+    const missingCliErr = await execFileAsync(process.execPath, [
+      CLI_SCRIPT,
+      "--config",
+      missingCfg,
+    ]).then(
+      () => null,
+      (error) => error as { code?: number; stderr?: string; stdout?: string },
+    );
+    assert(missingCliErr !== null && missingCliErr.code === 1);
+    assert.equal(missingCliErr.stdout, "");
+    assert.deepEqual(JSON.parse(missingCliErr.stderr ?? ""), {
+      error: "web2_release_build_failed",
+    });
+    assert(!(missingCliErr.stderr ?? "").includes(fxCli.root));
   });
 });

@@ -18,6 +18,9 @@ async function fixture(
   let verified = false,
     paid = false,
     accepted = false,
+    expired = false,
+    openingIntent = false,
+    openingPoll = false,
     intents = 0,
     polls = 0,
     claims = 0,
@@ -58,7 +61,7 @@ async function fixture(
     paid_atomic: paid ? "180000" : "0",
     payment_id: null,
     claim: {
-      status: accepted ? "accepted" : "unclaimed",
+      status: expired ? "expired" : accepted ? "accepted" : "unclaimed",
       payout_status: paid ? "confirmed" : "awaiting_payment",
     },
   });
@@ -179,6 +182,7 @@ async function fixture(
     }
     if (path === "/api/rewards/credits/credit_0001/claim") {
       claims++;
+      if (expired) return json({ error: "reward_credit_expired" }, 410);
       if (verified) accepted = true;
       return json({
         outcome: verified ? "accepted" : "verification_missing",
@@ -187,6 +191,15 @@ async function fixture(
     }
     if (path === "/api/rewards/claim-verification-intents") {
       intents++;
+      if (expired) return json({ error: "reward_credit_expired" }, 410);
+      if (openingIntent) {
+        return json({
+          intent_id: "intent_0001",
+          state: "opening",
+          expires_at: Date.now() + 300000,
+          launch_url: null,
+        });
+      }
       return json({
         intent_id: "intent_0001",
         state: "pending",
@@ -196,6 +209,15 @@ async function fixture(
     }
     if (path === "/api/rewards/verification-intents/intent_0001/complete") {
       polls++;
+      if (expired) return json({ error: "reward_credit_expired" }, 410);
+      if (openingPoll) {
+        return json({
+          intent_id: "intent_0001",
+          state: "opening",
+          expires_at: Date.now() + 300000,
+          launch_url: null,
+        });
+      }
       return json({
         intent_id: "intent_0001",
         state: verified ? "verified" : "pending",
@@ -292,6 +314,15 @@ async function fixture(
   return {
     verify: () => {
       verified = true;
+    },
+    expire: () => {
+      expired = true;
+    },
+    setOpeningIntent: (value = true) => {
+      openingIntent = value;
+    },
+    setOpeningPoll: (value = true) => {
+      openingPoll = value;
     },
     delayFirstVerifiedCredits: (ms: number) => {
       delayNextVerifiedCreditsMs = ms;
@@ -706,5 +737,71 @@ test("delayed post-verify credits read aborted by claim refresh keeps /wallet cl
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
+  expect(pageErrors).toEqual([]);
+});
+
+test("410 reward_credit_expired during verification stops polling, drops expired credit, and restores /wallet with zero page errors", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const f = await fixture(page);
+  await page.goto(origin + "/wallet");
+  await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await expect(
+    page.getByAltText("Scan with Very to verify this claim"),
+  ).toBeVisible();
+  expect(f.polls()).toBe(1);
+
+  f.expire();
+  await expect(
+    page.getByText("This reward is no longer available to claim.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  await expect(page.getByText("0.18 test USDm", { exact: true })).toHaveCount(0);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
+    "/wallet",
+  );
+  const pollsAtExpiry = f.polls();
+  await page.waitForTimeout(4200);
+  expect(f.polls()).toBe(pollsAtExpiry);
+  expect(pageErrors).toEqual([]);
+});
+
+test("opening intent with null launch_url stops polling, clears modal, and restores /wallet with honest notice and zero page errors", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  const f = await fixture(page);
+  f.setOpeningIntent(true);
+  await page.goto(origin + "/wallet");
+  await expect(page.getByText("0.18 test USDm", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  await page.getByRole("button", { name: "Scan palm", exact: true }).click();
+  await expect(
+    page.getByText(
+      "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
+    "/wallet",
+  );
+  expect(f.intents()).toBe(1);
+  expect(f.polls()).toBe(0);
+
+  await page.waitForTimeout(4200);
+  expect(f.intents()).toBe(1);
+  expect(f.polls()).toBe(0);
   expect(pageErrors).toEqual([]);
 });

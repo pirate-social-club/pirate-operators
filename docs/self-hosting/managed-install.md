@@ -72,4 +72,12 @@ node "$CLI" --action health --config "$CONFIG" --commitment "$COMMITMENT"
 
 Require success before Approval 4. Recheck after practice activation with current receipts. Scoped health verifies the community, grant, profile, selection, admission and community pin custody. Recognition enrollment and playback still need a real song.
 
-On abrupt termination retain both `install-lock.json` and `deploy-intent.lock` if present. Establish process identity and termination, exclusive custody and no outstanding provider dispatch before archiving only proven stale locks under operator supervision. Preserve all journal and encrypted state files. Resume the same action or recover an uncertain deployment. Never treat lock age as proof of exit.
+## Interruption and resumption
+
+Use one current reviewed checkout and one intact private journal per installation. Retire all older tools before use. They cannot participate in the directory lock. Keep the Wizard driver and standalone Web2 diagnostics in separate directories. Never use file-based `recover-readback` or standalone provisioning or health to complete an installation.
+
+The writer requires Linux and `/usr/bin/flock` on a filesystem supporting exclusive directory locks. It holds the lock through readback and journal writes. A launcher timeout means the outcome is unknown. A surviving install child retains exclusion until it closes the directory or exits. If the journal is busy, stop the competing attempt. Neither a timeout nor release of the lock proves an external request settled.
+
+Preserve the package, encrypted state, journal and original commitment. Use a fresh authorized operator session for the same target and action. After any possible deployment dispatch, use `recover` for live readback only. A matching saved receipt keeps its original bytes and digest. An absent intent after uncertain dispatch, incomplete readback, conflicting records or either legacy lock path (`install-lock.json` or `deploy-intent.lock`) requires separate reconciliation. Leave every entry intact. Never infer ownership from a PID or elapsed time.
+
+Repeat `init` only against the original database pair and initialization evidence. Repeat `seal` with the approved signer path. An existing valid packet is reused. Delivery remains local to the stopped host under the same handback and exact-file checks above. Reconcile uncertain attachment in the Wizard. Renewal of operator access grants no new approval.

@@ -477,3 +477,116 @@ test("the live result reader collapses repeats per wallet and resolves accounts 
     await f.dispose();
   }
 });
+
+test("52 accepted unpaid credits for one account prepare and reconcile cleanly across two sequential batches of 50 and 2", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const [a] = f.principals;
+    for (let i = 1; i <= 52; i++) {
+      f.setPrize(String(20000 + i * 200));
+      await f.settle(
+        `offer_batch_${String(i).padStart(3, "0")}`,
+        String(100 + i),
+      );
+    }
+    const intent = await f.claims.intent(a);
+    f.subjects.set("provider_1", "5201");
+    assert.equal(
+      (await f.claims.readIntent(a, intent.intent_id)).state,
+      "verified",
+    );
+
+    const credits = await f.store.credits(a.accountId);
+    assert.equal(credits.length, 52);
+    for (const c of credits) {
+      assert.equal((await f.claims.claim(a, c.credit_id)).outcome, "accepted");
+    }
+
+    const firstExpectedIds = credits.slice(0, 50).map((c) => c.credit_id);
+    const secondExpectedIds = credits.slice(50).map((c) => c.credit_id);
+    const firstTotal = credits
+      .slice(0, 50)
+      .reduce((sum, c) => sum + BigInt(c.amount_atomic), 0n);
+    const secondTotal = credits
+      .slice(50)
+      .reduce((sum, c) => sum + BigInt(c.amount_atomic), 0n);
+    const grandTotal = firstTotal + secondTotal;
+
+    const fundingHash = rewardHash(400);
+    f.transfers.set(fundingHash, {
+      ...f.receipt(fundingHash, rewardTestProfile.payoutWallet, "2000000"),
+      blockNumber: "90",
+      sender: `0x${"77".repeat(20)}`,
+    });
+    await f.payments.fund("funding_batch_01", fundingHash, 2, {
+      kind: "prefunding",
+      sourceUsdcAtomic: "0",
+      sourceTransactionHash: null,
+      feeUsdcAtomic: "0",
+    });
+
+    const batch1 = await f.payments.prepare("payment_batch_01", a.accountId);
+    assert.equal(batch1.creditIds.length, 50);
+    assert.deepEqual(batch1.creditIds, firstExpectedIds);
+    assert.equal(batch1.amountAtomic, firstTotal.toString());
+    await f.payments.dispatch(batch1.paymentId, "pay", "attempt_batch_01");
+    const hash1 = rewardHash(401);
+    f.guard(batch1, hash1, [f.receipt(hash1, a.wallet, batch1.amountAtomic)]);
+    await f.payments.attach(batch1.paymentId, hash1, "attempt_batch_01");
+    assert.equal(
+      (await f.payments.reconcile(batch1.paymentId)).state,
+      "confirmed",
+    );
+
+    const batch2 = await f.payments.prepare("payment_batch_02", a.accountId);
+    assert.equal(batch2.creditIds.length, 2);
+    assert.deepEqual(batch2.creditIds, secondExpectedIds);
+    assert.equal(batch2.amountAtomic, secondTotal.toString());
+    assert.notEqual(batch2.guardNonce, batch1.guardNonce);
+    const batch1Set = new Set(batch1.creditIds);
+    assert.ok(batch2.creditIds.every((id) => !batch1Set.has(id)));
+    await f.payments.dispatch(batch2.paymentId, "pay", "attempt_batch_02");
+    const hash2 = rewardHash(402);
+    f.guard(batch2, hash2, [f.receipt(hash2, a.wallet, batch2.amountAtomic)]);
+    await f.payments.attach(batch2.paymentId, hash2, "attempt_batch_02");
+    assert.equal(
+      (await f.payments.reconcile(batch2.paymentId)).state,
+      "confirmed",
+    );
+
+    await assert.rejects(
+      f.payments.prepare("payment_batch_03", a.accountId),
+      /reward_payment_credit_limit/,
+    );
+
+    const paidCredits = await f.store.credits(a.accountId);
+    assert.equal(paidCredits.length, 52);
+    assert.ok(paidCredits.every((c) => c.paid_atomic === c.amount_atomic));
+    assert.equal(
+      paidCredits.reduce((sum, c) => sum + BigInt(c.paid_atomic), 0n),
+      grandTotal,
+    );
+
+    const items = await f.store
+      .statement(
+        "SELECT COUNT(*) AS total, COUNT(DISTINCT credit_id) AS distinct_credits FROM reward_payment_items WHERE payment_id IN (?,?)",
+        batch1.paymentId,
+        batch2.paymentId,
+      )
+      .first<{ total: number; distinct_credits: number }>();
+    assert.deepEqual(items, { total: 52, distinct_credits: 52 });
+
+    const inventory = await f.store
+      .statement(
+        "SELECT reserved_atomic, paid_atomic FROM reward_inventory WHERE program_id=?",
+        f.store.program,
+      )
+      .first<{ reserved_atomic: string; paid_atomic: string }>();
+    assert.deepEqual(inventory, {
+      reserved_atomic: "0",
+      paid_atomic: grandTotal.toString(),
+    });
+  } finally {
+    await f.dispose();
+  }
+});

@@ -1,4 +1,6 @@
-import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Hex } from "viem";
 import {
@@ -9,6 +11,7 @@ import {
   object,
 } from "../packages/community/common.ts";
 import {
+  managedDigest,
   managedPublishingConfiguration,
   type ManagedPublishingConfiguration,
 } from "../packages/release/managed-publishing-admission.ts";
@@ -16,13 +19,14 @@ import {
   trustedRecognitionConfiguration,
   type SharedRecognitionConfiguration,
 } from "../services/shared-recognition-configuration.ts";
-import type { SignedRecord, TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { privateDirectory } from "../deploy/linux/backend-state.ts";
+import { readPrivateJSON, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { managedFreshStackIdentity } from "./managed-package.ts";
 import {
-  provisionManagedWeb2Journals,
+  provisionManagedWeb2Journals as provision,
   sanitizeErrorCode,
   verifyManagedWeb2ProvisionedReadiness,
-  verifyManagedWeb2PublishingReady,
+  verifyManagedWeb2PublishingReady as health,
   writePrivateJsonAtomic,
   type ManagedHttpTransport,
   type ProvisionedReadinessResult,
@@ -31,10 +35,8 @@ import {
 } from "./managed-web2-health.ts";
 
 export {
-  provisionManagedWeb2Journals,
   sanitizeErrorCode,
   verifyManagedWeb2ProvisionedReadiness,
-  verifyManagedWeb2PublishingReady,
   type ManagedHttpTransport,
   type ProvisionedReadinessResult,
   type PublishingReadyReceipt,
@@ -171,32 +173,53 @@ async function readRegularFileBounded(path: string, maxBytes: number): Promise<s
   return readFile(path, "utf8");
 }
 
-async function readOptionalJson<T>(path: string): Promise<T | null> {
-  try {
-    return JSON.parse(await readRegularFileBounded(path, MAX_JSON_BYTES)) as T;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+async function present(path: string) {
+  try { await lstat(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
 }
 
-async function withStateLock<T>(stateDir: string, work: () => Promise<T>): Promise<T> {
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const lockPath = join(stateDir, "deploy-intent.lock");
-  let fh: Awaited<ReturnType<typeof open>>;
+// The CLI child doing the work owns the open file description. Neither its
+// launcher's exit nor a lost reply can release the child's lock.
+async function withStateLock<T>(stateDir: string, work: () => Promise<T>) {
+  await privateDirectory(stateDir);
+  const handle = await open(stateDir, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
+  const locked = "managed_deploy_locked";
   try {
-    fh = await open(lockPath, "wx", 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") insist(false, "managed_deploy_locked", 409);
-    throw error;
-  }
-  try {
-    await fh.writeFile(`${process.pid}\n`, "utf8");
+    try {
+      execFileSync("/usr/bin/flock", ["--nonblock", "3"], {
+        env: {}, stdio: ["ignore", "ignore", "ignore", handle.fd],
+      });
+    } catch { insist(false, locked, 409); }
+    const opened = await handle.stat(), current = await lstat(stateDir);
+    insist(current.dev === opened.dev && current.ino === opened.ino &&
+      opened.uid === process.getuid!() && !(opened.mode & 0o077), locked, 409);
+    for (const name of ["install-lock.json", "deploy-intent.lock"])
+      insist(!await present(join(stateDir, name)), locked, 409);
     return await work();
-  } finally {
-    await fh.close().catch(() => undefined);
-    await unlink(lockPath).catch(() => undefined);
-  }
+  } finally { await handle.close(); }
+}
+
+// Standalone diagnostics may accept a readback file. They must never
+// complete a managed installation or publish receipts into its journal.
+async function standalone<T>(stateDir: string, work: () => Promise<T>) {
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  return withStateLock(stateDir, async () => {
+    insist(!await present(join(stateDir, "installation.json")), "managed_installation_state", 409);
+    return work();
+  });
+}
+
+export function provisionManagedWeb2Journals(input: Parameters<typeof provision>[0]) {
+  const { stateDir } = input;
+  return standalone(stateDir, () => provision({ ...input, stateDir }));
+}
+
+export function verifyManagedWeb2PublishingReady(input: Parameters<typeof health>[0]) {
+  const { stateDir } = input;
+  return stateDir === undefined ? health(input) : standalone(stateDir, () => health({ ...input, stateDir }));
 }
 
 export async function loadManagedWeb2Package(
@@ -321,122 +344,148 @@ export function verifyManagedWeb2DeploymentReadback(
   }
 }
 
-export async function executeManagedWeb2Deploy(input: {
+interface Recovery {
   readonly packageDir: string;
   readonly expectedProfileHash: Hex;
-  readonly plan: ManagedWeb2PlanSummary;
   readonly stateDir: string;
-  readonly dispatchDeploy: () => Promise<unknown>;
   readonly readbackDeployment: () => Promise<ManagedWeb2DeploymentReadback>;
   readonly nowMs?: () => number;
-}): Promise<ManagedWeb2DeployOutcome> {
-  const now = input.nowMs ?? (() => Date.now());
-  const loaded = await loadManagedWeb2Package(input.packageDir, input.expectedProfileHash);
-  const validatedPlan = validateManagedWeb2Plan(loaded, input.plan);
-  return withStateLock(input.stateDir, async () => {
-    const intentPath = join(input.stateDir, "deploy-intent.json");
-    const receiptPath = join(input.stateDir, "deployment-verified.json");
-    const existing = await readOptionalJson<ManagedWeb2DeployIntent>(intentPath);
-    if (existing && (existing.phase === "dispatching" || existing.phase === "dispatched")) {
-      insist(false, "managed_deploy_recovery_required", 409);
-    }
-    if (existing && existing.phase === "verified") {
-      insist(existing.profileHash === loaded.profileHash && existing.planDigest === validatedPlan.planDigest, "managed_deploy_already_verified_other_plan", 409);
-      const savedReceipt = await readOptionalJson<DeploymentVerifiedReceipt>(receiptPath);
-      insist(savedReceipt !== null, "managed_deploy_receipt_missing", 409);
-      return { ok: true, liveDeployExecuted: false, recoveryRequired: false, phase: "verified", receipt: savedReceipt };
-    }
-    const startedAt = now();
-    let intent: ManagedWeb2DeployIntent = {
-      schema: "pirate.managed-web2-deploy-intent/1",
-      profileHash: loaded.profileHash,
-      planDigest: validatedPlan.planDigest,
-      phase: "dispatching",
-      liveDeployExecuted: true,
-      startedAt,
-      updatedAt: startedAt,
-    };
-    await writePrivateJsonAtomic(intentPath, intent);
-    try {
-      await input.dispatchDeploy();
-      intent = { ...intent, phase: "dispatched", liveDeployExecuted: true, updatedAt: now() };
-      await writePrivateJsonAtomic(intentPath, intent);
-    } catch (error) {
-      const errorCode = sanitizeErrorCode(error);
-      await writePrivateJsonAtomic(intentPath, { ...intent, phase: "dispatching", updatedAt: now(), lastErrorCode: errorCode });
-      return { ok: false, liveDeployExecuted: true, recoveryRequired: true, phase: "dispatching", errorCode };
-    }
-    try {
-      const readback = await input.readbackDeployment();
-      verifyManagedWeb2DeploymentReadback(loaded, readback);
-      const verifiedAt = now();
-      const receipt: DeploymentVerifiedReceipt = {
-        schema: "pirate.managed-web2-deployment-verified/1",
-        profileHash: loaded.profileHash,
-        planDigest: validatedPlan.planDigest,
-        publishingWorker: readback.publishingWorker,
-        recognitionWorker: readback.recognitionWorker,
-        publishingDatabase: readback.publishingDatabase,
-        recognitionDatabase: readback.recognitionDatabase,
-        mediaBucket: { name: readback.mediaBucket.name, publicAccess: false },
-        recoveredFromInterruptedDeploy: false,
-        verifiedAt,
-      };
-      await writePrivateJsonAtomic(receiptPath, receipt);
-      await writePrivateJsonAtomic(intentPath, { ...intent, phase: "verified", updatedAt: verifiedAt });
-      return { ok: true, liveDeployExecuted: true, recoveryRequired: false, phase: "verified", receipt };
-    } catch (error) {
-      const errorCode = sanitizeErrorCode(error);
-      await writePrivateJsonAtomic(intentPath, { ...intent, phase: "dispatched", updatedAt: now(), lastErrorCode: errorCode });
-      return { ok: false, liveDeployExecuted: true, recoveryRequired: true, phase: "dispatched", errorCode };
-    }
-  });
 }
 
-export async function recoverManagedWeb2Deployment(input: {
-  readonly packageDir: string;
-  readonly expectedProfileHash: Hex;
-  readonly stateDir: string;
-  readonly readbackDeployment: () => Promise<ManagedWeb2DeploymentReadback>;
-  readonly nowMs?: () => number;
-}): Promise<DeploymentVerifiedReceipt> {
-  const now = input.nowMs ?? (() => Date.now());
+interface Deployment extends Recovery {
+  readonly plan: ManagedWeb2PlanSummary;
+  readonly dispatchDeploy: () => Promise<unknown>;
+}
+
+async function deploymentState(stateDir: string, loaded: LoadedManagedWeb2Package, planDigest?: Hex) {
+  const intentPath = join(stateDir, "deploy-intent.json"), receiptPath = join(stateDir, "deployment-verified.json");
+  const intent = await present(intentPath) ? await readPrivateJSON<ManagedWeb2DeployIntent>(intentPath) : undefined;
+  const receipt = await present(receiptPath) ? await readPrivateJSON<DeploymentVerifiedReceipt>(receiptPath) : undefined;
+  const invalid = "managed_deploy_intent_missing_or_mismatched";
+  if (intent !== undefined) {
+    insist(intent?.schema === "pirate.managed-web2-deploy-intent/1" &&
+      intent.profileHash === loaded.profileHash && intent.liveDeployExecuted === true &&
+      ["dispatching", "dispatched", "verified"].includes(intent.phase) &&
+      Number.isSafeInteger(intent.startedAt) && Number.isSafeInteger(intent.updatedAt) &&
+      (planDigest === undefined || intent.planDigest === planDigest), invalid, 409);
+    managedDigest(intent.planDigest);
+    if (intent.phase === "verified") insist(receipt, "managed_deploy_receipt_missing", 409);
+    else insist(intent.recoveredFromInterruptedDeploy === undefined, invalid, 409);
+  }
+  if (receipt !== undefined) {
+    insist(intent && receipt?.schema === "pirate.managed-web2-deployment-verified/1" &&
+      receipt.profileHash === loaded.profileHash && receipt.planDigest === intent.planDigest &&
+      typeof receipt.recoveredFromInterruptedDeploy === "boolean" && Number.isSafeInteger(receipt.verifiedAt) &&
+      (intent.phase !== "dispatching" || receipt.recoveredFromInterruptedDeploy) &&
+      (intent.phase !== "verified" || (receipt.verifiedAt === intent.updatedAt &&
+        receipt.recoveredFromInterruptedDeploy === (intent.recoveredFromInterruptedDeploy ?? false))),
+      "managed_deploy_receipt_changed", 409);
+    verifyManagedWeb2DeploymentReadback(loaded, receipt);
+  }
+  return { intentPath, receiptPath, intent, receipt };
+}
+
+async function finalize(state: Awaited<ReturnType<typeof deploymentState>>, intent: ManagedWeb2DeployIntent,
+  loaded: LoadedManagedWeb2Package, input: Recovery, recovered: boolean) {
+  const readback = await input.readbackDeployment();
+  verifyManagedWeb2DeploymentReadback(loaded, readback);
+  const saved = state.receipt;
+  const receipt: DeploymentVerifiedReceipt = {
+    schema: "pirate.managed-web2-deployment-verified/1",
+    profileHash: loaded.profileHash,
+    planDigest: intent.planDigest,
+    publishingWorker: readback.publishingWorker,
+    recognitionWorker: readback.recognitionWorker,
+    publishingDatabase: readback.publishingDatabase,
+    recognitionDatabase: readback.recognitionDatabase,
+    mediaBucket: { name: readback.mediaBucket.name, publicAccess: false },
+    recoveredFromInterruptedDeploy: saved?.recoveredFromInterruptedDeploy ?? recovered,
+    verifiedAt: saved?.verifiedAt ?? (input.nowMs ?? Date.now)(),
+  };
+  // A crash between the two atomic writes leaves the first receipt binding
+  // initialization. Compare fresh readback and finish only the missing write.
+  if (saved) insist(canonical(receipt) === canonical(saved), "managed_deploy_receipt_changed", 409);
+  else await writePrivateJsonAtomic(state.receiptPath, receipt);
+  if (intent.phase !== "verified") {
+    const { lastErrorCode: _cleared, ...base } = intent;
+    await writePrivateJsonAtomic(state.intentPath, { ...base, phase: "verified", updatedAt: receipt.verifiedAt,
+      recoveredFromInterruptedDeploy: receipt.recoveredFromInterruptedDeploy });
+  }
+  return saved ?? receipt;
+}
+
+async function deploy(input: Deployment): Promise<ManagedWeb2DeployOutcome> {
+  const now = input.nowMs ?? Date.now;
   const loaded = await loadManagedWeb2Package(input.packageDir, input.expectedProfileHash);
-  return withStateLock(input.stateDir, async () => {
-    const intentPath = join(input.stateDir, "deploy-intent.json");
-    const receiptPath = join(input.stateDir, "deployment-verified.json");
-    const intent = await readOptionalJson<ManagedWeb2DeployIntent>(intentPath);
-    insist(
-      intent !== null && intent.schema === "pirate.managed-web2-deploy-intent/1" &&
-        intent.profileHash === loaded.profileHash && intent.liveDeployExecuted === true,
-      "managed_deploy_intent_missing_or_mismatched",
-      409,
-    );
-    const readback = await input.readbackDeployment();
-    verifyManagedWeb2DeploymentReadback(loaded, readback);
-    const verifiedAt = now();
-    const recoveredFromInterruptedDeploy = intent.phase !== "verified" || intent.recoveredFromInterruptedDeploy === true;
-    const receipt: DeploymentVerifiedReceipt = {
-      schema: "pirate.managed-web2-deployment-verified/1",
-      profileHash: loaded.profileHash,
-      planDigest: intent.planDigest,
-      publishingWorker: readback.publishingWorker,
-      recognitionWorker: readback.recognitionWorker,
-      publishingDatabase: readback.publishingDatabase,
-      recognitionDatabase: readback.recognitionDatabase,
-      mediaBucket: { name: readback.mediaBucket.name, publicAccess: false },
-      recoveredFromInterruptedDeploy,
-      verifiedAt,
-    };
-    await writePrivateJsonAtomic(receiptPath, receipt);
-    const { lastErrorCode: _cleared, ...baseIntent } = intent;
-    await writePrivateJsonAtomic(intentPath, {
-      ...baseIntent,
-      phase: "verified",
-      updatedAt: verifiedAt,
-      recoveredFromInterruptedDeploy,
-    });
-    return receipt;
+  const { planDigest } = validateManagedWeb2Plan(loaded, input.plan);
+  const state = await deploymentState(input.stateDir, loaded, planDigest);
+  if (state.intent) {
+    insist(state.intent.phase === "verified" && state.receipt, "managed_deploy_recovery_required", 409);
+    return { ok: true, liveDeployExecuted: false, recoveryRequired: false, phase: "verified", receipt: state.receipt };
+  }
+  for (const name of ["services-initialized.json", "publishing-ready.json"])
+    insist(!await present(join(input.stateDir, name)), "managed_deploy_intent_missing_or_mismatched", 409);
+  const startedAt = now();
+  let intent: ManagedWeb2DeployIntent = {
+    schema: "pirate.managed-web2-deploy-intent/1", profileHash: loaded.profileHash, planDigest,
+    phase: "dispatching", liveDeployExecuted: true, startedAt, updatedAt: startedAt,
+  };
+  await writePrivateJsonAtomic(state.intentPath, intent);
+  try {
+    await input.dispatchDeploy();
+    intent = { ...intent, phase: "dispatched", updatedAt: now() };
+    await writePrivateJsonAtomic(state.intentPath, intent);
+    const receipt = await finalize(state, intent, loaded, input, false);
+    return { ok: true, liveDeployExecuted: true, recoveryRequired: false, phase: "verified", receipt };
+  } catch (error) {
+    const errorCode = sanitizeErrorCode(error);
+    await writePrivateJsonAtomic(state.intentPath, { ...intent, updatedAt: now(), lastErrorCode: errorCode });
+    return { ok: false, liveDeployExecuted: true, recoveryRequired: true, phase: intent.phase, errorCode };
+  }
+}
+
+async function recover(input: Recovery) {
+  const loaded = await loadManagedWeb2Package(input.packageDir, input.expectedProfileHash);
+  const state = await deploymentState(input.stateDir, loaded);
+  insist(state.intent, "managed_deploy_intent_missing_or_mismatched", 409);
+  return finalize(state, state.intent, loaded, input, true);
+}
+
+export function executeManagedWeb2Deploy(input: Deployment) {
+  const { stateDir } = input;
+  return standalone(stateDir, () => deploy({ ...input, stateDir }));
+}
+
+export function recoverManagedWeb2Deployment(input: Recovery) {
+  const { stateDir } = input;
+  return standalone(stateDir, () => recover({ ...input, stateDir }));
+}
+
+type Installer = {
+  state(loaded: LoadedManagedWeb2Package, plan: Hex): ReturnType<typeof deploymentState>;
+  deploy: typeof deploy;
+  recover: typeof recover;
+  provision: typeof provision;
+  health: typeof health;
+};
+
+// Only runInstallation uses this path. Its nested writes must finish under
+// the same open file description, with the same directory for every step.
+export function withInstallationState<T>(stateDir: string, work: (installer: Installer) => Promise<T>) {
+  return withStateLock(stateDir, async () => {
+    let active = true;
+    function bound<I extends { stateDir?: string }, R>(run: (input: I) => Promise<R>) {
+      return (input: I) => {
+        insist(active && input.stateDir === stateDir, "managed_installation_state", 409);
+        return run({ ...input, stateDir });
+      };
+    }
+    try {
+      return await work({
+        state: (loaded, plan) => deploymentState(stateDir, loaded, plan),
+        deploy: bound(deploy), recover: bound(recover), provision: bound(provision), health: bound(health),
+      });
+    } finally { active = false; }
   });
 }
 

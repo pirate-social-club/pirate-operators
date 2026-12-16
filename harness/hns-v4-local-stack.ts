@@ -2,8 +2,9 @@
 // for the HNS Assignment 2 integration test and mixed-delegation regtest harness.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { D1Database } from "@cloudflare/workers-types";
 import { Miniflare } from "miniflare";
@@ -78,8 +79,17 @@ export function findFreeTcpPort(): Promise<number> {
   });
 }
 
+function resolveAnvilBin(): string {
+  if (process.env.ANVIL_BIN) return process.env.ANVIL_BIN;
+  if (process.env.HOME) {
+    const foundryAnvil = join(process.env.HOME, ".foundry", "bin", "anvil");
+    if (existsSync(foundryAnvil)) return foundryAnvil;
+  }
+  return "anvil";
+}
+
 async function startAnvil(port: number): Promise<ChildProcess> {
-  const anvilBin = process.env.ANVIL_BIN ?? `${process.env.HOME}/.foundry/bin/anvil`;
+  const anvilBin = resolveAnvilBin();
   const child = spawn(
     anvilBin,
     ["--port", String(port), "--slots-in-an-epoch", "1", "--code-size-limit", "524288", "--silent"],

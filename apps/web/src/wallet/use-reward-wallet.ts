@@ -21,11 +21,29 @@ import {
   safeVerifierLaunchUrl,
 } from "./established/very-claim-presentation.tsx";
 import type {
+  ClaimOutcome,
   RewardCredit,
   RewardWalletView,
   VerificationIntent,
 } from "../../../../packages/rewards/contracts.ts";
 import type { LiveRewardWalletProps } from "./wallet-page-ports.ts";
+
+const TERMINAL_CLAIM_ERROR_CODES = new Set([
+  "reward_credit_expired",
+  "reward_claim_not_available",
+  "reward_verification_expired",
+]);
+const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
+const OPENING_RECOVERY_NOTICE =
+  "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.";
+
+function isTerminalClaimUnavailableError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status = "status" in error ? error.status : undefined;
+  const code = "code" in error ? error.code : undefined;
+  if (status === 410) return true;
+  return typeof code === "string" && TERMINAL_CLAIM_ERROR_CODES.has(code);
+}
 
 export function useRewardWalletController(props: LiveRewardWalletProps) {
   // Deliberate snapshot: later changes latch loss through the effect below.
@@ -116,6 +134,40 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     clearTimeout(timer);
     timer = undefined;
     return verificationSerial;
+  }
+  function clearClaimVerificationUi() {
+    clearTimeout(timer);
+    timer = undefined;
+    closePopup(pendingPopup);
+    history.replaceState(null, "", "/wallet");
+    setIntent(null);
+    setPromptCreditId(null);
+    setVerifyingCreditId(null);
+    setVerifierOpened(false);
+    setQr("");
+    setFailedPolls(0);
+  }
+  async function handleTerminalClaimUnavailable(
+    serial: number,
+    options?: { showNotice?: boolean },
+  ) {
+    if (!currentVerification(serial)) return;
+    clearClaimVerificationUi();
+    try {
+      await refreshWallet(() => currentVerification(serial));
+    } catch (error) {
+      if (currentVerification(serial) && rewardAuthorityLost(error)) {
+        loseAuthority();
+        return;
+      }
+    }
+    if (!currentVerification(serial)) return;
+    if (options?.showNotice !== false) setNotice(REWARD_UNAVAILABLE_NOTICE);
+  }
+  function handleOpeningIntentRecovery(serial: number) {
+    if (!currentVerification(serial)) return;
+    clearClaimVerificationUi();
+    setNotice(OPENING_RECOVERY_NOTICE);
   }
   async function refreshWallet(current = active) {
     if (!current()) return;
@@ -232,6 +284,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         loseAuthority();
         return;
       }
+      if (
+        currentVerification(serial) &&
+        isTerminalClaimUnavailableError(error)
+      ) {
+        await handleTerminalClaimUnavailable(serial);
+        return;
+      }
       if (currentVerification(serial)) {
         const failures = failedPolls() + 1;
         setFailedPolls(failures);
@@ -247,6 +306,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (!currentVerification(serial)) return;
+    if (next.state === "opening") {
+      handleOpeningIntentRecovery(serial);
+      return;
+    }
     setFailedPolls(0);
     setIntent(next);
     if (next.state === "verified") {
@@ -357,8 +420,26 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
               "This palm verification link is incomplete. Press Claim to start again.",
             );
           }
-          const next = existing ? await data.poll(existing) : await data.intent();
+          let next: VerificationIntent;
+          try {
+            next = existing ? await data.poll(existing) : await data.intent();
+          } catch (error) {
+            if (
+              currentVerification(serial) &&
+              isTerminalClaimUnavailableError(error)
+            ) {
+              closePopup(handoffWindow);
+              await handleTerminalClaimUnavailable(serial);
+              return;
+            }
+            throw error;
+          }
           if (!currentVerification(serial)) return;
+          if (next.state === "opening") {
+            closePopup(handoffWindow);
+            handleOpeningIntentRecovery(serial);
+            return;
+          }
           const safeUrl = safeVerifierLaunchUrl(next.launch_url);
           if (next.state === "pending" && safeUrl) {
             if (isNativeVerifierScheme(safeUrl)) {
@@ -417,10 +498,22 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   async function claim(id: string, resumed = false) {
     if (!active()) return;
     const serial = verificationSerial;
-    const outcome = await privateRequest(
-      () => data.claim(id),
-      () => currentVerification(serial),
-    );
+    let outcome: { outcome: ClaimOutcome; credit: RewardCredit };
+    try {
+      outcome = await privateRequest(
+        () => data.claim(id),
+        () => currentVerification(serial),
+      );
+    } catch (error) {
+      if (
+        currentVerification(serial) &&
+        isTerminalClaimUnavailableError(error)
+      ) {
+        await handleTerminalClaimUnavailable(serial);
+        return;
+      }
+      throw error;
+    }
     if (!currentVerification(serial)) return;
     try {
       if (!view()) throw Error("Reopen your wallet to continue.");
@@ -447,6 +540,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!currentVerification(serial)) return;
     if (outcome.outcome === "subject_conflict")
       setNotice("Your amount stays held; contact support.");
+    else if (outcome.outcome === "expired")
+      setNotice(REWARD_UNAVAILABLE_NOTICE);
   }
   // Solid 2 tracks only the compute phase. Scope loss permanently closes this
   // controller even if a later prop returns to the captured session value.
@@ -534,10 +629,21 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (!active())
         throw Error("The account or wallet changed. Reopen your wallet.");
       const serial = verificationSerial;
-      const result = await privateRequest(
-        () => data.claim(id),
-        () => currentVerification(serial),
-      );
+      let result: { outcome: ClaimOutcome; credit: RewardCredit };
+      try {
+        result = await privateRequest(
+          () => data.claim(id),
+          () => currentVerification(serial),
+        );
+      } catch (error) {
+        if (
+          currentVerification(serial) &&
+          isTerminalClaimUnavailableError(error)
+        ) {
+          await handleTerminalClaimUnavailable(serial, { showNotice: false });
+        }
+        throw error;
+      }
       if (currentVerification(serial)) {
         const owner = view() ? rewardWalletOwner(view()!) : null;
         if (!owner) {
