@@ -228,6 +228,9 @@ async function readyToPost(t: TestContext) {
       );
       assert.equal(response.status, 200, await response.clone().text());
       assert.deepEqual(app.queue.splice(0), [jobId]);
+      // POST /api/jobs/:id/resume defaults due_at to wall-clock Date.now().
+      // Align the frozen queue clock so slow wall time cannot skip leaseJob.
+      now = Math.max(now, Date.now());
       assert.equal(await app.deliver(jobId), "ack");
     },
     operation: async () => {
@@ -460,6 +463,33 @@ test("an authenticated unversioned resume after the quick check cannot resend th
   await s.resume();
   assert.equal((await loadJob(s.db, s.jobId)).phase, "catalog_confirm");
   assert.equal(s.posts.broadcasts(), 1);
+});
+
+test("wall-clock drift before resume cannot stall receipt transition to catalog_confirm", async (t) => {
+  const s = await readyToPost(t);
+  await s.start();
+  s.advance(2000);
+  assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
+  const restore = loseVisibility(s);
+  s.advance(500);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 10_000;
+  try {
+    await s.resume();
+    assert.equal(s.posts.broadcasts(), 1);
+    assert.equal(
+      (await rows(s.db, "external_operation_reconciliations")).length,
+      0,
+    );
+    assert.equal((await loadJob(s.db, s.jobId)).phase, "uncertain");
+    restore();
+    s.posts.mine();
+    await s.resume();
+    assert.equal((await loadJob(s.db, s.jobId)).phase, "catalog_confirm");
+    assert.equal(s.posts.broadcasts(), 1);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("cron still recovers an unsent original operation after proof of absence", async (t) => {

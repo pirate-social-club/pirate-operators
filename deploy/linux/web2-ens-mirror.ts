@@ -315,8 +315,13 @@ export async function openProductionWeb2EnsMirror(input: {
           current.receipt.rootCid === admission.receipt.rootCid &&
           current.receipt.carSha256 === admission.receipt.carSha256 &&
           current.receipt.sourceCommit === admission.receipt.sourceCommit &&
+          current.receipt.releaseManifestSha256 ===
+            admission.receipt.releaseManifestSha256 &&
+          current.carFile === admission.carFile &&
+          current.ensConfig.rpcUrl === admission.ensConfig.rpcUrl &&
           current.ensConfig.keyLabel === admission.ensConfig.keyLabel &&
-          current.ensConfig.expectedIpns === admission.ensConfig.expectedIpns,
+          current.ensConfig.expectedIpns === admission.ensConfig.expectedIpns &&
+          current.ensConfig.allowCreate === admission.ensConfig.allowCreate,
         "web2_ens_mirror_admission_pin_mismatch",
         409,
       );

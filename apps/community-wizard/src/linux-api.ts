@@ -47,6 +47,9 @@ function snapshot(value:unknown):LinuxSnapshot {
  // validates every full profile, proof, receipt and request before any effects.
  return value as unknown as LinuxSnapshot;
 }
+export function isLinuxTransportError(error:unknown):boolean{
+ return Boolean(error&&typeof error==="object"&&(error as {transport?:unknown}).transport===true);
+}
 export function createLinuxClient(transport:typeof fetch=(...args)=>globalThis.fetch(...args)){
  async function request(action?:string,input:unknown={},csrf="",backup?:File):Promise<LinuxSnapshot>{
   if(action!==undefined){
@@ -60,13 +63,24 @@ export function createLinuxClient(transport:typeof fetch=(...args)=>globalThis.f
   }else if(backup)throw Error("A state read cannot upload bytes.");
   const json=backup?undefined:JSON.stringify(input);
   if(action&&!backup&&new TextEncoder().encode(json).length>196608)throw Error("The selected setup data exceeds the bounded request size.");
-  const response=await transport("/api/linux/"+(action??"state"),action?{
-   method:"POST",credentials:"same-origin",cache:"no-store",
-   headers:{"Content-Type":backup?"application/octet-stream":"application/json","X-Wizard-Token":csrf,
-    ...(backup?{"X-Backup-Size":String(backup.size)}:{})},body:backup??json
-  }:{credentials:"same-origin",cache:"no-store"});
-  let value:unknown;try{value=await response.json();}catch{throw Error("The runner did not return a complete response. Reconcile its original request before retrying.");}
-  if(!response.ok)throw Error(object(value)&&typeof value.error==="string"?value.error:"This step did not complete. Reconnect to the original runner and reconcile its retained request.");
+  let response:Response;
+  try{
+   response=await transport("/api/linux/"+(action??"state"),action?{
+    method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":backup?"application/octet-stream":"application/json","X-Wizard-Token":csrf,
+     ...(backup?{"X-Backup-Size":String(backup.size)}:{})},body:backup??json
+   }:{credentials:"same-origin",cache:"no-store"});
+  }catch(error){
+   throw Object.assign(
+    Error(error instanceof Error&&error.message?error.message:"Reconnect to the original authenticated setup runner.",{cause:error}),
+    {transport:true},
+   );
+  }
+  let value:unknown;try{value=await response.json();}catch{throw Object.assign(Error("The runner did not return a complete response. Reconcile its original request before retrying."),{status:response.status});}
+  if(!response.ok)throw Object.assign(
+   Error(object(value)&&typeof value.error==="string"?value.error:"This step did not complete. Reconnect to the original runner and reconcile its retained request."),
+   {status:response.status,...(object(value)&&typeof value.code==="string"?{code:value.code}:{})},
+  );
   return snapshot(value);
  }
  return {state:()=>request(),send:(command:LinuxCommand,csrf:string)=>request(command.action,command.input,csrf,command.file),request};

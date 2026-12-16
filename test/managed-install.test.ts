@@ -3,8 +3,9 @@ import { generateKeyPairSync } from "node:crypto";
 import { copyFile, cp, link, lstat, mkdtemp, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test from "node:test";
-import { execFile } from "node:child_process";
+import test, { type TestContext } from "node:test";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
 import { canonicalDigest, readPrivateJSON } from "../deploy/linux/installed-records.ts";
@@ -13,7 +14,9 @@ import { hashJson, hashText } from "../packages/community/common.ts";
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
 import { managedDigest } from "../packages/release/managed-publishing-admission.ts";
-import { launchManagedMachine } from "../harness/managed-machine.ts";
+import { launchManagedMachine, type MachinePorts } from "../harness/managed-machine.ts";
+import { executeManagedWeb2Deploy, loadManagedWeb2Package, provisionManagedWeb2Journals,
+  recoverManagedWeb2Deployment, verifyManagedWeb2PublishingReady } from "../harness/managed-web2-operations.ts";
 import { runInstallation, type InstallConfig, type InstallPorts } from "../harness/managed-install.ts";
 import { deliver, type Recipient } from "../harness/managed-install-host.ts";
 import { installationEntryPoints, packageClosure } from "../harness/linux-full-target/build-local-installation.ts";
@@ -21,6 +24,44 @@ import { managedServicesFixture } from "./fixtures/managed-first-song-services.t
 import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
+
+// Stop at actual readback, after lock acquisition. A lost launcher reply
+// leaves a writer alive. Only the child's exit ends that lifetime.
+async function holdReadback(config: string, commitment: string, standalone = false) {
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import { readPrivateJSON } from "./deploy/linux/installed-records.ts";
+    import { runInstallation } from "./harness/managed-install.ts";
+    import { recoverManagedWeb2Deployment } from "./harness/managed-web2-operations.ts";
+    const [, file, commitment, mode] = process.argv;
+    const input = await readPrivateJSON(file);
+    // A blocking lock regression must fail the signal assertion, not hang
+    // the entire suite. No time measurement determines writer ownership.
+    setTimeout(() => process.exit(2), 60_000);
+    process.once("disconnect", () => process.exit(3));
+    function pause() {
+      process.send("inspecting");
+      return new Promise(() => {});
+    }
+    if (mode === "standalone") await recoverManagedWeb2Deployment({
+      stateDir: input.stateDir, expectedProfileHash: input.profileHash,
+      packageDir: input.packageDir, readbackDeployment: pause,
+    });
+    else await runInstallation("recover", input, commitment, { inspect: pause });
+  `, config, commitment, standalone ? "standalone" : "install"], { env: {}, stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const closed = once(child, "close");
+  const ready = Promise.race([once(child, "message").then(([message]) => message), closed]);
+  try {
+    assert.equal(await ready, "inspecting");
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+    throw error;
+  }
+  return async (signal: "SIGKILL" | "SIGTERM") => {
+    assert(child.kill(signal));
+    assert.deepEqual(await closed, [null, signal]);
+  };
+}
 
 async function packagedDelivery(root: string, recipient: Recipient, packet: string, sealDigest: string) {
   const release = join(root, "release"), repo = join(import.meta.dirname, "..");
@@ -133,7 +174,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     recognitionMigrationName: "0001_shared_recognition.sql",
   }, await ownedManagedPackageDependencies());
   const packageDir = await writeManagedWeb2ServicesPackage(join(root, "pkg"), pkg);
-  const other = new Miniflare({ modules: true, script: "export default {}", d1Databases: ["DB"] });
+  const other = new Miniflare({ modules: true, script: "export default {}", d1Databases: ["DB", "EMPTY"] });
   t.after(() => other.dispose());
   const recognitionDb = await other.getD1Database("DB");
   await runAlchemyD1Migrations(recognitionDb, join(packageDir, "recognition-migrations"));
@@ -202,13 +243,32 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await writeFile(join(stateDir, "catalog-custody.json"), JSON.stringify(inventory));
   assert.equal(intent.commitment, hashJson(config));
   await assert.rejects(run("deploy", hashText("other intent")));
+  await t.test("legacy locks and contradictory records stop before deployment", async () => {
+    for (const [name, bytes] of [
+      ["install-lock.json", "{"], ["deploy-intent.lock", "1\n"],
+      ["deploy-intent.json", "null"], ["initialized.json", "{}"], ["sealed.json", "{}"],
+      ["web2-publishing-activation.json", "{}"], ["web2-publishing-activation-applied.json", "{}"],
+    ]) {
+      const dir = await mkdtemp(join(root, "contradiction-")), isolated = { ...config, stateDir: dir };
+      await copyFile(join(stateDir, "catalog-custody.json"), join(dir, "catalog-custody.json"));
+      const { commitment } = await runInstallation("intent", isolated, undefined, ports);
+      const path = join(dir, name);
+      await writeFile(path, bytes, { mode: 0o600, flag: "wx" });
+      let effects = 0;
+      await assert.rejects(runInstallation("deploy", isolated, commitment, { ...ports, async deploy() { effects++; } }));
+      assert.equal(await readFile(path, "utf8"), bytes);
+      assert.equal(effects, 0);
+    }
+  });
   assert.equal(dispatched, 0);
   await assert.rejects(run("deploy"));
   await assert.rejects(run("deploy"));
   assert.equal(dispatched, 1);
   // Exercise the existing install result contract with synthetic machine custody
   // and the same simulated inspection and Worker transport as the install fixture.
-  async function existing(operation: "recover" | "init" | "seal" | "attach" | "health"): ReturnType<typeof launchManagedMachine> {
+  let sessions = 0;
+  async function existing(operation: "recover" | "init" | "seal" | "attach" | "health",
+    dispatch?: MachinePorts["dispatch"]): ReturnType<typeof launchManagedMachine> {
     const { accountId, cloudTokenId, profileHash, custody: { bindingDigest } } = config;
     const commitment = hashJson(config), projectId = "12345678-1234-1234-1234-123456789012";
     const targetDigest = hashJson({ accountId, prefix, profileHash, packageDir, bindingDigest, operation });
@@ -219,6 +279,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     }, {
       now: () => now,
       async login() {
+        sessions++;
         return {
           check(end) { assert.equal(end, now + 900_000); },
           async read({ secretName }) {
@@ -235,6 +296,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
       async dispatch(request, env) {
         assert.equal(env.PIRATE_M4_OPERATION, operation);
         assert.equal(env.PIRATE_M4_TARGET_DIGEST, targetDigest);
+        if (dispatch) return dispatch(request, env);
         const input = await readPrivateJSON<InstallConfig>(request.config);
         const result = await runInstallation(request.operation, input, managedDigest(request.commitment), ports, request.signer);
         return JSON.stringify(result) + "\n";
@@ -247,7 +309,78 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     } else assert.deepEqual(output, expected);
     return output;
   }
+  const offline = { packageDir, stateDir, expectedProfileHash: pkg.profileHash, readbackDeployment: async () => rb };
+  const standalone = () => recoverManagedWeb2Deployment(offline);
+  const { plan } = JSON.parse(await readFile(join(stateDir, "installation.json"), "utf8"));
+  const pending = await readFile(join(stateDir, "deploy-intent.json"));
+  assert.equal(JSON.parse(pending.toString()).phase, "dispatching");
+  let stop: Awaited<ReturnType<typeof holdReadback>> | undefined;
+  await assert.rejects(existing("recover", async request => {
+    stop = await holdReadback(request.config, request.commitment);
+    throw Error("launcher lost child reply");
+  }), /machine_outcome_unknown/);
+  assert(stop);
+  try {
+    await assert.rejects(existing("recover"), /machine_outcome_unknown/);
+    await assert.rejects(standalone(), /managed_deploy_locked/);
+    await assert.rejects(executeManagedWeb2Deploy({ ...offline, plan, dispatchDeploy: async () => dispatched++ }),
+      /managed_deploy_locked/);
+  } finally { await stop("SIGKILL"); }
+  for (const file of ["install-lock.json", "deploy-intent.lock", "deployment-verified.json"])
+    await assert.rejects(lstat(join(stateDir, file)), { code: "ENOENT" });
+  assert.deepEqual(await readFile(join(stateDir, "deploy-intent.json")), pending);
+  await assert.rejects(run("deploy"), /install_recover_by_readback/);
+  await assert.rejects(standalone(), /managed_installation_state/);
   await existing("recover");
+  assert.equal(sessions, 3);
+  assert.equal(dispatched, 1);
+  // Verified install readback no longer needs a nested deploy call. It must
+  // still exclude the standalone CLI, and vice versa.
+  const cancel = await holdReadback(configFile, intent.commitment);
+  try { await assert.rejects(standalone(), /managed_deploy_locked/); }
+  finally { await cancel("SIGTERM"); }
+  const dir = await mkdtemp(join(root, "offline-")), isolated = { ...config, stateDir: dir };
+  const file = join(root, "offline.json");
+  await writeFile(file, JSON.stringify(isolated), { mode: 0o600 });
+  await copyFile(join(stateDir, "catalog-custody.json"), join(dir, "catalog-custody.json"));
+  await writeFile(join(dir, "deploy-intent.json"), pending, { mode: 0o600 });
+  const offlineIntent = () => runInstallation("intent", isolated, undefined, ports);
+  const kill = await holdReadback(file, hashJson(isolated), true);
+  let competingReads = 0;
+  try {
+    await assert.rejects(offlineIntent(), /managed_deploy_locked/);
+    await assert.rejects(recoverManagedWeb2Deployment({ ...offline, stateDir: dir,
+      async readbackDeployment() { competingReads++; return rb; } }), /managed_deploy_locked/);
+    assert.equal(competingReads, 0);
+  }
+  finally { await kill("SIGKILL"); }
+  await assert.rejects(offlineIntent(), /managed_installation_state/);
+  await recoverManagedWeb2Deployment({ ...offline, stateDir: dir });
+  await assert.rejects(provisionManagedWeb2Journals({ ...offline, publishingDb: f.db, recognitionDb,
+    soleWriterVerified: true }), /managed_installation_state/);
+  let probes = 0;
+  await assert.rejects(verifyManagedWeb2PublishingReady({
+    loaded: await loadManagedWeb2Package(packageDir, pkg.profileHash), stateDir,
+    communityId: r.scope.communityId, grantSha256: r.grant.sha256, pinCustody: "community",
+    async transport() { probes++; throw Error("unexpected health probe"); },
+  }), /managed_installation_state/);
+  assert.equal(probes, 0);
+  // Crash after publishing the receipt and before finalizing the intent.
+  const receiptFile = join(stateDir, "deployment-verified.json");
+  const retained = await readFile(receiptFile);
+  await writeFile(join(stateDir, "deploy-intent.json"), pending);
+  for (const item of [rb.publishingWorker, rb.recognitionWorker, rb.publishingDatabase, rb.recognitionDatabase]) {
+    const old = { ...item };
+    if ("versionId" in item) item.versionId += "-changed";
+    else item.id += "-changed";
+    await assert.rejects(existing("recover"), /machine_outcome_unknown/);
+    Object.assign(item, old);
+    assert.deepEqual(await readFile(receiptFile), retained);
+    assert.deepEqual(await readFile(join(stateDir, "deploy-intent.json")), pending);
+  }
+  await existing("recover");
+  await existing("recover");
+  assert.deepEqual(await readFile(receiptFile), retained);
   const replay = JSON.parse((await cli("--action", "deploy", "--config", configFile, "--commitment", intent.commitment)).stdout);
   assert.equal(replay.replayed, true);
   await assert.rejects(run("seal"));
@@ -257,13 +390,81 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   const proof = JSON.parse(await readFile(join(stateDir, "initializing.json"), "utf8"));
   assert.deepEqual(proof.rollback, ["managed_publishing_installation", "shared_recognition_installation"]);
   loseReadiness = false;
+  await writeFile(join(stateDir, "initializing.json"), JSON.stringify({ ...proof, deployment: hashText("other") }));
+  await assert.rejects(existing("init"), /machine_outcome_unknown/);
+  await writeFile(join(stateDir, "initializing.json"), JSON.stringify(proof));
+  const services = join(stateDir, "services-initialized.json"), original = await readFile(services);
+  const serviceInode = (await lstat(services)).ino;
+  const empty = await other.getD1Database("EMPTY");
+  await runAlchemyD1Migrations(empty, join(packageDir, "recognition-migrations"));
+  await assert.rejects(runInstallation("init", config, intent.commitment, {
+    ...ports, async inspect() { return { readback: rb, publishingDb: f.db, recognitionDb: empty }; },
+  }));
+  assert.equal((await empty.prepare("SELECT count(*) n FROM shared_recognition_installation").first())?.n, 0);
+  const alias = join(root, "linked-services");
+  await link(services, alias);
+  await assert.rejects(existing("init"), /machine_outcome_unknown/);
+  await unlink(alias);
+  const altered = JSON.stringify({ ...JSON.parse(original.toString()), recognitionJournalEpoch: hashText("other epoch") });
+  await writeFile(services, altered);
+  await assert.rejects(existing("init"), /machine_outcome_unknown/);
+  assert.equal(await readFile(services, "utf8"), altered);
+  await writeFile(services, original);
+  await t.test("a resumed init cannot finish if the grant expires during readiness", async context => {
+    await assert.rejects(runInstallation("init", config, intent.commitment, {
+      ...ports, async transport(request) {
+        const response = await ports.transport!(request);
+        if (new URL(request.url).origin === pkg.profile.recognition.body.profile.origin)
+          context.mock.timers.enable({ apis: ["Date"], now: r.grant.expiresAt * 1000 });
+        return response;
+      },
+    }), /owner_grant_outside_window/);
+    await assert.rejects(lstat(join(stateDir, "initialized.json")), { code: "ENOENT" });
+    assert.deepEqual(await readFile(services), original);
+  });
   await existing("init");
   await run("init");
+  assert.deepEqual(await readFile(services), original);
+  assert.equal((await lstat(services)).ino, serviceInode);
   assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);
   // The deferred fixture starts with an empty Worker registry. Load the exact already initialized original.
   await f.admitDerivedRegistration(host.record.body.registration);
+  await writeFile(services, altered);
+  await assert.rejects(existing("seal"), /machine_outcome_unknown/);
+  await assert.rejects(lstat(join(stateDir, "sealed.json")), { code: "ENOENT" });
+  await writeFile(services, original);
+  async function expireDuringSeal(context: TestContext) {
+    const marker = join(stateDir, "initialized.json"), initialized = await readFile(marker);
+    let reachedRecognition = false;
+    await assert.rejects(runInstallation("seal", config, intent.commitment, {
+      ...ports, async transport(request) {
+        const response = await ports.transport!(request);
+        if (new URL(request.url).origin === pkg.profile.recognition.body.profile.origin) {
+          reachedRecognition = true;
+          context.mock.timers.enable({ apis: ["Date"], now: r.grant.expiresAt * 1000 });
+        }
+        return response;
+      },
+    }, signer), { code: "owner_grant_outside_window", status: 403 });
+    assert.equal(reachedRecognition, true);
+    assert.deepEqual(await readFile(marker), initialized);
+    assert.deepEqual(await readFile(services), original);
+  }
+  await t.test("expiry during readiness blocks the first seal of an initialized installation", async context => {
+    await expireDuringSeal(context);
+    await assert.rejects(lstat(join(stateDir, "sealed.json")), { code: "ENOENT" });
+  });
   const machineSeal = await existing("seal");
   assert(machineSeal.sealDigest);
+  const packetFile = join(stateDir, "sealed.json"), inode = (await lstat(packetFile)).ino;
+  await t.test("expiry during readiness leaves the authenticated seal intact", async context => {
+    const packet = await readFile(packetFile);
+    await expireDuringSeal(context);
+    assert.deepEqual(await readFile(packetFile), packet);
+    assert.equal((await lstat(packetFile)).ino, inode);
+  });
+  assert.deepEqual(await existing("seal"), machineSeal);
+  assert.equal((await lstat(packetFile)).ino, inode);
   const sealed = await run("seal");
   assert.deepEqual(await run("seal"), sealed);
   const incoming = join(root, "incoming");
@@ -294,6 +495,28 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await assert.rejects(run("attach"));
   const record = JSON.parse(await readFile(recipient.managedInputsFile, "utf8"));
   const { managedGrant } = await createWeb2ManagedServiceInputs({ ...host, record, trust: config.inputsTrust, currentInstalled: async () => record });
+  // A retained selection would return historical evidence without a live read.
+  assert.equal((await f.rows()).length, 0);
+  const { client, rpc } = f.chain;
+  // The disposable chain is idle during packaging and interruption checks.
+  // Leave one second per confirmation so the new head stays within wall time.
+  const tip = await client.getBlock({ blockTag: "latest" });
+  const confirmations = 64, firstTimestamp = host.now() - confirmations;
+  assert(BigInt(firstTimestamp) > tip.timestamp);
+  await rpc("evm_setNextBlockTimestamp", [firstTimestamp]);
+  await rpc("evm_mine");
+  await rpc("anvil_mine", [`0x${confirmations.toString(16)}`, "0x1"]);
+  const safe = await client.getBlock({ blockTag: "safe" });
+  assert(safe.number > tip.number && safe.timestamp >= BigInt(firstTimestamp));
+  const confirmed = await client.getBlock({ blockNumber: safe.number });
+  assert.equal(confirmed.number, safe.number);
+  assert.equal(confirmed.hash, safe.hash);
+  assert.equal(confirmed.timestamp, safe.timestamp);
+  const now = host.now(), age = BigInt(now) - safe.timestamp;
+  t.diagnostic(JSON.stringify({ safeHeight: safe.number.toString(), safeAgeSeconds: age.toString(),
+    grantRemainingSeconds: r.grant.expiresAt - now }));
+  assert(age >= 0n && age <= BigInt(r.deployment.freshness.maxSafeBlockAgeSeconds));
+  assert(now >= r.grant.validFrom && now < r.grant.expiresAt);
   const selection = await managedGrant.prepare(r.scope);
   const { communityId, ownerWallet, policy, validFrom, expiresAt } = r.grant;
   const authorization = { schema: "pirate.owner-publishing-authorization/2" as const, communityId, ownerWallet, policy, validFrom, expiresAt };

@@ -437,18 +437,17 @@ export function CommunityPages(props: CommunityPagesProps) {
                   {(offer) => (
                     <details>
                       <summary>
-                        Lottery reward · {offer.ticketCount}{" "}
-                        {offer.ticketCount === 1 ? "ticket" : "tickets"}
+                        {offer.ticketCount === 1
+                          ? "Share today's Megapot ticket"
+                          : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
                       </summary>
                       <p>
                         Practice rewards have no cash value in this pilot.
-                        Complete Study with at least 70% correct on the
-                        first try, or Karaoke with a score of at least 70%
-                        and at least 90% of lines measured. One entry per
-                        account.
+                        Complete an eligible song activity in the entry
+                        window to qualify. One entry per account.
                       </p>
                       <p>
-                        Complete and publish your result between{" "}
+                        Complete your activity between{" "}
                         {new Date(offer.opensAt).toLocaleString()} and{" "}
                         {new Date(offer.cutoffAt).toLocaleString()}.
                         Winnings are shared equally among qualifying

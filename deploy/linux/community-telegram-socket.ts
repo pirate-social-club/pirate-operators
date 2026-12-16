@@ -1,11 +1,34 @@
 import assert from "node:assert/strict";
-import { chmod, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, rename } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
 import { communityTelegramSocket } from "./community-release-path.ts";
 
 const MAX_TELEGRAM_BODY_BYTES = 16 * 1024 * 1024;
+
+/** Verifies that the private community-telegram.sock exists as a mode-0600
+ * Unix socket owned by the current service user inside a mode-0700 directory. */
+export async function verifyCommunityTelegramSocket(
+  readbackKeyFile: string,
+): Promise<string> {
+  const file = communityTelegramSocket(readbackKeyFile);
+  await privateDirectory(dirname(file));
+  const info = await lstat(file);
+  assert(info.isSocket(), "community_telegram_socket_required");
+  assert(
+    (info.mode & 0o777) === 0o600,
+    `community_telegram_socket_mode_invalid:${(info.mode & 0o777).toString(8)}`,
+  );
+  if (typeof process.getuid === "function") {
+    assert(
+      info.uid === process.getuid(),
+      `community_telegram_socket_owner_invalid:${info.uid}`,
+    );
+  }
+  return file;
+}
 
 /** Host listener on the private community-telegram.sock Unix socket.
  *
@@ -21,7 +44,14 @@ export async function listenCommunityTelegram(
     Buffer.byteLength(file) < 108,
     "community_telegram_socket_path_too_long",
   );
-  await rm(file, { force: true });
+  // Closing a listener unlinks the path it was bound to, whoever has that path
+  // by then. So bind a path of its own and move it into place. Nothing ever
+  // unlinks the shared path, because a replacement could take it first: a dead
+  // socket stays there, refusing connections, until the next listener does.
+  const bound = join(
+    dirname(file),
+    `tg-${randomBytes(6).toString("hex")}.sock`,
+  );
 
   const server = createServer(
     { requestTimeout: 30_000, headersTimeout: 15_000 },
@@ -80,13 +110,14 @@ export async function listenCommunityTelegram(
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(file, () => {
+    server.listen(bound, () => {
       server.off("error", reject);
       resolve();
     });
   });
   try {
-    await chmod(file, 0o600);
+    await chmod(bound, 0o600);
+    await rename(bound, file);
   } catch (error) {
     server.close();
     throw error;
@@ -99,7 +130,6 @@ export async function listenCommunityTelegram(
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
-      await rm(file, { force: true });
     },
   };
 }
@@ -134,6 +164,9 @@ export async function fetchCommunityTelegramSocket(
   return new Promise<Response>((resolve, reject) => {
     const req = httpRequest(
       {
+        // A replacement can take over this path between probes. Connect
+        // to its current listener instead of reusing the prior process.
+        agent: false,
         socketPath,
         method: request.method,
         path: `${url.pathname}${url.search}`,

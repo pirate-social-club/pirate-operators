@@ -75,6 +75,31 @@ export function ensPublishAlert(
   return undefined;
 }
 
+export function ensActionErrorAlert(code?: string | null): string | undefined {
+  if (code === "web2_ens_mirror_busy") {
+    return "Another ENS mirror action is already running. Wait a moment and try again.";
+  }
+  if (code === "ens_mirror_car_digest_mismatch") {
+    return "The listener archive on the server does not match the verified build. Reload the page or check the server files before retrying.";
+  }
+  if (code === "ens_mirror_receipt_selection_mismatch") {
+    return "The verified listener archive does not match this community. Reload the page and check the server configuration.";
+  }
+  if (code === "ens_mirror_name_changed") {
+    return "The saved ENS name changed. Reload the page and try again.";
+  }
+  if (code === "web2_ens_mirror_admission_pin_mismatch") {
+    return "The ENS mirror configuration on the server changed or could not be verified. Check the server setup before retrying.";
+  }
+  if (code === "web2_ens_mirror_live_community_required") {
+    return "Finish setting up your live community before managing the ENS mirror.";
+  }
+  if (code === "media_storage_unavailable") {
+    return "Filebase storage isn’t ready. Save your Filebase storage key and try again.";
+  }
+  return undefined;
+}
+
 export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
   const code = view.renewal?.lastErrorCode ?? null;

@@ -49,6 +49,7 @@ import {
   fetchCommunityDanceRendererSocket,
   verifyCommunityDanceRendererSocket,
 } from "./community-dance-renderer-socket.ts";
+import { verifyCommunityTelegramSocket } from "./community-telegram-socket.ts";
 import { renderFullNativeConfig } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
@@ -167,6 +168,7 @@ const launchErrors = new Set([
   "web2_install_plan_revoked", "install_safe_view_unavailable",
   "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
   "web2_telegram_bot_token_invalid", "web2_telegram_webhook_secret_invalid",
+  "community_telegram_socket_required",
   "community_dance_renderer_socket_required", "unconfigured_native_fixture_origin",
   "community_dance_renderer_unhealthy", "community_dance_renderer_ffmpeg_unpinned",
   "web2_native_binary_changed", "web2_native_cancelled", "native_child_pid_unavailable",
@@ -483,6 +485,10 @@ async function launch(configPath: string, progress: ReturnType<typeof launchDiag
     await privateDirectory(root);
   progress.step = "telegram-custody";
   await verifyWeb2TelegramSecretCustody(graph);
+  if (web2TelegramIsWizardManaged(graph)) {
+    progress.step = "telegram-socket";
+    await verifyCommunityTelegramSocket(graph.readbackKeyFile);
+  }
   progress.step = "live-custody";
   await verifyWeb2LiveSecretCustody(graph);
   progress.step = "names-custody";

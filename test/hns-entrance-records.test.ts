@@ -1,0 +1,1040 @@
+// Offline cryptographic and wire-protocol tests for Handshake entrance records:
+//  - Leaf X.509 SAN validation and SPKI SHA-256 TLSA 3 1 1 derivation (1-2 pin overlap).
+//  - Deterministic PowerDNS entrance reconciler preserving SOA/NS/unrelated records and DS pair.
+//  - UDP + RFC 1035 2-byte-framed TCP DNSSEC/TLSA (52) wire client and authoritative AA/RA enforcement.
+//  - Offline RFC 4034/4035 DS -> DNSKEY -> SOA/NS/A/TLSA verifier with positive and negative controls.
+import assert from "node:assert/strict";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  type KeyObject,
+} from "node:crypto";
+import dgram from "node:dgram";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer as createTcpServer, type Server as TcpServer } from "node:net";
+import { test } from "node:test";
+import {
+  buildRrsigSignedData,
+  computeDnskeyTag,
+  computeDsFromDnskey,
+  dnskeyRdataBytes,
+  formatDsString,
+  type DnskeyRecord,
+} from "../packages/community-names/hns-ds-lifecycle.ts";
+import {
+  buildEntranceTlsaRecords,
+  parseTlsaString,
+  probeEntranceDnssecChain,
+  reconcileEntranceRecords,
+  validateDaneEeSpkiSha256Tlsa,
+  validateEntranceLeafCertificate,
+} from "../packages/community-names/hns-entrance-records.ts";
+import {
+  DNS_TYPE_CODES,
+  queryDnsTcp,
+  queryDnsUdp,
+  type ParsedTlsa,
+} from "../packages/community-names/hns-regtest-dns.ts";
+import {
+  PowerDnsClient,
+  probeAuthoritativeZoneHealth,
+  type PowerDnsCryptokey,
+} from "../packages/community-names/pirate-zone-publisher.ts";
+import { encodeA, encodeName } from "../packages/community-names/v4-codec.ts";
+import { sharedRegistryV4Build, sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
+import { parseZoneSyncConfig } from "../services/pirate-zone-sync-runner.ts";
+
+// --- Dynamic P-256 DNSSEC & X.509 DER certificate helpers (zero static keys/certs) ---
+
+function makeP256SigningPair(): { publicKey: KeyObject; signingKey: KeyObject } {
+  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  return { publicKey: pair.publicKey, signingKey: pair.privateKey };
+}
+
+function makeDnssecP256Key(): { dnskey: DnskeyRecord; keyTag: number; signingKey: KeyObject } {
+  const { publicKey, signingKey } = makeP256SigningPair();
+  const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+  const raw = Buffer.concat([Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]);
+  const dnskey: DnskeyRecord = {
+    flags: 257,
+    protocol: 3,
+    algorithm: 13,
+    publicKeyBase64: raw.toString("base64"),
+  };
+  return { dnskey, keyTag: computeDnskeyTag(dnskey), signingKey };
+}
+
+function derLen(len: number): Buffer {
+  if (len < 128) return Buffer.from([len]);
+  if (len < 256) return Buffer.from([0x81, len]);
+  return Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
+}
+
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+
+function derSeq(...parts: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(parts));
+}
+
+function derSet(...parts: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(parts));
+}
+
+function derInt(bytes: Buffer): Buffer {
+  const normalized = bytes[0]! >= 0x80 ? Buffer.concat([Buffer.from([0x00]), bytes]) : bytes;
+  return derTag(0x02, normalized);
+}
+
+function derBitString(bytes: Buffer): Buffer {
+  return derTag(0x03, Buffer.concat([Buffer.from([0x00]), bytes]));
+}
+
+function derOctetString(bytes: Buffer): Buffer {
+  return derTag(0x04, bytes);
+}
+
+function derOid(bytes: readonly number[]): Buffer {
+  return derTag(0x06, Buffer.from(bytes));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const yy = String(date.getUTCFullYear() % 100).padStart(2, "0");
+  const str =
+    yy +
+    pad(date.getUTCMonth() + 1) +
+    pad(date.getUTCDate()) +
+    pad(date.getUTCHours()) +
+    pad(date.getUTCMinutes()) +
+    pad(date.getUTCSeconds()) +
+    "Z";
+  return derTag(0x17, Buffer.from(str, "ascii"));
+}
+
+function derContext(num: number, content: Buffer, constructed = true): Buffer {
+  return derTag((constructed ? 0xa0 : 0x80) | num, content);
+}
+
+/** Build a real self-signed P-256 X.509 v3 certificate in DER format at runtime. */
+function makeLeafX509Der(options: {
+  commonName: string;
+  dnsSans: readonly string[];
+  isCa?: boolean;
+  notBeforeMs?: number;
+  notAfterMs?: number;
+}): { der: Buffer; spkiSha256: string } {
+  const { publicKey, signingKey } = makeP256SigningPair();
+  const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
+  const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
+
+  const sigAlg = derSeq(derOid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+  const name = derSeq(derSet(derSeq(derOid([0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from(options.commonName, "utf8")))));
+  const now = Date.now();
+  const validity = derSeq(
+    derUtcTime(new Date(options.notBeforeMs ?? now - 3_600_000)),
+    derUtcTime(new Date(options.notAfterMs ?? now + 86_400_000 * 30)),
+  );
+
+  const bcValue = options.isCa ? derSeq(Buffer.from([0x01, 0x01, 0xff])) : derSeq();
+  const extensions: Buffer[] = [
+    derSeq(derOid([0x55, 0x1d, 0x13]), Buffer.from([0x01, 0x01, 0xff]), derOctetString(bcValue)),
+  ];
+  if (options.dnsSans.length > 0) {
+    const sanList = options.dnsSans.map((nameItem) => derContext(2, Buffer.from(nameItem, "ascii"), false));
+    extensions.push(derSeq(derOid([0x55, 0x1d, 0x11]), derOctetString(derSeq(...sanList))));
+  }
+
+  const serial = randomBytes(8);
+  serial[0] = (serial[0]! & 0x7f) | 0x01;
+  const tbs = derSeq(
+    derContext(0, derInt(Buffer.from([0x02])), true),
+    derInt(serial),
+    sigAlg,
+    name,
+    validity,
+    name,
+    spkiDer,
+    derContext(3, derSeq(...extensions), true),
+  );
+  const sig = cryptoSign("sha256", tbs, signingKey);
+  const der = derSeq(tbs, sigAlg, derBitString(sig));
+  return { der, spkiSha256 };
+}
+
+function makePdnsClient(apiBaseUrl: string, authValue: string): PowerDnsClient {
+  return new PowerDnsClient({ apiBaseUrl, apiKey: authValue });
+}
+
+// --- Loopback PowerDNS API stub ---
+
+interface StubZoneState {
+  name: string;
+  serial: number;
+  dnssec: boolean;
+  rrsets: Array<{ name: string; type: string; ttl: number; records: Array<{ content: string; disabled: boolean }> }>;
+  cryptokeys: PowerDnsCryptokey[];
+}
+
+async function startPowerDnsStub(authHeaderValue: string) {
+  const zones = new Map<string, StubZoneState>();
+  let rectifyCalls = 0;
+  let patchCalls = 0;
+  let mutateKeyOnPatch = false;
+
+  const server: HttpServer = createHttpServer(async (req, res) => {
+    if (req.headers["x-api-key"] !== authHeaderValue) {
+      res.writeHead(401).end("unauthorized");
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const bodyText = Buffer.concat(chunks).toString("utf8");
+    const url = req.url ?? "/";
+
+    const zoneMatch = /^\/api\/v1\/servers\/localhost\/zones\/([^/]+)(\/(cryptokeys|rectify))?$/.exec(url);
+    if (!zoneMatch) {
+      res.writeHead(404).end("not found");
+      return;
+    }
+    const zoneName = decodeURIComponent(zoneMatch[1]!);
+    const sub = zoneMatch[3];
+    const zone = zones.get(zoneName);
+    if (!zone) {
+      res.writeHead(404).end("zone not found");
+      return;
+    }
+    if (sub === "cryptokeys" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(zone.cryptokeys));
+      return;
+    }
+    if (sub === "rectify" && req.method === "PUT") {
+      rectifyCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result: "Rectified" }));
+      return;
+    }
+    if (!sub && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(zone));
+      return;
+    }
+    if (!sub && req.method === "PATCH") {
+      patchCalls += 1;
+      const patch = JSON.parse(bodyText) as {
+        rrsets: Array<{
+          name: string;
+          type: string;
+          ttl?: number;
+          changetype: "REPLACE" | "DELETE";
+          records: Array<{ content: string; disabled: boolean }>;
+        }>;
+      };
+      for (const change of patch.rrsets) {
+        zone.rrsets = zone.rrsets.filter((r) => !(r.name === change.name && r.type === change.type));
+        if (change.changetype === "REPLACE") {
+          zone.rrsets.push({ name: change.name, type: change.type, ttl: change.ttl ?? 300, records: change.records });
+        }
+      }
+      zone.serial += 1;
+      if (mutateKeyOnPatch) {
+        const rotated = makeDnssecP256Key();
+        const ds2 = computeDsFromDnskey(zone.name, rotated.dnskey, 2);
+        const ds4 = computeDsFromDnskey(zone.name, rotated.dnskey, 4);
+        zone.cryptokeys = [
+          {
+            id: 2,
+            keytype: "csk",
+            active: true,
+            published: true,
+            flags: 257,
+            algorithm: "ECDSAP256SHA256",
+            bits: 256,
+            dnskey: `${rotated.dnskey.flags} ${rotated.dnskey.protocol} ${rotated.dnskey.algorithm} ${rotated.dnskey.publicKeyBase64}`,
+            ds: [formatDsString(ds2), formatDsString(ds4)],
+          },
+        ];
+      }
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(405).end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    zones,
+    rectifyCalls: () => rectifyCalls,
+    patchCalls: () => patchCalls,
+    setMutateKeyOnPatch: (val: boolean) => {
+      mutateKeyOnPatch = val;
+    },
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+function seedSignedZone(zoneName: string): { zone: StubZoneState; key: ReturnType<typeof makeDnssecP256Key> } {
+  const key = makeDnssecP256Key();
+  const ds2 = computeDsFromDnskey(zoneName, key.dnskey, 2);
+  const ds4 = computeDsFromDnskey(zoneName, key.dnskey, 4);
+  const zone: StubZoneState = {
+    name: zoneName,
+    serial: 10,
+    dnssec: true,
+    rrsets: [
+      {
+        name: zoneName,
+        type: "SOA",
+        ttl: 3600,
+        records: [{ content: `ns1.${zoneName} hostmaster.${zoneName} 10 10800 3600 604800 3600`, disabled: false }],
+      },
+      {
+        name: zoneName,
+        type: "NS",
+        ttl: 3600,
+        records: [{ content: `ns1.${zoneName}`, disabled: false }],
+      },
+      {
+        name: `unrelated.${zoneName}`,
+        type: "TXT",
+        ttl: 300,
+        records: [{ content: '"keep-untouched"', disabled: false }],
+      },
+    ],
+    cryptokeys: [
+      {
+        id: 1,
+        keytype: "csk",
+        active: true,
+        published: true,
+        flags: 257,
+        algorithm: "ECDSAP256SHA256",
+        bits: 256,
+        dnskey: `${key.dnskey.flags} ${key.dnskey.protocol} ${key.dnskey.algorithm} ${key.dnskey.publicKeyBase64}`,
+        ds: [formatDsString(ds2), formatDsString(ds4)],
+      },
+    ],
+  };
+  return { zone, key };
+}
+
+// --- Loopback signed UDP + TCP DNS wire server ---
+
+function encodeSoaRdata(mname: string, rname: string, serial: number): Uint8Array {
+  const m = encodeName(mname);
+  const r = encodeName(rname);
+  const timers = new Uint8Array(20);
+  const view = new DataView(timers.buffer);
+  view.setUint32(0, serial);
+  view.setUint32(4, 10800);
+  view.setUint32(8, 3600);
+  view.setUint32(12, 604800);
+  view.setUint32(16, 3600);
+  return new Uint8Array(Buffer.concat([m, r, timers]));
+}
+
+function encodeTlsaRdata(usage: number, selector: number, matchingType: number, hexDigest: string): Uint8Array {
+  const digest = Buffer.from(hexDigest, "hex");
+  return new Uint8Array(Buffer.concat([Buffer.from([usage, selector, matchingType]), digest]));
+}
+
+function signRrset(options: {
+  ownerName: string;
+  rrtype: number;
+  ttl: number;
+  rdatas: readonly Uint8Array[];
+  zone: string;
+  keyTag: number;
+  signingKey: KeyObject;
+  inception: number;
+  expiration: number;
+  tamper?: boolean;
+}): Uint8Array {
+  const labels = options.ownerName.toLowerCase().replace(/\.$/, "").split(".").length;
+  const rrsigMeta = {
+    typeCovered: options.rrtype,
+    algorithm: 13,
+    labels,
+    originalTtl: options.ttl,
+    expiration: options.expiration,
+    inception: options.inception,
+    keyTag: options.keyTag,
+    signerName: options.zone,
+  };
+  const signedData = buildRrsigSignedData({
+    ownerName: options.ownerName,
+    rrtype: options.rrtype,
+    rrsetCanonicalRdatas: options.rdatas,
+    rrsig: rrsigMeta,
+  });
+  const sig = Buffer.from(
+    cryptoSign("sha256", signedData, { key: options.signingKey, dsaEncoding: "ieee-p1363" }),
+  );
+  if (options.tamper) {
+    sig[0] = sig[0]! ^ 0xff;
+  }
+  const fixed = new Uint8Array(18);
+  const view = new DataView(fixed.buffer);
+  view.setUint16(0, rrsigMeta.typeCovered);
+  fixed[2] = rrsigMeta.algorithm;
+  fixed[3] = rrsigMeta.labels;
+  view.setUint32(4, rrsigMeta.originalTtl);
+  view.setUint32(8, rrsigMeta.expiration);
+  view.setUint32(12, rrsigMeta.inception);
+  view.setUint16(16, rrsigMeta.keyTag);
+  const signerWire = encodeName(options.zone);
+  return new Uint8Array(Buffer.concat([fixed, signerWire, sig]));
+}
+
+function encodeWireRr(name: string, type: number, ttl: number, rdata: Uint8Array): Buffer {
+  const ownerWire = Buffer.from(encodeName(name));
+  const hdr = Buffer.alloc(10);
+  hdr.writeUInt16BE(type, 0);
+  hdr.writeUInt16BE(1, 2);
+  hdr.writeUInt32BE(ttl, 4);
+  hdr.writeUInt16BE(rdata.length, 8);
+  return Buffer.concat([ownerWire, hdr, Buffer.from(rdata)]);
+}
+
+function parseQueryPacket(buf: Buffer): { id: number; rd: boolean; qname: string; qtype: number; questionBytes: Buffer } {
+  const id = buf.readUInt16BE(0);
+  const flags = buf.readUInt16BE(2);
+  const rd = Boolean(flags & 0x0100);
+  let offset = 12;
+  const labels: string[] = [];
+  while (offset < buf.length) {
+    const len = buf[offset]!;
+    offset += 1;
+    if (len === 0) break;
+    labels.push(buf.subarray(offset, offset + len).toString("ascii"));
+    offset += len;
+  }
+  const qtype = buf.readUInt16BE(offset);
+  const questionEnd = offset + 4;
+  return {
+    id,
+    rd,
+    qname: `${labels.join(".").toLowerCase()}.`,
+    qtype,
+    questionBytes: buf.subarray(12, questionEnd),
+  };
+}
+
+interface WireServerFaults {
+  aa?: boolean;
+  ra?: boolean;
+  tamperRrsigType?: number;
+  expireRrsigType?: number;
+  overrideTlsaOwner?: string;
+}
+
+async function startSignedWireServer(options: {
+  zone: string;
+  key: ReturnType<typeof makeDnssecP256Key>;
+  nowSeconds: number;
+  rrsets: Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>;
+  faults?: WireServerFaults;
+}) {
+  const faults: WireServerFaults = { ...(options.faults ?? {}) };
+
+  const buildReply = (queryBuf: Buffer): Buffer => {
+    const q = parseQueryPacket(queryBuf);
+    const key = `${q.qname}|${q.qtype}`;
+    const entry = options.rrsets.get(key);
+    const aa = faults.aa ?? true;
+    const ra = faults.ra ?? false;
+    const header = Buffer.alloc(12);
+    header.writeUInt16BE(q.id, 0);
+    const rcode = entry ? 0 : 3;
+    const respFlags = 0x8000 | (aa ? 0x0400 : 0) | (q.rd ? 0x0100 : 0) | (ra ? 0x0080 : 0) | rcode;
+    header.writeUInt16BE(respFlags, 2);
+    header.writeUInt16BE(1, 4);
+    if (!entry) {
+      header.writeUInt16BE(0, 6);
+      return Buffer.concat([header, q.questionBytes]);
+    }
+
+    const answerOwner =
+      q.qtype === DNS_TYPE_CODES.TLSA && faults.overrideTlsaOwner ? faults.overrideTlsaOwner : entry.name;
+    const expired = faults.expireRrsigType === q.qtype;
+    const rrsigRdata = signRrset({
+      ownerName: answerOwner,
+      rrtype: entry.type,
+      ttl: entry.ttl,
+      rdatas: entry.rdatas,
+      zone: options.zone,
+      keyTag: options.key.keyTag,
+      signingKey: options.key.signingKey,
+      inception: options.nowSeconds - 7200,
+      expiration: expired ? options.nowSeconds - 60 : options.nowSeconds + 86_400 * 7,
+      tamper: faults.tamperRrsigType === q.qtype,
+    });
+
+    const answerParts = [
+      ...entry.rdatas.map((rd) => encodeWireRr(answerOwner, entry.type, entry.ttl, rd)),
+      encodeWireRr(answerOwner, DNS_TYPE_CODES.RRSIG, entry.ttl, rrsigRdata),
+    ];
+    header.writeUInt16BE(answerParts.length, 6);
+    return Buffer.concat([header, q.questionBytes, ...answerParts]);
+  };
+
+  let tcpServer!: TcpServer;
+  let udpSocket!: dgram.Socket;
+  let port = 0;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    tcpServer = createTcpServer((socket) => {
+      let buf: Buffer = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const msgLen = buf.readUInt16BE(0);
+          if (buf.length < 2 + msgLen) break;
+          const query = buf.subarray(2, 2 + msgLen);
+          buf = buf.subarray(2 + msgLen);
+          const reply = buildReply(query);
+          const framed = Buffer.alloc(2 + reply.length);
+          framed.writeUInt16BE(reply.length, 0);
+          reply.copy(framed, 2);
+          socket.write(framed);
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = tcpServer.address();
+    assert.ok(addr && typeof addr !== "string");
+    port = addr.port;
+
+    udpSocket = dgram.createSocket("udp4");
+    const bound = await new Promise<boolean>((resolve) => {
+      udpSocket.once("error", () => resolve(false));
+      udpSocket.bind(port, "127.0.0.1", () => resolve(true));
+    });
+    if (bound) {
+      udpSocket.on("message", (msg, rinfo) => {
+        const reply = buildReply(msg);
+        udpSocket.send(reply, rinfo.port, rinfo.address);
+      });
+      break;
+    }
+    udpSocket.close();
+    await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+  }
+
+  return {
+    host: "127.0.0.1",
+    port,
+    faults,
+    close: async () => {
+      await new Promise<void>((resolve) => udpSocket.close(() => resolve()));
+      await new Promise<void>((resolve, reject) => tcpServer.close((err) => (err ? reject(err) : resolve())));
+    },
+  };
+}
+
+// --- Tests ---
+
+test("Leaf X.509 SAN validation and TLSA 3 1 1 pin derivation (single, dual overlap, and negative controls)", () => {
+  const leafA = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+  const leafB = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+
+  const single = buildEntranceTlsaRecords({ expectedHostname: "portal.example", certs: [leafA.der] });
+  assert.equal(single.owner, "_443._tcp.portal.example.");
+  assert.equal(single.records.length, 1);
+  assert.equal(single.records[0]!.usage, 3);
+  assert.equal(single.records[0]!.selector, 1);
+  assert.equal(single.records[0]!.matchingType, 1);
+  assert.equal(single.records[0]!.certificateAssociationData, leafA.spkiSha256);
+
+  const dual = buildEntranceTlsaRecords({ expectedHostname: "portal.example", certs: [leafA.der, leafB.der] });
+  assert.equal(dual.records.length, 2);
+  assert.deepEqual(
+    dual.records.map((r) => r.certificateAssociationData),
+    [leafA.spkiSha256, leafB.spkiSha256].sort(),
+  );
+
+  // SAN mismatch and wildcard SAN must be rejected.
+  const wrongSan = makeLeafX509Der({ commonName: "other.example", dnsSans: ["other.example"] });
+  assert.throws(
+    () => validateEntranceLeafCertificate({ cert: wrongSan.der, expectedHostname: "portal.example" }),
+    /leaf_cert_san_mismatch/,
+  );
+
+  const wildcardSan = makeLeafX509Der({ commonName: "*.example", dnsSans: ["*.example"] });
+  assert.throws(
+    () => validateEntranceLeafCertificate({ cert: wildcardSan.der, expectedHostname: "portal.example" }),
+    /leaf_cert_san_mismatch/,
+  );
+
+  // CA certificate must be rejected.
+  const caCert = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"], isCa: true });
+  assert.throws(
+    () => validateEntranceLeafCertificate({ cert: caCert.der, expectedHostname: "portal.example" }),
+    /leaf_cert_is_ca/,
+  );
+
+  // Pin count outside 1..2 must be rejected.
+  const leafC = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+  assert.throws(
+    () => buildEntranceTlsaRecords({ expectedHostname: "portal.example", certs: [] }),
+    /invalid_tlsa_pin_count/,
+  );
+  assert.throws(
+    () => buildEntranceTlsaRecords({ expectedHostname: "portal.example", certs: [leafA.der, leafB.der, leafC.der] }),
+    /invalid_tlsa_pin_count/,
+  );
+
+  // Wrong TLSA parameters (3 0 1 full cert selector, 2 1 1 wrong usage, 3 1 2 wrong matching type) rejected.
+  assert.throws(() => validateDaneEeSpkiSha256Tlsa(parseTlsaString(`3 0 1 ${leafA.spkiSha256}`)), /invalid_tlsa_selector/);
+  assert.throws(() => validateDaneEeSpkiSha256Tlsa(parseTlsaString(`2 1 1 ${leafA.spkiSha256}`)), /invalid_tlsa_usage/);
+  assert.throws(
+    () => validateDaneEeSpkiSha256Tlsa(parseTlsaString(`3 1 2 ${leafA.spkiSha256}`)),
+    /invalid_tlsa_matching_type/,
+  );
+});
+
+test("Deterministic entrance reconciler preserves SOA/NS/unrelated records and DS pair, and rejects collisions", async () => {
+  const stub = await startPowerDnsStub("stub-pdns-auth");
+  const pdns = makePdnsClient(stub.baseUrl, "stub-pdns-auth");
+  try {
+    const leaf1 = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+    const leaf2 = makeLeafX509Der({ commonName: "portal.example", dnsSans: ["portal.example"] });
+
+    // Missing zone must fail closed (requireExistingZone).
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.example",
+          ipv4Addresses: ["203.0.113.10"],
+          certs: [leaf1.der],
+        }),
+      /existing_zone_required/,
+    );
+
+    // Seed signed zone.
+    const seeded = seedSignedZone("example.");
+    stub.zones.set("example.", seeded.zone);
+    const initialDs = [
+      formatDsString(computeDsFromDnskey("example.", seeded.key.dnskey, 2)),
+      formatDsString(computeDsFromDnskey("example.", seeded.key.dnskey, 4)),
+    ].sort();
+
+    // Single-pin publish.
+    const r1 = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.example",
+      ipv4Addresses: ["203.0.113.10"],
+      certs: [leaf1.der],
+      ttl: 300,
+    });
+    assert.equal(r1.action, "patched");
+    assert.equal(r1.changedRrsetCount, 2);
+    assert.equal(r1.preservedRrsetCount, 3);
+    assert.deepEqual(r1.dsRecords.map(formatDsString).sort(), initialDs);
+
+    // Verify SOA, NS, and unrelated TXT were preserved verbatim.
+    const after1 = stub.zones.get("example.")!;
+    assert.ok(after1.rrsets.some((r) => r.name === "example." && r.type === "SOA"));
+    assert.ok(after1.rrsets.some((r) => r.name === "example." && r.type === "NS"));
+    assert.ok(after1.rrsets.some((r) => r.name === "unrelated.example." && r.type === "TXT"));
+
+    // Idempotent repeat -> unchanged.
+    const r2 = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.example",
+      ipv4Addresses: ["203.0.113.10"],
+      certs: [leaf1.der],
+      ttl: 300,
+    });
+    assert.equal(r2.action, "unchanged");
+    assert.equal(r2.changedRrsetCount, 0);
+
+    // Dual-pin rotation overlap.
+    const r3 = await reconcileEntranceRecords(pdns, {
+      hostname: "portal.example",
+      ipv4Addresses: ["203.0.113.10"],
+      certs: [leaf1.der, leaf2.der],
+      ttl: 300,
+    });
+    assert.equal(r3.action, "patched");
+    assert.equal(r3.changedRrsetCount, 1);
+    assert.deepEqual(r3.dsRecords.map(formatDsString).sort(), initialDs);
+
+    // CNAME collision at entrance hostname must be rejected.
+    const cnameZone = seedSignedZone("cnamezone.");
+    cnameZone.zone.rrsets.push({
+      name: "portal.cnamezone.",
+      type: "CNAME",
+      ttl: 300,
+      records: [{ content: "elsewhere.example.", disabled: false }],
+    });
+    stub.zones.set("cnamezone.", cnameZone.zone);
+    const leafCname = makeLeafX509Der({ commonName: "portal.cnamezone", dnsSans: ["portal.cnamezone"] });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.cnamezone",
+          ipv4Addresses: ["203.0.113.11"],
+          certs: [leafCname.der],
+        }),
+      /entrance_cname_collision/,
+    );
+
+    // Wildcard collision must be rejected.
+    const wildZone = seedSignedZone("wildzone.");
+    wildZone.zone.rrsets.push({
+      name: "*.wildzone.",
+      type: "A",
+      ttl: 300,
+      records: [{ content: "203.0.113.99", disabled: false }],
+    });
+    stub.zones.set("wildzone.", wildZone.zone);
+    const leafWild = makeLeafX509Der({ commonName: "portal.wildzone", dnsSans: ["portal.wildzone"] });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.wildzone",
+          ipv4Addresses: ["203.0.113.12"],
+          certs: [leafWild.der],
+        }),
+      /entrance_wildcard_collision/,
+    );
+
+    // Delegation collision must be rejected.
+    const delZone = seedSignedZone("delzone.");
+    delZone.zone.rrsets.push({
+      name: "portal.delzone.",
+      type: "NS",
+      ttl: 300,
+      records: [{ content: "ns1.other.", disabled: false }],
+    });
+    stub.zones.set("delzone.", delZone.zone);
+    const leafDel = makeLeafX509Der({ commonName: "portal.delzone", dnsSans: ["portal.delzone"] });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.delzone",
+          ipv4Addresses: ["203.0.113.13"],
+          certs: [leafDel.der],
+        }),
+      /entrance_delegation_collision/,
+    );
+
+    // SHA-384 DS mismatch in PowerDNS cryptokeys (with valid SHA-256 DS) must be rejected.
+    const badSha384Zone = seedSignedZone("bad384.");
+    const otherKey = makeDnssecP256Key();
+    const goodDs2 = computeDsFromDnskey("bad384.", badSha384Zone.key.dnskey, 2);
+    const wrongDs4 = computeDsFromDnskey("bad384.", otherKey.dnskey, 4);
+    badSha384Zone.zone.cryptokeys[0]!.ds = [formatDsString(goodDs2), formatDsString(wrongDs4)];
+    stub.zones.set("bad384.", badSha384Zone.zone);
+    const leafBad384 = makeLeafX509Der({ commonName: "portal.bad384", dnsSans: ["portal.bad384"] });
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.bad384",
+          ipv4Addresses: ["203.0.113.14"],
+          certs: [leafBad384.der],
+        }),
+      /pdns_ds_mismatch/,
+    );
+
+    // DS mutation during reconcile must fail closed.
+    stub.setMutateKeyOnPatch(true);
+    await assert.rejects(
+      () =>
+        reconcileEntranceRecords(pdns, {
+          hostname: "portal.example",
+          ipv4Addresses: ["203.0.113.10"],
+          certs: [leaf2.der],
+        }),
+      /key_rotation_invariant_violated/,
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test("UDP + TCP TLSA (52) wire queries, authoritative AA/RA enforcement, and offline RFC 4034/4035 chain verifier", async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const zone = "example.";
+  const hostname = "portal.example";
+  const fqdn = "portal.example.";
+  const tlsaOwner = "_443._tcp.portal.example.";
+  const key = makeDnssecP256Key();
+  const wrongKey = makeDnssecP256Key();
+  const parentDs = [
+    computeDsFromDnskey(zone, key.dnskey, 2),
+    computeDsFromDnskey(zone, key.dnskey, 4),
+  ];
+  const wrongParentDs = [
+    computeDsFromDnskey(zone, wrongKey.dnskey, 2),
+    computeDsFromDnskey(zone, wrongKey.dnskey, 4),
+  ];
+
+  const leaf1 = makeLeafX509Der({ commonName: hostname, dnsSans: [hostname] });
+  const leaf2 = makeLeafX509Der({ commonName: hostname, dnsSans: [hostname] });
+
+  const rrsets = new Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>([
+    [`${zone}|${DNS_TYPE_CODES.DNSKEY}`, { name: zone, type: DNS_TYPE_CODES.DNSKEY, ttl: 3600, rdatas: [dnskeyRdataBytes(key.dnskey)] }],
+    [`${zone}|${DNS_TYPE_CODES.SOA}`, { name: zone, type: DNS_TYPE_CODES.SOA, ttl: 3600, rdatas: [encodeSoaRdata("ns1.example.", "hostmaster.example.", 42)] }],
+    [`${zone}|${DNS_TYPE_CODES.NS}`, { name: zone, type: DNS_TYPE_CODES.NS, ttl: 3600, rdatas: [encodeName("ns1.example.")] }],
+    [`${fqdn}|${DNS_TYPE_CODES.A}`, { name: fqdn, type: DNS_TYPE_CODES.A, ttl: 300, rdatas: [encodeA("203.0.113.44")] }],
+    [`${tlsaOwner}|${DNS_TYPE_CODES.TLSA}`, { name: tlsaOwner, type: DNS_TYPE_CODES.TLSA, ttl: 300, rdatas: [encodeTlsaRdata(3, 1, 1, leaf1.spkiSha256)] }],
+  ]);
+
+  const srv = await startSignedWireServer({ zone, key, nowSeconds, rrsets });
+  try {
+    // Direct UDP and TCP TLSA (52) wire decode.
+    for (const queryFn of [queryDnsUdp, queryDnsTcp]) {
+      const res = await queryFn({ host: srv.host, port: srv.port, name: tlsaOwner, type: "TLSA", rd: false, dnssecOk: true });
+      assert.equal(res.rcode, "NOERROR");
+      assert.equal(res.aa, true);
+      assert.equal(res.ra, false);
+      const tlsa = res.answers.find((a) => a.type === DNS_TYPE_CODES.TLSA)?.decoded as ParsedTlsa | undefined;
+      assert.ok(tlsa);
+      assert.equal(tlsa.usage, 3);
+      assert.equal(tlsa.selector, 1);
+      assert.equal(tlsa.matchingType, 1);
+      assert.equal(tlsa.certificateAssociationData, leaf1.spkiSha256);
+    }
+
+    // probeAuthoritativeZoneHealth over both UDP and TCP with TLSA payload.
+    const health = await probeAuthoritativeZoneHealth({
+      host: srv.host,
+      port: srv.port,
+      zone,
+      transports: ["udp", "tcp"],
+      requiredPayloads: [
+        { name: fqdn, type: "A" },
+        { name: tlsaOwner, type: "TLSA" },
+      ],
+      nowSeconds,
+    });
+    assert.equal(health.dnssecValid, true);
+    assert.deepEqual(health.probedAddresses, ["127.0.0.1"]);
+
+    // Full DS -> DNSKEY -> SOA/NS/A/TLSA verification over UDP and TCP (single pin).
+    for (const transport of ["udp", "tcp"] as const) {
+      const verified = await probeEntranceDnssecChain({
+        host: srv.host,
+        port: srv.port,
+        transport,
+        hostname,
+        parentDs,
+        expectedSpkiSha256: [leaf1.spkiSha256],
+        expectedIpv4: ["203.0.113.44"],
+        nowSeconds,
+      });
+      assert.equal(verified.valid, true, `expected valid chain over ${transport}, got ${verified.errors.join(",")}`);
+      assert.equal(verified.matchedDsCount, 2);
+    }
+
+    // Dual-pin rotation overlap over TCP.
+    rrsets.set(`${tlsaOwner}|${DNS_TYPE_CODES.TLSA}`, {
+      name: tlsaOwner,
+      type: DNS_TYPE_CODES.TLSA,
+      ttl: 300,
+      rdatas: [
+        encodeTlsaRdata(3, 1, 1, leaf1.spkiSha256),
+        encodeTlsaRdata(3, 1, 1, leaf2.spkiSha256),
+      ],
+    });
+    const dualVerified = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "tcp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256, leaf2.spkiSha256],
+      expectedIpv4: ["203.0.113.44"],
+      nowSeconds,
+    });
+    assert.equal(dualVerified.valid, true);
+    assert.equal(dualVerified.observedTlsa.length, 2);
+
+    // Negative control 1: wrong TLSA selector (3 0 1 instead of 3 1 1).
+    rrsets.set(`${tlsaOwner}|${DNS_TYPE_CODES.TLSA}`, {
+      name: tlsaOwner,
+      type: DNS_TYPE_CODES.TLSA,
+      ttl: 300,
+      rdatas: [encodeTlsaRdata(3, 0, 1, leaf1.spkiSha256)],
+    });
+    const badSelector = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    assert.equal(badSelector.valid, false);
+    assert.ok(badSelector.errors.some((e) => e.includes("invalid_tlsa_selector")));
+
+    // Restore valid 3 1 1 TLSA.
+    rrsets.set(`${tlsaOwner}|${DNS_TYPE_CODES.TLSA}`, {
+      name: tlsaOwner,
+      type: DNS_TYPE_CODES.TLSA,
+      ttl: 300,
+      rdatas: [encodeTlsaRdata(3, 1, 1, leaf1.spkiSha256)],
+    });
+
+    // Negative control 2: wrong TLSA owner.
+    srv.faults.overrideTlsaOwner = "_8443._tcp.portal.example.";
+    const badOwner = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    srv.faults.overrideTlsaOwner = undefined;
+    assert.equal(badOwner.valid, false);
+    assert.ok(badOwner.errors.some((e) => e.includes("tlsa_wrong_owner")));
+
+    // Negative control 3: expired RRSIG on TLSA.
+    srv.faults.expireRrsigType = DNS_TYPE_CODES.TLSA;
+    const expiredSig = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    srv.faults.expireRrsigType = undefined;
+    assert.equal(expiredSig.valid, false);
+    assert.ok(expiredSig.errors.some((e) => e.includes("rrsig_expired_or_near_expiry")));
+
+    // Negative control 4: tampered RRSIG on TLSA.
+    srv.faults.tamperRrsigType = DNS_TYPE_CODES.TLSA;
+    const tamperedSig = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "tcp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    srv.faults.tamperRrsigType = undefined;
+    assert.equal(tamperedSig.valid, false);
+    assert.ok(tamperedSig.errors.some((e) => e.includes("cryptographic_signature_invalid")));
+
+    // Negative control 5: wrong parent DS.
+    const wrongDsRes = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs: wrongParentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    assert.equal(wrongDsRes.valid, false);
+    assert.ok(wrongDsRes.errors.some((e) => e.includes("ds_dnskey_mismatch")));
+
+    // Negative control 6: missing AA flag.
+    srv.faults.aa = false;
+    const missingAaHealth = await probeAuthoritativeZoneHealth({
+      host: srv.host,
+      port: srv.port,
+      zone,
+      transports: ["udp"],
+      requiredPayloads: [{ name: tlsaOwner, type: "TLSA" }],
+      nowSeconds,
+    });
+    assert.equal(missingAaHealth.dnssecValid, false);
+    const missingAaChain = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "udp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    srv.faults.aa = true;
+    assert.equal(missingAaChain.valid, false);
+    assert.ok(missingAaChain.errors.some((e) => e.includes("missing_aa_flag")));
+
+    // Negative control 7: unexpected RA flag.
+    srv.faults.ra = true;
+    const unexpectedRaHealth = await probeAuthoritativeZoneHealth({
+      host: srv.host,
+      port: srv.port,
+      zone,
+      transports: ["tcp"],
+      requiredPayloads: [{ name: tlsaOwner, type: "TLSA" }],
+      nowSeconds,
+    });
+    assert.equal(unexpectedRaHealth.dnssecValid, false);
+    const unexpectedRaChain = await probeEntranceDnssecChain({
+      host: srv.host,
+      port: srv.port,
+      transport: "tcp",
+      hostname,
+      parentDs,
+      expectedSpkiSha256: [leaf1.spkiSha256],
+      nowSeconds,
+    });
+    srv.faults.ra = false;
+    assert.equal(unexpectedRaChain.valid, false);
+    assert.ok(unexpectedRaChain.errors.some((e) => e.includes("unexpected_ra_flag")));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Zone sync runner config accepts TLSA in authorityProbe.requiredPayloads", () => {
+  const [admin, paymentToken, treasury] = [
+    `0x${"55".repeat(20)}`,
+    `0x${"66".repeat(20)}`,
+    `0x${"77".repeat(20)}`,
+  ] as const;
+  const source = {
+    schema: "pirate.shared-registry-source/4" as const,
+    protocolVersion: 4 as const,
+    sourceCommit: "a".repeat(40),
+    sourceSha256: sharedRegistryV4Build.sourceSha256,
+    abiSha256: sharedRegistryV4Build.abiSha256,
+    chainId: 6343 as const,
+    registry: `0x${"11".repeat(20)}`,
+    runtimeCodeHash: `0x${"22".repeat(32)}`,
+    deployment: {
+      blockNumber: "1",
+      blockHash: `0x${"33".repeat(32)}`,
+      transactionHash: `0x${"44".repeat(32)}`,
+    },
+    constructor: { admin, paymentToken, treasury },
+  };
+  const expectedSourceSha256 = sharedSourceSha256V4(source);
+  const parsed = parseZoneSyncConfig({
+    mode: "once",
+    tld: "example",
+    rpcUrl: "http://127.0.0.1:8545",
+    source,
+    expectedSourceSha256,
+    pdns: { apiBaseUrl: "http://127.0.0.1:8081", apiKey: "local-zone-sync-auth" },
+    zonePolicy: {
+      zone: "example.",
+      nameservers: ["ns1.example."],
+      glue: [],
+      delegations: [],
+    },
+    authorityProbe: {
+      endpoints: [{ host: "127.0.0.1", port: 5353 }],
+      requiredPayloads: [{ name: "_443._tcp.portal.example.", type: "TLSA" }],
+    },
+  });
+  assert.deepEqual(parsed.authorityProbe?.requiredPayloads, [
+    { name: "_443._tcp.portal.example.", type: "TLSA" },
+  ]);
+});
