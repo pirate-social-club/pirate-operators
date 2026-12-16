@@ -1,5 +1,7 @@
 # Create the four operator roles for a new installation
 
+The create route and duplicate refusal are unproven against the live provider. Do not use this command for a real installation until the recorded probe passes the create, duplicate refusal and both version 1 readbacks described below.
+
 Run `harness/create-install-roles.ts` once on the operator machine before preparing the installation plan and recognition profile. Assign a single operator to this run. The command creates four keys and stores them directly in Infisical. Only public identities, digests and per-role results go into local files. It cannot update or delete a secret.
 
 | Role | Public result | Use |
