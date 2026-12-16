@@ -1123,6 +1123,7 @@ test("surfaces the exact PowerDNS timeout code from a real stalled publish, hide
     `hns_custody_pdns_timeout: ${sentinel}`,
     `hns_custody_pdns_timeout_${sentinel}`,
     `${sentinel} hns_custody_pdns_timeout`,
+    `hns_custody_pdns_zone_serial_zero: ${sentinel}`,
   ]) {
     await assert.rejects(
       () =>
@@ -1136,4 +1137,62 @@ test("surfaces the exact PowerDNS timeout code from a real stalled publish, hide
     );
   }
   assert.equal(dnsQueries, 0);
+});
+
+test("names a zero PowerDNS zone serial exactly, writes nothing, and keeps other invalid serials generic", async (t) => {
+  const hsd = await startLoopbackHsdNode(
+    buildStandardHsdHandler({ chain: "regtest", blocks: 510, resource: buildResourceForKsk(makeP256Key(257)) }),
+  );
+  t.after(() => hsd.close());
+
+  const zonePath = `/api/v1/servers/localhost/zones/${GENERIC_ROOT}.`;
+  let serial: unknown = 0;
+  let pdnsRequests: string[] = [];
+  const pdnsServer = http.createServer((req, res) => {
+    pdnsRequests.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify(
+        req.url === zonePath
+          ? { name: `${GENERIC_ROOT}.`, serial, dnssec: true, rrsets: [] }
+          : [{ type: "ConfigSetting", name: "direct-dnskey", value: "yes" }],
+      ),
+    );
+  });
+  const pdnsListener = await listenLoopbackHttp(pdnsServer);
+  t.after(() => pdnsListener.close());
+
+  for (const [value, code] of [
+    [0, "hns_custody_pdns_zone_serial_zero"],
+    [-1, "hns_custody_challenge_publish_failed"],
+    ["0", "hns_custody_challenge_publish_failed"],
+    [null, "hns_custody_challenge_publish_failed"],
+  ] as const) {
+    serial = value;
+    pdnsRequests = [];
+    await assert.rejects(
+      () =>
+        gatherAndVerifyHnsCustodyProof({
+          mode: "retain",
+          root: GENERIC_ROOT,
+          expectedNsTargets: GENERIC_NS,
+          hsdNode: { nodeUrl: hsd.url, expectedNetwork: "regtest" },
+          dnsAuthority: {
+            host: "127.0.0.1",
+            port: 53,
+            queryDns: async () => {
+              throw new Error("unexpected_dns_query");
+            },
+          },
+          clock: () => 1_790_005_000,
+          publishChallenge: createPowerDnsCustodyChallengePublisher({
+            pdns: new PowerDnsClient({ apiBaseUrl: `http://127.0.0.1:${pdnsListener.port}`, apiKey: "pdns-fixture" }),
+            expectedZone: `${GENERIC_ROOT}.`,
+          }),
+        }),
+      (err: unknown) => err instanceof HnsCustodyGatherError && err.code === code && err.message === code,
+      String(value),
+    );
+    assert.deepEqual(pdnsRequests, ["GET /api/v1/servers/localhost/config", `GET ${zonePath}`]);
+  }
 });

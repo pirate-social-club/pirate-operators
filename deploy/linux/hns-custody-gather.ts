@@ -21,6 +21,7 @@ import type { DnskeyRecord, DsRecord } from "../../packages/community-names/hns-
 import {
   HNS_CUSTODY_PDNS_DIRECT_DNSKEY_REQUIRED,
   HNS_CUSTODY_PDNS_TIMEOUT,
+  HNS_CUSTODY_PDNS_ZONE_SERIAL_ZERO,
 } from "../../packages/community-names/hns-entrance-records.ts";
 import {
   DNS_TYPE_CODES,
@@ -825,6 +826,9 @@ async function gatherAndVerifyHnsCustodyProofInternal(
     }
     if (err instanceof Error && err.message === HNS_CUSTODY_PDNS_TIMEOUT) {
       throw new HnsCustodyGatherError(HNS_CUSTODY_PDNS_TIMEOUT);
+    }
+    if (err instanceof Error && err.message === HNS_CUSTODY_PDNS_ZONE_SERIAL_ZERO) {
+      throw new HnsCustodyGatherError(HNS_CUSTODY_PDNS_ZONE_SERIAL_ZERO);
     }
     if (err instanceof Error && err.message === "hns_custody_challenge_journal_lock_unavailable") {
       throw new HnsCustodyGatherError("hns_custody_challenge_journal_lock_unavailable");

@@ -652,6 +652,61 @@ test("deploy fails closed before Alchemy on profile mismatch, missing/wrong cred
   }
 });
 
+test("deploy retries only an unavailable live manifest, within a fixed bound, and never repeats the deploy", async (t) => {
+  for (const scenario of [
+    { label: "recovers", unavailable: 2, manifestReads: 3, code: undefined },
+    { label: "exhausted", unavailable: Infinity, manifestReads: 6, code: "operator_signing_manifest_unavailable" },
+    { label: "refused at once", unavailable: 0, manifestReads: 1, code: "operator_signing_closure_mismatch" },
+    { label: "refused after retry", unavailable: 1, manifestReads: 2, code: "operator_signing_closure_mismatch" },
+  ]) {
+    const f = await createFixture(t);
+    const pkgOut = await runOperatorSigningHelperCli(["--action", "package", "--config", f.configPath], {
+      packageHelper: f.mockPackageHelper,
+    });
+    let alchemyCalls = 0, manifestReads = 0;
+    const waits: number[] = [];
+    const live = f.makeLiveHelperFetch({
+      deployed: () => alchemyCalls > 0,
+      requestedUrls: [],
+      ...(scenario.code === "operator_signing_closure_mismatch"
+        ? { manifestOverride: { closureSha256: "0x" + "ee".repeat(32) } }
+        : {}),
+    });
+    const res = await captureOutput(() =>
+      runOperatorSigningHelperCli(["--action", "deploy", "--config", f.configPath, "--expected-profile", pkgOut.profileHash], {
+        env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() },
+        openSdk: async () => f.makeMockSdk({ cfCred: MOCK_CF_CRED, statePw: MOCK_STATE_PW }).sdk,
+        tokenPorts: { verify: f.makeVerifyTokenFetch(200), now: () => FIXED_NOW_MS },
+        fetch: (async (input, init) => {
+          if (alchemyCalls > 0 && String(input) === ORIGIN + OPERATOR_SIGNING_MANIFEST_PATH) {
+            manifestReads++;
+            if (manifestReads <= scenario.unavailable) return new Response("Not Found", { status: 404 });
+          }
+          return live(input, init);
+        }) as typeof fetch,
+        runAlchemy: async ({ cwd, env }) => {
+          alchemyCalls++;
+          await f.sealAlchemyState(cwd, env.PIRATE_WIZARD_STATE_PASSWORD!);
+        },
+        now: () => FIXED_NOW_MS,
+        wait: async (ms) => { waits.push(ms); },
+      }),
+    );
+    assert.equal(alchemyCalls, 1, scenario.label);
+    assert.equal(manifestReads, scenario.manifestReads, scenario.label);
+    assert.deepEqual(waits, Array(scenario.manifestReads - 1).fill(5_000), scenario.label);
+    await lstat(join(f.journalDir, `signing-helper-intent-${pkgOut.profileHash.slice(2)}.json`));
+    const completePath = join(f.journalDir, `signing-helper-complete-${pkgOut.profileHash.slice(2)}.json`);
+    if (scenario.code === undefined) {
+      assert.equal(res.ok, true, String(res.error));
+      await lstat(completePath);
+    } else {
+      assert.ok(res.error instanceof CommunityError && res.error.code === scenario.code, scenario.label);
+      await assert.rejects(lstat(completePath), { code: "ENOENT" }, scenario.label);
+    }
+  }
+});
+
 test("deploy and read-only verify succeed with real encrypted state readback and verifyOperatorSigningHelperPreflight (zero /health probes) and fail closed on drift", async (t) => {
   const f = await createFixture(t);
   const pkgOut = await runOperatorSigningHelperCli(["--action", "package", "--config", f.configPath], {

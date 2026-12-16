@@ -5,6 +5,7 @@ import "./node-network.ts";
 import { spawn } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { sha256, type Hex } from "viem";
@@ -23,6 +24,8 @@ const ACCOUNT_ID_RE = /^[a-f0-9]{32}$/;
 const PROJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOOPBACK_OPENER_RE = /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/;
 const STATE_PASSWORD_NAME = "PIRATE_WIZARD_STATE_PASSWORD";
+const POST_DEPLOY_PREFLIGHT_ATTEMPTS = 6;
+const POST_DEPLOY_PREFLIGHT_WAIT_MS = 5_000;
 
 export interface SigningHelperRequestConfig {
   identity: Parameters<typeof managedFreshStackIdentity>[0];
@@ -45,6 +48,7 @@ export interface SigningHelperCliPorts {
   fetch?: typeof fetch;
   runAlchemy?: (input: { cwd: string; env: Record<string, string>; args: string[] }) => Promise<void>;
   now?: () => number;
+  wait?: (ms: number) => Promise<void>;
 }
 
 async function protectedStep<T>(code: string, status: number, run: () => Promise<T>): Promise<T> {
@@ -211,6 +215,21 @@ function defaultRunAlchemy(input: { cwd: string; env: Record<string, string>; ar
   });
 }
 
+/** A new Worker origin can take a moment to answer. Repeat only the read-only
+ * preflight, only while the manifest is unavailable, and only a fixed number of times. */
+async function preflightAfterDeploy(
+  input: Parameters<typeof verifyOperatorSigningHelperPreflight>[0], wait: (ms: number) => Promise<void>,
+) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await verifyOperatorSigningHelperPreflight(input); }
+    catch (error) {
+      const unavailable = error instanceof CommunityError && error.code === "operator_signing_manifest_unavailable";
+      if (!unavailable || attempt >= POST_DEPLOY_PREFLIGHT_ATTEMPTS) throw error;
+    }
+    await wait(POST_DEPLOY_PREFLIGHT_WAIT_MS);
+  }
+}
+
 export async function runOperatorSigningHelperCli(argv = process.argv.slice(2), ports: SigningHelperCliPorts = {}) {
   const { values } = parseArgs({
     args: argv, strict: true, allowPositionals: false,
@@ -329,9 +348,9 @@ export async function runOperatorSigningHelperCli(argv = process.argv.slice(2), 
     (ports.runAlchemy ?? defaultRunAlchemy)({ cwd: local.deploymentDir, env: alchemyEnv, args: ["deploy", "--stage", "managed", "--no-input", "--yes"] }),
   );
   const state = await verifyEncryptedStateReadback(local.deploymentDir, req, local.closure, local.profile.operatorSigning, statePassword);
-  const preflight = await verifyOperatorSigningHelperPreflight({
+  const preflight = await preflightAfterDeploy({
     signingOrigin: local.closure.origin, expectedClosureSha256: local.closureSha256, openerOrigin: req.openerOrigin, fetch: send,
-  });
+  }, ports.wait ?? ((ms) => delay(ms)));
   const completeRef = await createJSON(req.journal, completeName, {
     schema: "pirate.operator-signing-helper-complete/1", intentSha256: `0x${intentRef.sha256}`,
     profileHash: local.profileHash, closureSha256: preflight.closureSha256, origin: preflight.origin,
