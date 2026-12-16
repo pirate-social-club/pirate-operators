@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import test from "node:test";
 import { promisify } from "node:util";
 import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
-import { launchManagedMachine, type MachinePorts } from "../harness/managed-machine.ts";
+import { launchManagedMachine, requireSecretMatch, type MachinePorts } from "../harness/managed-machine.ts";
 import { managedMachineFixture } from "./fixtures/managed-machine.ts";
 
 // Failure modes include a changed package or operation, mutable review input,
@@ -14,6 +14,49 @@ test("machine CLI rejects fresh creation before login or opening a config", asyn
     ["harness/managed-machine.ts", "--action", "deploy"], { env: {} }),
   (e: any) => e.code === 1 && e.stdout === "" &&
     e.stderr === '{"error":"machine_existing_operation_required"}\n');
+});
+
+// Failure modes include a refused machine login shape, a missing project, a
+// second project id that disagrees, another secret's record and a hidden value.
+test("a secret record must name the exact project, environment, path and key", () => {
+  const projectId = "11111111-2222-3333-4444-555555555555";
+  const other = "99999999-2222-3333-4444-555555555555";
+  const locator = {
+    projectId, environment: "staging", secretPath: "/services/pirate-machine-test/automation",
+    secretName: "CLOUDFLARE_API_TOKEN", includeImports: false, expandSecretReferences: false,
+  } as const;
+  const record = {
+    secretKey: "CLOUDFLARE_API_TOKEN", environment: "staging",
+    secretPath: "/services/pirate-machine-test/automation",
+    secretValue: "fixture-sensitive", secretValueHidden: false,
+  };
+  const observed = { ...record, workspace: projectId };
+  const accepted: [string, object][] = [
+    ["observed machine login shape", observed],
+    ["workspaceId only", { ...record, workspaceId: projectId }],
+    ["both equal", { ...observed, workspaceId: projectId }],
+  ];
+  for (const [name, item] of accepted)
+    assert.doesNotThrow(() => requireSecretMatch(item, locator), name);
+
+  const refused: [string, object][] = [
+    ["both missing", record],
+    ["wrong workspace", { ...record, workspace: other }],
+    ["wrong workspaceId", { ...record, workspaceId: other }],
+    ["conflict in workspaceId", { ...observed, workspaceId: other }],
+    ["conflict in workspace", { ...record, workspaceId: projectId, workspace: other }],
+    ["both wrong", { ...record, workspaceId: other, workspace: other }],
+    ["null beside a match", { ...observed, workspaceId: null }],
+    ["undefined beside a match", { ...observed, workspaceId: undefined }],
+    ["wrong name", { ...observed, secretKey: "ACRCLOUD_CATALOG_TOKEN" }],
+    ["wrong path", { ...observed, secretPath: "/services/other/automation" }],
+    ["wrong environment", { ...observed, environment: "prod" }],
+    ["hidden value", { ...observed, secretValueHidden: true }],
+  ];
+  for (const [name, item] of refused)
+    assert.throws(() => requireSecretMatch(item, locator), (error: unknown) =>
+      error instanceof CommunityError && error.code === "machine_custody_unavailable" &&
+      error.message === "machine_custody_unavailable" && error.cause === undefined, name);
 });
 
 test("a reviewed existing deployment binds one bounded machine handoff to its actual package", async t => {
