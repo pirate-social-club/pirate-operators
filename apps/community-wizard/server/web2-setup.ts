@@ -36,6 +36,7 @@ import {
   type Web2PublishingInputs,
   type Web2PublishingView,
 } from "./web2-publishing-setup.ts";
+import { requireWeb2ActivationCommunity } from "./web2-activation-community.ts";
 import {
   createWeb2ActivationSetup,
   type Web2ActivationHostPort,
@@ -125,6 +126,15 @@ import {
 } from "../../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityDeploymentProfile } from "../../../services/community-deployment-profile.ts";
 
+/** Actions that lead to, or accept, the owner's enrollment and installation approvals. */
+const OWNER_APPROVAL_ACTIONS = [
+  "prepare",
+  "resume-prepare",
+  "authorize",
+  "redeem",
+  "installation-prepare",
+  "install",
+];
 function inputAddress(value: unknown, role: "controller" | "publisher") {
   insist(
     typeof value === "string" &&
@@ -522,6 +532,31 @@ export async function createWeb2Setup(
    * not depend on later host observations, and a status-only reconcile
    * (stored as "reconcile") never blocks installing. */
   const registrationAmbiguous = () => registrationUnconfirmed(journal);
+  // The signed policy and the community key are fixed for this process, so one
+  // pass is enough. A refusal or failed read is never remembered.
+  let activationCommunityChecked = false;
+  /** Check the Learning and Dance pair until the owner approves installation.
+   * From then on the Wizard is how an installation or registration recovers,
+   * and activation-prepare still refuses a wrong pair. */
+  async function requireActivationCommunity() {
+    if (
+      activationCommunityChecked ||
+      journal.installationCommitment !== null ||
+      hasRegistration() ||
+      registrationAmbiguous()
+    )
+      return;
+    const key =
+      journal.plan?.profile.communityKey ??
+      journal.hostedOrigin?.binding.communityKey ??
+      preassignedCommunityKey;
+    await requireWeb2ActivationCommunity({
+      policy,
+      activation: input.activation,
+      communityId: key && directoryInstanceId(policy.deployment.chainId, key),
+    });
+    activationCommunityChecked = true;
+  }
   let approvalExpired = false;
   /** Ask the registrar for the current approval. It renews an expired one and
    * returns any other unchanged. True when there is a new one to sign. */
@@ -712,6 +747,15 @@ export async function createWeb2Setup(
     // allow read-only re-display of an already-saved install plan, and then
     // fence any other action while an install apply remains unconfirmed.
     assertWeb2RegistrationActionAllowed(journal, action);
+    if (OWNER_APPROVAL_ACTIONS.includes(action)) {
+      // Outside the step below, so a refusal leaves the saved journal unchanged.
+      busy = true;
+      try {
+        await requireActivationCommunity();
+      } finally {
+        busy = false;
+      }
+    }
     if (canRedisplaySavedInstallPlan(journal, action)) {
       exact(body, []);
       insist(input.installation, "web2_installation_unavailable", 503);
@@ -1606,6 +1650,8 @@ export async function createWeb2Setup(
     } catch {
       throw new CommunityError("web2_signing_unavailable", 503);
     }
+    // The browser offers Connect wallet only after this preflight passes.
+    await requireActivationCommunity();
     try {
       await (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
         signingOrigin,
