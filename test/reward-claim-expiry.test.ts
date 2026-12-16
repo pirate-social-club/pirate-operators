@@ -907,3 +907,369 @@ test("opening intent on poll=true and pending intent on poll=false expire with H
     await f.dispose();
   }
 });
+
+test("stuck opening intent blocks replay through 29s and recovers at 31s into a fresh 5-minute pending intent and accepted claim", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const singer = f.principals[0]!;
+    const context = {
+      communityId: rewardHash(730) as `0x${string}`,
+      origin: "https://community.example",
+    };
+    const sessionCookie = "9".repeat(64);
+    await f.settle("offer_opening_ttl_01", "61");
+    const offer = await f.store.offer("offer_opening_ttl_01");
+    const settledAt = offer.settled_at!;
+    await f.db
+      .prepare(
+        "INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES(?,?,?,?,?,?,?)",
+      )
+      .bind(
+        hashText(sessionCookie),
+        context.communityId,
+        context.origin,
+        singer.accountId,
+        "binding_0",
+        "csrf_opening_ttl",
+        Date.now() + 365 * 24 * 60 * 60 * 1000,
+      )
+      .run();
+
+    let openCalls = 0;
+    let failOpen = true;
+    const openedExpiresAt: number[] = [];
+    const ports = {
+      db: f.db,
+      profile: rewardTestProfile,
+      chain: f.chain,
+      verification: {
+        open: async (...args: Parameters<typeof f.provider.open>) => {
+          openCalls += 1;
+          openedExpiresAt.push(args[4]);
+          if (failOpen) {
+            throw new CommunityError("very_transport_uncertain", 503);
+          }
+          return f.provider.open(...args);
+        },
+        subject: f.provider.subject,
+      },
+      sources: f.sources,
+      now: f.now,
+      songs: async () => [{ songKey: rewardHash(500), title: "Opening TTL song" }],
+    };
+    async function call(path: string, method = "GET", body: unknown = {}) {
+      const headers = new Headers({
+        cookie: `__Host-community_session=${sessionCookie}`,
+      });
+      if (method !== "GET") {
+        headers.set("origin", context.origin);
+        headers.set("content-type", "application/json");
+        headers.set("x-csrf-token", "csrf_opening_ttl");
+      }
+      try {
+        return (await rewardsCommunityApi(
+          new Request(context.origin + path, {
+            method,
+            headers,
+            ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
+          }),
+          ports,
+          context,
+          new Headers(),
+        ))!;
+      } catch (error) {
+        if (error instanceof CommunityError)
+          return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    }
+
+    const t0 = settledAt + 60_000;
+    f.setNow(t0);
+    const creditsRes = await call("/api/rewards/credits");
+    assert.equal(creditsRes.status, 200);
+    const creditsBody = (await creditsRes.json()) as {
+      items: { credit_id: string }[];
+    };
+    const creditId = creditsBody.items[0]!.credit_id;
+
+    // Uncertain provider.open() 503 leaves a durable opening intent with a 30s TTL.
+    const failedOpenRes = await call(
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(failedOpenRes.status, 503);
+    assert.equal(openCalls, 1);
+    assert.equal(openedExpiresAt[0], t0 + 300_000);
+
+    // Even once the provider is healthy, immediate and repeated click-storm retries
+    // at +0s, +5s, and +29s return state='opening', launch_url=null without replaying open().
+    failOpen = false;
+    let stuckIntentId: string | null = null;
+    for (const offsetMs of [0, 5_000, 5_000, 29_000]) {
+      f.setNow(t0 + offsetMs);
+      const retryRes = await call(
+        "/api/rewards/claim-verification-intents",
+        "POST",
+      );
+      assert.equal(retryRes.status, 200);
+      const retryView = (await retryRes.json()) as {
+        intent_id: string;
+        state: string;
+        launch_url: string | null;
+        expires_at: number;
+      };
+      if (stuckIntentId === null) stuckIntentId = retryView.intent_id;
+      assert.equal(retryView.intent_id, stuckIntentId);
+      assert.equal(retryView.state, "opening");
+      assert.equal(retryView.launch_url, null);
+      assert.equal(retryView.expires_at, t0 + 30_000);
+      assert.equal(openCalls, 1);
+    }
+
+    // At +31s, a new intent request expires the stuck opening row (clearing key_hex)
+    // and opens a fresh pending intent with the 5-minute scan window.
+    const tRecover = t0 + 31_000;
+    f.setNow(tRecover);
+    const freshRes = await call(
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(freshRes.status, 200);
+    const freshView = (await freshRes.json()) as {
+      intent_id: string;
+      state: string;
+      launch_url: string | null;
+      expires_at: number;
+    };
+    assert.notEqual(freshView.intent_id, stuckIntentId);
+    assert.equal(freshView.state, "pending");
+    assert.ok(freshView.launch_url?.startsWith("veros://verify?"));
+    assert.equal(freshView.expires_at, tRecover + 300_000);
+    assert.equal(openCalls, 2);
+    assert.equal(openedExpiresAt[1], tRecover + 300_000);
+
+    const expiredOpeningRow = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url FROM reward_verification_intents WHERE intent_id=?",
+        stuckIntentId!,
+      )
+      .first<{ state: string; key_hex: string; launch_url: string }>();
+    assert.deepEqual(expiredOpeningRow, {
+      state: "expired",
+      key_hex: "",
+      launch_url: "",
+    });
+
+    // Complete verification on the fresh intent and claim the reward credit.
+    f.subjects.set("provider_1", "4004");
+    const completeRes = await call(
+      `/api/rewards/verification-intents/${freshView.intent_id}/complete`,
+      "POST",
+    );
+    assert.equal(completeRes.status, 200);
+    assert.equal(
+      ((await completeRes.json()) as { state: string }).state,
+      "verified",
+    );
+
+    const claimRes = await call(
+      `/api/rewards/credits/${creditId}/claim`,
+      "POST",
+    );
+    assert.equal(claimRes.status, 200);
+    assert.equal(
+      ((await claimRes.json()) as { outcome: string }).outcome,
+      "accepted",
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("late provider.open() resolving after the 30s opening window cannot revive an expired opening intent into pending", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const singer = f.principals[0]!;
+    const context = {
+      communityId: rewardHash(731) as `0x${string}`,
+      origin: "https://community.example",
+    };
+    const sessionCookie = "8".repeat(64);
+    await f.settle("offer_opening_late_01", "62");
+    const offer = await f.store.offer("offer_opening_late_01");
+    const settledAt = offer.settled_at!;
+    await f.db
+      .prepare(
+        "INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES(?,?,?,?,?,?,?)",
+      )
+      .bind(
+        hashText(sessionCookie),
+        context.communityId,
+        context.origin,
+        singer.accountId,
+        "binding_0",
+        "csrf_opening_late",
+        Date.now() + 365 * 24 * 60 * 60 * 1000,
+      )
+      .run();
+
+    let openCalls = 0;
+    let markFirstOpenStarted!: () => void;
+    const firstOpenStarted = new Promise<void>((resolve) => {
+      markFirstOpenStarted = resolve;
+    });
+    let releaseFirstOpen!: () => void;
+    const firstOpenGate = new Promise<void>((resolve) => {
+      releaseFirstOpen = resolve;
+    });
+
+    const ports = {
+      db: f.db,
+      profile: rewardTestProfile,
+      chain: f.chain,
+      verification: {
+        open: async (...args: Parameters<typeof f.provider.open>) => {
+          openCalls += 1;
+          if (openCalls === 1) {
+            markFirstOpenStarted();
+            await firstOpenGate;
+          }
+          return f.provider.open(...args);
+        },
+        subject: f.provider.subject,
+      },
+      sources: f.sources,
+      now: f.now,
+      songs: async () => [{ songKey: rewardHash(500), title: "Late open song" }],
+    };
+    async function call(path: string, method = "GET", body: unknown = {}) {
+      const headers = new Headers({
+        cookie: `__Host-community_session=${sessionCookie}`,
+      });
+      if (method !== "GET") {
+        headers.set("origin", context.origin);
+        headers.set("content-type", "application/json");
+        headers.set("x-csrf-token", "csrf_opening_late");
+      }
+      try {
+        return (await rewardsCommunityApi(
+          new Request(context.origin + path, {
+            method,
+            headers,
+            ...(method !== "GET" ? { body: JSON.stringify(body) } : {}),
+          }),
+          ports,
+          context,
+          new Headers(),
+        ))!;
+      } catch (error) {
+        if (error instanceof CommunityError)
+          return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    }
+
+    // Start first claim intent at t0; provider.open() stalls past the 30s opening TTL.
+    const t0 = settledAt + 60_000;
+    f.setNow(t0);
+    const firstPostPromise = call(
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    await firstOpenStarted;
+
+    // Advance to t0 + 31s before releasing the stalled open() (non-raced late return).
+    const tLate = t0 + 31_000;
+    f.setNow(tLate);
+    releaseFirstOpen();
+
+    const firstRes = await firstPostPromise;
+    assert.equal(firstRes.status, 200);
+    const firstView = (await firstRes.json()) as {
+      intent_id: string;
+      state: string;
+      launch_url: string | null;
+      expires_at: number;
+    };
+    assert.equal(firstView.state, "expired");
+    assert.equal(firstView.launch_url, null);
+    assert.equal(firstView.expires_at, t0 + 30_000);
+    assert.equal(openCalls, 1);
+
+    // The late open() must not revive the expired opening row into pending.
+    const firstRowBeforeRetry = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url, provider_id FROM reward_verification_intents WHERE intent_id=?",
+        firstView.intent_id,
+      )
+      .first<{
+        state: string;
+        key_hex: string;
+        launch_url: string;
+        provider_id: string;
+      }>();
+    assert.deepEqual(firstRowBeforeRetry, {
+      state: "expired",
+      key_hex: "",
+      launch_url: "",
+      provider_id: "",
+    });
+    const pendingBeforeRetry = await f.store
+      .statement(
+        "SELECT intent_id FROM reward_verification_intents WHERE program_id=? AND account_id=? AND state='pending'",
+        rewardTestProfile.programId,
+        singer.accountId,
+      )
+      .all<{ intent_id: string }>();
+    assert.deepEqual(pendingBeforeRetry.results, []);
+
+    // A subsequent Claim at 31s creates a second pending intent while the first stays expired.
+    const secondRes = await call(
+      "/api/rewards/claim-verification-intents",
+      "POST",
+    );
+    assert.equal(secondRes.status, 200);
+    const secondView = (await secondRes.json()) as {
+      intent_id: string;
+      state: string;
+      launch_url: string | null;
+      expires_at: number;
+    };
+    assert.notEqual(secondView.intent_id, firstView.intent_id);
+    assert.equal(secondView.state, "pending");
+    assert.ok(secondView.launch_url?.startsWith("veros://verify?"));
+    assert.equal(secondView.expires_at, tLate + 300_000);
+    assert.equal(openCalls, 2);
+
+    const firstRowAfterRetry = await f.store
+      .statement(
+        "SELECT state, key_hex, launch_url, provider_id FROM reward_verification_intents WHERE intent_id=?",
+        firstView.intent_id,
+      )
+      .first<{
+        state: string;
+        key_hex: string;
+        launch_url: string;
+        provider_id: string;
+      }>();
+    assert.deepEqual(firstRowAfterRetry, {
+      state: "expired",
+      key_hex: "",
+      launch_url: "",
+      provider_id: "",
+    });
+    const pendingAfterRetry = await f.store
+      .statement(
+        "SELECT intent_id FROM reward_verification_intents WHERE program_id=? AND account_id=? AND state='pending'",
+        rewardTestProfile.programId,
+        singer.accountId,
+      )
+      .all<{ intent_id: string }>();
+    assert.deepEqual(pendingAfterRetry.results, [
+      { intent_id: secondView.intent_id },
+    ]);
+  } finally {
+    await f.dispose();
+  }
+});

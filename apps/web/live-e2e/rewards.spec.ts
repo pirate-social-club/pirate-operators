@@ -789,7 +789,7 @@ test("opening intent with null launch_url stops polling, clears modal, and resto
   await page.getByRole("button", { name: "Scan palm", exact: true }).click();
   await expect(
     page.getByText(
-      "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+      "That did not open. Press Claim again in a moment.",
       { exact: true },
     ),
   ).toBeVisible();

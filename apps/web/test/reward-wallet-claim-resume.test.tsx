@@ -630,7 +630,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(host1.textContent).toContain(
-        "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+        "That did not open. Press Claim again in a moment.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
@@ -669,7 +669,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(host2.textContent).toContain(
-        "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again.",
+        "That did not open. Press Claim again in a moment.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
