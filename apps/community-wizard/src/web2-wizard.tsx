@@ -52,13 +52,14 @@ import {
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
-import { SetupNav, type SetupStep } from "./setup/setup-shell.tsx";
+import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
   classifyObserveFailure,
   isActivationPendingError,
   isRecoverableSavedInstallView,
+  isStaleSafeObserveError,
   isWeb2SessionEnded,
   shouldPollWeb2State,
   stoppedFailureFromError,
@@ -130,7 +131,7 @@ const walletError = (code: string) =>
     code,
   );
 
-export function Web2Wizard() {
+export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const api = createWeb2WizardClient();
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
@@ -186,6 +187,8 @@ export function Web2Wizard() {
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   const [signingPreflight, setSigningPreflight] = createSignal<"idle" | "checking" | "ready" | "unavailable" | "missing">("idle");
   const [signingPreflightOrigin, setSigningPreflightOrigin] = createSignal<string | null>(null);
+  /** The preflight is repeating until the network's safe block is recent. */
+  const [networkWaiting, setNetworkWaiting] = createSignal(false);
   let signingPreflightAttempt = 0;
   const [installing, setInstalling] = createSignal(false);
   const attempted = new Set<string>();
@@ -298,6 +301,7 @@ export function Web2Wizard() {
     try {
       const next = await api.send("signing-preflight", { openerOrigin: window.location.origin }, current);
       if (attempt !== signingPreflightAttempt) return;
+      setNetworkWaiting(false);
       if (next.view.signingOrigin !== targetOrigin) {
         setRawSnapshot((prev) => (prev ? { ...prev, view: { ...prev.view, signingOrigin: next.view.signingOrigin } } : prev));
         setSigningPreflightOrigin(null);
@@ -306,9 +310,31 @@ export function Web2Wizard() {
       }
       setSigningPreflightOrigin(targetOrigin);
       setSigningPreflight("ready");
-    } catch {
+    } catch (e) {
       if (attempt !== signingPreflightAttempt) return;
       setSigningPreflightOrigin(null);
+      // Only a fresh setup waits or stops here. A continuing one may be
+      // recovering an installation or registration, which this must not cover.
+      if (!continuation() && isStaleSafeObserveError(e)) {
+        setNetworkWaiting(true);
+        // Leaving the wallet page starts a new attempt number and ends this.
+        window.setTimeout(() => {
+          if (attempt === signingPreflightAttempt) void checkSigningPreflight();
+        }, ACTIVATION_OBSERVE_MS);
+        return;
+      }
+      setNetworkWaiting(false);
+      const stopped = stoppedFailureFromError(e);
+      if (
+        !continuation() &&
+        (e as { status?: unknown }).status === 409 &&
+        stopped.code?.startsWith("web2_activation_")
+      ) {
+        // Try again reads fresh state, and idle lets that start a new check.
+        setSigningPreflight("idle");
+        setFailure(stopped);
+        return;
+      }
       setSigningPreflight("unavailable");
     }
   }
@@ -381,8 +407,9 @@ export function Web2Wizard() {
   const send = (action: Web2Action, input: Record<string, unknown> = {}) =>
     api.send(action, input, snapshot()!);
 
+  // The opening check has just read this snapshot, so do not read it again.
   onSettled(() => {
-    void perform(() => api.state(), { readOnly: true });
+    void perform(async () => props.opening, { readOnly: true });
   });
   createEffect(
     () => ({
@@ -1775,6 +1802,18 @@ export function Web2Wizard() {
                 <Switch>
                   <Match when={!view()!.serverPublisher}>
                     <StatusPage kind="cant-continue" />
+                  </Match>
+                  <Match when={networkWaiting()}>
+                    <SetupShell step="approve">
+                      <SetupHeading
+                        line="This wallet controls your community."
+                        onBack={() => go("speech")}
+                        title="Connect your wallet"
+                      />
+                      <p class="text-base leading-6 text-muted-foreground" role="status">
+                        Waiting for network confirmation…
+                      </p>
+                    </SetupShell>
                   </Match>
                   <Match when={true}>
                     <ConnectWalletPage
