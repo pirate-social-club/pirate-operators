@@ -22,7 +22,13 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { promisify } from "node:util";
-import { canonical, exact, insist, object } from "../../packages/community/common.ts";
+import {
+  canonical,
+  CommunityError,
+  exact,
+  insist,
+  object,
+} from "../../packages/community/common.ts";
 import {
   buildLocalInstallationCandidate,
   type CandidateBuildOptions,
@@ -469,10 +475,14 @@ async function createDeterministicTarArchive(
           stdio: ["ignore", handle.fd, "ignore"],
         },
       );
-      child.on("error", reject);
-      child.on("close", (code) => {
+      child.on("error", () =>
+        reject(new CommunityError("web2_release_build_tar_spawn_failed", 409)),
+      );
+      child.on("close", (code, signal) => {
         if (code === 0) resolve();
-        else reject(new Error("web2_release_build_tar_failed"));
+        else if (signal !== null)
+          reject(new CommunityError("web2_release_build_tar_signaled", 409));
+        else reject(new CommunityError("web2_release_build_tar_failed", 409));
       });
     });
     await handle.sync();
@@ -584,6 +594,64 @@ const defaultCommandRunner: Web2CommandRunner = async (
   return { stdout: res.stdout, stderr: res.stderr };
 };
 
+type OciCommandPhase =
+  | "context_tar"
+  | "build"
+  | "inspect"
+  | "smoke_create"
+  | "smoke_start";
+
+type OciCommandFailureCause =
+  | "timeout"
+  | "output_limit"
+  | "signaled"
+  | "spawn_failed"
+  | "exit_failed"
+  | "failed";
+
+function classifyOciCommandFailure(error: unknown): OciCommandFailureCause {
+  if (error !== null && typeof error === "object") {
+    const err = error as {
+      code?: unknown;
+      killed?: unknown;
+      signal?: unknown;
+      name?: unknown;
+    };
+    if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      return "output_limit";
+    }
+    if (
+      err.code === "ETIMEDOUT" ||
+      err.name === "TimeoutError" ||
+      err.killed === true
+    ) {
+      return "timeout";
+    }
+    if (typeof err.code === "string" && err.code.length > 0) {
+      return "spawn_failed";
+    }
+    if (typeof err.signal === "string" && err.signal.length > 0) {
+      return "signaled";
+    }
+    if (typeof err.code === "number" && err.code !== 0) {
+      return "exit_failed";
+    }
+  }
+  return "failed";
+}
+
+async function runClassifiedOciCommand<T>(
+  phase: OciCommandPhase,
+  action: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    const cause = classifyOciCommandFailure(error);
+    throw new CommunityError(`web2_release_build_oci_${phase}_${cause}`, 409);
+  }
+}
+
 async function runOciBuildAndSmoke(input: {
   commandRunner: Web2CommandRunner;
   dockerfilePath: string;
@@ -602,49 +670,69 @@ async function runOciBuildAndSmoke(input: {
   const iidFile = join(contextDir, ".image-id");
   let smokeContainer = "";
   try {
-    await execFileAsync(
-      PINNED_TAR_BINARY,
-      [
-        "--no-same-owner",
-        "--preserve-permissions",
-        "-xf",
-        input.archivePath,
-        "-C",
-        contextDir,
-      ],
-      { env: SANITIZED_ENV, maxBuffer: 4 * 1024 * 1024 },
+    await runClassifiedOciCommand("context_tar", () =>
+      execFileAsync(
+        PINNED_TAR_BINARY,
+        [
+          "--no-same-owner",
+          "--preserve-permissions",
+          "-xf",
+          input.archivePath,
+          "-C",
+          contextDir,
+        ],
+        { env: SANITIZED_ENV, maxBuffer: 4 * 1024 * 1024 },
+      ),
     );
     await copyFile(input.dockerfilePath, join(contextDir, "Dockerfile"));
 
-    await input.commandRunner(
-      PINNED_DOCKER_BINARY,
-      [
-        "build",
-        "--network=none",
-        "--tag",
-        input.imageTag,
-        "--file",
-        join(contextDir, "Dockerfile"),
-        "--iidfile",
-        iidFile,
-        contextDir,
-      ],
-      { env: SANITIZED_ENV, timeout: 600_000 },
+    await runClassifiedOciCommand("build", () =>
+      input.commandRunner(
+        PINNED_DOCKER_BINARY,
+        [
+          "build",
+          "--network=none",
+          "--tag",
+          input.imageTag,
+          "--file",
+          join(contextDir, "Dockerfile"),
+          "--iidfile",
+          iidFile,
+          contextDir,
+        ],
+        { env: SANITIZED_ENV, timeout: 600_000 },
+      ),
     );
 
-    const imageId = (await readFile(iidFile, "utf8")).trim();
+    let imageId: string;
+    try {
+      imageId = (await readFile(iidFile, "utf8")).trim();
+    } catch {
+      throw new CommunityError("web2_release_build_oci_image_id_missing", 409);
+    }
     insist(
       /^sha256:[a-f0-9]{64}$/.test(imageId),
       "web2_release_build_oci_image_id_invalid",
       409,
     );
 
-    const inspectRes = await input.commandRunner(
-      PINNED_DOCKER_BINARY,
-      ["image", "inspect", "--format", "{{json .}}", imageId],
-      { env: SANITIZED_ENV, timeout: 30_000 },
+    const inspectRes = await runClassifiedOciCommand("inspect", () =>
+      input.commandRunner(
+        PINNED_DOCKER_BINARY,
+        ["image", "inspect", "--format", "{{json .}}", imageId],
+        { env: SANITIZED_ENV, timeout: 30_000 },
+      ),
     );
-    const inspected = object(JSON.parse(inspectRes.stdout.trim()));
+    let parsedInspect: unknown;
+    try {
+      parsedInspect = JSON.parse(inspectRes.stdout.trim());
+    } catch {
+      throw new CommunityError(
+        "web2_release_build_oci_inspect_invalid_json",
+        409,
+      );
+    }
+    const inspected = object(parsedInspect);
     const configObj = object(inspected.Config);
     insist(
       inspected.Id === imageId &&
@@ -660,24 +748,26 @@ async function runOciBuildAndSmoke(input: {
       409,
     );
 
-    const createRes = await input.commandRunner(
-      PINNED_DOCKER_BINARY,
-      [
-        "container",
-        "create",
-        "--pull=never",
-        "--network",
-        "none",
-        "--read-only",
-        "--user",
-        `${input.uid}:${input.gid}`,
-        "--entrypoint",
-        `${input.installedReleasePath}/toolchain/node`,
-        imageId,
-        "-e",
-        CA_SMOKE_SCRIPT,
-      ],
-      { env: SANITIZED_ENV, timeout: 30_000 },
+    const createRes = await runClassifiedOciCommand("smoke_create", () =>
+      input.commandRunner(
+        PINNED_DOCKER_BINARY,
+        [
+          "container",
+          "create",
+          "--pull=never",
+          "--network",
+          "none",
+          "--read-only",
+          "--user",
+          `${input.uid}:${input.gid}`,
+          "--entrypoint",
+          `${input.installedReleasePath}/toolchain/node`,
+          imageId,
+          "-e",
+          CA_SMOKE_SCRIPT,
+        ],
+        { env: SANITIZED_ENV, timeout: 30_000 },
+      ),
     );
     const candidateContainer = createRes.stdout.trim();
     insist(
@@ -686,10 +776,12 @@ async function runOciBuildAndSmoke(input: {
       409,
     );
     smokeContainer = candidateContainer;
-    await input.commandRunner(
-      PINNED_DOCKER_BINARY,
-      ["container", "start", "--attach", smokeContainer],
-      { env: SANITIZED_ENV, timeout: 30_000 },
+    await runClassifiedOciCommand("smoke_start", () =>
+      input.commandRunner(
+        PINNED_DOCKER_BINARY,
+        ["container", "start", "--attach", smokeContainer],
+        { env: SANITIZED_ENV, timeout: 30_000 },
+      ),
     );
     return { imageId, caSmokePassed: true };
   } finally {

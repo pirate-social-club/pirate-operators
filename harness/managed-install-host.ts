@@ -76,7 +76,10 @@ export async function seal(config: InstallConfig, initialized: Hex, body: Instal
       body, trust: config.inputsTrust, keyReference: config.inputsTrust.keyId, generation: 1,
       signing: { async withSecret(_ref, _generation, action) {
         const bytes = await readBytes(signer, 4096);
-        try { return await action(bytes); } finally { bytes.fill(0); }
+        try {
+          requireOwnerGrantTime(body.registration.body.grant);
+          return await action(bytes);
+        } finally { bytes.fill(0); }
       } },
     });
     packet = { commitment, initialized, record };

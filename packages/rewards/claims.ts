@@ -313,14 +313,16 @@ export class RewardClaims {
       await this.expireIntent(id);
       row = { ...row, state: "expired", launch_url: "" };
     }
-    if (poll && row.state === "pending") {
-      // Never poll the external provider for an already-open intent after the
-      // last eligible unclaimed credit has expired.
-      const prePollStatus = await this.unclaimedStatus(principal, this.now());
-      if (prePollStatus !== "eligible") {
+    if (row.state === "opening" || row.state === "pending") {
+      // Never retain or poll an already-open intent after the last eligible
+      // unclaimed credit is no longer available.
+      const status = await this.unclaimedStatus(principal, this.now());
+      if (status !== "eligible") {
         await this.expireIntent(id);
-        this.refuseIneligible(prePollStatus);
+        this.refuseIneligible(status);
       }
+    }
+    if (poll && row.state === "pending") {
       const { scope, externalNullifier } = rewardProgramScope(
         this.store.program,
       );

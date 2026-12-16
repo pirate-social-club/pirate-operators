@@ -202,17 +202,13 @@ export class RewardPayments {
       const credits = (
         await this.store
           .statement(
-            "SELECT * FROM reward_credits WHERE program_id=? AND account_id=? AND claim_state='accepted' AND payment_id IS NULL AND paid_atomic='0' ORDER BY credit_id LIMIT 51",
+            "SELECT * FROM reward_credits WHERE program_id=? AND account_id=? AND claim_state='accepted' AND payment_id IS NULL AND paid_atomic='0' ORDER BY credit_id LIMIT 50",
             this.store.program,
             accountId,
           )
           .all<import("./store.ts").CreditRow>()
       ).results;
-      insist(
-        credits.length > 0 && credits.length <= 50,
-        "reward_payment_credit_limit",
-        409,
-      );
+      insist(credits.length > 0, "reward_payment_credit_limit", 409);
       const recipient = credits[0].wallet;
       insist(
         recipient !== this.store.profile.payoutWallet &&

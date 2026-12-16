@@ -124,8 +124,11 @@ export function VeryClaimPresentation(props: {
   onCheck: () => void;
   onCancel: () => void;
 }) {
-  const safeLaunchUrl = () => safeVerifierLaunchUrl(props.intent.launch_url);
-  const waiting = () => props.verifierOpened !== false || !safeLaunchUrl();
+  const isOpening = () => props.intent.state === "opening";
+  const safeLaunchUrl = () =>
+    isOpening() ? null : safeVerifierLaunchUrl(props.intent.launch_url);
+  const waiting = () =>
+    !isOpening() && (props.verifierOpened !== false || !safeLaunchUrl());
   return (
     <Modal
       open
@@ -140,7 +143,9 @@ export function VeryClaimPresentation(props: {
       >
         <section
           data-route-path="/verify/very"
-          data-claim-sheet-state={waiting() ? "waiting" : "ready"}
+          data-claim-sheet-state={
+            isOpening() ? "opening" : waiting() ? "waiting" : "ready"
+          }
           class="flex w-full flex-col gap-4 md:gap-5"
         >
           <div
@@ -155,17 +160,19 @@ export function VeryClaimPresentation(props: {
             </ModalTitle>
             <ModalDescription>
               <span role="status">
-                {waiting()
-                  ? props.accountLabel
-                    ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
-                    : "Waiting for Very. Come back here when you're done."
-                  : props.accountLabel
-                    ? `Open Very to scan your palm, or scan the QR code below. You'll return to ${props.accountLabel} and this win.`
-                    : "Open Very to scan your palm, or scan the QR code below."}
+                {isOpening()
+                  ? "The previous palm scan did not finish opening. Wait a few minutes, then press Claim again."
+                  : waiting()
+                    ? props.accountLabel
+                      ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
+                      : "Waiting for Very. Come back here when you're done."
+                    : props.accountLabel
+                      ? `Open Very to scan your palm, or scan the QR code below. You'll return to ${props.accountLabel} and this win.`
+                      : "Open Very to scan your palm, or scan the QR code below."}
               </span>
             </ModalDescription>
           </ModalHeader>
-          <Show when={props.qr || safeLaunchUrl()}>
+          <Show when={!isOpening() && (props.qr || safeLaunchUrl())}>
             <div
               data-very-verifier-panel
               class="flex w-full flex-col items-center gap-3 rounded-xl border border-border-soft bg-card p-4"
@@ -217,7 +224,7 @@ export function VeryClaimPresentation(props: {
             </Type>
           </Show>
           <div class="flex w-full flex-col gap-2">
-            <Show when={props.retrying}>
+            <Show when={!isOpening() && props.retrying}>
               <Button
                 type="button"
                 class="h-12 w-full"
