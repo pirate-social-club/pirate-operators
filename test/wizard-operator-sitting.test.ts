@@ -43,6 +43,25 @@ const DEFERRED = { ending: "review_deferred", ownerAgreed: true, songPublished: 
 const HARD_STOP = { ending: "hard_stop", ownerAgreed: true, songSettled: true, verdictSettled: true, enrollmentDisarmed: true, signedOut: false };
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
+// The answer can be consumed before its writer finishes syncing the directory.
+// Own each asynchronous response until the writer settles, then allow cleanup.
+function answerWrites(asking: AbortController) {
+  const pending: Promise<void>[] = [];
+  const failures: unknown[] = [];
+  return {
+    track(write: Promise<unknown>) {
+      pending.push(write.then(() => {}, (error) => {
+        failures.push(error);
+        asking.abort(error);
+      }));
+    },
+    async finish() {
+      await Promise.all(pending);
+      if (failures.length) throw failures[0];
+    },
+  };
+}
+
 async function directoryFor(t: TestContext) {
   const directory = realpathSync(await mkdtemp(join(tmpdir(), "operator-sitting-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -111,6 +130,7 @@ async function sit(t: TestContext, steps: Step[], options: {
   const events: OperatorEvent[] = [];
   const asking = new AbortController();
   t.after(() => asking.abort());
+  const writes = answerWrites(asking);
   const reached = new Set<string>();
   let last = "";
   const site = {
@@ -133,8 +153,9 @@ async function sit(t: TestContext, steps: Step[], options: {
     if (!reached.has(event.step)) EFFECTS[event.step]?.(world.view);
     reached.add(event.step);
     next[2]?.(world);
-    if (typeof next[1] === "string") void sendCode(directory, event.request, event.checkpoint, next[1]);
-    else void createJSON(directory, event.request + "-ready", { checkpoint: event.checkpoint, answer: next[1] });
+    writes.track(typeof next[1] === "string"
+      ? sendCode(directory, event.request, event.checkpoint, next[1])
+      : createJSON(directory, event.request + "-ready", { checkpoint: event.checkpoint, answer: next[1] }));
   };
   const simulated = (async (given: Row) => {
     world.drives.push(given);
@@ -168,7 +189,7 @@ async function sit(t: TestContext, steps: Step[], options: {
         return reason ?? check();
       },
     },
-  });
+  }).finally(() => writes.finish());
   assert.deepEqual(script, [], "every scripted question must have been asked");
   // The code reaches the tool only in memory.
   for (const file of await readdir(directory, { withFileTypes: true }))
@@ -492,14 +513,15 @@ async function preflight(t: TestContext, options: {
   let heldReads = 0;
   let evaluations = 0;
   const asking = new AbortController();
+  const writes = answerWrites(asking);
   const emit = (event: OperatorEvent) => {
     if (event.event !== "hold" || event.step !== "preflight") return;
-    void (async () => {
+    writes.track((async () => {
       questions.push(JSON.parse(await readFile(join(directory, event.request + ".json"), "utf8")).facts);
       const answer = answers.shift();
       if (!answer) return asking.abort(Error("still held"));
       await createJSON(directory, event.request + "-ready", { checkpoint: event.checkpoint, answer });
-    })();
+    })());
   };
   const ordinary = globalThis.fetch;
   globalThis.fetch = (async (resource: unknown) => {
@@ -521,6 +543,7 @@ async function preflight(t: TestContext, options: {
     } } as unknown as OperatorSession).then(() => null, (error) => error instanceof OperatorRefusal ? error.reason : "held");
   } finally {
     globalThis.fetch = ordinary;
+    await writes.finish();
   }
   return { reason, questions, requests, heldReads, evaluations, directory };
 }
