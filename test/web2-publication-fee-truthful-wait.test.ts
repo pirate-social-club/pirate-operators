@@ -372,6 +372,111 @@ test("taken-over lease cannot write publication_fee_exceeds_cap while another wo
   }
 });
 
+test("publication_publisher_balance_low reaches the owner job view, follows each retry and leaves unrelated codes alone", async () => {
+  const f = await publicationWaitFixture();
+  try {
+    let time = 10_000;
+    let refusal = "publication_publisher_balance_low";
+    const driver: PublicationDriver = {
+      async request(job, step) {
+        return { input: job.input_hash, step };
+      },
+      async prepare() {
+        throw new CommunityError(refusal, 409);
+      },
+      async execute() {
+        assert.fail("must not execute");
+      },
+      async reconcile() {
+        return { kind: "unknown" };
+      },
+      async validate() {},
+    };
+    const refuse = async (code: string) => {
+      refusal = code;
+      await assert.rejects(
+        Effect.runPromise(
+          publicationStep(f.db, "job", driver, { now: () => time }),
+        ),
+        (err: unknown) => err instanceof CommunityError && err.code === code,
+      );
+      const job = await loadJob(f.db, "job");
+      assert.equal(job.phase, "publication");
+      assert.equal(job.revision, 0);
+      time = job.lease_until + 1;
+    };
+
+    await refuse("publication_publisher_balance_low");
+    const view = await f.ownerGetJobView();
+    assert.equal(view.phase, "publication");
+    assert.equal(view.errorCode, "publication_publisher_balance_low");
+    assert.equal(view.catalog?.state, "pending");
+    assert.equal(view.resumable, false);
+
+    // Each retry reports only its own reason, in either order.
+    await refuse("publication_fee_exceeds_cap");
+    assert.equal(await f.readJobErrorCode(), "publication_fee_exceeds_cap");
+    await refuse("publication_publisher_balance_low");
+    assert.equal(await f.readJobErrorCode(), "publication_publisher_balance_low");
+
+    // A refusal that is not a wait is never stored, and the old wait is gone.
+    await refuse("publication_operator_not_quiescent");
+    assert.equal(await f.readJobErrorCode(), null);
+    assert.equal((await f.ownerGetJobView()).errorCode, "catalog_pending");
+
+    // Leasing clears only the two wait codes.
+    await f.db
+      .prepare(
+        "UPDATE publication_jobs SET error_code='external_result_uncertain' WHERE job_id='job'",
+      )
+      .run();
+    await refuse("publication_operator_not_quiescent");
+    assert.equal(await f.readJobErrorCode(), "external_result_uncertain");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("an expired or taken-over lease cannot write publication_publisher_balance_low", async () => {
+  for (const takenOver of [false, true]) {
+    const f = await publicationWaitFixture();
+    try {
+      let time = 10_000;
+      const driver: PublicationDriver = {
+        async request(job, step) {
+          return { input: job.input_hash, step };
+        },
+        async prepare(_op, job) {
+          assert.ok(job, "expected leased job");
+          if (takenOver) {
+            const taken = await leaseJob(f.db, "job", job.lease_until);
+            assert.ok(taken?.lease_token && taken.lease_token !== job.lease_token);
+          } else time = job.lease_until + 5;
+          throw new CommunityError("publication_publisher_balance_low", 409);
+        },
+        async execute() {
+          assert.fail("must not execute");
+        },
+        async reconcile() {
+          return { kind: "unknown" };
+        },
+        async validate() {},
+      };
+      await assert.rejects(
+        Effect.runPromise(
+          publicationStep(f.db, "job", driver, { now: () => time }),
+        ),
+        (err: unknown) =>
+          err instanceof CommunityError &&
+          err.code === "publication_publisher_balance_low",
+      );
+      assert.equal(await f.readJobErrorCode(), null);
+    } finally {
+      await f.dispose();
+    }
+  }
+});
+
 test("replay after interrupted prepare clears prior publication_fee_exceeds_cap atomically on next lease acquisition", async () => {
   const f = await publicationWaitFixture();
   try {

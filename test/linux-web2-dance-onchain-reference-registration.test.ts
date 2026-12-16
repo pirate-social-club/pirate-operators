@@ -37,6 +37,7 @@ import { hashJson, hashText } from "../packages/community/common.ts";
 import { sha256 as mediaSha256 } from "../packages/community-media/validation.ts";
 import type {
   DancePublicVerdictsPage,
+  DanceReceipt,
   DanceReview,
 } from "../packages/dance/contracts.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
@@ -759,9 +760,28 @@ async function submitWatchAndPassRoutineTake(input: {
   assert.equal(watchRes.status, 200, await watchRes.clone().text());
   const playbackBytes = new Uint8Array(await watchRes.arrayBuffer());
 
-  // Owner issues Pass; retry on dance_chain_time_pending after syncing Anvil clock.
+  // Owner issues Pass. The same command id and revision are resent on two exact
+  // 503 codes only: dance_chain_time_pending syncs the Anvil clock first, and
+  // dance_canonical_tx_pending waits for the journaled transaction without
+  // mining or moving the clock. Any other refusal fails the test.
+  const newestAttemptSql = `SELECT a.nonce AS nonce, a.transaction_hash AS hash
+    FROM dance_transaction_attempts a JOIN dance_outbox b ON b.command_id=a.command_id
+    WHERE b.community_id=? AND b.kind='canonical_v2' AND CAST(a.nonce AS INTEGER)>?
+    ORDER BY CAST(a.nonce AS INTEGER) DESC LIMIT 1`;
+  const readNewestAttempt = (afterNonce: number) =>
+    community.readSqliteRow<{ nonce: string; hash: Hex }>(newestAttemptSql, [
+      community.communityId,
+      afterNonce,
+    ]);
+  const journalNonceBefore = Number((await readNewestAttempt(-1))?.nonce ?? -1);
+  const pendingTxHashes = new Set<Hex>();
+  const maxTimePending = 6;
+  const txPendingBudgetMs = 30_000;
+  let timePendingCount = 0;
+  let txPendingCount = 0;
+  let txPendingSince: number | null = null;
   let passed = false;
-  for (let attempt = 1; attempt <= 6 && !passed; attempt++) {
+  while (!passed) {
     const verdictRes = await community.call(
       `/api/dance/reviews/${capture.captureId}/verdict`,
       {
@@ -782,17 +802,70 @@ async function submitWatchAndPassRoutineTake(input: {
       },
     );
     if (verdictRes.status === 200) {
+      const receipt = (await verdictRes.json()) as DanceReceipt;
+      assert.ok(
+        receipt.commandId === `verdict_${tag}` &&
+          receipt.reviewId === capture.captureId,
+        `verdict receipt must answer the unchanged command for ${tag}`,
+      );
       passed = true;
       break;
     }
-    const errText = await verdictRes.text();
+    const errBody = (await verdictRes.json().catch(() => null)) as {
+      error?: unknown;
+    } | null;
+    const errCode =
+      typeof errBody?.error === "string" && /^[a-z0-9_]{1,80}$/.test(errBody.error)
+        ? errBody.error
+        : "unrecognized";
     assert.ok(
-      verdictRes.status === 503 && errText.includes("dance_chain_time_pending"),
-      `unexpected verdict failure for ${tag} (${verdictRes.status}): ${errText}`,
+      verdictRes.status === 503 &&
+        (errCode === "dance_chain_time_pending" ||
+          errCode === "dance_canonical_tx_pending"),
+      `unexpected verdict failure for ${tag} (${verdictRes.status}): ${errCode}`,
     );
-    await community.syncAnvilClockAheadOf(Date.now(), 5);
+    if (errCode === "dance_chain_time_pending") {
+      timePendingCount += 1;
+      if (timePendingCount >= maxTimePending) break;
+      await community.syncAnvilClockAheadOf(Date.now(), 5);
+      continue;
+    }
+    txPendingCount += 1;
+    txPendingSince ??= Date.now();
+    const pendingAttempt = await readNewestAttempt(journalNonceBefore);
+    assert.ok(
+      pendingAttempt,
+      `pending verdict response has no journaled attempt for ${tag}`,
+    );
+    pendingTxHashes.add(pendingAttempt.hash.toLowerCase() as Hex);
+    if (Date.now() - txPendingSince >= txPendingBudgetMs) break;
+    await new Promise((r) => setTimeout(r, 1_000));
   }
-  assert.equal(passed, true, `Pass verdict did not complete for ${tag}`);
+  const lastPendingHash = [...pendingTxHashes].at(-1);
+  const lastPendingReceipt = lastPendingHash
+    ? await community.anvilClient
+        .getTransactionReceipt({ hash: lastPendingHash })
+        .then((receipt) => receipt.status)
+        .catch((error: unknown) =>
+          error instanceof TransactionReceiptNotFoundError ? "absent" : "read_error",
+        )
+    : null;
+  const settlementDiag = JSON.stringify({
+    event: "dance-verdict-settlement",
+    take: tag,
+    passed,
+    timePendingCount,
+    txPendingCount,
+    pendingAttemptCount: pendingTxHashes.size,
+    txPendingWaitMs: txPendingSince === null ? null : Date.now() - txPendingSince,
+    lastPendingReceipt,
+  });
+  console.log(settlementDiag);
+  assert.equal(
+    passed,
+    true,
+    `Pass verdict did not complete for ${tag}: ${settlementDiag}`,
+  );
 
   const provenance = await verifyMediaPlaybackProvenance(playbackBytes, 7);
   assert.equal(provenance.videoCodec, "h264");
@@ -809,6 +882,70 @@ async function submitWatchAndPassRoutineTake(input: {
   assert.equal(review.canonical?.canonical, true);
   assert.equal(review.canonical?.verdict, "pass");
   assert.equal(review.canonical?.finality, "safe");
+
+  // The verdict response carries no transaction hash, so settlement is read back
+  // from the canonical review, the publisher journal and the chain. Messages
+  // omit hashes and ids on purpose.
+  const canonicalTxHash = review.canonical!.transactionHash.toLowerCase();
+  const journalRow = await community.readSqliteRow<{ hashes: string }>(
+    `SELECT json_group_array(a.transaction_hash) AS hashes
+     FROM dance_transaction_attempts a JOIN dance_outbox b ON b.command_id=a.command_id
+     WHERE b.community_id=? AND b.kind='canonical_v2' AND CAST(a.nonce AS INTEGER)>?`,
+    [community.communityId, journalNonceBefore],
+  );
+  assert.ok(journalRow, "publisher journal must be readable");
+  const journaledHashes = (JSON.parse(journalRow.hashes) as Hex[]).map(
+    (hash) => hash.toLowerCase() as Hex,
+  );
+  assert.equal(
+    journaledHashes.filter((hash) => hash === canonicalTxHash).length,
+    1,
+    `canonical verdict transaction must be one journaled attempt for ${tag}`,
+  );
+  for (const hash of pendingTxHashes) {
+    assert.ok(
+      journaledHashes.includes(hash),
+      `a pending attempt was replaced in the journal for ${tag}`,
+    );
+  }
+  // Every attempt signed for this verdict landed, so none was abandoned for a
+  // fresh transaction while the response was pending.
+  for (const hash of journaledHashes) {
+    const receipt = await community.anvilClient.getTransactionReceipt({ hash }).catch(
+      () => null,
+    );
+    assert.equal(
+      receipt?.status,
+      "success",
+      `a journaled attempt did not settle for ${tag}`,
+    );
+  }
+
+  const verdictCommittedEvent = danceVerdictsAbi.find(
+    (e) => e.type === "event" && e.name === "VerdictCommittedV2",
+  )!;
+  const submissionId = danceSubmissionId(
+    community.publicationSource.domain,
+    actor.wallet,
+    capture.captureId,
+  ).toLowerCase();
+  const verdictLogs = (
+    await community.anvilClient.getLogs({
+      address: community.danceContract,
+      event: verdictCommittedEvent,
+      fromBlock: community.publicationSource.pin.deploymentBlock,
+      toBlock: "latest",
+    })
+  ).filter((entry) => entry.args.submissionId?.toLowerCase() === submissionId);
+  assert.equal(
+    verdictLogs.length,
+    1,
+    `expected exactly one VerdictCommittedV2 event across the chain for ${tag}`,
+  );
+  assert.ok(
+    verdictLogs[0]!.transactionHash?.toLowerCase() === canonicalTxHash,
+    `VerdictCommittedV2 must come from the journaled transaction for ${tag}`,
+  );
   return { reviewId: capture.captureId, mediaId, review };
 }
 

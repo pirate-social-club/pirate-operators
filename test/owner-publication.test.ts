@@ -12,10 +12,10 @@ import {
 } from "../packages/community/post-index.ts";
 import { Effect } from "effect";
 import { keccak256 } from "viem";
-import { hashJson } from "../packages/community/common.ts";
+import { CommunityError, hashJson } from "../packages/community/common.ts";
 import { reserveBudget } from "../packages/community/budgets.ts";
 import { publicationStep } from "../packages/community/publication.ts";
-import { loadJob } from "../packages/community/publication-store.ts";
+import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import {
   claimOwnerWindow,
   ownerBudgetKey,
@@ -313,6 +313,126 @@ test("post-fee exhaustion before broadcast holds the job instead of looping", as
     );
     assert.equal((await loadJob(f.community.db, sealed.jobId)).phase, "held");
     assert.equal(f.posts.broadcasts(), 0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a low publisher balance waits unsigned, a cap breach takes precedence, and the same operation publishes once funded", async () => {
+  const f = await ownerSongFixture();
+  try {
+    const { sealed } = await f.addSong("Low balance song", "owner-low-balance-01");
+    const db = f.community.db,
+      jobId = sealed.jobId,
+      { posting } = f.ports,
+      { client, publisher } = posting;
+    let offset = 0;
+    const step = () =>
+      Effect.runPromise(
+        publicationStep(db, jobId, firstSongDriver(f.ports), {
+          now: () => Date.now() + offset,
+        }),
+      );
+    const until = async (phase: string) => {
+      for (let i = 0; i < 40; i++) {
+        const job = await loadJob(db, jobId);
+        if (job.phase === phase) return;
+        if (job.phase === "uncertain") {
+          await f.managed.runQueued();
+          if (JSON.parse(job.progress_json).resumePhase === "publication")
+            f.posts.mine();
+          await resumeUncertainJob(db, jobId, f.session.account_id);
+        } else await step();
+      }
+      assert.fail(`never reached ${phase}`);
+    };
+    const operations = async () =>
+      (
+        await db
+          .prepare(
+            "SELECT operation_id,request_hash,status,prepared_json FROM external_operations WHERE job_id=? AND step='publication'",
+          )
+          .bind(jobId)
+          .all<{
+            operation_id: string;
+            request_hash: string;
+            status: string;
+            prepared_json: string | null;
+          }>()
+      ).results;
+    const errorCode = async () =>
+      (await db
+        .prepare("SELECT error_code FROM publication_jobs WHERE job_id=?")
+        .bind(jobId)
+        .first<{ error_code: string | null }>())!.error_code;
+
+    await until("publication");
+
+    let signatures = 0;
+    const sign = publisher.signTransaction;
+    publisher.signTransaction = (async (...args: Parameters<typeof sign>) => {
+      signatures++;
+      return sign(...args);
+    }) as typeof sign;
+    const estimateGas = client.estimateGas.bind(client),
+      getGasPrice = client.getGasPrice.bind(client);
+    let estimate = 0n,
+      balance = 0n;
+    client.estimateGas = async (args) => (estimate = await estimateGas(args));
+    client.getBalance = async () => balance;
+
+    const refused = async (code: string) => {
+      await assert.rejects(
+        step(),
+        (error: unknown) =>
+          error instanceof CommunityError &&
+          error.status === 409 &&
+          error.code === code &&
+          error.details === undefined,
+      );
+      const job = await loadJob(db, jobId),
+        rows = await operations();
+      assert.equal(job.phase, "publication");
+      assert.equal(await errorCode(), code);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.status, "planned");
+      assert.equal(rows[0]!.prepared_json, null);
+      assert.equal(signatures, 0);
+      assert.equal(f.posts.broadcasts(), 0);
+      assert.equal(
+        await db
+          .prepare("SELECT 1 FROM spending_reservations WHERE reservation_id=?")
+          .bind(rows[0]!.operation_id + ":fee")
+          .first(),
+        null,
+      );
+      offset += 180_001;
+      return rows[0]!;
+    };
+
+    const original = await refused("publication_publisher_balance_low");
+
+    // Both limits fail here. The cap is reported, not the balance.
+    client.getGasPrice = async () => BigInt(posting.bounds.maximumGasPrice) + 1n;
+    await refused("publication_fee_exceeds_cap");
+    client.getGasPrice = getGasPrice;
+
+    // One wei short still waits. The exact maximum fee is enough.
+    const maximumFee =
+      ((estimate * 120n + 99n) / 100n) * (await getGasPrice());
+    balance = maximumFee - 1n;
+    await refused("publication_publisher_balance_low");
+    balance = maximumFee;
+    await until("published");
+
+    const rows = await operations();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.status, "confirmed");
+    assert.equal(rows[0]!.operation_id, original.operation_id);
+    assert.equal(rows[0]!.request_hash, original.request_hash);
+    assert.equal(signatures, 1);
+    assert.equal(f.posts.broadcasts(), 1);
+    assert.equal(await errorCode(), null);
   } finally {
     await f.dispose();
   }

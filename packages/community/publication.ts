@@ -283,7 +283,8 @@ async function performStep(
       if (
         step === job.phase &&
         error instanceof CommunityError &&
-        error.code === "publication_fee_exceeds_cap"
+        (error.code === "publication_fee_exceeds_cap" ||
+          error.code === "publication_publisher_balance_low")
       ) {
         const now = clock.now();
         await db
@@ -291,7 +292,7 @@ async function performStep(
             "UPDATE publication_jobs SET error_code=?,updated_at=? WHERE job_id=? AND phase=? AND lease_token IS NOT NULL AND lease_token IS ? AND lease_until>?",
           )
           .bind(
-            "publication_fee_exceeds_cap",
+            error.code,
             now,
             job.job_id,
             step,

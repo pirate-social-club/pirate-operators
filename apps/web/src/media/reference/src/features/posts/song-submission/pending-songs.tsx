@@ -41,18 +41,27 @@ export const SONG_PROCESSING_TEXT = "Processing your song.";
 
 export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower network fees.";
 
+export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
+
+/** What a processing song is waiting for, or null when it is not waiting. */
+export function songWaitText(view: SongSubmissionView): string | null {
+  if (view.status !== "processing") return null;
+  switch (view.reasonCode) {
+    case "publication_fee_exceeds_cap":
+      return FEE_WAIT_PROCESSING_TEXT;
+    case "publication_publisher_balance_low":
+      return FUNDS_WAIT_PROCESSING_TEXT;
+    default:
+      return null;
+  }
+}
+
 export function songProcessingStatusText(view: SongSubmissionView): string {
-  return view.status === "processing" &&
-    view.reasonCode === "publication_fee_exceeds_cap"
-    ? FEE_WAIT_PROCESSING_TEXT
-    : SONG_PROCESSING_TEXT;
+  return songWaitText(view) ?? SONG_PROCESSING_TEXT;
 }
 
 export function songProcessingAriaValueText(view: SongSubmissionView): string {
-  return view.status === "processing" &&
-    view.reasonCode === "publication_fee_exceeds_cap"
-    ? FEE_WAIT_PROCESSING_TEXT
-    : "Processing your song";
+  return songWaitText(view) ?? "Processing your song";
 }
 
 /** How many server phases the progress bar spans. */

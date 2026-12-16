@@ -92,7 +92,7 @@ export async function leaseJob(db: D1Database, id: string, time: number) {
   const lease = token();
   const job = await db
     .prepare(
-      `UPDATE publication_jobs SET lease_token=?,lease_until=?,attempts=attempts+1,error_code=CASE WHEN error_code='publication_fee_exceeds_cap' THEN NULL ELSE error_code END,updated_at=?
+      `UPDATE publication_jobs SET lease_token=?,lease_until=?,attempts=attempts+1,error_code=CASE WHEN error_code IN ('publication_fee_exceeds_cap','publication_publisher_balance_low') THEN NULL ELSE error_code END,updated_at=?
     WHERE job_id=? AND lease_until<=? AND due_at<=? AND phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm')
     AND (phase NOT IN ('catalog_reserve','catalog_confirm') OR (json_extract(authority_json,'$.policy.version')=? AND json_extract(authority_json,'$.policy.sha256')=?))
     AND NOT (phase IN ('admission','registration') AND COALESCE(json_extract(authority_json,'$.policy.version'),'')=? AND COALESCE(json_extract(authority_json,'$.policy.sha256'),'')=?)
