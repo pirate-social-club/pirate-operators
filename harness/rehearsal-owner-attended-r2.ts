@@ -119,7 +119,7 @@ export interface HumanSteps {
     reply: {
       submissionId: string;
       toppedUpBySeparateProcess: true;
-      coversSongAndFirstVerdict: true;
+      coversSong: true;
     };
   };
   "release-review": {
@@ -585,7 +585,7 @@ export async function runOwnerRehearsal(
       { submissionId },
       (reply) =>
         reply.toppedUpBySeparateProcess === true &&
-        reply.coversSongAndFirstVerdict === true &&
+        reply.coversSong === true &&
         reply.submissionId === submissionId,
     );
     await until(

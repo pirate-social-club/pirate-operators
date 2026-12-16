@@ -169,7 +169,7 @@ function setupChecks(name: string) {
 // A mistyped answer is asked again here. The drive would end its only run on it.
 const DRIVE_ANSWERS = {
   "confirm-start": ["handle", "intendedOwnerSignedIn", "noEarlierAttempt", "publisherEmpty"],
-  "confirm-top-up": ["coversSongAndFirstVerdict", "submissionId", "toppedUpBySeparateProcess"],
+  "confirm-top-up": ["coversSong", "submissionId", "toppedUpBySeparateProcess"],
 };
 
 const allTrue = (a: Row, ...fields: string[]) => fields.every((field) => a[field] === true);

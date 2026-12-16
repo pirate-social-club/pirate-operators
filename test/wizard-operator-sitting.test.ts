@@ -820,7 +820,7 @@ test("the real r2 drive in the held window clicks nothing after Enable Dance", w
     return route.abort();
   });
   const { events, directory } = await sit(t, [...toSignedIn, START,
-    ["confirm-top-up", { submissionId: "job-1", toppedUpBySeparateProcess: true, coversSongAndFirstVerdict: true },
+    ["confirm-top-up", { submissionId: "job-1", toppedUpBySeparateProcess: true, coversSong: true },
       () => void context.pages()[1].evaluate(() => (globalThis as any).fund())],
     ["finish", DEFERRED]],
     { real: { context, files: { mix: join(song!, "mix.mp3"), vocals: join(song!, "vocals.mp3"), instrumental: join(song!, "instrumental.mp3") } } });
