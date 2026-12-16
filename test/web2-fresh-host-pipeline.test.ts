@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -581,7 +582,9 @@ async function exerciseSocket(root: string, agent: Web2HostAgentConfig, file: st
 
 test("fresh host CLIs share issuer trust, provisioned records and a supervised signing socket", async t => {
   const root = await fixtureRoot();
+  const docker = createServer(peer => peer.destroy());
   t.after(async () => {
+    if (docker.listening) await new Promise<void>(resolve => docker.close(() => resolve()));
     await restoreWritable(root);
     await rm(root, { recursive: true, force: true });
   });
@@ -598,11 +601,20 @@ test("fresh host CLIs share issuer trust, provisioned records and a supervised s
   assert.equal(issuer.issuerDigest, canonicalPublicKeyIdentity(issuer.trust));
 
   const { host, shipmentInputs, delivery } = await syntheticHost(root, issuer);
+  // Provisioning reads only the ownership and mode of this stand-in for Docker.
+  const dockerSocket = host.bindingPolicyBody.target.socket;
+  await new Promise<void>((resolve, reject) => {
+    docker.once("error", reject);
+    docker.listen(dockerSocket, resolve);
+  });
+  await chmod(dockerSocket, 0o660);
+  const { gid } = await lstat(dockerSocket);
   const hostFile = join(root, "host.json");
   const input = { path: hostFile, sha256: await put(hostFile, host) };
   await shipmentInputs.receive("import", input);
   const prepared = await invoke<Prepared>(root, "provision", "--action", "prepare", "--config", hostFile);
   assert.equal(prepared.issuerDigest, issuer.issuerDigest);
+  assert.equal(prepared.dockerSocketGid, gid);
   assert.notEqual(prepared.commitmentDigest, issuer.issuerDigest);
   assert.deepEqual(Object.keys(prepared.signingRequests).sort(), ["binding-policy", "bootstrap"]);
   const issued = await invoke<Issued>(root, "issuer", "--action", "sign", ...issuerArgs,
@@ -621,6 +633,9 @@ test("fresh host CLIs share issuer trust, provisioned records and a supervised s
   const service = first.diagnostics.systemdUnit;
   assert(service && !service.enabled);
   assert.equal(service.keyAgentUnit, host.systemd.keyAgentUnit);
+  const groupLines = async (file: string) =>
+    (await readFile(file, "utf8")).split("\n").filter(line => /^(Supplementary)?Groups?=/.test(line));
+  assert.deepEqual(await groupLines(service.emittedUnitPath), ["SupplementaryGroups=" + gid]);
   await stageUnit(host.systemd.systemDirectory, service);
 
   const config = agentConfig(host, {
@@ -635,6 +650,7 @@ test("fresh host CLIs share issuer trust, provisioned records and a supervised s
     root, "agent", "--action", "emit-unit", ...agentArgs,
   );
   assert.equal(unit.unitName, service.keyAgentUnit);
+  assert.deepEqual(await groupLines(unit.emittedUnitPath), [], "the key agent gets no Docker access");
   await stageUnit(host.systemd.systemDirectory, unit);
   const checked = await invoke<Web2HostAgentUnitProof>(root, "agent", "--action", "verify-unit", ...agentArgs);
   assert.equal(checked.enabled, true);

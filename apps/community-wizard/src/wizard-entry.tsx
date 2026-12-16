@@ -2,7 +2,7 @@
 import { createSignal, onSettled, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { LinuxWizard } from "./linux-wizard.tsx";
-import { Web2Wizard } from "./web2-wizard.tsx";
+import { CheckedWeb2Wizard } from "./web2-saved-approval.tsx";
 import { isLinuxTransportError, linuxRequest, type LinuxSnapshot } from "./linux-api.ts";
 import { isWeb2SessionEnded } from "./setup/setup-failure.ts";
 import { StatusPage } from "./setup/setup-states.tsx";
@@ -110,7 +110,7 @@ export function WizardEntry(props: { cloudflare: () => JSX.Element }) {
             </Show>
           }
         >
-          <Web2Wizard />
+          <CheckedWeb2Wizard />
         </Show>
       </Show>
     </>
