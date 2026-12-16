@@ -397,6 +397,9 @@ test("a failed send with no observable transaction has no accelerated retry", as
   assert.equal(sends, 1);
   assert.equal(s.pending.length, 0);
   assert.equal(s.posts.broadcasts(), 0);
+  const { progress_json } = await loadJob(s.db, s.jobId);
+  assert.equal(JSON.parse(progress_json).executeErrorCode, "publication_pending");
+  assert.doesNotMatch(progress_json, /send_failed/);
 });
 
 test("a transaction lookup returning a different hash cannot request a receipt wake", async (t) => {
@@ -502,6 +505,8 @@ test("cron still recovers an unsent original operation after proof of absence", 
   assert.equal(await s.start(), "uncertain");
   assert.equal(s.pending.length, 0);
   const original = await s.operation();
+  const parked = JSON.parse((await loadJob(s.db, s.jobId)).progress_json);
+  assert.equal(parked.executeErrorCode, "publication_pending");
   assert.equal(s.posts.broadcasts(), 0);
   client.sendRawTransaction = send;
   s.advance(60_000);
@@ -509,12 +514,15 @@ test("cron still recovers an unsent original operation after proof of absence", 
   assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
   assert.equal(s.posts.broadcasts(), 1);
   const posted = await s.operation();
+  assert.equal(posted.request_hash, original.request_hash);
+  assert.equal(posted.request_json, original.request_json);
   assert.equal(posted.prepared_json, original.prepared_json);
   assert.equal(posted.operation_id, original.operation_id);
   s.posts.mine();
   s.advance(2000);
   assert.equal(await s.deliver(s.pending.shift()!), "catalog_confirm");
   assert.equal(s.posts.broadcasts(), 1);
+  assert.equal("executeErrorCode" in JSON.parse((await loadJob(s.db, s.jobId)).progress_json), false);
 });
 
 test("direct-path pre-send pin authorization failure recovers to publication without duplicate adds", async (t) => {
