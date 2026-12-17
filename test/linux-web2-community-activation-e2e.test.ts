@@ -6,8 +6,8 @@
 //    `full-launch.mjs` + `workerd`), managed key agent, speech vault, Wizard
 //    (`createWeb2Setup`), runtime binder, and local installation through:
 //      rev-1 registration -> rev-1 boot -> publishing-attach restart ->
-//      post-enrollment activation step (exact 2-call atomic batch via
-//      BatchCallAccount modeling MOSS EIP-7702) -> rev 1 -> rev 2 restart.
+//      post-enrollment activation step (exact 2-call atomic batch from a
+//      deployed ERC-1271 staging controller contract) -> rev 1 -> rev 2 restart.
 // 3. Measures and reports the extra rev 1 -> rev 2 restart duration, verifies
 //    the 10-year configureOwner expiry in the install receipt, launcher
 //    readback, and live /health endpoint, and confirms /terms and /privacy
@@ -45,15 +45,17 @@ import test from "node:test";
 import {
   createPublicClient,
   createWalletClient,
-  encodeFunctionData,
   http,
   keccak256,
   zeroAddress,
   type Abi,
   type Address,
   type Hex,
+  type LocalAccount,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { deployStagingController, sendStagingBatch } from "../harness/staging-controller.ts";
+import { buildStagingController } from "../harness/staging-controller-build.ts";
 import {
   CANONICAL_CREATE2_FACTORY,
   CANONICAL_CREATE2_FACTORY_RUNTIME,
@@ -188,7 +190,6 @@ import { communityIpfsTransport } from "../services/community-deployment-profile
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { alignmentRequestTypedData } from "../services/alignment-request-signature.ts";
 import {
-  alignmentRequestMessage,
   KARAOKE_MAX_SEGMENT_MS,
   type AlignmentRequest,
 } from "../services/karaoke-song.ts";
@@ -1284,11 +1285,7 @@ test(
       const anvilPort = await pickFreePort();
       const anvil = await startLocalAnvil(anvilPort);
       cleanups.push(() => anvil.stop());
-      // This account exists only in the test process. The local sponsor pays
-      // for the batch. No wallet secret, browser session or funding is needed.
       assert.equal(await anvil.client.getChainId(), CHAIN_ID);
-      const controllerAccount = privateKeyToAccount(generatePrivateKey());
-      const controllerAddress = controllerAccount.address.toLowerCase() as Address;
       const rpcProxy = await startSafeMappingRpcProxy(anvil.rpcUrl);
       cleanups.push(() => rpcProxy.close());
 
@@ -1302,25 +1299,30 @@ test(
       const publisherWallet = walletFor(publisherAccount);
       const registrarWallet = walletFor(registrarAccount);
 
-      const [dirArt, postsArt, batchAcctArt] = await Promise.all([
+      const [dirArt, postsArt] = await Promise.all([
         loadArtifact("CommunityDirectoryV3"),
         loadArtifact("CommunityPostsV1"),
-        loadArtifact("BatchCallAccount"),
       ]);
-      assert.ok(
-        batchAcctArt.deployedBytecode?.object,
-        "BatchCallAccount deployedBytecode required",
-      );
 
-      // Etch canonical CREATE2 factory and BatchCallAccount onto controllerAccount.
+      // The canonical CREATE2 factory exists on MegaETH; Anvil starts without it.
       await anvil.rpc("anvil_setCode", [
         CANONICAL_CREATE2_FACTORY,
         CANONICAL_CREATE2_FACTORY_RUNTIME,
       ]);
-      await anvil.rpc("anvil_setCode", [
-        controllerAccount.address,
-        batchAcctArt.deployedBytecode.object,
-      ]);
+      // The controller is a contract account created by an ordinary deployment
+      // transaction. Its owner key exists only in this process and holds no
+      // ether; the admin account relays the deployment and the batch. Every
+      // controller signature below is checked through the contract's ERC-1271.
+      const controllerOwner = privateKeyToAccount(generatePrivateKey());
+      const stagingController = await deployStagingController({
+        wallet: adminWallet,
+        client: anvil.client,
+        bytecode: buildStagingController(rootPath(".")).controller.bytecode,
+        key: controllerOwner,
+      });
+      const controllerAccount = stagingController.account;
+      const controllerAddress = stagingController.address;
+      assert.equal(await anvil.client.getBalance({ address: controllerOwner.address }), 0n);
 
       const deployBase = async (
         art: { abi: Abi; bytecode: { object: Hex } },
@@ -3041,7 +3043,7 @@ test(
       assert.equal(postPubCaps.study, false);
 
       // 9. Run the post-enrollment Wizard activation step:
-      //    activation-prepare -> atomic 2-call batch in ONE tx via BatchCallAccount
+      //    activation-prepare -> atomic 2-call batch in ONE tx from the controller contract
       //    -> activation-confirm (signs web2-private-practice-activation.json +
       //    restarts real full-launch.mjs/workerd rev 1 -> rev 2 + measures duration!).
       const actPrepView = await runWizard("activation-prepare");
@@ -3055,36 +3057,22 @@ test(
       );
       assert.equal(batch.calls.length, 2, "activation batch must have 2 calls");
 
-      // Execute BOTH calls atomically in ONE transaction via BatchCallAccount
-      // (modeled after MOSS EIP-7702 sponsored mega.callContract([...])).
-      const batchCalls = batch.calls.map((c) => ({
-        target: c.address,
-        value: BigInt(c.value),
-        data: c.data,
-      }));
-      const batchNonce = (await anvil.client.readContract({
-        address: controllerAccount.address,
-        abi: batchAcctArt.abi,
-        functionName: "nonce",
-      })) as bigint;
-      const digestToSign = (await anvil.client.readContract({
-        address: controllerAccount.address,
-        abi: batchAcctArt.abi,
-        functionName: "batchDigest",
-        args: [batchCalls, batchNonce],
-      })) as Hex;
-      const batchSig = await controllerAccount.sign({ hash: digestToSign });
-      const batchTxHash = await adminWallet.sendTransaction({
-        to: controllerAccount.address,
-        data: encodeFunctionData({
-          abi: batchAcctArt.abi,
-          functionName: "executeBatch",
-          args: [batchCalls, batchSig],
-        }),
+      // Execute BOTH calls atomically in ONE transaction. The owner key signs
+      // the controller's batch digest and the admin account relays it, so the
+      // sender is not the controller while both calls see the controller
+      // contract as msg.sender, which is what activation-confirm verifies.
+      const activationBatch = await sendStagingBatch({
+        client: anvil.client,
+        sponsor: adminWallet,
+        key: controllerOwner,
+        controller: controllerAddress,
+        calls: batch.calls.map((c) => ({ target: c.address, data: c.data })),
+        deadline: (await anvil.client.getBlock({ blockTag: "latest" })).timestamp + 600n,
       });
-      const batchReceipt = await anvil.client.waitForTransactionReceipt({
-        hash: batchTxHash,
-      });
+      const batchReceipt = activationBatch.receipt;
+      const batchTxHash = batchReceipt.transactionHash;
+      assert.equal(batchReceipt.from.toLowerCase(), adminAccount.address.toLowerCase());
+      assert.equal(batchReceipt.to?.toLowerCase(), controllerAddress);
       assert.equal(
         batchReceipt.status,
         "success",
@@ -3647,8 +3635,26 @@ test(
       }
       assert.ok(reopened, "rev-2 workerd did not reopen after song seed");
 
-      // Sign in learner and community owner/reviewer (controllerAccount).
-      const signIn = async (acct: typeof learnerAccount) => {
+      // Sign in learner and community owner/reviewer. The owner is the
+      // controller contract, so the application's SIWE check reaches its
+      // ERC-1271 code; the owner key alone must not sign in as the controller.
+      const ownerKeyChallenge = await callIngress("/api/auth/challenge", {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify({ address: controllerAddress }),
+      });
+      assert.equal(ownerKeyChallenge.status, 200, await ownerKeyChallenge.clone().text());
+      const keyChallenge = (await ownerKeyChallenge.json()) as { id: string; message: string };
+      const byOwnerKey = await callIngress("/api/auth/verify", {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify({
+          id: keyChallenge.id,
+          signature: await controllerOwner.signMessage({ message: keyChallenge.message }),
+        }),
+      });
+      assert.equal(byOwnerKey.status, 401, await byOwnerKey.clone().text());
+      const signIn = async (acct: Pick<LocalAccount, "address" | "signMessage">) => {
         const chRes = await callIngress("/api/auth/challenge", {
           method: "POST",
           headers: { origin: ORIGIN, "content-type": "application/json" },
@@ -3739,23 +3745,16 @@ test(
           headers: { origin: ORIGIN, "content-type": "application/json" },
           body: JSON.stringify({ request: alignReq, signature }),
         });
-      // The controller is a smart account by now, so its own code answers for
-      // it. The key behind it signing a plain message is not the account.
-      const byKey = await askToAlign(
-        await controllerAccount.signMessage({
-          message: alignmentRequestMessage(alignReq),
-        }),
-      );
+      // The controller is a contract account, so its own code answers for it.
+      // The owner key signing the exact typed request is not the account.
+      const alignmentData = alignmentRequestTypedData(alignReq, {
+        chainId: CHAIN_ID,
+        directory: directory.address,
+        controller: controllerAddress,
+      });
+      const byKey = await askToAlign(await controllerOwner.signTypedData(alignmentData));
       assert.equal(byKey.status, 403, await byKey.clone().text());
-      const alignRes = await askToAlign(
-        await controllerAccount.signTypedData(
-          alignmentRequestTypedData(alignReq, {
-            chainId: CHAIN_ID,
-            directory: directory.address,
-            controller: controllerAccount.address,
-          }),
-        ),
-      );
+      const alignRes = await askToAlign(await controllerAccount.signTypedData(alignmentData));
       assert.equal(alignRes.status, 200, await alignRes.clone().text());
       assert.equal(
         ((await alignRes.json()) as { state: string }).state,
