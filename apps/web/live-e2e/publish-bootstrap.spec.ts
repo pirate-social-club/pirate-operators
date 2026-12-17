@@ -141,7 +141,16 @@ async function startFixture(state: {
       resolvePromise();
     });
   });
-  return { origin, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return {
+    origin,
+    close: () =>
+      new Promise<void>((resolve) => {
+        // The page can still poll during teardown. Stop accepting connections
+        // before closing requests that are still active.
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
 }
 
 test("publish route surfaces single actionable retry on failed first load, clears stale banner while retry is pending, and distinguishes unavailable profile from 401 authority loss", async ({
