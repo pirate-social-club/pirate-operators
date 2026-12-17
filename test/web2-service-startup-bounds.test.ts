@@ -620,7 +620,9 @@ async function createServiceHarness(t: TestContext) {
   const controlDir = join(sandbox, "control");
   const admissionDir = join(sandbox, "admission");
   const maintenanceDir = join(sandbox, "maintenance");
-  const nativeRuntimeDir = join(sandbox, "native-runtime");
+  const runtimeParent = runParent ?? process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid!()}`;
+  const nativeRuntimeDir = await mkdtemp(join(runtimeParent, "pw2-native-"));
+  t.after(() => rm(nativeRuntimeDir, { recursive: true, force: true }));
   const ingressDataDir = join(sandbox, "ingress-data");
   const ingressConfigDir = join(sandbox, "ingress-config");
   const dockerConfigDir = join(sandbox, "docker-config");
@@ -636,7 +638,6 @@ async function createServiceHarness(t: TestContext) {
     controlDir,
     admissionDir,
     maintenanceDir,
-    nativeRuntimeDir,
     ingressDataDir,
     join(ingressDataDir, "pki", "authorities", "local"),
     ingressConfigDir,

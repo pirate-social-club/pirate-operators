@@ -53,7 +53,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   CANONICAL_CREATE2_FACTORY,
   CANONICAL_CREATE2_FACTORY_RUNTIME,
@@ -123,7 +123,7 @@ import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2PublishingSetup } from "../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { ManagedOwnerGrantPort } from "../deploy/linux/web2-operator-inputs.ts";
-import { checkedCommunityActivationBatch } from "../apps/community-wizard/src/web2-moss-window.ts";
+import { checkedCommunityActivationBatch, mossSigningPurpose } from "../apps/community-wizard/src/web2-moss-window.ts";
 import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
 import {
   canonical,
@@ -1250,6 +1250,9 @@ process.on("SIGINT", stop);
   };
 }
 
+// The previously used Anvil account must no longer match a fresh request.
+const previousControllerAddress = controllerAccount.address.toLowerCase() as Address;
+
 test(
   "packaged Linux Web2 community activation walkthrough: CREATE2 pre-deploy, rev 1 install, publishing-attach, atomic 2-call batch rev 1->2 restart with 10-year expiry, and live Study, Karaoke, and on-chain Dance Pass verdict",
   { timeout: 420_000 },
@@ -1281,6 +1284,11 @@ test(
       const anvilPort = await pickFreePort();
       const anvil = await startLocalAnvil(anvilPort);
       cleanups.push(() => anvil.stop());
+      // This account exists only in the test process. The local sponsor pays
+      // for the batch. No wallet secret, browser session or funding is needed.
+      assert.equal(await anvil.client.getChainId(), CHAIN_ID);
+      const controllerAccount = privateKeyToAccount(generatePrivateKey());
+      const controllerAddress = controllerAccount.address.toLowerCase() as Address;
       const rpcProxy = await startSafeMappingRpcProxy(anvil.rpcUrl);
       cleanups.push(() => rpcProxy.close());
 
@@ -2899,7 +2907,7 @@ test(
       // The Wizard's own key check is not speech the host proxied.
       speechProxyHits = 0;
       const preparedView = await runWizard("prepare", {
-        controller: controllerAccount.address.toLowerCase(),
+        controller: controllerAddress,
         publisher: publisherAccount.address.toLowerCase(),
         noticeAccepted: true,
       });
@@ -2910,20 +2918,26 @@ test(
       );
       assert.ok(preparedView.challenge);
 
-      const controllerEnrollSig = await controllerAccount.signTypedData(
-        preparedView.challenge as Parameters<
-          typeof controllerAccount.signTypedData
-        >[0],
+      // Reject the old fixture account for this fresh community. Check the
+      // actual Wizard requests with the same validator as the signing window.
+      assert.throws(
+        () => mossSigningPurpose(preparedView.challenge, previousControllerAddress),
+        /web2_wallet_request_invalid/,
       );
-      await runWizard("authorize", { signature: controllerEnrollSig });
+      const signApproval = (
+        purpose: "enrollment" | "installation-plan" | "owner-authorization",
+        data: unknown,
+      ) => {
+        assert.equal(mossSigningPurpose(data, controllerAddress), purpose);
+        return controllerAccount.signTypedData(data as Parameters<typeof controllerAccount.signTypedData>[0]);
+      };
+      await runWizard("authorize", {
+        signature: await signApproval("enrollment", preparedView.challenge),
+      });
 
       const planView = await runWizard("installation-prepare");
       assert.ok(planView.installPlan && planView.installationChallenge);
-      const installApprovalSig = await controllerAccount.signTypedData(
-        planView.installationChallenge as Parameters<
-          typeof controllerAccount.signTypedData
-        >[0],
-      );
+      const installApprovalSig = await signApproval("installation-plan", planView.installationChallenge);
       const installedRev1View = await runWizard("install", {
         planId: planView.installPlan.planId,
         planDigest: planView.installPlan.planDigest,
@@ -3002,15 +3016,11 @@ test(
 
       // 8. Complete publishing-attach (controller as owner under D1 — no editable owner).
       const pubPrepView = await runWizard("publishing-prepare", {
-        ownerWallet: controllerAccount.address.toLowerCase(),
+        ownerWallet: controllerAddress,
         rolesReviewed: true,
       });
       assert.ok(pubPrepView.publishing?.typedData);
-      const ownerAuthSig = await controllerAccount.signTypedData(
-        pubPrepView.publishing.typedData as Parameters<
-          typeof controllerAccount.signTypedData
-        >[0],
-      );
+      const ownerAuthSig = await signApproval("owner-authorization", pubPrepView.publishing.typedData);
       await runWizard("publishing-authorize", {
         signature: ownerAuthSig,
         requestDigest: pubPrepView.publishing.requestDigest,
@@ -3041,7 +3051,7 @@ test(
       assert.ok(actPrepView.activation.expiresAtSeconds);
       const batch = checkedCommunityActivationBatch(
         actPrepView.activation.batch,
-        controllerAccount.address.toLowerCase() as Address,
+        controllerAddress,
       );
       assert.equal(batch.calls.length, 2, "activation batch must have 2 calls");
 
@@ -3155,11 +3165,11 @@ test(
       assert.equal(ownerCtx[1], 2n);
       assert.equal(
         ownerCtx[2].toLowerCase(),
-        controllerAccount.address.toLowerCase(),
+        controllerAddress,
       );
       assert.equal(
         ownerCtx[3].toLowerCase(),
-        controllerAccount.address.toLowerCase(),
+        controllerAddress,
       );
       assert.equal(ownerCtx[5], BigInt(expectedExpiresAtSeconds));
       assert.equal(
