@@ -1,6 +1,5 @@
 import {
   keccak256,
-  parseTransaction,
   recoverTransactionAddress,
   TransactionReceiptNotFoundError,
   type Address,
@@ -21,6 +20,7 @@ import {
 import {
   bindWeb2RegistrationTransaction,
   observeWeb2Registration,
+  parseWeb2RegistrationTransaction,
 } from "./web2-registration-chain.ts";
 import {
   claimDispatch,
@@ -162,7 +162,7 @@ export async function authenticateOriginal(op: HostedOperation) {
     503,
   );
   const raw = original.raw,
-    parsed = parseTransaction(raw);
+    parsed = parseWeb2RegistrationTransaction(raw);
   insist(
     parsed.type === "eip1559" &&
       parsed.chainId === expected.chainId &&
