@@ -13,6 +13,7 @@ import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunity
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 import { nativeTransport, requireCreatePlan, type OutputGuards } from "./enrollment-bootstrap-alchemy.ts";
+import { stagingEnrollment } from "./staging-enrollment.ts";
 import { inventory, permission, readback } from "./enrollment-bootstrap-readback.ts";
 
 export interface Scope {
@@ -37,7 +38,8 @@ export interface BootstrapTransport {
 
 function parse(input: unknown) {
   const v = object(input);
-  exact(v, ["directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway"]);
+  const staging = v.profile === "fresh-staging";
+  exact(v, [...(staging ? ["profile"] : []), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway"]);
   const directory = text(v.directory), prefix = text(v.prefix);
   const accountId = text(v.accountId), projectId = text(v.projectId), registrarReference = text(v.registrarReference);
   const rpcUrl = text(v.rpcUrl), configurationGateway = text(v.configurationGateway);
@@ -45,7 +47,15 @@ function parse(input: unknown) {
   insist(/^[a-f0-9]{32}(?![\s\S])/.test(accountId) &&
     /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/.test(projectId) &&
     /^[A-Z][A-Z0-9_]{1,95}(?![\s\S])/.test(registrarReference), "bootstrap_target_invalid");
-  insist(policy.deployment.chainId === 6343 && policy.registrarRevision === "9" &&
+  if (staging) {
+    insist(prefix.startsWith("pirate-stage-") && policy.pilotId === prefix &&
+      registrarReference.startsWith("STAGING_") &&
+      Object.entries(stagingEnrollment).every(([name, value]) => policy[name as keyof typeof stagingEnrollment] === value),
+      "bootstrap_staging_policy_invalid");
+  } else {
+    insist(policy.registrarRevision === "9", "bootstrap_policy_invalid");
+  }
+  insist(policy.deployment.chainId === 6343 &&
     policy.maxBroadcastAttempts === 1 && policy.controllerInitialWei === "0" && policy.publisherInitialWei === "0" &&
     same(policyDocument(policy), v.policy) && !prefix.endsWith("-") &&
     policy.serviceOrigin.startsWith("https://" + prefix + ".") && policy.serviceOrigin.endsWith(".workers.dev"),
@@ -59,7 +69,7 @@ function parse(input: unknown) {
   const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl };
   const identity = managedFreshStackIdentity({ prefix, packageProfile: "hosted-enrollment",
     planId: hashJson({ request: v, stage: "managed" }), state: { stack: prefix, store: "pirate-encrypted-local" } });
-  return { scope, policy, identity, configurationGateway };
+  return { scope, policy, identity, configurationGateway, staging };
 }
 
 // Hold both the operation directory and #247's deployment lock. No stale
@@ -82,7 +92,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
   insist(request?.startsWith("/") && (action === "plan" && args.length === 2 ||
     action === "create" && args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(reviewed!)),
     "bootstrap_arguments_invalid");
-  const { scope, policy, identity, configurationGateway } = parse(await readPrivateJSON(request!));
+  const { scope, policy, identity, configurationGateway, staging } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
   const deployment = join(directory, "deployment");
   const dependencies = simulation?.dependencies;
@@ -96,7 +106,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
     let connection = simulation?.transport;
     if (action === "plan" && !files.length) {
       const io = connection ??= await nativeTransport(scope);
-      const grant = await permission(io, policy);
+      const grant = await permission(io, policy, staging);
       await inventory(io, scope, policy);
       const built = await hostedCommunityPackage({ identity, policy, rpcUrl, configurationGateway }, dependencies);
       await writeHostedCommunityPackage(directory, built);
@@ -121,7 +131,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
       };
       const pkg = await verify(true);
       const io = connection ?? await nativeTransport(scope);
-      const current = async () => insist(same(await permission(io, policy), preview.grant), "bootstrap_permission_changed");
+      const current = async () => insist(same(await permission(io, policy, staging), preview.grant), "bootstrap_permission_changed");
       await current();
       if (!started) {
         insist(!(await readdir(deployment)).includes(".alchemy"), "bootstrap_existing_state");

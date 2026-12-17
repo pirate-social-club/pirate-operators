@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import { megaethReadClient } from "../packages/community/chain.ts";
-import { checkPrompt, waitForConnect } from "../harness/launch-safe-block.ts";
+import { checkPrompt, waitForConnect, waitForStaging } from "../harness/launch-safe-block.ts";
 import { refused, runLaunch } from "./fixtures/launch-cli.ts";
 
 const NOW = 1_800_000_000;
@@ -81,12 +81,20 @@ test("Connect stops on a changed chain, an untrusted clock or a failed read", as
     assert.ok(f.lines.every((line) => line.startsWith("waiting_for_new_block ")));
 });
 
-test("later prompts pass at 400 seconds and hold from 401, inside the 600-second policy", async (t) => {
-  for (const [age, allowed] of [[0, true], [400, true], [401, false], [600, false]] as const) {
+test("later prompts follow the staging policy without an earlier operator cutoff", async (t) => {
+  for (const [age, allowed] of [[0, true], [400, true], [401, true], [600, true], [601, false]] as const) {
     const f = await chain(t, [[10, age]]);
     assert.equal(await checkPrompt(f.ports), allowed);
     assert.deepEqual(f.seen(), [[allowed ? "prompt_allowed" : "prompt_held", 10, age]]);
   }
+});
+
+test("staging can start on an existing fresh block and waits only for a stale read", async (t) => {
+  const f = await chain(t, [[10, 601], [11, 470]]);
+  await waitForStaging(f.ports);
+  assert.deepEqual(f.seen(), [["prompt_held", 10, 601], ["prompt_allowed", 11, 470]]);
+  const changed = await chain(t, [[10, 601], [11, 470]], ["0x18c7", "0x1"]);
+  await assert.rejects(waitForStaging(changed.ports), { code: "chain_mismatch" });
 });
 
 test("the safe-block command reports each outcome through its exit code", async (t) => {
@@ -98,11 +106,15 @@ test("the safe-block command reports each outcome through its exit code", async 
   assert.equal(connect.code, 0, connect.stderr);
   assert.match(connect.stdout, /^waiting_for_new_block safe_block 10 .+\nconnect_allowed safe_block 11 .+\n$/);
 
-  const allowed = await run("prompt", [[10, 20]]);
+  const allowed = await run("prompt", [[10, 500]]);
   assert.equal(allowed.code, 0, allowed.stderr);
   assert.match(allowed.stdout, /^prompt_allowed safe_block 10 /);
 
-  const held = await run("prompt", [[10, 500]]);
+  const unattended = await run("staging", [[10, 470]]);
+  assert.equal(unattended.code, 0, unattended.stderr);
+  assert.match(unattended.stdout, /^prompt_allowed safe_block 10 /);
+
+  const held = await run("prompt", [[10, 601]]);
   assert.equal(held.code, 2);
   assert.match(held.stdout, /^prompt_held safe_block 10 /);
 
