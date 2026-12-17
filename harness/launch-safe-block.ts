@@ -1,16 +1,16 @@
 // Safe-block age before an owner invitation. Public reads only.
-// These limits decide when to invite. They are separate from the 600-second
-// policy that the product enforces itself, and this file never reads or changes it.
+// The unattended prompt follows the staging freshness policy. Runtime checks still apply.
 import { setTimeout as delay } from "node:timers/promises";
 import type { PublicClient } from "viem";
 import { megaethReadClient } from "../packages/community/chain.ts";
 import { CommunityError, insist } from "../packages/community/common.ts";
+import { stagingEnrollment } from "./staging-enrollment.ts";
 import { options, report } from "./launch-cli.ts";
 
 /** Connect needs an age below this. */
 export const CONNECT_BELOW_SECONDS = 150;
 /** Later prompts need an age of this or less. */
-export const PROMPT_MAX_SECONDS = 400;
+export const PROMPT_MAX_SECONDS = stagingEnrollment.maxSafeBlockAgeSeconds;
 const POLL_MS = 5_000;
 
 export interface SafeBlockPorts {
@@ -73,6 +73,12 @@ export async function checkPrompt(ports: SafeBlockPorts) {
   return allowed;
 }
 
+// A fresh staging login needs no time for a human prompt. Repeat only the
+// read on a stale block. Never replay an approval or a transaction here.
+export async function waitForStaging(ports: SafeBlockPorts) {
+  while (!await checkPrompt(ports)) await ports.pause();
+}
+
 function endpoint(value: string) {
   let url: URL;
   try { url = new URL(value); } catch { throw new CommunityError("safe_rpc_invalid"); }
@@ -83,7 +89,7 @@ function endpoint(value: string) {
 
 if (import.meta.main) await report(async () => {
   const [command, ...rest] = process.argv.slice(2);
-  insist(command === "connect" || command === "prompt", "launch_arguments_invalid");
+  insist(command === "connect" || command === "prompt" || command === "staging", "launch_arguments_invalid");
   const { rpc } = options(rest, ["rpc"]);
   const ports: SafeBlockPorts = {
     client: megaethReadClient(undefined, endpoint(rpc)),
@@ -92,5 +98,6 @@ if (import.meta.main) await report(async () => {
     line: (text) => { process.stdout.write(text + "\n"); },
   };
   if (command === "connect") await waitForConnect(ports);
+  else if (command === "staging") await waitForStaging(ports);
   else if (!await checkPrompt(ports)) process.exitCode = 2;
 });

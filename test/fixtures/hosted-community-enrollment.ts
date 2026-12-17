@@ -350,7 +350,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       address: directory,
       abi: directoryV3Abi,
       functionName: "configureRegistrar",
-      args: [registrar.address, 1800086400n, 100n, 0n],
+      args: [registrar.address, BigInt(initialTimestamp + 30 * 86400), 100n, 0n],
     });
     await local.waitForTransactionReceipt({ hash: configure });
     // Every accepted send is included first. Expected hashes must also succeed.

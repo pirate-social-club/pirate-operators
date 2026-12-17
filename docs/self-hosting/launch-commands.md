@@ -27,20 +27,23 @@ Check that the machine's clock is synchronized before the owner arrives. A slow 
 ```bash
 node harness/launch-safe-block.ts connect --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts prompt --rpc https://carrot.megaeth.com/rpc
+node harness/launch-safe-block.ts staging --rpc https://carrot.megaeth.com/rpc
 ```
 
-Use `connect` before Connect wallet and again before Approvals 1 and 2. Run it after the other checks with the owner present. It waits for a higher safe block, then checks the chain and reads the block again. Use `prompt` immediately before Approvals 3 and 4 and site sign-in.
+For attended setup, use `connect` before Connect wallet and again before Approvals 1 and 2. Run it after the other checks with the owner present. It waits for a higher safe block, then checks the chain and reads the block again. Use `prompt` immediately before Approvals 3 and 4 and site sign-in.
 
 | Last line | Exit | Next |
 | --- | --- | --- |
 | `connect_allowed` | 0 | Invite Connect or Approval 1 or 2 before `invite_before`, after checking any enrollment margin |
 | `connect_held` | Still running | Invite nobody. It waits for another new block |
 | `prompt_allowed` | 0 | Invite before the `invite_before` time |
-| `prompt_held` | 2 | Invite nobody. Wait for a newer block and run it again |
+| `prompt_held` | 2 for `prompt`, still running for `staging` | Wait for a newer block. Only the attended command needs to be run again |
 | `chain_mismatch` or `safe_clock_invalid` | 1 | Stop and ask the reviewer |
 | `safe_read_failed` | 1 | Invite nobody. Run it again |
 
-`connect` needs a new safe block under 150 seconds old. `prompt` accepts an age of at most 400 seconds. The product limit remains 600 seconds. Check the remaining enrollment time after each wait. Require at least 900 seconds for Approval 1 and 600 seconds for Approval 2.
+`connect` needs a new safe block under 150 seconds old. `prompt` uses the 600-second freshness limit. The service rechecks freshness when it handles the request. Check the remaining enrollment time after each wait. Require at least 900 seconds for Approval 1 and 600 seconds for Approval 2.
+
+For [fresh staging](enrollment-bootstrap.md#fresh-staging), run `staging` before each automated approval or sign-in. It accepts the current safe block through age 600 seconds. While the block is stale it repeats only the chain and block reads every five seconds. A wrong chain, a future block or a failed read stops the command. Check the saved operation before resuming an interrupted setup. This command never submits or repeats a transaction.
 
 ## Digests
 
