@@ -176,7 +176,8 @@ async function loopbackChain(client: PublicClient, wallet: WalletClient) {
   assertStagingChain(wallet.chain.id);
   const chainId = await client.getChainId();
   if (chainId !== wallet.chain.id) throw new Error("staging_controller_chain_mismatch");
-  return { sponsor: { account: wallet.account, chain: wallet.chain }, chainId };
+  // Preserve the testnet zero tip even when the local RPC suggests a higher tip than its fee cap.
+  return { sponsor: { account: wallet.account, chain: wallet.chain, maxPriorityFeePerGas: 0n }, chainId };
 }
 
 /** Local integration only: deploys through a loopback sponsor. */

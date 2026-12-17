@@ -1,0 +1,62 @@
+# Unattended Wizard and first-song rehearsal
+
+Use a disposable Linux test environment with the integration suite's locked
+dependencies, compiled Foundry artifacts, Anvil, FFmpeg, Chromium and the web
+app's Playwright install. The harness needs a writable private runtime parent
+under `/run` for its sockets. No wallet connection, funded key, public endpoint
+or service credential is needed for the following checks. Use a quiet runner
+and keep the test files serial so uploads and rendering get their usual time
+budgets.
+
+Run from the repository root on the prepared runner.
+
+```sh
+node --test --test-concurrency=1 \
+  test/staging-enrollment.test.ts \
+  test/staging-controller-account.test.ts \
+  test/linux-web2-community-activation-e2e.test.ts \
+  test/lab/mounted-listen.ts
+```
+
+These checks start separate disposable installations. For a repeatability
+check run the command again from a clean workspace. Preserve the job ID,
+source revision and output for each run.
+
+The enrollment test advances the clock by eight hours, resumes with the same
+approval and checks for one registration. The controller checks exercise
+signature refusal, replay and atomic rollback. The packaged Wizard signs
+three requests with a fresh contract controller and confirms one relayed
+transaction containing the two activation calls. The owner signs in with that
+account. This walkthrough uses an existing song fixture.
+
+The mounted test starts with no song. It installs the live client build,
+publishes an MP3 with both stems and lyrics over HTTP, and checks public
+proof and partial audio retrieval. Chromium opens the video feed, chooses
+Browse songs, plays the new post, checks the actual audio URL and clock,
+then pauses. The same post goes through Study, Karaoke and Dance before
+a cold restart. Look for `mounted-staging-controller-activated`,
+`d1-mounted-song-published` and `mounted-browser-playback` followed by the
+passing test result. The default mounted test still uses the original
+single-key controller.
+
+The lab uses a disposable chain, local host adapters and simulated external
+services. Telegram and Rewards are off in this journey. It cannot establish
+public certificate issuance, provider delivery, real payouts, or deployment
+to a remote host.
+
+## Optional testnet read
+
+On a separate prepared testnet client, use a public HTTPS RPC URL without
+credentials or query parameters and a verified safe block number on chain
+6343. Run this separately from CI.
+
+```sh
+node harness/staging-controller-rehearsal.ts --rpc "$RPC" --block "$SAFE_BLOCK"
+```
+
+Expect `ok` to be true and `sent` to be false. This simulates a temporary
+account and ordered two-call probe, verifies the account and sign-in proofs,
+and checks replay refusal. It does not deploy a controller or register a
+community. Never fund a fixture account. See the
+[fresh staging bootstrap](enrollment-bootstrap.md#fresh-staging) for
+the separate registrar, Directory and database requirements.
