@@ -25,6 +25,7 @@ import {
   publishingActivationStartAdmissionBufferMs,
 } from "../deploy/linux/web2-local-installation.ts";
 import { web2RequestTimeoutMs } from "../packages/community-setup/web2-request-timeout.ts";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
 
 test("public ACME requires an explicit issuer and accepts an optional contact", () => {
@@ -145,8 +146,16 @@ test("native startup waits for the exact HTTPS community and refuses changed aut
 
 test("Web2 Caddy uses verified upstream TLS, exact Host, private-route refusal and persistent TLS on restart", async (t) => {
   const f = await ingressFixture();
+  const candidatePorts = [f.ingress.httpPort, f.ingress.httpsPort];
+  // The origin is fixed before startup. Neither port can go to a sibling
+  // fixture, including while Caddy is stopped between the two starts.
+  const checkReserved = () => assert.rejects(async () => {
+    const competing = await leaseDistinctLoopbackPorts(1, { candidatePorts });
+    await competing.release();
+  }, /distinct_loopback_ports_exhausted/);
   let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
   try {
+    await checkReserved();
     await retainPublicIngress(f.ingress, f.lease);
     await f.preflight();
     edge = await startPublicIngress(f.ingress, f.lease, () =>
@@ -206,6 +215,7 @@ test("Web2 Caddy uses verified upstream TLS, exact Host, private-route refusal a
     assert.deepEqual(await edge.stop(), { code: 0, signal: null });
     edge = undefined;
     assert.equal(await processIdentity(first.hostPid), null);
+    await checkReserved();
     edge = await startPublicIngress(f.ingress, f.lease, () =>
       f.lease.assertHeld(),
     );

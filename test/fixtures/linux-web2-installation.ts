@@ -19,7 +19,11 @@ import {
   processIdentity,
 } from "../../deploy/linux/backend-state.ts";
 import type { PublicIngress } from "../../deploy/linux/public-ingress.ts";
-import { allocateDistinctLoopbackPorts } from "./distinct-loopback-ports.ts";
+import {
+  allocateDistinctLoopbackPorts,
+  leaseDistinctLoopbackPorts,
+  type LeasedLoopbackPorts,
+} from "./distinct-loopback-ports.ts";
 
 const execute = promisify(execFile);
 export async function availablePorts(
@@ -93,10 +97,24 @@ export async function ingressFixture() {
   });
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
+  let ports: LeasedLoopbackPorts | undefined;
+  async function close() {
+    try {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve, reject) =>
+        upstream.close((e) => (e ? reject(e) : resolve())),
+      );
+    } finally {
+      await ports?.release();
+    }
+  }
   try {
     const address = upstream.address();
     assert(address && typeof address !== "string");
-    const [httpsPort, httpPort] = await availablePorts(2, [address.port]);
+    // The origin is signed before Caddy binds. Keep both ports out of the
+    // ephemeral pool and leased across starts without occupying them on TCP.
+    ports = await leaseDistinctLoopbackPorts(2, { exclude: [address.port] });
+    const [httpsPort, httpPort] = ports.ports;
     const process = await processIdentity(globalThis.process.pid);
     assert(process);
     const lease = await acquireOperation(
@@ -229,16 +247,10 @@ export async function ingressFixture() {
         upstream.closeAllConnections();
         upstream.setSecureContext(good ? trusted : untrusted);
       },
-      async close() {
-        upstream.closeAllConnections();
-        await new Promise<void>((resolve, reject) =>
-          upstream.close((e) => (e ? reject(e) : resolve())),
-        );
-      },
+      close,
     };
   } catch (error) {
-    upstream.closeAllConnections();
-    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await close().catch(() => {});
     throw error;
   }
 }
