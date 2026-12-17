@@ -800,8 +800,17 @@ export async function hostedWizardFixture(
       });
       const installationCommitment={schema:"pirate.web2-installation-plan-commitment/1",...unsigned,
         controllerSignature:await web2Owner.signTypedData(installationPlanCommitmentTypedData(e.plan.profile,unsigned))};
-      await oldClient.redeem(prepared,proof,installationCommitment);await chain.rpc("anvil_mine",["0x40","0x0"]);
-      await oldClient.topup(prepared,proof,[{recipient:controller,signature:proof}]);await chain.rpc("anvil_mine",["0x40","0x0"]);
+      const redeemed = await oldClient.redeem(prepared, proof, installationCommitment);
+      const registration = redeemed.operations.find(op => op.kind === "registration")?.transactionHash;
+      assert(registration);
+      await chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }, [registration]);
+      const funded = await oldClient.topup(prepared, proof, [{ recipient: controller, signature: proof }]);
+      const topups = funded.operations.filter(op => op.kind === "topup").map(op => {
+        assert(op.transactionHash);
+        return op.transactionHash;
+      });
+      assert(topups.length > 0);
+      await chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }, topups);
       const {journal,save}=await createWeb2Journal(directory,policy,inputs.hostInstallationId,runtime.now);
       Object.assign(journal,{request:selected,plan:web2Wire(planDocument(plan)),deployment,prepared,
         controllerSignature:proof,recipientProofs:[{recipient:controller,signature:proof}],
@@ -1220,7 +1229,7 @@ export async function hostedWizardFixture(
         (await db
           .prepare("SELECT COUNT(*) AS n FROM hosted_preparations")
           .first<{ n: number }>())!.n,
-      mine: () => chain.rpc("anvil_mine", ["0x40", "0x0"]),
+      mine: () => chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }),
       recipientProofs: async (view: Web2WizardView) =>
         Promise.all(
           view.recipients.map(async (r) => ({

@@ -32,6 +32,8 @@ import type { Web2PreMigrationBackupManifest } from "../deploy/linux/web2-append
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
+import type { Web2LocalInstallationConfiguration } from "../deploy/linux/web2-service.ts";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import type {
   CompletedWeb2UpgradeReceipt,
   Web2UpgradeJournal,
@@ -599,12 +601,38 @@ test(
 
     // The control service resumes generation 5, twice, beside a Wizard journal
     // that still records the reselection which installed generation 4.
+    const { runtimeProfileFile } =
+      await readPrivateJSON<Web2LocalInstallationConfiguration>(
+        f.serviceConfigurationFile,
+      );
+    const { frontPort, innerPort } = await readPrivateJSON<{
+      frontPort: number;
+      innerPort: number;
+    }>(runtimeProfileFile);
+    const readListener = async (port: number) => {
+      const response = await fetch(`http://127.0.0.1:${port}/`, {
+        headers: { connection: "close" },
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      return response.text();
+    };
     for (const attempt of ["first", "second"]) {
+      // The profile owns both ports even while the listeners are stopped.
+      await assert.rejects(async () => {
+        const competing = await leaseDistinctLoopbackPorts(1, {
+          candidatePorts: [frontPort, innerPort],
+        });
+        await competing.release();
+      }, /distinct_loopback_ports_exhausted/);
       const service = await f.restartControlService(
         f.gen5Bootstrap,
         f.gen5Policy,
       );
       try {
+        assert((await readListener(frontPort)).includes('action="/pair"'));
+        assert.equal(await readListener(innerPort), "ok");
         await verifyCommunityDanceRendererSocket(f.readbackKeyFile);
         assert.equal((await renderers(f)).length, 1);
         assert.deepEqual(await f.observe(), before, `${attempt} restart`);

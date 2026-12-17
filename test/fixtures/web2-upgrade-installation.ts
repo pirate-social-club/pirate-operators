@@ -151,10 +151,6 @@ export async function reserveDistinctLoopbackPorts(
   return allocateDistinctLoopbackPorts(count, exclude);
 }
 
-export async function reserveLoopbackPort(): Promise<number> {
-  return (await reserveDistinctLoopbackPorts(1))[0]!;
-}
-
 export async function generateSelfSignedTls(
   directory: string,
   serverName: string,
@@ -1469,7 +1465,6 @@ process.on("SIGINT", stop);
 
   const redeemed = await hosted.post("/redeem", prepared.registrationAuth);
   assert.equal(redeemed.status, 200, JSON.stringify(redeemed));
-  await hosted.mine();
   const redeemedStatus = redeemed.body as {
     operations: Array<{ kind: string; transactionHash?: Hex }>;
   };
@@ -1477,6 +1472,7 @@ process.on("SIGINT", stop);
     (op) => op.kind === "registration",
   )?.transactionHash;
   assert(registrationTxHash, JSON.stringify(redeemed.body));
+  await hosted.mine([registrationTxHash]);
   const regReceipt = await hosted.client.getTransactionReceipt({
     hash: registrationTxHash,
   });
@@ -1729,7 +1725,7 @@ export async function publishDisposableSong(
       ],
     }),
   });
-  await hosted.mine();
+  await hosted.mine([hash]);
   const receipt = await hosted.client.getTransactionReceipt({ hash });
   assert.equal(receipt.status, "success");
   return hash;

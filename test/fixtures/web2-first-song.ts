@@ -898,7 +898,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
             ],
           });
         }
-        await c.rpc("evm_mine");
+        await c.mine();
         await communityQueue(
           {
             messages: [
@@ -1048,7 +1048,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         c.unavailable(false);
         const resume=await http!.transport(new Request(deployment.origin+`/api/jobs/${jobId}/resume`,{method:"POST",headers:{cookie:account.cookie,origin:deployment.origin,"x-csrf-token":account.session.csrf,"content-type":"application/json"},body:"{}"}));
         assert.equal(resume.status,200,await resume.clone().text());
-        await c.rpc("evm_mine");
+        // Anvil accepted the original send before the proxy discarded its reply.
+        const original = (await operations(jobId)).find(o => o.step === "publication");
+        assert(original?.prepared_json);
+        await c.mine({}, [JSON.parse(original.prepared_json).replay.transactionHash]);
         await communityQueue({messages:[{body:{jobId},ack(){},retry(){}} as Message<{jobId:string}>]},env);
         const operation=(await operations(jobId)).find(o=>o.step === "publication")!;
         return {operation,authorizationBytes:env.OWNER_AUTHORIZATION_JSON};

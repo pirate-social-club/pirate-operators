@@ -49,6 +49,7 @@ import {
 import { danceOperation } from "../packages/dance-chain/v2/wire-shapes.ts";
 import type { RewardCredit } from "../packages/rewards/contracts.ts";
 import { wireDanceReferenceId } from "../services/dance-verdict-publisher-wire.ts";
+import { acceptedSends, mineAfterInclusion, pendingSends } from "./fixtures/anvil-confirmation.ts";
 import {
   startPackagedDanceCommunity,
   verifyMediaPlaybackProvenance,
@@ -948,6 +949,112 @@ async function submitWatchAndPassRoutineTake(input: {
   );
   return { reviewId: capture.captureId, mediaId, review };
 }
+
+// Fixed Keccak-256 vector for the single byte 00.
+const zeroByteHash = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a";
+
+test("only a matching successful reply to the exact raw bytes counts as an accepted send", () => {
+  const calls = [
+    { id: 2, method: "eth_getBlockByNumber" },
+    { id: "2", method: "eth_sendRawTransaction", params: ["0x00"] },
+    { id: 3, method: "eth_sendRawTransaction", params: ["0x01"] },
+  ];
+  const accepted = { id: "2", result: zeroByteHash };
+  const other = [{ id: 3, error: { code: -32000 } }, { id: 2, result: zeroByteHash }];
+  assert.deepEqual(acceptedSends(calls, [...other, accepted]), [zeroByteHash]);
+  assert.deepEqual(acceptedSends(calls, other), []);
+  assert.deepEqual(acceptedSends(calls, "not JSON"), []);
+  assert.deepEqual(acceptedSends(calls, [accepted, accepted]), []);
+  assert.deepEqual(acceptedSends(calls, { id: 3, result: zeroByteHash }), []);
+  assert.deepEqual(acceptedSends(calls, { ...accepted, error: {} }), []);
+});
+
+test("a dropped acknowledgement drains once even on revert, a simulated send never waits", async () => {
+  const sends = pendingSends();
+  const blockHash = "0x" + "c".repeat(64);
+  const seen: string[] = [];
+  const rpc = async (method: string, params: unknown[]) => {
+    seen.push(method);
+    if (method === "anvil_mine") {
+      assert.deepEqual(params, ["0x4"]);
+      return null;
+    }
+    if (method === "eth_getTransactionReceipt") {
+      assert.deepEqual(params, [zeroByteHash]);
+      return { transactionHash: zeroByteHash, status: "0x0", blockNumber: "0x9", blockHash };
+    }
+    assert.equal(method, "eth_getBlockByNumber");
+    assert.deepEqual(params, ["0xa", false]);
+    return { number: "0xa", parentHash: blockHash };
+  };
+  const options = { method: "anvil_mine" as const, params: ["0x4"] };
+  await sends.mine(rpc, options);
+  await assert.rejects(sends.mine(rpc, options, [zeroByteHash]), /fixture_send_not_accepted/);
+  assert.deepEqual(seen, ["anvil_mine"]);
+  sends.observe([{ id: 5, method: "eth_sendRawTransaction", params: ["0x00"] }],
+    { id: 5, result: zeroByteHash });
+  await sends.mine(rpc, options);
+  await sends.mine(rpc, options);
+  assert.deepEqual(seen, ["anvil_mine", "eth_getTransactionReceipt", "anvil_mine",
+    "eth_getBlockByNumber", "anvil_mine"]);
+  await assert.rejects(sends.mine(rpc, options, [zeroByteHash]), /fixture_receipt_invalid/);
+});
+
+test("the fixture waits for inclusion before mining a shared successor for a batch of posts", async () => {
+  const first = "0x" + "1".repeat(64);
+  const second = "0x" + "2".repeat(64);
+  const blockHash = "0x" + "a".repeat(64);
+  let delayed = true;
+  let mines = 0;
+  let verified = false;
+  await mineAfterInclusion([first, second], async (method, params) => {
+    if (method === "eth_getTransactionReceipt") {
+      assert.equal(mines, 0);
+      if (params[0] === second && delayed) {
+        delayed = false;
+        return null;
+      }
+      return { transactionHash: params[0], status: "0x1", blockNumber: "0x17", blockHash };
+    }
+    if (method === "evm_mine") {
+      assert.equal(delayed, false);
+      mines++;
+      return "0x0";
+    }
+    assert.equal(method, "eth_getBlockByNumber");
+    assert.deepEqual(params, ["0x18", false]);
+    assert.equal(mines, 1);
+    verified = true;
+    return { number: "0x18", parentHash: blockHash };
+  });
+  assert.equal(verified, true);
+  assert.equal(mines, 1);
+});
+
+test("the fixture refuses a different receipt, a timeout and a forked successor", async () => {
+  const hash = "0x" + "a".repeat(64);
+  const blockHash = "0x" + "b".repeat(64);
+  const receipt = { transactionHash: hash, blockNumber: "0x17", blockHash, status: "0x1" };
+  let mines = 0;
+  for (const bad of [{ transactionHash: blockHash }, { status: "0x0" }]) {
+    await assert.rejects(mineAfterInclusion([hash], async (method) => {
+      if (method === "evm_mine") mines++;
+      return { ...receipt, ...bad };
+    }), /fixture_receipt_invalid/);
+  }
+  const deadline = new AbortController();
+  await assert.rejects(mineAfterInclusion([hash], async () => {
+    deadline.abort();
+    return null;
+  }, { signal: deadline.signal }), { name: "AbortError" });
+  assert.equal(mines, 0);
+  await assert.rejects(mineAfterInclusion([hash], async (method) => {
+    if (method === "eth_getTransactionReceipt") return receipt;
+    if (method === "evm_mine") return ++mines;
+    return { number: "0x18", parentHash: hash };
+  }), /fixture_successor_missing/);
+  assert.equal(mines, 1);
+});
 
 test(
   "installed Web2 Dance V2 on-chain reference registration: owner routine + offer binding -> Pass + reward credit, and member unrewarded routine -> Pass without deadlock",

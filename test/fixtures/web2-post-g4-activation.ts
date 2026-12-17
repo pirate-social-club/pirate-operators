@@ -163,7 +163,7 @@ export async function setupDualActivePostG4Gen1(
       ? { maxFeePerGas: 30000000n, maxPriorityFeePerGas: 1000000n }
       : {}),
   });
-  await f.hosted.mine();
+  await f.hosted.mine([activationTx]);
   assert.equal(
     (await f.hosted.client.getTransactionReceipt({ hash: activationTx }))
       .status,

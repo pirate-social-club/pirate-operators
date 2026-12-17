@@ -17,6 +17,7 @@ import {
   type Socket,
 } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { acceptedSends, mineAfterInclusion } from "./anvil-confirmation.ts";
 import { promisify } from "node:util";
 import {
   chmod,
@@ -497,8 +498,9 @@ async function startLocalAnvil() {
       "expected anvil genesis timestamp to match this spawned child",
     );
 
-    async function rpc(method: string, params: unknown[] = []) {
+    async function rpc(method: string, params: unknown[] = [], signal?: AbortSignal) {
       const res = await fetch(rpcUrl, {
+        signal,
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -1035,7 +1037,7 @@ async function startLocalExternalFixtures(options: {
   peer: string;
   rpcUpstreamUrl: string;
   postsContract: Address;
-  mineConfirmation(): Promise<unknown>;
+  mineConfirmation(hashes: string[]): Promise<void>;
   ipfsDocs: Map<string, Uint8Array>;
   rewardsExternal: SimulatedRewardExternals;
   canonicalSong: {
@@ -1061,7 +1063,7 @@ async function startLocalExternalFixtures(options: {
         const subPath = reqUrl.pathname.slice("/fixture/rpc".length) || "/";
         let forwardBody: Buffer | undefined =
           req.method === "GET" || req.method === "HEAD" ? undefined : body;
-        const postRequestIds = new Set<unknown>();
+        const posts: { id?: unknown; method?: string; params?: unknown[] }[] = [];
         if (forwardBody && forwardBody.byteLength > 0) {
           try {
             const parsed = JSON.parse(forwardBody.toString("utf8")) as
@@ -1079,7 +1081,7 @@ async function startLocalExternalFixtures(options: {
                 typeof call.params?.[0] === "string" &&
                 parseTransaction(call.params[0] as Hex).to?.toLowerCase() === options.postsContract
               ) {
-                postRequestIds.add(call.id);
+                posts.push(call);
               }
               if (
                 call.method === "eth_getBlockByNumber" &&
@@ -1125,15 +1127,9 @@ async function startLocalExternalFixtures(options: {
           },
         );
         const replyBytes = Buffer.from(await upstream.arrayBuffer());
-        if (postRequestIds.size && upstream.ok) {
-          const reply = JSON.parse(replyBytes.toString("utf8"));
-          const accepted = (Array.isArray(reply) ? reply : [reply]).some(
-            (item) =>
-              postRequestIds.has(item.id) &&
-              !item.error &&
-              /^0x[0-9a-f]{64}$/i.test(item.result),
-          );
-          if (accepted) await options.mineConfirmation();
+        if (posts.length && upstream.ok) {
+          const accepted = acceptedSends(posts, replyBytes.toString("utf8"));
+          if (accepted.length) await options.mineConfirmation(accepted);
         }
         res.writeHead(upstream.status, {
           "content-type":
@@ -2015,7 +2011,7 @@ export async function startPackagedDanceCommunity(options: {
       peer: fixturePeer,
       rpcUpstreamUrl: anvil.rpcUrl,
       postsContract: chain.deployment.posts.address,
-      mineConfirmation: () => anvil.rpc("evm_mine", []),
+      mineConfirmation: (hashes) => mineAfterInclusion(hashes, anvil.rpc, {}, []),
       ipfsDocs: chain.ipfsDocs,
       rewardsExternal,
       canonicalSong: {
