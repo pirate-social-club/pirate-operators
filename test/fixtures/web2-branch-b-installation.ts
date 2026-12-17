@@ -118,6 +118,7 @@ import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { preparePrivateDanceState } from "../../services/dance-private-practice-state.ts";
 import { projectReadyMediaRoutineSelection } from "../../services/dance-reference-selection.ts";
 import { publicPostsProfile } from "../../services/first-song-runtime.ts";
+import { leaseDistinctLoopbackPorts } from "./distinct-loopback-ports.ts";
 import {
   DISPOSABLE_CONTAINER_SCRIPT,
   createDisposableCommunityHost,
@@ -130,7 +131,6 @@ import {
   makeContainerSpec,
   prepareDisposableSong,
   publishDisposableSong,
-  reserveLoopbackPort,
   restoreWritable,
   seedDisposableSong,
   waitForUpstreamReady,
@@ -207,6 +207,12 @@ export async function createBranchBInstallation(t: TestContext) {
       await host.releasePorts().catch(() => {});
     }
   });
+
+  // The runtime profile and every restart use the same pair. Keep the
+  // claims while resumeOriginal runs and between listener lifetimes.
+  const controlPorts = await leaseDistinctLoopbackPorts(2);
+  cleanups.push(controlPorts.release);
+  const [frontPort, innerPort] = controlPorts.ports;
 
   const controller = hosted.accounts.controller;
   const ownerWallet = controller.address.toLowerCase() as Address;
@@ -1428,8 +1434,8 @@ export async function createBranchBInstallation(t: TestContext) {
         backendConfigurationFile: join(dirs.gen1Release, "source/backend.ts"),
         wizardDirectory: wizardDir,
         pairingNonceDirectory: nonceDir,
-        frontPort: await reserveLoopbackPort(),
-        innerPort: await reserveLoopbackPort(),
+        frontPort,
+        innerPort,
       },
     ],
     [
@@ -1543,8 +1549,8 @@ export async function createBranchBInstallation(t: TestContext) {
     try {
       const paired = await startPairedOperator({
         installationId,
-        frontPort: await reserveLoopbackPort(),
-        innerPort: await reserveLoopbackPort(),
+        frontPort,
+        innerPort,
         setup: "linux-web2",
         pairingSecret: randomBytes(32),
         pairingNonceDirectory: nonceDir,

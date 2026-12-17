@@ -151,10 +151,6 @@ export async function reserveDistinctLoopbackPorts(
   return allocateDistinctLoopbackPorts(count, exclude);
 }
 
-export async function reserveLoopbackPort(): Promise<number> {
-  return (await reserveDistinctLoopbackPorts(1))[0]!;
-}
-
 export async function generateSelfSignedTls(
   directory: string,
   serverName: string,
