@@ -108,3 +108,17 @@ test("a HOME changed after signing is refused by its signature, not compared", a
   assert.match(result.stderr, /record_signature_invalid/);
   assert.doesNotMatch(result.stderr, /web2_service_home_mismatch/);
 });
+
+test("an unusable signed boot parent stops the service before pairing without printing a path", async (t) => {
+  const body = (nativeRuntimeDirectory: string) => ({ ...signedTarget(SIGNED_HOME), nativeRuntimeDirectory });
+  for (const path of ["/var/lib/fixture/native", "/run/../var/lib/fixture", "/run/missing-" + t.name]) {
+    const start = await host(t, body(path));
+    const result = await start(SIGNED_HOME);
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr,
+      "web2_service_runtime_directory_invalid: the signed native runtime directory must be a private directory under /run owned by the service user. Check the host binding and mount before pairing.\n");
+  }
+  const changed = await host(t, body("/run/fixture"), { afterSigning: body("/var/lib/fixture") });
+  assert.match((await changed(SIGNED_HOME)).stderr, /record_signature_invalid/);
+});

@@ -14,11 +14,14 @@ export interface LocalInstallationConfiguration {
   schema:"pirate.local-installation/1";
   release:SignedRecord<FullRelease>;trust:TrustAnchor;runtimeProfileFile:string;
 }
+export async function requireBootParent(parent:string) {
+  assert(parent.startsWith("/run/") && !parent.split("/").includes(".."),"private_run_parent_required");
+  await privateDirectory(parent);
+}
 /** Scratch is private and fresh on EVERY boot. Persistent roots, installation
  * IDs, leases, pending operations and journals are never created/replaced here. */
 export async function createBootDirectory(parent:string) {
-  assert(parent.startsWith("/run/") && !parent.split("/").includes(".."),"private_run_parent_required");
-  await privateDirectory(parent);
+  await requireBootParent(parent);
   const path=await mkdtemp(join(parent,"boot-"));await chmod(path,0o700);
   await privateDirectory(path);await syncDirectory(parent);return path;
 }
