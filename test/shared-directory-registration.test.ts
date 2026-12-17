@@ -306,3 +306,18 @@ test("both original receipt and safe confirmation block must remain canonical be
     await assert.rejects(observeSharedRegistration(client, operation), /directory_chain_reorganized/);
   }
 });
+
+test("shared enrollment accepts a canonical zero tip only under the matching signed limits", async () => {
+  const { plan, raw } = await prepared();
+  const zero = { ...limits, maxPriorityFeePerGas: 0n };
+  const signed = await account.signTransaction({
+    type: "eip1559", chainId: 31337, to: plan.profile.directory,
+    data: plan.data, value: 0n, ...zero,
+  });
+  await assert.rejects(bindSharedRegistrationTransaction(plan, raw, zero), /original_directory_transaction_mismatch/);
+  await assert.rejects(bindSharedRegistrationTransaction(plan, signed, limits), /original_directory_transaction_mismatch/);
+  const saved = await bindSharedRegistrationTransaction(plan, signed, zero);
+  assert.equal(saved.maxPriorityFeePerGas, 0n);
+  assert.equal(saved.transactionHash, keccak256(signed));
+  assert.equal(saved.nonce, limits.nonce);
+});

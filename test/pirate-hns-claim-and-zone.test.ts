@@ -187,7 +187,7 @@ test("Claim service resumes after temporary signer outage across restart and all
     let failGrantOnce = true;
     let grantCalls = 0;
     let submitterSignCalls = 0;
-    const makeService = (overrides: { failGrant?: boolean; badTxSigner?: boolean } = {}) =>
+    const makeService = (overrides: { failGrant?: boolean; badTxSigner?: boolean; priority?: bigint; changeTip?: boolean } = {}) =>
       new PirateNameClaimService({
         db: stack.db,
         tld: "pirate",
@@ -198,7 +198,7 @@ test("Claim service resumes after temporary signer outage across restart and all
         gas: {
           gasLimit: 500_000n,
           maxFeePerGas: 2_000_000_000n,
-          maxPriorityFeePerGas: 1_000_000_000n,
+          maxPriorityFeePerGas: overrides.priority ?? 1_000_000_000n,
           budgetBucket,
           budgetLimitWei: 10_000_000_000_000_000n,
         },
@@ -214,6 +214,9 @@ test("Claim service resumes after temporary signer outage across restart and all
         submitterAddress: stack.accounts.submitter.address,
         signSubmitterTx: async (tx) => {
           submitterSignCalls++;
+          if (overrides.changeTip) {
+            return await stack.accounts.submitter.signTransaction({ ...tx, maxPriorityFeePerGas: 1n }) as TransactionSerializedEIP1559;
+          }
           if (overrides.badTxSigner) {
             // Wrong signer account (memberA instead of submitter) must fail pre-send validation!
             return (await stack.accounts.memberA.signTransaction(tx)) as TransactionSerializedEIP1559;
@@ -316,7 +319,8 @@ test("Claim service resumes after temporary signer outage across restart and all
         gas: {
           gasLimit: 500_000n,
           maxFeePerGas: 2_000_000_000n,
-          maxPriorityFeePerGas: 1_000_000_000n,
+          // Exercise the canonical zero priority fee through durable recovery.
+          maxPriorityFeePerGas: 0n,
           budgetBucket,
           budgetLimitWei: 10_000_000_000_000_000n,
         },
@@ -449,6 +453,13 @@ test("Claim service resumes after temporary signer outage across restart and all
     }
 
     // 4. Pre-send signed tx validation refuses wrong signer BEFORE persisting transaction artifact!
+    assert.throws(() => makeService({ priority: -1n }), /gas bounds/);
+    const changedFee = makeService({ priority: 0n, changeTip: true });
+    const refused = await callApi(changedFee, "/api/pirate-names/claims", "POST", "g", {
+      idempotencyKey: "badtx-member2-0001", label: "member002",
+    });
+    assert.equal(refused.status, 503);
+    assert.equal(refused.json.error, "tx_validation_failed");
     const badSvc = makeService({ badTxSigner: true });
     const badTxRes = await callApi(badSvc, "/api/pirate-names/claims", "POST", "g", { idempotencyKey: "badtx-member2-0001", label: "member002" });
     assert.equal(badTxRes.status, 503);
