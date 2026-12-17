@@ -25,6 +25,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
   PairedOperatorStartupFailure,
@@ -646,6 +647,7 @@ export async function openForegroundInstallation(
   }
 }
 
+const INVALID_RUNTIME = "web2_service_runtime_directory_invalid";
 const WEB2_SERVICE_HOME_MISMATCH = "web2_service_home_mismatch";
 /** Fixed text, so neither HOME value reaches the journal. */
 const WEB2_SERVICE_HOME_MISMATCH_STATUS =
@@ -655,7 +657,7 @@ const WEB2_SERVICE_HOME_MISMATCH_STATUS =
   "An attended start needs the same value for its own unit. Do not change the signed policy.";
 
 /** Each control lease leaves a boot evidence directory, and a refused unit
- * restarts every few seconds. Check the signed policy's HOME and socket before
+ * restarts every few seconds. Check the signed policy's HOME, boot parent and socket before
  * taking the lease or opening the key client. Only a service start runs this,
  * so a local tool that shares openWeb2ServiceInputs needs no Docker access.
  * homeMatched is true only if a signed HOME was compared and matched.
@@ -677,13 +679,22 @@ async function assertServiceDockerAccess(
       return { homeMatched: false, policyDigest: null };
     throw error;
   }
-  const target = verifyRecord(backend.bindingPolicy, config.trust).target;
+  const { target, nativeRuntimeDirectory } = verifyRecord(backend.bindingPolicy, config.trust);
   // Every Docker command requires this same exact match (backend-command.ts).
   // Refuse here, before pairing, instead of at the first command after it. A
   // target without a HOME is not compared. The Docker controller refuses it.
   const signedHome = target?.environment?.HOME;
   if (signedHome && signedHome !== process.env.HOME)
     throw new CommunityError(WEB2_SERVICE_HOME_MISMATCH, 503);
+  // The launcher repeats this check inside the container on every boot.
+  // Catch an unusable signed host path before requesting either signature.
+  if (nativeRuntimeDirectory !== undefined) {
+    try {
+      await requireBootParent(nativeRuntimeDirectory);
+    } catch {
+      throw new CommunityError(INVALID_RUNTIME, 503);
+    }
+  }
   await assertWeb2DockerSocketAccess(target?.socket);
   return {
     homeMatched: Boolean(signedHome),
@@ -957,6 +968,14 @@ export async function runWeb2ServiceCli(
     ) {
       writeStderr(
         "Waiting for network confirmation; service will retry startup.\n",
+        () => exit(1),
+      );
+      return;
+    }
+    if (error instanceof CommunityError && error.code === INVALID_RUNTIME) {
+      writeStderr(
+        INVALID_RUNTIME + ": the signed native runtime directory must be a private directory under /run " +
+          "owned by the service user. Check the host binding and mount before pairing.\n",
         () => exit(1),
       );
       return;
