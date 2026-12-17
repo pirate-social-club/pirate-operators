@@ -28,14 +28,22 @@ import { promisify } from "node:util";
 import {
   createPublicClient,
   createWalletClient,
+  encodeFunctionData,
   http,
   keccak256,
   zeroAddress,
   type Abi,
   type Address,
   type Hex,
+  type LocalAccount,
+  type TransactionReceipt,
   type WalletClient,
 } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import {
+  deployStagingController,
+  sendStagingBatch,
+} from "../../harness/staging-controller.ts";
 import { accounts, keys } from "../../harness/runtime.ts";
 import {
   CANONICAL_CREATE2_FACTORY,
@@ -181,7 +189,8 @@ export const MOUNTED_SONG_LYRICS = [
 
 // Disposable local-Anvil-only accounts reused from harness/runtime.ts.
 export const adminAccount = accounts[0]!;
-export const controllerAccount = accounts[1]!;
+const eoaController = accounts[1]!;
+export { eoaController as controllerAccount };
 export const publisherAccount = accounts[2]!;
 export const registrarAccount = accounts[3]!;
 export const learnerAccount = accounts[4]!;
@@ -214,7 +223,7 @@ type SplitMigrationRow = {
 };
 
 export interface SignedInUser {
-  account: typeof learnerAccount;
+  account: Pick<LocalAccount, "address" | "signMessage">;
   wallet: Address;
   accountId: string;
   authorId: string;
@@ -321,7 +330,7 @@ async function startLocalAnvil(port: number) {
 
   for (const acct of [
     adminAccount,
-    controllerAccount,
+    eoaController,
     publisherAccount,
     registrarAccount,
     learnerAccount,
@@ -814,7 +823,14 @@ async function startLocalExternalFixtures(options: {
   };
 }
 
-export async function startMountedThreeActivityCommunity() {
+export interface MountedCommunityOptions {
+  controller?: "eoa" | "staging";
+  installWebAssets?: (directory: string) => Promise<void>;
+}
+
+export async function startMountedThreeActivityCommunity(
+  options: MountedCommunityOptions = {},
+) {
   const cleanups: Array<() => Promise<void> | void> = [];
   const disposeAll = async () => {
     for (const fn of cleanups.reverse()) {
@@ -847,11 +863,6 @@ export async function startMountedThreeActivityCommunity() {
 
     const adminWallet = createWalletClient({
       account: adminAccount,
-      chain: web2ChainDef,
-      transport: http(anvil.rpcUrl),
-    });
-    const controllerWallet = createWalletClient({
-      account: controllerAccount,
       chain: web2ChainDef,
       transport: http(anvil.rpcUrl),
     });
@@ -1018,6 +1029,30 @@ export async function startMountedThreeActivityCommunity() {
       freshness: { maxSafeBlockAgeSeconds: "600" },
     };
 
+    // Only the loopback sponsor pays for deployment and activation. The fresh
+    // owner key signs for the contract and never receives a chain balance.
+    const stagingOwner =
+      options.controller === "staging"
+        ? privateKeyToAccount(generatePrivateKey())
+        : undefined;
+    let controllerAccount: LocalAccount = eoaController;
+    if (stagingOwner) {
+      const { buildStagingController } = await import(
+        "../../harness/staging-controller-build.ts"
+      );
+      const deployedController = await deployStagingController({
+        wallet: adminWallet,
+        client: anvil.client,
+        bytecode: buildStagingController(canonicalSourceRoot).controller.bytecode,
+        key: stagingOwner,
+      });
+      controllerAccount = deployedController.account;
+      assert.equal(
+        await anvil.client.getBalance({ address: stagingOwner.address }),
+        0n,
+      );
+    }
+    const controllerAddress = controllerAccount.address.toLowerCase() as Address;
     const configBase = {
       schema: "pirate.community-config/4" as const,
       chainId: MOUNTED_CHAIN_ID,
@@ -1025,7 +1060,7 @@ export async function startMountedThreeActivityCommunity() {
       communityId: expectedCommunityId,
       communityKey: preassignedCommunityKey,
       installationId,
-      controller: controllerAccount.address.toLowerCase() as Address,
+      controller: controllerAddress,
       publisher: publisherAccount.address.toLowerCase() as Address,
       postsContract: posts.address,
       operatorPayments: zeroAddress,
@@ -1076,16 +1111,14 @@ export async function startMountedThreeActivityCommunity() {
       learningRecords: deployed.learningRecords.address,
     };
     const configRev2Pin = await pinJson(configRev2);
-    const rev2Tx = await controllerWallet.writeContract({
-      maxPriorityFeePerGas: 1n,
-      address: directory.address,
+    const rev2Data = encodeFunctionData({
       abi: dirArt.abi,
       functionName: "configureHostedCommunity",
       args: [
         expectedCommunityId,
         1n,
         {
-          controller: controllerAccount.address,
+          controller: controllerAddress,
           publisher: publisherAccount.address,
           operatorPayments: zeroAddress,
           learningRecords: deployed.learningRecords.address,
@@ -1095,11 +1128,6 @@ export async function startMountedThreeActivityCommunity() {
         hashText(MOUNTED_ORIGIN),
       ],
     });
-    const rev2Receipt = await anvil.client.waitForTransactionReceipt({
-      hash: rev2Tx,
-    });
-    assert.equal(rev2Receipt.status, "success");
-
     const latestBlock = await anvil.client.getBlock({ blockTag: "latest" });
     const ownerWindowStart = latestBlock.timestamp;
     const ownerWindowExpires =
@@ -1112,28 +1140,70 @@ export async function startMountedThreeActivityCommunity() {
     const cfgOwnerCmd = danceCommand(
       danceDomain,
       "configureOwner",
-      controllerAccount.address,
+      controllerAddress,
       hashText("cmd-mounted-configure-owner-1"),
       {
         expectedOwnerEpoch: 0n,
         expectedConfigurationRevision: 2n,
-        expectedController: controllerAccount.address,
+        expectedController: controllerAddress,
         expectedPublisher: publisherAccount.address,
         expectedLearningRecords: deployed.learningRecords.address,
-        ownerWallet: controllerAccount.address,
+        ownerWallet: controllerAddress,
         validFromSeconds: ownerWindowStart,
         expiresAtSeconds: ownerWindowExpires,
       },
     );
-    const cfgOwnerTx = await controllerWallet.sendTransaction({
-      maxPriorityFeePerGas: 1n,
-      to: deployed.danceVerdicts.address,
-      data: cfgOwnerCmd.data,
-    });
-    assert.equal(
-      (await anvil.client.waitForTransactionReceipt({ hash: cfgOwnerTx })).status,
-      "success",
-    );
+    let rev2Receipt: TransactionReceipt;
+    if (stagingOwner) {
+      const batch = await sendStagingBatch({
+        client: anvil.client,
+        sponsor: adminWallet,
+        key: stagingOwner,
+        controller: controllerAddress,
+        calls: [
+          { target: directory.address, data: rev2Data },
+          { target: deployed.danceVerdicts.address, data: cfgOwnerCmd.data },
+        ],
+        deadline: latestBlock.timestamp + 600n,
+      });
+      rev2Receipt = batch.receipt;
+      assert.equal(batch.nonce, 0n);
+      assert.equal(rev2Receipt.status, "success");
+      assert.equal(
+        rev2Receipt.from.toLowerCase(),
+        adminAccount.address.toLowerCase(),
+      );
+      assert.equal(rev2Receipt.to?.toLowerCase(), controllerAddress);
+      console.log(
+        JSON.stringify({
+          event: "mounted-staging-controller-activated",
+          controller: controllerAddress,
+          transactionHash: rev2Receipt.transactionHash,
+        }),
+      );
+    } else {
+      const controllerWallet = createWalletClient({
+        account: eoaController,
+        chain: web2ChainDef,
+        transport: http(anvil.rpcUrl),
+      });
+      const rev2Tx = await controllerWallet.sendTransaction({
+        maxPriorityFeePerGas: 1n,
+        to: directory.address,
+        data: rev2Data,
+      });
+      rev2Receipt = await anvil.client.waitForTransactionReceipt({ hash: rev2Tx });
+      assert.equal(rev2Receipt.status, "success");
+      const cfgOwnerTx = await controllerWallet.sendTransaction({
+        maxPriorityFeePerGas: 1n,
+        to: deployed.danceVerdicts.address,
+        data: cfgOwnerCmd.data,
+      });
+      assert.equal(
+        (await anvil.client.waitForTransactionReceipt({ hash: cfgOwnerTx })).status,
+        "success",
+      );
+    }
     await anvil.rpc("evm_mine", []);
 
     // Prepare directories, keys, TLS certs, and operation lease before building
@@ -1184,10 +1254,14 @@ export async function startMountedThreeActivityCommunity() {
     ]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
-    await writeFile(
-      join(webAssetsDir, "index.html"),
-      "<!doctype html><html><body>Mounted Three Activity</body></html>\n",
-    );
+    if (options.installWebAssets) {
+      await options.installWebAssets(webAssetsDir);
+    } else {
+      await writeFile(
+        join(webAssetsDir, "index.html"),
+        "<!doctype html><html><body>Mounted Three Activity</body></html>\n",
+      );
+    }
     await writeFile(
       join(wizardDistDir, "index.html"),
       "<!doctype html><html><body>Wizard</body></html>\n",
@@ -2092,6 +2166,10 @@ if (cmd[0] === "info") {
       publishingAttachment?: Web2PublishingAttachment;
     }>(join(planDir, "web2-binding-intent.json"), 16 * 1024 ** 2);
     assert.ok(bindingIntent.publishingAttachment, "publishing attachment missing");
+    assert.equal(
+      bindingIntent.publishingAttachment.selection.grant.ownerWallet,
+      controllerAddress,
+    );
     attachedGrantInfo = {
       grantSha256: bindingIntent.publishingAttachment.selection.grant.sha256,
       selectionDigest:
@@ -2299,7 +2377,7 @@ if (cmd[0] === "info") {
     const call = (path: string, init: RequestInit = {}) =>
       callHttpsListener(httpsPort, MOUNTED_ORIGIN, tlsCertPem, path, init);
 
-    const signIn = async (acct: typeof learnerAccount): Promise<SignedInUser> => {
+    const signIn = async (acct: SignedInUser["account"]): Promise<SignedInUser> => {
       const chRes = await call("/api/auth/challenge", {
         method: "POST",
         headers: {
@@ -2396,6 +2474,7 @@ if (cmd[0] === "info") {
       anvilRpc: anvil.rpc,
       call,
       signIn,
+      signInController: () => signIn(controllerAccount),
       openKaraokeSocket: (ticketId: string, proof: string) =>
         openHttpsKaraokeSocket(httpsPort, MOUNTED_ORIGIN, tlsCertPem, ticketId, proof),
       readSqliteRow: <T>(sql: string, params: Array<string | number | null>) =>

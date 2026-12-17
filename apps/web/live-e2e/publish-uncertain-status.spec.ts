@@ -222,7 +222,16 @@ async function startSongStatusFixture(state: {
       resolvePromise();
     });
   });
-  return { origin, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return {
+    origin,
+    close: () =>
+      new Promise<void>((resolve) => {
+        // The page can still poll during teardown. Stop accepting connections
+        // before closing requests that are still active.
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
 }
 
 async function submitSong(page: import("@playwright/test").Page, origin: string) {

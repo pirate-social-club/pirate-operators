@@ -2,8 +2,8 @@
 // Only managed grant admission and the external Filebase endpoints are simulated.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { bytesToHex, type Address, type Hex } from "viem";
-import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import { bytesToHex, type Address, type Hex, type LocalAccount } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import type { CommunityPackageStorage } from "../../deploy/linux/community-release-bootstrap.ts";
 import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -106,7 +106,7 @@ export async function attachDancePublishing(input: {
   chain: Web2RuntimeBindingInputs["chain"];
   policy: Web2PrivatePracticePolicySelection;
   draft: LinuxWeb2Draft;
-  controller: PrivateKeyAccount;
+  controller: Pick<LocalAccount, "address" | "signTypedData">;
   storage: CommunityPackageStorage;
 }) {
   const {
