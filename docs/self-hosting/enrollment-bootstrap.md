@@ -37,7 +37,7 @@ and the public route. Stop if exclusive control or create-only semantics
 cannot be established.
 
 Prepare an operator-owned JSON file at mode 0600. Set `REQUEST` to its
-absolute canonical path. Supply exactly these fields.
+absolute canonical path. Supply these fields. Only fresh staging adds a profile.
 
 | Field | Required value |
 | --- | --- |
@@ -52,12 +52,20 @@ absolute canonical path. Supply exactly these fields.
 
 Review the Directory deployment, registrar and public funder addresses,
 pilot, notice, limits and service origin. The origin must match the prefix
-and the account's Workers subdomain. This cut selects revision 9, one
+and the account's Workers subdomain. The default request selects revision 9, one
 broadcast attempt and zero initial amounts for both roles. The recorded
 revision and prior capacity report are historical observations. The command
 checks the Directory code, permission, remaining capacity, expiry, balance,
 fee bound and nonce at fresh safe and latest blocks. A changed permission
 requires a new review. Never copy or edit an earlier package to match it.
+
+## Fresh staging
+
+For an independent testnet installation add `"profile": "fresh-staging"` to the request. Use a new Directory V3 and a dedicated idle registrar on chain 6343. Use a fresh `pirate-stage-` prefix, set `policy.pilotId` to that exact prefix and use a dedicated `STAGING_` registrar reference. The later binding step resolves it under `/services/hosted-enrollment` in the staging project. Keep the disposable controller separate from this service role.
+
+Copy the values in `harness/staging-enrollment.ts` into the policy before computing its hash. Revision 1 requires seven days (604800 seconds) for both the invite maximum and the challenge. Use a 600-second safe block age limit, a zero priority fee, one broadcast attempt and zero initial funding for both accounts. The registrar must have nonce zero at safe, latest and pending. The new grant must have no registrations and more than seven days remaining. The bootstrap rechecks these conditions before creating resources.
+
+Keep the provider registration and signing steps separate. An unused chain nonce cannot rule out a reserved transaction in another database. Never reuse a registrar, directory or pending enrollment from a different installation. Use the [staging freshness command](launch-commands.md) for unattended checks.
 
 ## Procedure
 

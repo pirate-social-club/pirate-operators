@@ -14,7 +14,7 @@ import type { StockPackage } from "./enrollment-origin-package.ts";
 import { workersList } from "./enrollment-bootstrap-alchemy.ts";
 import type { BootstrapTransport, Scope } from "./enrollment-bootstrap.ts";
 
-export async function permission(io: BootstrapTransport, policy: HostedPolicy) {
+export async function permission(io: BootstrapTransport, policy: HostedPolicy, staging: boolean) {
   const { client, now } = io;
   const safe = await safeView(client, policy, now);
   const latest = await client.getBlock({ blockTag: "latest" });
@@ -38,6 +38,11 @@ export async function permission(io: BootstrapTransport, policy: HostedPolicy) {
       nonce === pending && balance >= bound && wei(policy.globalCeiling) >= bound &&
       block.baseFeePerGas != null && block.baseFeePerGas <= wei(policy.maxFeePerGas),
       "bootstrap_permission_unavailable");
+    // An independent staging registrar must be unused at both heads and pending.
+    if (staging) {
+      insist(nonce === 0 && grant.totalRegistered === 0n &&
+        grant.validUntil > BigInt(now() + policy.challengeSeconds), "bootstrap_staging_grant_unavailable");
+    }
     return { account: policy.registrar, revision: String(grant.revision), validUntil: String(grant.validUntil),
       totalRegistered: String(grant.totalRegistered), totalLimit: String(grant.totalLimit), nonce };
   }));

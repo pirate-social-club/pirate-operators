@@ -14,6 +14,7 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { bootstrapCommand, type BootstrapTransport } from "../harness/enrollment-bootstrap.ts";
 import { cloudflareReader, requireCreatePlan } from "../harness/enrollment-bootstrap-alchemy.ts";
 import { verifyStockPackage, type StockPackage } from "../harness/enrollment-origin-package.ts";
+import { stagingEnrollment } from "../harness/staging-enrollment.ts";
 import { runOrigin } from "../harness/enrollment-origin.ts";
 import { hashJson, hashText, publicId } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
@@ -141,8 +142,6 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
         functionName: "configureRegistrar", args: [f.policy.registrar, BigInt(f.state.clock + 86400), 32n, revision] });
       await f.local.waitForTransactionReceipt({ hash });
     };
-    for (let i = 1n; i < 8n; i++) await configure(i);
-    await f.mine();
     const root = await mkdtemp(join(process.env.MANAGED_SERVICES_EVIDENCE_DIRECTORY ?? tmpdir(), "bootstrap-"));
     const directory = await mkdtemp(join(root, "operation-"));
     const file = join(root, "request.json");
@@ -182,7 +181,12 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     const databasesReply = (rows: unknown[], info?: object) => reply(listed([], rows, info));
     const missing = { success: false, errors: [{ code: 10007, message: "provider detail" }], messages: [], result: null };
     const api = "https://api.cloudflare.com/client/v4/accounts/" + accountId;
+    const independentPrefix = "pirate-stage-fixture";
+    const independentOrigin = "https://" + independentPrefix + ".fixture.workers.dev";
     const endpoints: Record<string, string> = {
+      [api + "/d1/database?name=" + independentPrefix + "-hosted-db&per_page=100&page=1"]: "databases",
+      [api + "/workers/scripts/" + independentPrefix]: "script",
+      [independentOrigin + "/"]: "origin",
       [api + "/workers/subdomain"]: "subdomain",
       [api + "/workers/workers?per_page=100&page=1"]: "workers",
       [api + "/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1"]: "databases",
@@ -276,6 +280,37 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     };
     const invoke = (...args: string[]) => bootstrapCommand(args, { dependencies, transport });
     const plan = () => invoke("plan", file);
+    // Rehearse a new, independent directory before exercising the shared revision.
+    const staging = { ...request, prefix: independentPrefix, profile: "fresh-staging", registrarReference: "STAGING_FIXTURE",
+      directory: await mkdtemp(join(root, "independent-")),
+      policy: { ...request.policy, ...stagingEnrollment, pilotId: independentPrefix, serviceOrigin: independentOrigin } };
+    await save({ ...staging, prefix, policy: { ...staging.policy, pilotId: prefix, serviceOrigin } });
+    await assert.rejects(plan(), /bootstrap_staging_policy_invalid/);
+    await save({ ...staging, profile: "unknown" });
+    await assert.rejects(plan());
+    await save({ ...request, policy: staging.policy });
+    await assert.rejects(plan(), /bootstrap_policy_invalid/);
+    await save({ ...staging, registrarReference: request.registrarReference });
+    await assert.rejects(plan(), /bootstrap_staging_policy_invalid/);
+    for (const change of [{ pilotId: prefix }, { challengeSeconds: 2700 }, { inviteMaxSeconds: 604801 },
+      { maxPriorityFeePerGas: "1" }, { maxBroadcastAttempts: 2 }, { registrarRevision: "9" }]) {
+      await save({ ...staging, policy: { ...staging.policy, ...change } });
+      await assert.rejects(plan(), /bootstrap_staging_policy_invalid/);
+    }
+    assert.deepEqual(calls, []);
+    await save(staging);
+    const independent = await plan();
+    assert.equal(independent.phase, "planned");
+    assert.equal(applies, 0);
+    await f.rpc("anvil_setNonce", [f.policy.registrar, "0x1"]);
+    await f.mine();
+    await assert.rejects(invoke("create", file, independent.review), /bootstrap_staging_grant_unavailable/);
+    assert.equal(applies, 0);
+    for (let i = 1n; i < 8n; i++) await configure(i);
+    await f.mine();
+    await assert.rejects(invoke("create", file, independent.review), /permission/);
+    assert.equal(applies, 0);
+    await save(request);
     await assert.rejects(plan(), /permission/);
     await configure(8n);
     await f.mine();
