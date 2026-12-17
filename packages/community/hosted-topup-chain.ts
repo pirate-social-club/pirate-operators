@@ -1,6 +1,5 @@
 import {
   keccak256,
-  parseTransaction,
   recoverTransactionAddress,
   TransactionReceiptNotFoundError,
   type Address,
@@ -11,6 +10,7 @@ import {
 import { canonical, exact, hashText, insist, object } from "./common.ts";
 import { address } from "./manifest-core.ts";
 import { directoryV3Abi } from "./web2-directory.ts";
+import { parseWeb2RegistrationTransaction } from "./web2-registration-chain.ts";
 import {
   safeView,
   assertFreshBlock,
@@ -162,7 +162,7 @@ export async function authenticateOriginal(op: HostedOperation) {
     503,
   );
   const raw = original.raw,
-    parsed = parseTransaction(raw);
+    parsed = parseWeb2RegistrationTransaction(raw);
   insist(
     parsed.type === "eip1559" &&
       parsed.chainId === expected.chainId &&
