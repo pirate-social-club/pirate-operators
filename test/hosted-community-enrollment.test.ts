@@ -62,6 +62,50 @@ test("permissionless enrollment registers once without an invite and admits no t
     await f.close();
   }
 });
+test("a zero-tip registration rejects a nonzero priority fee and resumes the same planned nonce", async () => {
+  const f = await hostedFixture({ maxPriorityFeePerGas: "0" }, { lowFeeQuote: true });
+  try {
+    const p = await f.prepare(await f.permissionless());
+    const { createHostedEnrollmentService } = await import(
+      "../services/hosted-community-enrollment.ts"
+    );
+    const changedFee = createHostedEnrollmentService({
+      ...f.runtime,
+      registrar: {
+        ...f.runtime.registrar,
+        signTransaction: (tx) =>
+          f.runtime.registrar.signTransaction({ ...tx, maxPriorityFeePerGas: 1n }),
+      },
+    });
+    const refused = await f.post("/redeem", p.registrationAuth, changedFee);
+    assert.equal(refused.status, 503);
+    assert.equal(refused.body.error, "hosted_original_payload_mismatch");
+    const planned = await allOperations(f.db, p.e.id);
+    assert.equal(planned.length, 1);
+    const original = planned[0]!;
+    assert.equal(original.state, "planned");
+    assert.equal(original.raw, null);
+    assert.equal(original.tx_hash, null);
+    assert.equal(original.attempts, 0);
+    assert.equal(f.state.sendCount, 0);
+
+    const resumed = await f.post("/redeem", p.registrationAuth);
+    assert.equal(resumed.status, 200, JSON.stringify(resumed));
+    await f.mine();
+    assert.equal((await f.post("/status", p.auth)).status, 200);
+    const settled = await allOperations(f.db, p.e.id);
+    assert.equal(settled.length, 1);
+    const saved = settled[0]!;
+    assert.equal(saved.id, original.id);
+    assert.equal(saved.request_hash, original.request_hash);
+    assert.equal(saved.nonce, original.nonce);
+    assert.equal(saved.state, "consumed");
+    assert.equal(saved.attempts, 1);
+    assert.equal(f.state.sendCount, 1);
+  } finally {
+    await f.close();
+  }
+});
 test("hosted controller enrollment registers once, stays unlisted and exposes no private original", async () => {
   const f = await hostedFixture();
   try {
