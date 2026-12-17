@@ -1,6 +1,6 @@
 // Directory enrollment only. Member issuance remains the Naming lane and uses
 // the accepted registry SDK/ABI; Story root registration stays in its own module.
-import { decodeEventLog, encodeFunctionData, keccak256, parseTransaction, recoverTransactionAddress,
+import { decodeEventLog, encodeFunctionData, fromRlp, keccak256, parseTransaction, recoverTransactionAddress, sliceHex,
   TransactionReceiptNotFoundError, type Address, type Hex, type PublicClient, type TransactionSerializedEIP1559 } from "viem";
 import { canonical, hashText, insist } from "./common.ts";
 import { address, ipfsUri } from "./manifest-core.ts";
@@ -64,6 +64,14 @@ export async function bindSharedRegistrationTransaction(plan: SharedRegistration
     typeof maxPriorityFeePerGas === "bigint" && maxPriorityFeePerGas >= 0n && maxPriorityFeePerGas <= maxFeePerGas,
     "explicit_transaction_limits_required");
   const parsed = parseTransaction(rawTransaction);
+  // Viem omits a zero priority fee. Only the canonical empty integer in
+  // slot 2 of a signed type-2 envelope can supply that missing zero.
+  if (parsed.type === "eip1559" && parsed.maxPriorityFeePerGas === undefined) {
+    const fields = fromRlp(sliceHex(rawTransaction, 1), "hex");
+    insist(Array.isArray(fields) && fields.length === 12 && fields[2] === "0x",
+      "original_directory_transaction_mismatch");
+    parsed.maxPriorityFeePerGas = 0n;
+  }
   insist(parsed.type === "eip1559" && parsed.chainId === exact.profile.chainId && parsed.to?.toLowerCase() === exact.profile.directory &&
     parsed.data === exact.data && (parsed.value ?? 0n) === 0n && parsed.nonce === nonce && parsed.gas === gas &&
     parsed.maxFeePerGas === maxFeePerGas && parsed.maxPriorityFeePerGas === maxPriorityFeePerGas &&

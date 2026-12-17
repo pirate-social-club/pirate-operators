@@ -15,7 +15,6 @@ import {
   hashTypedData,
   http,
   keccak256,
-  parseTransaction,
   recoverTransactionAddress,
   recoverTypedDataAddress,
   type Address,
@@ -23,6 +22,7 @@ import {
   type TransactionSerializableEIP1559,
   type TransactionSerializedEIP1559,
 } from "viem";
+import { parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { hashJson, jsonBody } from "../packages/community/common.ts";
 import {
   claimTypedDataV4,
@@ -315,7 +315,8 @@ export class PirateNameClaimService {
     if (config.authorization.namespaceId !== this.namespaceId) {
       throw new PirateClaimServiceError("namespace_mismatch", 500, "authorization namespaceId differs from tld");
     }
-    if (config.gas.gasLimit <= 0n || config.gas.maxFeePerGas <= 0n || config.gas.maxPriorityFeePerGas > config.gas.maxFeePerGas) {
+    if (config.gas.gasLimit <= 0n || config.gas.maxFeePerGas <= 0n ||
+        config.gas.maxPriorityFeePerGas < 0n || config.gas.maxPriorityFeePerGas > config.gas.maxFeePerGas) {
       throw new PirateClaimServiceError("invalid_gas_config", 500, "invalid EIP-1559 gas bounds");
     }
     const rl = config.suggest?.rateLimit ?? DEFAULT_SUGGEST_RATE_LIMIT;
@@ -534,7 +535,12 @@ export class PirateNameClaimService {
     if (typeof raw !== "string" || !raw.startsWith("0x02") || raw.length % 2 !== 0) {
       throw new PirateClaimServiceError("tx_validation_failed", 503, "expected EIP-1559 serialized transaction");
     }
-    const tx = parseTransaction(raw);
+    let tx;
+    try {
+      tx = parseWeb2RegistrationTransaction(raw);
+    } catch {
+      throw new PirateClaimServiceError("tx_validation_failed", 503, "invalid signed transaction encoding");
+    }
     const expectedSender = getAddress(this.config.submitterAddress);
     if (getAddress(prepared.submitter) !== expectedSender) {
       throw new PirateClaimServiceError("authority_changed", 503, "configured submitter differs from scope submitter");
