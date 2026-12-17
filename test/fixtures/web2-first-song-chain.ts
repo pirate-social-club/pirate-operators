@@ -15,7 +15,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { pendingSends } from "./anvil-confirmation.ts";
-import type { AnvilChildRecord } from "./hosted-community-enrollment.ts";
+import { startHostedAnvil, type AnvilChildRecord } from "./hosted-anvil.ts";
 import { canonical, hashText } from "../../packages/community/common.ts";
 import { preparePin } from "../../packages/community/ipfs.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
@@ -71,8 +71,6 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       ),
     );
   }
-  // Loaded here because many tests import this module only for its accounts.
-  const { startHostedAnvil } = await import("./hosted-community-enrollment.ts");
   const anvil = await startHostedAnvil({
     chainId: 6343,
     initialTimestamp: timestamp,
