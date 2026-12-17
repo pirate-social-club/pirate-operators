@@ -2,9 +2,13 @@
 // Failure modes: incomplete 12/23 omits assessed-of-total; full 23/23 adds a
 // caveat or alters score; unmeasured lines drop either message; 0/23 omits
 // denominator or invents score; missing/inconsistent lines fabricate from song.
+// Silence needs microphone advice. A failed measurement needs another take.
 import { render } from "@solidjs/web";
 import { createSignal } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import {
+  aggregateKaraokeSession, bucketRecognizedWordsIntoLines, scoreKaraokeLine,
+} from "../../../packages/scoring/scoring.ts";
 import { KaraokePage } from "../src/karaoke/page.tsx";
 import type { KaraokeAttemptView, OperatorKaraokePort } from "../src/karaoke/operator-karaoke-adapter.ts";
 import type { UseKaraokeCaptureOptions, UseKaraokeCaptureResult } from "../src/karaoke/use-karaoke-capture.ts";
@@ -28,7 +32,7 @@ const opened: KaraokeAttemptView = {
 };
 
 function finishedView(opts: {
-  assessed: number; silent?: number; unmeasured?: number; unattempted?: number;
+  assessed: number; silent?: number; unmeasured?: number; unattempted?: number; unpaid?: number;
   linesTotal?: number; emptyLines?: boolean; scoredLineCount?: number; timingScore?: number | null;
 }): KaraokeAttemptView {
   const lines = opts.emptyLines ? [] : [
@@ -36,6 +40,7 @@ function finishedView(opts: {
     ...Array.from({ length: opts.silent ?? 0 }, () => ({ status: "silent", scoreBps: null })),
     ...Array.from({ length: opts.unmeasured ?? 0 }, () => ({ status: "unmeasured", scoreBps: null })),
     ...Array.from({ length: opts.unattempted ?? 0 }, () => ({ status: "unattempted", scoreBps: null })),
+    ...Array.from({ length: opts.unpaid ?? 0 }, () => ({ status: "unpaid", scoreBps: null })),
   ];
   const score = opts.assessed > 0 ? 1 : 0;
   return {
@@ -114,6 +119,7 @@ test("full 23-of-23 attempt keeps full score display without a partial caveat", 
   const results = await mountFinished(finishedView({ assessed: 23, linesTotal: 23 }));
   expect(results.querySelector('p[aria-label$="%"]')?.getAttribute("aria-label")).toBe("Score 100%");
   expect(results.textContent).not.toContain("lines assessed");
+  expect(results.textContent).not.toContain("couldn't be measured");
 });
 
 test("incomplete attempt with unmeasured lines keeps both assessed count and caveat", async () => {
@@ -122,11 +128,48 @@ test("incomplete attempt with unmeasured lines keeps both assessed count and cav
   expect(results.textContent).toContain("3 lines couldn't be measured, so they don't count toward your score.");
 });
 
-test("zero-assessed attempt with stored lines shows 0 of 23 without inventing a score", async () => {
-  const results = await mountFinished(finishedView({ assessed: 0, silent: 23, linesTotal: 23 }));
+async function expectAnotherTake(results: HTMLElement) {
   expect(results.querySelector('p[aria-label$="%"]')).toBeNull();
   expect(results.textContent).toContain("No lines scored");
   expect(results.textContent).toContain("0 of 23 lines assessed");
+  await vi.waitFor(() => {
+    const again = [...document.querySelectorAll("button")]
+      .find((node) => node.textContent?.trim() === "Sing again");
+    expect(again?.disabled).toBe(false);
+  });
+}
+
+test("measured silence keeps the microphone advice", async () => {
+  const results = await mountFinished(finishedView({ assessed: 0, silent: 23, linesTotal: 23 }));
+  expect(results.textContent).toContain("No lyrics were detected this time. Check your microphone and try again.");
+  await expectAnotherTake(results);
+});
+
+test("a stalled provider leaves uncertain lines and offers another take without microphone advice", async () => {
+  const buckets = bucketRecognizedWordsIntoLines({
+    lines: songLines.map((line, index) => ({ ...line, lineIndex: index, scoredLineIndex: index })),
+    words: [], nowMs: 25000, finalizedReason: "provider_failed",
+  });
+  const lineScores = buckets.map((bucket) => scoreKaraokeLine({ bucket }));
+  const summary = aggregateKaraokeSession({ lineScores });
+  expect(summary.scoredLineCount).toBe(0);
+  expect(summary.uncertainLineCount).toBe(songLines.length);
+  const view = finishedView({ assessed: 0, unmeasured: songLines.length, linesTotal: songLines.length });
+  if (view.state !== "finished") throw new Error("expected finished response");
+  view.result.body.presentation = { ...summary, bestCombo: 0 };
+  const results = await mountFinished(view);
+  expect(results.textContent).toContain("This take couldn't be measured. Sing again when you're ready.");
+  expect(results.textContent).not.toMatch(/microphone|detected/i);
+  await expectAnotherTake(results);
+});
+
+test("one failed measurement rules out microphone advice even with silent lines", async () => {
+  const results = await mountFinished(finishedView({
+    assessed: 0, unmeasured: 1, silent: 10, unpaid: 6, unattempted: 6, linesTotal: 23,
+  }));
+  expect(results.textContent).toContain("This take couldn't be measured.");
+  expect(results.textContent).not.toContain("microphone");
+  await expectAnotherTake(results);
 });
 
 test("missing or inconsistent stored lines never fabricate a denominator from song lyrics", async () => {
