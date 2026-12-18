@@ -9,6 +9,7 @@ import test from "node:test";
 import {
   createPublicClient,
   createWalletClient,
+  custom,
   encodeFunctionData,
   http,
   keccak256,
@@ -281,6 +282,33 @@ test("deploy-community-activation: dry-run, Path B deploy, idempotent rerun, tam
       deployed.source.pin.learningRecords,
       deployed.learningRecords.address.toLowerCase(),
     );
+
+    // A cached empty response for "latest" can survive deployment on 6343.
+    // Only the symbolic code reads are stale. The numbered blocks and all
+    // contract calls come from this same chain after deployment.
+    const staleHead = createPublicClient({
+      transport: custom({
+        request({ method, params = [] }: { method: string; params?: unknown[] }) {
+          if (method === "eth_getCode" && params[1] === "latest" &&
+              String(params[0]).toLowerCase() !== CANONICAL_CREATE2_FACTORY.toLowerCase()) {
+            return Promise.resolve("0x");
+          }
+          return anvil.rpc(method, params);
+        },
+      }, { retryCount: 0 }),
+    });
+    const observed = await deployCommunityActivation({
+      client: staleHead,
+      rpcUrl: anvil.rpcUrl,
+      directory,
+      posts,
+      communityKey,
+      dryRun: true,
+    });
+    assert.equal(observed.capturePolicy.status, "already-deployed");
+    assert.equal(observed.learningRecords.status, "already-deployed");
+    assert.equal(observed.danceVerdicts.status, "already-deployed");
+    assert.equal(observed.danceVerdicts.sourceHash, deployed.danceVerdicts.sourceHash);
 
     // 3. Idempotent rerun sends zero transactions and verifies all getters.
     const rerun = await deployCommunityActivation({
