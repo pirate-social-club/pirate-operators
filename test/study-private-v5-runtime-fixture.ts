@@ -40,10 +40,15 @@ export function recording(
 }
 export async function privateStudyV5Fixture(
   port: number,
-  options: { productionSpeech?: boolean } = {},
+  options: { productionSpeech?: boolean; dailyUnits?: number } = {},
 ) {
   const f = await studyCommunityFixture(port);
-  const budget = speechRepairFixture({ communityId: f.config.communityId });
+  const budget = speechRepairFixture({
+    communityId: f.config.communityId,
+    ...(options.dailyUnits === undefined
+      ? {}
+      : { dailyUnits: options.dailyUnits }),
+  });
   const profile = {
     schema: "pirate.study-private-runtime/5",
     version: 5,
@@ -111,14 +116,34 @@ export async function privateStudyV5Fixture(
   const queries: string[] = [];
   let after: (sql: string) => Promise<void> = async () => {};
   const native = f.db as unknown as D1Database;
+  // Each prepare and bind crosses the Miniflare process boundary. Reuse
+  // immutable SELECT handles within one fixture. Every execution still
+  // reaches D1 and runs the read hooks, including after a session change.
+  const reads = new Map<string, D1PreparedStatement>();
   function statement(
     target: D1PreparedStatement,
     sql: string,
   ): D1PreparedStatement {
+    let last: { args: unknown[]; bound: D1PreparedStatement } | undefined;
     const proxy = new Proxy(target, {
       get(t, key) {
         if (key === "bind")
-          return (...args: unknown[]) => statement(t.bind(...args), sql);
+          return (...args: unknown[]) => {
+            const prev = last;
+            if (
+              prev &&
+              args.length === prev.args.length &&
+              args.every((v, i) => Object.is(v, prev.args[i]))
+            ) return prev.bound;
+            const bound = statement(t.bind(...args), sql);
+            if (
+              reads.get(sql) === proxy &&
+              args.every(
+                (v) => v === null || typeof v === "string" || typeof v === "number",
+              )
+            ) last = { args, bound };
+            return bound;
+          };
         if (["first", "all", "raw"].includes(String(key)))
           return async (...args: unknown[]) => {
             const result = await Reflect.apply(Reflect.get(t, key), t, args);
@@ -136,7 +161,13 @@ export async function privateStudyV5Fixture(
   const db = new Proxy(native, {
     get(t, key) {
       if (key === "prepare")
-        return (sql: string) => statement(t.prepare(sql), sql);
+        return (sql: string) => {
+          const prior = reads.get(sql);
+          if (prior) return prior;
+          const prepared = statement(t.prepare(sql), sql);
+          if (/^\s*SELECT\b/i.test(sql)) reads.set(sql, prepared);
+          return prepared;
+        };
       if (key === "batch")
         return async (statements: D1PreparedStatement[]) => {
           const sql = statements.map((s) => statementSql.get(s) ?? "");

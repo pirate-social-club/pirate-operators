@@ -1,6 +1,7 @@
 // Failure cases prepared before private V5 runtime implementation. Actual HTTP,
 // session, D1 lessons/attempts, issuer signatures, admission SQL and local grader.
-import test from "node:test";
+import test, { before } from "node:test";
+import { compile } from "../harness/compile.ts";
 import assert from "node:assert/strict";
 import {
   privateStudyV5Fixture,
@@ -14,6 +15,15 @@ import type {
 } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
+
+// Compile once for the local chain before timing the HTTP journeys.
+// chain() still rechecks every source and the compiler version on reuse.
+before(
+  () => {
+    compile();
+  },
+  { timeout: 60_000 },
+);
 
 test(
   "plain-login private V5 uses actual lesson/speech/history without public permission or financial intent",

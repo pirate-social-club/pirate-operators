@@ -14,6 +14,7 @@
 import type { Address, Hex } from "viem";
 import { bytes32, insist } from "../packages/community/common.ts";
 import { verify, type Signed } from "../packages/protocol/index.ts";
+import type { LessonItem } from "../packages/study/lesson.ts";
 import type { KaraokeResultBody } from "../packages/protocol/payments.ts";
 
 const DEFAULT_LIMIT = 50;
@@ -177,11 +178,8 @@ export async function readPublicStudyResults(input: {
       let song: { postId?: string };
       let state: {
         status?: string;
-        progress?: {
-          totalLines?: number;
-          firstPassCorrect?: number;
-          completedLines?: number;
-        };
+        items?: LessonItem[];
+        progress?: Partial<PublicStudyResultItem["progress"]>;
         cards?: unknown[];
       };
       try {
@@ -247,31 +245,30 @@ export async function readPublicStudyResults(input: {
       }
       if (assessedAttempts.length === 0) continue;
 
-      const firstPassCorrect = assessedAttempts.filter(
-        (a) => a.takeNumber === 1 && a.correct,
-      ).length;
-      const completedLines = new Set(
-        assessedAttempts.filter((a) => a.correct).map((a) => a.lineId),
-      ).size;
-
+      // A later presentation can start at take one. Only the lesson records
+      // the first outcome and whether a line exhausted its presentations.
+      const assigned = Array.isArray(state.items) ? state.items : null;
+      const progress = assigned
+        ? {
+            totalLines: assigned.length,
+            firstPassCorrect: assigned.filter((i) => i?.firstPassOutcome === "correct").length,
+            completedLines: assigned.filter((i) => i?.resolved === true).length,
+          }
+        : {
+            totalLines: Number(state.progress?.totalLines ??
+              (Array.isArray(state.cards) ? state.cards.length : 0)),
+            firstPassCorrect: Number(state.progress?.firstPassCorrect ??
+              assessedAttempts.filter((a) => a.takeNumber === 1 && a.correct).length),
+            completedLines: Number(state.progress?.completedLines ??
+              new Set(assessedAttempts.filter((a) => a.correct).map((a) => a.lineId)).size),
+          };
       items.push({
         lessonId: row.lesson_id,
         wallet: row.learner_wallet as Address,
         postId,
         status: String(state.status ?? "active"),
         startedAt: Number(row.started_at),
-        progress: {
-          totalLines: Number(
-            state.progress?.totalLines ??
-              (Array.isArray(state.cards) ? state.cards.length : 0),
-          ),
-          firstPassCorrect: Number(
-            state.progress?.firstPassCorrect ?? firstPassCorrect,
-          ),
-          completedLines: Number(
-            state.progress?.completedLines ?? completedLines,
-          ),
-        },
+        progress,
         assessedAttempts,
       });
     }
