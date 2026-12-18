@@ -160,7 +160,6 @@ export class DancePrivateCaptureService {
   private async complete(
     value: StoredDanceCapture,
     request: CaptureRequestV2,
-    selectedFences: readonly DanceFence[] = [],
   ): Promise<PrivateCaptureV2> {
     const capture = this.owned(value);
     insist(
@@ -174,13 +173,14 @@ export class DancePrivateCaptureService {
       "dance_consent_binding_mismatch",
       409,
     );
+    // Reservation checked its own snapshot. Revalidate the retained capture
+    // for consent because the song index can advance between the two writes.
     const current = resourceFences(
       await this.observed(this.catalogue.current(this.session.actor, capture)),
     );
     const accepted = await this.observed(
       this.store.acceptConsentV2(capture, request.consent, request.commandId, [
         ...this.session.fences,
-        ...selectedFences,
         ...current,
       ]),
     );
@@ -285,7 +285,7 @@ export class DancePrivateCaptureService {
         }
         throw error;
       }
-      return await this.complete(candidate, request, fences);
+      return await this.complete(candidate, request);
     } catch (error) {
       throw await classifyDanceGuardRefusal({
         db: this.db,
