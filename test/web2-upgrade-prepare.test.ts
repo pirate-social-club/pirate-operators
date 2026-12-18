@@ -1275,7 +1275,7 @@ async function createSyntheticFixture(
       releaseSourceDigest: candidateSummary.sourceDigest,
       targetDigest: expectedTargetDigest,
       registeredPlan: {
-        currentAdmissionFile,
+        currentAdmissionFile: join(bindingDir, "web2-upgrade-admission.json"),
         registrationAuthority: originalPlanBody.registrationAuthority,
         boundRuntimeFile: join(bindingDir, "web2-upgrade-bound-runtime.json"),
         bindingPolicyFile: join(root, "signed-policy.json"),
@@ -1440,7 +1440,13 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     assert.equal(expectedByPurpose.get("full-release")?.generation, 3);
     assert.equal(expectedByPurpose.get("application-release")?.generation, 3);
     assert.equal(expectedByPurpose.get("host-admission")?.generation, 3);
-    assert.equal(expectedByPurpose.get("install-plan")?.generation, 3);
+    const install = expectedByPurpose.get("install-plan");
+    assert(install?.purpose === "install-plan");
+    assert.equal(install.generation, 3);
+    assert.equal(
+      install.registeredPlan?.currentAdmissionFile,
+      join(fx.bindingDir, "web2-upgrade-admission.json"),
+    );
     assert.equal(expectedByPurpose.get("publishing-activation")?.generation, 1);
     assert.equal(
       expectedByPurpose.get("private-practice-activation")?.generation,
@@ -1656,6 +1662,21 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       originalGeneration: 1,
     });
     t.after(() => fx.cleanup());
+
+    // While signing the successor, the installed admission still belongs to the prior generation.
+    const wrongFile = fx.signingAdmissions.map((a) =>
+      a.purpose === "install-plan" ? {
+        ...a, registeredPlan: {
+          ...a.registeredPlan,
+          currentAdmissionFile: join(fx.bindingDir, "web2-host-admission.json"),
+        },
+      } : a,
+    );
+    await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(wrongFile) + "\n");
+    await assert.rejects(
+      () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }),
+      /web2_prepare_signing_admission_mismatch/,
+    );
 
     // Mutate full-release to stale generation 2 (priorGeneration) instead of 3 (nextGeneration).
     const staleAdmissions = fx.signingAdmissions.map((a) =>
