@@ -190,7 +190,7 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
       "100", dh(500), dh(501), 0);
   db.sqlite.prepare("INSERT INTO chain_scan_state VALUES(6343,?,'101',?)").run(source.pin.posts, dh(500));
   const safe = { number: 100n, hash: dh(500), timestamp: BigInt(Math.floor(Date.now()/1000)), transactions: [] };
-  const faults = { codeChanged: false, revision: 1n, referenceEpoch: 1n, referenceActive: true, afterReceipt: null as (() => void) | null };
+  const faults = { latestBlock: 101n, codeChanged: false, revision: 1n, referenceEpoch: 1n, referenceActive: true, afterReceipt: null as (() => void) | null };
   const event = { communityId: source.domain.communityId, postId: post.postId, authorId: post.authorId,
     kind: 0, revision: 1n, configurationRevision: 1n, manifestSha256: manifest.sha256, manifestURI: manifest.uri };
   const log = { address: source.pin.posts, blockNumber: 100n, blockHash: dh(500), transactionHash: dh(501),
@@ -199,8 +199,15 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
       args: { communityId: event.communityId, postId: event.postId, authorId: event.authorId } }),
     data: encodeAbiParameters([{type:"uint8"},{type:"uint64"},{type:"uint64"},{type:"bytes32"},{type:"string"}],
       [0,1n,1n,manifest.sha256,manifest.uri]) };
-  const client = { getChainId: async () => 6343, getBlockNumber: async () => 101n,
-    getCode: async () => faults.codeChanged ? "0x6001" : f.code, getBlock: async () => safe,
+  const client = { getChainId: async () => 6343, getBlockNumber: async () => faults.latestBlock,
+    getCode: async () => faults.codeChanged ? "0x6001" : f.code,
+    getBlock: async ({ blockNumber }: { blockNumber?: bigint }) =>
+      blockNumber === 101n ? { ...safe, number: 101n, hash: dh(502) } : safe,
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      assert.equal(fromBlock, 101n);
+      assert.equal(toBlock, 101n);
+      return [];
+    },
     getTransactionReceipt: async () => {
       const receipt = { status: "success", transactionHash: dh(501), blockHash: dh(500), blockNumber: 100n, logs: [log] };
       const after = faults.afterReceipt; faults.afterReceipt = null; after?.();
@@ -737,7 +744,14 @@ test("normal private Dance HTTP reserves and reloads capture with exact plain se
     },context.origin);
     const headers={cookie:"__Host-community_session="+token,origin:context.origin,"x-csrf-token":csrf,"x-dance-account":f.actor.accountId,"content-type":"application/json"};
     const body={version:"pirate.dance-capture-request/2",commandId:"private-normal-http",target:f.target,publication:{kind:"private"},consent:{accepted:true,version:f.policy.consent.version,termsHash:f.policy.consent.termsHash,publicityPolicyHash:f.policy.consent.publicityPolicyHash}};
+    // The first proof is pinned to block 100. Consent sees one more confirmed
+    // block without a new post. Let the ordinary indexer advance the cursor.
+    f.faults.afterReceipt = () => { f.faults.latestBlock = 102n; };
     const captureResponse=await fetch(http.origin+"/api/dance/captures",{method:"POST",headers,body:JSON.stringify(body)});
+    assert.deepEqual(
+      await f.usedDb.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state").first(),
+      { next_block: "102", checkpoint_hash: dh(502) },
+    );
     assert.equal(captureResponse.status,200,await captureResponse.clone().text());
     const capture=await captureResponse.json() as import("../packages/dance/capture-v2.ts").PrivateCaptureV2;
     assert.equal(capture.version,"pirate.dance/2");assert.equal(capture.publication.kind,"private");assert.ok(capture.consent);
@@ -752,6 +766,20 @@ test("normal private Dance HTTP reserves and reloads capture with exact plain se
     assert.equal(other.status,409);assert.equal(await f.usedDb.prepare("SELECT count(*) AS n FROM dance_captures").first("n"),1);
     const forbidden=await fetch(http.origin+"/api/dance/captures",{method:"POST",headers:{...headers,"x-csrf-token":"changed"},body:JSON.stringify({...body,commandId:"must-not-start"})});
     assert.equal(forbidden.status,403);
+    const countConsents = () => f.usedDb.prepare("SELECT count(*) AS n FROM dance_consents").first("n");
+    assert.equal(await countConsents(), 1);
+
+    // A different clip of the same song after reservation invalidates consent.
+    await f.usedDb.prepare(`CREATE TRIGGER change_clip AFTER INSERT ON dance_captures
+      BEGIN UPDATE dance_host_selections SET revision=revision+1,
+      body_json=json_set(body_json,'$.startSample',96000); END`).run();
+    const changed = await fetch(http.origin+"/api/dance/captures", {
+      method: "POST", headers, body: JSON.stringify({ ...body, commandId: "changed-clip" }),
+    });
+    assert.equal(changed.status, 409);
+    assert.deepEqual(await changed.json(), { error: "dance_captured_inputs_changed" });
+    assert.equal(await f.usedDb.prepare("SELECT count(*) AS n FROM dance_captures").first("n"), 2);
+    assert.equal(await countConsents(), 1);
   }finally{await http?.close();await f.engine?.dispose();f.close();}
 });
 
