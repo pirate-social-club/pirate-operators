@@ -3,8 +3,11 @@
 Use a disposable Linux test environment with the integration suite's locked
 dependencies, compiled Foundry artifacts, Anvil, FFmpeg, Chromium and the locked
 Playwright dependencies for both the web app and the community Wizard.
-The harness needs a writable private runtime parent
-under `/run` for its sockets. No wallet connection, funded key, public endpoint
+Use the Caddy binary and SHA-256 pinned in the
+[local integration workflow](../../.github/workflows/local.yml). Set
+`PIRATE_CADDY_BINARY` to its absolute path and `PIRATE_CADDY_SHA256` to the
+reviewed digest. The harness needs a private `TMPDIR` and a writable private
+runtime parent under `/run` for its sockets. No wallet connection, funded key, public endpoint
 or service credential is needed for the following checks. Use a quiet runner
 and keep the test files serial so uploads and rendering get their usual time
 budgets.
@@ -62,20 +65,35 @@ repeating the original delivery, file download or transcription.
 The test uses the installed HTTP and WebSocket routes for automatic
 alignment, a full Study lesson, a Karaoke performance and a local
 on-chain Dance verdict. A learner qualifies through Karaoke, claims
-a simulated prize and sees the claim again after restart. The operator
-prepares a payment. The learner cannot open offers or prepare payments.
-There must be zero dispatch attempts.
+a simulated prize in the Wallet and sees the claim again after restart.
+Chromium uses the learner’s existing session. It opens the claim, checks
+the QR code and matches the Very link to the pending intent. The simulated
+verifier approves only this intent. The Wallet must resume the same claim.
+The operator prepares a payment. The learner cannot open offers or prepare
+payments. There must be zero dispatch attempts and the paid amount must
+remain zero.
+
+After restart the browser reloads the Wallet. It follows the Telegram song
+link, opens Karaoke, loads the completed Study lesson and opens the private
+Dance result for the same learner. The verdict hash must match the on-chain
+result. Caddy uses a local certificate authority bound to loopback. The test
+checks its identity across restart and routes the Karaoke WebSocket through
+the same listener as the installed site. The optional `.pirate` handle
+service is off. Only its `GET /api/pirate-names/mine` availability
+check may return 404 in the learner browser.
 
 Expect `paired-registration-verified`, `paired-wizard-browser-live`,
 `paired-browser-sign-in`, `paired-browser-song-uploaded` and
 `mounted-browser-playback`. Check `paired-telegram-voice` and the
 restart events `paired-telegram-recovered`, `paired-study-recovered`,
 `paired-rewards-recovered` and `paired-song-activities-recovered`.
-Compare the post IDs, then check that the test passed. Each run starts
-a fresh installation.
+Look for `paired-wallet-claim-recovered`, `paired-telegram-link-opened`,
+`paired-browser-lesson`, `paired-browser-dance` and `paired-caddy-recovered`.
+Compare the post IDs and check the final test result. Each run starts a
+fresh installation.
 
-DNS verification uses fixture records. The local process harness starts
-workerd and proxies TLS. Managed publishing, recognition, storage, speech,
+DNS verification uses fixture records. The process harness starts the
+packaged workerd service and Caddy. Managed publishing, recognition, storage, speech,
 the Bot API and external reward services use local substitutes. FFmpeg
 generates the recordings and the test supplies the transcripts. These
 checks exclude real wallets, systemd, Docker, public certificates,
@@ -133,8 +151,13 @@ owner on the operator side. Use a new disposable owner for each community.
 
 Supply `stagingApprovals` with the reviewed staging policy, preassigned
 community key, application and host bindings, publishing window limit and
-contract addresses. Take those values from the deployment inputs. The
-harness rebuilds the enrollment commitment, installation authorization,
+contract addresses. Take those values from the deployment inputs. Set
+`deployment.freshness.maxSafeBlockAgeSeconds` to `"600"` to match the
+staging enrollment policy. The operator checks this before signing. A
+stale safe block can delay confirmation even during the seven-day
+enrollment window. Wait for a fresh block and check the original operation.
+
+The harness rebuilds the enrollment commitment, installation authorization,
 publishing authorization and both activation calls before accepting them.
 It checks for a changed paired view before submitting each signature.
 
