@@ -182,7 +182,7 @@ export async function startManagedKeyAgent(input:{
   permittedProfileDigests:ReadonlySet<string>;
   /** Independent installed admission for Web2 issuer records. Absent refuses
    * every Web2 record; admission never lives in mutable backend JSON. */
-  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[];bootstrapDigest?:string;beforeSign?:(generation:number)=>Promise<void>};
+  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[];bootstrapDigest?:string;beforeSign?:(generation:number,body:Record<string,unknown>)=>Promise<void>};
   capturedRoots:string[];
   clock?:ManagedKeyChannelClock;
 }) {
@@ -251,7 +251,6 @@ export async function startManagedKeyAgent(input:{
       const matches=web2.admissions.filter(x=>x.purpose===envelope.purpose && x.generation===envelope.generation);
       assert(matches.length===1,"web2_record_signing_denied");
       const admission=matches[0]!;
-      await web2.beforeSign?.(admission.generation);
       const body=await readCanonical(web2.directory,"intent",envelope.candidateDigest,envelope.byteLength) as Record<string,unknown>;
       const graph=body.graph as Record<string,unknown>|undefined;
       const generated=body.generation===envelope.generation;
@@ -311,7 +310,10 @@ export async function startManagedKeyAgent(input:{
       }
       const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       let signed:unknown;
-      try {signed=signRecord(body,input.trust,bytes);} finally {bytes.fill(0);}
+      try {
+        await web2.beforeSign?.(admission.generation,body);
+        signed=signRecord(body,input.trust,bytes);
+      } finally {bytes.fill(0);}
       const retained=await retainCanonical(web2.directory,"signed",signed);
       value={schema:"pirate.web2-signed-envelope/1",purpose:envelope.purpose,generation:envelope.generation,
         candidateDigest:envelope.candidateDigest,recordDigest:retained.digest,recordByteLength:retained.byteLength};

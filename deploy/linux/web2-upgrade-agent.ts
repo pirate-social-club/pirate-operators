@@ -13,6 +13,7 @@ async function upgradePending(
   cfg: Web2HostAgentConfig,
   policy: Web2RuntimeBindingPolicy,
   now: () => number,
+  candidate?: Record<string, unknown>,
 ) {
   const original = verifyRecord(
     await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
@@ -46,6 +47,18 @@ async function upgradePending(
       live.targetDigest === web2TargetDigest(policy.target, publicIngressFrom(policy.ingress), policy.nativeRuntimeDirectory))),
     "web2_agent_upgrade_lineage_mismatch",
   );
+  if (candidate?.schema === "pirate.linux-web2-host-admission/1") {
+    assert(
+      candidate.communityId === live.communityId &&
+      candidate.directoryInstallationId === live.directoryInstallationId &&
+      candidate.draftDigest === live.draftDigest &&
+      typeof candidate.issuedAt === "number" && Number.isSafeInteger(candidate.issuedAt) &&
+      candidate.issuedAt >= policy.issuedAt && candidate.issuedAt <= at &&
+      candidate.expiresAt === policy.expiresAt &&
+      Array.isArray(candidate.revokedPlanIds) && candidate.revokedPlanIds.length === 0,
+      "web2_agent_upgrade_admission_mismatch",
+    );
+  }
   return pending;
 }
 
@@ -56,7 +69,7 @@ export async function upgradeSigningGuard(
   bootstrapDigest: string,
 ) {
   const pendingAtOpen = policy.generation === 1 || await upgradePending(cfg, policy, now);
-  const beforeSign = async (generation: number) => {
+  const beforeSign = async (generation: number, body: Record<string, unknown>) => {
     if (policy.generation === 1) return;
     const current = await readPrivateJSON<unknown>(cfg.bindingPolicyFile, 16 * 1024 ** 2);
     assert(cfg.upgradePolicyDigest === canonicalDigest(current), "web2_agent_policy_binding_mismatch");
@@ -64,7 +77,7 @@ export async function upgradeSigningGuard(
     assert(bootstrapDigest === canonicalDigest(bootstrap), "web2_agent_bootstrap_changed");
     const at = now();
     assert(policy.issuedAt <= at && at < policy.expiresAt, "web2_agent_policy_window_inactive");
-    const pending = await upgradePending(cfg, policy, now);
+    const pending = await upgradePending(cfg, policy, now, body);
     assert(pending || generation === 1, "web2_agent_upgrade_already_promoted");
   };
   return { pendingAtOpen, beforeSign };

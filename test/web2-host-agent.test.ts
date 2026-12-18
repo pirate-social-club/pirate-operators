@@ -494,6 +494,16 @@ test("real managed key channel serve + authenticated secret read + profile signi
   });
   t.after(() => next.dispose());
   const body = { ...hostAdmissionBody, generation: 2 };
+  for (const invalid of [
+    { ...body, directoryInstallationId: "0x" + "f".repeat(64) },
+    { ...body, communityId: "0x" + "f".repeat(64) },
+    { ...body, draftDigest: "b".repeat(64) },
+    { ...body, expiresAt: body.expiresAt + 1 },
+    { ...body, issuedAt: body.issuedAt - 1 },
+    { ...body, revokedPlanIds: ["other"] },
+  ]) {
+    await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body: invalid }));
+  }
   const receipt = await next.signWeb2Record({ purpose: "host-admission", generation: 2, body });
   assert.deepEqual(verifyRecord(receipt as SignedRecord<typeof body>, f.issuer.trust), body);
   await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 1, body: hostAdmissionBody }));
