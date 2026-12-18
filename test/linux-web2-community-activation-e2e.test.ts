@@ -122,6 +122,7 @@ import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { provisionDanceStorage } from "./fixtures/linux-web2-dance-publishing.ts";
+import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
 import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
@@ -146,18 +147,9 @@ import {
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId, sharedBytes32 } from "../packages/community/shared-identity.ts";
-import {
-  enrollmentTypedData,
-  parseEnrollment,
-  parsePlan,
-  parsePolicyDocument,
-  policyDocument,
-} from "../packages/community/hosted-enrollment.ts";
-import {
-  directoryV3Build,
-  parseWeb2ProfileDocument,
-} from "../packages/community/web2-directory.ts";
-import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
+import { parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
+import { directoryV3Build } from "../packages/community/web2-directory.ts";
+import { pairedEnrollment } from "./fixtures/paired-enrollment.ts";
 import {
   TEN_YEAR_OWNER_WINDOW_SECONDS,
   web2PrivatePracticeActivationBody,
@@ -549,6 +541,7 @@ async function callHttpsListener(
         ca,
         agent: false,
         method: init.method ?? "GET",
+        signal: init.signal ?? undefined,
         path,
         headers,
       },
@@ -811,6 +804,7 @@ async function startLocalExternalFixtures(options: {
   issuedSpeechTokens: Set<string>;
   karaokeStreams: SimulatedStream[];
   getManagedHealth: () => Record<string, unknown>;
+  rewards?: Awaited<ReturnType<typeof import("./fixtures/paired-rewards.ts").createPairedRewards>>;
   recognition?: {
     origin: string;
     handle: (pathname: string, rawBody: Buffer) => Promise<Response>;
@@ -826,6 +820,13 @@ async function startLocalExternalFixtures(options: {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const body = Buffer.concat(chunks);
+
+      const rewardReply = await options.rewards?.handle(reqUrl.pathname, req.method ?? "GET", body);
+      if (rewardReply) {
+        res.writeHead(rewardReply.status, { "content-type": "application/json" });
+        res.end(rewardReply.body);
+        return;
+      }
 
       if (reqUrl.pathname.startsWith("/fixture/rpc")) {
         const subPath = reqUrl.pathname.slice("/fixture/rpc".length) || "/";
@@ -955,6 +956,7 @@ async function startLocalExternalFixtures(options: {
     peer: options.peer,
     port,
     routes: [
+      ...(options.rewards?.routes(`http://${options.peer}:${port}`) ?? []),
       ...(options.recognition ? [{
         origin: options.recognition.origin,
         upstream: `http://${options.peer}:${port}/fixture/recognition`,
@@ -1327,7 +1329,6 @@ test(
         });
       const adminWallet = walletFor(adminAccount);
       const publisherWallet = walletFor(publisherAccount);
-      const registrarWallet = walletFor(registrarAccount);
 
       const [dirArt, postsArt] = await Promise.all([
         loadArtifact("CommunityDirectoryV3"),
@@ -1392,7 +1393,7 @@ test(
         address: directory.address,
         abi: dirArt.abi,
         functionName: "configureRegistrar",
-        args: [registrarAccount.address, blockNow + 86_400n, 10n, 0n],
+        args: [registrarAccount.address, blockNow + 30n * 86_400n, 1n, 0n],
       });
       assert.equal(
         (await anvil.client.waitForTransactionReceipt({ hash: cfgRegTx }))
@@ -1701,7 +1702,11 @@ test(
         providerBindingSha256: hashText("web2-activation-e2e-provider-binding"),
       };
       const databaseRoot = join(stateBase, "database");
+      const rewards = mounted
+        ? await (await import("./fixtures/paired-rewards.ts")).createPairedRewards({ operatorWallet: controllerAddress })
+        : undefined;
       const externalFixtures = await startLocalExternalFixtures({
+        rewards,
         recognition: mounted ? {
           origin: recognitionBody.origin,
           handle: mounted.mountedRecognition(
@@ -1989,6 +1994,7 @@ test(
       const nowSecForPolicy = Math.floor(Date.now() / 1000);
       const privatePracticeTemplate: Web2PrivatePracticePolicySelection = {
         schema: "pirate.web2-private-practice-policy/1",
+        ...(rewards ? { rewards: rewards.selection } : {}),
         learning: {
           study: true,
           karaoke: true,
@@ -2147,6 +2153,8 @@ test(
         privateRuntimeDirectory,
       );
 
+      const bot = mounted ? (await import("./fixtures/paired-telegram.ts")).pairedTelegram(ORIGIN, stateBase) : undefined;
+      if (bot) await mkdir(bot.policy.stateRoot, { mode: 0o700 });
       const bindingPolicyBody: Web2RuntimeBindingPolicy = {
         schema: "pirate.web2-runtime-binding-policy/1",
         bootstrapArtifactDigest: bootstrapBody.artifactDigest,
@@ -2159,6 +2167,7 @@ test(
         hostFingerprint,
         preassignedCommunityKey,
         privatePracticeTemplate,
+        ...(bot ? { telegram: bot.policy } : {}),
         graph: {
           installationId,
           durableScope,
@@ -2217,6 +2226,7 @@ test(
           },
           allowedOrigins: [
             ...(mounted ? [recognitionBody.origin] : []),
+            ...(rewards?.allowedOrigins ?? []),
             ORIGIN,
             "https://rpc.test",
             "https://ipfs.test",
@@ -2493,9 +2503,9 @@ test(
           ...stagingEnrollment,
           noticeSha256: hashText(wizardNotice),
           broadcastRetrySeconds: 60,
-          registrationGas: "1000000",
+          registrationGas: "8000000",
           topupGas: "100000",
-          maxFeePerGas: "1000000000",
+          maxFeePerGas: mounted ? "2000000" : "2000000000",
           extraFeeCeiling: "0",
           extraFeeField: "none",
           globalCeiling: "1000000000000000000",
@@ -2516,114 +2526,20 @@ test(
         registrarRevision: 1n,
       };
 
-      // Hosted enrollment stub executing REAL rev-1 CommunityDirectoryV3 registration on Anvil.
-      let hostedPrepared:
-        | {
-            enrollmentId: Hex;
-            enrollment: ReturnType<typeof parseEnrollment>;
-            status: Record<string, unknown>;
-          }
-        | null = null;
-      const hostedTransport: typeof fetch = async (
-        input,
-        init,
-      ): Promise<Response> => {
-        const request = new Request(input, init);
-        const u = new URL(request.url);
-        const body = (await request.json()) as Record<string, unknown>;
-        if (u.pathname === "/prepare") {
-          const profile = parseWeb2ProfileDocument(body.profile);
-          const plan = prepareWeb2Registration(
-            profile,
-            body.config,
-            String(body.uri),
-            wizardPolicy.registrar,
-            BigInt(wizardPolicy.registrarRevision),
-          );
-          const enrollmentId = hashText(
-            `hosted-enrollment:${plan.commitment}`,
-          );
-          const expiresAt = Math.floor(Date.now() / 1000) + 600;
-          const enrollmentObj = {
-            schema: "pirate.hosted-enrollment/1" as const,
-            id: enrollmentId,
-            inviteId: null,
-            allowanceId: null,
-            expiresAt,
-            policyHash: hashText(canonical(policyDocument(wizardPolicy))),
-            noticeSha256: wizardPolicy.noticeSha256,
-            plan,
-          };
-          const typedData = enrollmentTypedData(enrollmentObj);
-          hostedPrepared = {
-            enrollmentId,
-            enrollment: enrollmentObj,
-            status: {
-              schema: "pirate.hosted-enrollment-status/1",
-              enrollmentId,
-              communityId: plan.profile.communityId,
-              installationId: plan.profile.installationId,
-              profile: body.profile,
-              configurationUri: plan.uri,
-              operations: [],
-            },
-          };
-          return Response.json({
-            schema: "pirate.hosted-enrollment/1",
-            enrollmentId,
-            expiresAt,
-            typedData: JSON.parse(
-              JSON.stringify(typedData, (_k, v) =>
-                typeof v === "bigint" ? v.toString() : v,
-              ),
-            ),
-          });
-        }
-        if (hostedPrepared && u.pathname === "/redeem") {
-          if (
-            (hostedPrepared.status.operations as unknown[]).length === 0
-          ) {
-            const plan = hostedPrepared.enrollment.plan;
-            const regPlan = prepareWeb2Registration(
-              plan.profile,
-              plan.config,
-              plan.uri,
-              registrarAccount.address.toLowerCase() as Address,
-              1n,
-            );
-            const regTx = await registrarWallet.sendTransaction({
-              to: regPlan.profile.directory,
-              data: regPlan.data,
-              type: "eip1559",
-              maxPriorityFeePerGas: 0n,
-            });
-            const regReceipt = await anvil.client.waitForTransactionReceipt({
-              hash: regTx,
-            });
-            assert.equal(regReceipt.status, "success");
-            await anvil.rpc("evm_mine", []);
-            hostedPrepared.status = {
-              ...hostedPrepared.status,
-              operations: [
-                {
-                  kind: "registration",
-                  state: "consumed",
-                  transactionHash: regTx.toLowerCase(),
-                  receipt: {
-                    blockNumber: regReceipt.blockNumber.toString(),
-                    status: "success",
-                  },
-                },
-              ],
-            };
-          }
-          return Response.json(hostedPrepared.status);
-        }
-        if (hostedPrepared && u.pathname === "/status") {
-          return Response.json(hostedPrepared.status);
-        }
-        return Response.json({ error: "not_found" }, { status: 404 });
-      };
+      const callIngress = (path: string, init: RequestInit = {}) =>
+        callHttpsListener(ingressHttpsPort, ORIGIN, tls.certPem, path, init);
+      const enrollmentService = await pairedEnrollment({
+        rpc: rpcProxy.url,
+        policy: wizardPolicy,
+        registrar: registrarAccount,
+        communityId: expectedCommunityId,
+        origin: ORIGIN,
+        configuration: (uri) =>
+          contentTransport(new Request("https://ipfs.test/ipfs/" + uri.slice("ipfs://".length))),
+        ingress: callIngress,
+      });
+      cleanups.push(enrollmentService.close);
+      const hostedTransport = enrollmentService.transport;
 
       const publisherProof = {
         selected: async () => ({
@@ -2921,6 +2837,11 @@ test(
       let installedStorage = await openStorage();
       if (installedStorage) cleanups.push(async () => installedStorage?.close());
       const mediaStorage = installedStorage?.vault;
+      const openTelegram = async () => bot
+        ? openInstalledCommunityTelegram(wizardStateDir, bindingInputs, { transport: bot.transport })
+        : undefined;
+      let telegram = await openTelegram();
+      if (telegram) cleanups.push(async () => telegram?.close());
 
       const inputs: Omit<Parameters<typeof createWeb2WizardRuntime>[0], "authorization"> = {
         directory: wizardStateDir,
@@ -2931,6 +2852,7 @@ test(
         hostInstallationId: installationId,
         preassignedCommunityKey,
         mediaStorage,
+        telegram: telegram?.setup,
         signingOrigin: pairingAssets?.origin ?? "https://account.megaeth.com",
         signingClosureSha256: pairingAssets?.digest,
         signingPreflightTransport: pairingAssets?.transport,
@@ -3013,7 +2935,7 @@ test(
           const ui = browserLab && pairingAssets && storage
             ? await browserLab.connectBrowser({
                 assets: pairingAssets, origin: paired.origin, code, scope, key: controllerOwner,
-                storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups,
+                storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups, bot: bot?.fixture,
               }) : undefined;
           const operator = ui?.operator ?? await pairStagingWizard(paired.origin, code);
           assert.equal((await fetch(paired.origin + "/api/web2/state")).status, 403);
@@ -3077,20 +2999,16 @@ test(
       const installedRev1View = ui ? await ui.click("install", "Approve") : await approvals.install();
       assert.equal(installedRev1View.observation?.state, "running");
       registeredEnrollment = installedRev1View.enrollment ?? null;
-      assert.ok(
-        installedRev1View.enrollment?.operations.some(
-          (op) => op.kind === "registration" && op.state === "consumed",
-        ),
-        "rev-1 registration must be consumed on CommunityDirectoryV3",
+      const consumed = registeredEnrollment?.operations.find(
+        (op) => op.kind === "registration" && op.state === "consumed",
       );
-
-      // Call the live rev-1 workerd server through the real TLS ingress proxy!
-      const callIngress = (path: string, init: RequestInit = {}) =>
-        callHttpsListener(ingressHttpsPort, ORIGIN, tls.certPem, path, init);
+      assert.ok(registeredEnrollment && consumed?.transactionHash, "rev-1 registration must be consumed");
+      await enrollmentService.verify(registeredEnrollment.enrollmentId, consumed.transactionHash);
 
       // Verify rev-1 live capabilities, /health, /terms, /privacy, and Study 404.
       const rev1CapsRes = await callIngress("/api/capabilities");
       assert.equal(rev1CapsRes.status, 200, await rev1CapsRes.clone().text());
+      if (rewards) assert.equal((await rev1CapsRes.clone().json() as { rewards?: boolean }).rewards, undefined);
       const rev1Caps = (await rev1CapsRes.json()) as Record<string, unknown>;
       assert.equal(rev1Caps.study, false);
       assert.equal(rev1Caps.learningServiceMode, undefined);
@@ -3478,6 +3396,7 @@ test(
 
       const rev2CapsRes = await callIngress("/api/capabilities");
       assert.equal(rev2CapsRes.status, 200);
+      if (rewards) assert.equal((await rev2CapsRes.clone().json() as { rewards?: boolean }).rewards, true);
       const rev2Caps = (await rev2CapsRes.json()) as {
         upload: boolean;
         publication: boolean;
@@ -3876,6 +3795,8 @@ test(
           [expectedCommunityId, songPostId],
         );
         assert.equal(alignment?.state, "complete");
+        assert.ok(mounted && bot && telegram);
+        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE);
       }
 
       // Select the published song for Dance via authorized HTTP endpoint.
@@ -4032,6 +3953,13 @@ test(
 
       // 12. Run one Karaoke take over real TLS WSS to workerd's upstream listener
       //     (directly via workerd TLS port so WSS Upgrade reaches workerd cleanly).
+      const rewardUsers = {
+        call: callIngress, origin: ORIGIN, operator: ownerReviewer, learner, offerId: "offer_paired_karaoke_01",
+      };
+      const offerWindow = rewards?.window(Math.ceil(expectedKaraokeManifest.lines.at(-1)!.endMs) + 1_000);
+      if (rewards && offerWindow) {
+        await rewards.attachOffer({ ...rewardUsers, songKey, ...offerWindow });
+      }
       const ticketRes = await callIngress("/api/karaoke/tickets", {
         method: "POST",
         headers: { ...studyHeaders, "content-type": "application/json" },
@@ -4138,6 +4066,11 @@ test(
         publicKaraoke.items.some((item) => item.ticketId === ticketId),
         "Karaoke result must appear on /api/public/karaoke/results",
       );
+
+      const rewardProof = rewards && offerWindow
+        ? await rewards.settleClaimPrepare({ ...rewardUsers, cutoffAt: offerWindow.cutoffAt })
+        : undefined;
+      if (rewards && rewardProof) await rewards.readBack({ ...rewardUsers, ...rewardProof });
 
       // 13. Run one Dance submission and commit a Pass verdict directly on Anvil
       //     DanceVerdictsV2 via real createCanonicalChainVerdictPublisher (NO
@@ -4496,6 +4429,15 @@ test(
         assert.ok(installedStorage);
         assert.deepEqual(await installedStorage.vault.status(), saved);
       }
+      if (telegram) {
+        const saved = await telegram.setup.read();
+        assert.equal(saved.state, "connected");
+        await telegram.close();
+        telegram = undefined;
+        telegram = await openTelegram();
+        assert.ok(telegram);
+        assert.deepEqual(await telegram.setup.read(), saved);
+      }
       // The closed renderer leaves its socket behind, with nobody answering.
       await assert.rejects(
         fetchCommunityDanceRendererSocket(
@@ -4564,6 +4506,14 @@ test(
 
       if (verifyUploadedSong) {
         await verifyUploadedSong("paired-restart");
+        assert.ok(rewards && rewardProof);
+        await rewards.readBack({ ...rewardUsers, ...rewardProof });
+        console.log(JSON.stringify({
+          event: "paired-rewards-recovered", postId: songPostId, offerId: rewardUsers.offerId,
+          payment: "prepared", simulated: true, dispatched: false,
+        }));
+        assert.ok(mounted && bot && telegram);
+        await bot.verifyRestart(callIngress, mounted.MOUNTED_SONG_TITLE);
         console.log(JSON.stringify({
           event: "paired-song-activities-recovered", communityId: expectedCommunityId, postId: songPostId,
           activation: batchTxHash, verdict: review.canonical?.transactionHash,
