@@ -27,7 +27,7 @@ import {
 import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { openUpgradeTelegram } from "./web2-upgrade-telegram.ts";
+import { openUpgradeTelegram, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
   endAbandonedWeb2UpgradeRenderers,
@@ -68,7 +68,7 @@ export interface Web2UpgradeOperationConfiguration {
   backupManifestPath?: string;
   expectedBackupManifestSha256?: string;
   readback?: Web2UpgradeReadbackExpectation;
-  expectedTelegram?: { botId: string; generation: number };
+  expectedTelegram?: TelegramExpectation;
 }
 
 export type Web2UpgradeOperationAction =

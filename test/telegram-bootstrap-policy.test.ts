@@ -487,7 +487,31 @@ test("installed upgrade owns the connected Telegram socket only under the same W
   await unavailable();
   await assert.rejects(openUpgradeTelegram({ ...input, expected: { ...expected, generation: 2 } }), /web2_upgrade_telegram_custody/);
   await assert.rejects(openUpgradeTelegram({ ...input, expected: { ...expected, botId: "123456" } }), /web2_upgrade_telegram_custody/);
-  const { rename } = await import("node:fs/promises");
+  await assert.rejects(openUpgradeTelegram({ ...input, expected: undefined }), /web2_upgrade_telegram_custody/);
+  const current = policy.body.telegram;
+  assert(current?.enabled && current.mode === "wizard-managed");
+  const redirected = f.signed({ ...policy.body, generation: 2,
+    telegram: { ...current, apiOrigin: "https://other.example" } });
+  await assert.rejects(openUpgradeTelegram({ ...input, policies: [policy, redirected] }), /web2_upgrade_telegram_binding_changed/);
+  const { rename, readFile } = await import("node:fs/promises");
+  for (const [file, wrong] of [
+    [initial.setup.generationTokenPath(1), TEST_BOT_CREDENTIAL.replace(TEST_BOT_ID, "1234567")],
+    [initial.setup.generationTokenPath(1), "bad"],
+    [initial.setup.generationSecretPath(1), "bad"],
+  ] as const) {
+    const delivered = await readFile(initial.setup.tokenPath);
+    const webhook = await readFile(initial.setup.secretPath);
+    const bytes = await readFile(file);
+    try {
+      await writeFile(file, wrong);
+      await assert.rejects(openUpgradeTelegram(input, { transport }), /web2_upgrade_telegram_custody/);
+      assert((await readFile(initial.setup.tokenPath)).equals(delivered));
+      assert((await readFile(initial.setup.secretPath)).equals(webhook));
+      await unavailable();
+    } finally {
+      await writeFile(file, bytes);
+    }
+  }
   for (const file of [initial.setup.statePath, initial.setup.generationTokenPath(1), initial.setup.generationSecretPath(1)]) {
     await rename(file, file + ".aside");
     try {
@@ -518,7 +542,7 @@ test("installed upgrade owns the connected Telegram socket only under the same W
   const disabled = f.signed(off);
   const successor = f.signed({ ...policy.body, generation: 2 });
   await save(backendFile, { ...backend, bindingPolicy: disabled });
-  const changing = { ...input, policies: [disabled, successor], expected: undefined };
+  const changing = { ...input, policies: [disabled, successor], expected: { disconnected: true as const, generation: 0 } };
   await rename(initial.setup.directory, initial.setup.directory + ".aside");
   assert.equal(await openUpgradeTelegram({ ...changing, usePrior: true }), undefined);
   await unavailable();

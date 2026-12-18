@@ -236,6 +236,26 @@ async function readOptionalSecret(path: string): Promise<Buffer | null> {
   }
 }
 
+/** Read the immutable generation before startup can rewrite delivery files.
+ * This checks local consistency without calling the provider. */
+export async function verifyTelegramGeneration(directory: string, view: Web2TelegramBotView) {
+  const refusal = "web2_upgrade_telegram_custody";
+  insist(view.state === "connected" && view.username?.startsWith("@") && USERNAME_PATTERN.test(view.username.slice(1)) &&
+    view.botId && Number.isSafeInteger(view.generation) && view.generation > 0, refusal, 409);
+  const credential = await readOptionalSecret(join(directory, generationTokenName(view.generation)));
+  try {
+    insist(credential && BOT_TOKEN_PATTERN.exec(credential.toString("utf8"))?.[1] === view.botId, refusal, 409);
+    const webhook = await readOptionalSecret(join(directory, generationSecretName(view.generation)));
+    try {
+      insist(webhook && /^[A-Za-z0-9_-]{43}$/.test(webhook.toString("utf8")), refusal, 409);
+    } finally {
+      webhook?.fill(0);
+    }
+  } finally {
+    credential?.fill(0);
+  }
+}
+
 export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   await mkdir(input.directory, { recursive: true, mode: 0o700 });
   await privateDirectory(input.directory);

@@ -368,6 +368,7 @@ interface SyntheticFixtureOptions {
   writePriorUpgradeLineage?: boolean;
   writeCurrentAdmission?: boolean;
   priorPolicyOverrides?: Partial<Web2RuntimeBindingPolicy>;
+  expectedTelegram?: { botId: string; generation: number };
   priorAdmissionOverrides?: Partial<Web2HostAdmission>;
   candidateIssuedAt?: number;
   candidateExpiresAt?: number;
@@ -1193,6 +1194,7 @@ async function createSyntheticFixture(
     mirrors: null,
     privatePractice: null,
     extraStateRoots: null,
+    ...(opts.expectedTelegram ? { expectedTelegram: opts.expectedTelegram } : {}),
     serviceSpeech: null,
   });
 
@@ -1324,6 +1326,7 @@ async function createSyntheticFixture(
       installedReleaseRoot: candidateReleaseRoot,
       imageId: CANDIDATE_IMAGE_ID,
       successorContainers,
+      ...(opts.expectedTelegram ? { expectedTelegram: opts.expectedTelegram } : {}),
       issuedAt: candidateIssuedAt,
       ...(opts.omitCandidateExpiresAt ? {} : { expiresAt: candidateExpiresAt }),
       signingAdmissionPaths: {
@@ -1502,8 +1505,17 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
   });
 
   it("emits an exact Web2UpgradeOperationConfiguration once externally signed (both 65-byte EOA and >65-byte ERC-1271 signatures) and passes web2-upgrade-cli status", async (t) => {
-    const fx = await createSyntheticFixture();
+    const expectedTelegram = { botId: "12345678", generation: 2 };
+    const fx = await createSyntheticFixture({ expectedTelegram, priorPolicyOverrides: {
+      telegram: { schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot: "/var/lib/pirate/telegram" },
+    } });
     t.after(() => fx.cleanup());
+    for (const changed of [undefined, { ...expectedTelegram, generation: 3 }, { ...expectedTelegram, botId: "98765432" }]) {
+      const invalid = join(fx.root, "telegram-changed.json");
+      await writePrivateFile(invalid, JSON.stringify({ ...fx.config, candidate: { ...fx.config.candidate, expectedTelegram: changed } }));
+      await assert.rejects(() => prepareWeb2UpgradeCandidate(invalid, { now: () => BASE_TIME }),
+        changed ? /web2_prepare_approval_parameters_mismatch/ : /web2_upgrade_telegram_custody/);
+    }
 
     const unsignedOutcome = await prepareWeb2UpgradeCandidate(fx.configFile, {
       now: () => BASE_TIME,
@@ -1573,6 +1585,8 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       signedOutcome.outputPaths.operationConfigFile,
     );
     assert.equal(opConfig.schema, "pirate.linux-web2-upgrade-operation/1");
+    assert.deepEqual(opConfig.expectedTelegram, expectedTelegram);
+    assert.equal(unsignedOutcome.planDigest, signedOutcome.planDigest);
     assert.equal(opConfig.installationId, INSTALLATION_ID);
     assert.equal(opConfig.serviceConfigurationFile, fx.config.serviceConfigurationFile);
 
