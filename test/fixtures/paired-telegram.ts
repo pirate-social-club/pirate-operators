@@ -15,7 +15,7 @@ const chatId = 5001;
 const nextChat = 5002;
 
 export function pairedTelegram(origin: string, stateRoot: string) {
-  assert.equal(origin, "https://community.activation.example");
+  assert.match(origin, /^https:\/\/(?:community\.activation\.example|c-[0-9a-f]{40}\.hosted\.example)$/);
   const credential = String(botId) + ":" + randomBytes(30).toString("base64url");
   let webhookProof = "";
   const registrations: string[] = [];

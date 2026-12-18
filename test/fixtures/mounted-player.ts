@@ -19,26 +19,36 @@ export async function installWebAssets(directory: string) {
   ], { cwd: web, maxBuffer: 4 * 1024 * 1024 });
 }
 
+export async function launchMountedBrowser(community: { origin: string; httpsPort: number; tlsCertPem: Buffer }) {
+  const { chromium } = requireWeb("playwright");
+  const { origin, httpsPort, tlsCertPem } = community;
+  assert.match(origin, /^https:\/\/(?:community\.(?:activation|mounted-three)|c-[0-9a-f]{40}\.hosted)\.example$/);
+  assert.ok(Number.isInteger(httpsPort) && httpsPort > 0 && httpsPort <= 65535);
+  // Pin only this fixture's certificate. Serve the client and media through
+  // the same loopback TLS listener as the mounted HTTP assertions.
+  const cert = new X509Certificate(tlsCertPem);
+  const host = new URL(origin).hostname;
+  assert.equal(cert.checkHost(host), host);
+  const key = cert.publicKey.export({ type: "spki", format: "der" });
+  const pin = createHash("sha256").update(key).digest("base64");
+  return chromium.launch({
+    headless: true,
+    args: [
+      "--no-proxy-server",
+      "--ignore-certificate-errors-spki-list=" + pin,
+      "--host-resolver-rules=MAP " + host + " 127.0.0.1:" + httpsPort + ", MAP * ~NOTFOUND",
+    ],
+  });
+}
+
 export async function playMountedSong({ community, postId, audioUrl }: {
   community: { origin: string; httpsPort: number; tlsCertPem: Buffer };
   postId: Hex;
   audioUrl: string;
 }) {
-  const { chromium } = requireWeb("playwright");
-  const { origin, httpsPort, tlsCertPem } = community;
+  const { origin } = community;
   assert.equal(audioUrl, origin + "/api/public/posts/" + postId + "/audio");
-  // Pin only this fixture's certificate. Serve the client and media through
-  // the same loopback TLS listener as the mounted HTTP assertions.
-  const key = new X509Certificate(tlsCertPem).publicKey.export({ type: "spki", format: "der" });
-  const pin = createHash("sha256").update(key).digest("base64");
-  const browser = await chromium.launch({
-    headless: true,
-    args: [
-      "--no-proxy-server",
-      "--ignore-certificate-errors-spki-list=" + pin,
-      "--host-resolver-rules=MAP " + new URL(origin).hostname + " 127.0.0.1:" + httpsPort + ", MAP * ~NOTFOUND",
-    ],
-  });
+  const browser = await launchMountedBrowser(community);
   try {
     const page = await browser.newPage({ serviceWorkers: "block", viewport: { width: 390, height: 844 } });
     const response = await page.goto(origin, { waitUntil: "domcontentloaded" });

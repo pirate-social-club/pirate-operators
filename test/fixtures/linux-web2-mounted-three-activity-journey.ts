@@ -208,10 +208,18 @@ export async function publishMountedSong(
     publishedJob,
     `mounted song publication did not reach published (phase=${lastPhase}, errorCode=${lastErrorCode ?? "none"}, resumedFromUncertain=${resumedFromUncertain})`,
   );
+  return verifyMountedPublication(community, postId, resumedFromUncertain);
+}
+
+export async function verifyMountedPublication(
+  community: Pick<Awaited<ReturnType<typeof startMountedThreeActivityCommunity>>, "call" | "songBytes">,
+  postId: Hex,
+  resumedFromUncertain: number,
+) {
   console.log(
     JSON.stringify({
       event: "d1-mounted-song-published", postId,
-      phase: lastPhase,
+      phase: "published",
       resumedFromUncertain,
       autonomous: resumedFromUncertain === 0,
     }),
