@@ -33,7 +33,7 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
  const files=profile==="web2-first-song/1"
   ?["web2-service","web2-upgrade-cli","web2-service-boot","web2-host-inspect-cli",
     "web2-upgrade-prepare-cli","web2-host-provision-cli","web2-release-build-cli",
-    "web2-host-issuer-cli","web2-host-agent-cli","web2-managed-delivery-cli"]
+    "web2-host-issuer-cli","web2-host-successor-issuer","web2-host-agent-cli","web2-managed-delivery-cli"]
   :["local-install-main"];
  return files.map((file,index)=>{
   const source="deploy/linux/"+file+".ts";

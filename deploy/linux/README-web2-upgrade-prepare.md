@@ -107,9 +107,23 @@ The external release approver computes three binding digests from the actual can
 
 1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
-3. `parametersDigest` is `canonicalDigest({ issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })` with omitted optional fields normalized to `null`.
+3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit the Telegram property when absent. Normalize the other optional fields to `null` and use the normalized service speech selection.
 
-After the first pass succeeds, sign `successorBootstrapBody` and `successorPolicyBody` with the host issuer key, sign `controllerCommitmentTypedData` with the required controller signer, save those three private JSON files, add `"signedInputs": { "successorBootstrapFile": "...", "successorPolicyFile": "...", "controllerApprovalFile": "..." }` with a new `outputs.outputDirectory`, and run the CLI a second time. Confirm `planDigest` matches the first pass and `allSignaturesSupplied` is `true`.
+Omit `signedInputs` on the first pass. Have the reviewer pin the plan digest, the SHA-256 of the complete signing-request.json bytes, the independent release approval SPKI SHA-256 and both output paths. Keep these pins outside the writable preparation directory. Confirm the issuer and service are idle and exclude concurrent writers.
+
+Run the successor command from the independently authenticated extracted release. The generation 1 provisioning command cannot issue a successor.
+
+```sh
+"$tools/toolchain/node" --import "$tools/toolchain/node_modules/tsx/dist/loader.mjs" \
+  "$tools/source/deploy/linux/web2-host-successor-issuer.ts" \
+  --issuer-dir "$issuer_dir" --prepare "$first_prepare_file" \
+  --plan "$reviewed_plan_digest" --request "$reviewed_request_sha256" \
+  --approval-key "$reviewed_approval_spki_sha256"
+```
+
+The issuer repeats preparation, verifies the request and writes the two signed successor records. On interruption preserve both paths. Retry with the identical inputs and pins. Investigate any conflicting or incomplete record before continuing.
+
+Sign `controllerCommitmentTypedData` with the required controller signer. In a second configuration supply the issuer outputs and controller approval as `signedInputs.successorBootstrapFile`, `signedInputs.successorPolicyFile` and `signedInputs.controllerApprovalFile`. Use a new private `outputs.outputDirectory`. Repeat preparation and require the original `planDigest`, the same SHA-256 of the complete signing-request.json bytes and `allSignaturesSupplied` set to true. Compare both signed input paths with the reviewed destinations. The plan digest alone does not cover the signing paths. Independently verify the final operation and retain its raw SHA-256 for execution.
 
 ## Limitations
 

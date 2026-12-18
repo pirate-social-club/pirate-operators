@@ -28,6 +28,7 @@ import {
   type Web2HostProvisionConfig,
   type Web2ProvisionSignatureKind,
 } from "./web2-host-provision.ts";
+import { reviewWeb2Successor, type SuccessorReview } from "./web2-host-successor-issuer.ts";
 
 export interface Web2HostIssuerPublic {
   schema: "pirate.web2-host-issuer-public/1";
@@ -440,25 +441,13 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
   const signedByKind: Partial<Record<Web2ProvisionSignatureKind, SignedRecord<unknown>>> = { ...existingSigned };
   const needed = KINDS.filter((k) => !signedByKind[k] && !approvedReuseKinds.has(k));
   if (needed.length > 0) {
-    const keyHandle = await privateFile(join(issuerDir, KEY_FILE), ED25519_PKCS8_BYTES);
-    let pkcs8: Buffer | undefined;
-    try {
-      assert.equal((await keyHandle.stat()).mode & 0o777, 0o600, "web2_issuer_key_mode_invalid");
-      pkcs8 = await keyHandle.readFile();
-      assert.equal(pkcs8.length, ED25519_PKCS8_BYTES, "web2_issuer_keypair_mismatch");
-      const privObj = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
-      assert.equal(privObj.asymmetricKeyType, "ed25519", "web2_issuer_keypair_mismatch");
-      const derivedSpki = (createPublicKey(privObj).export({ format: "der", type: "spki" }) as Buffer).toString("base64");
-      assert.equal(derivedSpki, issuer.trust.spki, "web2_issuer_keypair_mismatch");
+    await withIssuerKey(issuerDir, issuer, async pkcs8 => {
       for (const kind of needed) {
         const signed: SignedRecord<Record<string, unknown>> = signRecord(rawBodies[kind], issuer.trust, pkcs8);
         assert.equal(canonical(verifyRecord(signed, issuer.trust)), canonical(rawBodies[kind]));
         signedByKind[kind] = signed;
       }
-    } finally {
-      pkcs8?.fill(0);
-      await keyHandle.close();
-    }
+    });
   }
 
   // 7. Verify full bootstrap release inventory BEFORE writing either output file
@@ -490,5 +479,82 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
       bootstrapOut: bootstrapOutFile,
       bindingPolicyOut: bindingPolicyOutFile,
     },
+  };
+}
+
+// Key custody stays private to the two fixed host ceremonies.
+async function withIssuerKey(
+  issuerDir: string, issuer: Web2HostIssuerPublic, use: (bytes: Buffer) => Promise<void>,
+) {
+  const keyHandle = await privateFile(join(issuerDir, KEY_FILE), ED25519_PKCS8_BYTES);
+  let pkcs8: Buffer | undefined;
+  try {
+    assert.equal((await keyHandle.stat()).mode & 0o777, 0o600, "web2_issuer_key_mode_invalid");
+    pkcs8 = await keyHandle.readFile();
+    assert.equal(pkcs8.length, ED25519_PKCS8_BYTES, "web2_issuer_keypair_mismatch");
+    const privObj = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+    assert.equal(privObj.asymmetricKeyType, "ed25519", "web2_issuer_keypair_mismatch");
+    const derivedSpki = (createPublicKey(privObj).export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+    assert.equal(derivedSpki, issuer.trust.spki, "web2_issuer_keypair_mismatch");
+    await use(pkcs8);
+  } finally {
+    pkcs8?.fill(0);
+    await keyHandle.close();
+  }
+}
+
+/** Only the two re-derived records for one independently approved next generation.
+ * No arbitrary signing input, time override, or dynamic agent purposes. */
+export async function signWeb2HostSuccessor(input: SuccessorReview) {
+  const review = { ...input };
+  const issuerDir = absPath(review.issuerDir);
+  absPath(review.prepareFile);
+  const issuer = await readWeb2HostIssuerPublic(issuerDir);
+  const { bootstrap, policy, bootstrapFile, bindingPolicyFile, roots, current } =
+    await reviewWeb2Successor(review, issuer.trust, assertDisjointFromRoots);
+
+  async function existing<T>(path: string, body: T): Promise<SignedRecord<T> | undefined> {
+    await assertDisjointFromRoots(absPath(path), [...roots, issuerDir]);
+    await privateDirectory(dirname(path));
+    try {
+      const stat = await lstat(path);
+      assert(stat.isFile() && (stat.mode & 0o777) === 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    const record = await readPrivateJSON<SignedRecord<T>>(path, 16 * 1024 ** 2);
+    exactKeys(record, ["schema", "keyId", "body", "signature"], "web2_issuer_output_mismatch");
+    assert.equal(canonicalDigest(verifyRecord(record, issuer.trust)), canonicalDigest(body));
+    return record;
+  }
+
+  // Validate both destinations before opening the key. A partial retry can
+  // fill a missing record, never overwrite or re-sign a retained one.
+  const retainedBootstrap = await existing(bootstrapFile, bootstrap);
+  const retainedPolicy = await existing(bindingPolicyFile, policy);
+  let signedBootstrap = retainedBootstrap;
+  let signedPolicy = retainedPolicy;
+  if (!signedBootstrap || !signedPolicy) {
+    await current();
+    await withIssuerKey(issuerDir, issuer, async pkcs8 => {
+      await current();
+      signedBootstrap ??= signRecord(bootstrap, issuer.trust, pkcs8);
+      signedPolicy ??= signRecord(policy, issuer.trust, pkcs8);
+    });
+  }
+  assert(signedBootstrap && signedPolicy);
+  await verifyWeb2BootstrapRelease(signedBootstrap, issuer.trust);
+  await current();
+  if (!retainedBootstrap) await writeExclusiveBytes(bootstrapFile, Buffer.from(canonical(signedBootstrap) + "\n"));
+  if (!retainedPolicy) {
+    assert(await existing(bootstrapFile, bootstrap));
+    await current();
+    await writeExclusiveBytes(bindingPolicyFile, Buffer.from(canonical(signedPolicy) + "\n"));
+  }
+  assert(await existing(bootstrapFile, bootstrap) && await existing(bindingPolicyFile, policy));
+  return {
+    generation: policy.generation, planDigest: review.planDigest,
+    bootstrapRecordDigest: canonicalDigest(signedBootstrap), bindingPolicyRecordDigest: canonicalDigest(signedPolicy),
   };
 }
