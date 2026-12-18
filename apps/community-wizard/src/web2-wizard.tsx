@@ -39,6 +39,7 @@ import {
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
 import type { Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
+import { ensActionErrorAlert } from "./setup/ens-mirror-model.ts";
 import { EnsMirrorPage, EnsMirrorRow, ensPublishAlert } from "./setup/ens-mirror.tsx";
 import {
   AddDomainPage,
@@ -802,7 +803,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const telegramBusy = () => busy() || Boolean(view()?.busy);
   const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
   async function ensMirrorAct(
-    action: "ens-select" | "ens-publish" | "ens-check",
+    action: Web2EnsMirrorOutcome["action"],
     input: Record<string, unknown>,
   ): Promise<Web2EnsMirrorOutcome | null> {
     if (busy() || Boolean(view()?.busy)) return null;
@@ -826,9 +827,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return null;
       }
       setEnsPublishError(
-        e instanceof Error && e.message
-          ? e.message
-          : "Couldn’t complete that ENS mirror action right now. Try again.",
+        ensActionErrorAlert(stoppedFailureFromError(e).code) ??
+          (e instanceof Error && e.message
+            ? e.message
+            : "Couldn’t complete that ENS mirror action right now. Try again."),
       );
       try {
         setSnapshot(await api.state());
@@ -1938,6 +1940,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         setEnsMirrorOpen(false);
                       }}
                       onCheck={() => void ensMirrorAct("ens-check", {})}
+                      onRefresh={() => void ensMirrorAct("ens-refresh", {})}
                       onPublish={(input) => void ensMirrorAct("ens-publish", input)}
                       onSelectEns={(ens) => void ensMirrorAct("ens-select", { ens })}
                       publishError={ensPublishError()}

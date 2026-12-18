@@ -80,6 +80,7 @@ export interface EnsMirrorPageProps {
     expectedCarSha256: string;
   }) => void;
   onCheck: () => void;
+  onRefresh: () => void;
 }
 
 export function EnsMirrorPage(props: EnsMirrorPageProps) {
@@ -267,9 +268,22 @@ export function EnsMirrorPage(props: EnsMirrorPageProps) {
 
             <Show when={!props.view.storageReady}>
               <SetupAlert>
-                Connect and verify Filebase storage before publishing the listener
-                archive to IPNS.
+                Ask the host operator to configure a dedicated Filebase IPNS
+                storage key before publishing the listener archive.
               </SetupAlert>
+              <div class="flex justify-end">
+                <Button
+                  disabled={props.busy}
+                  onClick={() => {
+                    setPublishConfirmed(false);
+                    props.onRefresh();
+                  }}
+                  size="sm"
+                  variant="outline"
+                >
+                  Refresh IPNS key
+                </Button>
+              </div>
             </Show>
 
             <Show when={ensSaved()}>

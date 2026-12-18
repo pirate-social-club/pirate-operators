@@ -61,6 +61,7 @@ export type Web2Action =
   | "dns-select"
   | "dns-clear"
   | "dns-check"
+  | "ens-refresh"
   | "ens-select"
   | "ens-publish"
   | "ens-check";
@@ -104,6 +105,7 @@ const actions: readonly string[] = [
   "dns-select",
   "dns-clear",
   "dns-check",
+  "ens-refresh",
   "ens-select",
   "ens-publish",
   "ens-check",

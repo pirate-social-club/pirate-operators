@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
-import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import { encodeFunctionResult, parseAbi, type Hex } from "viem";
+import { filebaseIpnsCredential } from "../../../deploy/linux/filebase-ipns-credential.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { encodeIpnsContenthash } from "../server/ens-contenthash.ts";
 import { createWizardServer } from "../server/http.ts";
@@ -30,7 +31,6 @@ const CANONICAL_ORIGIN = "https://songs.example.com";
 const SOURCE_COMMIT = "1234567890abcdef1234567890abcdef12345678";
 const RELEASE_MANIFEST_SHA256 = "f".repeat(64);
 const RPC_URL = "https://rpc.example.invalid";
-const SECRET_TOKEN = "filebase-browser-secret-token-0123456789";
 const RESOLVER_ADDRESS = "0x4976fb03C32e5B8cfe2b6cCB31c09Ba78EBaBa41";
 const SAFE_BLOCK_HASH: Hex = `0x${"11".repeat(32)}`;
 
@@ -90,8 +90,14 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
   let activeMirrors: string[] = [priorMirrorCid];
   let nowSec = 1_765_000_000;
   let tokenReads = 0;
+  let providerCalls = 0;
+  const projected = randomBytes(32).toString("hex");
+  const tokenFile = join(dir, "filebase-ipns.token");
+  await writeFile(tokenFile, projected + "\ninvalid", { mode: 0o600 });
+  const credential = filebaseIpnsCredential(dir, { async assertHeld() {} });
 
   const fakeFetcher: typeof fetch = async (input) => {
+    providerCalls++;
     const req = input instanceof Request ? input : new Request(input);
     const url = new URL(req.url);
     if (url.origin === "https://rpc.filebase.io") {
@@ -172,18 +178,14 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
   const makeEnsMirror = () =>
     createWeb2EnsMirrorSetup({
       directory: dir,
-      mediaStorage: {
-        async status() {
-          return {
-            generation: 1,
-            savedAt: 1_700_000_000,
-            check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1_700_000_000 },
-            observation: { outcome: "ok", checkedAt: 1_700_000_000, pinCount: 1 },
-          };
-        },
-        async useToken(action) {
-          tokenReads++;
-          return action(SECRET_TOKEN);
+      ipnsCredential: {
+        isConfigured: credential.isConfigured,
+        async useIpnsToken(action) {
+          return credential.useIpnsToken(async (value) => {
+            tokenReads++;
+            expect(value === projected).toBe(true);
+            return action(value);
+          });
         },
       },
       checkedListener: { receipt, loadCar: async () => car },
@@ -289,7 +291,7 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
             payload,
             selection,
           );
-          ensMirrorCache = await ensMirror.read(selection);
+          ensMirrorCache = await ensMirror.readAfterAction(ensMirrorCache, selection, outcome);
           revision++;
           return Object.assign(buildView(), { outcome });
         },
@@ -347,14 +349,72 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       page.getByText("Save your ENS name change before confirming publish."),
     ).toBeVisible();
 
-    // 5. Restore saved name, confirm, and publish listener archive.
+    // Metadata alone cannot establish a usable credential. Confirm the
+    // mounted error survives both bad contents and removal after review.
     await page.getByLabel("ENS name").fill("harbor.eth");
+    for (const removeAfterConfirmation of [false, true]) {
+      if (removeAfterConfirmation) await writeFile(tokenFile, projected);
+      await confirmCheckbox.check();
+      await expect(publishButton).toBeEnabled();
+      if (removeAfterConfirmation) await rm(tokenFile);
+      const failure = page.waitForResponse(origin + "/api/web2/ens-publish");
+      const refresh = page.waitForResponse(origin + "/api/web2/state");
+      await publishButton.click();
+      const reply = await failure;
+      expect(reply.status()).toBe(503);
+      const body = await reply.json();
+      expect(body.code).toBe("ens_mirror_credential_unavailable");
+      expect(JSON.stringify(body).includes(projected)).toBe(false);
+      await refresh;
+      await expect(page.getByText(
+        "Ask the host operator to check the dedicated Filebase IPNS storage key.",
+        { exact: true },
+      )).toBeVisible();
+      await expect(confirmCheckbox).not.toBeChecked();
+      expect(providerCalls).toBe(0);
+      expect(tokenReads).toBe(0);
+    }
+
+    // Reopen with an unpublished name but no projection. A subsequent
+    // atomic projection must be discoverable without editing the saved name.
+    await ensMirror.stopRenewal();
+    ensMirror = await makeEnsMirror();
+    ensMirrorCache = await ensMirror.read(selection);
+    expect(ensMirrorCache.storageReady).toBe(false);
+    expect(ensMirrorCache.published).toBeNull();
+    const journal = join(dir, "web2-ens-mirror-original.json");
+    const saved = await readFile(journal, "utf8");
+    await page.reload();
+    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
+    await expect(page.getByLabel("ENS name")).toHaveValue("harbor.eth");
+    await expect(page.getByRole("button", { name: "Update ENS name" })).toBeDisabled();
+    await expect(confirmCheckbox).toBeDisabled();
+    await expect(publishButton).toBeDisabled();
+    await writeFile(tokenFile + ".next", projected, { mode: 0o600 });
+    await rename(tokenFile + ".next", tokenFile);
+    const refreshed = page.waitForResponse(origin + "/api/web2/ens-refresh");
+    await page.getByRole("button", { name: "Refresh IPNS key", exact: true }).click();
+    const refreshReply = await refreshed;
+    expect(refreshReply.status()).toBe(200);
+    expect((await refreshReply.text()).includes(projected)).toBe(false);
+    await expect(confirmCheckbox).toBeEnabled();
+    await expect(confirmCheckbox).not.toBeChecked();
+    await expect(publishButton).toBeDisabled();
+    await expect(page.getByLabel("ENS name")).toHaveValue("harbor.eth");
+    await expect(page.getByText(rootCid, { exact: true })).toBeVisible();
+    expect(await readFile(journal, "utf8")).toBe(saved);
+    expect(providerCalls).toBe(0);
+    expect(tokenReads).toBe(0);
+
+    // 5. Only a fresh confirmation can start publication.
     await confirmCheckbox.check();
+    expect(providerCalls).toBe(0);
     await publishButton.click();
 
     const contentCard = page.getByRole("region", { name: "Content record" });
     await expect(contentCard).toBeVisible();
     await expect(contentCard).toContainText(`ipns://${ipnsKey}`);
+    expect(publishedPath).toBe(`/ipfs/${rootCid}`);
     await expect(confirmCheckbox).not.toBeChecked();
     expect(tokenReads).toBe(1);
 

@@ -70,7 +70,7 @@ export function ensPublishAlert(
     return "Filebase IPNS name limit reached. Remove an unused IPNS name or upgrade your Filebase plan, then try again.";
   }
   if (code === "ens_mirror_storage_auth_failed") {
-    return "Filebase declined the saved storage key. Update the storage key and try again.";
+    return "Filebase declined the IPNS storage key. Ask the host operator to update it.";
   }
   if (code === "ens_mirror_publish_unavailable") {
     return "Couldn’t publish the listener archive right now. Try again.";
@@ -97,8 +97,8 @@ export function ensActionErrorAlert(code?: string | null): string | undefined {
   if (code === "web2_ens_mirror_live_community_required") {
     return "Finish setting up your live community before managing the ENS mirror.";
   }
-  if (code === "media_storage_unavailable") {
-    return "Filebase storage isn’t ready. Save your Filebase storage key and try again.";
+  if (code === "ens_mirror_credential_unavailable" || code === "media_storage_unavailable") {
+    return "Ask the host operator to check the dedicated Filebase IPNS storage key.";
   }
   return undefined;
 }
@@ -117,9 +117,9 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
       return "IPNS refresh is overdue. Filebase IPNS name limit reached.";
     }
     if (code === "ens_mirror_storage_auth_failed") {
-      return "IPNS refresh is overdue. Filebase declined the saved storage key.";
+      return "IPNS refresh is overdue. Filebase declined the IPNS storage key.";
     }
-    return "IPNS refresh is overdue. Check Filebase storage.";
+    return "IPNS refresh is overdue. Check the dedicated Filebase IPNS storage key.";
   }
   if (code === "ens_mirror_ipns_key_custody_conflict") {
     return "Filebase key mismatch. Retrying IPNS refresh.";
@@ -131,7 +131,7 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
     return "Filebase IPNS name limit reached. Retrying IPNS refresh.";
   }
   if (code === "ens_mirror_storage_auth_failed") {
-    return "Filebase declined the storage key. Retrying IPNS refresh.";
+    return "Filebase declined the IPNS storage key. Retrying IPNS refresh.";
   }
   if (code === "ens_mirror_publish_unavailable") {
     return "Retrying IPNS refresh.";
