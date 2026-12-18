@@ -1605,7 +1605,16 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     );
     assert.equal("installationId" in status && status.installationId, INSTALLATION_ID);
 
-    await runWeb2UpgradeOperation(approvedFile, "status", undefined, undefined, expectedOperationSha256);
+    const args = [join(process.cwd(), "deploy/linux/web2-upgrade-cli.ts"), "--config", approvedFile,
+      "--action", "status", "--operation-sha256", expectedOperationSha256];
+    const pinned = await execFileAsync(process.execPath, args);
+    assert.equal(JSON.parse(pinned.stdout).installationId, INSTALLATION_ID);
+    await assert.rejects(execFileAsync(process.execPath, [...args, "--operation-sha256", expectedOperationSha256]),
+      /web2_upgrade_cli_args_invalid/);
+    const changedBytes = join(fx.root, "added-newline.json");
+    await writePrivateFile(changedBytes, (await readFile(approvedFile, "utf8")) + "\n");
+    await assert.rejects(runWeb2UpgradeOperation(changedBytes, "status", undefined, undefined, expectedOperationSha256),
+      /web2_upgrade_operation_pin_mismatch/);
     // Variable-length (>65-byte) ERC-1271 controller signature must also be accepted offline without network.
     const erc1271Sig = ("0x" + "ab".repeat(96)) as Hex;
     const erc1271ApprovalFile = join(fx.root, "controller-approval-erc1271.json");

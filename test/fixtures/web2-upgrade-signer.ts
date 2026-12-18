@@ -48,7 +48,8 @@ export async function openFixtureUpgradeSigner(
     ...shared, directory, trust, keys: [], signingKeyFile: join(f.dirs.keyAgent, "issuer.pkcs8"),
     permittedProfileDigests: new Set(), capturedRoots: [f.dirs.plan, f.dirs.database, f.dirs.objects],
     web2Signing: {
-      directory: f.dirs.web2Signing, admissions, beforeSign: guard.beforeSign,
+      directory: f.dirs.web2Signing, beforeSign: guard.beforeSign,
+      admissions: guard.pendingAtOpen ? admissions : admissions.filter(a => a.generation === 1),
       bootstrapDigest: upgrade.successorBootstrapDigest,
     },
   });

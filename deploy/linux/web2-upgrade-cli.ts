@@ -17,7 +17,7 @@ import { communityIpfsTransport } from "../../services/community-deployment-prof
 import { privateFile } from "./backend-state.ts";
 import {
   readPrivateJSON,
-  readPrivateText,
+  readPrivateBytes,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -137,12 +137,12 @@ export async function runWeb2UpgradeOperation(
       action === "abort-restore-pre-swap",
     "web2_upgrade_cli_action_invalid",
   );
-  const operation = await readPrivateText(configurationFile, 16 * 1024 ** 2);
+  const operation = await readPrivateBytes(configurationFile, 16 * 1024 ** 2);
   if (expectedOperationSha256 !== undefined) {
     assert(createHash("sha256").update(operation).digest("hex") === expectedOperationSha256,
       "web2_upgrade_operation_pin_mismatch");
   }
-  const cfg = JSON.parse(operation) as Web2UpgradeOperationConfiguration;
+  const cfg = JSON.parse(operation.toString("utf8")) as Web2UpgradeOperationConfiguration;
   const row = object(cfg);
   exact(row, [
     "schema",
