@@ -182,7 +182,7 @@ export async function startManagedKeyAgent(input:{
   permittedProfileDigests:ReadonlySet<string>;
   /** Independent installed admission for Web2 issuer records. Absent refuses
    * every Web2 record; admission never lives in mutable backend JSON. */
-  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[]};
+  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[];bootstrapDigest?:string;beforeSign?:(generation:number)=>Promise<void>};
   capturedRoots:string[];
   clock?:ManagedKeyChannelClock;
 }) {
@@ -251,6 +251,7 @@ export async function startManagedKeyAgent(input:{
       const matches=web2.admissions.filter(x=>x.purpose===envelope.purpose && x.generation===envelope.generation);
       assert(matches.length===1,"web2_record_signing_denied");
       const admission=matches[0]!;
+      await web2.beforeSign?.(admission.generation);
       const body=await readCanonical(web2.directory,"intent",envelope.candidateDigest,envelope.byteLength) as Record<string,unknown>;
       const graph=body.graph as Record<string,unknown>|undefined;
       const generated=body.generation===envelope.generation;
@@ -259,6 +260,7 @@ export async function startManagedKeyAgent(input:{
           graph?.installationId===input.installationId && graph.durableScope===admission.durableScope,"web2_record_signing_denied");
         const bootstrapRecord=await readPrivateJSON<SignedRecord<any>>(admission.bootstrapFile,16*1024**2),
           bootstrap=await verifyWeb2BootstrapRelease(bootstrapRecord,input.trust);
+        if(web2.bootstrapDigest)assert(canonicalDigest(bootstrapRecord)===web2.bootstrapDigest,"web2_agent_bootstrap_changed");
         if(envelope.purpose==="full-release"){
           exactKeys(body,["schema","sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","requiredRoles","graph","artifactDigest","sourceDigest","imageId"]);
           for(const key of ["sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","artifactDigest","sourceDigest","imageId"] as const)
