@@ -746,12 +746,21 @@ async function launch(
     assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
     // leading-slash imports against an explicit import root, not the host root.
-    const child = spawn(executable, ["serve", "--experimental", "--import-path", "/", file], {
-      cwd: release.root,
-      env: { PATH: "/usr/bin:/bin", TZ: "UTC" },
-      stdio: ["ignore", "inherit", "inherit"],
-      detached: true,
-    });
+    // Docker does not inherit the host service's UMask. Both workerd
+    // phases create durable namespaces lazily, including D1 and the queue.
+    // Limit the process-wide change to the synchronous spawn.
+    const previousMask = process.umask(0o077);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable, ["serve", "--experimental", "--import-path", "/", file], {
+        cwd: release.root,
+        env: { PATH: "/usr/bin:/bin", TZ: "UTC" },
+        stdio: ["ignore", "inherit", "inherit"],
+        detached: true,
+      });
+    } finally {
+      process.umask(previousMask);
+    }
     const terminal = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;

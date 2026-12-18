@@ -70,6 +70,8 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   t.after(() => cleanup(base));
   assert.equal(lstatSync(base).mode & 0o777, 0o700);
   const root = join(base, "gen1"), plan = join(base, "configuration");
+  const nativeRuntimeDirectory = "/run/fixture-runtime";
+  const runtimeMount = { source: nativeRuntimeDirectory, target: nativeRuntimeDirectory, readOnly: false };
   const result = join(base, "result"), primary = join(base, "first"), paired = join(base, "second");
   const output = join(base, "shipment"), imageTar = join(base, "image.tar");
   const manifestPath = join(result, "release-build-manifest.json");
@@ -174,15 +176,15 @@ test("paired shipment reaches the signed installed verifier without a checkout",
     imageId: inspect.Id, artifactDigest: manifest.artifactDigest, sourceDigest: manifest.sourceDigest });
   const installationId = "fixture-installation";
   const app = { key: "application", roles: ["application"], imageId: inspect.Id, argv: [...Entrypoint, ...Cmd], user: config.User,
-    mounts: [{ source: plan, target: plan, readOnly: true }],
+    mounts: [{ source: plan, target: plan, readOnly: true }, runtimeMount],
     ports: [{ ip: "127.0.0.1", host: 18443, container: 8443 }] };
-  const policy = { schema: "pirate.web2-runtime-binding-policy/1", generation: 1, bindingDirectory: plan,
+  const policy = { schema: "pirate.web2-runtime-binding-policy/1", generation: 1, bindingDirectory: plan, nativeRuntimeDirectory,
     bootstrapArtifactDigest: boot.artifactDigest, bootstrapSourceDigest: boot.sourceDigest,
     installationId, graph: { installationId, releaseRoot: root, stateRoots: { configuration: plan },
       schemaPath: root + "/workerd.capnp", migrationPlanFile: root + "/migration-plan.json", listenAddress: "0.0.0.0:8443" },
-    target: { installationId, containers: [app] }, ingress: { upstream: "https://127.0.0.1:18443" } };
+    target: { installationId, allowedWritableRoots: [nativeRuntimeDirectory], containers: [app] }, ingress: { upstream: "https://127.0.0.1:18443" } };
   const host = { schema: "pirate.linux-web2-host-provision/1", installationId, bootstrapBody: boot, bindingPolicyBody: policy,
-    directories: { bindingDirectory: plan } };
+    directories: { bindingDirectory: plan, nativeRuntimeDirectory } };
   const provision = join(base, "provision.json"), projection = join(base, "inspect.json");
   put(provision, host);
   put(projection, inspect);
@@ -224,14 +226,19 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   }
   put(projection, inspect);
   for (const change of [{ argv: Cmd }, { imageId: "tag" }, { user: "0:0" },
-    { mounts: [] }, { mounts: [{ source: base, target: plan, readOnly: true }] },
-    { mounts: [{ source: Cmd[1], target: Cmd[1], readOnly: true }] },
-    { mounts: [{ source: plan, target: plan, readOnly: false }] },
+    { mounts: [] }, { mounts: [runtimeMount] },
+    { mounts: [app.mounts[0]] },
+    { mounts: [app.mounts[0], { ...runtimeMount, readOnly: true }] },
+    { mounts: [app.mounts[0], { ...runtimeMount, source: base }] },
+    { mounts: [...app.mounts, { ...runtimeMount, target: nativeRuntimeDirectory + "/shadow" }] },
+    { mounts: [runtimeMount, { source: base, target: plan, readOnly: true }] },
+    { mounts: [runtimeMount, { source: Cmd[1], target: Cmd[1], readOnly: true }] },
+    { mounts: [runtimeMount, { source: plan, target: plan, readOnly: false }] },
     { mounts: [...app.mounts, { source: projection, target: plan + "/web2-original.json", readOnly: true }] },
     { mounts: [...app.mounts, { source: projection, target: Cmd[1], readOnly: true }] },
     { mounts: [...app.mounts, { source: base, target: root, readOnly: true }] },
     { ports: [{ ...app.ports[0], host: 8443 }] }, { ports: [{ ...app.ports[0], container: 18443 }] }]) {
-    put(provision, { ...host, bindingPolicyBody: { ...policy, target: { installationId, containers: [{ ...app, ...change }] } } });
+    put(provision, { ...host, bindingPolicyBody: { ...policy, target: { ...policy.target, containers: [{ ...app, ...change }] } } });
     run("import", 1);
   }
   put(provision, { ...host, bootstrapBody: { ...boot, root: plan } });
@@ -336,6 +343,8 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
   const base = process.getuid!() === 0 ? shipmentRoot() : mkdtempSync(join(baseParent, "s-"));
   t.after(() => cleanup(base));
   const root = join(base, "gen1"), plan = join(base, "configuration");
+  const nativeRuntimeDirectory = "/run/fixture-runtime";
+  const runtimeMount = { source: nativeRuntimeDirectory, target: nativeRuntimeDirectory, readOnly: false };
   const result = join(base, "result"), primary = join(base, "first"), paired = join(base, "second");
   const output = join(base, "shipment"), imageTar = join(base, "image.tar");
   const manifestPath = join(result, "release-build-manifest.json");
@@ -485,18 +494,18 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
   const installationId = "fixture-oci-installation";
   const app = {
     key: "application", roles: ["application"], imageId: configId, argv: [...Entrypoint, ...Cmd], user: launchConfig.User,
-    mounts: [{ source: plan, target: plan, readOnly: true }],
+    mounts: [{ source: plan, target: plan, readOnly: true }, runtimeMount],
     ports: [{ ip: "127.0.0.1", host: 18443, container: 8443 }],
   };
   const policy = {
-    schema: "pirate.web2-runtime-binding-policy/1", generation: 1, bindingDirectory: plan,
+    schema: "pirate.web2-runtime-binding-policy/1", generation: 1, bindingDirectory: plan, nativeRuntimeDirectory,
     bootstrapArtifactDigest: boot.artifactDigest, bootstrapSourceDigest: boot.sourceDigest,
     installationId, graph: { installationId, releaseRoot: root, stateRoots: { configuration: plan },
       schemaPath: root + "/workerd.capnp", migrationPlanFile: root + "/migration-plan.json", listenAddress: "0.0.0.0:8443" },
-    target: { installationId, resourceDirectory: resourceDir, containers: [app] }, ingress: { upstream: "https://127.0.0.1:18443" },
+    target: { installationId, allowedWritableRoots: [nativeRuntimeDirectory], resourceDirectory: resourceDir, containers: [app] }, ingress: { upstream: "https://127.0.0.1:18443" },
   };
   const host = { schema: "pirate.linux-web2-host-provision/1", installationId, bootstrapBody: boot, bindingPolicyBody: policy,
-    directories: { bindingDirectory: plan } };
+    directories: { bindingDirectory: plan, nativeRuntimeDirectory } };
   const provision = join(base, "provision-oci.json"), projection = join(base, "inspect-oci.json");
   put(provision, host);
 
@@ -588,9 +597,9 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
 
   // Provision config MUST preserve canonical configId and supply resourceDirectory for containerd
   put(projection, validContainerdInspect);
-  put(provision, { ...host, bindingPolicyBody: { ...policy, target: { installationId, resourceDirectory: resourceDir, containers: [{ ...app, imageId: manifestId }] } } });
+  put(provision, { ...host, bindingPolicyBody: { ...policy, target: { ...policy.target, containers: [{ ...app, imageId: manifestId }] } } });
   runCli("import", 1);
-  put(provision, { ...host, bindingPolicyBody: { ...policy, target: { installationId, containers: [app] } } });
+  put(provision, { ...host, bindingPolicyBody: { ...policy, target: { installationId, allowedWritableRoots: [nativeRuntimeDirectory], containers: [app] } } });
   runCli("import", 1);
   put(provision, host);
 

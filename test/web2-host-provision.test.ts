@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -258,8 +259,8 @@ async function createProvisionFixture(t: test.TestContext) {
   const tlsDir = join(privateRoot, "tls");
   const stateRootsDir = join(privateRoot, "state-roots");
   const bindingDirectory = join(privateRoot, "binding");
-  const nativeRuntimeDirectory = join(privateRoot, "native-runtime");
-  for (const dir of [keyAgentDir, tlsDir, stateRootsDir, bindingDirectory, nativeRuntimeDirectory]) {
+  const nativeRuntimeDirectory = await provisionRuntime(t);
+  for (const dir of [keyAgentDir, tlsDir, stateRootsDir, bindingDirectory]) {
     await mkdir(dir, { mode: 0o700 });
   }
 
@@ -363,7 +364,10 @@ async function createProvisionFixture(t: test.TestContext) {
           readiness: join(stateRootsDir, "readiness"),
         },
       } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["graph"],
-      target: { kind: "local-linux", installationId } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["target"],
+      target: {
+        kind: "local-linux", installationId,
+        ...provisionApplication(releaseRoot, bootstrapBody.imageId, bindingDirectory, nativeRuntimeDirectory),
+      } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["target"],
       ingress: {
         schema: "pirate.linux-public-ingress/1",
         origin: "https://community.example",
@@ -405,6 +409,44 @@ async function createProvisionFixture(t: test.TestContext) {
 
   return { root, privateRoot, keyAgentDir, systemdRoot, issuer, managedIssuer, config, configPath, writeConfig };
 }
+
+test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {
+  const f = await createProvisionFixture(t);
+  const { directories, bindingPolicyBody } = f.config;
+  assert(!f.privateRoot.startsWith("/run/"), "use a persistent fixture TMPDIR outside /run");
+  directories.nativeRuntimeDirectory = bindingPolicyBody.nativeRuntimeDirectory = f.privateRoot;
+  await f.writeConfig();
+  for (const action of ["prepare", "provision", "status"] as const) {
+    await assert.rejects(runWeb2HostProvision(f.configPath, action), /private_run_parent_required/);
+    await assert.rejects(lstat(directories.provisionStateDirectory), { code: "ENOENT" });
+    await assert.rejects(lstat(directories.serviceDirectory), { code: "ENOENT" });
+  }
+});
+
+test("a runtime root must be writable at its signed path in the actual application container", async (t) => {
+  const f = await createProvisionFixture(t);
+  const runtime = f.config.directories.nativeRuntimeDirectory;
+  const mount = { source: runtime, target: runtime, readOnly: false };
+  for (const mounts of [
+    [], [{ ...mount, readOnly: true }], [{ ...mount, source: f.privateRoot }],
+    [{ ...mount, target: runtime + "-other" }], [mount, mount],
+    [mount, { ...mount, target: runtime + "/shadow" }],
+    [mount, { ...mount, target: "/run/" }],
+  ]) {
+    const cfg = structuredClone(f.config);
+    const target = cfg.bindingPolicyBody.target;
+    const app = target.containers[0]!;
+    target.containers.push({ ...app, key: "other", roles: ["assets"], argv: ["other"] });
+    app.mounts = [...app.mounts.filter(m => m.target !== runtime), ...mounts];
+    await f.writeConfig(cfg);
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /web2_provision_native_runtime_mount_invalid/);
+    await assert.rejects(lstat(cfg.directories.provisionStateDirectory), { code: "ENOENT" });
+  }
+  f.config.bindingPolicyBody.target.allowedWritableRoots = [runtime + "-other"];
+  await f.writeConfig();
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /web2_provision_native_runtime_mount_invalid/);
+  await assert.rejects(lstat(f.config.directories.provisionStateDirectory), { code: "ENOENT" });
+});
 
 test("end-to-end CLI flow: prepare, 10y ms window, external signing, systemd handoff, idempotent reuse", async (t) => {
   const f = await createProvisionFixture(t);
@@ -969,7 +1011,7 @@ test("telegram policy validation, 0700 stateRoot provisioning, and overlap/unwri
   // Valid wizard-managed telegram.stateRoot covered by allowedWritableRoots created at 0700
   const validCfg = structuredClone(f.config);
   (validCfg.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
-    stateRootsDir,
+    stateRootsDir, f.config.directories.nativeRuntimeDirectory,
   ];
   validCfg.bindingPolicyBody.telegram = {
     schema: "pirate.web2-telegram-policy/1",

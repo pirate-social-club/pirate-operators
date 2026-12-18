@@ -14,8 +14,11 @@ export interface LocalInstallationConfiguration {
   schema:"pirate.local-installation/1";
   release:SignedRecord<FullRelease>;trust:TrustAnchor;runtimeProfileFile:string;
 }
-export async function requireBootParent(parent:string) {
+export function requireBootParentPath(parent:string) {
   assert(parent.startsWith("/run/") && !parent.split("/").includes(".."),"private_run_parent_required");
+}
+export async function requireBootParent(parent:string) {
+  requireBootParentPath(parent);
   await privateDirectory(parent);
 }
 /** Scratch is private and fresh on EVERY boot. Persistent roots, installation

@@ -24,6 +24,7 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
     "deploy/linux/web2-host-inspect-cli.ts",
     "deploy/linux/web2-host-issuer-cli.ts",
     "deploy/linux/web2-host-provision-cli.ts",
+    "deploy/linux/web2-host-successor-issuer.ts",
     "deploy/linux/web2-managed-delivery-cli.ts",
     "deploy/linux/web2-release-build-cli.ts",
     "deploy/linux/web2-service-boot.ts",
@@ -41,11 +42,13 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
   }
 
   // A missing installed CLI must fail even with the checkout available.
-  const agent = entries.find(e => e.source === "deploy/linux/web2-host-agent-cli.ts")!;
-  await unlink(join(release, "source", agent.source));
-  await assert.rejects(run(process.execPath, agent.importArgs(release, loader), {
-    cwd: root, timeout: 60_000,
-  }), /ERR_MODULE_NOT_FOUND/);
+  for (const filename of ["web2-host-agent-cli.ts", "web2-host-successor-issuer.ts"]) {
+    const entry = entries.find(e => e.source === "deploy/linux/" + filename)!;
+    await unlink(join(release, "source", entry.source));
+    await assert.rejects(run(process.execPath, entry.importArgs(release, loader), {
+      cwd: root, timeout: 60_000,
+    }), /ERR_MODULE_NOT_FOUND/);
+  }
 });
 
 test("importing the delivery command leaves the caller's file creation mask alone", async () => {
