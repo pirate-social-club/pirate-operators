@@ -121,7 +121,10 @@ import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts"
 import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
-import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
+import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
+import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { pairStagingWizard, stagingApprovals } from "../harness/staging-wizard.ts";
+import { stagingEnrollment } from "../harness/staging-enrollment.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2PublishingSetup } from "../apps/community-wizard/server/web2-publishing-setup.ts";
 import type { ManagedOwnerGrantPort } from "../deploy/linux/web2-operator-inputs.ts";
@@ -138,7 +141,7 @@ import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
-import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { directoryInstanceId, sharedBytes32 } from "../packages/community/shared-identity.ts";
 import {
   enrollmentTypedData,
   parseEnrollment,
@@ -2429,29 +2432,22 @@ test(
       const wizardPolicy = parsePolicyDocument(
         policyDocument({
           schema: "pirate.hosted-enrollment-policy/1",
-          pilotId: "activation-e2e-pilot",
+          pilotId: "pirate-stage-activation",
           serviceOrigin: "https://registrar.activation.invalid",
           deployment: directoryDeployment,
           registrar: registrarAccount.address.toLowerCase() as Address,
           funder: registrarAccount.address.toLowerCase() as Address,
-          registrarRevision: "1",
+          ...stagingEnrollment,
           noticeSha256: hashText(wizardNotice),
-          inviteMaxSeconds: 3600,
-          challengeSeconds: 600,
-          maxSafeBlockAgeSeconds: 3600,
           broadcastRetrySeconds: 60,
-          maxBroadcastAttempts: 3,
           registrationGas: "1000000",
           topupGas: "100000",
           maxFeePerGas: "1000000000",
-          maxPriorityFeePerGas: "100000000",
           extraFeeCeiling: "0",
           extraFeeField: "none",
           globalCeiling: "1000000000000000000",
           communityCeiling: "100000000000000000",
           recipientCeiling: "50000000000000000",
-          controllerInitialWei: "0",
-          publisherInitialWei: "0",
         }),
       );
       const chainAuthority = {
@@ -2546,6 +2542,7 @@ test(
               to: regPlan.profile.directory,
               data: regPlan.data,
               type: "eip1559",
+              maxPriorityFeePerGas: 0n,
             });
             const regReceipt = await anvil.client.waitForTransactionReceipt({
               hash: regTx,
@@ -2835,7 +2832,10 @@ test(
       dnsTxt = dns.snapshot().challenge!.value;
       await dns.check();
 
-      const wizard = await createWeb2Setup(wizardStateDir, {
+      const inputs: Omit<Parameters<typeof createWeb2WizardRuntime>[0], "authorization"> = {
+        directory: wizardStateDir,
+        dist: wizardDistDir,
+        custody: lease,
         policy: wizardPolicy,
         notice: wizardNotice,
         hostInstallationId: installationId,
@@ -2888,15 +2888,54 @@ test(
           chain: chainAuthority,
           activate: activatePrivatePracticeHost,
         },
-      });
-
-      const runWizard = async (
-        action: string,
-        body: Record<string, unknown> = {},
-      ) => {
-        const current = wizard.snapshot();
-        return wizard.send(action, { revision: current.revision, ...body });
       };
+      async function pair(start: (nonce: Buffer) => ReturnType<typeof startPairedOperator>) {
+        const nonce = randomBytes(32);
+        try {
+          const paired = await start(nonce);
+          cleanups.push(() => paired.close());
+          const operator = await pairStagingWizard(paired.origin, nonce.toString("base64url"));
+          assert.equal((await fetch(paired.origin + "/api/web2/state")).status, 403);
+          return operator;
+        } finally {
+          nonce.fill(0);
+        }
+      }
+      const innerPort = await pickFreePort();
+      const operator = await pair(async (pairingSecret) => startPairedOperator({
+        installationId,
+        setup: "linux-web2",
+        frontPort: await pickFreePort(),
+        innerPort,
+        pairingSecret,
+        pairingNonceDirectory: sandbox,
+        assertHeld: () => lease.assertHeld(),
+        createRuntime: (authorization) => createWeb2WizardRuntime({ ...inputs, authorization }),
+      }));
+      const scope = {
+        policy: wizardPolicy,
+        controller: controllerAddress,
+        publisher: publisherAccount.address.toLowerCase() as Address,
+        origin: ORIGIN,
+        communityKey: preassignedCommunityKey,
+        installationId,
+        host: {
+          generation: 1,
+          durableScope,
+          hostFingerprint,
+          releaseArtifactDigest: sharedBytes32(bootstrapBody.artifactDigest),
+          releaseSourceDigest: sharedBytes32(bootstrapBody.sourceDigest),
+          targetDigest,
+        },
+        name: "Launch Activation Community",
+        configuration: inputs.configuration,
+        deployment: inputs.deployment,
+        maxGrantSeconds: 31 * 86400,
+        learning: deployed.learningRecords.address,
+        dance: deployed.danceVerdicts.address,
+      };
+      const approvals = stagingApprovals(operator, scope, controllerOwner);
+      const runWizard = operator.send;
 
       // 7. Step 1 of fresh install: Save ElevenLabs speech credential, prepare
       //    (consuming CSPRNG preassignedCommunityKey), authorize, install (rev 1
@@ -2908,11 +2947,7 @@ test(
       });
       // The Wizard's own key check is not speech the host proxied.
       speechProxyHits = 0;
-      const preparedView = await runWizard("prepare", {
-        controller: controllerAddress,
-        publisher: publisherAccount.address.toLowerCase(),
-        noticeAccepted: true,
-      });
+      const preparedView = await approvals.prepare();
       assert.equal(
         preparedView.selection?.communityId,
         expectedCommunityId,
@@ -2926,26 +2961,20 @@ test(
         () => mossSigningPurpose(preparedView.challenge, previousControllerAddress),
         /web2_wallet_request_invalid/,
       );
-      const signApproval = (
-        purpose: "enrollment" | "installation-plan" | "owner-authorization",
-        data: unknown,
-      ) => {
-        assert.equal(mossSigningPurpose(data, controllerAddress), purpose);
-        return controllerAccount.signTypedData(data as Parameters<typeof controllerAccount.signTypedData>[0]);
-      };
-      await runWizard("authorize", {
-        signature: await signApproval("enrollment", preparedView.challenge),
-      });
-
+      await assert.rejects(
+        stagingApprovals(operator, { ...scope, controller: previousControllerAddress }, controllerOwner).authorize(),
+        /staging_wizard_scope_mismatch/,
+      );
+      await approvals.authorize();
       const planView = await runWizard("installation-prepare");
       assert.ok(planView.installPlan && planView.installationChallenge);
-      const installApprovalSig = await signApproval("installation-plan", planView.installationChallenge);
-      const installedRev1View = await runWizard("install", {
-        planId: planView.installPlan.planId,
-        planDigest: planView.installPlan.planDigest,
-        approved: true,
-        installationSignature: installApprovalSig,
-      });
+      await assert.rejects(
+        stagingApprovals(operator, {
+          ...scope, host: { ...scope.host, hostFingerprint: "another-host" },
+        }, controllerOwner).install(),
+        /staging_wizard_plan_mismatch/,
+      );
+      const installedRev1View = await approvals.install();
       assert.equal(installedRev1View.observation?.state, "running");
       assert.ok(
         installedRev1View.enrollment?.operations.some(
@@ -3017,17 +3046,9 @@ test(
       );
 
       // 8. Complete publishing-attach (controller as owner under D1 — no editable owner).
-      const pubPrepView = await runWizard("publishing-prepare", {
-        ownerWallet: controllerAddress,
-        rolesReviewed: true,
-      });
+      const pubPrepView = await approvals.preparePublishing();
       assert.ok(pubPrepView.publishing?.typedData);
-      const ownerAuthSig = await signApproval("owner-authorization", pubPrepView.publishing.typedData);
-      await runWizard("publishing-authorize", {
-        signature: ownerAuthSig,
-        requestDigest: pubPrepView.publishing.requestDigest,
-        reviewed: true,
-      });
+      await approvals.authorizePublishing();
       const pubAttachedView = await runWizard("publishing-attach");
       assert.equal(pubAttachedView.publishing?.attached, true);
       assert.equal(pubAttachedView.publishing?.live, true);
@@ -3061,12 +3082,19 @@ test(
       // the controller's batch digest and the admin account relays it, so the
       // sender is not the controller while both calls see the controller
       // contract as msg.sender, which is what activation-confirm verifies.
+      await assert.rejects(
+        stagingApprovals(operator, { ...scope, dance: directory.address }, controllerOwner).activation(),
+        /staging_wizard_batch_mismatch/,
+      );
+      const approved = await approvals.activation();
+      assert.equal(approved.requestDigest, actPrepView.activation.requestDigest);
+      assert.deepEqual(approved.calls, batch.calls.map((c) => ({ target: c.address, data: c.data })));
       const activationBatch = await sendStagingBatch({
         client: anvil.client,
         sponsor: adminWallet,
         key: controllerOwner,
         controller: controllerAddress,
-        calls: batch.calls.map((c) => ({ target: c.address, data: c.data })),
+        calls: approved.calls,
         deadline: (await anvil.client.getBlock({ blockTag: "latest" })).timestamp + 600n,
       });
       const batchReceipt = activationBatch.receipt;
@@ -3093,7 +3121,7 @@ test(
       try {
         actConfirmView = await runWizard("activation-confirm", {
           transactionHash: batchTxHash.toLowerCase(),
-          requestDigest: actPrepView.activation.requestDigest,
+          requestDigest: approved.requestDigest,
         });
       } catch (err) {
         const launchLog = await readFile(
@@ -3106,6 +3134,14 @@ test(
       assert.equal(actConfirmView.activation?.confirmedOnChain, true);
       assert.equal(actConfirmView.activation?.pending, false);
       assert.equal(actConfirmView.activation?.live, true);
+      await assert.rejects(approvals.activation(), /staging_wizard_already_submitted/);
+      console.log("[activation-e2e] paired-wizard-staging-approvals", JSON.stringify({
+        communityId: expectedCommunityId,
+        controller: controllerAddress,
+        registration: installedRev1View.enrollment!.operations.find((op) => op.kind === "registration")!.transactionHash,
+        activation: batchTxHash,
+        activationDigest: approved.requestDigest,
+      }));
       const restartElapsedMs = actConfirmView.activation?.restartElapsedMs;
       assert.equal(
         typeof restartElapsedMs,
@@ -3367,7 +3403,7 @@ test(
       const rev2Attachment = await publishingReader.attachment(
         linuxWeb2DraftFrom({
           ...originalPlan.draft,
-          enrollment: wizard.snapshot().enrollment!,
+          enrollment: (await operator.state()).enrollment!,
         }),
       );
       assert.ok(

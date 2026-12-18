@@ -24,10 +24,13 @@ source revision and output for each run.
 
 The enrollment test advances the clock by eight hours, resumes with the same
 approval and checks for one registration. The controller checks exercise
-signature refusal, replay and atomic rollback. The packaged Wizard signs
-three requests with a fresh contract controller and confirms one relayed
-transaction containing the two activation calls. The owner signs in with that
-account. This walkthrough uses an existing song fixture.
+signature refusal, replay and atomic rollback. The packaged walkthrough
+starts the paired Linux operator and checks that an unpaired request gets
+HTTP 403. A disposable controller signs three requests from the authenticated
+Wizard over loopback HTTP and confirms one relayed transaction containing
+both activation calls. The owner signs in with that account. This walkthrough
+uses an existing song fixture. Look for `paired-wizard-staging-approvals`,
+the measured restart time and the passing result.
 
 The mounted test starts with no song. It installs the live client build,
 publishes an MP3 with both stems and lyrics over HTTP, and checks public
@@ -43,6 +46,29 @@ The lab uses a disposable chain, local host adapters and simulated external
 services. Telegram and Rewards are off in this journey. It cannot establish
 public certificate issuance, provider delivery, real payouts, or deployment
 to a remote host.
+
+## Paired staging operator
+
+The reference caller is `test/linux-web2-community-activation-e2e.test.ts`.
+Use `pairStagingWizard` from `harness/staging-wizard.ts` with a fresh pairing
+code in memory and the operator’s exact `http://127.0.0.1:PORT` origin.
+Never pass a key or pairing code on the command line. Keep the controller
+owner on the operator side. Use a new disposable owner for each community.
+
+Supply `stagingApprovals` with the reviewed staging policy, preassigned
+community key, application and host bindings, publishing window limit and
+contract addresses. Take those values from the deployment inputs. The
+harness rebuilds the enrollment commitment, installation authorization,
+publishing authorization and both activation calls before accepting them.
+It checks for a changed paired view before submitting each signature.
+
+The paired client uses the normal Wizard endpoints. It does not change the
+public wallet, request a seed, or sign a transaction for the sponsor.
+`activation()` returns the verified calls and request digest. The lab relays
+them once on the loopback chain and confirms the resulting hash with the
+Wizard. If a response is lost, read the paired state and reconcile the
+recorded operation before proceeding. Never relay a second transaction to
+resolve a delayed safe block. There is no public transaction sender here.
 
 ## Optional testnet read
 
