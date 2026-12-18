@@ -121,7 +121,11 @@ import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts"
 import type { Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
 import type { InstalledContainer } from "../deploy/linux/local-target-controller.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { provisionDanceStorage } from "./fixtures/linux-web2-dance-publishing.ts";
+import { openInstalledCommunityStorage } from "../deploy/linux/community-release-bootstrap.ts";
+import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
+import type { Web2WizardView } from "../apps/community-wizard/server/web2-setup.ts";
 import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
 import { pairStagingWizard, stagingApprovals } from "../harness/staging-wizard.ts";
 import { stagingEnrollment } from "../harness/staging-enrollment.ts";
@@ -389,7 +393,7 @@ async function generateSelfSignedTls(dir: string, hostname: string) {
   return { keyPath, certPath, certPem };
 }
 
-async function startLocalAnvil(port: number) {
+async function startLocalAnvil(port: number, publish = false) {
   const initialTimestamp = Math.floor(Date.now() / 1000) - 90;
   const child = spawn(
     "anvil",
@@ -402,6 +406,7 @@ async function startLocalAnvil(port: number) {
       String(CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
+      ...(publish ? ["--block-base-fee-per-gas", "1000000", "--gas-price", "1000000", "--disable-min-priority-fee"] : []),
       "--silent",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
@@ -422,8 +427,9 @@ async function startLocalAnvil(port: number) {
     }
   }
   assert.equal(await client.getChainId(), CHAIN_ID, "anvil did not start");
-  async function rpc(method: string, params: unknown[] = []) {
+  async function rpc(method: string, params: unknown[] = [], signal?: AbortSignal) {
     const res = await fetch(rpcUrl, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -805,6 +811,10 @@ async function startLocalExternalFixtures(options: {
   issuedSpeechTokens: Set<string>;
   karaokeStreams: SimulatedStream[];
   getManagedHealth: () => Record<string, unknown>;
+  recognition?: {
+    origin: string;
+    handle: (pathname: string, rawBody: Buffer) => Promise<Response>;
+  };
   onSpeechWsHit?: () => void;
 }) {
   const wss = new WebSocketServer({ noServer: true });
@@ -861,6 +871,13 @@ async function startLocalExternalFixtures(options: {
           "content-length": String(doc.byteLength),
         });
         res.end(Buffer.from(doc));
+        return;
+      }
+
+      if (options.recognition && reqUrl.pathname.startsWith("/fixture/recognition/")) {
+        const reply = await options.recognition.handle(reqUrl.pathname.slice("/fixture/recognition".length), body);
+        res.writeHead(reply.status, { "content-type": "application/json" });
+        res.end(Buffer.from(await reply.arrayBuffer()));
         return;
       }
 
@@ -938,6 +955,10 @@ async function startLocalExternalFixtures(options: {
     peer: options.peer,
     port,
     routes: [
+      ...(options.recognition ? [{
+        origin: options.recognition.origin,
+        upstream: `http://${options.peer}:${port}/fixture/recognition`,
+      }] : []),
       {
         origin: "https://rpc.test",
         upstream: `http://${options.peer}:${port}/fixture/rpc`,
@@ -1285,11 +1306,17 @@ test(
       );
 
       // 1. Start local Anvil (6343) + safe-tag mapping RPC proxy + base contracts.
+      const browserLab = process.env.PIRATE_TEST_PAIRED_BROWSER === "1"
+        ? await import("./fixtures/paired-wizard-browser.ts") : undefined;
+      const mounted = browserLab ? await import("./fixtures/linux-web2-mounted-three-activity.ts") : undefined;
+      const player = browserLab ? await import("./fixtures/mounted-player.ts") : undefined;
       const anvilPort = await pickFreePort();
-      const anvil = await startLocalAnvil(anvilPort);
+      const anvil = await startLocalAnvil(anvilPort, Boolean(mounted));
       cleanups.push(() => anvil.stop());
       assert.equal(await anvil.client.getChainId(), CHAIN_ID);
-      const rpcProxy = await startSafeMappingRpcProxy(anvil.rpcUrl);
+      const rpcProxy = mounted
+        ? await mounted.startSafeMappingRpcProxy(anvil.rpcUrl, (hashes) => mineAfterInclusion(hashes, anvil.rpc, {}, []))
+        : await startSafeMappingRpcProxy(anvil.rpcUrl);
       cleanups.push(() => rpcProxy.close());
 
       const walletFor = (account: typeof adminAccount) =>
@@ -1332,6 +1359,7 @@ test(
         args: readonly unknown[],
       ) => {
         const txHash = await adminWallet.deployContract({
+          ...(mounted ? { maxPriorityFeePerGas: 0n } : {}),
           abi: art.abi,
           bytecode: art.bytecode.object,
           args,
@@ -1360,6 +1388,7 @@ test(
       const blockNow = (await anvil.client.getBlock({ blockTag: "latest" }))
         .timestamp;
       const cfgRegTx = await adminWallet.writeContract({
+        ...(mounted ? { maxPriorityFeePerGas: 0n } : {}),
         address: directory.address,
         abi: dirArt.abi,
         functionName: "configureRegistrar",
@@ -1383,6 +1412,7 @@ test(
         `web2-activation-e2e-inst-${preassignedCommunityKey}`,
       );
       const deployed = await deployCommunityActivation({
+        walletClient: mounted?.lowFeeActivationWallet(adminWallet, 0n),
         rpcUrl: anvil.rpcUrl,
         directory: directory.address,
         posts: posts.address,
@@ -1475,11 +1505,13 @@ test(
       ]) {
         await mkdir(dir, { recursive: true, mode: 0o700 });
       }
-      await writeFile(
+      const pairingAssets = await browserLab?.buildWizard(wizardDistDir);
+      if (!pairingAssets) await writeFile(
         join(wizardDistDir, "index.html"),
         "<!doctype html><html><body>Wizard</body></html>",
       );
-      await writeFile(
+      if (player) await player.installWebAssets(assetFixtureDir);
+      else await writeFile(
         join(assetFixtureDir, "index.html"),
         "<!doctype html><html><body>Community</body></html>",
       );
@@ -1496,6 +1528,12 @@ test(
       const operatorKeyFile = join(secretsDir, "operator-signer.key");
       const dancePublisherKeyFile = join(secretsDir, "dance-publisher.key");
       const speechMasterKeyFile = join(secretsDir, "speech-master.key");
+      const mediaKeyFile = join(secretsDir, "community-media.key");
+      const rawPublisherFile = join(secretsDir, "community-publisher.key");
+      if (browserLab) {
+        await writeFile(mediaKeyFile, randomBytes(32), { mode: 0o600 });
+        await writeFile(rawPublisherFile, Buffer.from(publisherKey.slice(2), "hex"), { mode: 0o600 });
+      }
       const releaseIssuerKeyFile = join(secretsDir, "release-issuer.der");
       const readbackKeyFile = join(planDir, "readback.key");
       const probePlanFile = join(planDir, "probe-plan.json");
@@ -1604,7 +1642,7 @@ test(
         AbortSignal.timeout(5_000),
       );
       const audioDurationMs = audioProbe.durationMs;
-      const songPostId = hashText("web2-activation-e2e-song-1");
+      let songPostId = hashText("web2-activation-e2e-song-1");
       const lyricsManifest = {
         ...firstSongFixture.lyrics,
         chainId: CHAIN_ID,
@@ -1655,7 +1693,24 @@ test(
       const { peer: fixturePeer, cleanup: cleanupPeer } =
         await ensureRfc1918Peer();
       cleanups.push(cleanupPeer);
+      const recognitionBody = {
+        schema: "pirate.recognition-profile/1" as const,
+        namespace: hashText("web2-activation-e2e-recognition-ns"),
+        origin: "https://recognition.activation.example",
+        signer: operatorSignerAccount.address.toLowerCase(),
+        providerBindingSha256: hashText("web2-activation-e2e-provider-binding"),
+      };
+      const databaseRoot = join(stateBase, "database");
       const externalFixtures = await startLocalExternalFixtures({
+        recognition: mounted ? {
+          origin: recognitionBody.origin,
+          handle: mounted.mountedRecognition(
+            databaseRoot,
+            { namespace: recognitionBody.namespace, sha256: hashJson(recognitionBody) },
+            expectedCommunityId,
+            operatorSignerAccount,
+          ),
+        } : undefined,
         peer: fixturePeer,
         rpcUpstreamUrl: rpcProxy.url,
         ipfsDocs,
@@ -1842,7 +1897,7 @@ test(
             sha256: await shaFile(tsxLoaderPath),
           },
         ],
-        wizardFiles: [
+        wizardFiles: pairingAssets?.files ?? [
           {
             source: join(wizardDistDir, "index.html"),
             path: "index.html",
@@ -1914,13 +1969,6 @@ test(
         mode: 0o600,
       });
 
-      const recognitionBody = {
-        schema: "pirate.recognition-profile/1" as const,
-        namespace: hashText("web2-activation-e2e-recognition-ns"),
-        origin: "https://recognition.activation.example",
-        signer: operatorSignerAccount.address.toLowerCase(),
-        providerBindingSha256: hashText("web2-activation-e2e-provider-binding"),
-      };
       const dancePolicy: DancePrivatePolicyV2 = {
         version: "pirate.dance-private-policy/2",
         configurationRevision: 2,
@@ -2168,6 +2216,7 @@ test(
             leaseMs: 30_000,
           },
           allowedOrigins: [
+            ...(mounted ? [recognitionBody.origin] : []),
             ORIGIN,
             "https://rpc.test",
             "https://ipfs.test",
@@ -2216,6 +2265,10 @@ test(
         authenticationKey: keyAuth,
         lease,
         keys: [
+          ...(browserLab ? [
+            { ref: "community-media", generation: 1, path: mediaKeyFile, bytes: 32 },
+            { ref: "community-publisher", generation: 1, path: rawPublisherFile, bytes: 32 },
+          ] : []),
           {
             ref: "speech-master-key",
             generation: 1,
@@ -2575,9 +2628,12 @@ test(
       const publisherProof = {
         selected: async () => ({
           address: publisherAccount.address.toLowerCase() as Address,
-          keyReference: "publisher-key-e2e",
+          keyReference: mounted ? "community-publisher" : "publisher-key-e2e",
           generation: 1,
-          custodyBindingDigest: hashText("publisher-custody-e2e"),
+          custodyBindingDigest: mounted ? hashJson({
+            installationId, publisher: publisherAccount.address.toLowerCase(),
+            keyReference: "community-publisher", generation: 1,
+          }) : hashText("publisher-custody-e2e"),
         }),
         signEnrollment: async () => ({
           recipient: publisherAccount.address.toLowerCase() as Address,
@@ -2832,6 +2888,40 @@ test(
       dnsTxt = dns.snapshot().challenge!.value;
       await dns.check();
 
+      const storage = browserLab ? await provisionDanceStorage(null, lease, keyClient, ipfsDocs) : undefined;
+      const openPublishingReader = () => createWeb2PublishingSetup(wizardStateDir, {
+        hostInstallationId: installationId,
+        publisher: publisherProof,
+        publishing: {
+          chain: chainAuthority,
+          grants,
+          resolvePrivatePracticeRevision,
+        },
+        now: () => Math.floor(Date.now() / 1000),
+      });
+      let registeredEnrollment: Web2WizardView["enrollment"] = null;
+      const openStorage = async () => storage ? openInstalledCommunityStorage(wizardStateDir, bindingInputs, {
+        ...storage.storageInputs,
+        canonicalTransport: async (request) => {
+          const url = new URL(request.url);
+          assert.equal(url.origin, ORIGIN);
+          return callHttpsListener(upstreamHttpsPort, ORIGIN, tls.certPem, url.pathname + url.search, {
+            method: request.method,
+            headers: request.headers,
+            body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
+          });
+        },
+        registeredAttachment: async () => {
+          const plan = await readOriginalPlan();
+          assert.ok(plan && registeredEnrollment);
+          const reader = await openPublishingReader();
+          return reader.attachment(linuxWeb2DraftFrom({ ...plan.draft, enrollment: registeredEnrollment }));
+        },
+      }) : undefined;
+      let installedStorage = await openStorage();
+      if (installedStorage) cleanups.push(async () => installedStorage?.close());
+      const mediaStorage = installedStorage?.vault;
+
       const inputs: Omit<Parameters<typeof createWeb2WizardRuntime>[0], "authorization"> = {
         directory: wizardStateDir,
         dist: wizardDistDir,
@@ -2840,7 +2930,10 @@ test(
         notice: wizardNotice,
         hostInstallationId: installationId,
         preassignedCommunityKey,
-        signingOrigin: "https://account.megaeth.com",
+        mediaStorage,
+        signingOrigin: pairingAssets?.origin ?? "https://account.megaeth.com",
+        signingClosureSha256: pairingAssets?.digest,
+        signingPreflightTransport: pairingAssets?.transport,
         dns,
         deployment: {
           rpcUrl: "https://rpc.test",
@@ -2889,29 +2982,6 @@ test(
           activate: activatePrivatePracticeHost,
         },
       };
-      async function pair(start: (nonce: Buffer) => ReturnType<typeof startPairedOperator>) {
-        const nonce = randomBytes(32);
-        try {
-          const paired = await start(nonce);
-          cleanups.push(() => paired.close());
-          const operator = await pairStagingWizard(paired.origin, nonce.toString("base64url"));
-          assert.equal((await fetch(paired.origin + "/api/web2/state")).status, 403);
-          return operator;
-        } finally {
-          nonce.fill(0);
-        }
-      }
-      const innerPort = await pickFreePort();
-      const operator = await pair(async (pairingSecret) => startPairedOperator({
-        installationId,
-        setup: "linux-web2",
-        frontPort: await pickFreePort(),
-        innerPort,
-        pairingSecret,
-        pairingNonceDirectory: sandbox,
-        assertHeld: () => lease.assertHeld(),
-        createRuntime: (authorization) => createWeb2WizardRuntime({ ...inputs, authorization }),
-      }));
       const scope = {
         policy: wizardPolicy,
         controller: controllerAddress,
@@ -2934,20 +3004,49 @@ test(
         learning: deployed.learningRecords.address,
         dance: deployed.danceVerdicts.address,
       };
+      async function pair(start: (nonce: Buffer) => ReturnType<typeof startPairedOperator>) {
+        const nonce = randomBytes(32);
+        try {
+          const paired = await start(nonce);
+          cleanups.push(() => paired.close());
+          const code = nonce.toString("base64url");
+          const ui = browserLab && pairingAssets && storage
+            ? await browserLab.connectBrowser({
+                assets: pairingAssets, origin: paired.origin, code, scope, key: controllerOwner,
+                storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups,
+              }) : undefined;
+          const operator = ui?.operator ?? await pairStagingWizard(paired.origin, code);
+          assert.equal((await fetch(paired.origin + "/api/web2/state")).status, 403);
+          return { operator, ui };
+        } finally {
+          nonce.fill(0);
+        }
+      }
+      const innerPort = await pickFreePort();
+      const { operator, ui } = await pair(async (pairingSecret) => startPairedOperator({
+        installationId,
+        setup: "linux-web2",
+        frontPort: await pickFreePort(),
+        innerPort,
+        pairingSecret,
+        pairingNonceDirectory: sandbox,
+        assertHeld: () => lease.assertHeld(),
+        createRuntime: (authorization) => createWeb2WizardRuntime({ ...inputs, authorization }),
+      }));
       const approvals = stagingApprovals(operator, scope, controllerOwner);
       const runWizard = operator.send;
 
       // 7. Step 1 of fresh install: Save ElevenLabs speech credential, prepare
       //    (consuming CSPRNG preassignedCommunityKey), authorize, install (rev 1
       //    boots real full-launch.mjs + workerd + inline rev-1 registration!).
-      await runWizard("speech-save", {
+      if (!ui) await runWizard("speech-save", {
         apiKey: SIM_API_KEY,
         requestId: "a".repeat(32),
         baseGeneration: null,
       });
       // The Wizard's own key check is not speech the host proxied.
       speechProxyHits = 0;
-      const preparedView = await approvals.prepare();
+      const preparedView = ui ? await ui.click("prepare", "Connect wallet") : await approvals.prepare();
       assert.equal(
         preparedView.selection?.communityId,
         expectedCommunityId,
@@ -2965,8 +3064,9 @@ test(
         stagingApprovals(operator, { ...scope, controller: previousControllerAddress }, controllerOwner).authorize(),
         /staging_wizard_scope_mismatch/,
       );
-      await approvals.authorize();
-      const planView = await runWizard("installation-prepare");
+      if (ui) await ui.click("authorize", "Approve");
+      else await approvals.authorize();
+      const planView = ui ? await ui.observed("installation-prepare") : await runWizard("installation-prepare");
       assert.ok(planView.installPlan && planView.installationChallenge);
       await assert.rejects(
         stagingApprovals(operator, {
@@ -2974,8 +3074,9 @@ test(
         }, controllerOwner).install(),
         /staging_wizard_plan_mismatch/,
       );
-      const installedRev1View = await approvals.install();
+      const installedRev1View = ui ? await ui.click("install", "Approve") : await approvals.install();
       assert.equal(installedRev1View.observation?.state, "running");
+      registeredEnrollment = installedRev1View.enrollment ?? null;
       assert.ok(
         installedRev1View.enrollment?.operations.some(
           (op) => op.kind === "registration" && op.state === "consumed",
@@ -3046,10 +3147,11 @@ test(
       );
 
       // 8. Complete publishing-attach (controller as owner under D1 — no editable owner).
-      const pubPrepView = await approvals.preparePublishing();
+      const pubPrepView = ui ? await ui.click("publishing-prepare", "Review limits") : await approvals.preparePublishing();
       assert.ok(pubPrepView.publishing?.typedData);
-      await approvals.authorizePublishing();
-      const pubAttachedView = await runWizard("publishing-attach");
+      if (ui) await ui.click("publishing-authorize", "Approve");
+      else await approvals.authorizePublishing();
+      const pubAttachedView = ui ? await ui.observed("publishing-attach") : await runWizard("publishing-attach");
       assert.equal(pubAttachedView.publishing?.attached, true);
       assert.equal(pubAttachedView.publishing?.live, true);
 
@@ -3067,7 +3169,7 @@ test(
       //    activation-prepare -> atomic 2-call batch in ONE tx from the controller contract
       //    -> activation-confirm (signs web2-private-practice-activation.json +
       //    restarts real full-launch.mjs/workerd rev 1 -> rev 2 + measures duration!).
-      const actPrepView = await runWizard("activation-prepare");
+      const actPrepView = ui ? await ui.observed("activation-prepare") : await runWizard("activation-prepare");
       assert.ok(actPrepView.activation?.prepared);
       assert.ok(actPrepView.activation.batch);
       assert.ok(actPrepView.activation.requestDigest);
@@ -3089,40 +3191,50 @@ test(
       const approved = await approvals.activation();
       assert.equal(approved.requestDigest, actPrepView.activation.requestDigest);
       assert.deepEqual(approved.calls, batch.calls.map((c) => ({ target: c.address, data: c.data })));
-      const activationBatch = await sendStagingBatch({
-        client: anvil.client,
-        sponsor: adminWallet,
-        key: controllerOwner,
-        controller: controllerAddress,
-        calls: approved.calls,
-        deadline: (await anvil.client.getBlock({ blockTag: "latest" })).timestamp + 600n,
-      });
-      const batchReceipt = activationBatch.receipt;
-      const batchTxHash = batchReceipt.transactionHash;
-      assert.equal(batchReceipt.from.toLowerCase(), adminAccount.address.toLowerCase());
-      assert.equal(batchReceipt.to?.toLowerCase(), controllerAddress);
-      assert.equal(
-        batchReceipt.status,
-        "success",
-        "atomic 2-call activation batch must succeed in one transaction",
-      );
-      // Mine a block synced with wall clock so safeBlock.timestamp <= now.
-      const latestAfterBatch = await anvil.client.getBlock({
-        blockTag: "latest",
-      });
-      const syncTs = Math.max(
-        Number(latestAfterBatch.timestamp) + 1,
-        Math.floor(Date.now() / 1000) - 2,
-      );
-      await anvil.rpc("evm_setNextBlockTimestamp", [syncTs]);
-      await anvil.rpc("evm_mine", []);
+      const relay = async (calls: typeof approved.calls) => {
+        assert.deepEqual(calls, approved.calls);
+        const activationBatch = await sendStagingBatch({
+          client: anvil.client,
+          sponsor: adminWallet,
+          key: controllerOwner,
+          controller: controllerAddress,
+          calls,
+          deadline: (await anvil.client.getBlock({ blockTag: "latest" })).timestamp + 600n,
+        });
+        const batchReceipt = activationBatch.receipt;
+        const batchTxHash = batchReceipt.transactionHash;
+        assert.equal(batchReceipt.from.toLowerCase(), adminAccount.address.toLowerCase());
+        assert.equal(batchReceipt.to?.toLowerCase(), controllerAddress);
+        assert.equal(
+          batchReceipt.status,
+          "success",
+          "atomic 2-call activation batch must succeed in one transaction",
+        );
+        // Mine a block synced with wall clock so safeBlock.timestamp <= now.
+        const latestAfterBatch = await anvil.client.getBlock({
+          blockTag: "latest",
+        });
+        const syncTs = Math.max(
+          Number(latestAfterBatch.timestamp) + 1,
+          Math.floor(Date.now() / 1000) - 2,
+        );
+        await anvil.rpc("evm_setNextBlockTimestamp", [syncTs]);
+        await anvil.rpc("evm_mine", []);
 
+        return batchTxHash;
+      };
+      let batchTxHash: Hex;
       let actConfirmView: Awaited<ReturnType<typeof runWizard>>;
       try {
-        actConfirmView = await runWizard("activation-confirm", {
-          transactionHash: batchTxHash.toLowerCase(),
-          requestDigest: approved.requestDigest,
-        });
+        if (ui) {
+          ({ view: actConfirmView, transactionHash: batchTxHash } = await ui.activate(relay));
+        } else {
+          batchTxHash = await relay(approved.calls);
+          actConfirmView = await runWizard("activation-confirm", {
+            transactionHash: batchTxHash.toLowerCase(),
+            requestDigest: approved.requestDigest,
+          });
+        }
       } catch (err) {
         const launchLog = await readFile(
           dockerHarness.childLogPath,
@@ -3142,6 +3254,7 @@ test(
         activation: batchTxHash,
         activationDigest: approved.requestDigest,
       }));
+      await ui?.close();
       const restartElapsedMs = actConfirmView.activation?.restartElapsedMs;
       assert.equal(
         typeof restartElapsedMs,
@@ -3390,20 +3503,11 @@ test(
       );
       const originalPlan = await readOriginalPlan();
       assert.ok(originalPlan);
-      const publishingReader = await createWeb2PublishingSetup(wizardStateDir, {
-        hostInstallationId: installationId,
-        publisher: publisherProof,
-        publishing: {
-          chain: chainAuthority,
-          grants,
-          resolvePrivatePracticeRevision,
-        },
-        now: () => Math.floor(Date.now() / 1000),
-      });
+      const publishingReader = await openPublishingReader();
       const rev2Attachment = await publishingReader.attachment(
         linuxWeb2DraftFrom({
           ...originalPlan.draft,
-          enrollment: (await operator.state()).enrollment!,
+          enrollment: actConfirmView.enrollment!,
         }),
       );
       assert.ok(
@@ -3411,265 +3515,267 @@ test(
         "web2-publishing-setup attachment() must succeed at rev 2",
       );
 
-      // 10. Publish one real song on Anvil CommunityPostsV1 and seed its R2 stems +
-      //     D1 publication rows cleanly while the container is briefly stopped, then
-      //     restart the real rev-2 container and run Study, Karaoke, and Dance!
-      const pinJson = async (value: unknown) => {
-        const bytes = new TextEncoder().encode(canonical(value));
-        const pin = await preparePin(bytes, "application/json");
-        const cid = pin.uri.slice("ipfs://".length);
-        ipfsDocs.set(cid, bytes);
-        return { ...pin, bytes, cid };
-      };
-      const pinAudio = async (bytes: Uint8Array) => {
-        const pin = await preparePin(bytes, "audio/mpeg");
-        const cid = pin.uri.slice("ipfs://".length);
-        ipfsDocs.set(cid, bytes);
-        return { ...pin, bytes, cid };
-      };
-      const audioPin = await pinAudio(audioBytes);
-      const lyricsPin = await pinJson(lyricsManifest);
-      const songAuthorId = hashJson({
-        schema: "pirate.author/1",
-        communityId: expectedCommunityId,
-        wallet: publisherAccount.address.toLowerCase(),
-      });
-      const intentSha = hashText("intent_activation_e2e_1");
-      const reservationId = hashText("reservation_activation_e2e_1");
-      const songManifest = {
-        schema: "pirate.community-post/4" as const,
-        chainId: CHAIN_ID,
-        postsContract: posts.address,
-        communityId: expectedCommunityId,
-        postId: songPostId,
-        authorId: songAuthorId,
-        kind: "song" as const,
-        revision: 1,
-        configurationRevision: 2,
-        publishedAt: Math.floor(Date.now() / 1000) * 1000,
-        title: "Activation Walkthrough Song",
-        language: "en",
-        rating: "general" as const,
-        media: [
-          {
-            role: "audio" as const,
-            uri: audioPin.uri,
-            sha256: audioPin.sha256,
-            byteLength: audioPin.byteLength,
-            mediaType: "audio/mpeg" as const,
-          },
-          {
-            role: "lyrics" as const,
-            uri: lyricsPin.uri,
-            sha256: lyricsPin.sha256,
-            byteLength: lyricsPin.byteLength,
-            mediaType: "application/json" as const,
-          },
-        ],
-        admission: {
-          policyVersion: CATALOG_OWNER_POLICY_VERSION,
-          policySha256: CATALOG_OWNER_POLICY_HASH,
-          decision: "publish" as const,
+      // The default suite retains the explicit alignment authorization checks.
+      // The browser journey starts with an empty feed and uses the installed upload path.
+      const seedSong = async () => {
+        const pinJson = async (value: unknown) => {
+          const bytes = new TextEncoder().encode(canonical(value));
+          const pin = await preparePin(bytes, "application/json");
+          const cid = pin.uri.slice("ipfs://".length);
+          ipfsDocs.set(cid, bytes);
+          return { ...pin, bytes, cid };
+        };
+        const pinAudio = async (bytes: Uint8Array) => {
+          const pin = await preparePin(bytes, "audio/mpeg");
+          const cid = pin.uri.slice("ipfs://".length);
+          ipfsDocs.set(cid, bytes);
+          return { ...pin, bytes, cid };
+        };
+        const audioPin = await pinAudio(audioBytes);
+        const lyricsPin = await pinJson(lyricsManifest);
+        const songAuthorId = hashJson({
+          schema: "pirate.author/1",
+          communityId: expectedCommunityId,
+          wallet: publisherAccount.address.toLowerCase(),
+        });
+        const intentSha = hashText("intent_activation_e2e_1");
+        const reservationId = hashText("reservation_activation_e2e_1");
+        const songManifest = {
+          schema: "pirate.community-post/4" as const,
+          chainId: CHAIN_ID,
+          postsContract: posts.address,
+          communityId: expectedCommunityId,
+          postId: songPostId,
+          authorId: songAuthorId,
+          kind: "song" as const,
+          revision: 1,
+          configurationRevision: 2,
+          publishedAt: Math.floor(Date.now() / 1000) * 1000,
+          title: "Activation Walkthrough Song",
+          language: "en",
           rating: "general" as const,
-          coverDisplayed: false,
-          evidenceSha256: hashText("activation-song-admission-evidence"),
-          automatedContent: "deferred" as const,
-          declarationSource: "operator_declared" as const,
-        },
-        registration: {
-          status: "absent" as const,
-          reason: "deferred_for_launch" as const,
-        },
-        terms: { revision: 1, allowsDerivatives: true },
-        recognition: {
-          namespace: recognitionBody.namespace,
-          profileSha256: hashJson(recognitionBody),
-          intentSha256: intentSha,
-          reservationId,
-          recordingId: hashText("activation-song-recording"),
-        },
-      };
-      const songPin = await pinJson(songManifest);
-      const pubSongTx = await publisherWallet.writeContract({
-        address: posts.address,
-        abi: postsArt.abi,
-        functionName: "publishRevision",
-        args: [
-          expectedCommunityId,
-          songPostId,
-          0n,
-          2n,
-          songAuthorId,
-          0,
-          songPin.sha256,
-          songPin.uri,
-        ],
-      });
-      assert.equal(
-        (await anvil.client.waitForTransactionReceipt({ hash: pubSongTx }))
-          .status,
-        "success",
-      );
-      await anvil.rpc("evm_mine", []);
-      await anvil.rpc("evm_mine", []);
-      const latestAfterPub = await anvil.client.getBlock({ blockTag: "latest" });
-      const pubCatchupMs =
-        (Number(latestAfterPub.timestamp) - Math.floor(Date.now() / 1000)) *
-          1000 +
-        300;
-      if (pubCatchupMs > 0) {
-        await new Promise((r) => setTimeout(r, pubCatchupMs));
-      }
-
-      // Briefly stop the container to seed R2 audio stems + D1 rows without lock contention,
-      // then restart via our exact same real Docker harness!
-      await execFileAsync(dockerHarness.docker, [
-        "container",
-        "stop",
-        "--time",
-        "30",
-        "ignored",
-      ]);
-      const databaseRoot = join(stateBase, "database");
-      const objectsRoot = join(stateBase, "objects");
-      const vocalKey = `stems/${songPostId}/vocals.mp3`;
-      const instKey = `stems/${songPostId}/instrumental.mp3`;
-      const authorAcctId = publicId();
-      const seedTmpDir = await mkdtemp(join("/tmp", "pw2-act-seed-"));
-      cleanups.push(() => rm(seedTmpDir, { recursive: true, force: true }));
-      const audioBase64 = Buffer.from(audioBytes).toString("base64");
-      await seedPublishedSongInWorkerdRoots({
-        workerdBin: workerdPath,
-        releaseRoot,
-        durableScope,
-        databaseRoot,
-        objectsRoot,
-        tempDir: seedTmpDir,
-        objects: [
-          { key: vocalKey, bytesBase64: audioBase64, sha256: audioPin.sha256 },
-          { key: instKey, bytesBase64: audioBase64, sha256: audioPin.sha256 },
-        ],
-        sqlStatements: [
-          {
-            sql: "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
-            params: [authorAcctId, songAuthorId, 1],
+          media: [
+            {
+              role: "audio" as const,
+              uri: audioPin.uri,
+              sha256: audioPin.sha256,
+              byteLength: audioPin.byteLength,
+              mediaType: "audio/mpeg" as const,
+            },
+            {
+              role: "lyrics" as const,
+              uri: lyricsPin.uri,
+              sha256: lyricsPin.sha256,
+              byteLength: lyricsPin.byteLength,
+              mediaType: "application/json" as const,
+            },
+          ],
+          admission: {
+            policyVersion: CATALOG_OWNER_POLICY_VERSION,
+            policySha256: CATALOG_OWNER_POLICY_HASH,
+            decision: "publish" as const,
+            rating: "general" as const,
+            coverDisplayed: false,
+            evidenceSha256: hashText("activation-song-admission-evidence"),
+            automatedContent: "deferred" as const,
+            declarationSource: "operator_declared" as const,
           },
-          {
-            sql: `INSERT INTO media_submissions(
-                   submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-                   metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-                   object_key,upload_state,created_at,sealed_at
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            params: [
-              "sub_act_1",
-              authorAcctId,
-              songAuthorId,
-              songPostId,
-              "idem_act_1",
-              hashText("req_act_1"),
-              "{}",
-              publisherAccount.address.toLowerCase(),
-              "{}",
-              audioPin.sha256,
-              audioBytes.byteLength,
-              vocalKey,
-              "sealed",
-              1,
-              1,
-            ],
+          registration: {
+            status: "absent" as const,
+            reason: "deferred_for_launch" as const,
           },
-          {
-            sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
-                 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-            params: [
-              "sub_act_1",
-              "vocals",
-              audioPin.sha256,
-              audioBytes.byteLength,
-              "sealed",
-              vocalKey,
-              `__ETAG__:${vocalKey}`,
-              audioDurationMs,
-              1,
-              1,
-            ],
+          terms: { revision: 1, allowsDerivatives: true },
+          recognition: {
+            namespace: recognitionBody.namespace,
+            profileSha256: hashJson(recognitionBody),
+            intentSha256: intentSha,
+            reservationId,
+            recordingId: hashText("activation-song-recording"),
           },
-          {
-            sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
-                 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-            params: [
-              "sub_act_1",
-              "instrumental",
-              audioPin.sha256,
-              audioBytes.byteLength,
-              "sealed",
-              instKey,
-              `__ETAG__:${instKey}`,
-              audioDurationMs,
-              1,
-              1,
-            ],
-          },
-          {
-            sql: `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
-                 VALUES(?,?,?,?,?,?,?,?)`,
-            params: [
-              "job_act_1",
-              "sub_act_1",
-              hashText("job_act_1"),
-              JSON.stringify({
-                communityId: expectedCommunityId,
-                policy: { version: CATALOG_OWNER_POLICY_VERSION },
-              }),
-              "published",
-              1,
-              1,
-              1,
-            ],
-          },
-          {
-            sql: `INSERT INTO publication_catalog_obligations(job_id,intent_json,intent_sha256,reservation_id,state,promotion_receipt_json)
-                 VALUES(?,?,?,?,?,?)`,
-            params: [
-              "job_act_1",
-              JSON.stringify({ communityId: expectedCommunityId }),
-              intentSha,
-              reservationId,
-              "complete",
-              "{}",
-            ],
-          },
-        ],
-      });
-
-      await execFileAsync(dockerHarness.docker, [
-        "container",
-        "start",
-        "ignored",
-      ]);
-      // Wait for workerd listener to reopen after seed restart.
-      const reopenDeadline = Date.now() + 30_000;
-      let reopened = false;
-      while (Date.now() < reopenDeadline) {
-        try {
-          const probe = await callIngress("/api/capabilities");
-          if (probe.status === 200) {
-            reopened = true;
-            break;
-          }
-        } catch {
-          // Listener starting.
+        };
+        const songPin = await pinJson(songManifest);
+        const pubSongTx = await publisherWallet.writeContract({
+          address: posts.address,
+          abi: postsArt.abi,
+          functionName: "publishRevision",
+          args: [
+            expectedCommunityId,
+            songPostId,
+            0n,
+            2n,
+            songAuthorId,
+            0,
+            songPin.sha256,
+            songPin.uri,
+          ],
+        });
+        assert.equal(
+          (await anvil.client.waitForTransactionReceipt({ hash: pubSongTx }))
+            .status,
+          "success",
+        );
+        await anvil.rpc("evm_mine", []);
+        await anvil.rpc("evm_mine", []);
+        const latestAfterPub = await anvil.client.getBlock({ blockTag: "latest" });
+        const pubCatchupMs =
+          (Number(latestAfterPub.timestamp) - Math.floor(Date.now() / 1000)) *
+            1000 +
+          300;
+        if (pubCatchupMs > 0) {
+          await new Promise((r) => setTimeout(r, pubCatchupMs));
         }
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      if (!reopened) {
-        const launchLog = await readFile(
-          dockerHarness.childLogPath,
-          "utf8",
-        ).catch(() => "");
-        console.error("[activation-e2e] reopen full-launch.log:\n" + launchLog);
-      }
-      assert.ok(reopened, "rev-2 workerd did not reopen after song seed");
+
+        // Briefly stop the container to seed R2 audio stems + D1 rows without lock contention,
+        // then restart via our exact same real Docker harness!
+        await execFileAsync(dockerHarness.docker, [
+          "container",
+          "stop",
+          "--time",
+          "30",
+          "ignored",
+        ]);
+        const objectsRoot = join(stateBase, "objects");
+        const vocalKey = `stems/${songPostId}/vocals.mp3`;
+        const instKey = `stems/${songPostId}/instrumental.mp3`;
+        const authorAcctId = publicId();
+        const seedTmpDir = await mkdtemp(join("/tmp", "pw2-act-seed-"));
+        cleanups.push(() => rm(seedTmpDir, { recursive: true, force: true }));
+        const audioBase64 = Buffer.from(audioBytes).toString("base64");
+        await seedPublishedSongInWorkerdRoots({
+          workerdBin: workerdPath,
+          releaseRoot,
+          durableScope,
+          databaseRoot,
+          objectsRoot,
+          tempDir: seedTmpDir,
+          objects: [
+            { key: vocalKey, bytesBase64: audioBase64, sha256: audioPin.sha256 },
+            { key: instKey, bytesBase64: audioBase64, sha256: audioPin.sha256 },
+          ],
+          sqlStatements: [
+            {
+              sql: "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
+              params: [authorAcctId, songAuthorId, 1],
+            },
+            {
+              sql: `INSERT INTO media_submissions(
+                     submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+                     metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+                     object_key,upload_state,created_at,sealed_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+              params: [
+                "sub_act_1",
+                authorAcctId,
+                songAuthorId,
+                songPostId,
+                "idem_act_1",
+                hashText("req_act_1"),
+                "{}",
+                publisherAccount.address.toLowerCase(),
+                "{}",
+                audioPin.sha256,
+                audioBytes.byteLength,
+                vocalKey,
+                "sealed",
+                1,
+                1,
+              ],
+            },
+            {
+              sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)`,
+              params: [
+                "sub_act_1",
+                "vocals",
+                audioPin.sha256,
+                audioBytes.byteLength,
+                "sealed",
+                vocalKey,
+                `__ETAG__:${vocalKey}`,
+                audioDurationMs,
+                1,
+                1,
+              ],
+            },
+            {
+              sql: `INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,object_key,object_etag,duration_ms,created_at,sealed_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)`,
+              params: [
+                "sub_act_1",
+                "instrumental",
+                audioPin.sha256,
+                audioBytes.byteLength,
+                "sealed",
+                instKey,
+                `__ETAG__:${instKey}`,
+                audioDurationMs,
+                1,
+                1,
+              ],
+            },
+            {
+              sql: `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?)`,
+              params: [
+                "job_act_1",
+                "sub_act_1",
+                hashText("job_act_1"),
+                JSON.stringify({
+                  communityId: expectedCommunityId,
+                  policy: { version: CATALOG_OWNER_POLICY_VERSION },
+                }),
+                "published",
+                1,
+                1,
+                1,
+              ],
+            },
+            {
+              sql: `INSERT INTO publication_catalog_obligations(job_id,intent_json,intent_sha256,reservation_id,state,promotion_receipt_json)
+                   VALUES(?,?,?,?,?,?)`,
+              params: [
+                "job_act_1",
+                JSON.stringify({ communityId: expectedCommunityId }),
+                intentSha,
+                reservationId,
+                "complete",
+                "{}",
+              ],
+            },
+          ],
+        });
+
+        await execFileAsync(dockerHarness.docker, [
+          "container",
+          "start",
+          "ignored",
+        ]);
+        // Wait for workerd listener to reopen after seed restart.
+        const reopenDeadline = Date.now() + 30_000;
+        let reopened = false;
+        while (Date.now() < reopenDeadline) {
+          try {
+            const probe = await callIngress("/api/capabilities");
+            if (probe.status === 200) {
+              reopened = true;
+              break;
+            }
+          } catch {
+            // Listener starting.
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        if (!reopened) {
+          const launchLog = await readFile(
+            dockerHarness.childLogPath,
+            "utf8",
+          ).catch(() => "");
+          console.error("[activation-e2e] reopen full-launch.log:\n" + launchLog);
+        }
+        assert.ok(reopened, "rev-2 workerd did not reopen after song seed");
+        return { audioPin, lyricsPin };
+      };
+      const seeded = ui ? null : await seedSong();
 
       // Sign in learner and community owner/reviewer. The owner is the
       // controller contract, so the application's SIWE check reaches its
@@ -3734,6 +3840,44 @@ test(
       const learner = await signIn(learnerAccount);
       const ownerReviewer = await signIn(controllerAccount);
 
+      let verifyUploadedSong: ((label: string) => Promise<void>) | undefined;
+      if (ui) {
+        assert.ok(player && installedStorage);
+        const { publishMountedSong } = await import("./fixtures/linux-web2-mounted-three-activity-journey.ts");
+        const empty = await callIngress("/api/feed");
+        assert.equal(empty.status, 200, await empty.clone().text());
+        assert.deepEqual((await empty.json() as { posts: unknown[] }).posts, []);
+        const song = await publishMountedSong(
+          { origin: ORIGIN, call: callIngress, songBytes: audioBytes }, ownerReviewer, lyricsManifest.sourceText,
+        );
+        songPostId = song.postId;
+        verifyUploadedSong = song.verifyPublicSongReadback;
+        await player.playMountedSong({
+          community: { origin: ORIGIN, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem },
+          postId: songPostId,
+          audioUrl: `${ORIGIN}/api/public/posts/${songPostId}/audio`,
+        });
+        const deadline = Date.now() + 45_000;
+        let automatic: KaraokeManifest | undefined;
+        while (Date.now() < deadline) {
+          const reply = await callIngress(`/api/public/posts/${songPostId}/karaoke`);
+          if (reply.status === 200) {
+            automatic = await reply.json() as KaraokeManifest;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        assert.ok(automatic && automatic.lines.length > 0, "automatic Karaoke alignment did not complete");
+        assert.equal(automatic.song?.postId, songPostId);
+        assert.equal(automatic.song?.communityId, expectedCommunityId);
+        assert.equal(automatic.lines.length, expectedKaraokeManifest.lines.length);
+        const alignment = await readSqliteRow<{ state: string }>(
+          databaseRoot, "SELECT state FROM song_alignments WHERE community_id=? AND post_id=?",
+          [expectedCommunityId, songPostId],
+        );
+        assert.equal(alignment?.state, "complete");
+      }
+
       // Select the published song for Dance via authorized HTTP endpoint.
       const danceHeaders = (u: typeof learner) => ({
         origin: ORIGIN,
@@ -3765,37 +3909,40 @@ test(
       ).json()) as { dance?: { version: string } };
       assert.equal(capWithDance.dance?.version, "pirate.dance-capability/2");
 
-      // Align lyrics through host speech socket -> fake ElevenLabs.
-      const alignReq: AlignmentRequest = {
-        schema: "pirate.song-alignment-request/1",
-        communityId: expectedCommunityId,
-        postId: songPostId,
-        lyricsRevision: lyricsManifest.revision,
-        lyricsSha256: lyricsPin.sha256,
-        vocalSha256: audioPin.sha256,
-        expiresAt: Math.floor(Date.now() / 1000) + 300,
-      };
-      const askToAlign = (signature: Hex) =>
-        callIngress("/api/operator/song-alignment", {
-          method: "POST",
-          headers: { origin: ORIGIN, "content-type": "application/json" },
-          body: JSON.stringify({ request: alignReq, signature }),
+      if (seeded) {
+        const { audioPin, lyricsPin } = seeded;
+        // Align lyrics through host speech socket -> fake ElevenLabs.
+        const alignReq: AlignmentRequest = {
+          schema: "pirate.song-alignment-request/1",
+          communityId: expectedCommunityId,
+          postId: songPostId,
+          lyricsRevision: lyricsManifest.revision,
+          lyricsSha256: lyricsPin.sha256,
+          vocalSha256: audioPin.sha256,
+          expiresAt: Math.floor(Date.now() / 1000) + 300,
+        };
+        const askToAlign = (signature: Hex) =>
+          callIngress("/api/operator/song-alignment", {
+            method: "POST",
+            headers: { origin: ORIGIN, "content-type": "application/json" },
+            body: JSON.stringify({ request: alignReq, signature }),
+          });
+        // The controller is a contract account, so its own code answers for it.
+        // The owner key signing the exact typed request is not the account.
+        const alignmentData = alignmentRequestTypedData(alignReq, {
+          chainId: CHAIN_ID,
+          directory: directory.address,
+          controller: controllerAddress,
         });
-      // The controller is a contract account, so its own code answers for it.
-      // The owner key signing the exact typed request is not the account.
-      const alignmentData = alignmentRequestTypedData(alignReq, {
-        chainId: CHAIN_ID,
-        directory: directory.address,
-        controller: controllerAddress,
-      });
-      const byKey = await askToAlign(await controllerOwner.signTypedData(alignmentData));
-      assert.equal(byKey.status, 403, await byKey.clone().text());
-      const alignRes = await askToAlign(await controllerAccount.signTypedData(alignmentData));
-      assert.equal(alignRes.status, 200, await alignRes.clone().text());
-      assert.equal(
-        ((await alignRes.json()) as { state: string }).state,
-        "complete",
-      );
+        const byKey = await askToAlign(await controllerOwner.signTypedData(alignmentData));
+        assert.equal(byKey.status, 403, await byKey.clone().text());
+        const alignRes = await askToAlign(await controllerAccount.signTypedData(alignmentData));
+        assert.equal(alignRes.status, 200, await alignRes.clone().text());
+        assert.equal(
+          ((await alignRes.json()) as { state: string }).state,
+          "complete",
+        );
+      }
 
       // 11. Run one Study spoken answer and verify durable readback.
       const studyHeaders = {
@@ -4340,6 +4487,15 @@ test(
       ]);
       await danceRenderer.close();
       danceRenderer = undefined;
+      if (installedStorage) {
+        const saved = await installedStorage.vault.status();
+        assert.ok(saved);
+        await installedStorage.close();
+        installedStorage = undefined;
+        installedStorage = await openStorage();
+        assert.ok(installedStorage);
+        assert.deepEqual(await installedStorage.vault.status(), saved);
+      }
       // The closed renderer leaves its socket behind, with nobody answering.
       await assert.rejects(
         fetchCommunityDanceRendererSocket(
@@ -4406,6 +4562,13 @@ test(
         `expected a fresh web2-launch-dance-renderer-verified entry after host-service restart (${verifiedBeforeHostRestart} -> ${verifiedAfterHostRestart})`,
       );
 
+      if (verifyUploadedSong) {
+        await verifyUploadedSong("paired-restart");
+        console.log(JSON.stringify({
+          event: "paired-song-activities-recovered", communityId: expectedCommunityId, postId: songPostId,
+          activation: batchTxHash, verdict: review.canonical?.transactionHash,
+        }));
+      }
       const postRestartAppHealth = (await (
         await callIngress("/health")
       ).json()) as {

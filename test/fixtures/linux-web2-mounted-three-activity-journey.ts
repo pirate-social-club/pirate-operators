@@ -67,6 +67,199 @@ interface MountedJourneyOptions extends MountedCommunityOptions {
   }) => Promise<void>;
 }
 
+export async function publishMountedSong(
+  community: Pick<Awaited<ReturnType<typeof startMountedThreeActivityCommunity>>, "call" | "origin" | "songBytes">,
+  owner: Pick<SignedInUser, "cookie" | "csrf">,
+  lyrics: string = MOUNTED_SONG_LYRICS,
+) {
+  const writeHeaders = (u: typeof owner, extra: Record<string, string> = {}) => ({
+    origin: community.origin, cookie: u.cookie, "x-csrf-token": u.csrf, ...extra,
+  });
+  // 2. Publish one 48 kHz MP3 song with lyrics and both vocals/instrumental
+  //    stems strictly through mounted release HTTP routes.
+  const songSha256 = sha256(community.songBytes);
+  const reserveRes = await community.call("/api/uploads", {
+    method: "POST",
+    headers: writeHeaders(owner, {
+      "content-type": "application/json",
+      "idempotency-key": "mounted-three-activity-song-1",
+    }),
+    body: JSON.stringify({
+      title: MOUNTED_SONG_TITLE,
+      language: "en",
+      lyrics,
+      original: true,
+      acceptedPolicy: CATALOG_OWNER_POLICY_VERSION,
+      rating: "general",
+      terms: { revision: 1, allowsDerivatives: true },
+      audioSha256: songSha256,
+      audioBytes: community.songBytes.byteLength,
+    }),
+  });
+  assert.equal(reserveRes.status, 201, await reserveRes.clone().text());
+  const { submissionId, postId } = (await reserveRes.json()) as {
+    submissionId: string;
+    postId: Hex;
+  };
+
+  const audioUpRes = await community.call(
+    `/api/uploads/${submissionId}/audio`,
+    {
+      method: "PUT",
+      headers: writeHeaders(owner, { "content-type": "audio/mpeg" }),
+      body: community.songBytes,
+    },
+  );
+  assert.equal(audioUpRes.status, 200, await audioUpRes.clone().text());
+
+  for (const slot of ["vocals", "instrumental"] as const) {
+    const stemReserveRes = await community.call(
+      `/api/uploads/${submissionId}/stems/${slot}`,
+      {
+        method: "POST",
+        headers: writeHeaders(owner, {
+          "content-type": "application/json",
+        }),
+        body: JSON.stringify({
+          sha256: songSha256,
+          byteLength: community.songBytes.byteLength,
+        }),
+      },
+    );
+    assert.equal(
+      stemReserveRes.status,
+      201,
+      await stemReserveRes.clone().text(),
+    );
+    const stemUpRes = await community.call(
+      `/api/uploads/${submissionId}/stems/${slot}`,
+      {
+        method: "PUT",
+        headers: writeHeaders(owner, { "content-type": "audio/mpeg" }),
+        body: community.songBytes,
+      },
+    );
+    assert.equal(stemUpRes.status, 200, await stemUpRes.clone().text());
+  }
+
+  const sealRes = await community.call(
+    `/api/uploads/${submissionId}/seal`,
+    {
+      method: "POST",
+      headers: writeHeaders(owner, { "content-type": "application/json" }),
+      body: "{}",
+    },
+  );
+  assert.equal(sealRes.status, 202, await sealRes.clone().text());
+  const { jobId } = (await sealRes.json()) as { jobId: string };
+
+  const jobDeadline = Date.now() + 90_000;
+  let publishedJob = false;
+  let lastPhase = "unknown";
+  let lastErrorCode: string | null = null;
+  let resumedFromUncertain = 0;
+  const MAX_UNCERTAIN_RESUMES = 3;
+  while (Date.now() < jobDeadline) {
+    const jobRes = await community.call(`/api/jobs/${jobId}`, {
+      headers: { cookie: owner.cookie },
+    });
+    assert.equal(jobRes.status, 200, await jobRes.clone().text());
+    const job = (await jobRes.json()) as {
+      phase: string;
+      errorCode?: string | null;
+    };
+    lastPhase = job.phase;
+    lastErrorCode = job.errorCode ?? null;
+    if (job.phase === "published") {
+      publishedJob = true;
+      break;
+    }
+    assert.ok(
+      !["failed", "held", "blocked"].includes(job.phase),
+      `song publication job ended in phase=${job.phase} errorCode=${job.errorCode ?? "none"}`,
+    );
+    if (job.phase === "uncertain") {
+      assert.ok(
+        resumedFromUncertain < MAX_UNCERTAIN_RESUMES,
+        `song publication job stayed uncertain after ${resumedFromUncertain} resumes (errorCode=${job.errorCode ?? "none"})`,
+      );
+      const resumeRes = await community.call(
+        `/api/jobs/${encodeURIComponent(jobId)}/resume`,
+        {
+          method: "POST",
+          headers: writeHeaders(owner, {
+            "content-type": "application/json",
+          }),
+          body: "{}",
+        },
+      );
+      assert.equal(
+        resumeRes.status,
+        200,
+        `resume from uncertain failed: status=${resumeRes.status}`,
+      );
+      const resumeBody = (await resumeRes.json()) as { resuming?: boolean };
+      assert.equal(resumeBody.resuming, true);
+      resumedFromUncertain++;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(
+    publishedJob,
+    `mounted song publication did not reach published (phase=${lastPhase}, errorCode=${lastErrorCode ?? "none"}, resumedFromUncertain=${resumedFromUncertain})`,
+  );
+  console.log(
+    JSON.stringify({
+      event: "d1-mounted-song-published", postId,
+      phase: lastPhase,
+      resumedFromUncertain,
+      autonomous: resumedFromUncertain === 0,
+    }),
+  );
+
+  // Verify signed-out feed, proof, and Range 206 audio readback.
+  const verifyPublicSongReadback = async (label: string) => {
+    const feedRes = await community.call("/api/feed");
+    assert.equal(feedRes.status, 200, `${label}: ${await feedRes.clone().text()}`);
+    const feed = (await feedRes.json()) as {
+      posts?: Array<{ manifest?: { postId: string; title: string } }>;
+    };
+    const entries = feed.posts ?? [];
+    assert.ok(
+      entries.some(
+        (p) =>
+          p.manifest?.postId === postId &&
+          p.manifest?.title === MOUNTED_SONG_TITLE,
+      ),
+      `${label}: feed missing published song ${postId}`,
+    );
+
+    const proofRes = await community.call(`/api/public/posts/${postId}/proof`);
+    assert.equal(proofRes.status, 200, `${label}: ${await proofRes.clone().text()}`);
+    const proof = (await proofRes.json()) as {
+      post?: { postId?: string };
+      transactionHash?: string;
+    };
+    assert.equal(proof.post?.postId, postId);
+    assert.ok(proof.transactionHash, `${label}: proof missing transactionHash`);
+
+    const rangeRes = await community.call(`/api/public/posts/${postId}/audio`, {
+      headers: { range: "bytes=0-1023" },
+    });
+    assert.equal(
+      rangeRes.status,
+      206,
+      `${label}: expected 206 Partial Content on public song audio`,
+    );
+    const rangeBytes = new Uint8Array(await rangeRes.arrayBuffer());
+    assert.equal(rangeBytes.byteLength, 1024);
+    assert.deepEqual(rangeBytes, community.songBytes.subarray(0, 1024));
+  };
+  await verifyPublicSongReadback("pre-restart");
+
+  return { postId, verifyPublicSongReadback, resumedFromUncertain };
+}
+
 export const registerMountedJourney = (options: MountedJourneyOptions = {}) => test(
   "packaged Linux Web2 rev-2: mounted song upload, automatic Karaoke alignment, full Study/Karaoke/Dance, and cold-restart durable readback with rewards off" +
     (options.controller === "staging" ? " (staging ERC-1271 controller)" : ""),
@@ -120,187 +313,7 @@ export const registerMountedJourney = (options: MountedJourneyOptions = {}) => t
         ...extra,
       });
 
-      // 2. Publish one 48 kHz MP3 song with lyrics and both vocals/instrumental
-      //    stems strictly through mounted release HTTP routes.
-      const songSha256 = sha256(community.songBytes);
-      const reserveRes = await community.call("/api/uploads", {
-        method: "POST",
-        headers: writeHeaders(owner, {
-          "content-type": "application/json",
-          "idempotency-key": "mounted-three-activity-song-1",
-        }),
-        body: JSON.stringify({
-          title: MOUNTED_SONG_TITLE,
-          language: "en",
-          lyrics: MOUNTED_SONG_LYRICS,
-          original: true,
-          acceptedPolicy: CATALOG_OWNER_POLICY_VERSION,
-          rating: "general",
-          terms: { revision: 1, allowsDerivatives: true },
-          audioSha256: songSha256,
-          audioBytes: community.songBytes.byteLength,
-        }),
-      });
-      assert.equal(reserveRes.status, 201, await reserveRes.clone().text());
-      const { submissionId, postId } = (await reserveRes.json()) as {
-        submissionId: string;
-        postId: Hex;
-      };
-
-      const audioUpRes = await community.call(
-        `/api/uploads/${submissionId}/audio`,
-        {
-          method: "PUT",
-          headers: writeHeaders(owner, { "content-type": "audio/mpeg" }),
-          body: community.songBytes,
-        },
-      );
-      assert.equal(audioUpRes.status, 200, await audioUpRes.clone().text());
-
-      for (const slot of ["vocals", "instrumental"] as const) {
-        const stemReserveRes = await community.call(
-          `/api/uploads/${submissionId}/stems/${slot}`,
-          {
-            method: "POST",
-            headers: writeHeaders(owner, {
-              "content-type": "application/json",
-            }),
-            body: JSON.stringify({
-              sha256: songSha256,
-              byteLength: community.songBytes.byteLength,
-            }),
-          },
-        );
-        assert.equal(
-          stemReserveRes.status,
-          201,
-          await stemReserveRes.clone().text(),
-        );
-        const stemUpRes = await community.call(
-          `/api/uploads/${submissionId}/stems/${slot}`,
-          {
-            method: "PUT",
-            headers: writeHeaders(owner, { "content-type": "audio/mpeg" }),
-            body: community.songBytes,
-          },
-        );
-        assert.equal(stemUpRes.status, 200, await stemUpRes.clone().text());
-      }
-
-      const sealRes = await community.call(
-        `/api/uploads/${submissionId}/seal`,
-        {
-          method: "POST",
-          headers: writeHeaders(owner, { "content-type": "application/json" }),
-          body: "{}",
-        },
-      );
-      assert.equal(sealRes.status, 202, await sealRes.clone().text());
-      const { jobId } = (await sealRes.json()) as { jobId: string };
-
-      const jobDeadline = Date.now() + 90_000;
-      let publishedJob = false;
-      let lastPhase = "unknown";
-      let lastErrorCode: string | null = null;
-      let resumedFromUncertain = 0;
-      const MAX_UNCERTAIN_RESUMES = 3;
-      while (Date.now() < jobDeadline) {
-        const jobRes = await community.call(`/api/jobs/${jobId}`, {
-          headers: { cookie: owner.cookie },
-        });
-        assert.equal(jobRes.status, 200, await jobRes.clone().text());
-        const job = (await jobRes.json()) as {
-          phase: string;
-          errorCode?: string | null;
-        };
-        lastPhase = job.phase;
-        lastErrorCode = job.errorCode ?? null;
-        if (job.phase === "published") {
-          publishedJob = true;
-          break;
-        }
-        assert.ok(
-          !["failed", "held", "blocked"].includes(job.phase),
-          `song publication job ended in phase=${job.phase} errorCode=${job.errorCode ?? "none"}`,
-        );
-        if (job.phase === "uncertain") {
-          assert.ok(
-            resumedFromUncertain < MAX_UNCERTAIN_RESUMES,
-            `song publication job stayed uncertain after ${resumedFromUncertain} resumes (errorCode=${job.errorCode ?? "none"})`,
-          );
-          const resumeRes = await community.call(
-            `/api/jobs/${encodeURIComponent(jobId)}/resume`,
-            {
-              method: "POST",
-              headers: writeHeaders(owner, {
-                "content-type": "application/json",
-              }),
-              body: "{}",
-            },
-          );
-          assert.equal(
-            resumeRes.status,
-            200,
-            `resume from uncertain failed: status=${resumeRes.status}`,
-          );
-          const resumeBody = (await resumeRes.json()) as { resuming?: boolean };
-          assert.equal(resumeBody.resuming, true);
-          resumedFromUncertain++;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      assert.ok(
-        publishedJob,
-        `mounted song publication did not reach published (phase=${lastPhase}, errorCode=${lastErrorCode ?? "none"}, resumedFromUncertain=${resumedFromUncertain})`,
-      );
-      console.log(
-        JSON.stringify({
-          event: "d1-mounted-song-published",
-          phase: lastPhase,
-          resumedFromUncertain,
-          autonomous: resumedFromUncertain === 0,
-        }),
-      );
-
-      // Verify signed-out feed, proof, and Range 206 audio readback.
-      const verifyPublicSongReadback = async (label: string) => {
-        const feedRes = await community.call("/api/feed");
-        assert.equal(feedRes.status, 200, `${label}: ${await feedRes.clone().text()}`);
-        const feed = (await feedRes.json()) as {
-          posts?: Array<{ manifest?: { postId: string; title: string } }>;
-        };
-        const entries = feed.posts ?? [];
-        assert.ok(
-          entries.some(
-            (p) =>
-              p.manifest?.postId === postId &&
-              p.manifest?.title === MOUNTED_SONG_TITLE,
-          ),
-          `${label}: feed missing published song ${postId}`,
-        );
-
-        const proofRes = await community.call(`/api/public/posts/${postId}/proof`);
-        assert.equal(proofRes.status, 200, `${label}: ${await proofRes.clone().text()}`);
-        const proof = (await proofRes.json()) as {
-          post?: { postId?: string };
-          transactionHash?: string;
-        };
-        assert.equal(proof.post?.postId, postId);
-        assert.ok(proof.transactionHash, `${label}: proof missing transactionHash`);
-
-        const rangeRes = await community.call(`/api/public/posts/${postId}/audio`, {
-          headers: { range: "bytes=0-1023" },
-        });
-        assert.equal(
-          rangeRes.status,
-          206,
-          `${label}: expected 206 Partial Content on public song audio`,
-        );
-        const rangeBytes = new Uint8Array(await rangeRes.arrayBuffer());
-        assert.equal(rangeBytes.byteLength, 1024);
-        assert.deepEqual(rangeBytes, community.songBytes.subarray(0, 1024));
-      };
-      await verifyPublicSongReadback("pre-restart");
+      const { postId, verifyPublicSongReadback } = await publishMountedSong(community, owner);
 
       // 3. Verify automatic Karaoke alignment completes without any manual
       //    POST /api/operator/song-alignment call.
