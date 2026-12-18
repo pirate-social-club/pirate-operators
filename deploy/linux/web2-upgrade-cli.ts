@@ -68,6 +68,7 @@ export interface Web2UpgradeOperationConfiguration {
   backupManifestPath?: string;
   expectedBackupManifestSha256?: string;
   readback?: Web2UpgradeReadbackExpectation;
+  expectedTelegram?: { botId: string; generation: number };
 }
 
 export type Web2UpgradeOperationAction =
@@ -164,6 +165,7 @@ export async function runWeb2UpgradeOperation(
       ? ["expectedBackupManifestSha256"]
       : []),
     ...(Object.hasOwn(row, "readback") ? ["readback"] : []),
+    ...(Object.hasOwn(row, "expectedTelegram") ? ["expectedTelegram"] : []),
   ]);
   assert(
     cfg.schema === "pirate.linux-web2-upgrade-operation/1" &&
@@ -238,12 +240,15 @@ export async function runWeb2UpgradeOperation(
       });
     }
 
-    telegram = await openUpgradeTelegram({
+    const openTelegram = () => openUpgradeTelegram({
+      usePrior: action === "rollback" || action === "restore-backup",
+      expected: cfg.expectedTelegram,
       serviceConfigurationFile: cfg.serviceConfigurationFile,
       controlDirectory: cfg.controlDirectory,
       lease, trust: cfg.trust,
       policies: cfg.successorPolicy ? [cfg.priorPolicy, cfg.successorPolicy] : [cfg.priorPolicy],
     });
+    if (action !== "upgrade") telegram = await openTelegram();
     if (action === "rollback") {
       await rollbackStoppedWeb2Upgrade(
         {
@@ -350,6 +355,7 @@ export async function runWeb2UpgradeOperation(
       signal,
     );
     if (recovered.recovered) return recovered.outcome;
+    telegram = await openTelegram();
 
     assert(
       typeof cfg.keyAuthenticationFile === "string" &&
