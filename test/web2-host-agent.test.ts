@@ -5,7 +5,7 @@
  * 1. Config/trust mismatch: issuerDigest !== canonicalPublicKeyIdentity(trust),
  *    signingKeyFile does not derive trust.spki, non-0600 or non-48-byte PKCS8,
  *    or non-32-byte keyAuthenticationFile -> refused before opening lease/socket.
- * 2. Bootstrap/policy mismatch: invalid signatures, generation !== 1,
+ * 2. Bootstrap/policy mismatch: invalid signatures, unpinned successor,
  *    installationId or artifact/source digest mismatch -> refused.
  * 3. Key custody / alias violation: served key path or (dev,ino) aliases
  *    signingKeyFile, keyAuthenticationFile, config/policy files, another key,
@@ -13,7 +13,7 @@
  * 4. Control/socket isolation: controlDirectory overlaps binding/agent/signing
  *    or captured roots; pre-existing socket at cfg.socket refuses without
  *    unlinking stale sockets (web2_agent_socket_exists).
- * 5. Signing admissions: only exact generation-1 Web2 purposes derived from
+ * 5. Signing admissions: only exact generation-specific Web2 purposes derived from
  *    verified bootstrap+policy; permittedProfileDigests is empty (arbitrary
  *    profile signing denied by managed-key-channel).
  * 6. Systemd unit: rejects root user, user/linger paths, arbitrary non-
@@ -404,6 +404,13 @@ test("real managed key channel serve + authenticated secret read + profile signi
     publicIngressFrom(f.policyBody.ingress),
     f.policyBody.nativeRuntimeDirectory,
   );
+  const draft = {
+    origin: f.policyBody.origin,
+    enrollment: {
+      installationId: "0x" + "1".repeat(64),
+      communityId: "0x" + "2".repeat(64),
+    },
+  };
   const hostAdmissionBody = {
     schema: "pirate.linux-web2-host-admission/1",
     installationId: f.config.installationId,
@@ -415,7 +422,7 @@ test("real managed key channel serve + authenticated secret read + profile signi
     hostFingerprint: f.policyBody.hostFingerprint,
     releaseArtifactDigest: f.bootstrapBody.artifactDigest,
     targetDigest: expectedTargetDigest,
-    draftDigest: "a".repeat(64),
+    draftDigest: canonicalDigest(draft),
     revokedPlanIds: [],
   };
   const signedAdmission = (await client.signWeb2Record({
@@ -442,6 +449,106 @@ test("real managed key channel serve + authenticated secret read + profile signi
   // Clean shutdown closes server and releases dedicated agent control lease
   await running.close();
   await assert.rejects(() => lstat(join(f.agentControlDir, "active-web2-service.json")), /ENOENT/);
+
+  // An installed agent must not silently follow a changed policy. Only
+  // the separately pinned successor can use the staged upgrade admission.
+  const previousUnit = await emitWeb2HostAgentUnit(f.configFile);
+  const successor = { ...f.policyBody, generation: 2 };
+  const signed = signRecord(successor, f.issuer.trust, f.issuer.pkcs8);
+  await writeFile(f.config.bindingPolicyFile, canonical(signed) + "\n", { mode: 0o600 });
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
+  const original = {
+    schema: "pirate.linux-web2-install-plan/1", generation: 1,
+    installationId: f.config.installationId, planId: "plan",
+    durableScope: successor.graph.durableScope, hostFingerprint: successor.hostFingerprint,
+    draft, registrationAuthority: f.config.registrationAuthority,
+  };
+  await writeFile(join(successor.bindingDirectory, "web2-original.json"),
+    canonical(signRecord(original, f.issuer.trust, f.issuer.pkcs8)), { mode: 0o600 });
+  await writeFile(successor.currentAdmissionFile, canonical(signedAdmission), { mode: 0o600 });
+  const pins = {
+    originalPlanDigest: canonicalDigest(original),
+    priorPolicyDigest: canonicalDigest(signRecord(f.policyBody, f.issuer.trust, f.issuer.pkcs8)),
+    successorPolicyDigest: canonicalDigest(signed),
+    successorBootstrapDigest: canonicalDigest(JSON.parse(await readFile(f.config.bootstrapFile, "utf8"))),
+    controllerApprovalDigest: canonicalDigest({ approval: "fixture" }),
+  };
+  const updated = { ...f.config, upgrade: pins };
+  await f.writeCfg({ ...updated, upgrade: { ...pins, successorPolicyDigest: canonicalDigest(f.policyBody) } });
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
+  const wrong = { ...updated, registrationAuthority: { ...updated.registrationAuthority, registrarRevision: "2" } };
+  await f.writeCfg(wrong);
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_upgrade_lineage_mismatch/);
+  await f.writeCfg(updated);
+  const resolved = await resolveWeb2HostAgentConfig(f.configFile);
+  assert(resolved.admissions.some(a => a.generation === 1 && a.purpose === "publishing-activation"));
+  const plan = resolved.admissions.find(a => a.purpose === "install-plan");
+  assert(plan?.purpose === "install-plan" && plan.registeredPlan);
+  assert.equal(plan.registeredPlan.currentAdmissionFile, join(successor.bindingDirectory, "web2-upgrade-admission.json"));
+  assert.equal(plan.registeredPlan.boundRuntimeFile, join(successor.bindingDirectory, "web2-upgrade-bound-runtime.json"));
+  const successorUnit = await emitWeb2HostAgentUnit(f.configFile);
+  assert.notEqual(successorUnit.emittedUnitPath, previousUnit.emittedUnitPath);
+  assert.equal(successorUnit.unitName, previousUnit.unitName);
+  assert.equal((await emitWeb2HostAgentUnit(f.configFile)).emittedStatus, "reused");
+  const upgraded = await startWeb2HostAgent(f.configFile);
+  t.after(() => upgraded.close().catch(() => {}));
+  const next = await createManagedKeyClient({
+    socket: f.config.socket,
+    installationId: f.config.installationId,
+    authenticationKey: f.authKeyBytes,
+    lease: upgraded.lease,
+    web2SigningDirectory: f.config.web2SigningDirectory,
+  });
+  t.after(() => next.dispose());
+  const body = { ...hostAdmissionBody, generation: 2 };
+  const journalPath = join(successor.bindingDirectory, "web2-upgrade-journal.json");
+  const restorePath = join(successor.bindingDirectory, "web2-restore-journal.json");
+  const journal = {
+    schema: "pirate.web2-state-preserving-upgrade-journal/1",
+    phase: "prepared", installationId: f.config.installationId,
+    durableScope: successor.graph.durableScope, previousGeneration: 1,
+    targetGeneration: 2, targetDigest: expectedTargetDigest, ...pins,
+  };
+  const denied = () => assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
+  await denied();
+  for (const change of [
+    { phase: "rolling_back" }, { phase: "staged" }, { phase: "completed" },
+    { previousGeneration: 2 }, { targetGeneration: 3 }, { targetDigest: "x" },
+    { installationId: "another" }, { durableScope: "another" },
+    ...Object.keys(pins).map(k => ({ [k]: canonicalDigest({ other: k }) })),
+  ]) {
+    await writeFile(journalPath, canonical({ ...journal, ...change }), { mode: 0o600 });
+    await denied();
+  }
+  await writeFile(journalPath, canonical(journal));
+  await writeFile(restorePath, "{}", { mode: 0o600 });
+  await denied();
+  await unlink(restorePath);
+  for (const invalid of [
+    { ...body, directoryInstallationId: "0x" + "f".repeat(64) },
+    { ...body, communityId: "0x" + "f".repeat(64) },
+    { ...body, draftDigest: "b".repeat(64) },
+    { ...body, expiresAt: body.expiresAt + 1 },
+    { ...body, issuedAt: body.issuedAt - 1 },
+    { ...body, issuedAt: Date.now() + 60_000 },
+    { ...body, revokedPlanIds: ["other"] },
+  ]) {
+    await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body: invalid }));
+  }
+  const receipt = await next.signWeb2Record({ purpose: "host-admission", generation: 2, body });
+  assert.deepEqual(verifyRecord(receipt as SignedRecord<typeof body>, f.issuer.trust), body);
+  await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 1, body: hostAdmissionBody }));
+  const stored = await readFile(f.config.bootstrapFile);
+  const replaced = signRecord({ ...f.bootstrapBody, imageId: "sha256:" + "e".repeat(64) }, f.issuer.trust, f.issuer.pkcs8);
+  await writeFile(f.config.bootstrapFile, canonical(replaced));
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
+  await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
+  await writeFile(f.config.bootstrapFile, stored);
+  await writeFile(successor.currentAdmissionFile, canonical(receipt));
+  await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
+  await upgraded.close();
+  const steady = await resolveWeb2HostAgentConfig(f.configFile);
+  assert.deepEqual(steady.admissions.map(a => a.purpose), ["publishing-activation"]);
 });
 
 test("custody and isolation failures: key aliases, stale socket, wrong issuer, and root overlap fail closed", async (t) => {

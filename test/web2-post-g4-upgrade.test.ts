@@ -100,6 +100,7 @@ import {
   activatedPractice,
 } from "./fixtures/web2-renewal-observation.ts";
 import { h } from "./fixtures/web2-directory.ts";
+import { openFixtureUpgradeSigner } from "./fixtures/web2-upgrade-signer.ts";
 
 test("post-G4 state-preserving upgrade preserves populated state and both activations across gen-1 and gen-2 ordinary restarts", async (t) => {
   const f = await createDisposableInstallationFixture(t, {
@@ -177,6 +178,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   const ppActivationBefore = await readFile(ppActivationFile, "utf8");
   const sidecarBefore = await readFile(sidecarPath, "utf8");
 
+  const signedPurposes: string[] = [];
   const runUpgrade = async (overrides: {
     priorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
     successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -185,7 +187,12 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
       f.dirs.control,
       f.installationId,
     );
+    let signer: Awaited<ReturnType<typeof openFixtureUpgradeSigner>> | undefined;
     try {
+      signer = await openFixtureUpgradeSigner(f, {
+        lease: control.lease, priorPolicy, successorPolicy, successorBootstrap: gen2Bootstrap,
+        controllerApproval: gen2Approval,
+      }, signedPurposes);
       return await executeWeb2StatePreservingUpgrade({
         lease: control.lease,
         trust: f.trust,
@@ -198,14 +205,11 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
         allowHeadlessWithoutServiceBoot: true,
         wizardDirectory: wizardDir,
         readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
-        signRelease: async (body) => signRecord(body, f.trust, f.signingKey),
-        signApplicationRelease: async (body) =>
-          signRecord(body, f.trust, f.signingKey),
-        signAdmission: async (body) => signRecord(body, f.trust, f.signingKey),
-        signProfile: async (body) => signRecord(body, f.trust, f.signingKey),
+        ...signer.callbacks,
       });
     } finally {
-      await control.closeControl();
+      try { await signer?.close(); }
+      finally { await control.closeControl(); }
     }
   };
 
@@ -373,7 +377,9 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   assert.deepEqual((await f.docker.readState()).counts, countsBeforeUpgrade);
 
   // --- Execute REAL state-preserving upgrade from post-G4 gen-1 -> gen-2 ---
+  assert.deepEqual(signedPurposes, []);
   const outcome = await runUpgrade();
+  assert.deepEqual(signedPurposes, ["full-release", "application-release", "host-admission", "install-plan"]);
   assert.equal(outcome.installationId, f.installationId);
   assert.equal(outcome.previousGeneration, 1);
   assert.equal(outcome.generation, 2);
@@ -587,6 +593,7 @@ test("post-G4 state-preserving upgrade preserves populated state and both activa
   assert.deepEqual(cliRecovery.outcome, outcome);
   const replayOutcome = await runUpgrade();
   assert.deepEqual(replayOutcome, outcome);
+  assert.equal(signedPurposes.length, 4);
   assert.deepEqual((await f.docker.readState()).counts, countsAfterGen2Restart);
 
   // Post-upgrade negative controls on replay (both CLI recovery and execute):

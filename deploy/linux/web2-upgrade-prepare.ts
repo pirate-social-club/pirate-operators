@@ -79,6 +79,7 @@ import {
   type Web2UpgradeReadbackExpectation,
 } from "./web2-state-preserving-upgrade.ts";
 import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
+import { checkTelegramSelection, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import type { Web2UpgradeOperationConfiguration } from "./web2-upgrade-cli.ts";
 
 const PRODUCTION_BACKEND_CONFIG_KEYS = [
@@ -197,6 +198,7 @@ export interface Web2UpgradePrepareConfiguration {
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
     readback?: Web2UpgradeReadbackExpectation;
+    expectedTelegram?: TelegramExpectation;
     signingAdmissionPaths?: {
       bootstrapFile: string;
       bindingPolicyFile: string;
@@ -2414,7 +2416,11 @@ export async function prepareWeb2UpgradeCandidate(
       ? validateReadbackExpectation(cfg.candidate.readback)
       : undefined;
 
+  const { expectedTelegram } = cfg.candidate;
+  checkTelegramSelection(priorPolicy, derived.successorPolicyBody, expectedTelegram);
+  const telegramSelection = expectedTelegram ? { expectedTelegram } : {};
   const candidateParametersDigest = canonicalDigest({
+    ...telegramSelection,
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
@@ -2688,6 +2694,7 @@ export async function prepareWeb2UpgradeCandidate(
     policy: wizardObj.policy,
     serviceConfigurationFile,
     ...(normalizedServiceSpeech ? { serviceSpeech: normalizedServiceSpeech } : {}),
+    ...telegramSelection,
     ...(validatedReadback ? { readback: validatedReadback } : {}),
   };
 

@@ -25,6 +25,7 @@ import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import { installationReference, privateDirectory, privateFile, syncDirectory, type OperationLease } from "./backend-state.ts";
 import {
+  canonicalDigest,
   canonicalPublicKeyIdentity,
   readPrivateJSON,
   verifyRecord,
@@ -33,6 +34,7 @@ import {
 } from "./installed-records.ts";
 import { installedExecutionPaths, verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
 import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
+import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
 import type { RegisteredPlanPolicy } from "./web2-plan-signing.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -68,6 +70,15 @@ export interface Web2HostAgentConfig {
   signingKeyFile: string;
   bootstrapFile: string;
   bindingPolicyFile: string;
+  /** Installed separately after verifying the controller approval and the
+   * exact signed upgrade bundle. Never derive these pins from the journal. */
+  upgrade?: {
+    originalPlanDigest: string;
+    priorPolicyDigest: string;
+    successorPolicyDigest: string;
+    successorBootstrapDigest: string;
+    controllerApprovalDigest: string;
+  };
   registrationAuthority: RegisteredPlanPolicy["registrationAuthority"];
   keys: Web2HostAgentKeyEntry[];
   capturedRoots?: string[];
@@ -251,7 +262,7 @@ async function fileIdentity(path: string, expectedBytes: number, requireMode0600
   }
 }
 
-function deriveGeneration1Admissions(input: {
+export function deriveHostAdmissions(input: {
   bootstrapFile: string;
   bindingPolicyFile: string;
   bootstrap: Web2BootstrapRelease;
@@ -265,35 +276,41 @@ function deriveGeneration1Admissions(input: {
   );
   const durableScope = input.policy.graph.durableScope;
   const hostFingerprint = input.policy.hostFingerprint;
-  const boundRuntimeFile = join(absPath(input.policy.bindingDirectory), "web2-bound-runtime.json");
+  const { generation } = input.policy;
+  const upgraded = generation > 1;
+  const directory = absPath(input.policy.bindingDirectory);
+  const boundRuntimeFile = join(directory, upgraded ? "web2-upgrade-bound-runtime.json" : "web2-bound-runtime.json");
   const installPlanFile = join(absPath(input.policy.bindingDirectory), "web2-original.json");
   const admissions: Web2SigningAdmission[] = [
-    { purpose: "full-release", generation: 1, bootstrapFile: input.bootstrapFile, durableScope },
-    { purpose: "application-release", generation: 1, bootstrapFile: input.bootstrapFile, durableScope },
+    { purpose: "full-release", generation, bootstrapFile: input.bootstrapFile, durableScope },
+    { purpose: "application-release", generation, bootstrapFile: input.bootstrapFile, durableScope },
     {
       purpose: "host-admission",
-      generation: 1,
+      generation,
       hostFingerprint,
       releaseArtifactDigest: input.bootstrap.artifactDigest,
       targetDigest,
     },
     {
       purpose: "install-plan",
-      generation: 1,
+      generation,
       durableScope,
       hostFingerprint,
       releaseArtifactDigest: input.bootstrap.artifactDigest,
       releaseSourceDigest: input.bootstrap.sourceDigest,
       targetDigest,
       registeredPlan: {
-        currentAdmissionFile: absPath(input.policy.currentAdmissionFile),
+        currentAdmissionFile: upgraded
+          ? join(directory, "web2-upgrade-admission.json")
+          : absPath(input.policy.currentAdmissionFile),
         boundRuntimeFile,
         registrationAuthority: input.registrationAuthority,
         bindingPolicyFile: input.bindingPolicyFile,
       },
     },
-    { purpose: "publishing-activation", generation: 1, installPlanFile },
   ];
+  // Renewal and deferred activation still use the original installation.
+  admissions.push({ purpose: "publishing-activation", generation: 1, installPlanFile });
   if (input.policy.privatePracticeTemplate) {
     admissions.push({
       purpose: "private-practice-activation",
@@ -307,7 +324,7 @@ function deriveGeneration1Admissions(input: {
 
 /** Validate the independent agent configuration, trust, verified signed
  * bootstrap + binding policy, key custody (refusing aliases and overlaps),
- * and derive exact generation-1 Web2 signing admissions. */
+ * and derive signing admissions for the selected generation. */
 export async function resolveWeb2HostAgentConfig(
   configFileInput: string,
   options: { now?: () => number } = {},
@@ -329,6 +346,7 @@ export async function resolveWeb2HostAgentConfig(
     "signingKeyFile",
     "bootstrapFile",
     "bindingPolicyFile",
+    ...(raw && typeof raw === "object" && Object.hasOwn(raw, "upgrade") ? ["upgrade"] : []),
     "registrationAuthority",
     "keys",
     ...(raw && typeof raw === "object" && Object.hasOwn(raw, "capturedRoots") ? ["capturedRoots"] : []),
@@ -336,6 +354,13 @@ export async function resolveWeb2HostAgentConfig(
   ];
   exactKeys(raw, allowedKeys, "web2_agent_config_invalid");
   const cfg = raw as Web2HostAgentConfig;
+  if (cfg.upgrade !== undefined) {
+    exactKeys(cfg.upgrade, [
+      "originalPlanDigest", "priorPolicyDigest", "successorPolicyDigest",
+      "successorBootstrapDigest", "controllerApprovalDigest",
+    ], "web2_agent_config_invalid");
+    assert(Object.values(cfg.upgrade).every(v => typeof v === "string" && HEX64.test(v)), "web2_agent_config_invalid");
+  }
   assert(cfg.schema === "pirate.linux-web2-host-agent/1", "web2_agent_config_invalid");
   assert(installationReference(cfg.installationId), "web2_agent_installation_id_invalid");
 
@@ -367,7 +392,7 @@ export async function resolveWeb2HostAgentConfig(
     await privateDirectory(dir);
   }
 
-  // 3. Verify signed bootstrap release & signed binding policy (exact 4-key envelopes, gen 1, active ms window)
+  // 3. Verify signed bootstrap release & signed binding policy (exact 4-key envelopes, pinned generation, active ms window)
   const bootstrapRaw = await readPrivateJSON<unknown>(bootstrapFile, 16 * 1024 ** 2);
   exactKeys(bootstrapRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
   const bootstrap = await verifyWeb2BootstrapRelease(bootstrapRaw as SignedRecord<Web2BootstrapRelease>, cfg.trust);
@@ -382,7 +407,11 @@ export async function resolveWeb2HostAgentConfig(
       policy.installationId === cfg.installationId &&
       policy.graph.installationId === cfg.installationId &&
       targetObj?.installationId === cfg.installationId &&
-      policy.generation === 1 &&
+      (cfg.upgrade === undefined
+        ? policy.generation === 1
+        : Number.isSafeInteger(policy.generation) && policy.generation > 1 &&
+          cfg.upgrade.successorPolicyDigest === canonicalDigest(policyRaw) &&
+          cfg.upgrade.successorBootstrapDigest === canonicalDigest(bootstrapRaw)) &&
       policy.bootstrapArtifactDigest === bootstrap.artifactDigest &&
       policy.bootstrapSourceDigest === bootstrap.sourceDigest &&
       absPath(policy.graph.releaseRoot) === absPath(bootstrap.root) &&
@@ -512,7 +541,7 @@ export async function resolveWeb2HostAgentConfig(
     );
   }
 
-  const admissions = deriveGeneration1Admissions({
+  let admissions = deriveHostAdmissions({
     bootstrapFile,
     bindingPolicyFile,
     bootstrap,
@@ -520,7 +549,13 @@ export async function resolveWeb2HostAgentConfig(
     registrationAuthority: cfg.registrationAuthority,
   });
 
+  const bootstrapDigest = canonicalDigest(bootstrapRaw);
+  const { pendingAtOpen, beforeSign } = await upgradeSigningGuard(cfg, policy, now, bootstrapDigest);
+  if (!pendingAtOpen) admissions = admissions.filter(a => a.generation === 1);
+
   return {
+    beforeSign,
+    bootstrapDigest,
     configFile,
     cfg,
     issuerDigest,
@@ -601,7 +636,7 @@ export async function startWeb2HostAgent(
       signingKeyFile: resolved.signingKeyFile,
       trust: resolved.cfg.trust,
       permittedProfileDigests: new Set(),
-      web2Signing: { directory: resolved.web2SigningDirectory, admissions: resolved.admissions },
+      web2Signing: { directory: resolved.web2SigningDirectory, admissions: resolved.admissions, beforeSign: resolved.beforeSign, bootstrapDigest: resolved.bootstrapDigest },
       capturedRoots: resolved.capturedRoots,
     });
     authBytes.fill(0);
@@ -651,7 +686,7 @@ export async function emitWeb2HostAgentUnit(configFile: string): Promise<{
     serviceUser: resolved.cfg.systemd.serviceUser,
     execStart,
   });
-  const emittedUnitPath = join(resolved.controlDirectory, resolved.cfg.systemd.unitName);
+  const emittedUnitPath = emittedAgentPath(resolved.controlDirectory, resolved.cfg.systemd.unitName, resolved.policy.generation);
   const bytes = Buffer.from(rendered, "utf8");
   let emittedStatus: "created" | "reused";
   try {
@@ -705,7 +740,7 @@ export async function verifyWeb2HostAgentUnitEnabled(configFile: string): Promis
     serviceUser: resolved.cfg.systemd.serviceUser,
     execStart,
   });
-  const emittedUnitPath = join(resolved.controlDirectory, unitName);
+  const emittedUnitPath = emittedAgentPath(resolved.controlDirectory, unitName, resolved.policy.generation);
   const unitPath = join(systemDir, unitName);
   const wantsDir = join(systemDir, "multi-user.target.wants");
   const symlinkPath = join(wantsDir, unitName);

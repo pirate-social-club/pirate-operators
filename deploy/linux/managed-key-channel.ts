@@ -182,7 +182,7 @@ export async function startManagedKeyAgent(input:{
   permittedProfileDigests:ReadonlySet<string>;
   /** Independent installed admission for Web2 issuer records. Absent refuses
    * every Web2 record; admission never lives in mutable backend JSON. */
-  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[]};
+  web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[];bootstrapDigest?:string;beforeSign?:(generation:number,body:Record<string,unknown>)=>Promise<void>};
   capturedRoots:string[];
   clock?:ManagedKeyChannelClock;
 }) {
@@ -259,6 +259,7 @@ export async function startManagedKeyAgent(input:{
           graph?.installationId===input.installationId && graph.durableScope===admission.durableScope,"web2_record_signing_denied");
         const bootstrapRecord=await readPrivateJSON<SignedRecord<any>>(admission.bootstrapFile,16*1024**2),
           bootstrap=await verifyWeb2BootstrapRelease(bootstrapRecord,input.trust);
+        if(web2.bootstrapDigest)assert(canonicalDigest(bootstrapRecord)===web2.bootstrapDigest,"web2_agent_bootstrap_changed");
         if(envelope.purpose==="full-release"){
           exactKeys(body,["schema","sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","requiredRoles","graph","artifactDigest","sourceDigest","imageId"]);
           for(const key of ["sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","artifactDigest","sourceDigest","imageId"] as const)
@@ -309,7 +310,10 @@ export async function startManagedKeyAgent(input:{
       }
       const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       let signed:unknown;
-      try {signed=signRecord(body,input.trust,bytes);} finally {bytes.fill(0);}
+      try {
+        await web2.beforeSign?.(admission.generation,body);
+        signed=signRecord(body,input.trust,bytes);
+      } finally {bytes.fill(0);}
       const retained=await retainCanonical(web2.directory,"signed",signed);
       value={schema:"pirate.web2-signed-envelope/1",purpose:envelope.purpose,generation:envelope.generation,
         candidateDigest:envelope.candidateDigest,recordDigest:retained.digest,recordByteLength:retained.byteLength};

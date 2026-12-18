@@ -8,12 +8,15 @@ import {verifyRecord, type SignedRecord, type TrustAnchor} from "./record-verifi
 export {verifyRecord, type SignedRecord, type TrustAnchor};
 export const canonicalDigest = profileDigest;
 export async function readPrivateText(path: string,maxBytes=2**20): Promise<string> {
+  return (await readPrivateBytes(path,maxBytes)).toString("utf8");
+}
+export async function readPrivateBytes(path: string,maxBytes=2**20): Promise<Buffer> {
   assert(Number.isSafeInteger(maxBytes) && maxBytes>0 && maxBytes<=16*1024**2,"private_record_bound_invalid");
   const file = await privateFile(path,maxBytes);
   try {
     const a = await file.stat({bigint:true}), bytes = await file.readFile(), b = await file.stat({bigint:true});
     assert(a.dev===b.dev && a.ino===b.ino && a.size===b.size && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs, "record_changed");
-    return bytes.toString("utf8");
+    return bytes;
   } finally { await file.close(); }
 }
 export async function readPrivateJSON<T>(path: string,maxBytes=2**20): Promise<T> {
