@@ -349,7 +349,7 @@ async function startLocalAnvil(port: number) {
   return { rpcUrl, client, rpc, stop };
 }
 
-async function startSafeMappingRpcProxy(
+export async function startSafeMappingRpcProxy(
   anvilRpcUrl: string,
   mineConfirmation: (hashes: string[]) => Promise<void>,
 ) {
@@ -640,6 +640,135 @@ async function generateMediaFixtures(dir: string) {
     readFile(videoPath).then((b) => new Uint8Array(b)),
   ]);
   return { songBytes, videoBytes };
+}
+
+// Keep Anvil's default wallet tip below the local chain's small fee cap.
+export function lowFeeActivationWallet(
+  adminWallet: WalletClient,
+  priorityFee: bigint,
+): WalletClient {
+  return {
+    ...adminWallet,
+    sendTransaction: (args) => {
+      const account = args.account ?? adminWallet.account;
+      const chain = args.chain ?? adminWallet.chain;
+      assert.ok(account && chain);
+      assert.equal(chain.id, MOUNTED_CHAIN_ID);
+      if (args.gasPrice !== undefined) {
+        return adminWallet.sendTransaction({
+          account,
+          chain,
+          to: args.to,
+          data: args.data,
+          value: args.value,
+          gas: args.gas,
+          nonce: args.nonce,
+          gasPrice: args.gasPrice,
+        });
+      }
+      return adminWallet.sendTransaction({
+        account,
+        chain,
+        to: args.to,
+        data: args.data,
+        value: args.value,
+        gas: args.gas,
+        nonce: args.nonce,
+        maxFeePerGas: args.maxFeePerGas,
+        maxPriorityFeePerGas: args.maxPriorityFeePerGas ?? priorityFee,
+      });
+    },
+  };
+}
+
+export function mountedRecognition(
+  databaseRoot: string, recognitionPin: { namespace: Hex; sha256: Hex },
+  expectedCommunityId: Hex, operatorSignerAccount: Parameters<typeof signReservation>[0],
+) {
+  const recognitionStates = new Map<
+    string,
+    {
+      state: "ready" | "committing" | "committed";
+      recordingId: string;
+      postingSha256: string | null;
+      publicationSha256: string | null;
+    }
+  >();
+
+  const handleRecognition = async (
+    pathname: string,
+    rawBody: Buffer,
+  ): Promise<Response> => {
+    const wire = JSON.parse(rawBody.toString("utf8")) as {
+      authorization: {
+        namespace: string;
+        profileSha256: string;
+        action: string;
+        communityId: string;
+        configurationRevision: number;
+      };
+      body: { jobId: string; posting?: unknown };
+    };
+    const jobId = wire.body.jobId;
+    const obligation = await readSqliteRow<{
+      intent_sha256: string;
+      reservation_id: string;
+    }>(
+      databaseRoot,
+      "SELECT intent_sha256, reservation_id FROM publication_catalog_obligations WHERE job_id=?",
+      [jobId],
+    );
+    assert.ok(obligation, `missing catalog obligation for job ${jobId}`);
+    const current = recognitionStates.get(jobId) ?? {
+      state: "ready" as const,
+      recordingId: hashText(`mounted-recording:${jobId}`),
+      postingSha256: null,
+      publicationSha256: null,
+    };
+    let purpose:
+      | "accepted_intent"
+      | "posting_bound"
+      | "publication_promoted" = "accepted_intent";
+    if (pathname === "/v1/reservations") {
+      recognitionStates.set(jobId, current);
+    } else if (pathname === "/v1/reservations/bind") {
+      current.state = "committing";
+      current.postingSha256 = hashJson(wire.body.posting);
+      recognitionStates.set(jobId, current);
+      purpose = "posting_bound";
+    } else if (pathname === "/v1/reservations/commit") {
+      current.state = "committed";
+      current.postingSha256 = hashJson(wire.body.posting);
+      current.publicationSha256 = hashText(`mounted-publication:${jobId}`);
+      recognitionStates.set(jobId, current);
+      purpose = "publication_promoted";
+    } else if (pathname === "/v1/reservations/status") {
+      purpose = "accepted_intent";
+    } else {
+      return new Response("not_found", { status: 404 });
+    }
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const receipt = await signReservation(operatorSignerAccount, {
+      schema: "pirate.recognition-reservation-receipt/1",
+      purpose,
+      namespace: recognitionPin.namespace,
+      profileSha256: recognitionPin.sha256,
+      communityId: expectedCommunityId,
+      configurationRevision: wire.authorization.configurationRevision,
+      requestSha256: hashJson(wire),
+      intentSha256: obligation.intent_sha256,
+      reservationId: obligation.reservation_id,
+      recordingId: current.recordingId,
+      state: current.state,
+      recordingState: "ready",
+      postingSha256: current.postingSha256,
+      publicationSha256: current.publicationSha256,
+      issuedAt,
+      expiresAt: issuedAt + 60,
+    });
+    return Response.json({ receipt });
+  };
+  return handleRecognition;
 }
 
 async function startLocalExternalFixtures(options: {
@@ -933,34 +1062,7 @@ export async function startMountedThreeActivityCommunity(
       preassignedCommunityKey,
     );
     const canonicalSourceRoot = await realpath(rootPath("."));
-    const activationWallet: WalletClient = {
-      ...adminWallet,
-      sendTransaction: (args) => {
-        if (args.gasPrice !== undefined) {
-          return adminWallet.sendTransaction({
-            account: args.account ?? adminWallet.account,
-            chain: args.chain ?? adminWallet.chain,
-            to: args.to,
-            data: args.data,
-            value: args.value,
-            gas: args.gas,
-            nonce: args.nonce,
-            gasPrice: args.gasPrice,
-          });
-        }
-        return adminWallet.sendTransaction({
-          account: args.account ?? adminWallet.account,
-          chain: args.chain ?? adminWallet.chain,
-          to: args.to,
-          data: args.data,
-          value: args.value,
-          gas: args.gas,
-          nonce: args.nonce,
-          maxFeePerGas: args.maxFeePerGas,
-          maxPriorityFeePerGas: args.maxPriorityFeePerGas ?? 1n,
-        });
-      },
-    };
+    const activationWallet = lowFeeActivationWallet(adminWallet, 1n);
     const deployed = await deployCommunityActivation({
       rpcUrl: anvil.rpcUrl,
       directory: directory.address,
@@ -1610,89 +1712,7 @@ export async function startMountedThreeActivityCommunity(
         }
       | undefined;
     const databaseRoot = join(stateBase, "database");
-    const recognitionStates = new Map<
-      string,
-      {
-        state: "ready" | "committing" | "committed";
-        recordingId: string;
-        postingSha256: string | null;
-        publicationSha256: string | null;
-      }
-    >();
-
-    const handleRecognition = async (
-      pathname: string,
-      rawBody: Buffer,
-    ): Promise<Response> => {
-      const wire = JSON.parse(rawBody.toString("utf8")) as {
-        authorization: {
-          namespace: string;
-          profileSha256: string;
-          action: string;
-          communityId: string;
-          configurationRevision: number;
-        };
-        body: { jobId: string; posting?: unknown };
-      };
-      const jobId = wire.body.jobId;
-      const obligation = await readSqliteRow<{
-        intent_sha256: string;
-        reservation_id: string;
-      }>(
-        databaseRoot,
-        "SELECT intent_sha256, reservation_id FROM publication_catalog_obligations WHERE job_id=?",
-        [jobId],
-      );
-      assert.ok(obligation, `missing catalog obligation for job ${jobId}`);
-      const current = recognitionStates.get(jobId) ?? {
-        state: "ready" as const,
-        recordingId: hashText(`mounted-recording:${jobId}`),
-        postingSha256: null,
-        publicationSha256: null,
-      };
-      let purpose:
-        | "accepted_intent"
-        | "posting_bound"
-        | "publication_promoted" = "accepted_intent";
-      if (pathname === "/v1/reservations") {
-        recognitionStates.set(jobId, current);
-      } else if (pathname === "/v1/reservations/bind") {
-        current.state = "committing";
-        current.postingSha256 = hashJson(wire.body.posting);
-        recognitionStates.set(jobId, current);
-        purpose = "posting_bound";
-      } else if (pathname === "/v1/reservations/commit") {
-        current.state = "committed";
-        current.postingSha256 = hashJson(wire.body.posting);
-        current.publicationSha256 = hashText(`mounted-publication:${jobId}`);
-        recognitionStates.set(jobId, current);
-        purpose = "publication_promoted";
-      } else if (pathname === "/v1/reservations/status") {
-        purpose = "accepted_intent";
-      } else {
-        return new Response("not_found", { status: 404 });
-      }
-      const issuedAt = Math.floor(Date.now() / 1000);
-      const receipt = await signReservation(operatorSignerAccount, {
-        schema: "pirate.recognition-reservation-receipt/1",
-        purpose,
-        namespace: recognitionPin.namespace,
-        profileSha256: recognitionPin.sha256,
-        communityId: expectedCommunityId,
-        configurationRevision: wire.authorization.configurationRevision,
-        requestSha256: hashJson(wire),
-        intentSha256: obligation.intent_sha256,
-        reservationId: obligation.reservation_id,
-        recordingId: current.recordingId,
-        state: current.state,
-        recordingState: "ready",
-        postingSha256: current.postingSha256,
-        publicationSha256: current.publicationSha256,
-        issuedAt,
-        expiresAt: issuedAt + 60,
-      });
-      return Response.json({ receipt });
-    };
+    const handleRecognition = mountedRecognition(databaseRoot, recognitionPin, expectedCommunityId, operatorSignerAccount);
 
     const { peer: fixturePeer, cleanup: cleanupPeer } = await ensureRfc1918Peer();
     cleanups.push(cleanupPeer);

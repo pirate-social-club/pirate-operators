@@ -1,14 +1,52 @@
 # Unattended Wizard and first-song rehearsal
 
 Use a disposable Linux test environment with the integration suite's locked
-dependencies, compiled Foundry artifacts, Anvil, FFmpeg, Chromium and the web
-app's Playwright install. The harness needs a writable private runtime parent
+dependencies, compiled Foundry artifacts, Anvil, FFmpeg, Chromium and the locked
+Playwright dependencies for both the web app and the community Wizard.
+The harness needs a writable private runtime parent
 under `/run` for its sockets. No wallet connection, funded key, public endpoint
 or service credential is needed for the following checks. Use a quiet runner
 and keep the test files serial so uploads and rendering get their usual time
 budgets.
 
-Run from the repository root on the prepared runner.
+## From an empty installation to playback
+
+Run the browser journey from the repository root on the prepared runner.
+
+```sh
+node --test test/lab/paired-wizard.ts
+```
+
+The test opens the paired operator in Chromium, saves generated storage and
+speech credentials and drives the built Wizard. It uses the signing page
+and wallet SDK with a local substitute for the wallet iframe. Five popups
+cover connection, three signatures and one atomic activation transaction.
+Only the test process has the disposable signing key. A deliberate refusal
+also checks that reloading resumes installation without a duplicate signature.
+
+The test checks for an empty feed, signs in with the contract account and
+uploads a new MP3, vocals, instrumental and lyrics through the mounted HTTP
+routes. Chromium opens the built community app through the HTTPS ingress,
+plays that post and pauses it. The same post must reach automatic alignment,
+Study, Karaoke and an on-chain Dance verdict on the local chain. The test
+restarts the community process, storage service and renderer, then verifies
+the published proof and audio bytes again.
+
+Expect `paired-wizard-browser-live`, `d1-mounted-song-published`,
+`mounted-browser-playback` and `paired-song-activities-recovered`, followed
+by a passing test. Compare the post IDs and the activation hashes across
+these records. Repeating the command starts with a new installation.
+
+DNS verification uses fixture records. The local process harness starts
+workerd and proxies TLS. The external registrar, managed publishing,
+recognition, storage and speech providers are simulated. The browser test
+does not exercise a real wallet, systemd, Docker, public certificates,
+a live registration or third-party accounts.
+
+## Focused checks
+
+Use the following command for the independent enrollment, account, paired
+HTTP and mounted-activity checks.
 
 ```sh
 node --test --test-concurrency=1 \

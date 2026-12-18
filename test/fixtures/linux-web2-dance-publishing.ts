@@ -197,8 +197,10 @@ export async function attachDancePublishing(input: {
   };
 }
 
+// A paired installation supplies its generated fixture credential through
+// the real Wizard. Preconfigured mounted installations save it here.
 export async function provisionDanceStorage(
-  stateRoot: string,
+  stateRoot: string | null,
   lease: Web2RuntimeBindingInputs["lease"],
   channel: CommunityPackageStorage["channel"],
   ipfsDocs: Map<string, Uint8Array>,
@@ -257,23 +259,26 @@ export async function provisionDanceStorage(
     return new Response(null, { status: 404 });
   };
   const media = { channel, keyRef: "community-media", keyGeneration: 1, send };
-  const vault = await openCommunityMediaVault({
-    ...media,
-    stateRoot,
-    lease,
-    installationId: lease.installationId,
-  });
-  try {
-    const saved = await vault.checkAndSave({
-      requestId: hashText("dance-media-vault-save").slice(2),
-      token,
-      baseGeneration: null,
+  if (stateRoot !== null) {
+    const vault = await openCommunityMediaVault({
+      ...media,
+      stateRoot,
+      lease,
+      installationId: lease.installationId,
     });
-    assert.equal(saved.state, "saved");
-  } finally {
-    vault.dispose();
+    try {
+      const saved = await vault.checkAndSave({
+        requestId: hashText("dance-media-vault-save").slice(2),
+        token,
+        baseGeneration: null,
+      });
+      assert.equal(saved.state, "saved");
+    } finally {
+      vault.dispose();
+    }
   }
   return {
+    fixtureCredential: token,
     storageInputs: {
       ...media,
       publisherKey: { reference: "community-publisher", generation: 1 },
