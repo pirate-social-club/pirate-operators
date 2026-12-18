@@ -2,6 +2,10 @@
 
 This document describes `deploy/linux/web2-upgrade-prepare.ts` and its CLI entrypoint `deploy/linux/web2-upgrade-prepare-cli.ts`. The tool prepares and verifies a Linux Web2 upgrade candidate completely offline before stopping any running container or mutating installation state.
 
+## Wizard Telegram approval
+
+For a Wizard-managed Telegram target, put the current bot identity in `candidate.expectedTelegram` before approval. Use the string `botId` and integer `generation` from the independently verified connected bot. For a disconnected bot, use `disconnected` set to true and its integer `generation`. Only a new installation has generation zero. Derive the signed parameters digest with the same object under `expectedTelegram`. Omit that property for targets without Wizard Telegram. The unsigned operation and plan also bind the selection. Verify the generated operation is unchanged during handoff to the upgrade CLI. Preserve the effective Telegram API origin during upgrades.
+
 ## Purpose and Trust Model
 
 The preparation tool validates an existing installation, verifies an external independent release approval, compares two independently produced candidate build bundles for reproducibility without extracting archives to disk, validates schema migration and policy continuity, checks signing admission lineage, and writes private review and execution artifacts into a fresh exclusive output directory.

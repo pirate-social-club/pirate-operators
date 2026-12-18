@@ -20,7 +20,7 @@ Phone-host configuration requirements:
 2. Never set `allowHeadlessWithoutServiceBoot: true` in a phone-host configuration. That flag is exclusively for headless deployments that have no persisted `web2-local-installation.json` boot entry.
 3. Keep `fixtureTransport` absent from every phone-host graph and signed policy.
 4. Keep `readback.timeoutMs` at `60000` or higher (bounded up to `120000` ms) for real upstream readiness, and supply `readback.sessionCookieFile` only as a runtime-only mode-`0600` file so session cookies are never written into persisted journals or receipts.
-5. Keep `service-secrets/backend.json` (exact 17 keys), `web2-runtime-profile.json`, `web2-local-installation.json`, and all control/backup directories mode `0700`/`0600`.
+5. Keep `service-secrets/backend.json`, `web2-runtime-profile.json` and `web2-local-installation.json` at mode `0600` and control and backup directories at `0700`. Preserve the 18-key backend including `speech`. The older 17-key form lacks `speech` and requires a recognized compatible bootstrap. Do not remove a speech binding.
 
 ## Inspect local pin purchases
 
@@ -38,7 +38,25 @@ The control service owns `community-dance-renderer.sock` and must be stopped fir
 
 A renderer is recognised by the configuration file it was started with. If a running renderer's file is missing, unreadable or malformed, and that renderer may be this installation's, the command and the control service both refuse with `community_dance_renderer_ownership_uncertain` and end nothing. Find it with `pgrep -af community-dance-renderer-main.ts`, stop it by hand once you know whose it is, and retry.
 
-Point the managed key agent's `bindingPolicyFile` at the successor policy for the upgrade, and at the prior policy again after a rollback or restore. The plan it signs names that policy's digest, and it refuses any other. The operator command then ends with `key_channel_incomplete`, generation N keeps running, and correcting the file and retrying is enough.
+### Switch the installed agent and Telegram listener
+
+The original provisioning issuer at `78e09402` only accepts generation 1. Before scheduling downtime, verify the issuer can produce independently approved successor records. Keep the original signed plan, bootstrap, policy, configuration and units intact. A Wizard practice template activated after installation must remain unchanged. Omit static practice from the candidate.
+
+1. Confirm the issuer signatures, independent release approval, and the controller commitment against the registered account. Prepare a separate private agent configuration for the successor, using distinct `bootstrapFile` and `bindingPolicyFile` paths and the same dedicated agent control directory. Add the five `upgrade` fields below. Compute them from reviewed inputs independently of the writable operation journal.
+2. For Wizard Telegram, supply `candidate.expectedTelegram` in both preparation passes. Set it to the independently recorded string `botId` and integer `generation` for a connected bot, or to `disconnected` set to true and the observed generation for an unconnected installation. Generation zero means a fresh installation. Include this object under `expectedTelegram` in the approved parameters and use the generated operation unchanged. Verify both private generation files and the active identity before stop. Keep the API origin, Wizard directory, Telegram state root and socket path unchanged. A headless operator must supply the external listener and verify custody separately.
+3. Use the successor release's `web2-host-agent-cli.ts --action emit-unit` with the new configuration. Compare the emitted `gen-N-<unit>` file to the approved successor. Save the previous unit and configuration. Stop the control service before the agent because a running client pins its socket. Install the successor unit under the unchanged systemd name, reload systemd, verify with `--action verify-unit` and start the agent. Keep the control service stopped during the operation.
+4. Run the upgrade with the successor CLI. The agent issues the four successor records only during the matching prepared phase. The install plan must name `web2-upgrade-admission.json` and `web2-upgrade-bound-runtime.json`. The CLI supplies the private listener while the service is stopped. Completed replay checks the local receipt before opening it. A reachable socket alone can report a disconnected bot.
+5. After promotion restart the control service on the successor release. Verify bot identity and generation again and confirm the agent retains original activation authority only. On a permitted rollback or restore, stop the successor agent before restarting the old service. Restore the retained unit, configuration and bootstrap, reload, verify and start the previous agent first. Recheck the socket, service and bot after every restart. Never change records to force a rollback past `starting`.
+
+| Agent configuration field under `upgrade` | Input to `canonicalDigest` |
+| --- | --- |
+| `originalPlanDigest` | Verified original plan body from `web2-original.json` |
+| `priorPolicyDigest` | Full signed predecessor policy |
+| `successorPolicyDigest` | Full signed successor policy |
+| `successorBootstrapDigest` | Full signed successor bootstrap |
+| `controllerApprovalDigest` | Commitment returned by `parseInstallationPlanCommitment` |
+
+### Preserve installed capabilities
 
 The successor must keep what stored records depend on. These are refused before anything stops:
 
@@ -52,11 +70,14 @@ The successor must keep what stored records depend on. These are refused before 
 | `web2_upgrade_dance_renderer_socket_changed` | The directory of the readback key, which also holds the Dance renderer's socket |
 | `web2_upgrade_pirate_names_changed` | The registered `.pirate` names identity or its key |
 | `web2_upgrade_telegram_changed`, `web2_upgrade_live_changed` | An enabled feature was dropped or moved |
-| `web2_upgrade_private_practice_template_unsupported` | Practice comes from a template activated outside the signed policy |
+| `web2_prepare_private_practice_template_changed`, `web2_upgrade_private_practice_template_changed` | The successor omits or changes the prior signed template |
+| `web2_private_practice_template_conflict` | A policy combines static private practice with a template |
 
 After a completed upgrade, start the control service with the successor's release. The generation N service refuses to run with `web2_service_stale_policy_after_upgrade`. The Wizard journal keeps naming the reselection that installed generation N, and stays valid.
 
 ## Immediate-Failure Restore Scope (`--action restore-backup`)
+
+For a Wizard installation already at configuration revision 2, do not plan on cold generation 1 recovery. Keep member traffic blocked. A recreated predecessor has a new container ID. Before accepting recovery, verify both applied activation receipts against the running container, the confirmed sidecar and the next preflight. A database restore and successful content readback alone cannot establish that continuity. Preserve the journals and signed records if verification fails.
 
 `--action restore-backup` is an immediate-failure recovery tool for abandoning a failed or unacceptable schema upgrade after the forward-only `starting` boundary (where `--action rollback` is permanently refused with `web2_upgrade_rollback_past_start_boundary`), strictly before opening the upgraded host to members. It is not a general rollback mechanism after sustained post-upgrade traffic, and it cannot restore a cold-started generation-1 public endpoint once either generation 1's signed policy/host admission has expired or configuration revision 2 has been published on chain.
 
