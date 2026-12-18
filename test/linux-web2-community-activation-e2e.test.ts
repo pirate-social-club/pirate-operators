@@ -1517,7 +1517,46 @@ test(
         "<!doctype html><html><body>Community</body></html>",
       );
 
-      const hostnameOrigin = new URL(ORIGIN).hostname;
+      const directoryDeployment = {
+        schema: "pirate.web2-directory/3" as const,
+        chainId: CHAIN_ID,
+        directory: directory.address,
+        directoryCodeHash: dirCodeHash,
+        directoryAbiSha256: directoryV3Build.abiSha256,
+        sourceCommit: "aef30d0cbcdd8f10dd884ffa988292561c7e8267",
+        deploymentBlock: directory.block,
+      };
+      const wizardNotice = "Web2 community activation e2e notice.";
+      const wizardPolicy = parsePolicyDocument(
+        policyDocument({
+          schema: "pirate.hosted-enrollment-policy/1",
+          pilotId: "pirate-stage-activation",
+          serviceOrigin: "https://registrar.activation.invalid",
+          deployment: directoryDeployment,
+          registrar: registrarAccount.address.toLowerCase() as Address,
+          funder: registrarAccount.address.toLowerCase() as Address,
+          ...stagingEnrollment,
+          noticeSha256: hashText(wizardNotice),
+          broadcastRetrySeconds: 60,
+          registrationGas: "8000000",
+          topupGas: "100000",
+          maxFeePerGas: mounted ? "2000000" : "2000000000",
+          extraFeeCeiling: "0",
+          extraFeeField: "none",
+          globalCeiling: "1000000000000000000",
+          communityCeiling: "100000000000000000",
+          recipientCeiling: "50000000000000000",
+        }),
+      );
+      const nameKind = process.env.PIRATE_TEST_PAIRED_NAME;
+      assert.ok(nameKind === undefined || (browserLab && (nameKind === "hns" || nameKind === "ens")));
+      const named = nameKind
+        ? await (await import("./fixtures/paired-named-origin.ts")).pairedNamedOrigin(
+            sandbox, wizardPolicy, installationId, nameKind, undefined, controllerAddress,
+          )
+        : undefined;
+      const communityOrigin = named?.origin ?? ORIGIN;
+      const hostnameOrigin = new URL(communityOrigin).hostname;
       const tls = await generateSelfSignedTls(certsDir, hostnameOrigin);
       await writeFile(
         join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
@@ -1587,32 +1626,36 @@ test(
       // FFmpeg 6.1 transcoding execute end-to-end with zero simulated renderer.
       const mediaFixtureDir = join(sandbox, "media-fixtures");
       await mkdir(mediaFixtureDir, { recursive: true, mode: 0o700 });
-      const songMp3Path = join(mediaFixtureDir, "song-30s-48k.mp3");
       const danceMp4Path = join(mediaFixtureDir, "capture-7s.mp4");
-      await execFileAsync(
-        "ffmpeg",
-        [
-          "-v",
-          "error",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=440:sample_rate=48000:duration=30",
-          "-ac",
-          "2",
-          "-c:a",
-          "libmp3lame",
-          "-b:a",
-          "128k",
-          "-write_xing",
-          "0",
-          "-id3v2_version",
-          "0",
-          songMp3Path,
-        ],
-        { timeout: 30_000, maxBuffer: 256 * 1024 },
-      );
+      async function renderTone(label: string, frequency: number) {
+        const output = join(mediaFixtureDir, label + "-30s-48k.mp3");
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=" + frequency + ":sample_rate=48000:duration=30",
+            "-ac",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-write_xing",
+            "0",
+            "-id3v2_version",
+            "0",
+            output,
+          ],
+          { timeout: 30_000, maxBuffer: 256 * 1024 },
+        );
+        return new Uint8Array(await readFile(output));
+      }
+      const audioBytes = await renderTone("song", 440);
       await execFileAsync(
         "ffmpeg",
         [
@@ -1635,7 +1678,6 @@ test(
         ],
         { timeout: 30_000, maxBuffer: 256 * 1024 },
       );
-      const audioBytes = new Uint8Array(await readFile(songMp3Path));
       const danceVideoBytes = new Uint8Array(await readFile(danceMp4Path));
       const audioProbe = await readMp3Probe(
         new Response(audioBytes).body!,
@@ -1684,6 +1726,9 @@ test(
       const issuedSpeechTokens = new Set<string>();
       let speechWsHits = 0;
       let speechProxyHits = 0;
+      let guestRecording: Uint8Array | undefined;
+      let guestSpeechCalls = 0;
+      let studyTranscript: string | undefined;
       const managedProfileHash = hashText("activation-e2e-managed-profile/1");
       let activeOwnerGrant: {
         grant: OwnerBudgetGrant;
@@ -1752,7 +1797,14 @@ test(
         }
         if (request.method === "POST" && url.pathname === "/v1/speech-to-text") {
           speechProxyHits++;
-          return Response.json({ text: firstStudyLineText });
+          if (guestRecording) {
+            const audio = (await request.formData()).get("file");
+            assert.ok(audio instanceof Blob);
+            if (Buffer.from(await audio.arrayBuffer()).equals(guestRecording)) guestSpeechCalls++;
+          }
+          const text = studyTranscript ?? firstStudyLineText;
+          studyTranscript = undefined;
+          return Response.json({ text });
         }
         if (
           request.method === "POST" &&
@@ -2004,7 +2056,7 @@ test(
             keyGeneration: "gen-1",
             dailyUnits: 50,
             websiteStudyReservedUnits: 10,
-            telegramTrialUnits: 0,
+            telegramTrialUnits: mounted ? 1 : 0,
           },
           speechBudget: { service: "operator", className: "SpeechBudget" },
           karaokeOperator: {
@@ -2013,7 +2065,7 @@ test(
             address: operatorSignerAccount.address.toLowerCase() as Address,
             issuerAddress:
               communityKaraokeSignerAccount.address.toLowerCase() as Address,
-            origin: ORIGIN,
+            origin: communityOrigin,
             communityAddress:
               controllerAccount.address.toLowerCase() as Address,
             paymentChainId: CHAIN_ID,
@@ -2102,12 +2154,12 @@ test(
         ingressHttpsPort,
         upstreamHttpsPort,
         tls.certPath,
-        new URL(ORIGIN).host,
+        new URL(communityOrigin).host,
         hostnameOrigin,
       );
       const ingress: PublicIngress = {
         schema: "pirate.linux-public-ingress/1",
-        origin: ORIGIN,
+        origin: communityOrigin,
         upstream: `https://127.0.0.1:${upstreamHttpsPort}`,
         upstreamServerName: hostnameOrigin,
         upstreamCaFile: tls.certPath,
@@ -2153,7 +2205,7 @@ test(
         privateRuntimeDirectory,
       );
 
-      const bot = mounted ? (await import("./fixtures/paired-telegram.ts")).pairedTelegram(ORIGIN, stateBase) : undefined;
+      const bot = mounted ? (await import("./fixtures/paired-telegram.ts")).pairedTelegram(communityOrigin, stateBase) : undefined;
       if (bot) await mkdir(bot.policy.stateRoot, { mode: 0o700 });
       const bindingPolicyBody: Web2RuntimeBindingPolicy = {
         schema: "pirate.web2-runtime-binding-policy/1",
@@ -2163,7 +2215,7 @@ test(
         generation: 1,
         issuedAt: Date.now() - 60_000,
         expiresAt: Date.now() + 86_400_000,
-        origin: ORIGIN,
+        origin: communityOrigin,
         hostFingerprint,
         preassignedCommunityKey,
         privatePracticeTemplate,
@@ -2227,7 +2279,7 @@ test(
           allowedOrigins: [
             ...(mounted ? [recognitionBody.origin] : []),
             ...(rewards?.allowedOrigins ?? []),
-            ORIGIN,
+            communityOrigin,
             "https://rpc.test",
             "https://ipfs.test",
             "https://managed.local.test",
@@ -2482,37 +2534,6 @@ test(
           new Request(new URL(u.pathname, "https://ipfs.test"), request),
         );
       };
-      const directoryDeployment = {
-        schema: "pirate.web2-directory/3" as const,
-        chainId: CHAIN_ID,
-        directory: directory.address,
-        directoryCodeHash: dirCodeHash,
-        directoryAbiSha256: directoryV3Build.abiSha256,
-        sourceCommit: "aef30d0cbcdd8f10dd884ffa988292561c7e8267",
-        deploymentBlock: directory.block,
-      };
-      const wizardNotice = "Web2 community activation e2e notice.";
-      const wizardPolicy = parsePolicyDocument(
-        policyDocument({
-          schema: "pirate.hosted-enrollment-policy/1",
-          pilotId: "pirate-stage-activation",
-          serviceOrigin: "https://registrar.activation.invalid",
-          deployment: directoryDeployment,
-          registrar: registrarAccount.address.toLowerCase() as Address,
-          funder: registrarAccount.address.toLowerCase() as Address,
-          ...stagingEnrollment,
-          noticeSha256: hashText(wizardNotice),
-          broadcastRetrySeconds: 60,
-          registrationGas: "8000000",
-          topupGas: "100000",
-          maxFeePerGas: mounted ? "2000000" : "2000000000",
-          extraFeeCeiling: "0",
-          extraFeeField: "none",
-          globalCeiling: "1000000000000000000",
-          communityCeiling: "100000000000000000",
-          recipientCeiling: "50000000000000000",
-        }),
-      );
       const chainAuthority = {
         client: chainClient,
         send: contentTransport,
@@ -2527,13 +2548,13 @@ test(
       };
 
       const callIngress = (path: string, init: RequestInit = {}) =>
-        callHttpsListener(ingressHttpsPort, ORIGIN, tls.certPem, path, init);
+        callHttpsListener(ingressHttpsPort, communityOrigin, tls.certPem, path, init);
       const enrollmentService = await pairedEnrollment({
         rpc: rpcProxy.url,
         policy: wizardPolicy,
         registrar: registrarAccount,
         communityId: expectedCommunityId,
-        origin: ORIGIN,
+        origin: communityOrigin,
         configuration: (uri) =>
           contentTransport(new Request("https://ipfs.test/ipfs/" + uri.slice("ipfs://".length))),
         ingress: callIngress,
@@ -2785,24 +2806,27 @@ test(
         return canonicalDigest(body);
       };
 
-      const dnsDir = join(wizardStateDir, "dns");
-      await mkdir(dnsDir, { recursive: true, mode: 0o700 });
-      let dnsTxt = "";
-      const dns = await createWeb2DnsSetup({
-        directory: dnsDir,
-        serverIpv4: "203.0.113.10",
-        resolver: {
-          resolveTxt: async () => [[dnsTxt]],
-          resolve4: async () => ["203.0.113.10"],
-          resolve6: async () => [],
-        },
-      });
-      await dns.select({
-        name: "Launch Activation Community",
-        hostname: hostnameOrigin,
-      });
-      dnsTxt = dns.snapshot().challenge!.value;
-      await dns.check();
+      let dns: Awaited<ReturnType<typeof createWeb2DnsSetup>> | undefined;
+      if (!named) {
+        const dnsDir = join(wizardStateDir, "dns");
+        await mkdir(dnsDir, { recursive: true, mode: 0o700 });
+        let dnsTxt = "";
+        dns = await createWeb2DnsSetup({
+          directory: dnsDir,
+          serverIpv4: "203.0.113.10",
+          resolver: {
+            resolveTxt: async () => [[dnsTxt]],
+            resolve4: async () => ["203.0.113.10"],
+            resolve6: async () => [],
+          },
+        });
+        await dns.select({
+          name: "Launch Activation Community",
+          hostname: hostnameOrigin,
+        });
+        dnsTxt = dns.snapshot().challenge!.value;
+        await dns.check();
+      }
 
       const storage = browserLab ? await provisionDanceStorage(null, lease, keyClient, ipfsDocs) : undefined;
       const openPublishingReader = () => createWeb2PublishingSetup(wizardStateDir, {
@@ -2820,8 +2844,8 @@ test(
         ...storage.storageInputs,
         canonicalTransport: async (request) => {
           const url = new URL(request.url);
-          assert.equal(url.origin, ORIGIN);
-          return callHttpsListener(upstreamHttpsPort, ORIGIN, tls.certPem, url.pathname + url.search, {
+          assert.equal(url.origin, communityOrigin);
+          return callHttpsListener(upstreamHttpsPort, communityOrigin, tls.certPem, url.pathname + url.search, {
             method: request.method,
             headers: request.headers,
             body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
@@ -2856,7 +2880,7 @@ test(
         signingOrigin: pairingAssets?.origin ?? "https://account.megaeth.com",
         signingClosureSha256: pairingAssets?.digest,
         signingPreflightTransport: pairingAssets?.transport,
-        dns,
+        ...(named ? { hostedOrigin: named.forInstallation(installationId) } : { dns }),
         deployment: {
           rpcUrl: "https://rpc.test",
           posts: {
@@ -2908,7 +2932,7 @@ test(
         policy: wizardPolicy,
         controller: controllerAddress,
         publisher: publisherAccount.address.toLowerCase() as Address,
-        origin: ORIGIN,
+        origin: communityOrigin,
         communityKey: preassignedCommunityKey,
         installationId,
         host: {
@@ -2934,7 +2958,7 @@ test(
           const code = nonce.toString("base64url");
           const ui = browserLab && pairingAssets && storage
             ? await browserLab.connectBrowser({
-                assets: pairingAssets, origin: paired.origin, code, scope, key: controllerOwner,
+                assets: pairingAssets, origin: paired.origin, code, scope, named, key: controllerOwner,
                 storage: storage.fixtureCredential, speech: SIM_API_KEY, cleanups, bot: bot?.fixture,
               }) : undefined;
           const operator = ui?.operator ?? await pairStagingWizard(paired.origin, code);
@@ -3701,14 +3725,14 @@ test(
       // ERC-1271 code; the owner key alone must not sign in as the controller.
       const ownerKeyChallenge = await callIngress("/api/auth/challenge", {
         method: "POST",
-        headers: { origin: ORIGIN, "content-type": "application/json" },
+        headers: { origin: communityOrigin, "content-type": "application/json" },
         body: JSON.stringify({ address: controllerAddress }),
       });
       assert.equal(ownerKeyChallenge.status, 200, await ownerKeyChallenge.clone().text());
       const keyChallenge = (await ownerKeyChallenge.json()) as { id: string; message: string };
       const byOwnerKey = await callIngress("/api/auth/verify", {
         method: "POST",
-        headers: { origin: ORIGIN, "content-type": "application/json" },
+        headers: { origin: communityOrigin, "content-type": "application/json" },
         body: JSON.stringify({
           id: keyChallenge.id,
           signature: await controllerOwner.signMessage({ message: keyChallenge.message }),
@@ -3718,7 +3742,7 @@ test(
       const signIn = async (acct: Pick<LocalAccount, "address" | "signMessage">) => {
         const chRes = await callIngress("/api/auth/challenge", {
           method: "POST",
-          headers: { origin: ORIGIN, "content-type": "application/json" },
+          headers: { origin: communityOrigin, "content-type": "application/json" },
           body: JSON.stringify({ address: acct.address }),
         });
         assert.equal(chRes.status, 200, await chRes.clone().text());
@@ -3726,7 +3750,7 @@ test(
         const sig = await acct.signMessage({ message: ch.message });
         const verRes = await callIngress("/api/auth/verify", {
           method: "POST",
-          headers: { origin: ORIGIN, "content-type": "application/json" },
+          headers: { origin: communityOrigin, "content-type": "application/json" },
           body: JSON.stringify({ id: ch.id, signature: sig }),
         });
         assert.equal(verRes.status, 200, await verRes.clone().text());
@@ -3761,20 +3785,29 @@ test(
 
       let verifyUploadedSong: ((label: string) => Promise<void>) | undefined;
       if (ui) {
-        assert.ok(player && installedStorage);
-        const { publishMountedSong } = await import("./fixtures/linux-web2-mounted-three-activity-journey.ts");
+        assert.ok(player && mounted && installedStorage);
+        const { verifyMountedPublication } = await import("./fixtures/linux-web2-mounted-three-activity-journey.ts");
+        const { publishBrowserSong } = await import("./fixtures/paired-browser-post.ts");
         const empty = await callIngress("/api/feed");
         assert.equal(empty.status, 200, await empty.clone().text());
         assert.deepEqual((await empty.json() as { posts: unknown[] }).posts, []);
-        const song = await publishMountedSong(
-          { origin: ORIGIN, call: callIngress, songBytes: audioBytes }, ownerReviewer, lyricsManifest.sourceText,
+        const instrumentalBytes = await renderTone("instrumental", 330);
+        const vocalBytes = await renderTone("vocals", 660);
+        const published = await publishBrowserSong({
+          origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem,
+          title: mounted.MOUNTED_SONG_TITLE, lyrics: lyricsManifest.sourceText,
+          audio: audioBytes, instrumental: instrumentalBytes, vocals: vocalBytes,
+          controller: controllerAddress, signMessage: (message) => controllerAccount.signMessage({ message }),
+        });
+        const song = await verifyMountedPublication(
+          { call: callIngress, songBytes: audioBytes }, published.postId, published.resumedFromUncertain,
         );
         songPostId = song.postId;
         verifyUploadedSong = song.verifyPublicSongReadback;
         await player.playMountedSong({
-          community: { origin: ORIGIN, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem },
+          community: { origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem },
           postId: songPostId,
-          audioUrl: `${ORIGIN}/api/public/posts/${songPostId}/audio`,
+          audioUrl: `${communityOrigin}/api/public/posts/${songPostId}/audio`,
         });
         const deadline = Date.now() + 45_000;
         let automatic: KaraokeManifest | undefined;
@@ -3796,12 +3829,21 @@ test(
         );
         assert.equal(alignment?.state, "complete");
         assert.ok(mounted && bot && telegram);
-        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE);
+        const recording = join(mediaFixtureDir, "guest.ogg");
+        await execFileAsync("ffmpeg", [
+          "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=2",
+          "-ac", "1", "-c:a", "libopus", "-b:a", "24k", recording,
+        ], { timeout: 30_000 });
+        guestRecording = new Uint8Array(await readFile(recording));
+        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE, {
+          postId: songPostId, firstLine: firstStudyLineText, voice: guestRecording,
+          speechCalls: () => guestSpeechCalls,
+        });
       }
 
       // Select the published song for Dance via authorized HTTP endpoint.
       const danceHeaders = (u: typeof learner) => ({
-        origin: ORIGIN,
+        origin: communityOrigin,
         cookie: u.cookie,
         "x-csrf-token": u.csrf,
         "x-dance-account": u.accountId,
@@ -3845,7 +3887,7 @@ test(
         const askToAlign = (signature: Hex) =>
           callIngress("/api/operator/song-alignment", {
             method: "POST",
-            headers: { origin: ORIGIN, "content-type": "application/json" },
+            headers: { origin: communityOrigin, "content-type": "application/json" },
             body: JSON.stringify({ request: alignReq, signature }),
           });
         // The controller is a contract account, so its own code answers for it.
@@ -3867,7 +3909,7 @@ test(
 
       // 11. Run one Study spoken answer and verify durable readback.
       const studyHeaders = {
-        origin: ORIGIN,
+        origin: communityOrigin,
         cookie: learner.cookie,
         "x-csrf-token": learner.csrf,
         "x-study-account": learner.wallet,
@@ -3913,8 +3955,12 @@ test(
       const openedAttempt = (await openAttemptRes.json()) as {
         attempt: StudyAttempt;
       };
-      const fakeStudyAudio = new Uint8Array(40_000);
-      fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
+      const studyRecording = join(mediaFixtureDir, "study.webm");
+      await execFileAsync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "sine=frequency=550:sample_rate=48000:duration=1",
+        "-ac", "1", "-c:a", "libopus", "-b:a", "48k", studyRecording,
+      ], { timeout: 30_000 });
+      const studyAudio = new Uint8Array(await readFile(studyRecording));
       const studySubmitRes = await callIngress(
         `/api/study/lessons/${startedLesson.lessonId}/attempts/${openedAttempt.attempt.attemptId}/audio`,
         {
@@ -3924,7 +3970,7 @@ test(
             "content-type": "audio/webm",
             "x-study-duration-ms": "1000",
           },
-          body: fakeStudyAudio,
+          body: studyAudio,
         },
       );
       assert.equal(
@@ -3951,10 +3997,23 @@ test(
         "Study result must appear on /api/public/study/results",
       );
 
+      // The paired browser path continues with every remaining line and
+      // reopens the completed private lesson after the host restart.
+      let completedStudy: { lines: number; verifyRestart(): Promise<void> } | undefined;
+      if (ui) {
+        const { finishMountedStudy } = await import("./fixtures/linux-web2-mounted-three-activity-journey.ts");
+        completedStudy = await finishMountedStudy({
+          call: callIngress,
+          setNextStudyTranscript(text) { studyTranscript = text; },
+          headers: studyHeaders, initial: studyGraded.lesson, postId: songPostId, audio: studyAudio,
+        });
+        assert.ok(completedStudy.lines > 1);
+      }
+
       // 12. Run one Karaoke take over real TLS WSS to workerd's upstream listener
       //     (directly via workerd TLS port so WSS Upgrade reaches workerd cleanly).
       const rewardUsers = {
-        call: callIngress, origin: ORIGIN, operator: ownerReviewer, learner, offerId: "offer_paired_karaoke_01",
+        call: callIngress, origin: communityOrigin, operator: ownerReviewer, learner, offerId: "offer_paired_karaoke_01",
       };
       const offerWindow = rewards?.window(Math.ceil(expectedKaraokeManifest.lines.at(-1)!.endMs) + 1_000);
       if (rewards && offerWindow) {
@@ -3973,7 +4032,7 @@ test(
       const ticketId = ticketData.ticket.body.ticketId;
       const attemptSocket = await openHttpsKaraokeSocket(
         upstreamHttpsPort,
-        ORIGIN,
+        communityOrigin,
         tls.certPem,
         ticketId,
         ticketData.proof,
@@ -4506,6 +4565,11 @@ test(
 
       if (verifyUploadedSong) {
         await verifyUploadedSong("paired-restart");
+        assert.ok(completedStudy);
+        await completedStudy.verifyRestart();
+        console.log(JSON.stringify({
+          event: "paired-study-recovered", postId: songPostId, lines: completedStudy.lines, publication: "private",
+        }));
         assert.ok(rewards && rewardProof);
         await rewards.readBack({ ...rewardUsers, ...rewardProof });
         console.log(JSON.stringify({
@@ -4514,6 +4578,15 @@ test(
         }));
         assert.ok(mounted && bot && telegram);
         await bot.verifyRestart(callIngress, mounted.MOUNTED_SONG_TITLE);
+        if (named) {
+          assert.equal(named.count(), 1);
+          assert.equal(originalPlan.draft.origin, named.origin);
+          console.log(JSON.stringify({
+            event: "paired-name-recovered", address: named.address, origin: named.origin,
+            communityId: expectedCommunityId, controller: controllerAddress, postId: songPostId,
+            allocations: named.count(), registry: "fixture",
+          }));
+        }
         console.log(JSON.stringify({
           event: "paired-song-activities-recovered", communityId: expectedCommunityId, postId: songPostId,
           activation: batchTxHash, verdict: review.canonical?.transactionHash,

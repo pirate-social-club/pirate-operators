@@ -17,6 +17,21 @@ Run the browser journey from the repository root on the prepared runner.
 node --test test/lab/paired-wizard.ts
 ```
 
+To start with a Handshake TLD or an ENS name instead, run either of
+these entries separately.
+
+```sh
+node --test test/lab/paired-hns.ts
+node --test test/lab/paired-ens.ts
+```
+
+Each named run shows only the selected kind in Domains. The registry
+observation is simulated. The host verifies the controller, signs an
+allocation and uses its assigned HTTPS origin throughout installation,
+playback and restart. Check `paired-name-recovered` for one allocation
+and the same post ID. No public name, DNS record or resolver changes.
+See [name-only setup](wizard-hosted-origin.md) for the live requirements.
+
 The test opens the paired operator in Chromium, saves generated storage and
 speech credentials and drives the built Wizard. It uses the signing page
 and wallet SDK with a local substitute for the wallet iframe. Five popups
@@ -30,32 +45,39 @@ the publisher and controller proofs. The test repeats the redemption and
 checks for one consumed operation, one signature and one send attempt.
 
 After activation the operator connects a test bot through the Wizard.
-The test checks for an empty feed, signs in with the contract account and
-uploads a new MP3, vocals, instrumental and lyrics through the mounted HTTP
-routes. Chromium opens the built community app through the HTTPS ingress,
-plays that post and pauses it. The same post must reach automatic alignment,
-Study, Karaoke and an on-chain Dance verdict on the local chain. The test
-uses a Karaoke result to qualify one learner, settles a simulated offer
-and accepts a claim after simulated verification. It stops at payment
-preparation. A learner must be refused both offer creation and payment
-preparation.
+With the feed empty, Chromium signs in to the installed community with
+the contract account. The composer uploads lyrics and three distinct
+MP3 files. The test compares the master, instrumental and vocal hashes
+with the actual requests, posts the song and waits for its published link.
+A separate signed-out browser plays it through the same HTTPS ingress.
+The test checks the public proof and the first 1,024 audio bytes.
 
-The Telegram webhook must reject a bad secret. A valid `/start` update
-returns a song picker containing the new title. After restarting the host
-services and community process, the test replays the update and sends a
-new one. Only the new update may trigger another send and pin. The test
-also rechecks the audio bytes, publication proof, learner credit and
-prepared payment. There must be zero dispatch attempts.
+The Telegram webhook must reject a bad secret. The guest sends `/start`,
+selects the published song, replies to its first prompt with an Ogg Opus
+recording and receives the song link from `/website`. The speech service receives
+that recording once. After restart the test replays all four updates.
+The bot must resume at the second prompt and serve a new chat without
+repeating the original delivery, file download or transcription.
+
+The test uses the installed HTTP and WebSocket routes for automatic
+alignment, a full Study lesson, a Karaoke performance and a local
+on-chain Dance verdict. A learner qualifies through Karaoke, claims
+a simulated prize and sees the claim again after restart. The operator
+prepares a payment. The learner cannot open offers or prepare payments.
+There must be zero dispatch attempts.
 
 Expect `paired-registration-verified`, `paired-wizard-browser-live`,
-`d1-mounted-song-published` and `mounted-browser-playback`. Verify the
-restart events `paired-rewards-recovered`, `paired-telegram-recovered`
-and `paired-song-activities-recovered`, followed by a passing test.
-Compare post IDs across the records. Each run starts a fresh installation.
+`paired-browser-sign-in`, `paired-browser-song-uploaded` and
+`mounted-browser-playback`. Check `paired-telegram-voice` and the
+restart events `paired-telegram-recovered`, `paired-study-recovered`,
+`paired-rewards-recovered` and `paired-song-activities-recovered`.
+Compare the post IDs, then check that the test passed. Each run starts
+a fresh installation.
 
 DNS verification uses fixture records. The local process harness starts
 workerd and proxies TLS. Managed publishing, recognition, storage, speech,
-the Bot API and external reward services use local substitutes. These
+the Bot API and external reward services use local substitutes. FFmpeg
+generates the recordings and the test supplies the transcripts. These
 checks exclude real wallets, systemd, Docker, public certificates,
 Cloudflare edge routing, live registration and payouts.
 

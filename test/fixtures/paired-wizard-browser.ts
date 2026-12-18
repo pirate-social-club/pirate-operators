@@ -18,6 +18,7 @@ import { canonical, hashJson } from "../../packages/community/common.ts";
 import {
   OPERATOR_SIGNING_CLOSURE_SCHEMA, OPERATOR_SIGNING_CONTENT_SECURITY_POLICY, SUPPORTED_SIGNING_PURPOSES,
 } from "../../packages/community-setup/operator-signing-preflight.ts";
+import { hostedInstallationOrigin } from "../../services/hosted-origin-issuer.ts";
 import signingService, { operatorSigningClosureSha256 } from "../../services/managed-publishing-worker.ts";
 
 const pkg = new URL("../../apps/community-wizard/", import.meta.url);
@@ -81,10 +82,19 @@ export async function connectBrowser(input: {
   origin: string; code: string; assets: Awaited<ReturnType<typeof buildWizard>>;
   scope: StagingWizardScope; key: StagingControllerKey; storage: string; speech: string;
   cleanups: Array<() => Promise<void>>;
+  named?: Awaited<ReturnType<typeof import("./paired-named-origin.ts").pairedNamedOrigin>>;
   bot?: { credential: string; username: string };
 }) {
   const origin = validateLoopbackOrigin(input.origin);
-  assert.equal(input.scope.origin, "https://community.activation.example");
+  const { named } = input;
+  if (named) {
+    assert.equal(named.scope.zone, "hosted.example");
+    assert.equal(named.scope.installation.id, input.scope.installationId);
+    assert.equal(input.scope.origin, hostedInstallationOrigin(named.scope));
+    assert.equal(named.count(), 0);
+  } else {
+    assert.equal(input.scope.origin, "https://community.activation.example");
+  }
   assert.equal(input.scope.policy.serviceOrigin, "https://registrar.activation.invalid");
   const signer = stagingRequests(input.scope, input.key);
   const { chromium } = requireWizard("playwright");
@@ -168,6 +178,14 @@ export async function connectBrowser(input: {
       assert.ok((await source.page.opener()) === page);
       if (kind === "connect") return { status: "connected", network: "testnet", address: input.scope.controller };
       const view = await operator.state();
+      if (named) {
+        assert.equal(view.dns, null);
+        assert.deepEqual(view.communityAddress, named.address);
+        assert.deepEqual(view.supportedCommunityAddresses, [named.address.kind]);
+        assert.equal(view.selection?.origin, named.origin);
+        assert.equal(view.selection?.controller, input.scope.controller);
+        assert.equal(named.count(), 1);
+      }
       if (kind === "batch") {
         assert.ok(relay && !sent);
         const send = relay;
@@ -230,6 +248,25 @@ export async function connectBrowser(input: {
   await page.getByLabel("Private operator pairing code").fill(input.code);
   await press("Connect");
   await page.waitForURL(origin + "/?setup=linux-web2");
+  if (named) {
+    await page.getByLabel("Community name").fill(input.scope.name);
+    const identity = await click("identity-save", "Continue");
+    assert.equal(identity.dns, null);
+    assert.deepEqual(identity.supportedCommunityAddresses, [named.address.kind]);
+    await page.getByRole("heading", { name: "Domains", exact: true }).waitFor();
+    const ens = named.address.kind === "ens";
+    const label = ens ? "ENS name" : "Handshake TLD";
+    for (const name of ["Add Web2 domain", ens ? "Add Handshake TLD" : "Add ENS name"]) {
+      assert.equal(await page.getByRole("button", { name, exact: true }).count(), 0);
+    }
+    await press("Add " + label);
+    await page.getByLabel(label).fill(named.address.name);
+    await press("Continue");
+    await page.getByText(named.address.name, { exact: true }).waitFor();
+    await page.getByText("Not verified yet").waitFor();
+    assert.equal(named.count(), 0);
+    await press("Continue");
+  }
   await page.getByLabel("Filebase key").first().fill(input.storage);
   assert.equal((await click("storage-save", "Save")).mediaStorage?.state, "saved");
   await page.getByLabel("ElevenLabs key").first().fill(input.speech);
@@ -264,6 +301,7 @@ export async function connectBrowser(input: {
         "storage-save", "speech-save", "signing-preflight", "prepare", "authorize", "installation-prepare",
         "install", "publishing-prepare", "publishing-authorize", "publishing-attach", "activation-prepare", "activation-confirm",
       ];
+      if (named) expected.unshift("identity-save");
       if (input.bot) expected.push("telegram-connect");
       assert.deepEqual([...counts.keys()], expected);
       for (const action of expected) {

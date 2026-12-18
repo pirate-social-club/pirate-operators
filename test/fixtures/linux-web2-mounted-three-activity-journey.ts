@@ -208,10 +208,18 @@ export async function publishMountedSong(
     publishedJob,
     `mounted song publication did not reach published (phase=${lastPhase}, errorCode=${lastErrorCode ?? "none"}, resumedFromUncertain=${resumedFromUncertain})`,
   );
+  return verifyMountedPublication(community, postId, resumedFromUncertain);
+}
+
+export async function verifyMountedPublication(
+  community: Pick<Awaited<ReturnType<typeof startMountedThreeActivityCommunity>>, "call" | "songBytes">,
+  postId: Hex,
+  resumedFromUncertain: number,
+) {
   console.log(
     JSON.stringify({
       event: "d1-mounted-song-published", postId,
-      phase: lastPhase,
+      phase: "published",
       resumedFromUncertain,
       autonomous: resumedFromUncertain === 0,
     }),
@@ -258,6 +266,145 @@ export async function publishMountedSong(
   await verifyPublicSongReadback("pre-restart");
 
   return { postId, verifyPublicSongReadback, resumedFromUncertain };
+}
+
+export async function finishMountedStudy({
+  call, setNextStudyTranscript, headers, initial, postId, audio,
+}: {
+  call: (path: string, init?: RequestInit) => Promise<Response>;
+  setNextStudyTranscript(text: string): void;
+  headers: { origin: string; cookie: string; "x-csrf-token": string; "x-study-account": string };
+  initial: StudyLesson;
+  postId: Hex;
+  audio: Uint8Array<ArrayBuffer>;
+}) {
+  let lesson = initial;
+  let guard = 0;
+  while (lesson.status === "active" && lesson.current !== null) {
+    guard += 1;
+    assert.ok(guard <= 20, "Study lesson did not complete within expected lines");
+    setNextStudyTranscript(lesson.current.line.text);
+    const openAttemptRes = await call(
+      `/api/study/lessons/${lesson.lessonId}/attempts`,
+      {
+        method: "POST",
+        headers: {
+          ...headers,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          presentationNumber: lesson.current.presentationNumber,
+          takeNumber: lesson.current.takeNumber,
+        }),
+      },
+    );
+    assert.equal(
+      openAttemptRes.status,
+      200,
+      await openAttemptRes.clone().text(),
+    );
+    const openedAttempt = (await openAttemptRes.json()) as {
+      attempt: StudyAttempt;
+    };
+    const submitAttemptRes = await call(
+      `/api/study/lessons/${lesson.lessonId}/attempts/${openedAttempt.attempt.attemptId}/audio`,
+      {
+        method: "PUT",
+        headers: {
+          ...headers,
+          "content-type": "audio/webm",
+          "x-study-duration-ms": "1000",
+        },
+        body: audio,
+      },
+    );
+    assert.equal(
+      submitAttemptRes.status,
+      200,
+      await submitAttemptRes.clone().text(),
+    );
+    const graded = (await submitAttemptRes.json()) as StudyLessonSubmission;
+    assert.equal(graded.attempt.state, "assessed");
+    lesson = graded.lesson;
+  }
+  assert.equal(lesson.status, "completed");
+  assert.equal(lesson.progress.resolved, lesson.progress.total);
+  assert.equal(lesson.progress.firstPassCorrect, lesson.progress.total);
+
+  const studyPubRes = await call(
+    `/api/study/lessons/${lesson.lessonId}/publication`,
+    {
+      method: "POST",
+      headers,
+    },
+  );
+  assert.equal(studyPubRes.status, 200, await studyPubRes.clone().text());
+  const studyPub = (await studyPubRes.json()) as { state: string };
+  assert.equal(studyPub.state, "private");
+
+  const studyHistoryRes = await call(
+    `/api/study/lessons/${lesson.lessonId}/history`,
+    {
+      method: "POST",
+      headers,
+    },
+  );
+  assert.equal(
+    studyHistoryRes.status,
+    200,
+    await studyHistoryRes.clone().text(),
+  );
+
+  const verifyPublicStudy = async (label: string) => {
+    const res = await call(
+      `/api/public/study/results?wallet=${encodeURIComponent(headers["x-study-account"])}&postId=${encodeURIComponent(postId)}`,
+    );
+    assert.equal(res.status, 200, `${label}: ${await res.clone().text()}`);
+    const page = (await res.json()) as PublicStudyResultsPage;
+    assert.ok(
+      page.items.some(
+        (item) =>
+          item.lessonId === lesson.lessonId &&
+          item.status === "completed" &&
+          item.progress.firstPassCorrect === lesson.progress.total,
+      ),
+      `${label}: completed Study lesson missing on /api/public/study/results`,
+    );
+  };
+  await verifyPublicStudy("pre-restart");
+
+  async function verifyRestart() {
+    const postStudyLessonRes = await call(
+      `/api/study/lessons/${lesson.lessonId}`,
+      {
+        headers: {
+          cookie: headers.cookie,
+          "x-study-account": headers["x-study-account"],
+        },
+      },
+    );
+    assert.equal(
+      postStudyLessonRes.status,
+      200,
+      await postStudyLessonRes.clone().text(),
+    );
+    const postStudyLesson = (await postStudyLessonRes.json()) as StudyLesson;
+    assert.equal(postStudyLesson.status, "completed");
+    assert.equal(
+      postStudyLesson.progress.firstPassCorrect,
+      lesson.progress.total,
+    );
+    const postStudyHistoryRes = await call(
+      `/api/study/lessons/${lesson.lessonId}/history`,
+      {
+        method: "POST",
+        headers,
+      },
+    );
+    assert.equal(postStudyHistoryRes.status, 200);
+    await verifyPublicStudy("post-restart");
+  }
+  return { verifyRestart, lines: lesson.progress.total };
 }
 
 export const registerMountedJourney = (options: MountedJourneyOptions = {}) => test(
@@ -351,7 +498,7 @@ export const registerMountedJourney = (options: MountedJourneyOptions = {}) => t
 
       // 4. Complete a full Study lesson to status === "completed" across all lines.
       const studyHeaders = (u: SignedInUser) =>
-        writeHeaders(u, { "x-study-account": u.wallet });
+        ({ ...writeHeaders(u), "x-study-account": u.wallet });
       const studySongRes = await community.call(
         `/api/study/song?postId=${postId}`,
         {
@@ -376,104 +523,15 @@ export const registerMountedJourney = (options: MountedJourneyOptions = {}) => t
         200,
         await startLessonRes.clone().text(),
       );
-      let lesson = (await startLessonRes.json()) as StudyLesson;
+      const lesson = (await startLessonRes.json()) as StudyLesson;
       assert.ok(lesson.progress.total >= 1);
 
       const fakeStudyAudio = new Uint8Array(40_000);
       fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
-      let guard = 0;
-      while (lesson.status === "active" && lesson.current !== null) {
-        guard += 1;
-        assert.ok(guard <= 20, "Study lesson did not complete within expected lines");
-        community.setNextStudyTranscript(lesson.current.line.text);
-        const openAttemptRes = await community.call(
-          `/api/study/lessons/${lesson.lessonId}/attempts`,
-          {
-            method: "POST",
-            headers: {
-              ...studyHeaders(learner),
-              "content-type": "application/json",
-            },
-            body: JSON.stringify({
-              presentationNumber: lesson.current.presentationNumber,
-              takeNumber: lesson.current.takeNumber,
-            }),
-          },
-        );
-        assert.equal(
-          openAttemptRes.status,
-          200,
-          await openAttemptRes.clone().text(),
-        );
-        const openedAttempt = (await openAttemptRes.json()) as {
-          attempt: StudyAttempt;
-        };
-        const submitAttemptRes = await community.call(
-          `/api/study/lessons/${lesson.lessonId}/attempts/${openedAttempt.attempt.attemptId}/audio`,
-          {
-            method: "PUT",
-            headers: {
-              ...studyHeaders(learner),
-              "content-type": "audio/webm",
-              "x-study-duration-ms": "1000",
-            },
-            body: fakeStudyAudio,
-          },
-        );
-        assert.equal(
-          submitAttemptRes.status,
-          200,
-          await submitAttemptRes.clone().text(),
-        );
-        const graded = (await submitAttemptRes.json()) as StudyLessonSubmission;
-        assert.equal(graded.attempt.state, "assessed");
-        lesson = graded.lesson;
-      }
-      assert.equal(lesson.status, "completed");
-      assert.equal(lesson.progress.resolved, lesson.progress.total);
-      assert.equal(lesson.progress.firstPassCorrect, lesson.progress.total);
-
-      const studyPubRes = await community.call(
-        `/api/study/lessons/${lesson.lessonId}/publication`,
-        {
-          method: "POST",
-          headers: studyHeaders(learner),
-        },
-      );
-      assert.equal(studyPubRes.status, 200, await studyPubRes.clone().text());
-      const studyPub = (await studyPubRes.json()) as { state: string };
-      assert.equal(studyPub.state, "private");
-
-      const studyHistoryRes = await community.call(
-        `/api/study/lessons/${lesson.lessonId}/history`,
-        {
-          method: "POST",
-          headers: studyHeaders(learner),
-        },
-      );
-      assert.equal(
-        studyHistoryRes.status,
-        200,
-        await studyHistoryRes.clone().text(),
-      );
-
-      const verifyPublicStudy = async (label: string) => {
-        const res = await community.call(
-          `/api/public/study/results?wallet=${encodeURIComponent(learner.wallet)}&postId=${encodeURIComponent(postId)}`,
-        );
-        assert.equal(res.status, 200, `${label}: ${await res.clone().text()}`);
-        const page = (await res.json()) as PublicStudyResultsPage;
-        assert.ok(
-          page.items.some(
-            (item) =>
-              item.lessonId === lesson.lessonId &&
-              item.status === "completed" &&
-              item.progress.firstPassCorrect === lesson.progress.total,
-          ),
-          `${label}: completed Study lesson missing on /api/public/study/results`,
-        );
-      };
-      await verifyPublicStudy("pre-restart");
+      const study = await finishMountedStudy({
+        call: community.call, setNextStudyTranscript: community.setNextStudyTranscript,
+        headers: studyHeaders(learner), initial: lesson, postId, audio: fakeStudyAudio,
+      });
 
       // 5. Complete a Karaoke take: verify instrumental auth + Range, open
       //    ticket, stream PCM over TLS WSS, poll finished, export history.
@@ -1218,35 +1276,7 @@ export const registerMountedJourney = (options: MountedJourneyOptions = {}) => t
       assert.equal(postKaraokeManifestRes.status, 200);
 
       // (b) Study readback
-      const postStudyLessonRes = await community.call(
-        `/api/study/lessons/${lesson.lessonId}`,
-        {
-          headers: {
-            cookie: learner.cookie,
-            "x-study-account": learner.wallet,
-          },
-        },
-      );
-      assert.equal(
-        postStudyLessonRes.status,
-        200,
-        await postStudyLessonRes.clone().text(),
-      );
-      const postStudyLesson = (await postStudyLessonRes.json()) as StudyLesson;
-      assert.equal(postStudyLesson.status, "completed");
-      assert.equal(
-        postStudyLesson.progress.firstPassCorrect,
-        lesson.progress.total,
-      );
-      const postStudyHistoryRes = await community.call(
-        `/api/study/lessons/${lesson.lessonId}/history`,
-        {
-          method: "POST",
-          headers: studyHeaders(learner),
-        },
-      );
-      assert.equal(postStudyHistoryRes.status, 200);
-      await verifyPublicStudy("post-restart");
+      await study.verifyRestart();
 
       // (c) Karaoke readback
       const postKaraokeAttemptRes = await community.call(

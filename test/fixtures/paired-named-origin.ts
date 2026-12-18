@@ -39,6 +39,7 @@ export async function pairedNamedOrigin(
   hostInstallationId: string,
   kind: "ens" | "hns",
   clock = () => Math.floor(Date.now() / 1000),
+  controller: NameControl["controller"] = web2Owner.address.toLowerCase() as `0x${string}`,
 ) {
   const host = signer("host"),
     issuer = signer("issuer"),
@@ -76,7 +77,7 @@ export async function pairedNamedOrigin(
         return registry.sign<NameControl>({
           schema: "pirate.name-control/1",
           communityAddress: address,
-          controller: web2Owner.address.toLowerCase() as `0x${string}`,
+          controller,
           active: true,
           operationId,
           nonce,
