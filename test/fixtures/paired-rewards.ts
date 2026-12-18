@@ -11,8 +11,8 @@ import type {
   RewardPayment,
   RewardsProfile,
   RewardWalletView,
-  VerificationIntent,
 } from "../../packages/rewards/contracts.ts";
+import { claimBrowserReward } from "./paired-claim-browser.ts";
 import { createSimulatedRewardExternals } from "./simulated-rewards-externals.ts";
 
 /** A signed-in community account as the activation e2e's signIn() returns it. */
@@ -143,6 +143,7 @@ export async function createPairedRewards(input: {
     async settleClaimPrepare(p: {
       call: Call; origin: string; operator: RewardUser; learner: RewardUser;
       offerId: string; cutoffAt: number;
+      httpsPort: number; tlsCertPem: Buffer; cleanups: Array<() => Promise<void>>;
     }) {
       const wait = p.cutoffAt + 1_100 - Date.now();
       assert.ok(wait <= 30_000, `paired_rewards_cutoff_wait_exceeded:${wait}`);
@@ -184,16 +185,12 @@ export async function createPairedRewards(input: {
       assert.equal(credit.amount_atomic, PRIZE_ATOMIC.toString());
       assert.equal(credit.claim.status, "unclaimed");
 
-      const intent = await json<VerificationIntent>(
-        await post(p.call, p.origin, p.learner, "/api/rewards/claim-verification-intents"));
-      assert.ok(intent.launch_url, "verification intent has no launch URL");
-      externals.completeVerySession(intent.launch_url, VERY_SUBJECT);
-      const verified = await json<VerificationIntent>(await post(p.call, p.origin, p.learner,
-        `/api/rewards/verification-intents/${intent.intent_id}/complete`));
-      assert.equal(verified.state, "verified");
-      const claimed = await json<{ outcome: string }>(await post(p.call, p.origin, p.learner,
-        `/api/rewards/credits/${credit.credit_id}/claim`));
-      assert.equal(claimed.outcome, "accepted");
+      const wallet = await claimBrowserReward({
+        origin: p.origin, httpsPort: p.httpsPort, tlsCertPem: p.tlsCertPem,
+        learner: p.learner, credit,
+        completeVerySession: (url) => externals.completeVerySession(url, VERY_SUBJECT),
+      });
+      p.cleanups.push(wallet.close);
 
       const paymentId = "pay_" + p.offerId;
       await ok(await post(p.call, p.origin, p.learner, "/api/operator/rewards/payments",
@@ -201,7 +198,7 @@ export async function createPairedRewards(input: {
       const payment = await json<RewardPayment>(await post(p.call, p.origin, p.operator,
         "/api/operator/rewards/payments", { id: paymentId, accountId: p.learner.accountId }));
       assertPrepared(payment, paymentId, p.learner, credit.credit_id);
-      return { paymentId, creditId: credit.credit_id };
+      return { paymentId, creditId: credit.credit_id, reloadWallet: wallet.reload };
     },
 
     async readBack(p: {

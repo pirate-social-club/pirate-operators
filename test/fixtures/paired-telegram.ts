@@ -207,6 +207,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       const website = sent(5);
       assert.deepEqual(website.buttons, [{ text: "Open song", url: origin + "/#song-" + input.postId }]);
       console.log(JSON.stringify({ event: "paired-telegram-voice", postId: input.postId, grade: "correct", downloads }));
+      return website.buttons[0]!.url!;
     },
     async verifyRestart(call: Ingress, title: string) {
       assert.equal(replay.length, 4);

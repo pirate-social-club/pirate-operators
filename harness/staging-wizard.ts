@@ -95,6 +95,8 @@ export function stagingRequests(input: StagingWizardScope, key: StagingControlle
     address(controller) !== address(publisher) && controller !== key.address.toLowerCase() &&
     address(scope.learning) !== address(scope.dance) &&
     scope.host.generation === 1 && Number.isSafeInteger(scope.maxGrantSeconds) && scope.maxGrantSeconds > 0);
+  check(deployment.freshness?.maxSafeBlockAgeSeconds === String(policy.maxSafeBlockAgeSeconds),
+    "staging_wizard_freshness_mismatch");
   assertPublicReadOwner(policy.serviceOrigin, key.address);
   const account = stagingControllerAccount(key, controller, chainId);
   const selected = { name, origin, controller, publisher };

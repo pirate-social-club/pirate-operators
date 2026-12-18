@@ -23,6 +23,7 @@ import {
   request as httpRequest,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { connect as connectTls } from "node:tls";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -1213,68 +1214,20 @@ if (cmd[0] === "info") {
   };
 }
 
-/** Local TLS reverse proxy stub pinned by SHA-256 for startPublicIngress. */
-async function createIngressProxyStub(
-  root: string,
-  ingressKeyPath: string,
-  ingressCertPath: string,
-  httpsPort: number,
-  upstreamPort: number,
-  upstreamCaPath: string,
-  expectedHost: string,
-  upstreamServerName: string,
-) {
-  const scriptPath = join(root, "fake-caddy.mjs");
-  const script = `#!${process.execPath}
-import { readFileSync } from "node:fs";
-import { createServer, request as httpsRequest } from "node:https";
-
-const key = readFileSync(${JSON.stringify(ingressKeyPath)});
-const cert = readFileSync(${JSON.stringify(ingressCertPath)});
-const ca = readFileSync(${JSON.stringify(upstreamCaPath)});
-
-const server = createServer({ key, cert }, (req, res) => {
-  if (req.headers.host !== ${JSON.stringify(expectedHost)}) {
-    res.writeHead(421).end("wrong host");
-    return;
-  }
-  const forward = httpsRequest(
-    {
-      hostname: "127.0.0.1",
-      port: ${upstreamPort},
-      servername: ${JSON.stringify(upstreamServerName)},
-      ca,
-      agent: false,
-      method: req.method,
-      path: req.url,
-      headers: { ...req.headers, host: ${JSON.stringify(expectedHost)} },
-      timeout: 30_000,
-    },
-    (up) => {
-      res.writeHead(up.statusCode ?? 502, up.headers);
-      up.pipe(res);
-    },
-  );
-  forward.on("error", () => {
-    if (!res.headersSent) res.writeHead(502);
-    res.end("upstream error");
+// Chromium pins the leaf that the installed Caddy instance actually served.
+// Verify it against that installation’s private CA and the assigned host first.
+async function verifiedIngressLeaf(port: number, host: string, ca: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTls({ host: "127.0.0.1", port, servername: host, ca, rejectUnauthorized: true });
+    socket.once("error", reject);
+    socket.setTimeout(10_000, () => socket.destroy(new Error("ingress_certificate_timeout")));
+    socket.once("secureConnect", () => {
+      const leaf = socket.getPeerX509Certificate();
+      if (socket.authorized && leaf?.checkHost(host) === host) resolve(Buffer.from(leaf.toString()));
+      else reject(new Error("ingress_certificate_mismatch"));
+      socket.destroy();
+    });
   });
-  req.pipe(forward);
-});
-server.listen(${httpsPort}, "127.0.0.1");
-const stop = () => {
-  server.closeAllConnections();
-  server.close(() => process.exit(0));
-};
-process.on("SIGTERM", stop);
-process.on("SIGINT", stop);
-`;
-  await writeFile(scriptPath, script, { mode: 0o700 });
-  const resolved = await realpath(scriptPath);
-  return {
-    executable: resolved,
-    executableSha256: sha256Hex(await readFile(resolved)),
-  };
 }
 
 // The previously used Anvil account must no longer match a fresh request.
@@ -1490,7 +1443,7 @@ test(
         certsDir,
         dockerConfigDir,
         resourcesDir,
-        join(ingressDataDir, "pki", "authorities", "local"),
+        ingressDataDir,
         ingressConfigDir,
         keyAgentDir,
         web2SigningDir,
@@ -1558,11 +1511,7 @@ test(
       const communityOrigin = named?.origin ?? ORIGIN;
       const hostnameOrigin = new URL(communityOrigin).hostname;
       const tls = await generateSelfSignedTls(certsDir, hostnameOrigin);
-      await writeFile(
-        join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
-        tls.certPem,
-        { mode: 0o600 },
-      );
+      const ingressRoot = join(ingressDataDir, "pki", "authorities", "local", "root.crt");
 
       const karaokeSignerKeyFile = join(secretsDir, "karaoke-signer.key");
       const operatorKeyFile = join(secretsDir, "operator-signer.key");
@@ -1996,7 +1945,7 @@ test(
 
       // 5. Build signed bootstrap release, signed binding policy (with preassignedCommunityKey
       //    and privatePracticeTemplate — NO privatePractice at rev 1!), real-process Docker
-      //    harness, ingress proxy stub, managed key agent, and speech socket.
+      //    harness, pinned Caddy, managed key agent, and speech socket.
       const durableScope = "a".repeat(64);
       const upstreamHttpsPort = await pickFreePort();
       const ingressHttpsPort = await pickFreePort();
@@ -2147,16 +2096,11 @@ test(
       );
       cleanups.push(() => dockerHarness.stopIfRunning());
 
-      const proxyStub = await createIngressProxyStub(
-        sandbox,
-        tls.keyPath,
-        tls.certPath,
-        ingressHttpsPort,
-        upstreamHttpsPort,
-        tls.certPath,
-        new URL(communityOrigin).host,
-        hostnameOrigin,
-      );
+      const caddyPath = process.env.PIRATE_CADDY_BINARY;
+      const caddyHash = process.env.PIRATE_CADDY_SHA256;
+      assert.ok(caddyPath && caddyHash, "pinned_caddy_required");
+      const caddy = await realpath(caddyPath);
+      assert.equal(await shaFile(caddy), caddyHash, "fixture_Caddy_pin_changed");
       const ingress: PublicIngress = {
         schema: "pirate.linux-public-ingress/1",
         origin: communityOrigin,
@@ -2164,8 +2108,8 @@ test(
         upstreamServerName: hostnameOrigin,
         upstreamCaFile: tls.certPath,
         upstreamCaSha256: await shaFile(tls.certPath),
-        executable: proxyStub.executable,
-        executableSha256: proxyStub.executableSha256,
+        executable: caddy,
+        executableSha256: caddyHash,
         configurationFile: join(ingressConfigDir, "Caddyfile"),
         dataDirectory: ingressDataDir,
         httpPort: ingressHttpPort,
@@ -2538,7 +2482,7 @@ test(
         client: chainClient,
         send: contentTransport,
         now: () => BigInt(Math.floor(Date.now() / 1000)),
-        maxSafeBlockAgeSeconds: 3600n,
+        maxSafeBlockAgeSeconds: BigInt(wizardPolicy.maxSafeBlockAgeSeconds),
         deployment: {
           ...directoryDeployment,
           deploymentBlock: String(directory.block),
@@ -2547,8 +2491,11 @@ test(
         registrarRevision: 1n,
       };
 
-      const callIngress = (path: string, init: RequestInit = {}) =>
-        callHttpsListener(ingressHttpsPort, communityOrigin, tls.certPem, path, init);
+      // Pin the first local CA across publishing, activation and ordinary restart.
+      let ingressCa: Buffer | undefined;
+      const ingressAuthority = async () => ingressCa ??= await readFile(ingressRoot);
+      const callIngress = async (path: string, init: RequestInit = {}) =>
+        callHttpsListener(ingressHttpsPort, communityOrigin, await ingressAuthority(), path, init);
       const enrollmentService = await pairedEnrollment({
         rpc: rpcProxy.url,
         policy: wizardPolicy,
@@ -2889,7 +2836,7 @@ test(
             deploymentBlock: String(posts.block),
           },
           ipfsGateways: ["https://ipfs.test"],
-          freshness: { maxSafeBlockAgeSeconds: "3600" },
+          freshness: { maxSafeBlockAgeSeconds: String(wizardPolicy.maxSafeBlockAgeSeconds) },
           postingPeriod: "2026-12",
           managedOrigin: "https://managed.local.test",
         },
@@ -2979,6 +2926,12 @@ test(
         assertHeld: () => lease.assertHeld(),
         createRuntime: (authorization) => createWeb2WizardRuntime({ ...inputs, authorization }),
       }));
+      // A looser reader would let the operator accept chain state that the
+      // registrar cannot use. Refuse before the first wallet request.
+      assert.throws(() => stagingApprovals(operator, {
+        ...scope,
+        deployment: { ...scope.deployment, freshness: { maxSafeBlockAgeSeconds: "3600" } },
+      }, controllerOwner), /staging_wizard_freshness_mismatch/);
       const approvals = stagingApprovals(operator, scope, controllerOwner);
       const runWizard = operator.send;
 
@@ -3028,6 +2981,10 @@ test(
       );
       assert.ok(registeredEnrollment && consumed?.transactionHash, "rev-1 registration must be consumed");
       await enrollmentService.verify(registeredEnrollment.enrollmentId, consumed.transactionHash);
+
+      const ingressLeaf = await verifiedIngressLeaf(ingressHttpsPort, hostnameOrigin, await ingressAuthority());
+      assert.equal((await callIngress("/_operator")).status, 404);
+      console.log(JSON.stringify({ event: "paired-caddy-ingress", executableSha256: caddyHash, tls: "local-fixture-ca" }));
 
       // Verify rev-1 live capabilities, /health, /terms, /privacy, and Study 404.
       const rev1CapsRes = await callIngress("/api/capabilities");
@@ -3780,6 +3737,7 @@ test(
         };
       };
 
+      let telegramSongLink: string | undefined;
       const learner = await signIn(learnerAccount);
       const ownerReviewer = await signIn(controllerAccount);
 
@@ -3794,7 +3752,7 @@ test(
         const instrumentalBytes = await renderTone("instrumental", 330);
         const vocalBytes = await renderTone("vocals", 660);
         const published = await publishBrowserSong({
-          origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem,
+          origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: ingressLeaf,
           title: mounted.MOUNTED_SONG_TITLE, lyrics: lyricsManifest.sourceText,
           audio: audioBytes, instrumental: instrumentalBytes, vocals: vocalBytes,
           controller: controllerAddress, signMessage: (message) => controllerAccount.signMessage({ message }),
@@ -3805,7 +3763,7 @@ test(
         songPostId = song.postId;
         verifyUploadedSong = song.verifyPublicSongReadback;
         await player.playMountedSong({
-          community: { origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: tls.certPem },
+          community: { origin: communityOrigin, httpsPort: ingressHttpsPort, tlsCertPem: ingressLeaf },
           postId: songPostId,
           audioUrl: `${communityOrigin}/api/public/posts/${songPostId}/audio`,
         });
@@ -3835,7 +3793,7 @@ test(
           "-ac", "1", "-c:a", "libopus", "-b:a", "24k", recording,
         ], { timeout: 30_000 });
         guestRecording = new Uint8Array(await readFile(recording));
-        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE, {
+        telegramSongLink = await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE, {
           postId: songPostId, firstLine: firstStudyLineText, voice: guestRecording,
           speechCalls: () => guestSpeechCalls,
         });
@@ -4031,9 +3989,9 @@ test(
       };
       const ticketId = ticketData.ticket.body.ticketId;
       const attemptSocket = await openHttpsKaraokeSocket(
-        upstreamHttpsPort,
+        ingressHttpsPort,
         communityOrigin,
-        tls.certPem,
+        await ingressAuthority(),
         ticketId,
         ticketData.proof,
       );
@@ -4127,7 +4085,10 @@ test(
       );
 
       const rewardProof = rewards && offerWindow
-        ? await rewards.settleClaimPrepare({ ...rewardUsers, cutoffAt: offerWindow.cutoffAt })
+        ? await rewards.settleClaimPrepare({
+            ...rewardUsers, cutoffAt: offerWindow.cutoffAt,
+            httpsPort: ingressHttpsPort, tlsCertPem: ingressLeaf, cleanups,
+          })
         : undefined;
       if (rewards && rewardProof) await rewards.readBack({ ...rewardUsers, ...rewardProof });
 
@@ -4563,6 +4524,9 @@ test(
         `expected a fresh web2-launch-dance-renderer-verified entry after host-service restart (${verifiedBeforeHostRestart} -> ${verifiedAfterHostRestart})`,
       );
 
+      assert.deepEqual(await readFile(ingressRoot), await ingressAuthority());
+      assert.deepEqual(await verifiedIngressLeaf(ingressHttpsPort, hostnameOrigin, await ingressAuthority()), ingressLeaf);
+      console.log(JSON.stringify({ event: "paired-caddy-recovered", karaokeWss: true, sameLeaf: true }));
       if (verifyUploadedSong) {
         await verifyUploadedSong("paired-restart");
         assert.ok(completedStudy);
@@ -4578,6 +4542,12 @@ test(
         }));
         assert.ok(mounted && bot && telegram);
         await bot.verifyRestart(callIngress, mounted.MOUNTED_SONG_TITLE);
+        assert.ok(telegramSongLink && review.canonical?.transactionHash);
+        await rewardProof.reloadWallet(rewardProof.paymentId, {
+          telegramSongLink, title: mounted.MOUNTED_SONG_TITLE, postId: songPostId,
+          communityId: expectedCommunityId, lessonId: startedLesson.lessonId,
+          reviewId: danceCapture.captureId, verdict: review.canonical.transactionHash,
+        });
         if (named) {
           assert.equal(named.count(), 1);
           assert.equal(originalPlan.draft.origin, named.origin);
