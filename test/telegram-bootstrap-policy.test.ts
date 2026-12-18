@@ -439,3 +439,62 @@ test("custody check refuses tampered static bindings in wizard mode", async () =
     /web2_telegram_wizard_managed_static_secret_refused/,
   );
 });
+
+test("installed upgrade owns the connected Telegram socket only under the same Wizard custody", async (t) => {
+  const { writeFile } = await import("node:fs/promises");
+  const { openUpgradeTelegram } = await import("../deploy/linux/web2-upgrade-telegram.ts");
+  const { waitForCommunityTelegramSocket } = await import("../deploy/linux/community-telegram-socket.ts");
+  const f = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram", apiOrigin: "https://policy-api.example",
+  });
+  t.after(() => f.cleanup());
+  const { trust, lease, policy } = f.binding;
+  const { installationId, graph } = policy.body;
+  const { transport, seenUrls } = makeRecordingTransport();
+  const initial = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
+  try {
+    await exerciseBootstrapRoundtrip(initial);
+  } finally {
+    await initial.close();
+  }
+  const calls = seenUrls.length;
+  const serviceConfigurationFile = join(f.root, "web2-local-installation.json");
+  const runtimeProfileFile = join(f.root, "runtime.json");
+  const controlDirectory = join(f.root, "lease");
+  const save = (path: string, data: unknown) => writeFile(path, JSON.stringify(data), { mode: 0o600 });
+  await mkdir(join(f.root, "service-secrets"), { mode: 0o700 });
+  await save(serviceConfigurationFile, { schema: "pirate.web2-local-installation/1", trust, runtimeProfileFile });
+  await save(runtimeProfileFile, {
+    installationId, wizardDirectory: f.stateRoot, pairingNonceDirectory: join(f.root, "nonce"),
+    frontPort: 17631, innerPort: 17632, backendConfigurationFile: join(graph.releaseRoot, "source/backend.ts"),
+  });
+  const backend = {
+    schema: "pirate.production-web2-bootstrap/1", trust, installationId, controlDirectory,
+    wizardDirectory: f.stateRoot, bindingPolicy: policy,
+  };
+  const backendFile = join(f.root, "service-secrets/backend.json");
+  const input = { serviceConfigurationFile, controlDirectory, lease, trust, policies: [policy] };
+  await save(backendFile, { ...backend, wizardDirectory: f.root });
+  await assert.rejects(openUpgradeTelegram(input), /web2_upgrade_telegram_binding_changed/);
+  await save(backendFile, backend);
+  const unavailable = () => assert.rejects(
+    waitForCommunityTelegramSocket(graph.readbackKeyFile, { timeoutMs: 50 }),
+    /community_telegram_socket_required|ECONNREFUSED/,
+  );
+  await unavailable();
+  const owner = await openUpgradeTelegram(input);
+  assert(owner);
+  try {
+    const socket = await waitForCommunityTelegramSocket(graph.readbackKeyFile);
+    const response = await fetchCommunityTelegramSocket(socket, new Request("https://telegram.internal/v1/active"));
+    assert.equal(response.status, 200);
+    const active = await response.json() as { botId: string; generation: number };
+    assert.equal(active.botId, TEST_BOT_ID);
+    assert.equal(active.generation, 1);
+    assert.equal(seenUrls.length, calls);
+  } finally {
+    await owner.close();
+  }
+  await unavailable();
+});

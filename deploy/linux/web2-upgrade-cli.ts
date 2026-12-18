@@ -27,6 +27,7 @@ import {
 import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { openUpgradeTelegram } from "./web2-upgrade-telegram.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
   endAbandonedWeb2UpgradeRenderers,
@@ -212,6 +213,7 @@ export async function runWeb2UpgradeOperation(
         lease,
       })
     : undefined;
+  let telegram: Awaited<ReturnType<typeof openUpgradeTelegram>>;
   let keyClient: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined;
   let authentication: Buffer | undefined;
@@ -236,6 +238,12 @@ export async function runWeb2UpgradeOperation(
       });
     }
 
+    telegram = await openUpgradeTelegram({
+      serviceConfigurationFile: cfg.serviceConfigurationFile,
+      controlDirectory: cfg.controlDirectory,
+      lease, trust: cfg.trust,
+      policies: cfg.successorPolicy ? [cfg.priorPolicy, cfg.successorPolicy] : [cfg.priorPolicy],
+    });
     if (action === "rollback") {
       await rollbackStoppedWeb2Upgrade(
         {
@@ -492,7 +500,11 @@ export async function runWeb2UpgradeOperation(
     authentication?.fill(0);
     if (authFile) await authFile.close().catch(() => {});
     keyClient?.dispose();
-    await control.closeControl();
+    try {
+      await telegram?.close();
+    } finally {
+      await control.closeControl();
+    }
   }
 }
 
