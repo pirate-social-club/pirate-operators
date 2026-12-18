@@ -11,6 +11,7 @@ import test from "node:test";
 import {
   createPublicClient,
   createWalletClient,
+  custom,
   defineChain,
   http,
   keccak256,
@@ -474,6 +475,7 @@ async function startFixture() {
 
     return {
       rpcUrl,
+      rpc,
       client,
       directory: directory.address,
       deploymentBlock: directory.block,
@@ -1255,6 +1257,30 @@ test("confirmed loss of control, delisting preservation, track isolation, and ru
 
     // 4c. Writer-address parity checks in DirectoryVerificationRecheckRunner.runOnce.
     const parsedValidConfig = parseDirectoryRecheckConfig(validRawConfig);
+    // A stale symbolic code result must not hide an installed Directory.
+    // Warm the client cache too, then advance the chain before checking both roles.
+    const tags = new Set<string>();
+    const edge = createPublicClient({
+      cacheTime: 60_000,
+      transport: custom({
+        request({ method, params = [] }: { method: string; params?: unknown[] }) {
+          if (method === "eth_getCode" && String(params[0]).toLowerCase() === fx.directory.toLowerCase()) {
+            if (params[1] === "latest") return Promise.resolve("0x");
+            tags.add(String(params[1]));
+          }
+          if (method === "eth_call" && (params[0] as { to: string }).to.toLowerCase() === fx.directory.toLowerCase()) {
+            tags.add(String(params[1]));
+          }
+          return fx.rpc(method, params);
+        },
+      }, { retryCount: 0 }),
+    });
+    await edge.getBlockNumber();
+    await fx.mineSafe();
+    const head = await fx.client.getBlockNumber({ cacheTime: 0 });
+    await verifyConfiguredVerifierRoles(edge, parsedValidConfig);
+    assert.deepEqual([...tags], [toHex(head)]);
+
     const wrongWeb2Runner = new DirectoryVerificationRecheckRunner({
       config: parsedValidConfig,
       client: fx.client,

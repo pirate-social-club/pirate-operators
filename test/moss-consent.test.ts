@@ -227,10 +227,21 @@ test("an activation that is not the learner's, names another delegate, or has a 
 
 test("temporary account verification outages stay pending and never retry initialization", async () => {
   let failures = 0;
+  let learner: string | undefined;
+  const codeBlocks = new Set<string>();
   const proxy = createServer(async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
     const input = JSON.parse(body);
+    // The edge can keep serving pre-activation code for the symbolic head.
+    if (input.method === "eth_getCode" && learner && input.params[0].toLowerCase() === learner) {
+      const block = input.params[1];
+      if (block === "latest") {
+        res.setHeader("Content-Type", "application/json");
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: input.id, result: "0x" }));
+      }
+      if (/^0x[0-9a-f]+$/i.test(block)) codeBlocks.add(block);
+    }
     if (
       failures > 0 &&
       input.method === "eth_call" &&
@@ -268,11 +279,13 @@ test("temporary account verification outages stay pending and never retry initia
   );
   try {
     const a = await smartLearner(c);
+    learner = a.learner.address.toLowerCase();
     assert.equal((await consent(a, await wrappedConsent(a))).type, "consented");
     await c.fault("operator", "fault:crash-before-open", true);
     await payAll(c, a);
     const result = await finish(c, a);
     assert.equal((await publication(c)).state, "pending");
+    assert.ok(codeBlocks.size >= 2, "missing learner code read across activation");
     failures = 2;
     await c.at(c.now() + 1);
     assert.equal((await publication(c)).state, "pending");
