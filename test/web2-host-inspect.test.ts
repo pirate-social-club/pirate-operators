@@ -64,7 +64,7 @@ import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -743,7 +743,9 @@ async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
   d1.close();
 
   // 2) Queue SQLite DB in stateRoots.jobs (workerd _cf_KV + _cf_ALARM)
-  const queueDbPath = join(jobsRoot, "queue.sqlite");
+  const nestedJobsDir = join(jobsRoot, "queue-v1-" + "a".repeat(64));
+  await mkdir(nestedJobsDir, { mode: 0o700 });
+  const queueDbPath = join(nestedJobsDir, "queue.sqlite");
   const qdb = new DatabaseSync(queueDbPath);
   qdb.exec(`
     PRAGMA journal_mode = WAL;
@@ -1187,6 +1189,32 @@ test("refuses malformed or tampered custody and unreadable low balance jobs befo
       await fx.cleanup();
     }
   }
+});
+
+test("inspection refuses exposed workerd directories before and during snapshots without repairing them", async (t) => {
+  const fx = await createInstalledHostFixture({ extraQueuePending: true });
+  t.after(fx.cleanup);
+  for (const [path, field] of [[fx.queueDbPath, "stateRoots.jobs"], [fx.d1Path, "stateRoots.database"]] as const) {
+    const dir = dirname(path);
+    const refused = (error: unknown) => error instanceof Web2HostInspectError &&
+      error.code === "insecure_file_or_directory" && error.field === field && !error.message.includes(dir);
+    const options = { configurationFile: fx.configFile, now: () => fx.nowMs };
+    await chmod(dir, 0o755);
+    await assert.rejects(inspectWeb2Host(options), refused);
+    assert.equal((await lstat(dir)).mode & 0o777, 0o755);
+    await chmod(dir, 0o700);
+    await assert.rejects(inspectWeb2Host({
+      ...options,
+      afterSnapshotCopyHook: async (source) => {
+        if (source === path) await chmod(dir, 0o755);
+      },
+    }), refused);
+    await chmod(dir, 0o700);
+  }
+  const report = await inspectWeb2Host({ configurationFile: fx.configFile, jobId: fx.jobId, now: () => fx.nowMs });
+  assert.equal(report.queue.pendingMessages, 1);
+  assert.equal(report.job?.jobId, fx.jobId);
+  assertNoSecrets(report);
 });
 
 test("offline inspection reads DB+WAL via private snapshots without mutating originals, correlates job and hides secrets", async () => {

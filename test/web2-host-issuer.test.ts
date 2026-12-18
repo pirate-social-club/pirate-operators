@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -201,8 +202,8 @@ async function createIssuerAndHostFixture(t: test.TestContext) {
   const tlsDir = join(hostRoot, "tls");
   const stateRootsDir = join(hostRoot, "sr");
   const bindingDirectory = join(hostRoot, "bind");
-  const nativeRuntimeDirectory = join(hostRoot, "nat");
-  for (const dir of [tlsDir, stateRootsDir, bindingDirectory, nativeRuntimeDirectory]) {
+  const nativeRuntimeDirectory = await provisionRuntime(t);
+  for (const dir of [tlsDir, stateRootsDir, bindingDirectory]) {
     await mkdir(dir, { mode: 0o700 });
   }
   const keyAuthFile = join(hostRoot, "auth.bin");
@@ -302,7 +303,10 @@ async function createIssuerAndHostFixture(t: test.TestContext) {
           readiness: join(stateRootsDir, "ready"),
         },
       } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["graph"],
-      target: { kind: "local-linux", installationId } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["target"],
+      target: {
+        kind: "local-linux", installationId,
+        ...provisionApplication(releaseRoot, bootstrapBody.imageId, bindingDirectory, nativeRuntimeDirectory),
+      } as unknown as Web2HostProvisionConfig["bindingPolicyBody"]["target"],
       ingress: {
         schema: "pirate.linux-public-ingress/1",
         origin: "https://community.example",
@@ -808,7 +812,7 @@ test("sign refuses output files colliding with enabled telegram.stateRoot", asyn
   const f = await createIssuerAndHostFixture(t);
   const telegramStateRoot = join(f.hostRoot, "sr", "telegram");
   (f.config.bindingPolicyBody.target as unknown as { allowedWritableRoots: string[] }).allowedWritableRoots = [
-    f.hostRoot,
+    f.hostRoot, f.config.directories.nativeRuntimeDirectory,
   ];
   f.config.bindingPolicyBody.telegram = {
     schema: "pirate.web2-telegram-policy/1",

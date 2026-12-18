@@ -34,6 +34,7 @@ import {
   verifyWeb2BootstrapRelease,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
+import { requireBootParentPath } from "./local-installation.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
@@ -860,6 +861,36 @@ async function auditSigningPairs(input: {
   return { pairs, incompleteStarts, interruptedSigned, signedByKind };
 }
 
+/** The image has a read-only root. An allowed host path alone cannot
+ * supply the per-boot directory to the application launcher. */
+function requireNativeRuntimeMount(cfg: Web2HostProvisionConfig) {
+  const { target, nativeRuntimeDirectory: runtime, bindingDirectory } = cfg.bindingPolicyBody;
+  const code = "web2_provision_native_runtime_mount_invalid";
+  assert(!runtime.endsWith("/") && !runtime.includes(",") && Array.isArray(target.allowedWritableRoots) &&
+    target.allowedWritableRoots.some((root) =>
+      runtime === absPath(root, code) || runtime.startsWith(root + "/")), code);
+  assert(Array.isArray(target.containers), code);
+  const apps = target.containers.filter((c) =>
+    c?.key === "application" || (Array.isArray(c?.roles) && c.roles.includes("application")));
+  const app = apps[0];
+  assert(apps.length === 1 && app && Array.isArray(app.roles) && app.roles.includes("application") &&
+    app.imageId === cfg.bootstrapBody.imageId && Array.isArray(app.mounts), code);
+  const release = cfg.bootstrapBody.root;
+  assert.deepEqual(app.argv, [
+    join(release, cfg.bootstrapBody.execution.node),
+    join(release, "full-launch.mjs"),
+    join(bindingDirectory, "web2-launch.json"),
+  ], code);
+  const overlapping = app.mounts.filter((mount) => {
+    const destination = absPath(mount?.target, code);
+    assert(!destination.endsWith("/"), code);
+    return pathsOverlap(destination, runtime);
+  });
+  const mount = overlapping[0];
+  assert(overlapping.length === 1 && mount?.source === runtime &&
+    mount.target === runtime && mount.readOnly === false, code);
+}
+
 async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now: () => number) {
   assert(cfg && cfg.schema === "pirate.linux-web2-host-provision/1", "web2_provision_schema_invalid");
   assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
@@ -919,6 +950,10 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   assert.equal(absPath(cfg.bindingPolicyBody.graph.releaseRoot), absPath(cfg.bootstrapBody.root), "web2_provision_release_root_mismatch");
   assert.equal(absPath(cfg.bindingPolicyBody.bindingDirectory), absPath(d.bindingDirectory), "web2_provision_binding_dir_mismatch");
   assert.equal(absPath(cfg.bindingPolicyBody.nativeRuntimeDirectory), absPath(d.nativeRuntimeDirectory), "web2_provision_native_runtime_dir_mismatch");
+
+  // Reject an unbootable location before creating directories or retaining a
+  // signing attempt. ensurePrivateDir checks custody once the path exists.
+  requireBootParentPath(d.nativeRuntimeDirectory);
 
   // 3. Private directories, six required stateRoots, and isolation
   const serviceSecretsDir = join(absPath(d.serviceDirectory), "service-secrets");
@@ -993,6 +1028,7 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
       checkedDirs["stateRoot:telegram"] = telegramStateRoot;
     }
   }
+  requireNativeRuntimeMount(cfg);
   const dirStatuses: Record<string, string> = {};
   for (const [name, dirPath] of Object.entries(checkedDirs)) {
     dirStatuses[name] = await ensurePrivateDir(dirPath, createDirs);

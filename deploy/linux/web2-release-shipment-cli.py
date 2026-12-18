@@ -314,16 +314,27 @@ def target(cfg, body, plan, expected):
             and app["argv"] == expected["Entrypoint"] + expected["Cmd"], "target_image_mismatch")
     # web2-launch.ts reads both web2-launch.json and web2-original.json
     # from the same configuration directory. Reject overlapping mounts.
-    mounted = False
+    runtime = canonical(p["nativeRuntimeDirectory"])
+    roots = p["target"]["allowedWritableRoots"]
+    require(str(runtime) == cfg["directories"]["nativeRuntimeDirectory"]
+            and str(runtime).startswith("/run/") and "," not in str(runtime)
+            and isinstance(roots, list) and any(runtime.is_relative_to(canonical(r)) for r in roots),
+            "runtime_path_invalid")
+    mounted = runtime_mounted = False
     for mount in app["mounts"]:
         dest = Path(mount["target"])
         require(dest.anchor == "/" and str(dest) == mount["target"] and ".." not in dest.parts)
+        if dest.is_relative_to(runtime) or runtime.is_relative_to(dest):
+            require(not runtime_mounted and dest == runtime and mount["source"] == str(runtime)
+                    and mount["readOnly"] is False, "runtime_mount_invalid")
+            runtime_mounted = True
         if dest.is_relative_to(root) or Path(root).is_relative_to(dest):
             require(str(dest) == mount["source"] == root and mount["readOnly"] is True)
         if dest.is_relative_to(plan) or Path(plan).is_relative_to(dest):
             require(not mounted and str(dest) == mount["source"] == plan and mount["readOnly"] is True)
             mounted = True
     require(mounted, "configuration_mount_missing")
+    require(runtime_mounted, "runtime_mount_missing")
     port, = app["ports"]
     require(port["ip"] == "127.0.0.1" and all(type(n) is int and 0 < n <= 65535 for n in (port["host"], port["container"]))
             and p["ingress"]["upstream"] == "https://127.0.0.1:" + str(port["host"])

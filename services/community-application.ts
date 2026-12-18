@@ -172,7 +172,8 @@ import {
   type FirstSongRuntimeEnv,
 } from "./first-song-runtime.ts";
 import {
-  firstSongPublicReady,
+  checkFirstSongPublic,
+  type FirstSongPublicCheck,
   publicSongViews,
   publicSongResource,
   type PublicReadPorts,
@@ -494,8 +495,8 @@ const FIRST_SONG_STUCK_REFRESH_MS = 20_000;
 const FIRST_SONG_READINESS_MAX_SCOPES_PER_DB = 16;
 
 interface FirstSongReadinessEntry {
-  ready: boolean;
-  expiresAt: number;
+  verifiedAt?: number;
+  lastNegative?: "empty" | "unavailable";
   nextRefreshAt: number;
   inFlightId?: number;
   inFlightStartedAt?: number;
@@ -561,7 +562,7 @@ function getFirstSongReadinessEntry(
       const oldest = scopes.keys().next().value;
       if (oldest !== undefined) scopes.delete(oldest);
     }
-    entry = { ready: false, expiresAt: 0, nextRefreshAt: 0 };
+    entry = { nextRefreshAt: 0 };
     scopes.set(scopeKey, entry);
   }
   return entry;
@@ -571,6 +572,10 @@ function invalidateFirstSongReadiness(db: D1Database) {
   const scopes = firstSongReadinessByDb.get(db);
   if (!scopes) return;
   for (const entry of scopes.values()) {
+    // Publication changes the public index. Neither the old proof nor a
+    // refresh that began before this notification can establish readiness.
+    entry.verifiedAt = undefined;
+    entry.lastNegative = undefined;
     entry.nextRefreshAt = 0;
     entry.inFlightId = undefined;
     entry.inFlightStartedAt = undefined;
@@ -582,50 +587,57 @@ async function runBoundedFirstSongReadinessRefresh(
   refreshId: number,
   now: () => number,
   gate: Promise<void>,
-  refresh: () => Promise<boolean>,
+  refresh: () => Promise<FirstSongPublicCheck>,
 ): Promise<void> {
   await gate;
   if (entry.inFlightId !== refreshId) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let ok = false;
+  let result: FirstSongPublicCheck = "unavailable";
   try {
-    ok = await Promise.race([
-      refresh().catch(() => false),
-      new Promise<boolean>((resolve) => {
+    result = await Promise.race([
+      refresh(),
+      new Promise<FirstSongPublicCheck>((resolve) => {
         timer = setTimeout(
-          () => resolve(false),
+          () => resolve("unavailable"),
           FIRST_SONG_REFRESH_TIMEOUT_MS,
         );
         (timer as { unref?: () => void }).unref?.();
       }),
     ]);
   } catch {
-    ok = false;
+    result = "unavailable";
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
   if (entry.inFlightId !== refreshId) return;
   const finishedAt = now();
+  const startedAt = entry.inFlightStartedAt;
   entry.inFlightId = undefined;
   entry.inFlightStartedAt = undefined;
-  if (ok) {
-    entry.ready = true;
-    entry.expiresAt = finishedAt + FIRST_SONG_READY_TTL_MS;
-    entry.nextRefreshAt = finishedAt + FIRST_SONG_REFRESH_INTERVAL_MS;
+  // A suspended worker may finish the read before its timeout callback runs.
+  if (startedAt === undefined || finishedAt < startedAt ||
+      finishedAt - startedAt >= FIRST_SONG_REFRESH_TIMEOUT_MS) {
+    result = "unavailable";
+  }
+  if (result === "ready" && startedAt !== undefined) {
+    entry.verifiedAt = startedAt;
+    entry.lastNegative = undefined;
+    entry.nextRefreshAt = startedAt + FIRST_SONG_REFRESH_INTERVAL_MS;
   } else {
-    entry.ready = false;
-    entry.expiresAt = 0;
+    entry.verifiedAt = undefined;
+    entry.lastNegative = result === "empty" ? "empty" : "unavailable";
     entry.nextRefreshAt = finishedAt + FIRST_SONG_FAILURE_BACKOFF_MS;
   }
 }
 
-function readFirstSongReadiness(input: {
+async function readFirstSongReadiness(input: {
+  waitForSong: boolean;
   env: CommunityEnv;
   deployment: CommunityDeploymentProfile;
   provided?: CommunityDependencies;
   now: () => number;
-  refresh: () => Promise<boolean>;
-}): boolean {
+  refresh: () => Promise<FirstSongPublicCheck>;
+}) {
   const at = input.now();
   const scopeKey = firstSongReadinessScopeKey(
     input.env,
@@ -633,22 +645,20 @@ function readFirstSongReadiness(input: {
     input.provided,
   );
   const entry = getFirstSongReadinessEntry(input.env.DB, scopeKey);
-  const ready = entry.ready && at < entry.expiresAt;
-  if (!ready && entry.ready) {
-    entry.ready = false;
-    entry.expiresAt = 0;
+  if (entry.verifiedAt !== undefined &&
+      (at < entry.verifiedAt || at - entry.verifiedAt >= FIRST_SONG_READY_TTL_MS)) {
+    entry.verifiedAt = undefined;
+    entry.lastNegative = undefined;
+    entry.nextRefreshAt = 0;
   }
-  const waitUntil = input.env.LIVE_WAIT_UNTIL;
-  if (!waitUntil) return ready;
-  const inFlightStuck =
-    entry.inFlightId !== undefined &&
-    entry.inFlightStartedAt !== undefined &&
-    at - entry.inFlightStartedAt >= FIRST_SONG_STUCK_REFRESH_MS;
-  if (inFlightStuck) {
+  if (entry.inFlightStartedAt !== undefined &&
+      (at < entry.inFlightStartedAt || at - entry.inFlightStartedAt >= FIRST_SONG_STUCK_REFRESH_MS)) {
     entry.inFlightId = undefined;
     entry.inFlightStartedAt = undefined;
+    entry.nextRefreshAt = 0;
   }
-  if (entry.inFlightId === undefined && (inFlightStuck || at >= entry.nextRefreshAt)) {
+  const waitUntil = input.env.LIVE_WAIT_UNTIL;
+  if (waitUntil && entry.inFlightId === undefined && at >= entry.nextRefreshAt) {
     const refreshId = nextReadinessRefreshId++;
     entry.inFlightId = refreshId;
     entry.inFlightStartedAt = at;
@@ -669,15 +679,26 @@ function readFirstSongReadiness(input: {
       if (entry.inFlightId === refreshId) {
         entry.inFlightId = undefined;
         entry.inFlightStartedAt = undefined;
+        entry.lastNegative = "unavailable";
         entry.nextRefreshAt = at + FIRST_SONG_FAILURE_BACKOFF_MS;
       }
-      startRefresh();
       void task.catch(() => {});
-      return ready;
+    } finally {
+      startRefresh();
     }
-    startRefresh();
+    // Only wait on this request's own registered, time-limited work.
+    // Concurrent probes must never await I/O belonging to another request.
+    if (input.waitForSong && entry.verifiedAt === undefined && entry.inFlightId === refreshId) {
+      await task;
+    }
   }
-  return ready;
+  const observedAt = input.now();
+  const ready = entry.verifiedAt !== undefined && observedAt >= entry.verifiedAt &&
+    observedAt - entry.verifiedAt < FIRST_SONG_READY_TTL_MS;
+  const refreshing = entry.inFlightId !== undefined;
+  const check = ready ? "ready" : refreshing ? "checking" :
+    observedAt < entry.nextRefreshAt && entry.lastNegative ? entry.lastNegative : "unchecked";
+  return { ready, refreshing, check };
 }
 function hasWeb2PrivateDanceV2Bindings(env: CommunityEnv) {
   return Boolean(
@@ -1800,8 +1821,9 @@ async function communityFetchBusiness(
         503,
       );
       await ensureCommunityIdentity(env.DB, context);
-      const creatorHealth = creatorAvailable().catch(() => false);
-      const publicReady = readFirstSongReadiness({
+      const creatorHealth = await creatorAvailable().catch(() => false);
+      const publicReady = await readFirstSongReadiness({
+        waitForSong: url.searchParams.get("firstSong") === "wait",
         env,
         deployment,
         provided: providedPorts,
@@ -1815,7 +1837,7 @@ async function communityFetchBusiness(
           const currentConfig = checkedConfiguration(
             await refreshPorts.configuration(),
           );
-          return firstSongPublicReady(env.DB, currentConfig, refreshPublicReads);
+          return checkFirstSongPublic(env.DB, currentConfig, refreshPublicReads);
         },
       });
       const danceOwnerContextExpiresAt =
@@ -1828,9 +1850,11 @@ async function communityFetchBusiness(
         planId: env.PLAN_ID,
         profileHash: env.APPLICATION_PROFILE_HASH,
         infrastructure: "provisioned",
-        firstSong: publicReady ? "ready" : "not_ready",
+        firstSong: publicReady.ready ? "ready" : "not_ready",
+        firstSongRefreshing: publicReady.refreshing,
+        firstSongCheck: publicReady.check,
         signIn: "available",
-        creatorConnection: (await creatorHealth) ? "available" : "unavailable",
+        creatorConnection: creatorHealth ? "available" : "unavailable",
         ...(danceOwnerContextExpiresAt !== undefined &&
         Number.isSafeInteger(danceOwnerContextExpiresAt)
           ? { danceOwnerContextExpiresAt }

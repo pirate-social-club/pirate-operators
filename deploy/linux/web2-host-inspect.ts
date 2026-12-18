@@ -344,6 +344,8 @@ async function withPrivateSqliteSnapshot<T>(
     if (beforeWal) await copyBoundedFromFd(walPath, snapMain + "-wal", beforeWal, stage, field);
     if (afterSnapshotCopyHook) await afterSnapshotCopyHook(sourcePath);
 
+    // A directory permission change leaves SQLite inode metadata untouched.
+    await requirePrivateDir(dirname(sourcePath), stage, field);
     const afterMain = await checkSqliteSourceStat(sourcePath, stage, field, false);
     const afterWal = await checkSqliteSourceStat(walPath, stage, field, true);
     const afterJournal = await checkSqliteSourceStat(journalPath, stage, field, true);
