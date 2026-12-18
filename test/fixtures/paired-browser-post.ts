@@ -166,7 +166,14 @@ export async function publishBrowserSong(input: Input) {
     await composer.locator("#song-track-title").fill(input.title);
     await composer.locator("#song-lyrics").fill(input.lyrics);
     await composer.getByRole("button", { name: "Next", exact: true }).click();
-    await composer.getByRole("heading", { name: "Review", exact: true }).waitFor({ timeout: 60_000 });
+    const review = composer.getByRole("heading", { name: "Review", exact: true });
+    const reviewDeadline = Date.now() + 60_000;
+    while (!(await review.isVisible())) {
+      assert.equal(uploadFailure, undefined);
+      assert.equal(unexpected, 0, "unexpected_community_request");
+      assert.ok(Date.now() < reviewDeadline, "song_upload_did_not_reach_review");
+      await delay(150);
+    }
     const reserve = once("POST /api/uploads", 201);
     const sent = reserve.request().postDataJSON();
     assert.equal(sent.title, input.title);
@@ -208,7 +215,9 @@ export async function publishBrowserSong(input: Input) {
     assert.equal(sealed.postId, postId);
     const jobId = sealed.jobId;
     assert.ok(typeof jobId === "string" && jobId.length > 0);
-    const job = await replies.get("GET /api/jobs/" + encodeURIComponent(jobId))?.at(-1)?.json();
+    const lastJob = replies.get("GET /api/jobs/" + encodeURIComponent(jobId))?.at(-1);
+    assert.ok(lastJob && lastJob.status() === 200);
+    const job = await lastJob.json();
     assert.ok(job?.phase === "published" && job.postId === postId && job.submissionId === submissionId);
     assert.equal(await link.getAttribute("href"), "/#song-" + postId);
     assert.equal(unexpected, 0, "unexpected_community_request");

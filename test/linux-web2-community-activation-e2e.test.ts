@@ -1726,6 +1726,9 @@ test(
       const issuedSpeechTokens = new Set<string>();
       let speechWsHits = 0;
       let speechProxyHits = 0;
+      let guestRecording: Uint8Array | undefined;
+      let guestSpeechCalls = 0;
+      let studyTranscript: string | undefined;
       const managedProfileHash = hashText("activation-e2e-managed-profile/1");
       let activeOwnerGrant: {
         grant: OwnerBudgetGrant;
@@ -1794,7 +1797,14 @@ test(
         }
         if (request.method === "POST" && url.pathname === "/v1/speech-to-text") {
           speechProxyHits++;
-          return Response.json({ text: firstStudyLineText });
+          if (guestRecording) {
+            const audio = (await request.formData()).get("file");
+            assert.ok(audio instanceof Blob);
+            if (Buffer.from(await audio.arrayBuffer()).equals(guestRecording)) guestSpeechCalls++;
+          }
+          const text = studyTranscript ?? firstStudyLineText;
+          studyTranscript = undefined;
+          return Response.json({ text });
         }
         if (
           request.method === "POST" &&
@@ -2046,7 +2056,7 @@ test(
             keyGeneration: "gen-1",
             dailyUnits: 50,
             websiteStudyReservedUnits: 10,
-            telegramTrialUnits: 0,
+            telegramTrialUnits: mounted ? 1 : 0,
           },
           speechBudget: { service: "operator", className: "SpeechBudget" },
           karaokeOperator: {
@@ -3819,7 +3829,16 @@ test(
         );
         assert.equal(alignment?.state, "complete");
         assert.ok(mounted && bot && telegram);
-        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE);
+        const recording = join(mediaFixtureDir, "guest.ogg");
+        await execFileAsync("ffmpeg", [
+          "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=2",
+          "-ac", "1", "-c:a", "libopus", "-b:a", "24k", recording,
+        ], { timeout: 30_000 });
+        guestRecording = new Uint8Array(await readFile(recording));
+        await bot.verify(callIngress, wizardStateDir, mounted.MOUNTED_SONG_TITLE, {
+          postId: songPostId, firstLine: firstStudyLineText, voice: guestRecording,
+          speechCalls: () => guestSpeechCalls,
+        });
       }
 
       // Select the published song for Dance via authorized HTTP endpoint.
@@ -3936,8 +3955,12 @@ test(
       const openedAttempt = (await openAttemptRes.json()) as {
         attempt: StudyAttempt;
       };
-      const fakeStudyAudio = new Uint8Array(40_000);
-      fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
+      const studyRecording = join(mediaFixtureDir, "study.webm");
+      await execFileAsync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "sine=frequency=550:sample_rate=48000:duration=1",
+        "-ac", "1", "-c:a", "libopus", "-b:a", "48k", studyRecording,
+      ], { timeout: 30_000 });
+      const studyAudio = new Uint8Array(await readFile(studyRecording));
       const studySubmitRes = await callIngress(
         `/api/study/lessons/${startedLesson.lessonId}/attempts/${openedAttempt.attempt.attemptId}/audio`,
         {
@@ -3947,7 +3970,7 @@ test(
             "content-type": "audio/webm",
             "x-study-duration-ms": "1000",
           },
-          body: fakeStudyAudio,
+          body: studyAudio,
         },
       );
       assert.equal(
@@ -3973,6 +3996,19 @@ test(
         ),
         "Study result must appear on /api/public/study/results",
       );
+
+      // The paired browser path continues with every remaining line and
+      // reopens the completed private lesson after the host restart.
+      let completedStudy: { lines: number; verifyRestart(): Promise<void> } | undefined;
+      if (ui) {
+        const { finishMountedStudy } = await import("./fixtures/linux-web2-mounted-three-activity-journey.ts");
+        completedStudy = await finishMountedStudy({
+          call: callIngress,
+          setNextStudyTranscript(text) { studyTranscript = text; },
+          headers: studyHeaders, initial: studyGraded.lesson, postId: songPostId, audio: studyAudio,
+        });
+        assert.ok(completedStudy.lines > 1);
+      }
 
       // 12. Run one Karaoke take over real TLS WSS to workerd's upstream listener
       //     (directly via workerd TLS port so WSS Upgrade reaches workerd cleanly).
@@ -4529,6 +4565,11 @@ test(
 
       if (verifyUploadedSong) {
         await verifyUploadedSong("paired-restart");
+        assert.ok(completedStudy);
+        await completedStudy.verifyRestart();
+        console.log(JSON.stringify({
+          event: "paired-study-recovered", postId: songPostId, lines: completedStudy.lines, publication: "private",
+        }));
         assert.ok(rewards && rewardProof);
         await rewards.readBack({ ...rewardUsers, ...rewardProof });
         console.log(JSON.stringify({
