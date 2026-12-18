@@ -191,6 +191,21 @@ export async function inspectInstalledLiveReadiness(options: InspectInstalledLiv
   };
 }
 
+// Bee v2.8.5 reports a maximum bucket count. The preflight report and
+// --max-utilization use a fraction. Never guess units from a value of 0 or 1.
+function stampUtilizationRatio(stamp: Record<string, unknown>): number | null {
+  const { depth, bucketDepth, utilization, utilizationRatio, bucketUpperBound } = stamp;
+  if (typeof depth !== "number" || !Number.isInteger(depth) || depth > 255 ||
+      typeof bucketDepth !== "number" || !Number.isInteger(bucketDepth) || bucketDepth < 1 || bucketDepth > 32 ||
+      bucketDepth >= depth || depth - bucketDepth >= 32) return null;
+  // The bucket limit must fit uint32. Division by a power of two is exact.
+  const capacity = 2 ** (depth - bucketDepth);
+  if (bucketUpperBound !== undefined && bucketUpperBound !== capacity) return null;
+  if (typeof utilization !== "number" || !Number.isSafeInteger(utilization) ||
+      utilization < 0 || utilization > capacity || utilizationRatio !== utilization / capacity) return null;
+  return utilization / capacity;
+}
+
 export async function inspectSwarmNodeAndPostage(options: InspectSwarmNodeAndPostageOptions): Promise<SwarmPostageReport> {
   const allowLoopback = options.allowLoopbackHttpForTest === true;
   const minDepth = options.minDepth ?? 21;
@@ -259,14 +274,18 @@ export async function inspectSwarmNodeAndPostage(options: InspectSwarmNodeAndPos
         const s = stamp.body;
         postage.usable = typeof s.usable === "boolean" ? s.usable : null;
         postage.exists = typeof s.exists === "boolean" ? s.exists : null;
-        postage.depth = typeof s.depth === "number" && Number.isFinite(s.depth) ? s.depth : null;
-        postage.batchTTL = typeof s.batchTTL === "number" && Number.isFinite(s.batchTTL) ? s.batchTTL : null;
-        postage.utilization = typeof s.utilization === "number" && Number.isFinite(s.utilization) ? s.utilization : null;
+        postage.depth = typeof s.depth === "number" && Number.isInteger(s.depth) && s.depth > 0 && s.depth <= 255 ? s.depth : null;
+        postage.batchTTL = typeof s.batchTTL === "number" && Number.isSafeInteger(s.batchTTL) ? s.batchTTL : null;
+        postage.utilization = stampUtilizationRatio(s);
+        addCheck(checks, "stamp_batch_id", normalizeBatchId(s.batchID) === batchId, "stamp_batch_id_mismatch");
         addCheck(checks, "stamp_usable", postage.usable === true, "stamp_not_usable");
         addCheck(checks, "stamp_exists", postage.exists === true, "stamp_not_found");
         addCheck(checks, "stamp_depth", postage.depth !== null && postage.depth >= minDepth, "stamp_depth_too_low");
         addCheck(checks, "stamp_ttl", postage.batchTTL !== null && postage.batchTTL >= minTtlSeconds, "stamp_ttl_too_low");
-        addCheck(checks, "stamp_utilization", postage.utilization !== null && postage.utilization >= 0 && postage.utilization <= maxUtilization, "stamp_utilization_too_high");
+        const validLimit = Number.isFinite(maxUtilization) && maxUtilization >= 0 && maxUtilization <= 1;
+        addCheck(checks, "stamp_utilization",
+          validLimit && postage.utilization !== null && postage.utilization <= maxUtilization,
+          !validLimit || postage.utilization === null ? "stamp_utilization_invalid" : "stamp_utilization_too_high");
       }
     } catch { addCheck(checks, "swarm_postage_stamp", false, "swarm_stamp_request_failed"); }
   }

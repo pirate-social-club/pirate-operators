@@ -220,13 +220,17 @@ test("inspectSwarmNodeAndPostage enforces HTTPS, node-only auth, 0600 token cust
     await chmod(tokenFile, 0o600);
     await symlink(tokenFile, symlinkToken);
 
-    let stampPayload: Record<string, unknown> = {
+    const healthyStamp = {
+      batchID: SYNTHETIC_BATCH_ID,
       usable: true,
       exists: true,
       depth: 22,
       batchTTL: 700_000,
-      utilization: 0.45,
+      bucketDepth: 16,
+      utilization: 29,
+      utilizationRatio: 0.453125,
     };
+    let stampPayload: Record<string, unknown> = healthyStamp;
     let peersPayload: Record<string, unknown> = { peers: [{ address: "peer-1" }, { address: "peer-2" }] };
     const seenAuthHeaders: Array<string | undefined> = [];
 
@@ -271,6 +275,10 @@ test("inspectSwarmNodeAndPostage enforces HTTPS, node-only auth, 0600 token cust
         assert.equal(passReport.peerCount, 2);
         assert.equal(passReport.postage.usable, true);
         assert.equal(passReport.postage.depth, 22);
+        assert.equal(passReport.postage.utilization, 0.453125);
+        assert.deepEqual(passReport.postage.thresholds, {
+          minDepth: 21, minTtlSeconds: 604_800, maxUtilization: 0.9,
+        });
         assert.equal("authHeaderSentToNodeOnly" in passReport, false);
         assert.deepEqual(seenAuthHeaders, [
           `Bearer ${SYNTHETIC_AUTH_TOKEN}`,
@@ -300,7 +308,56 @@ test("inspectSwarmNodeAndPostage enforces HTTPS, node-only auth, 0600 token cust
         });
         assert.equal(symlinkTokenRes.ok, false);
 
-        stampPayload = { usable: false, exists: false, depth: 20, batchTTL: 1000, utilization: 0.95 };
+        // Exercise the same HTTP check with Bee v2.8.5 count and ratio pairs.
+        const probe = async (fields: Record<string, unknown>, maxUtilization = 0.9) => {
+          stampPayload = { ...healthyStamp, ...fields };
+          return inspectSwarmNodeAndPostage({
+            nodeUrl: beeUrl, postageBatchId: SYNTHETIC_BATCH_ID, maxUtilization,
+            authTokenFile: tokenFile, allowLoopbackHttpForTest: true,
+          });
+        };
+        assert.equal((await probe({ utilization: 0, utilizationRatio: 0 }, 0)).ok, true);
+        assert.equal((await probe({ utilization: 1, utilizationRatio: 0.015625 })).ok, true);
+        assert.equal((await probe({ utilization: 57, utilizationRatio: 0.890625 })).ok, true);
+        assert.equal((await probe({}, 0.453125)).ok, true);
+        assert.equal((await probe({}, 0.45)).ok, false);
+        const high = await probe({ utilization: 58, utilizationRatio: 0.90625 });
+        assert.equal(high.ok, false);
+        assert.equal(high.postage.utilization, 0.90625);
+        assert.equal(high.checks.find(c => c.name === "stamp_utilization")?.code, "stamp_utilization_too_high");
+
+        for (const fields of [
+          // Historical fractional fixtures were not Bee counts, even in [0, 1].
+          ...[0.45, 0.5, 0.95].map(utilization => ({ utilization, utilizationRatio: undefined, bucketDepth: undefined })),
+          { utilization: 0.5, utilizationRatio: 0.0078125 },
+          { utilization: undefined }, { utilization: "29" }, { utilization: -1 },
+          { utilization: 65, utilizationRatio: 1.015625 },
+          { utilizationRatio: undefined }, { utilizationRatio: null }, { utilizationRatio: "0.453125" },
+          { utilizationRatio: -1 }, { utilizationRatio: 1.1 }, { utilizationRatio: 0.45312499999999994 },
+          { utilization: 64, utilizationRatio: 0 }, { utilization: 0, utilizationRatio: 0.5 },
+          { bucketDepth: undefined }, { bucketDepth: "16" }, { bucketDepth: 16.5 },
+          { bucketDepth: -1 }, { bucketDepth: 22, utilization: 0, utilizationRatio: 0 },
+          { bucketDepth: 23, utilization: 0, utilizationRatio: 0 },
+          { bucketDepth: 0, utilization: 0, utilizationRatio: 0 },
+          { depth: 40, bucketDepth: 33, utilization: 0, utilizationRatio: 0 },
+          { depth: 48, bucketDepth: 16, utilization: 0, utilizationRatio: 0 },
+          { depth: 22.5 }, { depth: 256, utilization: 0, utilizationRatio: 0 },
+          { bucketUpperBound: 32 },
+        ]) {
+          const invalid = await probe(fields);
+          assert.equal(invalid.ok, false, JSON.stringify(fields));
+          assert.equal(invalid.postage.utilization, null);
+          assert.equal(invalid.checks.find(c => c.name === "stamp_utilization")?.code, "stamp_utilization_invalid");
+        }
+        for (const batchID of [undefined, "bad", "33".repeat(32)]) {
+          assert.equal((await probe({ batchID })).ok, false);
+        }
+        assert.equal((await probe({ batchTTL: 604_800.5 })).ok, false);
+        assert.equal((await probe({ batchTTL: 604_799 })).ok, false);
+        assert.equal((await probe({}, 1.01)).ok, false);
+
+        stampPayload = { ...healthyStamp, usable: false, exists: false, depth: 20, batchTTL: 1000,
+          utilization: 15, utilizationRatio: 0.9375 };
         peersPayload = { peers: [] };
         const failStamp = await inspectSwarmNodeAndPostage({
           nodeUrl: beeUrl,
@@ -858,7 +915,10 @@ test("CLI enforces modes, exit codes, 0600 O_EXCL|O_NOFOLLOW --output, and zero 
         if (req.url === "/health") res.end(JSON.stringify({ status: "ok" }));
         else if (req.url === "/peers") res.end(JSON.stringify({ peers: [{ address: "p1" }] }));
         else if (req.url === `/stamps/${SYNTHETIC_BATCH_ID}`) {
-          res.end(JSON.stringify({ usable: true, exists: true, depth: 21, batchTTL: 604_800, utilization: 0.5 }));
+          res.end(JSON.stringify({
+            batchID: SYNTHETIC_BATCH_ID, usable: true, exists: true, depth: 21, batchTTL: 604_800,
+            bucketDepth: 16, bucketUpperBound: 32, utilization: 16, utilizationRatio: 0.5,
+          }));
         } else if (req.url === `/api/public/live/${SYNTHETIC_POST_ID}`) {
           res.end(JSON.stringify({ broadcast: { postId: SYNTHETIC_POST_ID, state: "ended" } }));
         } else if (req.url === `/api/public/live/${SYNTHETIC_POST_ID}/live.m3u8`) {
@@ -878,6 +938,7 @@ test("CLI enforces modes, exit codes, 0600 O_EXCL|O_NOFOLLOW --output, and zero 
         ]);
         assert.equal(swarmOk.status, 0);
         assert.equal(JSON.parse(swarmOk.stdout).ok, true);
+        assert.equal(JSON.parse(swarmOk.stdout).postage.utilization, 0.5);
 
         const readbackOk = await runCli([
           "--mode", "readback-check",
