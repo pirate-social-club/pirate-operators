@@ -81,6 +81,7 @@ export async function connectBrowser(input: {
   origin: string; code: string; assets: Awaited<ReturnType<typeof buildWizard>>;
   scope: StagingWizardScope; key: StagingControllerKey; storage: string; speech: string;
   cleanups: Array<() => Promise<void>>;
+  bot?: { credential: string; username: string };
 }) {
   const origin = validateLoopbackOrigin(input.origin);
   assert.equal(input.scope.origin, "https://community.activation.example");
@@ -242,6 +243,17 @@ export async function connectBrowser(input: {
       assert.ok(!sent && !relay);
       relay = send;
       const view = await click("activation-confirm", "Approve");
+      if (input.bot) {
+        await page.getByRole("heading", { name: "Connect Telegram", exact: true }).waitFor();
+        const field = page.getByLabel("Bot token");
+        assert.equal(await field.getAttribute("type"), "password");
+        await field.fill(input.bot.credential);
+        const connected = await click("telegram-connect", "Save");
+        assert.equal(connected.telegram?.state, "connected");
+        assert.equal(connected.telegram?.username, "@" + input.bot.username);
+        await page.getByRole("button", { name: "Telegram bot @" + input.bot.username, exact: true }).waitFor();
+        assert.ok(!(await page.content()).includes(input.bot.credential));
+      }
       await page.getByRole("heading", { name: "Your community is live", exact: true }).waitFor();
       if (failure) throw failure;
       assert.equal(unexpected, 0, "unexpected_nonfixture_request");
@@ -252,6 +264,7 @@ export async function connectBrowser(input: {
         "storage-save", "speech-save", "signing-preflight", "prepare", "authorize", "installation-prepare",
         "install", "publishing-prepare", "publishing-authorize", "publishing-attach", "activation-prepare", "activation-confirm",
       ];
+      if (input.bot) expected.push("telegram-connect");
       assert.deepEqual([...counts.keys()], expected);
       for (const action of expected) {
         // The public helper preflight can run again after a page reload.

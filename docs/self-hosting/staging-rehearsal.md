@@ -24,24 +24,40 @@ cover connection, three signatures and one atomic activation transaction.
 Only the test process has the disposable signing key. A deliberate refusal
 also checks that reloading resumes installation without a duplicate signature.
 
+The shipped enrollment service runs against a local D1 database. Before
+signing, it reads the installed site through the TLS listener and verifies
+the publisher and controller proofs. The test repeats the redemption and
+checks for one consumed operation, one signature and one send attempt.
+
+After activation the operator connects a test bot through the Wizard.
 The test checks for an empty feed, signs in with the contract account and
 uploads a new MP3, vocals, instrumental and lyrics through the mounted HTTP
 routes. Chromium opens the built community app through the HTTPS ingress,
 plays that post and pauses it. The same post must reach automatic alignment,
 Study, Karaoke and an on-chain Dance verdict on the local chain. The test
-restarts the community process, storage service and renderer, then verifies
-the published proof and audio bytes again.
+uses a Karaoke result to qualify one learner, settles a simulated offer
+and accepts a claim after simulated verification. It stops at payment
+preparation. A learner must be refused both offer creation and payment
+preparation.
 
-Expect `paired-wizard-browser-live`, `d1-mounted-song-published`,
-`mounted-browser-playback` and `paired-song-activities-recovered`, followed
-by a passing test. Compare the post IDs and the activation hashes across
-these records. Repeating the command starts with a new installation.
+The Telegram webhook must reject a bad secret. A valid `/start` update
+returns a song picker containing the new title. After restarting the host
+services and community process, the test replays the update and sends a
+new one. Only the new update may trigger another send and pin. The test
+also rechecks the audio bytes, publication proof, learner credit and
+prepared payment. There must be zero dispatch attempts.
+
+Expect `paired-registration-verified`, `paired-wizard-browser-live`,
+`d1-mounted-song-published` and `mounted-browser-playback`. Verify the
+restart events `paired-rewards-recovered`, `paired-telegram-recovered`
+and `paired-song-activities-recovered`, followed by a passing test.
+Compare post IDs across the records. Each run starts a fresh installation.
 
 DNS verification uses fixture records. The local process harness starts
-workerd and proxies TLS. The external registrar, managed publishing,
-recognition, storage and speech providers are simulated. The browser test
-does not exercise a real wallet, systemd, Docker, public certificates,
-a live registration or third-party accounts.
+workerd and proxies TLS. Managed publishing, recognition, storage, speech,
+the Bot API and external reward services use local substitutes. These
+checks exclude real wallets, systemd, Docker, public certificates,
+Cloudflare edge routing, live registration and payouts.
 
 ## Focused checks
 
