@@ -643,12 +643,20 @@ export function planCommunityActivationDeployment(input: {
   };
 }
 
+// On 6343 a symbolic "latest" code lookup can still return a cached empty
+// result after a deployment is safe. Resolve a new height for each check
+// across sends, including checks immediately following a mined receipt.
+async function currentCode(client: PublicClient, address: Address) {
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+  return client.getCode({ address, blockNumber });
+}
+
 async function verifyCapturePolicyOnChain(
   client: PublicClient,
   address: Address,
   expectedRuntimeHash: Hex,
 ): Promise<{ runtimeCodeHash: Hex }> {
-  const code = await client.getCode({ address });
+  const code = await currentCode(client, address);
   insist(
     code && code !== "0x" && keccak256(code) === expectedRuntimeHash,
     "capture_policy_runtime_mismatch",
@@ -673,7 +681,7 @@ async function verifyLearningResultsV5OnChain(
     expectedRuntimeHash: Hex;
   },
 ): Promise<{ runtimeCodeHash: Hex; admitted: boolean }> {
-  const code = await client.getCode({ address });
+  const code = await currentCode(client, address);
   insist(
     code &&
       code !== "0x" &&
@@ -745,7 +753,7 @@ async function verifyDanceVerdictsV2OnChain(
   sourceHash: Hex;
   source: CanonicalDanceSourceV2Json;
 }> {
-  const code = await client.getCode({ address });
+  const code = await currentCode(client, address);
   insist(
     code &&
       code !== "0x" &&
@@ -925,8 +933,10 @@ export async function deployCommunityActivation(
     }
   }
 
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
   const factoryCode = await client.getCode({
     address: CANONICAL_CREATE2_FACTORY,
+    blockNumber,
   });
   insist(
     factoryCode &&
@@ -936,12 +946,13 @@ export async function deployCommunityActivation(
   );
 
   const [dirCode, postsCode, postsDirectory] = await Promise.all([
-    client.getCode({ address: input.directory }),
-    client.getCode({ address: input.posts }),
+    client.getCode({ address: input.directory, blockNumber }),
+    client.getCode({ address: input.posts, blockNumber }),
     client.readContract({
       address: input.posts,
       abi: POSTS_DIRECTORY_ABI,
       functionName: "directory",
+      blockNumber,
     }),
   ]);
   insist(dirCode && dirCode !== "0x", "directory_code_missing", 503);
@@ -971,7 +982,7 @@ export async function deployCommunityActivation(
     bytecode: artifacts.learningResultsV5.creationBytecode,
     args: [getAddress(input.directory), directoryRuntimeHash, resolvedCommunityId],
   });
-  const simulatedLearning = await client.call({ data: learningInitCode });
+  const simulatedLearning = await client.call({ data: learningInitCode, blockNumber });
   insist(
     simulatedLearning.data && simulatedLearning.data !== "0x",
     "learning_v5_dry_run_simulation_failed",
@@ -992,9 +1003,9 @@ export async function deployCommunityActivation(
 
   if (input.dryRun) {
     const [existingCapture, existingLearning, existingDance] = await Promise.all([
-      client.getCode({ address: plan.capturePolicy.address }),
-      client.getCode({ address: plan.learningRecords.address }),
-      client.getCode({ address: plan.danceVerdicts.address }),
+      client.getCode({ address: plan.capturePolicy.address, blockNumber }),
+      client.getCode({ address: plan.learningRecords.address, blockNumber }),
+      client.getCode({ address: plan.danceVerdicts.address, blockNumber }),
     ]);
     let captureOutcome: ContractDeploymentOutcome = {
       contract: "DanceCapturePolicyV2",
@@ -1132,9 +1143,7 @@ export async function deployCommunityActivation(
   // 1. DanceCapturePolicyV2
   let captureOutcome: ContractDeploymentOutcome;
   const captureTx = plan.transactions[0]!;
-  const existingCapture = await client.getCode({
-    address: plan.capturePolicy.address,
-  });
+  const existingCapture = await currentCode(client, plan.capturePolicy.address);
   if (existingCapture && existingCapture !== "0x") {
     const verified = await verifyCapturePolicyOnChain(
       client,
@@ -1173,9 +1182,7 @@ export async function deployCommunityActivation(
   // 2. LearningResultsV5
   let learningOutcome: ContractDeploymentOutcome;
   const learningTx = plan.transactions[1]!;
-  const existingLearning = await client.getCode({
-    address: plan.learningRecords.address,
-  });
+  const existingLearning = await currentCode(client, plan.learningRecords.address);
   if (existingLearning && existingLearning !== "0x") {
     const verified = await verifyLearningResultsV5OnChain(
       client,
@@ -1225,9 +1232,7 @@ export async function deployCommunityActivation(
   let danceOutcome: CommunityActivationDeploymentReceipt["danceVerdicts"];
   let source: CanonicalDanceSourceV2Json;
   const danceTx = plan.transactions[2]!;
-  const existingDance = await client.getCode({
-    address: plan.danceVerdicts.address,
-  });
+  const existingDance = await currentCode(client, plan.danceVerdicts.address);
   if (existingDance && existingDance !== "0x") {
     const verified = await verifyDanceVerdictsV2OnChain(
       client,
