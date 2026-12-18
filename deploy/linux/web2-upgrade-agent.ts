@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import type { Web2UpgradeJournal } from "./web2-state-preserving-upgrade.ts";
+import { optionalWeb2Record, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
 
@@ -29,6 +30,7 @@ async function upgradePending(
   assert(
     original.schema === "pirate.linux-web2-install-plan/1" &&
     original.generation === 1 &&
+    cfg.upgrade?.originalPlanDigest === canonicalDigest(original) &&
     original.installationId === cfg.installationId &&
     original.durableScope === policy.graph.durableScope &&
     original.hostFingerprint === policy.hostFingerprint &&
@@ -72,13 +74,35 @@ export async function upgradeSigningGuard(
   const beforeSign = async (generation: number, body: Record<string, unknown>) => {
     if (policy.generation === 1) return;
     const current = await readPrivateJSON<unknown>(cfg.bindingPolicyFile, 16 * 1024 ** 2);
-    assert(cfg.upgradePolicyDigest === canonicalDigest(current), "web2_agent_policy_binding_mismatch");
+    assert(cfg.upgrade && cfg.upgrade.successorPolicyDigest === canonicalDigest(current), "web2_agent_policy_binding_mismatch");
     const bootstrap = await readPrivateJSON<unknown>(cfg.bootstrapFile, 16 * 1024 ** 2);
     assert(bootstrapDigest === canonicalDigest(bootstrap), "web2_agent_bootstrap_changed");
     const at = now();
     assert(policy.issuedAt <= at && at < policy.expiresAt, "web2_agent_policy_window_inactive");
     const pending = await upgradePending(cfg, policy, now, body);
-    assert(pending || generation === 1, "web2_agent_upgrade_already_promoted");
+    if (generation === 1) return;
+    assert(pending, "web2_agent_upgrade_already_promoted");
+    const refusal = "web2_agent_upgrade_operation_mismatch";
+    const directory = policy.bindingDirectory;
+    assert(await optionalWeb2Record(join(directory, "web2-restore-journal.json")) === null, refusal);
+    // The runner persists prepared before the first signature and advances
+    // to staged only after all four. A rolled-back admission alone grants nothing.
+    const op = await optionalWeb2Record<Web2UpgradeJournal>(join(directory, "web2-upgrade-journal.json"));
+    assert(
+      op?.schema === "pirate.web2-state-preserving-upgrade-journal/1" &&
+      op.phase === "prepared" &&
+      op.installationId === cfg.installationId &&
+      op.durableScope === policy.graph.durableScope &&
+      op.previousGeneration === policy.generation - 1 &&
+      op.targetGeneration === policy.generation &&
+      op.targetDigest === web2TargetDigest(policy.target, publicIngressFrom(policy.ingress), policy.nativeRuntimeDirectory) &&
+      op.originalPlanDigest === cfg.upgrade.originalPlanDigest &&
+      op.priorPolicyDigest === cfg.upgrade.priorPolicyDigest &&
+      op.successorPolicyDigest === cfg.upgrade.successorPolicyDigest &&
+      op.successorBootstrapDigest === cfg.upgrade.successorBootstrapDigest &&
+      op.controllerApprovalDigest === cfg.upgrade.controllerApprovalDigest,
+      refusal,
+    );
   };
   return { pendingAtOpen, beforeSign };
 }

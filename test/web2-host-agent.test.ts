@@ -466,8 +466,15 @@ test("real managed key channel serve + authenticated secret read + profile signi
   await writeFile(join(successor.bindingDirectory, "web2-original.json"),
     canonical(signRecord(original, f.issuer.trust, f.issuer.pkcs8)), { mode: 0o600 });
   await writeFile(successor.currentAdmissionFile, canonical(signedAdmission), { mode: 0o600 });
-  const updated = { ...f.config, upgradePolicyDigest: canonicalDigest(signed) };
-  await f.writeCfg({ ...updated, upgradePolicyDigest: canonicalDigest(f.policyBody) });
+  const pins = {
+    originalPlanDigest: canonicalDigest(original),
+    priorPolicyDigest: canonicalDigest(signRecord(f.policyBody, f.issuer.trust, f.issuer.pkcs8)),
+    successorPolicyDigest: canonicalDigest(signed),
+    successorBootstrapDigest: canonicalDigest(JSON.parse(await readFile(f.config.bootstrapFile, "utf8"))),
+    controllerApprovalDigest: canonicalDigest({ approval: "fixture" }),
+  };
+  const updated = { ...f.config, upgrade: pins };
+  await f.writeCfg({ ...updated, upgrade: { ...pins, successorPolicyDigest: canonicalDigest(f.policyBody) } });
   await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
   const wrong = { ...updated, registrationAuthority: { ...updated.registrationAuthority, registrarRevision: "2" } };
   await f.writeCfg(wrong);
@@ -494,12 +501,36 @@ test("real managed key channel serve + authenticated secret read + profile signi
   });
   t.after(() => next.dispose());
   const body = { ...hostAdmissionBody, generation: 2 };
+  const journalPath = join(successor.bindingDirectory, "web2-upgrade-journal.json");
+  const restorePath = join(successor.bindingDirectory, "web2-restore-journal.json");
+  const journal = {
+    schema: "pirate.web2-state-preserving-upgrade-journal/1",
+    phase: "prepared", installationId: f.config.installationId,
+    durableScope: successor.graph.durableScope, previousGeneration: 1,
+    targetGeneration: 2, targetDigest: expectedTargetDigest, ...pins,
+  };
+  const denied = () => assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
+  await denied();
+  for (const change of [
+    { phase: "rolling_back" }, { phase: "staged" }, { phase: "completed" },
+    { previousGeneration: 2 }, { targetGeneration: 3 }, { targetDigest: "x" },
+    { installationId: "another" }, { durableScope: "another" },
+    ...Object.keys(pins).map(k => ({ [k]: canonicalDigest({ other: k }) })),
+  ]) {
+    await writeFile(journalPath, canonical({ ...journal, ...change }), { mode: 0o600 });
+    await denied();
+  }
+  await writeFile(journalPath, canonical(journal));
+  await writeFile(restorePath, "{}", { mode: 0o600 });
+  await denied();
+  await unlink(restorePath);
   for (const invalid of [
     { ...body, directoryInstallationId: "0x" + "f".repeat(64) },
     { ...body, communityId: "0x" + "f".repeat(64) },
     { ...body, draftDigest: "b".repeat(64) },
     { ...body, expiresAt: body.expiresAt + 1 },
     { ...body, issuedAt: body.issuedAt - 1 },
+    { ...body, issuedAt: Date.now() + 60_000 },
     { ...body, revokedPlanIds: ["other"] },
   ]) {
     await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body: invalid }));
@@ -508,8 +539,9 @@ test("real managed key channel serve + authenticated secret read + profile signi
   assert.deepEqual(verifyRecord(receipt as SignedRecord<typeof body>, f.issuer.trust), body);
   await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 1, body: hostAdmissionBody }));
   const stored = await readFile(f.config.bootstrapFile);
-  const replaced = signRecord({ ...f.bootstrapBody, root: f.root }, f.issuer.trust, f.issuer.pkcs8);
+  const replaced = signRecord({ ...f.bootstrapBody, imageId: "sha256:" + "e".repeat(64) }, f.issuer.trust, f.issuer.pkcs8);
   await writeFile(f.config.bootstrapFile, canonical(replaced));
+  await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
   await assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
   await writeFile(f.config.bootstrapFile, stored);
   await writeFile(successor.currentAdmissionFile, canonical(receipt));

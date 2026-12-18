@@ -70,8 +70,15 @@ export interface Web2HostAgentConfig {
   signingKeyFile: string;
   bootstrapFile: string;
   bindingPolicyFile: string;
-  /** Explicit pin of the signed successor policy envelope. Omit for original setup. */
-  upgradePolicyDigest?: string;
+  /** Installed separately after verifying the controller approval and the
+   * exact signed upgrade bundle. Never derive these pins from the journal. */
+  upgrade?: {
+    originalPlanDigest: string;
+    priorPolicyDigest: string;
+    successorPolicyDigest: string;
+    successorBootstrapDigest: string;
+    controllerApprovalDigest: string;
+  };
   registrationAuthority: RegisteredPlanPolicy["registrationAuthority"];
   keys: Web2HostAgentKeyEntry[];
   capturedRoots?: string[];
@@ -339,7 +346,7 @@ export async function resolveWeb2HostAgentConfig(
     "signingKeyFile",
     "bootstrapFile",
     "bindingPolicyFile",
-    ...(raw && typeof raw === "object" && Object.hasOwn(raw, "upgradePolicyDigest") ? ["upgradePolicyDigest"] : []),
+    ...(raw && typeof raw === "object" && Object.hasOwn(raw, "upgrade") ? ["upgrade"] : []),
     "registrationAuthority",
     "keys",
     ...(raw && typeof raw === "object" && Object.hasOwn(raw, "capturedRoots") ? ["capturedRoots"] : []),
@@ -347,6 +354,13 @@ export async function resolveWeb2HostAgentConfig(
   ];
   exactKeys(raw, allowedKeys, "web2_agent_config_invalid");
   const cfg = raw as Web2HostAgentConfig;
+  if (cfg.upgrade !== undefined) {
+    exactKeys(cfg.upgrade, [
+      "originalPlanDigest", "priorPolicyDigest", "successorPolicyDigest",
+      "successorBootstrapDigest", "controllerApprovalDigest",
+    ], "web2_agent_config_invalid");
+    assert(Object.values(cfg.upgrade).every(v => typeof v === "string" && HEX64.test(v)), "web2_agent_config_invalid");
+  }
   assert(cfg.schema === "pirate.linux-web2-host-agent/1", "web2_agent_config_invalid");
   assert(installationReference(cfg.installationId), "web2_agent_installation_id_invalid");
 
@@ -393,10 +407,11 @@ export async function resolveWeb2HostAgentConfig(
       policy.installationId === cfg.installationId &&
       policy.graph.installationId === cfg.installationId &&
       targetObj?.installationId === cfg.installationId &&
-      (cfg.upgradePolicyDigest === undefined
+      (cfg.upgrade === undefined
         ? policy.generation === 1
         : Number.isSafeInteger(policy.generation) && policy.generation > 1 &&
-          cfg.upgradePolicyDigest === canonicalDigest(policyRaw)) &&
+          cfg.upgrade.successorPolicyDigest === canonicalDigest(policyRaw) &&
+          cfg.upgrade.successorBootstrapDigest === canonicalDigest(bootstrapRaw)) &&
       policy.bootstrapArtifactDigest === bootstrap.artifactDigest &&
       policy.bootstrapSourceDigest === bootstrap.sourceDigest &&
       absPath(policy.graph.releaseRoot) === absPath(bootstrap.root) &&
