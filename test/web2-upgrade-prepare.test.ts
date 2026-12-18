@@ -1586,7 +1586,15 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     );
     assert.equal(opConfig.schema, "pirate.linux-web2-upgrade-operation/1");
     assert.deepEqual(opConfig.expectedTelegram, expectedTelegram);
-    assert.equal(unsignedOutcome.planDigest, signedOutcome.planDigest);
+    const approvedFile = signedOutcome.outputPaths.operationConfigFile;
+    const expectedOperationSha256 = createHash("sha256").update(await readFile(approvedFile)).digest("hex");
+    await assert.rejects(runWeb2UpgradeOperation(approvedFile, "upgrade"), /web2_upgrade_operation_pin_required/);
+    const substituted = join(fx.root, "substituted.json");
+    await writePrivateFile(substituted, JSON.stringify({
+      ...opConfig, expectedTelegram: { disconnected: true, generation: 0 },
+    }));
+    await assert.rejects(runWeb2UpgradeOperation(substituted, "upgrade", undefined, undefined, expectedOperationSha256),
+      /web2_upgrade_operation_pin_mismatch/);
     assert.equal(opConfig.installationId, INSTALLATION_ID);
     assert.equal(opConfig.serviceConfigurationFile, fx.config.serviceConfigurationFile);
 
@@ -1597,6 +1605,7 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     );
     assert.equal("installationId" in status && status.installationId, INSTALLATION_ID);
 
+    await runWeb2UpgradeOperation(approvedFile, "status", undefined, undefined, expectedOperationSha256);
     // Variable-length (>65-byte) ERC-1271 controller signature must also be accepted offline without network.
     const erc1271Sig = ("0x" + "ab".repeat(96)) as Hex;
     const erc1271ApprovalFile = join(fx.root, "controller-approval-erc1271.json");

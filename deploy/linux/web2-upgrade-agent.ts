@@ -7,11 +7,15 @@ import { optionalWeb2Record, web2TargetDigest, type Web2RuntimeBindingPolicy } f
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
 
+type UpgradeAgentInputs = Pick<Web2HostAgentConfig,
+  "trust" | "installationId" | "registrationAuthority" | "upgrade" | "bootstrapFile" | "bindingPolicyFile"
+>;
+
 /** Before promotion, only the next generation may be issued. Once the host
  * admission is promoted, a restart retains the original activation purposes
  * without reopening upgrade signing. */
 async function upgradePending(
-  cfg: Web2HostAgentConfig,
+  cfg: UpgradeAgentInputs,
   policy: Web2RuntimeBindingPolicy,
   now: () => number,
   candidate?: Record<string, unknown>,
@@ -65,7 +69,7 @@ async function upgradePending(
 }
 
 export async function upgradeSigningGuard(
-  cfg: Web2HostAgentConfig,
+  cfg: UpgradeAgentInputs,
   policy: Web2RuntimeBindingPolicy,
   now: () => number,
   bootstrapDigest: string,

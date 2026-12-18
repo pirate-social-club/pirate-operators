@@ -262,7 +262,7 @@ async function fileIdentity(path: string, expectedBytes: number, requireMode0600
   }
 }
 
-function deriveHostAdmissions(input: {
+export function deriveHostAdmissions(input: {
   bootstrapFile: string;
   bindingPolicyFile: string;
   bootstrap: Web2BootstrapRelease;
