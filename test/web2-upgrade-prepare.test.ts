@@ -1440,7 +1440,13 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     assert.equal(expectedByPurpose.get("full-release")?.generation, 3);
     assert.equal(expectedByPurpose.get("application-release")?.generation, 3);
     assert.equal(expectedByPurpose.get("host-admission")?.generation, 3);
-    assert.equal(expectedByPurpose.get("install-plan")?.generation, 3);
+    const install = expectedByPurpose.get("install-plan");
+    assert(install?.purpose === "install-plan");
+    assert.equal(install.generation, 3);
+    assert.equal(
+      install.registeredPlan?.currentAdmissionFile,
+      join(fx.bindingDir, "web2-upgrade-admission.json"),
+    );
     assert.equal(expectedByPurpose.get("publishing-activation")?.generation, 1);
     assert.equal(
       expectedByPurpose.get("private-practice-activation")?.generation,
