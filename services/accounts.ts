@@ -99,10 +99,21 @@ export async function checkActivation(
   );
 }
 
-export const codeOf = async (env: Env, account: Address) =>
-  (
-    (await rpc<Hex>(env.RPC_URL, "eth_getCode", [account, "latest"])) ?? "0x"
-  ).toLowerCase() as Hex;
+/** Resolve the head again after activation. A cached "latest" code lookup
+ * can still return the empty account from before the transaction. */
+export async function codeOf(env: Env, account: Address): Promise<Hex> {
+  const head = await rpc<unknown>(env.RPC_URL, "eth_blockNumber", []);
+  check(
+    typeof head === "string" && /^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(head),
+    "account_verification_unavailable",
+  );
+  const code = await rpc<unknown>(env.RPC_URL, "eth_getCode", [account, head]);
+  check(
+    typeof code === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(code),
+    "account_verification_unavailable",
+  );
+  return code.toLowerCase() as Hex;
+}
 export const nonceOf = (env: Env, account: Address) =>
   latestNonce(env.RPC_URL, account);
 

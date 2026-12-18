@@ -4545,6 +4545,7 @@ test(
         assert.ok(telegramSongLink && review.canonical?.transactionHash);
         await rewardProof.reloadWallet(rewardProof.paymentId, {
           telegramSongLink, title: mounted.MOUNTED_SONG_TITLE, postId: songPostId,
+          firstLyric: firstStudyLineText,
           communityId: expectedCommunityId, lessonId: startedLesson.lessonId,
           reviewId: danceCapture.captureId, verdict: review.canonical.transactionHash,
         });

@@ -7,6 +7,7 @@ import { launchMountedBrowser } from "./mounted-player.ts";
 
 interface Activities {
   telegramSongLink: string;
+  firstLyric: string;
   title: string;
   postId: string;
   communityId: string;
@@ -139,8 +140,30 @@ export async function claimBrowserReward(input: {
       const karaoke = new URL(singHref, origin);
       assert.ok(lesson.origin === origin && lesson.searchParams.get("study") === postId);
       assert.ok(karaoke.origin === origin && karaoke.searchParams.get("sing") === postId);
-      await sing.click();
-      await page.locator(".live-karaoke-overlay").getByRole("button", { name: "Start", exact: true }).waitFor();
+      const instrumental = origin + "/api/karaoke/posts/" + postId + "/instrumental";
+      const [stem] = await Promise.all([
+        page.waitForResponse((response: Reply) => response.url() === instrumental),
+        sing.click(),
+      ]);
+      assert.ok(stem.status() === 200 || stem.status() === 206);
+      const headers = await stem.allHeaders();
+      assert.equal(headers["content-type"], "audio/mpeg");
+      assert.equal(headers["cache-control"], "private, no-store");
+      const practice = page.locator(".live-karaoke-overlay");
+      // The Start button can appear while the backing track is still loading.
+      await page.waitForFunction((expected: string) => {
+        const track = document.querySelector<HTMLAudioElement>(".live-karaoke-overlay audio");
+        if (track?.error) throw Error("paired_instrumental_error_" + track.error.code);
+        return track?.currentSrc === expected && track.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+      }, instrumental);
+      const duration = await practice.locator("audio").evaluate((track: HTMLAudioElement) => track.duration);
+      assert.ok(duration > 29 && duration < 31);
+      const cue = practice.getByRole("paragraph").filter({ hasText: take.firstLyric }).first();
+      await cue.waitFor({ state: "visible" });
+      const start = practice.getByRole("button", { name: "Start", exact: true });
+      await start.waitFor({ state: "visible" });
+      assert.ok(await start.isEnabled());
+      console.log(JSON.stringify({ event: "paired-browser-karaoke", postId, duration, status: stem.status() }));
       console.log(JSON.stringify({ event: "paired-telegram-link-opened", postId }));
 
       // Use the saved lesson. Starting a fresh lesson here could mask loss of history.

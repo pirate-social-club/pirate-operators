@@ -226,15 +226,18 @@ export async function verifyConfiguredVerifierRoles(
     row.hns ||= Boolean(item.hns);
     directories.set(item.profile.directory, row);
   }
+  // Read code and both verifier roles at one fresh height, even if the RPC
+  // still serves an empty pre-deployment response for the symbolic head.
+  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
   for (const [directory, tracks] of directories) {
-    const code = await client.getCode({ address: directory });
+    const code = await client.getCode({ address: directory, blockNumber });
     insist(code && keccak256(code) === directoryV3Build.runtimeCodeHash, "directory_runtime_code_mismatch", 503);
     if (tracks.web2) {
       insist(config.verifiers.web2SignerAddress, "web2_signer_address_required", 403);
       if (writers) {
         insist(writers.web2?.address?.toLowerCase() === config.verifiers.web2SignerAddress, "web2_writer_address_mismatch", 403);
       }
-      const onChain = await client.readContract({ address: directory, abi: directoryV3Abi, functionName: "web2Verifier" });
+      const onChain = await client.readContract({ address: directory, blockNumber, abi: directoryV3Abi, functionName: "web2Verifier" });
       insist(onChain.toLowerCase() === config.verifiers.web2SignerAddress, "web2_verifier_role_mismatch", 403);
     }
     if (tracks.hns) {
@@ -242,7 +245,7 @@ export async function verifyConfiguredVerifierRoles(
       if (writers) {
         insist(writers.hns?.address?.toLowerCase() === config.verifiers.hnsSignerAddress, "hns_writer_address_mismatch", 403);
       }
-      const onChain = await client.readContract({ address: directory, abi: directoryV3Abi, functionName: "namespaceVerifier" });
+      const onChain = await client.readContract({ address: directory, blockNumber, abi: directoryV3Abi, functionName: "namespaceVerifier" });
       insist(onChain.toLowerCase() === config.verifiers.hnsSignerAddress, "hns_verifier_role_mismatch", 403);
     }
   }
