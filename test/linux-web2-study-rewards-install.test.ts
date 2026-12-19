@@ -118,7 +118,7 @@ import {
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest.ts";
-import { digest, sign } from "../packages/protocol/index.ts";
+import { digest, sign, verify, type Signed } from "../packages/protocol/index.ts";
 import {
   packStudyOutcomes,
   studyExercisesHash,
@@ -162,7 +162,7 @@ interface WsSocketLike {
   OPEN: number;
   CLOSED: number;
   send(data: string | Buffer): void;
-  close(): void;
+  close(code?: number): void;
   terminate(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
@@ -540,13 +540,10 @@ async function openHttpsKaraokeSocket(
     ready,
     sendJson: (payload: unknown) => ws.send(JSON.stringify(payload)),
     close: () =>
-      new Promise<void>((resolve) => {
-        if (ws.readyState === ws.CLOSED) {
-          resolve();
-          return;
-        }
-        ws.once("close", () => resolve());
-        ws.close();
+      new Promise<unknown>((resolve) => {
+        assert.equal(ws.readyState, ws.OPEN, "karaoke_ws_closed_early");
+        ws.once("close", resolve);
+        ws.close(1000);
       }),
   };
 }
@@ -732,6 +729,12 @@ async function startLocalExternalFixtures(options: {
   const port = (server.address() as AddressInfo).port;
   return {
     peer: options.peer,
+    speechConnections: () => wss.clients.size,
+    drainSpeech: () => Promise.all(
+      [...wss.clients].map(client => new Promise<void>((resolve) => {
+        client.once("close", () => resolve());
+      })),
+    ),
     port,
     routes: [
       {
@@ -1293,6 +1296,8 @@ test(
         KARAOKE_MAX_SEGMENT_MS,
       );
       const karaokeStream: SimulatedStream = {
+        // Exercise a provider acknowledgement later than the old 400 ms disconnect.
+        commitDelayMs: 800,
         words: expectedKaraokeManifest.lines.flatMap((line) =>
           line.words.map((w) => ({
             text: w.text,
@@ -2207,6 +2212,7 @@ if (cmd[0] === "info") {
           closed = true;
           try {
             if (launchChild.exitCode === null && launchChild.signalCode === null) {
+              const stopAt = Date.now();
               launchChild.kill("SIGTERM");
               const res = await Promise.race([
                 exited,
@@ -2222,7 +2228,11 @@ if (cmd[0] === "info") {
               assert.equal(
                 res.code,
                 0,
-                `full-launch.mjs unclean exit (${res.code}/${res.signal}):\n${launchLogs}`,
+                `full-launch.mjs unclean exit (${res.code}/${res.signal}) after ${Date.now() - stopAt}ms:\n${launchLogs}`,
+              );
+            } else {
+              throw new Error(
+                `full-launch.mjs exited before SIGTERM (${launchChild.exitCode}/${launchChild.signalCode}):\n${launchLogs}`,
               );
             }
           } finally {
@@ -2529,11 +2539,12 @@ if (cmd[0] === "info") {
       const fakeStudyAudio = new Uint8Array(40_000);
       fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
 
+      type StudySteps = { maxSteps?: number; missFirstPassLine1?: boolean };
       async function runStudySession(
         user: SignedInUser,
         postId: Hex,
         requestId: string,
-        opts: { maxSteps?: number; missFirstPassLine1?: boolean } = {},
+        opts: StudySteps = {},
       ): Promise<StudyLesson> {
         const songRes = await rt.call(`/api/study/song?postId=${postId}`, {
           headers: { cookie: user.cookie, "x-study-account": user.wallet },
@@ -2552,7 +2563,14 @@ if (cmd[0] === "info") {
           }),
         });
         assert.equal(startRes.status, 200, await startRes.clone().text());
-        let lesson = (await startRes.json()) as StudyLesson;
+        return advanceStudySession(user, (await startRes.json()) as StudyLesson, opts);
+      }
+
+      async function advanceStudySession(
+        user: SignedInUser,
+        lesson: StudyLesson,
+        opts: StudySteps = {},
+      ): Promise<StudyLesson> {
         let step = 0;
         while (lesson.current) {
           if (opts.maxSteps !== undefined && step >= opts.maxSteps) break;
@@ -2659,6 +2677,23 @@ if (cmd[0] === "info") {
       );
       assert.equal(lessonE.status, "completed");
 
+      // Eligibility uses the signed completion time. Stage three attempts per
+      // lesson serially because the speech fixture shares one transcript.
+      const stagedA1 = await runStudySession(
+        accountA, chain.song1.postId, "study-req-a-session-1",
+        { maxSteps: 3, missFirstPassLine1: true },
+      );
+      const stagedD = await runStudySession(
+        accountD, chain.song2.postId, "study-req-d-wrong-song", { maxSteps: 3 },
+      );
+      const stagedC = await runStudySession(
+        accountC, chain.song1.postId, "study-req-c-session-1", { maxSteps: 3 },
+      );
+      for (const staged of [stagedA1, stagedD, stagedC]) {
+        assert.equal(staged.status, "active");
+        assert.ok(staged.current);
+      }
+
       // Attach reward offer opening strictly after Account E finished.
       const offerId = "offer_study_installed_01";
       const opensAt = Date.now() + 2_000;
@@ -2692,12 +2727,7 @@ if (cmd[0] === "info") {
 
       // Case: Account A completes Study #1 on Song 1 (with line-1 first-pass miss +
       // retry mastery) AND completes Study #2 on Song 1 -> must earn 1 share total.
-      const lessonA1 = await runStudySession(
-        accountA,
-        chain.song1.postId,
-        "study-req-a-session-1",
-        { missFirstPassLine1: true },
-      );
+      const lessonA1 = await advanceStudySession(accountA, stagedA1, { missFirstPassLine1: true });
       assert.equal(lessonA1.status, "completed");
       assert.equal(lessonA1.progress.firstPassGraded, 4);
       assert.equal(lessonA1.progress.firstPassCorrect, 3);
@@ -2718,20 +2748,12 @@ if (cmd[0] === "info") {
       assert.equal(lessonB.status, "active");
 
       // Case: Account D completes a full Study session on Song 2 (wrong song) -> 0 shares.
-      const lessonD = await runStudySession(
-        accountD,
-        chain.song2.postId,
-        "study-req-d-wrong-song",
-      );
+      const lessonD = await advanceStudySession(accountD, stagedD);
       assert.equal(lessonD.status, "completed");
 
       // Case: Account C completes BOTH a Study session AND a real fake-mic Karaoke
       // take on Song 1 inside [opensAt, cutoffAt) -> must earn 1 share total.
-      const lessonC = await runStudySession(
-        accountC,
-        chain.song1.postId,
-        "study-req-c-session-1",
-      );
+      const lessonC = await advanceStudySession(accountC, stagedC);
       assert.equal(lessonC.status, "completed");
 
       const ticketRes = await rt.call("/api/karaoke/tickets", {
@@ -2754,6 +2776,10 @@ if (cmd[0] === "info") {
         ticketData.ticket.body.ticketId,
         ticketData.proof,
       );
+      cleanups.push(() => {
+        if (attemptSocket.ws.readyState !== attemptSocket.ws.CLOSED)
+          attemptSocket.ws.terminate();
+      });
       const attemptStart = attemptSocket.ready.attemptStart as {
         body: { attemptId: Hex; startedAt: number };
       };
@@ -2786,9 +2812,8 @@ if (cmd[0] === "info") {
         await new Promise((r) => setTimeout(r, songEndAtMs - Date.now()));
       }
       attemptSocket.sendJson({ type: "finish" });
-      await new Promise((r) => setTimeout(r, 400));
-      attemptSocket.close();
 
+      let karaokeResult: Signed<KaraokeResultBody> | undefined;
       let karaokeFinished = false;
       const karaokeDeadline = Date.now() + 30_000;
       while (Date.now() < karaokeDeadline) {
@@ -2804,13 +2829,14 @@ if (cmd[0] === "info") {
         assert.equal(readRes.status, 200, await readRes.clone().text());
         const view = (await readRes.json()) as {
           state: string;
-          result?: { body: KaraokeResultBody };
+          result?: Signed<KaraokeResultBody>;
         };
         if (view.state === "finished" && view.result) {
           assert.ok(
             view.result.body.lines.some((l) => l.status === "assessed"),
             `expected assessed Karaoke line: ${JSON.stringify(view.result.body.lines)}`,
           );
+          karaokeResult = view.result;
           karaokeFinished = true;
           break;
         }
@@ -2818,6 +2844,21 @@ if (cmd[0] === "info") {
       }
       assert.equal(karaokeFinished, true, "Account C Karaoke take did not finish");
       assert.ok(speechWsHits >= 1);
+      // Both handshakes share the existing take deadline. Never force a successful close.
+      const remaining = karaokeDeadline - Date.now();
+      assert(remaining > 0, "karaoke_socket_drain_deadline");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("karaoke_socket_drain_deadline")), remaining);
+        });
+        const code = await Promise.race([attemptSocket.close(), deadline]);
+        assert.equal(code, 1000, "karaoke_ws_unclean_close");
+        await Promise.race([externalFixtures.drainSpeech(), deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
+      assert.equal(externalFixtures.speechConnections(), 0, "speech_ws_still_open");
 
       // Verify public readback routes never serve studyV5RewardResult: rows or
       // operator signatures from karaoke_state.
@@ -2870,6 +2911,49 @@ if (cmd[0] === "info") {
         assert.equal(lower.includes("silver clouds"), false);
         assert.equal(lower.includes("unrelated wrong"), false);
       }
+
+      // The deduplicated roster alone cannot prove that both C results and
+      // both A sessions counted, or that D was excluded for the wrong song.
+      function checkCompletion(label: string, seconds: number, beforeOpen = false) {
+        const ms = seconds * 1000;
+        assert.ok(Number.isSafeInteger(seconds) && Number.isSafeInteger(ms), `${label} invalid time`);
+        assert.ok(
+          beforeOpen ? ms < opensAt : ms >= opensAt && ms < cutoffAt,
+          `${label} expected ${beforeOpen ? "before opening" : "in window"}, ` +
+            `${ms - opensAt} ms from open, ${ms - cutoffAt} ms from cutoff`,
+        );
+      }
+      assert.ok(lessonA1.lessonId !== lessonA2.lessonId, "expected distinct A sessions");
+      for (const [label, lesson, user, song] of [
+        ["A1", lessonA1, accountA, chain.song1],
+        ["A2", lessonA2, accountA, chain.song1],
+        ["C", lessonC, accountC, chain.song1],
+        ["D", lessonD, accountD, chain.song2],
+        ["E", lessonE, accountE, chain.song1],
+      ] as const) {
+        const key = studyV5RewardResultKey(user.wallet, song.postId, lesson.lessonId);
+        const row = persistedStudyRows.find(item => item.key === key);
+        assert.ok(row, `${label} missing signed Study result`);
+        const { result } = JSON.parse(row.value) as { result: Signed<StudyPrivateV5ResultBody> };
+        const body = await verify(
+          result, STUDY_V5_RESULT_SIGNING_KIND, operatorSignerAccount.address, CHAIN_ID,
+        );
+        assert.ok(
+          body.lessonId === lesson.lessonId && body.accountId === user.accountId &&
+            body.learner.toLowerCase() === user.wallet && body.songKey === song.songKey.toLowerCase(),
+          `${label} Study binding mismatch`,
+        );
+        checkCompletion(`${label} Study`, body.completedAt, label === "E");
+      }
+      assert.ok(karaokeResult, "C missing signed Karaoke result");
+      const karaokeBody = await verify(karaokeResult, "result", operatorSignerAccount.address, CHAIN_ID);
+      assert.ok(
+        karaokeBody.ticketId === ticketData.ticket.body.ticketId &&
+          karaokeBody.participant.toLowerCase() === accountC.wallet &&
+          karaokeBody.songHash.toLowerCase() === chain.song1.songKey.toLowerCase(),
+        "C Karaoke binding mismatch",
+      );
+      checkCompletion("C Karaoke", karaokeBody.endedAt);
 
       const inWindowSec = Math.floor((opensAt + 5_000) / 1000);
       const fourCorrect = [
