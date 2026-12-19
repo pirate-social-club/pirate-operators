@@ -6,6 +6,7 @@ import http from "node:http";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
+import { Bee, FeedIndex, PrivateKey, Topic } from "@ethersphere/bee-js";
 import { privateKeyToAccount } from "viem/accounts";
 import { keccak256, type Hex } from "viem";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
@@ -455,6 +456,8 @@ interface SwarmFixtureControls {
   readonly port: number;
   readonly uploads: Map<string, Buffer>;
   failFeedReads(count: number): void;
+  staleNextFeedRead(mode: "missing" | "old"): void;
+  failSlotReads(value: boolean): void;
   stallNextFeedRead(): void;
   failNextMediaRead(mode: "stall" | "gateway"): void;
   holdNextAcknowledgement(): void;
@@ -472,7 +475,8 @@ interface SwarmFixtureControls {
   close(): Promise<void>;
 }
 async function startSwarmFixture(): Promise<SwarmFixtureControls> {
-  let failedReads = 0, stallRead = false, holdAck = false;
+  let failedReads = 0, stallRead = false, holdAck = false, failSlots = false;
+  let staleRead: "missing" | "old" | undefined;
   let mediaFailure: "stall" | "gateway" | undefined;
   const uploads = new Map<string, Buffer>(), socChunks = new Map<string, Buffer>(),
     feeds = new Map<string, { payload: Buffer; index: number }>(), requests: string[] = [],
@@ -559,6 +563,10 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           return;
         }
         if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
+          if (failSlots) {
+            response.writeHead(503).end();
+            return;
+          }
           const data = socChunks.get(url.pathname.split("/")[2]!);
           response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
           return;
@@ -575,7 +583,9 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
             response.writeHead(503).end();
             return;
           }
-          const feed = feeds.get(url.pathname.split("/")[2]!);
+          const latest = feeds.get(url.pathname.split("/")[2]!), stale = staleRead;
+          staleRead = undefined;
+          const feed = stale === "missing" ? undefined : stale === "old" && latest ? { ...latest, index: 0 } : latest;
           if (!feed) {
             response.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "not found", code: 404 }));
             return;
@@ -601,6 +611,8 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
     feeds,
     uploads,
     failFeedReads(count) { failedReads = count; },
+    staleNextFeedRead(mode) { staleRead = mode; },
+    failSlotReads(value) { failSlots = value; },
     stallNextFeedRead() { stallRead = true; },
     failNextMediaRead(mode) { mediaFailure = mode; },
     holdNextAcknowledgement() { holdAck = true; },
@@ -650,6 +662,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>, message: str
 async function swarmServiceHarness(
   fixture: SwarmFixtureControls,
   afterStorage?: (operation: "get" | "put", key: string) => Promise<void>,
+  transportDatabase: (db: D1Database) => D1Database = (db) => db,
 ) {
   const community = await communityRuntime();
   const configuration = validateConfig({
@@ -707,7 +720,7 @@ async function swarmServiceHarness(
       return typeof value === "function" ? value.bind(target) : value;
     },
   }) : community.media;
-  let liveTransport = createSwarmLiveTransport(community.db, bucket, swarm), transportEnabled = true, allowLocalDiskFixture = false;
+  let liveTransport = createSwarmLiveTransport(transportDatabase(community.db), bucket, swarm), transportEnabled = true, allowLocalDiskFixture = false;
   const authority = async () => ({
     config: configuration,
     ports: {
@@ -1605,6 +1618,436 @@ test("a lost ordinary upload acknowledgement retries the same logical segment an
       segmentTwoRequestBytes: segmentTwoRequests.map((row) => row.bytes),
       feedWrites: fixture.requests.filter((row) => row.startsWith("POST /soc/")).length,
     }, null, 2));
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+/** Fail chosen publication worker reads the way a dropped Miniflare D1 socket does. */
+function faultyPublicationReads() {
+  let mediaPath: string | undefined, failLeaseRead = false, eventFailures = 0, failPlaylistConfirm = false;
+  let settled: Promise<void> | undefined, settle: () => void = () => {};
+  let loseConfirmReply = false;
+  const counts = { lease: 0, event: 0, confirm: 0, lostReply: 0 };
+  const dropped = () => new TypeError("fetch failed", {
+    cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+  });
+  const wrap = (db: D1Database) => ({
+    ...db,
+    batch: db.batch.bind(db),
+    exec: db.exec.bind(db),
+    dump: db.dump.bind(db),
+    prepare(query: string) {
+      const statement = db.prepare(query);
+      const isLease = query.startsWith("SELECT * FROM live_swarm_publications WHERE");
+      // Only publication workers read one event by its sequence.
+      const isEvent = query.startsWith("SELECT * FROM live_swarm_publication_events WHERE") && query.endsWith("AND sequence=?");
+      const isJournal = query.startsWith("SELECT * FROM live_swarm_publication_events WHERE") && query.endsWith("ORDER BY sequence");
+      const isActionable = query.includes("status IN ('pending','uploading')") && query.includes("LIMIT 100");
+      const isFinish = query.startsWith("UPDATE live_swarm_publication_events SET status=?, reference=COALESCE");
+      if (!isLease && !isEvent && !isJournal && !isActionable && !isFinish) return statement;
+      const wrapStatement = (target: D1PreparedStatement, bound: unknown[] = []): D1PreparedStatement => ({
+        ...target,
+        bind: (...values: unknown[]) => wrapStatement(target.bind(...values), values),
+        raw: target.raw.bind(target),
+        async run() {
+          // Only playlist confirmations carry a feed index.
+          if (isFinish && failPlaylistConfirm && bound[0] === "confirmed" && bound[2]) {
+            failPlaylistConfirm = false;
+            counts.confirm++;
+            // The worker's own error handling loses its next read too, so the worker rejects.
+            eventFailures = 1;
+            throw dropped();
+          }
+          if (isFinish && loseConfirmReply && bound[0] === "confirmed") {
+            loseConfirmReply = false;
+            await target.run();
+            counts.lostReply++;
+            throw dropped();
+          }
+          return target.run();
+        },
+        async first() {
+          if (isLease && failLeaseRead) {
+            failLeaseRead = false;
+            counts.lease++;
+            // Keep the pump away from its race until an unhandled rejection would be reported.
+            setTimeout(settle, 50);
+            throw dropped();
+          }
+          if (isEvent && eventFailures > 0) {
+            eventFailures--;
+            counts.event++;
+            throw dropped();
+          }
+          return target.first();
+        },
+        async all() {
+          if (isJournal) await settled;
+          const result = await target.all<Record<string, unknown>>();
+          if (isActionable && mediaPath && result.results.some((row) => row.path === mediaPath)) {
+            // The pump starts this upload next, so its lease check is the next publication read.
+            mediaPath = undefined;
+            failLeaseRead = true;
+            settled = new Promise<void>((resolve) => { settle = resolve; });
+          }
+          return result;
+        },
+      } as D1PreparedStatement);
+      return wrapStatement(statement);
+    },
+  }) as unknown as D1Database;
+  return {
+    wrap,
+    counts,
+    failLeaseReadFor(path: string) { mediaPath = path; },
+    failEventReads(count: number) { eventFailures = count; },
+    failNextPlaylistConfirmation() { failPlaylistConfirm = true; },
+    /** Commit the next confirmation, then drop its reply. */
+    loseNextConfirmationReply() { loseConfirmReply = true; },
+  };
+}
+
+for (const stale of ["missing", "old"] as const) {
+  test(`a stale feed lookup never reuses a confirmed playlist slot, lookup=${stale}`, { timeout: 35_000 }, async () => {
+    const fixture = await startSwarmFixture();
+    const harness = await swarmServiceHarness(fixture);
+    try {
+      const broadcast = await harness.startBroadcast(`fixture-live-stale-feed-lookup-${stale}`);
+      const slots = async () => (await harness.community.db.prepare(
+        `SELECT status,feed_index FROM live_swarm_publication_events
+         WHERE community_id=? AND broadcast_id=? AND kind='playlist' ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results
+        .map((row) => [row.status, row.feed_index == null ? null : Number.parseInt(String(row.feed_index), 16)]);
+      await harness.upload(broadcast, "init.m4s", "fixture-init");
+      let playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n';
+      for (const segment of [1, 2, 3]) {
+        await harness.upload(broadcast, `segment-${segment}.m4s`, `fixture-segment-${segment}`);
+        playlist += `#EXTINF:1.0,\nsegment-${segment}.m4s\n`;
+        if (segment === 3) fixture.staleNextFeedRead(stale);
+        await harness.upload(broadcast, "live.m3u8", playlist);
+        await waitFor(async () => (await slots()).filter(([status]) => status === "confirmed").length === segment,
+          `playlist ${segment} was not confirmed`);
+      }
+      assert.deepEqual(await slots(), [["confirmed", 0], ["confirmed", 1], ["confirmed", 2]]);
+      await harness.upload(broadcast, "live.m3u8", playlist + "#EXT-X-ENDLIST\n");
+      assert.equal((await harness.end(broadcast))!.status, 200);
+      assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 4);
+    } finally {
+      harness.closeTransport();
+      await harness.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+test("End moves a playlist past a slot holding different bytes, but not past an unreadable slot", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const live = await heldFeedWriteWithNewerPlaylist(fixture, harness, "fixture-live-occupied-feed-slot");
+    fixture.dropHeldSoc();
+    await waitFor(async () => (await live.playlists())[1]?.[0] === "failed", "the rejected feed write did not exhaust its retries");
+    await waitFor(async () => await live.leaseOwner() === null, "the publisher did not settle");
+    fixture.setFailSoc(false);
+    const { feed_topic: topic } = (await harness.community.db.prepare(
+      `SELECT feed_topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, live.broadcast.id).first<{ feed_topic: string }>())!;
+    await new Bee(harness.swarm.nodeUrl).feed.makeWriter(new Topic(topic), new PrivateKey(harness.swarm.feedPrivateKey))
+      .uploadPayload(harness.swarm.postageBatchId, "different bytes", { index: FeedIndex.fromBigInt(1n) });
+    assert.equal(live.feedWrites(), 5);
+
+    fixture.failSlotReads(true);
+    await harness.upload(live.broadcast, "live.m3u8", live.playlist(3, true));
+    assert.equal((await harness.end(live.broadcast))!.status, 503);
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["failed", 1], ["pending", null], ["pending", null]],
+      "an unreadable slot stays journaled for reconciliation");
+    assert.equal(live.feedWrites(), 5);
+
+    fixture.failSlotReads(false);
+    assert.equal((await harness.end(live.broadcast))!.status, 200);
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["confirmed", 2], ["skipped", null], ["confirmed", 3]]);
+    assert.equal(live.feedWrites(), 7);
+    const replay = await harness.call(`/api/public/live/${live.broadcast.postId}/live.m3u8`);
+    assert.equal(replay!.status, 200);
+    assert.match(await replay!.text(), /#EXT-X-ENDLIST/);
+  } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a confirmation that commits but loses its reply stays confirmed and is not written again", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const faults = faultyPublicationReads();
+  const harness = await swarmServiceHarness(fixture, undefined, faults.wrap);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-lost-confirmation-reply");
+    const { db } = harness.community;
+    const publisherSettled = () => waitFor(async () => (await db.prepare(
+      `SELECT lease_owner FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.lease_owner === null,
+    "the publisher did not settle");
+    faults.loseNextConfirmationReply();
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(() => faults.counts.lostReply === 1, "the media confirmation reply was not lost");
+    await publisherSettled();
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await waitFor(() => fixture.requests.filter((row) => row === "POST /bzz").length === 2, "the second upload did not reach the node fixture");
+    await publisherSettled();
+    faults.loseNextConfirmationReply();
+    await harness.upload(broadcast, "live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n');
+    await waitFor(() => faults.counts.lostReply === 2, "the playlist confirmation reply was not lost");
+    await publisherSettled();
+    const rows = (await db.prepare(
+      `SELECT path,status,attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+    assert.deepEqual(rows.map((row) => [row.path, row.status, row.attempts]), [
+      ["init.m4s", "confirmed", 1], ["segment-1.m4s", "confirmed", 1], ["live.m3u8", "confirmed", 1],
+    ]);
+    assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 2);
+    assert.equal(fixture.requests.filter((row) => row.startsWith("POST /soc/")).length, 1);
+    await waitFor(async () => (await db.prepare(
+      `SELECT admission_state FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.admission_state === "live",
+    "the confirmed playlist was not admitted");
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+/** Admit a broadcast, then hold the second playlist's feed write with a third version waiting. */
+async function heldFeedWriteWithNewerPlaylist(
+  fixture: SwarmFixtureControls, harness: Awaited<ReturnType<typeof swarmServiceHarness>>, requestId: string,
+) {
+  const broadcast = await harness.startBroadcast(requestId);
+  const playlist = (segments: number, closing = false) => '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n' +
+    Array.from({ length: segments }, (_, index) => `#EXTINF:1.0,\nsegment-${index + 1}.m4s\n`).join("") +
+    (closing ? "#EXT-X-ENDLIST\n" : "");
+  const rows = async () => (await harness.community.db.prepare(
+    `SELECT path,kind,status,feed_index FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+  ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results;
+  /** Status and feed slot of each playlist version, oldest first. */
+  const playlists = async () => (await rows()).filter((row) => row.kind === "playlist")
+    .map((row) => [row.status, row.feed_index == null ? null : Number.parseInt(String(row.feed_index), 16)]);
+  const feedWrites = () => fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+  const leaseOwner = async () => (await harness.community.db.prepare(
+    `SELECT lease_owner FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+  ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.lease_owner;
+
+  await harness.upload(broadcast, "init.m4s", "fixture-init");
+  await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+  await harness.upload(broadcast, "live.m3u8", playlist(1));
+  await waitFor(async () => (await harness.call(`/api/public/live/${broadcast.postId}`))!.status === 200, "the first playlist was not admitted");
+  fixture.holdSoc(true);
+  await harness.upload(broadcast, "segment-2.m4s", "fixture-segment-2");
+  await harness.upload(broadcast, "live.m3u8", playlist(2));
+  await waitFor(() => feedWrites() === 2, "the second playlist did not reach the feed");
+  await harness.upload(broadcast, "segment-3.m4s", "fixture-segment-3");
+  await harness.upload(broadcast, "live.m3u8", playlist(3));
+  await waitFor(async () => (await rows()).find((row) => row.path === "segment-3.m4s")?.status === "confirmed", "the third segment was not confirmed");
+  return { broadcast, playlist, playlists, feedWrites, leaseOwner };
+}
+
+test("an accepted feed write whose confirmation is lost is reconciled before a newer playlist is written", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const faults = faultyPublicationReads();
+  const harness = await swarmServiceHarness(fixture, undefined, faults.wrap);
+  try {
+    const live = await heldFeedWriteWithNewerPlaylist(fixture, harness, "fixture-live-indexed-feed-order");
+    faults.failNextPlaylistConfirmation();
+    fixture.releaseHeldSoc();
+    await waitFor(() => faults.counts.confirm === 1 && faults.counts.event === 1, "the playlist confirmation was not interrupted");
+    await waitFor(async () => (await live.playlists()).at(-1)?.[0] === "confirmed", "the newer playlist was not published");
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["confirmed", 1], ["confirmed", 2]],
+      "the accepted write keeps its slot and is confirmed, never skipped");
+    assert.equal(live.feedWrites(), 3, "the accepted write is read back, not repeated");
+
+    await harness.upload(live.broadcast, "live.m3u8", live.playlist(3, true));
+    assert.equal((await harness.end(live.broadcast))!.status, 200);
+    const replay = await harness.call(`/api/public/live/${live.broadcast.postId}/live.m3u8`);
+    assert.equal(replay!.status, 200);
+    assert.match(await replay!.text(), /#EXT-X-ENDLIST/);
+  } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("an exhausted feed write stops newer playlists until it is reconciled in order", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const live = await heldFeedWriteWithNewerPlaylist(fixture, harness, "fixture-live-exhausted-feed-order");
+    fixture.dropHeldSoc();
+    await waitFor(async () => (await live.playlists())[1]?.[0] === "failed", "the rejected feed write did not exhaust its retries");
+    await waitFor(async () => await live.leaseOwner() === null, "the publisher did not settle");
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["failed", 1], ["pending", null]]);
+    assert.equal(live.feedWrites(), 4, "only the first playlist and three attempts at the second reach the feed");
+
+    // A new version renews the blocked write's retries. End adds one bounded retry, then reports the failure.
+    await harness.upload(live.broadcast, "live.m3u8", live.playlist(3, true));
+    const blocked = await harness.end(live.broadcast);
+    assert.equal(blocked!.status, 503);
+    assert.deepEqual(await blocked!.json(), { error: "live_final_playlist_unconfirmed" });
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["failed", 1], ["pending", null], ["pending", null]]);
+    assert.equal(live.feedWrites(), 10);
+
+    fixture.setFailSoc(false);
+    assert.equal((await harness.end(live.broadcast))!.status, 200);
+    assert.deepEqual(await live.playlists(), [["confirmed", 0], ["confirmed", 1], ["skipped", null], ["confirmed", 2]]);
+    assert.equal(live.feedWrites(), 12);
+    const replay = await harness.call(`/api/public/live/${live.broadcast.postId}/live.m3u8`);
+    assert.equal(replay!.status, 200);
+    assert.match(await replay!.text(), /#EXT-X-ENDLIST/);
+  } finally {
+    fixture.releaseHeldSoc();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+for (const expired of [false, true]) {
+  test(`an exhausted row leaves an overlapping upload its lease, lease expired=${expired}`, { timeout: 35_000 }, async (t) => {
+    const fixture = await startSwarmFixture();
+    const faults = faultyPublicationReads();
+    const harness = await swarmServiceHarness(fixture, undefined, faults.wrap);
+    const reported = t.mock.method(console, "error", () => {});
+    try {
+      const broadcast = await harness.startBroadcast(`fixture-live-exhausted-overlap-${expired}`);
+      const { db } = harness.community;
+      const rows = async () => (await db.prepare(
+        `SELECT path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+      ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results.map((row) => [row.path, row.status]);
+      const leaseOwner = async () => (await db.prepare(
+        `SELECT lease_owner FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+      ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.lease_owner;
+      const nodeUploads = (name: string) => fixture.requestEvents.filter((row) =>
+        row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === name).length;
+
+      fixture.holdBzz(true);
+      await harness.upload(broadcast, "init.m4s", "fixture-init");
+      await waitFor(() => nodeUploads("init.m4s") === 1, "the overlapping upload did not reach the node fixture");
+      faults.failEventReads(Number.POSITIVE_INFINITY);
+      await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+      await waitFor(() => reported.mock.calls.some((call) =>
+        String(call.arguments[0]).includes("live_publication_worker_failed")), "exhausted publication retries were not reported");
+      assert.equal(faults.counts.event, 3);
+      if (expired) await db.prepare(
+        `UPDATE live_swarm_publications SET lease_expires_at_ms=0 WHERE community_id=? AND broadcast_id=?`,
+      ).bind(harness.configuration.communityId, broadcast.id).run();
+      else assert.ok(await leaseOwner(), "the lease was released under an active upload");
+      fixture.holdBzz(false);
+      await waitFor(async () => await leaseOwner() === null, "the publisher kept its lease after its uploads settled");
+      assert.deepEqual(await rows(), [["init.m4s", expired ? "uploading" : "confirmed"], ["segment-1.m4s", "pending"]],
+        "only a publisher whose lease is still valid may confirm");
+
+      faults.failEventReads(0);
+      await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+      await waitFor(async () => (await rows()).every(([, status]) => status === "confirmed"), "the next wake did not recover the remaining work");
+      assert.equal(nodeUploads("init.m4s"), expired ? 2 : 1);
+      assert.equal(nodeUploads("segment-1.m4s"), 1);
+    } finally {
+      fixture.holdBzz(false);
+      harness.closeTransport();
+      await harness.community.dispose();
+      await fixture.close();
+    }
+  });
+}
+
+test("a dropped publication read recovers media and playlist workers without a new upload or duplicate writes", { timeout: 35_000 }, async () => {
+  const fixture = await startSwarmFixture();
+  const faults = faultyPublicationReads();
+  const harness = await swarmServiceHarness(fixture, undefined, faults.wrap);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-dropped-publication-read");
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT path,status,attempts FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results.map((row) => ({ ...row }));
+    const nodeUploads = (name: string) => fixture.requestEvents.filter((row) =>
+      row.type === "request" && row.method === "POST" && row.path === "/bzz" && row.name === name).length;
+    const feedWrites = () => fixture.requests.filter((row) => row.startsWith("POST /soc/")).length;
+
+    // An upload already in flight must keep its lease while its neighbour's read fails.
+    fixture.holdBzz(true);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(() => nodeUploads("init.m4s") === 1, "the first upload did not reach the node fixture");
+    faults.failLeaseReadFor("segment-1.m4s");
+    await harness.upload(broadcast, "segment-1.m4s", "fixture-segment-1");
+    await waitFor(() => faults.counts.lease === 1, "the media worker's publication read was not interrupted");
+    await waitFor(() => nodeUploads("segment-1.m4s") === 1, "the media worker did not recover from the dropped read");
+    fixture.holdBzz(false);
+    await waitFor(async () => (await rows()).every((row) => row.status === "confirmed"), "media was not confirmed after the dropped read");
+    assert.deepEqual(await rows(), [
+      { path: "init.m4s", status: "confirmed", attempts: 1 },
+      { path: "segment-1.m4s", status: "confirmed", attempts: 1 },
+    ]);
+
+    // The ordered feed chain must survive a dropped read as well.
+    const open = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1.0,\nsegment-1.m4s\n';
+    faults.failEventReads(1);
+    await harness.upload(broadcast, "live.m3u8", open);
+    await waitFor(() => faults.counts.event === 1, "the playlist worker's read was not interrupted");
+    await waitFor(async () => (await rows()).at(-1)?.status === "confirmed", "the playlist worker did not recover from the dropped read");
+    assert.equal(feedWrites(), 1);
+
+    await harness.upload(broadcast, "live.m3u8", open + "#EXT-X-ENDLIST\n");
+    const ended = await harness.end(broadcast);
+    assert.equal(ended!.status, 200);
+    const body = await ended!.json() as { broadcast: { publication?: Record<string, number> } };
+    assert.equal(body.broadcast.publication?.failedFiles, 0);
+    assert.equal(body.broadcast.publication?.confirmedFiles, 2);
+    assert.equal(body.broadcast.publication?.confirmedPlaylistUpdates, 2);
+    assert.equal(feedWrites(), 2, "each playlist version is written to the feed once");
+    assert.equal(nodeUploads("init.m4s"), 1, "an upload in flight during the failure is not repeated");
+    assert.equal(nodeUploads("segment-1.m4s"), 1);
+  } finally {
+    fixture.holdBzz(false);
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("persistently dropped publication reads stop after bounded retries and the file stays recoverable", { timeout: 35_000 }, async (t) => {
+  const fixture = await startSwarmFixture();
+  const faults = faultyPublicationReads();
+  const harness = await swarmServiceHarness(fixture, undefined, faults.wrap);
+  const reported = t.mock.method(console, "error", () => {});
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-persistent-publication-read");
+    const rows = async () => (await harness.community.db.prepare(
+      `SELECT path,status FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? ORDER BY sequence`,
+    ).bind(harness.configuration.communityId, broadcast.id).all<Record<string, unknown>>()).results.map((row) => ({ ...row }));
+    const failures = () => reported.mock.calls.map((call) => String(call.arguments[0]))
+      .filter((line) => line.includes("live_publication_worker_failed"));
+    faults.failEventReads(Number.POSITIVE_INFINITY);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(() => failures().length === 1, "exhausted publication retries were not reported");
+    await waitFor(async () => (await harness.community.db.prepare(
+      `SELECT lease_owner FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+    ).bind(harness.configuration.communityId, broadcast.id).first<Record<string, unknown>>())?.lease_owner === null,
+    "the stopped publisher kept its lease");
+    assert.equal(faults.counts.event, 3, "worker restarts must be bounded");
+    assert.match(failures()[0]!, /fetch failed/);
+    assert.deepEqual(await rows(), [{ path: "init.m4s", status: "pending" }]);
+    assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 0);
+
+    faults.failEventReads(0);
+    await harness.upload(broadcast, "init.m4s", "fixture-init");
+    await waitFor(async () => (await rows()).at(-1)?.status === "confirmed", "the pending file was not recovered by the next wake");
+    assert.deepEqual(await rows(), [{ path: "init.m4s", status: "confirmed" }]);
+    assert.equal(fixture.requests.filter((row) => row === "POST /bzz").length, 1);
   } finally {
     harness.closeTransport();
     await harness.community.dispose();

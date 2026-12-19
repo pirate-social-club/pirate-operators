@@ -50,6 +50,7 @@ interface Runtime {
   feedQueued: Set<number>;
   feedChain: Promise<void>;
   feedInFlight: number;
+  workerFailures: Map<number, { count: number; error: unknown }>;
   pumping: boolean;
   leaseOwner?: string;
   playablePlaylists: Set<number>;
@@ -146,6 +147,26 @@ function eventRow(row: Record<string, unknown>): EventRow {
     confirmedAtMs: row.confirmed_at_ms == null ? undefined : Number(row.confirmed_at_ms),
     error: optionalString(row.error),
   };
+}
+function laterPlaylistConfirmed(rows: readonly EventRow[], row: EventRow) {
+  return rows.some((later) =>
+    later.kind === "playlist" && later.status === "confirmed" && later.sequence > row.sequence);
+}
+/** The oldest playlist whose saved feed slot may already hold its payload. Nothing newer may be
+ * written until it settles. A failed one stops mattering once a later playlist is confirmed. */
+function unresolvedFeedIntent(rows: readonly EventRow[]) {
+  return rows.find((row) => row.kind === "playlist" && !!row.feedIndex && (
+    row.status === "pending" || row.status === "uploading" ||
+    (row.status === "failed" && !laterPlaylistConfirmed(rows, row))));
+}
+/** The gateway's latest-feed lookup can lag. Never offer a slot at or below a confirmed playlist. */
+function pastConfirmedSlots(index: FeedIndex, rows: readonly EventRow[]) {
+  for (const row of rows) {
+    // Saved indexes are fixed-width lowercase hex, so they sort as text.
+    if (row.kind === "playlist" && row.status === "confirmed" && row.feedIndex && row.feedIndex >= index.toHex())
+      index = new FeedIndex(row.feedIndex).next();
+  }
+  return index;
 }
 function playlistMediaPaths(text: string) {
   const paths: string[] = [];
@@ -387,7 +408,7 @@ export function createSwarmLiveTransport(
     if (!runtime) {
       let wakeResolve!: () => void;
       const wakePromise = new Promise<void>((resolve) => { wakeResolve = resolve; });
-      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve, admissionRetryNeeded: false, admissionRecoveryRunning: false };
+      runtime = { active: new Map(), feedQueued: new Set(), feedChain: Promise.resolve(), feedInFlight: 0, workerFailures: new Map(), pumping: false, playablePlaylists: new Set(), captureCompletedAtMs: new Map(), ingestSha256: new Map(), playlistReceipts: new Map(), workVersion: 0, wakePromise, wakeResolve, admissionRetryNeeded: false, admissionRecoveryRunning: false };
       runtimes.set(id, runtime);
     }
     return runtime;
@@ -447,9 +468,18 @@ export function createSwarmLiveTransport(
     return true;
   }
   async function hasLease(broadcast: LiveBroadcastView, runtime: Runtime) {
-    if (closed || !runtime.leaseOwner) return false;
-    const row = await publication(broadcast);
-    return row.leaseOwner === runtime.leaseOwner && row.leaseExpiresAtMs > Date.now();
+    // A dropped read says nothing about the lease. Read again, because failing here after an
+    // accepted upload would send the same bytes twice.
+    for (let attempt = 1; ; attempt++) {
+      if (closed || !runtime.leaseOwner) return false;
+      try {
+        const row = await publication(broadcast);
+        return row.leaseOwner === runtime.leaseOwner && row.leaseExpiresAtMs > Date.now();
+      } catch (error) {
+        if (attempt >= RETRIES) throw error;
+        await sleep(250 * attempt);
+      }
+    }
   }
   async function touchLease(broadcast: LiveBroadcastView, runtime: Runtime) {
     if (closed || !runtime.leaseOwner) return;
@@ -481,10 +511,11 @@ export function createSwarmLiveTransport(
     status: EventRow["status"]; reference?: string; feedIndex?: string; payloadSha256?: string; error?: string;
   }) {
     if (!(await hasLease(broadcast, runtime))) return false;
+    // A confirmation can commit and still lose its reply. The caller's error path must not undo it.
     await db.prepare(
       `UPDATE live_swarm_publication_events SET status=?, reference=COALESCE(?,reference), feed_index=COALESCE(?,feed_index),
        payload_sha256=COALESCE(?,payload_sha256), confirmed_at_ms=?, error=?
-       WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+       WHERE community_id=? AND broadcast_id=? AND sequence=? AND status<>'confirmed'`,
     ).bind(
       patch.status, patch.reference ?? null, patch.feedIndex ?? null, patch.payloadSha256 ?? null,
       patch.status === "confirmed" || patch.status === "skipped" ? Date.now() : null, patch.error ?? null,
@@ -494,10 +525,12 @@ export function createSwarmLiveTransport(
     return true;
   }
   async function setPlaylistIntent(broadcast: LiveBroadcastView, sequence: number, feedIndex: string, payloadSha256: string) {
-    await db.prepare(
+    const saved = await db.prepare(
       `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?
-       WHERE community_id=? AND broadcast_id=? AND sequence=?`,
+       WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'`,
     ).bind(feedIndex, payloadSha256, broadcast.communityId, broadcast.id, sequence).run();
+    // Another publisher settled this row. Never write a slot the journal does not hold.
+    if (!saved.meta.changes) throw new Error(LEASE_LOST);
   }
   function writerFor(row: PublicationRow) {
     return bee.feed.makeWriter(new Topic(row.feedTopic), key);
@@ -573,6 +606,9 @@ export function createSwarmLiveTransport(
         await finishEvent(broadcast, runtime, sequence, { status: "skipped" });
         return;
       }
+      // This version may have been queued before an earlier one failed. The pump settles that one first.
+      const intent = unresolvedFeedIntent(await events(broadcast));
+      if (intent && intent.sequence !== sequence) return;
       if (current.status === "uploading") {
         await db.prepare(
           `UPDATE live_swarm_publication_events SET attempts=0 WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'`,
@@ -604,7 +640,8 @@ export function createSwarmLiveTransport(
         }
         const payloadHash = await sha256Hex(new TextEncoder().encode(payload));
         const writer = writerFor(state);
-        const index = current.feedIndex ? new FeedIndex(current.feedIndex) : await nextFeedIndex(writer);
+        const index = current.feedIndex ? new FeedIndex(current.feedIndex)
+          : pastConfirmedSlots(await nextFeedIndex(writer), rows);
         const indexHex = index.toHex();
         await setPlaylistIntent(broadcast, current.sequence, indexHex, payloadHash);
         if (current.feedIndex) {
@@ -620,7 +657,15 @@ export function createSwarmLiveTransport(
             }
             return;
           }
-          if (existing === "conflict") throw new Error("swarm_feed_payload_conflict");
+          if (existing === "conflict") {
+            // Different bytes were read from this exact slot, so this version is not there. Journal the
+            // next slot; the bounded retry reads it before writing. Never move past a newer version.
+            if (!laterPlaylistConfirmed(rows, current)) {
+              if (!(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
+              await setPlaylistIntent(broadcast, current.sequence, pastConfirmedSlots(index.next(), rows).toHex(), payloadHash);
+            }
+            throw new Error("swarm_feed_payload_conflict");
+          }
           if (existing === "inconclusive") throw new Error("swarm_feed_payload_unconfirmed");
         }
         let uploadReference: string | undefined;
@@ -666,8 +711,10 @@ export function createSwarmLiveTransport(
     if (ready) runtime.playablePlaylists.add(row.sequence);
     return ready;
   }
-  async function newestPlayablePlaylist(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
+  async function nextFeedPlaylist(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
     const rows = await events(broadcast);
+    const intent = unresolvedFeedIntent(rows);
+    if (intent) return intent;
     const playlists = rows.filter((row) =>
       (throughSequence === undefined || row.sequence <= throughSequence) &&
       row.kind === "playlist" && (row.status === "pending" || row.status === "uploading" || row.status === "confirmed"));
@@ -679,10 +726,21 @@ export function createSwarmLiveTransport(
   async function skipPlaylistsBefore(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number) {
     const rows = await events(broadcast);
     for (const row of rows) {
-      if (row.kind !== "playlist" || row.sequence >= sequence) continue;
+      if (row.kind !== "playlist" || row.sequence >= sequence || row.feedIndex) continue;
       if ((row.status === "pending" || row.status === "uploading") && !runtime.feedQueued.has(row.sequence))
         await finishEvent(broadcast, runtime, row.sequence, { status: "skipped" });
     }
+  }
+  // A failed write blocks the feed while its slot is unresolved, so new work renews its bounded retries.
+  async function reopenFeedIntent(broadcast: LiveBroadcastView, fence: string, args: readonly unknown[]) {
+    await db.prepare(
+      `UPDATE live_swarm_publication_events AS e SET status='pending', attempts=0, error=NULL
+       WHERE e.community_id=? AND e.broadcast_id=? AND e.kind='playlist' AND e.status='failed' AND e.feed_index IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events later
+         WHERE later.community_id=e.community_id AND later.broadcast_id=e.broadcast_id
+         AND later.kind='playlist' AND later.status='confirmed' AND later.sequence>e.sequence)
+       AND ${fence}`,
+    ).bind(broadcast.communityId, broadcast.id, ...args).run();
   }
   async function actionableEvents(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
     const rows = await db.prepare(
@@ -694,8 +752,20 @@ export function createSwarmLiveTransport(
       (throughSequence === undefined || row.sequence <= throughSequence) &&
       !runtime.active.has(row.sequence) && !runtime.feedQueued.has(row.sequence));
   }
+  // Workers outlive the pump's awaits, so their promises must never reject. The row stays
+  // unfinished in the journal; the pump starts it again, or stops once its retries are spent.
+  async function settleWorker(runtime: Runtime, row: EventRow, work: Promise<void>) {
+    try {
+      await work;
+      runtime.workerFailures.delete(row.sequence);
+    } catch (error) {
+      const count = (runtime.workerFailures.get(row.sequence)?.count ?? 0) + 1;
+      runtime.workerFailures.set(row.sequence, { count, error });
+      if (!closed) await sleep(250 * count);
+    }
+  }
   function startMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
-    const active = publishMedia(broadcast, runtime, row).finally(() => {
+    const active = settleWorker(runtime, row, publishMedia(broadcast, runtime, row)).finally(() => {
       runtime.active.delete(row.sequence);
       runtime.workVersion++;
     });
@@ -706,7 +776,7 @@ export function createSwarmLiveTransport(
     runtime.feedInFlight++;
     runtime.feedChain = runtime.feedChain.then(async () => {
       try {
-        await publishPlaylist(broadcast, runtime, row);
+        await settleWorker(runtime, row, publishPlaylist(broadcast, runtime, row));
       } finally {
         runtime.feedQueued.delete(row.sequence);
         runtime.feedInFlight--;
@@ -725,11 +795,21 @@ export function createSwarmLiveTransport(
         await sleep(Math.min(1_000, 100 * (leaseAttempt + 1)));
       }
       if (!acquired) return;
+      runtime.workerFailures.clear();
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
+        for (const [sequence, failure] of runtime.workerFailures) {
+          if (failure.count < RETRIES) continue;
+          console.error(JSON.stringify({
+            level: "error", event: "live_publication_worker_failed", broadcastId: broadcast.id,
+            sequence, attempts: failure.count, error: errorMessage(failure.error),
+          }));
+          throw failure.error;
+        }
         if (throughSequence === undefined) runtime.rewakeAfterPump = false;
-        const rows = await actionableEvents(broadcast, runtime, throughSequence);
+        // Observe before reading, so a worker that settles during the read is not missed.
         const observedWork = runtime.workVersion;
+        const rows = await actionableEvents(broadcast, runtime, throughSequence);
         let startedMedia = false;
         for (const row of rows) {
           if (row.kind === "master") {
@@ -741,11 +821,11 @@ export function createSwarmLiveTransport(
             startedMedia = true;
           }
         }
-        const playlist = await newestPlayablePlaylist(broadcast, runtime, throughSequence);
+        const playlist = await nextFeedPlaylist(broadcast, runtime, throughSequence);
         let startedPlaylist = false;
         if (playlist) {
           await skipPlaylistsBefore(broadcast, runtime, playlist.sequence);
-          if (playlist.status !== "confirmed" && !runtime.feedQueued.has(playlist.sequence)) {
+          if ((playlist.status === "pending" || playlist.status === "uploading") && !runtime.feedQueued.has(playlist.sequence)) {
             startPlaylist(broadcast, runtime, playlist);
             startedPlaylist = true;
           }
@@ -757,9 +837,16 @@ export function createSwarmLiveTransport(
           await Promise.race(waiting);
           continue;
         }
+        // Also covers a playlist whose confirmation committed but lost its reply.
         if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
+        else queueAdmissionRecovery(broadcast, runtime);
         return;
       }
+    } catch (error) {
+      // Work already started still needs the lease to record its result. Nothing new starts here,
+      // and each worker keeps checking for a lease that really expired.
+      await Promise.all([...runtime.active.values(), runtime.feedChain]);
+      throw error;
     } finally {
       try {
         if (acquired && runtime.leaseOwner && !closed)
@@ -1310,6 +1397,11 @@ export function createSwarmLiveTransport(
       if (!state.leaseOwner && state.leaseExpiresAtMs === 0 && Date.now() - receivedAtMs < UNCLAIMED_RECOVERY_DELAY_MS) continue;
       const runtime = runtimeFor(broadcast);
       queueAdmissionRecovery(broadcast, runtime);
+      const args = [broadcast.communityId, broadcast.id];
+      await reopenFeedIntent(broadcast, `EXISTS (SELECT 1 FROM live_swarm_publications p
+        WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)
+        AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
+        AND b.admission_state IN ('preparing','live'))`, [...args, ...args]);
       const through = await db.prepare(
         `SELECT COALESCE(MAX(sequence),0) AS sequence FROM live_swarm_publication_events
          WHERE community_id=? AND broadcast_id=?`,
@@ -1406,6 +1498,8 @@ export function createSwarmLiveTransport(
         row.communityId, row.broadcastId, row.sequence, row.path, row.kind, row.status,
         row.byteLength, row.receivedAtMs, ingestSha256, input.captureCompletedAtMs ?? null, ...openArgs(),
       ).run();
+      // The version is journaled either way. If this fails, the next playlist, End or recovery pass tries again.
+      if (row.kind === "playlist") await reopenFeedIntent(input.broadcast, open, openArgs()).catch(() => undefined);
       if (!inserted.meta.changes) {
         await requireOpen();
         const existing = await db.prepare(
@@ -1545,7 +1639,9 @@ export function createSwarmLiveTransport(
           }
           return;
         }
-        if (final.status === "failed") {
+        // The final playlist cannot be written while an earlier failed write holds the feed.
+        const blocked = final.status === "failed" ? final : unresolvedFeedIntent(await events(broadcast));
+        if (blocked?.status === "failed") {
           if (!retried) {
             retried = true;
             await db.prepare(
@@ -1555,12 +1651,12 @@ export function createSwarmLiveTransport(
                  ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
                    WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
                    AND b.admission_state IN ('ended','unpublished'))` : ""})`,
-            ).bind(broadcast.communityId, broadcast.id, final.sequence, ...args, broadcast.communityId, broadcast.id).run();
+            ).bind(broadcast.communityId, broadcast.id, blocked.sequence, ...args, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(
               `UPDATE live_swarm_publications SET final_error=?, updated_at_ms=?
                WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL ${fence}`,
-            ).bind(final.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id, ...args).run();
+            ).bind(blocked.error ?? "failed", Date.now(), broadcast.communityId, broadcast.id, ...args).run();
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           }
         }

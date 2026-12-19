@@ -94,6 +94,8 @@ export function LiveWatchPage(props: {
   };
   const attach = (current: PublicLiveBroadcastView) => {
     if (!video || disposed || state() !== "ready") return;
+    // A retry left over from an earlier post must not replace this player.
+    clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
@@ -112,12 +114,21 @@ export function LiveWatchPage(props: {
       });
       hls = player;
       player.on(Hls.Events.ERROR, (_event, data) => {
+        // hls.js retries nonfatal playlist errors itself and keeps its buffer.
         const retriablePlaylist =
-          attachAttempt < 30 &&
+          data.fatal && attachAttempt < 30 &&
           ["manifestLoadError", "manifestLoadTimeOut", "levelLoadError", "levelLoadTimeOut"].includes(data.details);
         if (retriablePlaylist && !disposed) {
+          // A level error follows a loaded manifest, and hls.js has only stopped loading.
+          // Restart this player: a rebuild would fetch the same playlist but lose the
+          // buffer, the position and a user pause. Both kinds of retry share one limit.
+          const restartInPlace = data.details.startsWith("levelLoad");
           clearTimeout(retryTimer);
-          retryTimer = setTimeout(() => attach(current), 750);
+          retryTimer = setTimeout(() => {
+            if (!restartInPlace) return attach(current);
+            attachAttempt += 1;
+            player.startLoad();
+          }, 750);
           return;
         }
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
