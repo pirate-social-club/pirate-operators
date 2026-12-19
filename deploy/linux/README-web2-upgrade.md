@@ -6,6 +6,18 @@ This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upg
 
 For an installation whose migration ledger ends at the reviewed `0028_study_grader_v5.sql` and has no earlier Live migrations, a Live-enabled release appends `0029_live.sql`. It adds the Live tables and indexes without rebuilding existing tables. A fresh Web2 release with Study v5 and Live uses the same sequence. The operator must also enable Live in the signed policy and provision the required service settings.
 
+For a combined Live and Quicknet testnet release, review the migration
+profile `live-quicknet-after-study-v1`. It requires the existing manual
+rewards, closure snapshot and claim expiry migrations and the Study v5 ledger described
+above. It appends `0029_live.sql` and `0030_quicknet.sql` together. The
+second migration adds two nullable columns to `reward_inventory` and creates
+the empty `reward_anchor_slots` table. Check the ordered pair and schema
+equivalence in the preparation output. Check the inherited Dance selection
+in the offline Live plan under `migrationTransition.requiresPrivateDance`. Scope the
+independent approval to this profile. A database that already has Live
+cannot use this pair to add Quicknet alone. Enabling either service still
+requires its own signed settings and operating checks.
+
 Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. To return to the earlier schema after applying `0029`, use the verified pre-migration backup and restore procedure below.
 
 ## Operator Boot Selector and Phone Configuration
