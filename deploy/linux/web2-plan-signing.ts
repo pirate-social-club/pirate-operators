@@ -30,6 +30,7 @@ import {
 } from "./installed-records.ts";
 import type { FullRelease } from "./installed-release.ts";
 import { policyMaintenance, requireMaintenanceGraph } from "./web2-maintenance-transition.ts";
+import { requireLiveGraph, verifyLiveSigningPolicy } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import {
   applyWeb2PrivatePracticeToGraph,
@@ -382,6 +383,7 @@ export async function verifyWeb2PlanForSigning(
         policyBody.origin === draft.deployment.origin,
     );
     policyMaintenance(policyBody);
+    await verifyLiveSigningPolicy(policyBody, trust);
     assert(!(policyBody.privatePractice && policyBody.privatePracticeTemplate));
   }
   const staticPrivatePractice = policyBody?.privatePractice;
@@ -441,8 +443,14 @@ export async function verifyWeb2PlanForSigning(
         canonicalDigest(signedPolicy) === bound.intent.policyDigest,
     );
     assert(policyBody);
-    if (bound.release) requireMaintenanceGraph(policyBody, verifyRecord(bound.release, trust).graph);
-    else assert(!policyBody.target.maintenanceTransition, "web2_maintenance_release_required");
+    if (bound.release) {
+      const graph = verifyRecord(bound.release, trust).graph;
+      requireMaintenanceGraph(policyBody, graph);
+      requireLiveGraph(policyBody, graph);
+    } else {
+      assert(!policyBody.target.maintenanceTransition, "web2_maintenance_release_required");
+      assert(!policyBody.live?.enabled, "web2_live_release_required");
+    }
   }
   if (
     !staticPrivatePractice &&
