@@ -380,10 +380,7 @@ export async function verifyPreStopActivationState(input: {
   return undefined;
 }
 
-/** Crash-safely re-attest pinned applied activation receipts to the verified
- * running successor containers. Refuses if current disk bytes are neither the
- * pinned prior receipt nor the exact expected successor receipt. */
-export async function reattestAppliedActivationReceipts(input: {
+interface ActivationTransition {
   pin: Web2UpgradeActivationPin;
   planDirectory: string;
   originalPlan: Web2InstallPlan;
@@ -392,7 +389,9 @@ export async function reattestAppliedActivationReceipts(input: {
     body: Web2PrivatePracticeActivation;
   };
   successorRunning: readonly ContainerInstance[];
-}): Promise<Web2UpgradeActivationPin> {
+}
+
+async function inspectActivationTransition(input: ActivationTransition) {
   const { pin, planDirectory, originalPlan, activePrivatePractice } = input;
   // If a prior interrupted attempt already pinned successorContainers in the
   // journal, require the live containers to be that exact lineage (same or
@@ -430,6 +429,7 @@ export async function reattestAppliedActivationReceipts(input: {
     planDirectory,
     "web2-private-practice-activation-applied.json",
   );
+  const currentPracticeText = await optionalPrivateText(ppPath);
   if (pin.privatePracticeActivationDigest) {
     insist(
       activePrivatePractice !== undefined &&
@@ -448,7 +448,6 @@ export async function reattestAppliedActivationReceipts(input: {
       restartElapsedMs: pin.restartElapsedMs,
       containers: targetContainers,
     });
-    const currentPracticeText = await optionalPrivateText(ppPath);
     insist(
       currentPracticeText !== null &&
         (hash(currentPracticeText) === pin.priorPrivatePracticeReceiptSha256 ||
@@ -456,13 +455,57 @@ export async function reattestAppliedActivationReceipts(input: {
       unsettled,
       409,
     );
+  } else {
+    insist(currentPracticeText === null, unsettled, 409);
   }
+  return { targetContainers, pubPath, ppPath, currentPubText, currentPracticeText,
+    nextPubText, nextPracticeText };
+}
 
+/** Recover either side of each atomic receipt write while Stage 5 is incomplete.
+ * The archived prior pin and journal fix both possible payloads independently. */
+export async function pinInterruptedActivation(input: ActivationTransition & {
+  priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+  trust: TrustAnchor;
+  wizardDirectory?: string;
+}): Promise<Web2UpgradeActivationPin> {
+  const { successorContainers, ...prior } = input.pin;
+  insist(successorContainers?.length, unsettled, 409);
+  if (prior.privatePracticeActivationDigest) {
+    const { wizardDirectory, trust, priorPolicy } = input;
+    insist(wizardDirectory, unsettled, 409);
+    try {
+      const evidence = await readPracticeEvidence(
+        { trust, policy: priorPolicy, wizardDirectory }, input.originalPlan,
+      );
+      insist(evidence?.pair?.digest === prior.privatePracticeActivationDigest, unsettled, 409);
+      const text = await optionalPrivateText(join(wizardDirectory, "web2-activation-sidecar.json"));
+      insist(text && object(JSON.parse(text)).restartElapsedMs === prior.restartElapsedMs, unsettled, 409);
+      await evidence.stable();
+    } catch {
+      insist(false, unsettled, 409);
+    }
+  }
+  const { currentPubText, currentPracticeText } = await inspectActivationTransition(input);
+  return {
+    ...prior,
+    priorPublishingReceiptSha256: hash(currentPubText),
+    ...(currentPracticeText !== null
+      ? { priorPrivatePracticeReceiptSha256: hash(currentPracticeText) } : {}),
+  };
+}
+
+/** Re-attest only after checking both applied receipts. */
+export async function reattestAppliedActivationReceipts(
+  input: ActivationTransition,
+): Promise<Web2UpgradeActivationPin> {
+  const { pin } = input;
+  const { targetContainers, pubPath, ppPath, currentPubText, currentPracticeText,
+    nextPubText, nextPracticeText } = await inspectActivationTransition(input);
   if (currentPubText !== nextPubText) {
     await writeAtomicPrivateText(pubPath, nextPubText);
   }
   if (nextPracticeText !== undefined) {
-    const currentPracticeText = await optionalPrivateText(ppPath);
     if (currentPracticeText !== nextPracticeText) {
       await writeAtomicPrivateText(ppPath, nextPracticeText);
     }
@@ -550,6 +593,22 @@ export async function verifyCompletedActivationReattestation(input: {
       unsettled,
       409,
     );
+    // A gen-2 practice activation can postdate the completed publishing-only
+    // upgrade. Check the signed pair and sidecar before trusting a new link.
+    if (!pin.privatePracticeActivationDigest && activePrivatePractice) {
+      const active = await verifyPreStopActivationState({
+        planDirectory,
+        wizardDirectory: input.wizardDirectory,
+        trust: input.trust,
+        priorPolicy: input.policy,
+        originalPlan,
+        publishingActivationDigest: pubDigest,
+        activePrivatePractice,
+        running: [...input.currentRunning],
+      });
+      insist(active?.privatePracticeActivationDigest === activePrivatePractice.digest, unsettled, 409);
+      return;
+    }
     const expectedRotatedPubText = renderPublishingAppliedReceipt({
       originalPlan,
       publishingActivationDigest: pubDigest,

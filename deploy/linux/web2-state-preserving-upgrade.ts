@@ -34,7 +34,7 @@ import {
   web2PrivatePracticeActivationBody,
   type Web2PrivatePracticeActivation,
 } from "../../packages/community/web2-private-practice-activation.ts";
-import type { ContainerInstance } from "./container-lifetime.ts";
+import { recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import {
   assertNoInProgressRenewalOrActivationRestart,
   extractRunningContainerInstances,
@@ -43,6 +43,7 @@ import {
   verifyCompletedActivationReattestation,
   verifyInternalActivationCapabilities,
   verifyPreStopActivationState,
+  pinInterruptedActivation,
   type Web2UpgradeActivationPin,
 } from "./web2-renewal-upgrade.ts";
 import type { LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -211,9 +212,11 @@ export interface Web2UpgradeJournal {
   appendedMigrations?: Array<{ name: string; sha256: string }>;
   backupManifestPath?: string;
   backupManifestSha256?: string;
+  predecessorDigest?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
   activationPin?: Web2UpgradeActivationPin;
   upgradeDigest?: string;
+  rollbackContainers?: ContainerInstance[];
   rollbackFromPhase?: Web2UpgradePhase;
   /** False while rollback has only recorded intent and not yet mutated any container,
    * host control file, or maintenance guard; true once any rollback effect may have begun. */
@@ -242,6 +245,7 @@ export interface CompletedWeb2UpgradeReceipt {
   appendedMigrations?: Array<{ name: string; sha256: string }>;
   backupManifestPath?: string;
   backupManifestSha256?: string;
+  predecessorDigest?: string;
   predecessorBaseline?: Web2UpgradePredecessorBaseline;
   activationPin?: Web2UpgradeActivationPin;
   upgradeDigest: string;
@@ -2300,6 +2304,326 @@ async function verifyStartedUpstreamReadback(input: {
   }
 }
 
+// The live upgrade slot changes before the completion receipt does. Retain
+// the verified predecessor outside both slots, including its local receipt.
+// The operation journal and then the completion receipt pin the same bytes.
+export interface UpgradePredecessor {
+  upgrade: Web2NativeUpgrade;
+  receipt: CompletedWeb2UpgradeReceipt;
+  launchDigest: string;
+  successorPolicyDigest: string;
+  wizardDirectory?: string;
+  activationPin?: Web2UpgradeActivationPin;
+}
+
+function currentOperationReceipt(
+  inputs: {
+    priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
+    successorPolicy?: SignedRecord<Web2RuntimeBindingPolicy>;
+  },
+  journal: Web2UpgradeJournal | null,
+  completed: CompletedWeb2UpgradeReceipt | null,
+) {
+  const prior = inputs.priorPolicy.body;
+  const priorDigest = canonicalDigest(inputs.priorPolicy);
+  const successor = inputs.successorPolicy;
+  if (journal) {
+    insist(
+      journal.schema === "pirate.web2-state-preserving-upgrade-journal/1" &&
+        journal.installationId === prior.installationId &&
+        journal.durableScope === prior.graph.durableScope &&
+        journal.previousGeneration === prior.generation &&
+        journal.priorPolicyDigest === priorDigest &&
+        journal.targetGeneration > prior.generation &&
+        (!successor || (journal.targetGeneration === successor.body.generation &&
+          journal.successorPolicyDigest === canonicalDigest(successor))),
+      "web2_upgrade_journal_conflict",
+      409,
+    );
+  }
+  if (!completed) return null;
+  insist(
+    completed.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+      completed.installationId === prior.installationId &&
+      completed.durableScope === prior.graph.durableScope &&
+      completed.previousGeneration < completed.generation,
+    "web2_upgrade_completed_conflict",
+    409,
+  );
+  if (completed.generation === prior.generation) {
+    insist(completed.successorPolicyDigest === priorDigest, "web2_upgrade_prior_policy_mismatch", 409);
+    return null;
+  }
+  insist(
+    completed.previousGeneration === prior.generation &&
+      completed.priorPolicyDigest === priorDigest &&
+      (!successor || (completed.generation === successor.body.generation &&
+        completed.successorPolicyDigest === canonicalDigest(successor))) &&
+      (!journal || (completed.generation === journal.targetGeneration &&
+        completed.originalDigest === journal.originalNativeDigest &&
+        completed.originalPlanDigest === journal.originalPlanDigest &&
+        completed.previousReleaseSha256 === journal.previousReleaseSha256 &&
+        completed.releaseSha256 === journal.targetReleaseSha256 &&
+        completed.targetDigest === journal.targetDigest &&
+        completed.successorBootstrapDigest === journal.successorBootstrapDigest &&
+        completed.controllerApprovalDigest === journal.controllerApprovalDigest &&
+        completed.successorPolicyDigest === journal.successorPolicyDigest &&
+        completed.upgradeDigest === journal.upgradeDigest &&
+        completed.predecessorDigest === journal.predecessorDigest &&
+        completed.backupManifestPath === journal.backupManifestPath &&
+        completed.backupManifestSha256 === journal.backupManifestSha256)),
+    "web2_upgrade_completed_conflict",
+    409,
+  );
+  return completed;
+}
+
+async function readPredecessor(directory: string, digest: string | undefined) {
+  insist(typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest),
+    "web2_upgrade_prior_record_missing", 409);
+  const saved = await optionalWeb2Record<UpgradePredecessor>(
+    join(directory, "web2-upgrade-predecessor-" + digest + ".json"),
+  );
+  insist(saved && canonicalDigest(saved) === digest, "web2_upgrade_prior_record_changed", 409);
+  return saved;
+}
+
+function verifyHopArchive(
+  manifest: Web2PreMigrationBackupManifest,
+  predecessorDigest: string,
+  upgradeDigest: string | undefined,
+) {
+  insist(
+    manifest.predecessor && canonicalDigest(manifest.predecessor) === predecessorDigest &&
+      manifest.predecessor.receipt.generation === manifest.previousGeneration &&
+      manifest.predecessor.receipt.successorPolicyDigest === manifest.priorPolicyDigest &&
+      manifest.predecessor.successorPolicyDigest === manifest.successorPolicyDigest &&
+      typeof upgradeDigest === "string" && /^[0-9a-f]{64}$/.test(upgradeDigest) &&
+      manifest.upgradeDigest === upgradeDigest,
+    "web2_restore_backup_binding_mismatch", 409,
+  );
+}
+
+async function verifyCompletedPredecessor(
+  directory: string,
+  receipt: CompletedWeb2UpgradeReceipt,
+  current: Web2NativeUpgrade,
+  original: Web2NativeOriginal,
+) {
+  if (current.previousGeneration === original.record.body.generation) {
+    insist(receipt.predecessorDigest === undefined, "web2_upgrade_completed_conflict", 409);
+    return;
+  }
+  const saved = await readPredecessor(directory, receipt.predecessorDigest);
+  const prior = await web2NativeUpgrade(nativeCanonical(saved.upgrade), nativeCanonical(original));
+  insist(
+    saved.successorPolicyDigest === receipt.successorPolicyDigest &&
+      saved.receipt.successorPolicyDigest === receipt.priorPolicyDigest &&
+      prior.upgradeDigest === saved.receipt.upgradeDigest &&
+      prior.upgradeDigest === current.previousUpgradeDigest &&
+      prior.upgrade.record.body.generation === current.previousGeneration &&
+      current.previousGeneration === receipt.previousGeneration &&
+      current.previousPlanDigest === nativeDigest(prior.upgrade.record.body) &&
+      current.previousReleaseSha256 === prior.upgrade.releaseSha256 &&
+      current.previousReleaseSha256 === receipt.previousReleaseSha256 &&
+      current.record.body.generation === receipt.generation &&
+      current.releaseSha256 === receipt.releaseSha256,
+    "web2_upgrade_prior_record_mismatch", 409,
+  );
+}
+
+async function verifyPredecessor(
+  saved: UpgradePredecessor,
+  original: Web2NativeOriginal,
+  policy: SignedRecord<Web2RuntimeBindingPolicy>,
+  successorDigest: string,
+  previousRelease: string,
+  trust: TrustAnchor,
+  launch: Web2LaunchConfiguration,
+) {
+  const prior = policy.body;
+  const verified = await web2NativeUpgrade(nativeCanonical(saved.upgrade), nativeCanonical(original));
+  const plan = verified.upgrade.record.body;
+  const receipt = saved.receipt;
+  const target = web2TargetDigest(prior.target, publicIngressFrom(prior.ingress), prior.nativeRuntimeDirectory);
+  insist(
+    canonicalDigest(original.trust) === canonicalDigest(trust) &&
+      saved.successorPolicyDigest === successorDigest &&
+      canonicalDigest(launch) === saved.launchDigest &&
+      launch.schema === "pirate.linux-web2-launch/1" &&
+      launch.currentAdmissionFile === prior.currentAdmissionFile &&
+      launch.privateRuntimeDirectory === prior.nativeRuntimeDirectory &&
+      launch.maintenanceDirectory === prior.target.maintenanceDirectory &&
+      canonicalDigest(launch.trust) === canonicalDigest(trust) &&
+      launch.minimumGeneration === prior.generation &&
+      launch.upgradeDigest === verified.upgradeDigest &&
+      canonicalDigest(launch.applicationRelease) === canonicalDigest(saved.upgrade.release) &&
+      canonicalDigest(web2ApplicationReleaseBody(verifyRecord(launch.release, trust))) ===
+        canonicalDigest(saved.upgrade.release.body) &&
+      plan.generation === prior.generation && plan.targetDigest === target &&
+      plan.releaseArtifactDigest === prior.bootstrapArtifactDigest &&
+      plan.releaseSourceDigest === prior.bootstrapSourceDigest &&
+      plan.hostFingerprint === prior.hostFingerprint &&
+      saved.upgrade.releaseSha256 === previousRelease &&
+      receipt.schema === "pirate.web2-state-preserving-upgrade-completed/1" &&
+      receipt.installationId === prior.installationId &&
+      receipt.durableScope === prior.graph.durableScope &&
+      receipt.originalDigest === verified.originalDigest &&
+      receipt.originalPlanDigest === canonicalDigest(original.record.body) &&
+      receipt.previousGeneration === saved.upgrade.previousGeneration &&
+      receipt.previousReleaseSha256 === saved.upgrade.previousReleaseSha256 &&
+      receipt.generation === prior.generation &&
+      receipt.targetDigest === target &&
+      receipt.releaseSha256 === previousRelease &&
+      receipt.successorPolicyDigest === canonicalDigest(policy) &&
+      receipt.upgradeDigest === verified.upgradeDigest,
+    "web2_upgrade_prior_record_mismatch",
+    409,
+  );
+  return verified;
+}
+
+// A completed hop can predate a later practice activation or publishing
+// renewal. Preserve its original provenance only for an unchanged pair.
+function recoveredActivationPin(
+  receipt: CompletedWeb2UpgradeReceipt,
+  active: Web2UpgradeActivationPin,
+  successorContainers: ContainerInstance[],
+): Web2UpgradeActivationPin {
+  const prior = receipt.activationPin;
+  const unchanged = prior &&
+    prior.publishingActivationDigest === active.publishingActivationDigest &&
+    prior.privatePracticeActivationDigest === active.privatePracticeActivationDigest &&
+    prior.restartElapsedMs === active.restartElapsedMs;
+  return { ...(unchanged ? prior : active), successorContainers };
+}
+
+// Recovery recreates retired containers with new IDs. Verify the old applied
+// pair against a pinned lifetime before any stop, then pin the replacement
+// lifetime before writing either receipt. A retry may see one of each.
+async function predecessorRecovery(input: {
+  saved: UpgradePredecessor;
+  policy: SignedRecord<Web2RuntimeBindingPolicy>;
+  trust: TrustAnchor;
+  originalPlan: Web2InstallPlan;
+  now: () => number;
+  forwardPin?: Web2UpgradeActivationPin;
+  interruptedStart?: boolean;
+  resumePin?: Web2UpgradeActivationPin;
+  currentRunning?: ContainerInstance[];
+}) {
+  const { saved, policy, trust, originalPlan, forwardPin, resumePin } = input;
+  const planDirectory = policy.body.bindingDirectory;
+  const wizardDirectory = saved.wizardDirectory;
+  const activationRoot = dirname(policy.body.currentAdmissionFile);
+  const pin = saved.activationPin;
+  const error = "web2_upgrade_activation_receipt_unsettled";
+  await assertNoInProgressRenewalOrActivationRestart(planDirectory, wizardDirectory);
+  if (!pin) {
+    insist(!forwardPin && !resumePin && !saved.receipt.activationPin &&
+      !(await hasAppliedActivationReceipts(planDirectory)), error, 409);
+    return;
+  }
+  const publishing = web2PublishingActivationBody(
+    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
+      join(activationRoot, "web2-publishing-activation.json"),
+    ), trust), originalPlan,
+  );
+  const publishingActivationDigest = canonicalDigest(publishing);
+  let activePrivatePractice: { digest: string; body: Web2PrivatePracticeActivation } | undefined;
+  if (pin.privatePracticeActivationDigest) {
+    insist(policy.body.privatePracticeTemplate && wizardDirectory, error, 409);
+    const body = web2PrivatePracticeActivationBody(
+      verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
+        join(activationRoot, "web2-private-practice-activation.json"),
+      ), trust), originalPlan, policy.body.privatePracticeTemplate,
+    );
+    activePrivatePractice = { digest: canonicalDigest(body), body };
+  }
+  insist(publishingActivationDigest === pin.publishingActivationDigest &&
+    activePrivatePractice?.digest === pin.privatePracticeActivationDigest, error, 409);
+  let recoveryPin = resumePin;
+  if (!recoveryPin && input.interruptedStart && forwardPin?.successorContainers) {
+    const { successorContainers, ...prior } = forwardPin;
+    insist(canonicalDigest(prior) === canonicalDigest(pin), error, 409);
+    recoveryPin = await pinInterruptedActivation({
+      pin: forwardPin, planDirectory, originalPlan, activePrivatePractice,
+      successorRunning: successorContainers, priorPolicy: policy, trust, wizardDirectory,
+    });
+  }
+  if (!recoveryPin) {
+    // A completed successor may already have re-attested both receipts.
+    // Never infer lineage from the container IDs in the files being checked.
+    const running = input.currentRunning ?? forwardPin?.successorContainers ?? pin.priorContainers;
+    recoveryPin = await verifyPreStopActivationState({
+      planDirectory, wizardDirectory, trust, priorPolicy: policy, originalPlan,
+      publishingActivationDigest, activePrivatePractice, running,
+    });
+    insist(recoveryPin && (forwardPin?.successorContainers ||
+      canonicalDigest(recoveryPin) === canonicalDigest(pin)), error, 409);
+  }
+  insist(recoveryPin.publishingActivationDigest === publishingActivationDigest &&
+    recoveryPin.privatePracticeActivationDigest === activePrivatePractice?.digest &&
+    recoveryPin.restartElapsedMs === pin.restartElapsedMs, error, 409);
+  const source = recoveryPin;
+  return {
+    pin: source,
+    async finish(
+      running: ContainerInstance[],
+      persist: (next: Web2UpgradeActivationPin) => Promise<void>,
+      checkLive: () => Promise<void>,
+    ) {
+      const ingress = publicIngressFrom(policy.body.ingress);
+      await verifyStage5ActivationCapabilities({
+        ingress, activePrivatePractice, checkLive, now: input.now, timeoutMs: READBACK_TIMEOUT_MS,
+        publishingGrantExpiresAt: Math.min(
+          publishing.attachment.selection.grant.expiresAt,
+          publishing.attachment.authorization.authorization.expiresAt,
+        ),
+      });
+      const pinned = { ...source, successorContainers: source.successorContainers ?? running };
+      if (!source.successorContainers) await persist(pinned);
+      const applied = await reattestAppliedActivationReceipts({
+        pin: pinned, planDirectory, originalPlan, activePrivatePractice, successorRunning: running,
+      });
+      const activationPin = recoveredActivationPin(saved.receipt, pin, applied.successorContainers!);
+      await verifyCompletedActivationReattestation({
+        pin: activationPin, planDirectory, wizardDirectory, trust, policy,
+        originalPlan, currentPublishingActivationDigest: publishingActivationDigest,
+        activePrivatePractice, currentRunning: running,
+      });
+      const completedPath = join(planDirectory, "web2-upgrade-completed.json");
+      const completed = { ...saved.receipt, activationPin };
+      // A retry may read canonical journal keys in a different order. Preserve
+      // the already verified bytes of a completed recovery in that case.
+      const existing = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(completedPath);
+      if (canonicalDigest(existing) !== canonicalDigest(completed)) {
+        await writeAtomicPrivateJson(completedPath, completed);
+      }
+    },
+  };
+}
+
+async function verifyRecreatedPredecessor(
+  saved: UpgradePredecessor,
+  policy: Web2RuntimeBindingPolicy,
+  baseline: Web2UpgradePredecessorBaseline,
+  checkLive: () => Promise<void>,
+) {
+  const { receipt } = saved;
+  await verifyStartedUpstreamReadback({
+    ingress: publicIngressFrom(policy.ingress),
+    readinessDirectory: policy.graph.stateRoots.readiness!,
+    installationId: policy.installationId, durableScope: policy.graph.durableScope,
+    generation: receipt.generation, releaseSha256: receipt.releaseSha256,
+    originalDigest: receipt.originalDigest, upgradeDigest: receipt.upgradeDigest,
+    expectedOrigin: policy.origin,
+    expectedCommunityId: saved.upgrade.record.body.draft.enrollment.communityId,
+    expectedMirrors: extractConfiguredMirrors(policy.graph),
+    predecessorBaseline: baseline, timeoutMs: READBACK_TIMEOUT_MS, checkLive,
+  });
+}
+
 function matchesCompletedReceipt(
   receipt: CompletedWeb2UpgradeReceipt,
   expected: Omit<
@@ -2317,6 +2641,7 @@ function matchesCompletedReceipt(
     upgradeDigest: _u,
     predecessorBaseline: _b,
     activationPin: _ap,
+    predecessorDigest: _pd,
     backupManifestPath: _bp,
     backupManifestSha256: _bs,
     ...saved
@@ -2766,7 +3091,7 @@ async function runWeb2StatePreservingUpgrade(
           ? { verifyServiceSpeechKey: inputs.verifyServiceSpeechKey }
           : {}),
         allowCompletedLegacy17KeyReplay:
-          existingCompleted !== null &&
+          existingCompleted?.generation === successorPolicy.generation &&
           existingCompleted.serviceSpeechDigest === undefined &&
           normalizedServiceSpeech === undefined,
       })
@@ -2865,7 +3190,8 @@ async function runWeb2StatePreservingUpgrade(
   // or fresh remote chain authority so lost replies and cleanup-tail retries
   // recover offline without repeating any signing or container effects.
   let journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
-  if (existingCompleted) {
+  if (existingCompleted && (priorPolicy.generation === originalPlan.generation ||
+      currentOperationReceipt(captured, journal, existingCompleted))) {
     if (
       matchesCompletedReceiptForRecovery(
         existingCompleted,
@@ -2887,12 +3213,14 @@ async function runWeb2StatePreservingUpgrade(
         "web2_upgrade_completed_digest_mismatch",
         409,
       );
+      await verifyCompletedPredecessor(planDirectory, existingCompleted, committedUpgrade, originalNative);
       if (journal) {
         const {
           phase: _p,
           upgradeDigest: _u,
           rollbackFromPhase: _r,
           rollbackEffectsApplied: _e,
+          predecessorDigest: _pd,
           predecessorBaseline: savedJournalBaseline,
           activationPin: _ap,
           backupManifestPath: _bp,
@@ -3117,20 +3445,54 @@ async function runWeb2StatePreservingUpgrade(
   );
 
   // Verify previous generation continuity (either gen 1 original or an existing committed upgrade).
+  let predecessor: UpgradePredecessor | undefined;
   let previousPlanDigest: string;
   let previousUpgradeDigest: string | undefined;
   if (priorPolicy.generation === originalPlan.generation) {
     previousPlanDigest = nativeDigest(originalPlan);
   } else {
-    insist(committedUpgrade !== null, "web2_upgrade_prior_record_missing", 409);
-    const verifiedPrior = await web2NativeUpgrade(
-      nativeCanonical(committedUpgrade),
-      nativeCanonical(originalNative),
+    insist(committedUpgrade && existingCompleted, "web2_upgrade_prior_record_missing", 409);
+    insist(canonicalDigest(originalNative.record) === canonicalDigest(signedOriginalPlan),
+      "web2_upgrade_original_plan_changed", 409);
+    const wizardDirectory = captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
+    const successorDigest = canonicalDigest(captured.successorPolicy);
+    predecessor = journal
+      ? await readPredecessor(planDirectory, journal.predecessorDigest)
+      : {
+          upgrade: committedUpgrade,
+          receipt: existingCompleted,
+          launchDigest: canonicalDigest(existingLaunch),
+          successorPolicyDigest: successorDigest,
+          ...(wizardDirectory ? { wizardDirectory } : {}),
+        };
+    const phase = journal?.phase === "rolling_back" ? journal.rollbackFromPhase : journal?.phase;
+    const priorLaunch = phase && PHASE_ORDER[phase] >= PHASE_ORDER.staged
+      ? await readPrivateJSON<Web2LaunchConfiguration>(priorLaunchBackupPath, 16 * 1024 ** 2)
+      : existingLaunch;
+    const verifiedPrior = await verifyPredecessor(
+      predecessor, originalNative, captured.priorPolicy, successorDigest,
+      priorMigrationPlan.releaseSha256, captured.trust, priorLaunch,
     );
     insist(
-      verifiedPrior.upgrade.record.body.generation === priorPolicy.generation,
-      "web2_upgrade_prior_generation_mismatch",
-      409,
+      canonicalDigest(existingCompleted) === canonicalDigest(predecessor.receipt) &&
+        predecessor.wizardDirectory === wizardDirectory,
+      "web2_upgrade_prior_receipt_mismatch", 409,
+    );
+    // The slot may already have changed during the multi-file commit even
+    // when the journal still says retired_prior. Only these two records fit.
+    const activeDigest = nativeDigest(committedUpgrade);
+    insist(
+      (activeDigest === verifiedPrior.upgradeDigest &&
+        (!phase || PHASE_ORDER[phase] < PHASE_ORDER.committed)) ||
+      (phase && PHASE_ORDER[phase] >= PHASE_ORDER.retired_prior &&
+        activeDigest === journal?.upgradeDigest &&
+        committedUpgrade.record.body.generation === successorPolicy.generation &&
+        committedUpgrade.previousGeneration === priorPolicy.generation &&
+        committedUpgrade.previousPlanDigest === nativeDigest(verifiedPrior.upgrade.record.body) &&
+        committedUpgrade.previousUpgradeDigest === verifiedPrior.upgradeDigest &&
+        committedUpgrade.previousReleaseSha256 === priorMigrationPlan.releaseSha256 &&
+        committedUpgrade.releaseSha256 === successorMigrationPlan.releaseSha256),
+      "web2_upgrade_prior_generation_mismatch", 409,
     );
     const prevEnr = verifiedPrior.upgrade.record.body.enrollment;
     if (prevEnr.schema === "pirate.linux-web2-enrollment-evidence/1") {
@@ -3155,6 +3517,7 @@ async function runWeb2StatePreservingUpgrade(
       upgradeDigest: _u,
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
+      predecessorDigest: _pd,
       predecessorBaseline: savedJournalBaseline,
       activationPin: savedActivationPin,
       backupManifestPath: _bp,
@@ -3209,6 +3572,7 @@ async function runWeb2StatePreservingUpgrade(
         }
         const restored: Web2UpgradeJournal = {
           ...baseJournal,
+          ...(journal.predecessorDigest ? { predecessorDigest: journal.predecessorDigest } : {}),
           predecessorBaseline,
           ...(activationPin ? { activationPin } : {}),
           phase: journal.rollbackFromPhase,
@@ -3265,6 +3629,15 @@ async function runWeb2StatePreservingUpgrade(
           priorState.resources,
           "web2_upgrade_activation_receipt_unsettled",
         );
+        if (predecessor?.receipt.activationPin) {
+          await verifyCompletedActivationReattestation({
+            pin: predecessor.receipt.activationPin,
+            planDirectory, wizardDirectory: resolvedWizardDirectory,
+            trust: captured.trust, policy: captured.priorPolicy, originalPlan,
+            currentPublishingActivationDigest: publishingActivationDigest,
+            activePrivatePractice, currentRunning: priorRunning,
+          });
+        }
         activationPin = await verifyPreStopActivationState({
           planDirectory,
           wizardDirectory: resolvedWizardDirectory,
@@ -3293,8 +3666,17 @@ async function runWeb2StatePreservingUpgrade(
       timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
       checkLive,
     });
+    if (predecessor) {
+      if (activationPin) predecessor.activationPin = activationPin;
+      await retainWeb2Record(
+        planDirectory,
+        "web2-upgrade-predecessor-" + canonicalDigest(predecessor),
+        JSON.parse(canonical(predecessor)),
+      );
+    }
     journal = {
       ...baseJournal,
+      ...(predecessor ? { predecessorDigest: canonicalDigest(predecessor) } : {}),
       predecessorBaseline,
       ...(activationPin ? { activationPin } : {}),
       phase: "prepared",
@@ -3496,6 +3878,13 @@ async function runWeb2StatePreservingUpgrade(
     );
     insist(
       verifiedStaged.originalDigest === originalNativeDigest &&
+        (!predecessor || (journal.upgradeDigest &&
+          staged.upgrade.previousGeneration === priorPolicy.generation &&
+          staged.upgrade.previousUpgradeDigest === previousUpgradeDigest &&
+          staged.upgrade.previousPlanDigest === previousPlanDigest &&
+          staged.upgrade.record.body.generation === successorPolicy.generation &&
+          staged.upgrade.record.body.targetDigest === targetDigest &&
+          staged.upgrade.releaseSha256 === successorMigrationPlan.releaseSha256)) &&
         (!journal.upgradeDigest ||
           verifiedStaged.upgradeDigest === journal.upgradeDigest),
       "web2_upgrade_staged_artifacts_changed",
@@ -3680,8 +4069,15 @@ async function runWeb2StatePreservingUpgrade(
         ? { appendProfileId: migrationTransition.profileId }
         : {}),
       predecessorBaseline,
+      ...(predecessor ? { lineage: { predecessor, upgradeDigest } } : {}),
       controlFilesToPreserve,
     });
+    if (predecessor) {
+      verifyHopArchive(createdBackup.manifest, journal.predecessorDigest!, upgradeDigest);
+      const bytes = await optionalPrivateBytes(createdBackup.manifestPath, 16 * 1024 ** 2);
+      insist(bytes && hash(bytes) === createdBackup.manifestSha256,
+        "web2_restore_backup_manifest_digest_mismatch", 409);
+    }
     backupInfo = {
       manifestPath: createdBackup.manifestPath,
       manifestSha256: createdBackup.manifestSha256,
@@ -3708,7 +4104,7 @@ async function runWeb2StatePreservingUpgrade(
     if (PHASE_ORDER[journal.phase] < PHASE_ORDER.starting) {
       // Re-verify durable backup archive on pre-start retry so tampering
       // between backed_up and starting is refused before any DDL runs.
-      await verifyPreMigrationBackupArchive({
+      const verified = await verifyPreMigrationBackupArchive({
         manifestPath: backupInfo.manifestPath,
         expectedManifestSha256: backupInfo.manifestSha256,
         installationId: lease.installationId,
@@ -3718,6 +4114,12 @@ async function runWeb2StatePreservingUpgrade(
         objectsRoot: priorPolicy.graph.stateRoots.objects!,
         trialVerifyRoot: backupsRoot,
       });
+      if (predecessor) verifyHopArchive(verified.manifest, journal.predecessorDigest!, upgradeDigest);
+    } else if (predecessor) {
+      // D1 may already have advanced. Check only the immutable manifest here.
+      const bytes = await optionalPrivateBytes(backupInfo.manifestPath, 16 * 1024 ** 2);
+      insist(bytes && hash(bytes) === backupInfo.manifestSha256, "web2_restore_backup_manifest_digest_mismatch", 409);
+      verifyHopArchive(JSON.parse(bytes.toString("utf8")), journal.predecessorDigest!, upgradeDigest);
     }
   }
 
@@ -3957,6 +4359,7 @@ async function runWeb2StatePreservingUpgrade(
   const receipt: CompletedWeb2UpgradeReceipt = {
     schema: "pirate.web2-state-preserving-upgrade-completed/1",
     ...expectedReceiptBase,
+    ...(journal.predecessorDigest ? { predecessorDigest: journal.predecessorDigest } : {}),
     ...(backupInfo
       ? {
           backupManifestPath: backupInfo.manifestPath,
@@ -4148,6 +4551,67 @@ async function runStoppedWeb2Rollback(
     );
   }
 
+  const original = verifyRecord(
+    await readPrivateJSON<SignedRecord<Web2InstallPlan>>(join(planDirectory, "web2-original.json")),
+    inputs.trust,
+  );
+  const restoredReceiptPath = join(planDirectory, "web2-upgrade-completed.json");
+  const storedReceipt = await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(restoredReceiptPath);
+  insist(!currentOperationReceipt(inputs, journal, storedReceipt),
+    "web2_upgrade_rollback_past_start_boundary", 409);
+  let saved: UpgradePredecessor | undefined;
+  let recovery: Awaited<ReturnType<typeof predecessorRecovery>>;
+  if (priorPolicy.generation !== original.generation) {
+    saved = await readPredecessor(planDirectory, journal.predecessorDigest);
+    const native = await readPrivateJSON<Web2NativeOriginal>(
+      join(planDirectory, "web2-original-native.json"),
+    );
+    const priorLaunch = (await optionalWeb2Record<Web2LaunchConfiguration>(priorLaunchBackupPath))
+      ?? await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2);
+    await verifyPredecessor(
+      saved, native, inputs.priorPolicy, journal.successorPolicyDigest,
+      journal.previousReleaseSha256, inputs.trust, priorLaunch,
+    );
+    const admission = verifyRecord(
+      (await optionalWeb2Record<SignedRecord<Web2HostAdmission>>(priorAdmissionBackupPath))
+        ?? await readPrivateJSON<SignedRecord<Web2HostAdmission>>(priorPolicy.currentAdmissionFile),
+      inputs.trust,
+    );
+    const slot = await readPrivateJSON<Web2NativeUpgrade>(upgradePath);
+    insist(
+      canonicalDigest(original) === saved.receipt.originalPlanDigest &&
+        journal.originalNativeDigest === saved.receipt.originalDigest &&
+        journal.originalPlanDigest === saved.receipt.originalPlanDigest &&
+        admission.generation === priorPolicy.generation &&
+        admission.installationId === lease.installationId &&
+        admission.targetDigest === saved.receipt.targetDigest &&
+        admission.releaseArtifactDigest === priorPolicy.bootstrapArtifactDigest &&
+        (nativeDigest(slot) === saved.receipt.upgradeDigest ||
+          (pastRetirement && nativeDigest(slot) === journal.upgradeDigest)) &&
+        storedReceipt && (canonicalDigest(storedReceipt) === canonicalDigest(saved.receipt) ||
+          (journal.phase === "rolling_back" && journal.rollbackContainers &&
+            saved.activationPin && canonicalDigest(storedReceipt) === canonicalDigest({
+              ...saved.receipt,
+              activationPin: recoveredActivationPin(
+                saved.receipt, saved.activationPin, journal.rollbackContainers,
+              ),
+            }))),
+      "web2_upgrade_prior_record_mismatch", 409,
+    );
+    if (pastRetirement) {
+      insist(successorPolicy, "web2_upgrade_rollback_successor_policy_required", 409);
+      insist(!journal.activationPin?.successorContainers,
+        "web2_upgrade_rollback_past_start_boundary", 409);
+      recovery = await predecessorRecovery({
+        saved, policy: inputs.priorPolicy, trust: inputs.trust, now, originalPlan: original,
+        forwardPin: journal.activationPin,
+        resumePin: journal.rollbackContainers && saved.activationPin
+          ? { ...saved.activationPin, successorContainers: journal.rollbackContainers }
+          : undefined,
+      });
+    }
+  }
+
   const checkCurrent = async () => {
     assert(!signal?.aborted, "web2_upgrade_rollback_cancelled");
     await lease.assertHeld();
@@ -4316,7 +4780,12 @@ async function runStoppedWeb2Rollback(
         priorIngressBackup,
       );
     }
-    await rm(upgradePath, { force: true });
+    if (saved) {
+      await writeAtomicPrivateJson(upgradePath, saved.upgrade);
+      // The verified receipt may already name the recreated container on a retry.
+    } else {
+      await rm(upgradePath, { force: true });
+    }
     await syncDirectory(planDirectory);
   }
 
@@ -4352,7 +4821,22 @@ async function runStoppedWeb2Rollback(
       verified.resources.every((r) => r.actual?.State.Running === true),
       "web2_upgrade_rollback_prior_not_running",
     );
-    await awaitRestartedDanceApplication(priorPolicy, checkCurrent);
+    if (saved && pastRetirement) {
+      const baseline = validatePredecessorBaseline(
+        journal.predecessorBaseline, original.draft.enrollment.communityId, priorPolicy.origin,
+      );
+      await verifyRecreatedPredecessor(saved, priorPolicy, baseline, checkCurrent);
+      await recovery?.finish(
+        extractRunningContainerInstances(verified.resources, "web2_upgrade_rollback_prior_not_running"),
+        async (pin) => {
+          rollingBack = { ...rollingBack, rollbackContainers: pin.successorContainers };
+          await writeAtomicPrivateJson(journalPath, rollingBack);
+        },
+        checkCurrent,
+      );
+    } else {
+      await awaitRestartedDanceApplication(priorPolicy, checkCurrent);
+    }
   } finally {
     await priorController.dispose();
   }
@@ -4368,6 +4852,7 @@ async function runStoppedWeb2Rollback(
     priorAdmissionBackupPath,
     priorLaunchBackupPath,
     priorIngressBackupPath,
+    ...(saved && pastRetirement ? [join(planDirectory, "web2-restore-completed.json")] : []),
     journalPath,
   ]);
   await lease.record("web2-upgrade-rolled-back", {
@@ -4430,7 +4915,8 @@ export async function tryRecoverCompletedWeb2Upgrade(
   );
   const existingCompleted =
     await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
-  if (!existingCompleted) return { recovered: false };
+  if (!existingCompleted || existingCompleted.generation === priorPolicy.generation)
+    return { recovered: false };
 
   const bootstrap = await verifyWeb2BootstrapRelease(
     captured.successorBootstrap,
@@ -4619,7 +5105,10 @@ export async function tryRecoverCompletedWeb2Upgrade(
     409,
   );
 
+  await verifyCompletedPredecessor(planDirectory, existingCompleted, committedUpgrade, originalNative);
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
+  if (priorPolicy.generation !== originalPlan.generation)
+    currentOperationReceipt(captured, journal, existingCompleted);
   if (journal) {
     const baseJournal: Omit<
       Web2UpgradeJournal,
@@ -4657,6 +5146,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
       upgradeDigest: _u,
       rollbackFromPhase: _r,
       rollbackEffectsApplied: _e,
+      predecessorDigest: _pd,
       predecessorBaseline: savedJournalBaseline,
       activationPin: _ap,
       backupManifestPath: _bp,
@@ -4914,7 +5404,7 @@ export async function inspectWeb2UpgradeStatus(inputs: {
     unknownEntries: queueReport.unknownEntries,
   };
 
-  const completed = await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(
+  const storedReceipt = await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(
     join(planDirectory, "web2-upgrade-completed.json"),
   );
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(
@@ -4930,6 +5420,39 @@ export async function inspectWeb2UpgradeStatus(inputs: {
     join(readinessDirectory, "web2-initialize-receipt.json"),
   );
 
+  const completed = currentOperationReceipt(inputs, journal, storedReceipt);
+  if (restoreJournal) {
+    insist(
+      restoreJournal.installationId === priorPolicy.installationId &&
+        restoreJournal.durableScope === priorPolicy.graph.durableScope &&
+        restoreJournal.restoredGeneration === priorPolicy.generation &&
+        restoreJournal.priorPolicyDigest === canonicalDigest(inputs.priorPolicy),
+      "web2_restore_journal_conflict", 409,
+    );
+    if (priorPolicy.generation > 1 || restoreJournal.predecessorDigest) {
+      const active = journal ?? completed;
+      const conflict = "web2_restore_journal_conflict";
+      insist(restoreJournal.predecessorDigest &&
+        (!active || (active.predecessorDigest === restoreJournal.predecessorDigest &&
+          active.upgradeDigest === restoreJournal.upgradeDigest &&
+          active.backupManifestSha256 === restoreJournal.backupManifestSha256 &&
+          active.backupManifestPath === restoreJournal.backupManifestPath)) &&
+        (!successorPolicy || (restoreJournal.targetGeneration === successorPolicy.generation &&
+          restoreJournal.successorPolicyDigest === canonicalDigest(inputs.successorPolicy))),
+        conflict, 409);
+      const bytes = await optionalPrivateBytes(restoreJournal.backupManifestPath, 16 * 1024 ** 2);
+      insist(bytes && hash(bytes) === restoreJournal.backupManifestSha256, conflict, 409);
+      const manifest = JSON.parse(bytes.toString("utf8")) as Web2PreMigrationBackupManifest;
+      insist(manifest.previousGeneration === priorPolicy.generation &&
+        manifest.priorPolicyDigest === restoreJournal.priorPolicyDigest &&
+        manifest.targetGeneration === restoreJournal.targetGeneration &&
+        manifest.successorPolicyDigest === restoreJournal.successorPolicyDigest &&
+        manifest.predecessor && canonicalDigest(manifest.predecessor) === restoreJournal.predecessorDigest,
+        conflict, 409);
+      verifyHopArchive(manifest, restoreJournal.predecessorDigest, restoreJournal.upgradeDigest);
+      await readPredecessor(planDirectory, restoreJournal.predecessorDigest);
+    }
+  }
   const forwardOnlyBoundaryCrossed =
     journal?.phase === "starting" ||
     journal?.phase === "completed" ||
@@ -4945,10 +5468,9 @@ export async function inspectWeb2UpgradeStatus(inputs: {
     state = "completed";
   else if (journal !== null) state = "in_progress";
 
-  const backupManifestPath =
-    completed?.backupManifestPath ?? journal?.backupManifestPath ?? null;
-  const backupManifestSha256 =
-    completed?.backupManifestSha256 ?? journal?.backupManifestSha256 ?? null;
+  const active = restoreJournal ?? journal ?? completed;
+  const backupManifestPath = active?.backupManifestPath;
+  const backupManifestSha256 = active?.backupManifestSha256;
 
   return {
     schema: "pirate.web2-state-preserving-upgrade-status/1",
@@ -5056,6 +5578,11 @@ export interface Web2RestoreJournal {
   priorPolicyDigest: string;
   backupManifestPath: string;
   backupManifestSha256: string;
+  predecessorDigest?: string;
+  upgradeDigest?: string;
+  targetGeneration?: number;
+  successorPolicyDigest?: string;
+  recoveryPin?: Web2UpgradeActivationPin;
   observedSuccessors?: ObservedRestoreSuccessor[];
   boundSuccessorIds?: Record<string, string | null>;
   reobserveCount?: number;
@@ -5073,6 +5600,11 @@ export interface Web2RestoreJournal {
 
 export interface Web2RestoreCompletedReceipt {
   schema: "pirate.web2-pre-migration-restore-completed/1";
+  predecessorDigest?: string;
+  upgradeDigest?: string;
+  targetGeneration?: number;
+  successorPolicyDigest?: string;
+  restoredReceiptDigest?: string;
   restoredAt: string;
   restoreId: string;
   installationId: string;
@@ -5417,41 +5949,30 @@ async function runWeb2BackupRestore(
     originalDigest = nativeDigest(derivedNative);
   }
 
-  const upgradeCompleted =
+  const storedReceipt =
     await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath);
   const upgradeJournal =
     await optionalWeb2Record<Web2UpgradeJournal>(upgradeJournalPath);
+  // The archive below independently authenticates the supplied successor.
+  const upgradeCompleted = currentOperationReceipt(
+    { priorPolicy: inputs.priorPolicy }, upgradeJournal, storedReceipt,
+  );
   let restoreJournal =
     await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
 
-  // Resolve trusted backup manifest path and SHA-256 digest from durable
-  // on-disk receipts/journals FIRST so an untrusted archive cannot be swapped in.
-  const trustedFromState =
-    restoreJournal !== null
-      ? {
-          path: restoreJournal.backupManifestPath,
-          sha256: restoreJournal.backupManifestSha256,
-        }
-      : upgradeCompleted?.backupManifestPath &&
-          upgradeCompleted?.backupManifestSha256
-        ? {
-            path: upgradeCompleted.backupManifestPath,
-            sha256: upgradeCompleted.backupManifestSha256,
-          }
-        : upgradeJournal?.backupManifestPath &&
-            upgradeJournal?.backupManifestSha256
-          ? {
-              path: upgradeJournal.backupManifestPath,
-              sha256: upgradeJournal.backupManifestSha256,
-            }
-          : existingRestoreCompleted !== null
-            ? {
-                path: existingRestoreCompleted.backupManifestPath,
-                sha256: existingRestoreCompleted.backupManifestSha256,
-              }
-            : null;
+  // Never take a path from one operation and a digest from another. An
+  // active upgrade without a verified backup cannot borrow an older one.
+  const operation = restoreJournal ?? upgradeJournal ?? upgradeCompleted ?? existingRestoreCompleted;
+  const trustedFromState = operation && {
+    path: operation.backupManifestPath,
+    sha256: operation.backupManifestSha256,
+  };
+  if (operation) {
+    insist(trustedFromState?.path && trustedFromState.sha256,
+      "web2_restore_trusted_backup_binding_required", 409);
+  }
 
   const backupManifestPath =
     inputs.backupManifestPath ?? trustedFromState?.path;
@@ -5478,8 +5999,55 @@ async function runWeb2BackupRestore(
   const priorIngress = publicIngressFrom(priorPolicy.ingress);
   const priorMirrors = extractConfiguredMirrors(priorPolicy.graph);
 
+  const predecessorDigest = operation?.predecessorDigest;
+  const saved = priorPolicy.generation === originalPlan.generation
+    ? undefined : await readPredecessor(planDirectory, predecessorDigest);
+  const verifyArchiveLineage = async (
+    archive: Awaited<ReturnType<typeof verifyPreMigrationBackupArchive>>,
+  ) => {
+    const m = archive.manifest;
+    insist(
+      m.previousGeneration === priorPolicy.generation &&
+        m.targetGeneration > priorPolicy.generation &&
+        (!successorPolicy || (m.targetGeneration === successorPolicy.generation &&
+          m.successorPolicyDigest === canonicalDigest(inputs.successorPolicy))) &&
+        (!upgradeJournal || (m.targetGeneration === upgradeJournal.targetGeneration &&
+          m.successorPolicyDigest === upgradeJournal.successorPolicyDigest &&
+          m.previousReleaseSha256 === upgradeJournal.previousReleaseSha256 &&
+          m.targetReleaseSha256 === upgradeJournal.targetReleaseSha256 &&
+          predecessorDigest === upgradeJournal.predecessorDigest &&
+          expectedBackupManifestSha256 === upgradeJournal.backupManifestSha256)) &&
+        (!upgradeCompleted || (m.targetGeneration === upgradeCompleted.generation &&
+          m.successorPolicyDigest === upgradeCompleted.successorPolicyDigest &&
+          m.previousReleaseSha256 === upgradeCompleted.previousReleaseSha256 &&
+          m.targetReleaseSha256 === upgradeCompleted.releaseSha256 &&
+          predecessorDigest === upgradeCompleted.predecessorDigest &&
+          expectedBackupManifestSha256 === upgradeCompleted.backupManifestSha256)),
+      "web2_restore_successor_policy_mismatch", 409,
+    );
+    if (!saved) return;
+    verifyHopArchive(m, predecessorDigest!, operation?.upgradeDigest);
+    const restore = restoreJournal ?? (!upgradeJournal && !upgradeCompleted ? existingRestoreCompleted : null);
+    insist((!restore || (restore.targetGeneration === m.targetGeneration &&
+      restore.successorPolicyDigest === m.successorPolicyDigest)) &&
+      (!upgradeJournal || m.upgradeDigest === upgradeJournal.upgradeDigest) &&
+      (!upgradeCompleted || m.upgradeDigest === upgradeCompleted.upgradeDigest),
+      "web2_restore_backup_binding_mismatch", 409);
+    const ctrl = m.preservedControlFiles.find((entry) => entry.key === "web2Launch");
+    insist(originalNative && ctrl?.originalPath === launchPath &&
+      canonicalDigest(originalPlan) === saved.receipt.originalPlanDigest,
+      "web2_restore_backup_binding_mismatch", 409);
+    const launch = await readPrivateJSON<Web2LaunchConfiguration>(
+      join(archive.backupDir, ctrl.backupRelPath), 16 * 1024 ** 2,
+    );
+    await verifyPredecessor(
+      saved, originalNative, inputs.priorPolicy, m.successorPolicyDigest,
+      m.previousReleaseSha256, inputs.trust, launch,
+    );
+  };
+
   // Repeated idempotent restore: if restore already completed for this exact
-  // trusted backup and no restore/upgrade journal is open, verify gen-1 is
+  // trusted backup and no restore/upgrade journal is open, verify the predecessor is
   // running and passes live readback, then return with zero mutations.
   if (
     existingRestoreCompleted &&
@@ -5509,6 +6077,7 @@ async function runWeb2BackupRestore(
       objectsRoot: priorPolicy.graph.stateRoots.objects!,
       trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
     });
+    await verifyArchiveLineage(verifiedArchive);
     const baseline = validatePredecessorBaseline(
       verifiedArchive.manifest.predecessorBaseline,
       originalPlan.draft.enrollment.communityId,
@@ -5526,8 +6095,29 @@ async function runWeb2BackupRestore(
         inspected.resources.every((r) => r.actual?.State.Running === true),
         "web2_restore_completed_predecessor_not_running",
       );
+      if (saved) {
+        const currentRunning = extractRunningContainerInstances(inspected.resources);
+        insist(storedReceipt && existingRestoreCompleted.restoredReceiptDigest === canonicalDigest(storedReceipt) &&
+          (!storedReceipt.activationPin ||
+            recordedLifetime(storedReceipt.activationPin.successorContainers, currentRunning) !== null),
+          "web2_restore_completed_conflict", 409);
+        await predecessorRecovery({
+          saved, policy: inputs.priorPolicy, trust: inputs.trust, now, originalPlan,
+          forwardPin: storedReceipt.activationPin,
+          currentRunning,
+        });
+      }
     } finally {
       await priorController.dispose();
+    }
+    if (saved) {
+      insist(storedReceipt?.upgradeDigest === saved.receipt.upgradeDigest &&
+        canonicalDigest(await readPrivateJSON<Web2LaunchConfiguration>(
+          launchPath, 16 * 1024 ** 2,
+        )) === saved.launchDigest &&
+        nativeDigest(await readPrivateJSON<Web2NativeUpgrade>(upgradePath)) === saved.receipt.upgradeDigest,
+        "web2_restore_completed_conflict", 409);
+      await verifyRecreatedPredecessor(saved, priorPolicy, baseline, checkLive);
     }
     await verifyRestoredPredecessorReadback({
       ingress: priorIngress,
@@ -5609,6 +6199,26 @@ async function runWeb2BackupRestore(
       409,
     );
   }
+
+  await verifyArchiveLineage(verifiedBackup);
+  if (saved) {
+    insist(upgradeRecord && storedReceipt && (
+      (nativeDigest(upgradeRecord) === saved.receipt.upgradeDigest &&
+        (restoreJournal || upgradeJournal?.phase === "retired_prior" ||
+          upgradeJournal?.phase === "retiring_prior" || upgradeJournal?.phase === "backed_up")) ||
+      nativeDigest(upgradeRecord) === (upgradeJournal ?? upgradeCompleted)?.upgradeDigest
+    ), "web2_restore_backup_binding_mismatch", 409);
+    if (!restoreJournal && !upgradeCompleted) {
+      insist(canonicalDigest(storedReceipt) === canonicalDigest(saved.receipt),
+        "web2_upgrade_prior_receipt_mismatch", 409);
+    }
+  }
+  const recovery = saved ? await predecessorRecovery({
+    saved, policy: inputs.priorPolicy, trust: inputs.trust, now, originalPlan,
+    forwardPin: (upgradeCompleted ?? upgradeJournal)?.activationPin,
+    interruptedStart: !upgradeCompleted && upgradeJournal?.phase === "starting",
+    resumePin: restoreJournal?.recoveryPin,
+  }) : undefined;
 
   // Inspect ALL writers of stateRoots and verify cross-generation queue
   // compatibility BEFORE writing web2-restore-journal.json or mutating any
@@ -5797,6 +6407,13 @@ async function runWeb2BackupRestore(
       schema: "pirate.web2-pre-migration-restore-journal/1",
       restoreId,
       phase: "validating",
+      ...(predecessorDigest ? {
+        predecessorDigest,
+        upgradeDigest: verifiedBackup.manifest.upgradeDigest,
+        targetGeneration: verifiedBackup.manifest.targetGeneration,
+        successorPolicyDigest: verifiedBackup.manifest.successorPolicyDigest,
+      } : {}),
+      ...(recovery ? { recoveryPin: recovery.pin } : {}),
       installationId: lease.installationId,
       durableScope: priorPolicy.graph.durableScope,
       originalDigest,
@@ -6275,7 +6892,7 @@ async function runWeb2BackupRestore(
     await advanceRestore("restoring_control_files");
   }
 
-  // Phase 5: restore actual preserved private gen-1 host & service boot control
+  // Phase 5: restore actual preserved predecessor host & service boot control
   // files bottom-up while RETAINING recovery/upgrade records until readback passes!
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.starting_predecessor) {
     await checkLive();
@@ -6326,17 +6943,26 @@ async function runWeb2BackupRestore(
         "web2_restore_control_file_verify_failed",
       );
     }
+    if (saved) {
+      await writeAtomicPrivateJson(upgradePath, saved.upgrade);
+      await writeAtomicPrivateJson(upgradeCompletedPath, saved.receipt);
+    }
     await advanceRestore("starting_predecessor");
   }
 
   // Phase 6: revalidate writer exclusion, queue safety, and restored control
-  // files, then release maintenance guard and recreate/start prior gen-1 container.
+  // files, then release maintenance guard and recreate/start the predecessor container.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
     await checkLive();
     await assertRestoreWriters("before_start");
     const queueBeforeStart = await inspectQueueStateForRestore(
       priorPolicy.graph.stateRoots.jobs!,
     );
+    if (saved) {
+      insist(nativeDigest(await readPrivateJSON<Web2NativeUpgrade>(upgradePath)) === saved.receipt.upgradeDigest &&
+        canonicalDigest(await readPrivateJSON<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath)) ===
+          canonicalDigest(saved.receipt), "web2_restore_control_file_verify_failed", 409);
+    }
     for (const ctrl of verifiedBackup.manifest.preservedControlFiles) {
       const onDisk = await readFile(ctrl.originalPath);
       insist(
@@ -6388,7 +7014,7 @@ async function runWeb2BackupRestore(
     });
   }
 
-  // Phase 7: verify restored gen-1 ACTUALLY serves the original session,
+  // Phase 7: verify the restored predecessor serves the original session,
   // profile, published song, proof, and byte-matched audio ranges BEFORE
   // deleting any upgrade or restore recovery records!
   await verifyRestoredPredecessorReadback({
@@ -6403,6 +7029,26 @@ async function runWeb2BackupRestore(
     timeoutMs: inputs.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
     checkLive,
   });
+
+  if (saved) {
+    await verifyRecreatedPredecessor(saved, priorPolicy, baseline, checkLive);
+    if (recovery) {
+      const controller = await createLocalController(priorPolicy.target, lease);
+      try {
+        const state = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
+        await recovery.finish(
+          extractRunningContainerInstances(state.resources, "web2_restore_predecessor_not_running"),
+          async (pin) => {
+            restoreJournal = { ...restoreJournal!, recoveryPin: pin };
+            await writeAtomicPrivateJson(restoreJournalPath, restoreJournal);
+          },
+          checkLive,
+        );
+      } finally {
+        await controller.dispose();
+      }
+    }
+  }
 
   // Phase 8: persist durable restore receipt FIRST, then delete upgrade and
   // restore recovery records ONLY AFTER readback is verified!
@@ -6425,6 +7071,15 @@ async function runWeb2BackupRestore(
   const restoreReceipt: Web2RestoreCompletedReceipt = {
     schema: "pirate.web2-pre-migration-restore-completed/1",
     restoredAt: new Date(now()).toISOString(),
+    ...(predecessorDigest ? {
+      predecessorDigest,
+      upgradeDigest: verifiedBackup.manifest.upgradeDigest,
+      targetGeneration: verifiedBackup.manifest.targetGeneration,
+      successorPolicyDigest: verifiedBackup.manifest.successorPolicyDigest,
+      restoredReceiptDigest: canonicalDigest(
+        await readPrivateJSON<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath),
+      ),
+    } : {}),
     restoreId: restoreJournal.restoreId,
     installationId: lease.installationId,
     durableScope: priorPolicy.graph.durableScope,
@@ -6447,8 +7102,7 @@ async function runWeb2BackupRestore(
     await advanceRestore("completed");
   }
   await cleanupStagingFiles(planDirectory, [
-    upgradeCompletedPath,
-    upgradePath,
+    ...(saved ? [] : [upgradeCompletedPath, upgradePath]),
     upgradeJournalPath,
     join(planDirectory, "web2-upgrade-staged.json"),
     join(planDirectory, "web2-upgrade-bound-runtime.json"),
@@ -6458,8 +7112,10 @@ async function runWeb2BackupRestore(
     join(planDirectory, "web2-upgrade-prior-ingress.caddyfile"),
     restoreJournalPath,
   ]);
-  await rm(initReceiptPath, { force: true }).catch(() => {});
-  await syncDirectory(dirname(initReceiptPath));
+  if (!saved) {
+    await rm(initReceiptPath, { force: true }).catch(() => {});
+    await syncDirectory(dirname(initReceiptPath));
+  }
 
   const outcome: Web2RestoreOutcome = {
     restored: true,
@@ -6562,7 +7218,7 @@ async function runPreSwapWeb2RestoreAbort(
 
   const signedOriginalPlan =
     await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath);
-  verifyRecord(signedOriginalPlan, inputs.trust);
+  const originalPlan = verifyRecord(signedOriginalPlan, inputs.trust);
   const originalNative =
     await readPrivateJSON<Web2NativeOriginal>(originalNativePath);
   const originalDigest = nativeDigest(originalNative);
@@ -6610,11 +7266,34 @@ async function runPreSwapWeb2RestoreAbort(
       manifest.durableScope === priorPolicy.graph.durableScope &&
       manifest.originalDigest === originalDigest &&
       manifest.priorPolicyDigest === priorPolicyDigest &&
+      manifest.previousGeneration === priorPolicy.generation &&
       manifest.successorPolicyDigest === canonicalDigest(inputs.successorPolicy) &&
       manifest.targetGeneration === successorPolicy.generation,
     "web2_restore_successor_policy_mismatch",
     409,
   );
+
+  if (priorPolicy.generation !== originalPlan.generation) {
+    const { predecessorDigest, upgradeDigest } = restoreJournal;
+    insist(predecessorDigest && restoreJournal.targetGeneration === manifest.targetGeneration &&
+      restoreJournal.successorPolicyDigest === manifest.successorPolicyDigest,
+      "web2_restore_journal_conflict", 409);
+    verifyHopArchive(manifest, predecessorDigest, upgradeDigest);
+    const saved = await readPredecessor(planDirectory, predecessorDigest);
+    const slot = await readPrivateJSON<Web2NativeUpgrade>(join(planDirectory, "web2-upgrade.json"));
+    const current = await web2NativeUpgrade(nativeCanonical(slot), nativeCanonical(originalNative));
+    insist(current.upgradeDigest === upgradeDigest &&
+      current.originalDigest === originalDigest &&
+      slot.previousGeneration === priorPolicy.generation &&
+      slot.previousUpgradeDigest === saved.receipt.upgradeDigest &&
+      slot.previousPlanDigest === nativeDigest(saved.upgrade.record.body) &&
+      slot.record.body.generation === successorPolicy.generation &&
+      slot.releaseSha256 === manifest.targetReleaseSha256 &&
+      slot.record.body.releaseArtifactDigest === successorPolicy.bootstrapArtifactDigest &&
+      canonicalDigest(originalNative.trust) === canonicalDigest(inputs.trust) &&
+      canonicalDigest(originalNative.record) === canonicalDigest(signedOriginalPlan),
+      "web2_restore_backup_binding_mismatch", 409);
+  }
 
   // Never trust the journal phase label alone: prove from durable on-disk DB
   // evidence that zero database swap mutation occurred.
@@ -7079,6 +7758,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
     nativeCanonical(committedUpgrade),
     nativeCanonical(originalNative),
   );
+  await verifyCompletedPredecessor(planDirectory, completed, committedUpgrade, originalNative);
   const upgradePlan = verifiedUpgrade.upgrade.record.body;
   insist(
     verifiedUpgrade.upgradeDigest === completed.upgradeDigest &&

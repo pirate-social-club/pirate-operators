@@ -48,7 +48,14 @@ import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
-import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
+import type { Web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
+import {
+  readVerifiedCompletedWeb2Upgrade,
+  type CompletedWeb2UpgradeReceipt,
+  type UpgradePredecessor,
+  type Web2RestoreCompletedReceipt,
+} from "./web2-state-preserving-upgrade.ts";
 
 type Host = Awaited<ReturnType<Web2PublishingRenewal["inspect"]>>["host"];
 export interface Web2RenewalHostInputs {
@@ -82,6 +89,67 @@ export function cutoverFence(digest: string) {
   );
 }
 
+// Recovery keeps immutable predecessors even when a later attempt rolls back.
+// Accept only the current upgrade and its linked ancestors. The installed
+// projection separately authenticates the active signed records under lease.
+async function checkRecoveryHistory(p: Web2RuntimeBindingPolicy, names: string[]) {
+  const read = <T>(name: string) => readPrivateJSON<T>(join(p.bindingDirectory, name), limit);
+  const current = await read<CompletedWeb2UpgradeReceipt>("web2-upgrade-completed.json");
+  const upgrade = await read<Web2NativeUpgrade>("web2-upgrade.json");
+  insist(current.installationId === p.installationId &&
+    current.durableScope === p.graph.durableScope && current.generation === p.generation &&
+    current.upgradeDigest === nativeDigest(upgrade), unsettled, 409);
+  const archives = new Map<string, UpgradePredecessor>();
+  const restored = "web2-restore-completed.json";
+  for (const name of names) {
+    if (name === restored) continue;
+    const saved = await read<UpgradePredecessor>(name);
+    const digest = canonicalDigest(saved);
+    insist(name === "web2-upgrade-predecessor-" + digest + ".json" &&
+      rawDigest(saved.launchDigest) && rawDigest(saved.successorPolicyDigest) &&
+      saved.receipt.upgradeDigest === nativeDigest(saved.upgrade), unsettled, 409);
+    archives.set(digest, saved);
+  }
+  const lineage = new Map<number, CompletedWeb2UpgradeReceipt>();
+  let receipt = current, record = upgrade;
+  for (;;) {
+    lineage.set(receipt.generation, receipt);
+    if (!receipt.predecessorDigest) break;
+    const prior = archives.get(receipt.predecessorDigest);
+    insist(prior && prior.receipt.generation < receipt.generation &&
+      prior.receipt.generation === record.previousGeneration &&
+      prior.receipt.upgradeDigest === record.previousUpgradeDigest &&
+      prior.receipt.successorPolicyDigest === receipt.priorPolicyDigest &&
+      prior.successorPolicyDigest === receipt.successorPolicyDigest, unsettled, 409);
+    receipt = prior.receipt;
+    record = prior.upgrade;
+  }
+  // Recreating the same generation changes its applied container lifetimes.
+  const identity = ({ activationPin: _, ...rest }: CompletedWeb2UpgradeReceipt) => rest;
+  for (const saved of archives.values()) {
+    const linked = lineage.get(saved.receipt.generation);
+    insist(linked && same(identity(saved.receipt), identity(linked)) &&
+      linked.originalDigest === current.originalDigest &&
+      linked.originalPlanDigest === current.originalPlanDigest &&
+      linked.installationId === p.installationId &&
+      linked.durableScope === p.graph.durableScope, unsettled, 409);
+  }
+  if (names.includes(restored)) {
+    const done = await read<Web2RestoreCompletedReceipt>(restored);
+    const prior = done.predecessorDigest && archives.get(done.predecessorDigest);
+    insist(done.schema === "pirate.web2-pre-migration-restore-completed/1" &&
+      prior && prior.receipt.generation === p.generation &&
+      done.restoredReceiptDigest === canonicalDigest(current) &&
+      done.originalDigest === current.originalDigest &&
+      done.installationId === p.installationId && done.durableScope === p.graph.durableScope &&
+      done.restoredGeneration === p.generation && done.priorPolicyDigest === current.successorPolicyDigest &&
+      done.successorPolicyDigest === prior.successorPolicyDigest &&
+      done.targetGeneration !== undefined && done.targetGeneration > p.generation &&
+      done.upgradeDigest && rawDigest(done.upgradeDigest) &&
+      rawDigest(done.backupManifestSha256), unsettled, 409);
+  }
+}
+
 async function checkIdle(
   p: Web2RuntimeBindingPolicy,
   wizard: string,
@@ -107,7 +175,14 @@ async function checkIdle(
     p.target.maintenanceDirectory,
   ])) {
     await privateDirectory(directory);
+    const history: string[] = [];
     for (const name of await readdir(directory)) {
+      if (installed && p.generation > 1 && directory === p.bindingDirectory &&
+        (name === "web2-restore-completed.json" ||
+          /^web2-upgrade-predecessor-[a-f0-9]{64}\.json$/.test(name))) {
+        history.push(name);
+        continue;
+      }
       if (
         cutover &&
         directory === p.bindingDirectory &&
@@ -154,6 +229,13 @@ async function checkIdle(
         unsettled,
         409,
       );
+    }
+    if (history.length) {
+      try {
+        await checkRecoveryHistory(p, history);
+      } catch {
+        insist(false, unsettled, 409);
+      }
     }
   }
   if (!installed)

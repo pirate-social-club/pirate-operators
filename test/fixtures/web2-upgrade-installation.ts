@@ -1837,6 +1837,7 @@ export async function createDisposableInstallationFixture(
   options: {
     seedPost?: boolean;
     appendPrivateDance?: boolean;
+    gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
@@ -1931,6 +1932,8 @@ export async function createDisposableInstallationFixture(
     "gen2",
     trust,
     signingKey,
+    undefined,
+    options.gen2ExtraFiles,
   );
 
   // Persist signed gen-2 bootstrap file for the managed key agent's admission.
