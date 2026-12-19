@@ -6,6 +6,7 @@
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
+import { assertBeeContinuity } from "./web2-bee-pack.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, readFile, realpath } from "node:fs/promises";
@@ -1361,6 +1362,7 @@ function validatePolicyContinuityPreStop(
       409,
     );
   }
+  assertBeeContinuity(prior.liveClient, successor.liveClient);
   if (prior.live?.enabled) {
     insist(successor.live?.enabled, "web2_prepare_live_changed", 409);
   }

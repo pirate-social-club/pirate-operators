@@ -7,6 +7,9 @@ import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { assertBeeContinuity, beeCheckPath, beeState, type BeePack } from "../deploy/linux/web2-bee-pack.ts";
+import { stageBeePayload } from "../deploy/linux/web2-bee-payload.ts";
 import { canonical } from "../packages/community/common.ts";
 import { policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Build } from "../packages/community/web2-directory.ts";
@@ -1213,4 +1216,158 @@ test("waitForCommunityTelegramSocket bounded wait and custody fail-fast", async 
   );
   assert(Date.now() - tDir < 150, "non-0700 parent directory must fail immediately without waiting");
   await chmod(dir, 0o700);
+});
+
+test("Bee pack stages the signed client without enabling Live, reuses bytes and rejects drift", async t => {
+  const f = await createProvisionFixture(t);
+  const p = f.config.bindingPolicyBody;
+  const communityKey = ("0x" + "4".repeat(64)) as `0x${string}`;
+  p.preassignedCommunityKey = communityKey;
+  Object.assign(p.graph, { applicationBindings: [], actors: [], secretBindings: [],
+    allowedOrigins: ["https://writer.invalid"] });
+  p.live = { schema: "pirate.web2-live-policy/1", enabled: false };
+  p.liveClient = {
+    schema: "pirate.local-bee-client/1", payment: "required", mode: "light", version: "2.8.5",
+    binarySha256: "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",
+    chainId: 100, community: directoryInstanceId(6343, communityKey),
+    hostWallet: "0x" + "1".repeat(40), owner: "0x" + "2".repeat(40),
+    writer: "https://writer.invalid", gateway: "https://media.invalid",
+    checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
+  };
+  // Model the already imported inventory in the existing issuer fixture.
+  // The paired shipment test separately exercises the actual transport.
+  const binarySource = process.env.PIRATE_TEST_BEE_BINARY;
+  if (binarySource) {
+    const boot = JSON.stringify(f.config.bootstrapBody) + "\n";
+    const item = (s: string) => ({ size: Buffer.byteLength(s), sha256: createHash("sha256").update(s).digest("hex") });
+    const inventory = JSON.stringify({ schema: "pirate.web2-release-shipment/2", files: {
+      "bootstrap-body.json": item(boot), "image.tar": item("fixture image"),
+      "release-build-manifest.json": item("fixture manifest"), "release-primary.tar": item("fixture archive"),
+      "web2-release-shipment-cli.py": item("fixture receiver"),
+      "bee-2.8.5-linux-amd64": { size: (await lstat(binarySource)).size, sha256: p.liveClient.binarySha256 },
+    } }) + "\n";
+    const shipmentSha256 = item(inventory).sha256;
+    const dir = join(f.root, "bee-shipment-" + shipmentSha256);
+    await mkdir(dir, { mode: 0o700 });
+    await writeFile(join(dir, "shipment.json"), inventory, { mode: 0o600 });
+    await writeFile(join(dir, "bootstrap-body.json"), boot, { mode: 0o600 });
+    await stageBeePayload(binarySource, dir);
+    Object.assign(p.liveClient, { shipmentSha256 });
+  }
+  const valid = structuredClone(p);
+  for (const delta of [
+    { payment: "optional" }, { mode: "full" }, { chainId: 6343 }, { version: "latest" },
+    { binarySha256: "a".repeat(64) }, { owner: p.liveClient.hostWallet }, { community: "0x" + "2".repeat(64) },
+    { checkPeerSha256: "0".repeat(64) }, { writer: "http://127.0.0.1:1633" },
+    { writer: "https://unlisted.invalid" }, { gateway: p.origin }, { swap: true },
+    { postageBatchId: "c".repeat(64) }, { stateRoot: "/tmp" },
+  ]) {
+    const bad = structuredClone(valid);
+    Object.assign(bad.liveClient!, delta);
+    await f.writeConfig({ ...f.config, bindingPolicyBody: bad });
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /web2_bee_/);
+  }
+  await assert.rejects(lstat(f.config.directories.provisionStateDirectory), { code: "ENOENT" });
+  for (const shipmentSha256 of [null, "", "0".repeat(64), "a".repeat(64)]) {
+    const unshipped = structuredClone(valid);
+    Object.assign(unshipped.liveClient!, { shipmentSha256 });
+    await f.writeConfig({ ...f.config, bindingPolicyBody: unshipped });
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"),
+      /web2_bee_shipment/);
+  }
+  await assert.rejects(lstat(f.config.directories.provisionStateDirectory), { code: "ENOENT" });
+  const mixed = structuredClone(valid);
+  mixed.live = { schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: p.liveClient.hostWallet,
+    swarmNodeUrl: p.liveClient.writer, swarmGatewayUrl: p.liveClient.gateway,
+    feedKeyFile: "/fixture/feed", postageBatchId: "a".repeat(64) };
+  await f.writeConfig({ ...f.config, bindingPolicyBody: mixed });
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /web2_bee_mixed/);
+  await f.writeConfig();
+  const prep = await runWeb2HostProvision(f.configPath, "prepare", { attemptId: "bee-pack" }) as {
+    signingRequests: Record<string,string>;
+  };
+  const request = await readPrivateJSON<{body:typeof p}>(prep.signingRequests["binding-policy"]!);
+  assert.deepEqual(request.body.liveClient, valid.liveClient);
+  const result = await runWeb2HostProvision(f.configPath, "provision", {
+    attemptId: "bee-pack",
+    collectSignature: async req => signRecord(req.body, f.issuer.trust, f.issuer.privateKey),
+  }) as { receipt: {beePackDigest:string;bindingPolicyRecordDigest:string};
+    diagnostics: { paths: { beePack:string }; files:{beePack:string} } };
+  const path = result.diagnostics.paths.beePack;
+  assert.equal(result.diagnostics.files.beePack, "created");
+  assert.equal((await lstat(path)).mode & 0o077, 0);
+  const pack = await readPrivateJSON<BeePack>(path);
+  assert.equal(canonicalDigest(pack), result.receipt.beePackDigest);
+  assert.equal(pack.policyDigest, result.receipt.bindingPolicyRecordDigest);
+  assert.equal(pack.checkoutEnabled, false);
+  assert.equal(pack.canGoLive, false);
+  assert.equal(pack.activation, "staged-only");
+  assert.equal(pack.executable.sha256, valid.liveClient!.binarySha256);
+  assert.equal(pack.state.owner, valid.liveClient!.owner);
+  assert.equal(pack.state.identityManifestSha256, "b".repeat(64));
+  assert.deepEqual(pack.state, beeState({ ...valid, generation: valid.generation + 1 }));
+  assert.deepEqual(pack.interface.methods, ["GET"]);
+  assert.equal(pack.interface.origin, "https://writer.invalid");
+  assert.equal(pack.interface.authentication, "mutual-tls");
+  assert.equal(pack.interface.checkPeerSha256, "a".repeat(64));
+  assert.deepEqual(pack.executable.argv, [
+    "start", "--node-mode=light", "--mainnet=true", "--network-id=1",
+    "--swap-enable=false", "--chequebook-enable=false", "--swap-initial-deposit=0",
+    "--storage-incentives-enable=false", "--api-addr=127.0.0.1:1633",
+    "--p2p-addr=:1634", "--blockchain-rpc-endpoint=http://127.0.0.1:18545",
+    "--data-dir=" + pack.state.root, "--password-file=/run/credentials/bee.password",
+  ]);
+  const peer = { authorized: true, certificateSha256: "a".repeat(64) };
+  assert.equal(beeCheckPath(pack, peer, "GET", "/health"), "/health");
+  for (const [method, target] of [["POST","/stamps"],["GET","/stamps"],["GET","/wallet"],
+    ["GET","/health?x"],["GET","//example.invalid"],["GET","/../health"],["GET","/bzz/"]])
+    assert.throws(() => beeCheckPath(pack, peer, method!, target!));
+  assert.throws(() => beeCheckPath(pack, { ...peer, authorized: false }, "GET", "/health"));
+  assert.throws(() => beeCheckPath(pack, { ...peer, certificateSha256: "c".repeat(64) }, "GET", "/health"));
+  const repeated = await runWeb2HostProvision(f.configPath, "provision") as typeof result;
+  assert.equal(repeated.diagnostics.files.beePack, "reused");
+  assert.equal(repeated.receipt.beePackDigest, result.receipt.beePackDigest);
+  if (binarySource) {
+    const cut = request.body.liveClient!.shipmentSha256;
+    assert.match(cut!, /^[a-f0-9]{64}$/);
+    assert.equal(pack.shipmentSha256, cut);
+    const bin = join(f.root, "bee-shipment-" + cut, "bee-2.8.5-linux-amd64");
+    await chmod(bin, 0o500);
+    await assert.rejects(runWeb2HostProvision(f.configPath, "provision"), /web2_bee_shipment_unverified/);
+    await chmod(bin, 0o400);
+    t.diagnostic(JSON.stringify({ signedBeeShipment: cut, policyDigest: pack.policyDigest }));
+  }
+  await writeFile(path, "{}\n");
+  await assert.rejects(runWeb2HostProvision(f.configPath, "provision"), /existing_material_mismatch/);
+});
+
+test("Bee pack continuity forbids silent activation, owner replacement and removal", () => {
+  const c = {
+    schema: "pirate.local-bee-client/1", payment: "required", mode: "light", version: "2.8.5",
+    binarySha256: "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",
+    chainId: 100, community: "0x" + "4".repeat(64),
+    owner: "0x" + "2".repeat(40), hostWallet: "0x" + "1".repeat(40),
+    writer: "https://writer.invalid", gateway: "https://media.invalid",
+    checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
+  } as const;
+  assertBeeContinuity(undefined, undefined);
+  assertBeeContinuity(c, structuredClone(c));
+  const shipped = { ...c, shipmentSha256: "f".repeat(64) };
+  assert.throws(() => assertBeeContinuity(shipped, c));
+  assert.throws(() => assertBeeContinuity(shipped, { ...shipped, shipmentSha256: "d".repeat(64) }));
+  assert.throws(() => assertBeeContinuity(undefined, c));
+  assert.throws(() => assertBeeContinuity(c, undefined));
+  assert.throws(() => assertBeeContinuity(c, { ...c, owner: "0x" + "5".repeat(40) }));
+  assert.throws(() => assertBeeContinuity(c, { ...c, identityManifestSha256: "e".repeat(64) }));
+});
+
+test("Bee payload staging refuses unpinned and aliased source bytes without creating the package", async t => {
+  const root = await mkdtemp(join(fixtureTempParent ?? tmpdir(), "bee-bin-"));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const input = join(root, "input");
+  await writeFile(input, "not the pinned executable", { mode: 0o600 });
+  await assert.rejects(stageBeePayload(input, root), /web2_bee_payload_digest/);
+  await symlink(input, join(root, "alias"));
+  await assert.rejects(stageBeePayload(join(root, "alias"), root), /backend_file_not_canonical/);
+  await assert.rejects(lstat(join(root, "bee-2.8.5-linux-amd64")), { code: "ENOENT" });
 });

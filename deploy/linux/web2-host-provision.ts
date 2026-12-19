@@ -3,6 +3,8 @@
  * bootstrap-local-target.ts, and managed-key-channel.ts with zero import side
  * effects. Never manufactures signatures or overwrites failed attempts. */
 import assert from "node:assert/strict";
+import { verifyBeeShipment } from "./web2-bee-shipment.ts";
+import { packSignedBee, validateBeeSelection } from "./web2-bee-pack.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, readlink, realpath } from "node:fs/promises";
@@ -895,6 +897,9 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   assert(cfg && cfg.schema === "pirate.linux-web2-host-provision/1", "web2_provision_schema_invalid");
   assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
   screenProvisionConfig(cfg);
+  validateBeeSelection(cfg.bindingPolicyBody);
+  if (cfg.bindingPolicyBody.liveClient?.shipmentSha256)
+    await verifyBeeShipment(cfg.bootstrapBody, cfg.bindingPolicyBody.liveClient.shipmentSha256);
 
   // 1. Issuer digest vs prior commitment
   const issuerDigest = canonicalPublicKeyIdentity(cfg.trust);
@@ -1651,6 +1656,13 @@ export async function runWeb2HostProvision(
     runtimeProfileFile: runtimeProfilePath,
   };
 
+  // Stage the deterministic private descriptor only after both signature checks.
+  // Existing policies produce exactly the previous receipt, paths and files.
+  const beePack = bindingPolicyRecord.body.liveClient
+    ? packSignedBee(bindingPolicyRecord, cfg.trust, state.bindingPolicyCandidateDigest, now())
+    : undefined;
+  const beePath = join(cfg.directories.provisionStateDirectory, "bee-client-pack.json");
+  const beeStatus = beePack ? await writeOrReusePrivateJSON(beePath, beePack) : undefined;
   const backendStatus = await writeOrReusePrivateJSON(state.backendPath, backendConfig);
   const runtimeStatus = await writeOrReusePrivateJSON(runtimeProfilePath, state.runtimeProfileBody);
   const bootStatus = await writeOrReusePrivateJSON(localInstallationPath, localInstallationConfig);
@@ -1677,6 +1689,7 @@ export async function runWeb2HostProvision(
     commitmentDigest: state.commitmentDigest,
     bootstrapRecordDigest: canonicalDigest(bootstrapRecord),
     bindingPolicyRecordDigest: canonicalDigest(bindingPolicyRecord),
+    ...(beePack ? { beePackDigest: canonicalDigest(beePack) } : {}),
     bootArtifactDigest: bootCommand.artifactDigest,
     systemdUnitSha256: systemdUnit?.unitSha256 ?? null,
     temporaryAgentSocket: temporaryAgentShutdown?.socket ?? null,
@@ -1691,6 +1704,7 @@ export async function runWeb2HostProvision(
       priorCommitment: cfg.priorCommitment ?? null,
       reusedSignatures: Object.keys(reusableSignatures),
       files: {
+        ...(beeStatus ? { beePack: beeStatus } : {}),
         backend: backendStatus,
         runtimeProfile: runtimeStatus,
         localInstallation: bootStatus,
@@ -1700,6 +1714,7 @@ export async function runWeb2HostProvision(
       temporaryAgentShutdown,
       systemdUnit,
       paths: {
+        ...(beePack ? { beePack: beePath } : {}),
         backend: state.backendPath,
         runtimeProfile: runtimeProfilePath,
         localInstallation: localInstallationPath,

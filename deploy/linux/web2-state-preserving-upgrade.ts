@@ -4,6 +4,7 @@
  * across interrupted upgrades, lost Docker replies, retries, rollback, and cold restarts. */
 import { inspectPinJournal, type PinJournalStatus } from "./web2-pin-status.ts";
 import assert from "node:assert/strict";
+import { assertBeeContinuity } from "./web2-bee-pack.ts";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
@@ -590,6 +591,7 @@ function validateFeatureContinuity(
       "web2_upgrade_telegram_changed",
       409,
     );
+  assertBeeContinuity(prior.liveClient, successor.liveClient);
   if (prior.live?.enabled)
     insist(successor.live?.enabled, "web2_upgrade_live_changed", 409);
   if (prior.pirateNames?.enabled) {

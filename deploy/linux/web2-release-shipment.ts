@@ -1,6 +1,7 @@
 /** Offline lab packer. Inputs are the unchanged paired build and an independently
  * reviewed Docker save by ID. Never contact an engine or run the shipped code. */
 import assert from "node:assert/strict";
+import { stageBeePayload, checkBeePayload, BEE_PAYLOAD } from "./web2-bee-payload.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
@@ -12,6 +13,7 @@ import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-
 import { renderWeb2ImageRecipe, type Web2ReleaseBuildManifest } from "./web2-release-build.ts";
 
 type Inputs = {
+  beePayload?: string;
   result: string; primary: string; paired: string; output: string;
   sourceHead: string; sourceTree: string; manifestSha256: string;
   receiverSha256: string; imageTar: string; imageSha256: string;
@@ -128,7 +130,8 @@ export async function packWeb2ReleaseShipment(config: string) {
   const archive = "release-primary.tar";
   await mkdir(cfg.output, { mode: 0o700 });
   await syncDirectory(dirname(cfg.output));
-  const files = {
+  const withBee = Object.hasOwn(cfg, "beePayload");
+  const files: Record<string, { size: number; sha256: string }> = {
     [archive]: await transfer(join(cfg.result, archive), m.reproducibleBuild.primaryArchiveSha256, join(cfg.output, archive)),
     "image.tar": await transfer(cfg.imageTar, cfg.imageSha256, join(cfg.output, "image.tar")),
     [receiver]: await write(cfg.output, receiver, code),
@@ -136,7 +139,13 @@ export async function packWeb2ReleaseShipment(config: string) {
     "bootstrap-body.json": await write(cfg.output, "bootstrap-body.json", body),
   };
   await syncDirectory(cfg.output);
-  const index = { schema: "pirate.web2-release-shipment/1", files };
+  if (withBee) {
+    assert(typeof cfg.beePayload === "string" && isAbsolute(cfg.beePayload), "bee_source_required");
+    const payload = await stageBeePayload(cfg.beePayload, cfg.output);
+    files[BEE_PAYLOAD] = { size: await checkBeePayload(join(cfg.output, BEE_PAYLOAD)),
+      sha256: payload.sha256 };
+  }
+  const index = { schema: withBee ? "pirate.web2-release-shipment/2" : "pirate.web2-release-shipment/1", files };
   const receipt = await write(cfg.output, "shipment.json", Buffer.from(JSON.stringify(index) + "\n"));
   await syncDirectory(cfg.output);
   return { shipmentSha256: receipt.sha256, receiverSha256: cfg.receiverSha256, imageId: m.oci.imageId };
