@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
+import { validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
   installationId:string;durableScope:string;releaseRoot:string;schemaPath:string;stateRoots:Record<string,string>;socket:string;
@@ -7,6 +8,8 @@ export interface NativeGraph {
   actors:Array<{service:string;module:string;role:string;namespaces:Array<{className:string;key:string}>;
     bindings:NativeBinding[]}>;
   requiredRoles:string[];queueConfiguration:unknown;maintenanceConfiguration:unknown;
+  /** Added only by the verified installed policy when upgrading a persisted clock. */
+  maintenancePredecessorConfiguration?: unknown;
   directoryRuntimeBinding:string;allowedOrigins:string[];
   secretBindings:Array<{name:string;path:string}>;
   listenAddress:string;tls:{keyFile:string;certificateFile:string};
@@ -29,6 +32,7 @@ const binding=(v:NativeBinding)=>{
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
 export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string) {
+  validateMaintenanceGraph(g);
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");
@@ -79,7 +83,9 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
       ',(name="CONSUMER",service="application"),(name="QUEUE_CONFIGURATION",text='+q(JSON.stringify(g.queueConfiguration))+')',
       ns("queue","PersistentQueue","queue-v1-"+scope),"queue-storage"),
     worker("scheduler","maintenance.mjs",doBinding("MAINTENANCE_STATE","scheduler","PersistentMaintenance")+
-      ',(name="CONSUMER",service="application"),(name="MAINTENANCE_CONFIGURATION",text='+q(JSON.stringify(g.maintenanceConfiguration))+')',
+      ',(name="CONSUMER",service="application"),(name="MAINTENANCE_CONFIGURATION",text='+q(JSON.stringify(g.maintenanceConfiguration))+')'+
+      (g.maintenancePredecessorConfiguration === undefined ? "" :
+        ',(name="MAINTENANCE_PREDECESSOR_CONFIGURATION",text='+q(JSON.stringify(g.maintenancePredecessorConfiguration))+')'),
       ns("scheduler","PersistentMaintenance","maintenance-v1-"+scope),"scheduler-storage"),
     disk("database-storage",g.stateRoots.database!),disk("object-storage",g.stateRoots.objects!),
     disk("queue-storage",g.stateRoots.jobs!),disk("scheduler-storage",g.stateRoots.scheduler!),

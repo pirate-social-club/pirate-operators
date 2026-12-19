@@ -107,7 +107,27 @@ The external release approver computes three binding digests from the actual can
 
 1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
-3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit the Telegram property when absent. Normalize the other optional fields to `null` and use the normalized service speech selection.
+3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram and maintenance selections. Normalize the other optional fields to `null` and use the normalized service speech selection.
+
+### Shortening the installed scheduler interval
+
+By default an upgrade keeps the current maintenance interval. For a running
+300-second scheduler, set `candidate.maintenanceIntervalSeconds` to `60` for
+one upgrade only. Pin the independent approval key with
+`approval.expectedTrustPublicKeySha256`. The change does not enable Live.
+
+Pass the selection to `deriveWeb2SuccessorInputs` and read
+`maintenanceTransition` from `successorPolicyBody.target`. The approval
+binds that whole object through both digests above. The controller signs
+the target digest. In both passes check the installation, adjacent
+generations, scheduler directory and `priorPolicyBodyDigest` against the
+verified predecessor policy body. The existing scope, name, retry delay
+and lease must match. Confirm that the transition in `review-diff.json`
+matches the signing request and that the plan digest stays unchanged.
+Omit the selection on later upgrades. They inherit the new interval.
+
+Review the [restore limitation](README-web2-upgrade.md#scheduler-recovery)
+before approving this step.
 
 ### Upgrading an already shipped Bee client
 

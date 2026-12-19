@@ -45,7 +45,8 @@ import {
   processIdentity,
 } from "../deploy/linux/backend-state.ts";
 import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
-import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
+import { profileDigest } from "../deploy/linux/profile-canonical.ts";
+import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
 import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
@@ -507,9 +508,14 @@ test("installed CLI restores the generation 2 service boot files after upgrading
   await runInstalledTwoHopUpgrade(t, "restore-backup");
 });
 
+test("installed CLI retries the 300 to 60 second change on hop two and refuses restore before writes", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "lost-start", 60);
+});
+
 async function runInstalledTwoHopUpgrade(
   t: TestContext,
   mode: "clean" | "lost-start" | "restore-backup",
+  maintenanceIntervalSeconds?: 60,
 ) {
   // This installation has the speech-capable bootstrap on both successors.
   const speechModule = {
@@ -518,6 +524,27 @@ async function runInstalledTwoHopUpgrade(
     ),
   };
   const f = await createDisposableInstallationFixture(t, { gen2ExtraFiles: speechModule });
+  const clock = maintenanceIntervalSeconds === 60 ? {
+    version: 1, scope: f.durableScope, name: "maintenance",
+    intervalSeconds: 300, retryDelaySeconds: 15, leaseMs: 120_000,
+  } : undefined;
+  if (clock) {
+    // Only this installation needs a complete clock on both sides of hop one.
+    const withClock = (body: Web2RuntimeBindingPolicy) => signRecord({
+      ...body, graph: { ...body.graph, maintenanceConfiguration: clock },
+    }, f.trust, f.signingKey);
+    f.priorPolicy = withClock(f.priorPolicy.body);
+    f.successorPolicy = withClock(f.successorPolicy.body);
+    const path = join(f.dirs.plan, "web2-launch.json");
+    const launch = await readPrivateJSON<Web2LaunchConfiguration>(path, 16 * 1024 ** 2);
+    const body = launch.release.body;
+    const release = signRecord({
+      ...body, graph: { ...body.graph, maintenanceConfiguration: clock },
+    }, f.trust, f.signingKey);
+    const applicationRelease = signRecord(web2ApplicationReleaseBody(release.body), f.trust, f.signingKey);
+    f.gen1OriginalNative = { ...f.gen1OriginalNative, release: applicationRelease };
+    await writeFile(path, JSON.stringify({ ...launch, release, applicationRelease }) + "\n", { mode: 0o600 });
+  }
   const originalPath = join(f.dirs.plan, "web2-original.json");
   const original = await readFile(originalPath, "utf8");
   const activation = await readFile(f.activationFile, "utf8");
@@ -544,6 +571,8 @@ async function runInstalledTwoHopUpgrade(
     for (const dir of [directory, op, web2SigningDirectory]) await mkdir(dir, { mode: 0o700 });
     const socket = join(directory, "agent.sock");
     const bootstrapFile = join(directory, "bootstrap.json");
+    const bindingPolicyFile = join(directory, "policy.json");
+    await writeFile(bindingPolicyFile, JSON.stringify(signRecord(successor, f.trust, f.signingKey)), { mode: 0o600 });
     const signingKeyFile = join(directory, "issuer.pkcs8");
     const keyAuthenticationFile = join(directory, "agent.auth");
     const authenticationKey = randomBytes(32);
@@ -581,7 +610,7 @@ async function runInstalledTwoHopUpgrade(
               registeredPlan: {
                 currentAdmissionFile: join(f.dirs.plan, "web2-upgrade-admission.json"),
                 boundRuntimeFile: join(f.dirs.plan, "web2-upgrade-bound-runtime.json"),
-                registrationAuthority: originalPlan.registrationAuthority,
+                bindingPolicyFile, registrationAuthority: originalPlan.registrationAuthority,
               },
             },
           ],
@@ -635,6 +664,7 @@ async function runInstalledTwoHopUpgrade(
     async (agentConfig) => {
       const config = await f.writeCliConfig({
         ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath, serviceSpeech,
+        ...(clock ? { priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy } : {}),
       }, join(f.root, "two-hop-gen2.json"));
       return runOperatorCli(config, "upgrade");
     },
@@ -701,7 +731,13 @@ async function runInstalledTwoHopUpgrade(
     };
     const generation = gen2.upgradePlan.generation + 1;
     const { artifactDigest, sourceDigest } = bootstrap.body;
-    const policy = signRecord({
+    const derived = clock ? deriveWeb2SuccessorInputs({
+      maintenanceIntervalSeconds: 60, priorPolicy: prior, originalPlan: gen2.originalPlan,
+      sourceHead: bootstrap.body.sourceHead, sourceTree: bootstrap.body.sourceTree,
+      installedReleaseRoot: root, imageId: bootstrap.body.imageId, builtArtifacts: bootstrap.body,
+      successorContainers: target.containers, issuedAt: prior.issuedAt, expiresAt: prior.expiresAt,
+    }) : undefined;
+    const policy = signRecord(derived?.successorPolicyBody ?? {
       ...prior, generation, target,
       bootstrapArtifactDigest: artifactDigest,
       bootstrapSourceDigest: sourceDigest,
@@ -711,7 +747,22 @@ async function runInstalledTwoHopUpgrade(
         migrationPlanFile: join(root, "migration-plan.json"),
       },
     }, f.trust, f.signingKey);
-    const targetDigest = web2TargetDigest(target, prior.ingress, prior.nativeRuntimeDirectory);
+    const targetDigest = web2TargetDigest(policy.body.target, prior.ingress, prior.nativeRuntimeDirectory);
+    if (clock) {
+      assert(derived);
+      assert.deepEqual(policy.body.target.maintenanceTransition, {
+        schema: "pirate.web2-maintenance-transition/1", installationId: f.installationId,
+        priorGeneration: 2, targetGeneration: 3, schedulerRoot: f.dirs.scheduler,
+        priorPolicyBodyDigest: profileDigest(prior), prior: clock, successor: { ...clock, intervalSeconds: 60 },
+      });
+      assert.deepEqual(gen2.launch.release.body.graph.maintenanceConfiguration, clock);
+      assert.equal(gen2.launch.release.body.graph.maintenancePredecessorConfiguration, undefined);
+      assert.equal(prior.target.maintenanceTransition, undefined);
+      assert.equal(derived.unsignedControllerCommitment.targetDigest, targetDigest);
+      assert.notEqual(targetDigest, web2TargetDigest(target, prior.ingress, prior.nativeRuntimeDirectory));
+      assert.deepEqual(policy.body.graph.maintenanceConfiguration, { ...clock, intervalSeconds: 60 });
+      assert(!Object.hasOwn(policy.body.graph, "maintenancePredecessorConfiguration"));
+    }
     const controllerApproval = await f.signControllerApproval(
       generation, artifactDigest as Hex, sourceDigest as Hex, targetDigest,
     );
@@ -724,6 +775,25 @@ async function runInstalledTwoHopUpgrade(
       }, join(f.root, "upgrade-gen3.json"));
       const runGen3 = () => runOperatorCli(config, "upgrade");
       const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+
+      const checkClock = (launch: Web2LaunchConfiguration) => {
+        if (!clock) return;
+        const graph = launch.release.body.graph;
+        assert.equal(graph.stateRoots.scheduler, f.dirs.scheduler);
+        assert.deepEqual(graph.maintenanceConfiguration, { ...clock, intervalSeconds: 60 });
+        assert.deepEqual(graph.maintenancePredecessorConfiguration, clock);
+        const rendered = renderFullNativeConfig(graph, "serve", hash("gen3-boot"));
+        const scheduler = rendered.match(/\(name="scheduler",worker=.*?durableObjectNamespaces=/s)?.[0];
+        assert(scheduler);
+        for (const [binding, value] of [
+          ["MAINTENANCE_CONFIGURATION", graph.maintenanceConfiguration],
+          ["MAINTENANCE_PREDECESSOR_CONFIGURATION", graph.maintenancePredecessorConfiguration],
+        ] as const) {
+          const key = 'name="' + binding + '"';
+          assert.equal(rendered.split(key).length - 1, 1);
+          assert(scheduler.includes(key + ",text=" + JSON.stringify(JSON.stringify(value))));
+        }
+      };
 
       const loseStartReply = async () => {
         const before = await f.docker.readState();
@@ -766,6 +836,7 @@ async function runInstalledTwoHopUpgrade(
         );
         assert.equal(launch.minimumGeneration, 3);
         assert.equal(launch.upgradeDigest, journal.upgradeDigest);
+        checkClock(launch);
         assert.deepEqual(
           await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
             join(f.dirs.plan, "web2-upgrade-completed.json"),
@@ -861,6 +932,29 @@ async function runInstalledTwoHopUpgrade(
           () => lstat(join(f.dirs.plan, "web2-upgrade-staged.json")),
           { code: "ENOENT" },
         );
+      }
+
+      if (clock) {
+        checkClock(gen3.launch);
+        assert.equal(gen3.upgradePlan.targetDigest, targetDigest);
+        assert.equal(gen3.completed.targetDigest, targetDigest);
+        const snapshot = async () => ({
+          docker: await f.docker.readState(),
+          plan: await hashTree(f.dirs.plan),
+          admission: await hashTree(f.dirs.admission),
+          maintenance: await hashTree(f.dirs.maintenance),
+          resources: await hashTree(f.dirs.resources),
+          state: await hashTree(f.dirs.state),
+          boot: await Promise.all(gen2Controls.map(async ([, path]) => hash(await readFile(path)))),
+        });
+        const before = await snapshot();
+        const refused = await runOperatorCli(config, "restore-backup", [
+          "--expected-manifest-sha256", backupManifestSha256,
+        ]);
+        assert.notEqual(refused.exitCode, 0);
+        assert.match(refused.stderr, /web2_restore_maintenance_transition_forward_only/);
+        await assert.rejects(() => lstat(join(f.dirs.plan, "web2-restore-journal.json")), { code: "ENOENT" });
+        assert.deepEqual(await snapshot(), before);
       }
 
       if (mode === "restore-backup") {

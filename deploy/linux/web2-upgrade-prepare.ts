@@ -6,6 +6,7 @@
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
+import { requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -197,6 +198,7 @@ export interface Web2UpgradePrepareConfiguration {
     mirrors?: readonly string[];
     privatePractice?: Web2PrivatePracticePolicySelection;
     extraStateRoots?: Record<string, string>;
+    maintenanceIntervalSeconds?: 60;
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -219,6 +221,7 @@ export interface Web2UpgradePrepareConfiguration {
 }
 
 export interface Web2UpgradeReviewDiff {
+  maintenanceTransition?: Web2MaintenanceTransition;
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
   installationId: string;
@@ -2070,6 +2073,7 @@ export async function prepareWeb2UpgradeCandidate(
     MAX_IN_MEMORY_JSON_BYTES,
   );
   const existingLaunchRelease = verifyRecord(existingLaunch.release, trust);
+  requireMaintenanceGraph(priorPolicy, existingLaunchRelease.graph);
   insist(
     existingLaunchRelease.artifactDigest === priorPolicy.bootstrapArtifactDigest &&
       existingLaunchRelease.graph.installationId === boot.installationId,
@@ -2286,6 +2290,7 @@ export async function prepareWeb2UpgradeCandidate(
     priorPolicy,
     originalPlan,
     successorContainers: cfg.candidate.successorContainers,
+    maintenanceIntervalSeconds: cfg.candidate.maintenanceIntervalSeconds,
     ...(cfg.candidate.mirrors !== undefined
       ? { mirrors: cfg.candidate.mirrors }
       : {}),
@@ -2304,6 +2309,12 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_approval_target_digest_mismatch",
     409,
   );
+  const { maintenanceTransition } = derived.successorPolicyBody.target;
+  if (maintenanceTransition) {
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_maintenance_approval_pin_required", 409);
+  }
+  requireMaintenanceContinuity(priorPolicy, derived.successorPolicyBody);
   installedExecutionPaths(derived.successorBootstrapBody);
   for (const requiredNativeFile of [
     "application.mjs",
@@ -2441,6 +2452,7 @@ export async function prepareWeb2UpgradeCandidate(
   const telegramSelection = expectedTelegram ? { expectedTelegram } : {};
   const candidateParametersDigest = canonicalDigest({
     ...telegramSelection,
+    ...(maintenanceTransition ? { maintenanceTransition } : {}),
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
@@ -2770,6 +2782,7 @@ export async function prepareWeb2UpgradeCandidate(
     installationId: boot.installationId,
     origin: priorPolicy.origin,
     releaseId: approval.releaseId,
+    ...(maintenanceTransition ? { maintenanceTransition } : {}),
     generation: {
       originalPlan: originalPlan.generation,
       prior: priorPolicy.generation,

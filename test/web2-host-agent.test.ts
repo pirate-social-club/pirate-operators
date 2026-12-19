@@ -25,7 +25,7 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -41,6 +41,7 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { deriveMaintenanceTransition } from "../deploy/linux/web2-maintenance-transition.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import {
   emitWeb2HostAgentUnit,
@@ -277,6 +278,17 @@ async function createAgentFixture(t: test.TestContext) {
       durableScope: "d".repeat(64),
       releaseRoot,
       requiredRoles: ["application", "queue", "maintenance"],
+      actors: [],
+      applicationBindings: [],
+      secretBindings: [],
+      maintenanceConfiguration: {
+        version: 1,
+        scope: "d".repeat(64),
+        name: "maintenance",
+        intervalSeconds: 300,
+        retryDelaySeconds: 30,
+        leaseMs: 120_000,
+      },
       stateRoots: {
         configuration: bindingDir,
         database: join(stateRootsDir, "db"),
@@ -398,6 +410,27 @@ test("real managed key channel serve + authenticated secret read + profile signi
   });
   assert(observed && observed.equals(f.mediaKeyBytes));
 
+  const release = {
+    ...f.bootstrapBody,
+    schema: "pirate.complete-linux-web2-release/1",
+    requiredRoles: f.policyBody.graph.requiredRoles,
+    graph: f.policyBody.graph,
+  };
+  const signedRelease = await client.signWeb2Record({ purpose: "full-release", generation: 1, body: release });
+  assert.deepEqual(verifyRecord(signedRelease as SignedRecord<typeof release>, f.issuer.trust), release);
+
+  const signedFiles = async () =>
+    (await readdir(f.config.web2SigningDirectory)).filter(file => file.startsWith("web2-signed-")).sort();
+  async function refuseRelease(channel: typeof client, generation: number, graph: object) {
+    const before = await signedFiles();
+    await assert.rejects(() => channel.signWeb2Record({
+      purpose: "full-release", generation, body: { ...release, graph },
+    }));
+    assert.deepEqual(await signedFiles(), before);
+  }
+  const transition = deriveMaintenanceTransition(f.policyBody, 60);
+  await refuseRelease(client, 1, { ...release.graph, maintenancePredecessorConfiguration: transition.prior });
+
   // Real positive signWeb2Record for host-admission matching derived targetDigest
   const expectedTargetDigest = web2TargetDigest(
     f.policyBody.target,
@@ -453,7 +486,15 @@ test("real managed key channel serve + authenticated secret read + profile signi
   // An installed agent must not silently follow a changed policy. Only
   // the separately pinned successor can use the staged upgrade admission.
   const previousUnit = await emitWeb2HostAgentUnit(f.configFile);
-  const successor = { ...f.policyBody, generation: 2 };
+  const successor = {
+    ...f.policyBody,
+    generation: 2,
+    target: { ...f.policyBody.target, maintenanceTransition: transition },
+    graph: { ...f.policyBody.graph, maintenanceConfiguration: transition.successor },
+  };
+  const successorTargetDigest = web2TargetDigest(
+    successor.target, publicIngressFrom(successor.ingress), successor.nativeRuntimeDirectory,
+  );
   const signed = signRecord(successor, f.issuer.trust, f.issuer.pkcs8);
   await writeFile(f.config.bindingPolicyFile, canonical(signed) + "\n", { mode: 0o600 });
   await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
@@ -500,14 +541,14 @@ test("real managed key channel serve + authenticated secret read + profile signi
     web2SigningDirectory: f.config.web2SigningDirectory,
   });
   t.after(() => next.dispose());
-  const body = { ...hostAdmissionBody, generation: 2 };
+  const body = { ...hostAdmissionBody, generation: 2, targetDigest: successorTargetDigest };
   const journalPath = join(successor.bindingDirectory, "web2-upgrade-journal.json");
   const restorePath = join(successor.bindingDirectory, "web2-restore-journal.json");
   const journal = {
     schema: "pirate.web2-state-preserving-upgrade-journal/1",
     phase: "prepared", installationId: f.config.installationId,
     durableScope: successor.graph.durableScope, previousGeneration: 1,
-    targetGeneration: 2, targetDigest: expectedTargetDigest, ...pins,
+    targetGeneration: 2, targetDigest: successorTargetDigest, ...pins,
   };
   const denied = () => assert.rejects(() => next.signWeb2Record({ purpose: "host-admission", generation: 2, body }));
   await denied();
@@ -524,6 +565,15 @@ test("real managed key channel serve + authenticated secret read + profile signi
   await writeFile(restorePath, "{}", { mode: 0o600 });
   await denied();
   await unlink(restorePath);
+  const nextRelease = {
+    ...release,
+    graph: { ...successor.graph, maintenancePredecessorConfiguration: transition.prior },
+  };
+  const signedNext = await next.signWeb2Record({ purpose: "full-release", generation: 2, body: nextRelease });
+  assert.deepEqual(verifyRecord(signedNext as SignedRecord<typeof nextRelease>, f.issuer.trust), nextRelease);
+  await refuseRelease(next, 2, { ...nextRelease.graph, maintenanceConfiguration: transition.prior });
+  await refuseRelease(next, 2, successor.graph);
+
   for (const invalid of [
     { ...body, directoryInstallationId: "0x" + "f".repeat(64) },
     { ...body, communityId: "0x" + "f".repeat(64) },
