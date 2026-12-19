@@ -30,12 +30,16 @@ export class RewardTreasury {
   }
   async audit() {
     await this.store.init();
-    const inventory = await this.store
-      .statement(
-        "SELECT audit_cursor FROM reward_inventory WHERE program_id=?",
-        this.store.program,
-      )
-      .first<{ audit_cursor: string | null }>();
+    const group = this.store.profile.mode === "quicknet-6343";
+    const readInventory = () => this.store
+      .statement("SELECT * FROM reward_inventory WHERE program_id=?", this.store.program)
+      .first<{
+        audit_cursor: string | null;
+        received_atomic: string;
+        funding_high?: string | null;
+        audit_high?: string | null;
+      }>();
+    const inventory = await readInventory();
     const funding = await this.store
       .statement(
         "SELECT destination_json FROM reward_funding WHERE program_id=? ORDER BY funding_id LIMIT 500",
@@ -43,7 +47,7 @@ export class RewardTreasury {
       )
       .all<{ destination_json: string }>();
     if (!funding.results.length)
-      return { complete: true, unmatched: await this.unmatched() };
+      return { complete: true, range: null, unmatched: await this.unmatched() };
     const earliest = funding.results.reduce(
       (min, row) => {
         const n = rewardAmount(
@@ -59,8 +63,27 @@ export class RewardTreasury {
       head = rewardAmount(
         await this.chain.confirmedPosition(this.store.profile),
       );
-    if (from > head)
-      return { complete: true, unmatched: await this.unmatched() };
+    // Return the actual audit boundary, never a subsequent inventory read.
+    // Binding receipts too detects a rewind followed by a second audit (ABA).
+    insist(inventory, "reward_inventory_missing", 503);
+    // The cursor can rewind to a late receipt. Neither the highest counted
+    // deposit nor a previously scanned height may disappear on a rewind.
+    if (group) {
+      insist(inventory.funding_high != null && inventory.audit_high !== undefined,
+        "reward_audit_history_missing", 503);
+      insist(head >= rewardAmount(inventory.funding_high) &&
+        (inventory.audit_high === null || head >= rewardAmount(inventory.audit_high)),
+        "reward_audit_head_regressed", 409);
+    }
+    const range = (through: bigint) => ({
+      from: String(from), through: String(through), cursor: String(through + 1n),
+      received: inventory.received_atomic,
+    });
+    if (from > head) {
+      if (group)
+        insist(from === head + 1n && inventory.audit_high === String(head), "reward_audit_head_regressed", 409);
+      return { complete: true, range: range(head), unmatched: await this.unmatched() };
+    }
     const to = from + 9999n < head ? from + 9999n : head,
       events = await this.chain.outgoing(
         this.store.profile,
@@ -79,14 +102,11 @@ export class RewardTreasury {
         503,
       );
     await this.store.atomic(async () => {
-      const current = await this.store
-        .statement(
-          "SELECT audit_cursor FROM reward_inventory WHERE program_id=?",
-          this.store.program,
-        )
-        .first<{ audit_cursor: string | null }>();
+      const current = await readInventory();
       insist(
-        current?.audit_cursor === inventory?.audit_cursor,
+        current?.audit_cursor === inventory.audit_cursor &&
+          (!group || (current.received_atomic === inventory.received_atomic &&
+            current.audit_high === inventory.audit_high && current.funding_high === inventory.funding_high)),
         "reward_audit_changed",
         409,
       );
@@ -106,15 +126,21 @@ export class RewardTreasury {
               JSON.stringify(e),
             ),
           ),
-          this.store.statement(
-            "UPDATE reward_inventory SET audit_cursor=? WHERE program_id=?",
-            cursor,
-            this.store.program,
-          ),
+          group
+            ? this.store.statement(
+                "UPDATE reward_inventory SET audit_cursor=?,audit_high=? WHERE program_id=?",
+                cursor, inventory.audit_high != null && rewardAmount(inventory.audit_high) > to
+                  ? inventory.audit_high : String(to),
+                this.store.program,
+              )
+            : this.store.statement(
+                "UPDATE reward_inventory SET audit_cursor=? WHERE program_id=?",
+                cursor, this.store.program,
+              ),
         ],
       };
     });
-    return { complete: to === head, unmatched: await this.unmatched() };
+    return { complete: to === head, range: range(to), unmatched: await this.unmatched() };
   }
   async cost(id: string, hash: string, index: number) {
     rewardId(id);

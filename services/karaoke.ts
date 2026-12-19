@@ -1,3 +1,4 @@
+import { karaokePublicationRoute } from "./karaoke-publication-proof.ts";
 import { prepareRecovery } from "./karaoke-prepare-recovery.ts";
 import type { KaraokePreparation } from "./karaoke-preparation.ts";
 import { recoverLinkedWithdrawals } from "./study-linked-withdrawal-recovery.ts";
@@ -21,6 +22,7 @@ import {
   validateManifest,
   PAYMENT_GRACE_S,
   RECONNECT_WINDOW_S,
+  type AttemptStart,
   type KaraokeManifest,
   type KaraokeResultBody,
   type SignedPurchase,
@@ -101,6 +103,33 @@ const load = (store: Store, ticketId: string) => {
   const attempt = store.get<Attempt>(`attempt:${ticketId}`);
   return { ticket, manifest, attempt };
 };
+// A start can survive a failed signature write. Only sign the operator's
+// retained clock, never a timestamp supplied by the reader or reconnect.
+async function ensureAttemptStart(env: Env, store: Store, ticket: Ticket, attempt: Attempt) {
+  const { ticketId, attemptId, startedAt } = attempt;
+  const key = "attemptStart:" + ticketId;
+  const expected = { ticketId, attemptId, startedAt };
+  const conflict = "attempt_start_mismatch";
+  check(ticketId === ticket.ticketId && attemptId === digest(ticketId) &&
+    Number.isSafeInteger(startedAt) && startedAt >= ticket.issuedAt && startedAt < ticket.expiresAt,
+    conflict);
+  let saved = store.get<Signed<AttemptStart>>(key);
+  if (!saved) {
+    const signed = await sign("attempt_start", expected, env.PRIVATE_KEY, signatureChainId(env));
+    const current = load(store, ticketId);
+    check(current.ticket && digest(current.ticket) === digest(ticket) &&
+      current.attempt?.ticketId === ticketId && current.attempt.attemptId === attemptId &&
+      current.attempt.startedAt === startedAt, conflict);
+    saved = store.get<Signed<AttemptStart>>(key);
+    if (!saved) {
+      store.set(key, signed);
+      return signed;
+    }
+  }
+  check(digest(saved.body) === digest(expected), conflict);
+  return saved;
+}
+
 type Status = NonNullable<Attempt["ended"]>["status"];
 /**
  * `endedAt` is when the operator decides; `performanceEndedAt` is when singing
@@ -356,6 +385,8 @@ export async function karaokeRoute(
   ctx: DurableObjectState,
 ): Promise<Response | null> {
   const url = new URL(request.url);
+  if (url.pathname === "/karaoke-publication-proof")
+    return karaokePublicationRoute(request, env, store);
   if (url.pathname === "/history" && env.SERVICE_MODE === "internal") {
     const { ticketId, proof } = await body<{ ticketId: string; proof: Hex }>(
       request,
@@ -471,6 +502,7 @@ export async function karaokeRoute(
       ticket: Signed<Ticket>;
       manifest: KaraokeManifest;
       preparation?: KaraokePreparation;
+      existingOnly?: boolean;
     }>(request);
     if (input.preparation)
       return Response.json(
@@ -509,6 +541,13 @@ export async function karaokeRoute(
       );
     else if (env.RESULTS_V2_CONTRACT)
       await bindEnrollment(env, store, ticket.ticketId, ticket.participant);
+    if (input.existingOnly) {
+      // The operator can change between the issuer's history read and this check.
+      const retained = load(store, ticket.ticketId);
+      check(old && retained.manifest && digest(retained.manifest) === ticket.manifestSha256,
+        "attempt_preparation_unavailable");
+      return Response.json({ prepared: true });
+    }
     store.set(`ticket:${ticket.ticketId}`, input.ticket);
     store.set(`manifest:${ticket.manifestSha256}`, input.manifest);
     return Response.json({ prepared: true });
@@ -539,8 +578,21 @@ export async function karaokeRoute(
     return Response.json({ consented: true, attemptId: attempt.attemptId });
   }
   if (url.pathname === "/attempt-start" && env.SERVICE_MODE === "internal") {
-    const { ticketId } = await body<{ ticketId: string }>(request);
-    return Response.json(store.get(`attemptStart:${ticketId}`) ?? null);
+    const { ticketId, ticketHash } = await body<{ ticketId: string; ticketHash?: Hex }>(request);
+    const start = store.get<Signed<AttemptStart>>("attemptStart:" + ticketId);
+    // Preserve learner readback. Repair needs a positive answer bound to the
+    // issuer's exact signed preparation, even for a ticket that never started.
+    if (ticketHash === undefined) return Response.json(start ?? null);
+    const prepared = store.get<Signed<Ticket>>("ticket:" + ticketId);
+    const { ticket, manifest, attempt } = load(store, ticketId);
+    check(prepared && digest(prepared) === ticketHash && ticket?.ticketId === ticketId &&
+      manifest && digest(manifest) === ticket.manifestSha256, "attempt_preparation_unavailable");
+    if (attempt) return Response.json(await ensureAttemptStart(env, store, ticket, attempt));
+    if (start) return Response.json(start);
+    check(attempt === undefined && start === undefined &&
+      ["result", "history", "audioRelay", "words", "feedback"].every(prefix =>
+        store.get(prefix + ":" + ticketId) === undefined), "attempt_state_incomplete");
+    return Response.json({ preparedTicketHash: ticketHash });
   }
   if (url.pathname === "/record") {
     // What the learner's screen shows about the on-chain record.
@@ -635,6 +687,8 @@ export async function karaokeRoute(
     await bindEnrollment(env, store, ticketId, ticket.participant);
   // Only the newest connection is live: older sockets for this ticket close,
   // and their later messages or close events are ignored.
+  check(store.get<Attempt>("attempt:" + ticketId)?.generation === attempt?.generation &&
+    (resumed || store.get("attemptStart:" + ticketId) === undefined), "attempt_changed");
   const generation = (attempt?.generation ?? 0) + 1;
   for (const old of ctx.getWebSockets(ticketId)) old.close(4409, "superseded");
   const next: Attempt = attempt
@@ -653,20 +707,9 @@ export async function karaokeRoute(
         generation,
       };
   store.set(`attempt:${ticketId}`, next);
-  if (!resumed)
-    store.set(
-      `attemptStart:${ticketId}`,
-      await sign(
-        "attempt_start",
-        {
-          ticketId: next.ticketId,
-          attemptId: next.attemptId,
-          startedAt: next.startedAt,
-        },
-        env.PRIVATE_KEY,
-        signatureChainId(env),
-      ),
-    );
+  await ensureAttemptStart(env, store, ticket, next);
+  const active = store.get<Attempt>("attempt:" + ticketId);
+  check(active?.generation === generation && !active.ended, "attempt_changed");
   const pair = new WebSocketPair();
   pair[1].serializeAttachment({ ticketId, generation });
   ctx.acceptWebSocket(pair[1], [ticketId]);

@@ -5,6 +5,7 @@ import {
 } from "../packages/community/accounts.ts";
 import {
   bytes32,
+  exact,
   insist,
   integer,
   jsonBody,
@@ -104,11 +105,11 @@ export async function rewardsCommunityApi(
   const isOperator = principal.wallet === ports.profile.operatorWallet;
   if (path === "/api/rewards/offers") {
     get();
+    const at = (ports.now ?? Date.now)();
     const rows = await store
       .statement(
-        "SELECT * FROM reward_offers WHERE program_id=? AND state='open' AND cutoff_at>? ORDER BY cutoff_at LIMIT 100",
-        store.program,
-        (ports.now ?? Date.now)(),
+        "SELECT * FROM reward_offers WHERE program_id=? AND state='open' AND cutoff_at>? AND (?=0 OR opens_at<=?) ORDER BY cutoff_at LIMIT 100",
+        store.program, at, ports.profile.mode === "quicknet-6343" ? 1 : 0, at,
       )
       .all<OfferRow>();
     const songs = await (ports.songs?.() ?? Promise.resolve([]));
@@ -134,7 +135,7 @@ export async function rewardsCommunityApi(
     }
     const drawings = await store
       .statement(
-        "SELECT * FROM reward_offers WHERE program_id=? ORDER BY cutoff_at DESC LIMIT 100",
+        "SELECT * FROM reward_offers WHERE program_id=? AND json_extract(purchase_evidence,'$.missed') IS NULL ORDER BY cutoff_at DESC LIMIT 100",
         store.program,
       )
       .all<OfferRow>();
@@ -245,11 +246,11 @@ export async function rewardsCommunityApi(
       const checkedAt = (ports.now ?? Date.now)();
       const unpaid = await store
         .statement(
-          `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.settled_at AS offer_settled_at
+          `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.${store.claimStartColumn} AS claim_start_at
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
            WHERE c.program_id=? AND c.paid_atomic='0'
-             AND NOT (c.claim_state='unclaimed' AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?)
+             AND NOT (c.claim_state='unclaimed' AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
            ORDER BY c.credit_id LIMIT 5001`,
           store.program,
           REWARD_CLAIM_EXPIRY_MS,
@@ -259,7 +260,7 @@ export async function rewardsCommunityApi(
           amount_atomic: string;
           paid_atomic: string;
           claim_state: string;
-          offer_settled_at: number | null;
+          claim_start_at: number | null;
         }>();
       insist(unpaid.results.length <= 5000, "reward_operator_page_limit", 409);
       const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
@@ -267,7 +268,7 @@ export async function rewardsCommunityApi(
         if (
           isRewardCreditExpired(
             credit.claim_state,
-            credit.offer_settled_at,
+            credit.claim_start_at,
             checkedAt,
           )
         )
@@ -476,7 +477,58 @@ export async function rewardsCommunityApi(
     }
     insist(ports.sources, "reward_sources_not_qualified", 503);
     const offers = new RewardOffers(store, ports.sources, ports.now);
-    if (path === "/api/operator/rewards/offers") {
+    const group = ports.profile.mode === "quicknet-6343";
+    const missed = path === "/api/operator/rewards/offers/resolve-missed";
+    const reserve = path === "/api/operator/rewards/offers/reserve";
+    const seal =
+      /^\/api\/operator\/rewards\/offers\/([a-zA-Z0-9_-]{8,128})\/(seal-plan|confirm-seal)$/.exec(path);
+    if (reserve || missed || seal) {
+      insist(group, "reward_route_not_found", 404);
+      const { quicknet, closure } = ports.sources;
+      insist(
+        ports.profile.chainId === 6343 && ports.profile.quicknet &&
+          typeof quicknet?.nextNonce === "function" &&
+          typeof quicknet.admit === "function" &&
+          typeof quicknet.verifySeal === "function" &&
+          typeof quicknet.verifyRound === "function" &&
+          typeof quicknet.chain?.balanceAt === "function" &&
+          typeof closure?.requires === "function" &&
+          typeof closure.scan === "function" &&
+          typeof closure.verify === "function",
+        "reward_sources_not_qualified", 503,
+      );
+      if (seal) {
+        if (seal[2] === "seal-plan") {
+          exact(body, []);
+          return reply(await offers.sealPlan(seal[1]));
+        }
+        exact(body, ["sealHash"]);
+        return reply(await offers.confirmSeal(seal[1], bytes32(body.sealHash)));
+      }
+    }
+    if (!group) insist(!Object.hasOwn(body, "mode") && !Object.hasOwn(body, "round") &&
+      !Object.hasOwn(body, "anchorHash"), "reward_unexpected_draw", 400);
+    if (reserve || missed || path === "/api/operator/rewards/offers") {
+      if (group) {
+        const fields = ["offerId", "songKey", "opensAt", "cutoffAt", "round"];
+        exact(body, reserve ? fields : missed ? [...fields, "anchorHash", "nextHash"] : [...fields, "anchorHash"]);
+        const songKey = bytes32(body.songKey);
+        const terms = {
+          offerId: text(body.offerId, 128),
+          drawingId: text(body.round, 78),
+          songKey,
+          opensAt: integer(body.opensAt, 0, Number.MAX_SAFE_INTEGER),
+          cutoffAt: integer(body.cutoffAt, 0, Number.MAX_SAFE_INTEGER),
+          ticketIds: [],
+        };
+        if (missed) return reply(await offers.resolveMissed(
+          { ...terms, purchaseHash: bytes32(body.anchorHash) }, bytes32(body.nextHash),
+        ));
+        const songs = await (ports.songs?.() ?? Promise.resolve([]));
+        insist(songs.some((song) => song.songKey === songKey), "reward_song_not_published", 409);
+        if (reserve) return reply(await offers.reserveOpening(terms));
+        return reply(await offers.attach({ ...terms, purchaseHash: bytes32(body.anchorHash) }));
+      }
       insist(
         Array.isArray(body.ticketIds) &&
           body.ticketIds.every((x) => typeof x === "string"),
@@ -515,6 +567,7 @@ export async function rewardsCommunityApi(
       /^\/api\/operator\/rewards\/offers\/([a-zA-Z0-9_-]{8,128})\/(close|settle)$/.exec(
         path,
       );
+    if (offer && group) exact(body, []);
     if (offer)
       return reply(
         await (offer[2] === "close"

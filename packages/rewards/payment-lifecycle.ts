@@ -1,3 +1,4 @@
+import { backing, requireBacking } from "./group-reserve.ts";
 import { bytes32, insist } from "../community/common.ts";
 import type {
   RewardChain,
@@ -39,7 +40,10 @@ export class RewardPaymentLifecycle {
       action === "pay" || action === "cancel",
       "invalid_reward_payment_action",
     );
-    await this.reconcile(id);
+    const reconciled = await this.reconcile(id);
+    insist(reconciled.state !== "confirmed" && reconciled.state !== "cancelled", "reward_payment_already_resolved", 409);
+    const checked = action === "pay" && this.store.profile.mode === "quicknet-6343"
+      ? await backing(this.store, this.chain) : undefined;
     await this.store.atomic(async () => {
       const row = await this.store.payment(id);
       insist(!terminal(row), "reward_payment_already_resolved", 409);
@@ -53,6 +57,13 @@ export class RewardPaymentLifecycle {
       // A consumed guard is instead reconciled above from its chain receipt.
       if (action === "pay")
         await verifyPaymentRewardClosures(this.store, this.source, id);
+      if (checked) {
+        const inventory = await this.store.statement(
+          "SELECT * FROM reward_inventory WHERE program_id=?", this.store.program,
+        ).first<Parameters<typeof requireBacking>[0]>();
+        insist(inventory, "reward_inventory_missing", 503);
+        requireBacking(inventory, checked, rewardAmount(row.amount_atomic));
+      }
       if (prior) {
         insist(
           prior.payment_id === id && prior.action === action,
@@ -143,13 +154,25 @@ export class RewardPaymentLifecycle {
     return this.reconcile(id);
   }
   async reconcile(id: string) {
+    return this.resolveGuard(id);
+  }
+  private async resolveGuard(id: string, expectedHash?: string) {
+    // A lost response can be retried against the committed guard receipt.
+    const requireMatch = (actual: string | null | undefined) => {
+      insist(expectedHash === undefined || actual === expectedHash,
+        "reward_recovery_guard_not_confirmed", 409);
+    };
     const input = await this.store.payment(rewardId(id));
-    if (terminal(input)) return this.store.paymentView(input);
+    if (terminal(input)) {
+      requireMatch(input.transaction_hash);
+      return this.store.paymentView(input);
+    }
     const proof = await this.chain.guard(
       this.store.profile,
       input.guard_nonce,
       input.minimum_block,
     );
+    requireMatch(proof?.transactionHash);
     if (!proof) return this.store.paymentView(input);
     insist(
       proof.chainId === 6343 &&
@@ -192,7 +215,10 @@ export class RewardPaymentLifecycle {
     const paid = recipientTransfers.length === 1;
     await this.store.atomic(async () => {
       const row = await this.store.payment(id);
-      if (terminal(row)) return { value: null, statements: [] };
+      if (terminal(row)) {
+        requireMatch(row.transaction_hash);
+        return { value: null, statements: [] };
+      }
       insist(row.guard_nonce === proof.nonce, "reward_guard_changed", 409);
       const inventory = await this.store
         .statement(
@@ -245,7 +271,8 @@ export class RewardPaymentLifecycle {
             "UPDATE reward_inventory SET reserved_atomic=?,paid_atomic=? WHERE program_id=?",
             (
               rewardAmount(inventory.reserved_atomic) -
-              rewardAmount(row.amount_atomic)
+              (!paid && this.store.profile.mode === "quicknet-6343"
+                ? 0n : rewardAmount(row.amount_atomic))
             ).toString(),
             (
               rewardAmount(inventory.paid_atomic) +
@@ -260,17 +287,6 @@ export class RewardPaymentLifecycle {
   }
   async recover(id: string, hash: string) {
     bytes32(hash);
-    const row = await this.store.payment(rewardId(id));
-    const proof = await this.chain.guard(
-      this.store.profile,
-      row.guard_nonce,
-      row.minimum_block,
-    );
-    insist(
-      proof && proof.transactionHash === hash,
-      "reward_recovery_guard_not_confirmed",
-      409,
-    );
-    return this.reconcile(id);
+    return this.resolveGuard(id, hash);
   }
 }

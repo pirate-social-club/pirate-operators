@@ -27,8 +27,14 @@ import {
   paymentGuardNonce,
 } from "../packages/rewards/moss-guard.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
-import { buildWeb2PrivatePracticeReleaseBindings } from "../deploy/linux/web2-private-practice-release.ts";
+import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
+import { installedEvidence } from "./quicknet-installed-evidence.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
+import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
+import { buildWeb2PrivatePracticeFromPolicy, buildWeb2PrivatePracticeReleaseBindings } from "../deploy/linux/web2-private-practice-release.ts";
 import {
+  communityFetch,
   communityScheduled,
   type CommunityDependencies,
   type CommunityEnv,
@@ -310,6 +316,7 @@ async function createWeb2Fixture(options: {
 
     return {
       db: runtime.db,
+      deployment,
       env,
       config,
       rewardProfile,
@@ -668,6 +675,186 @@ test("Web2 communityScheduled runs reward reconciliation last and isolates failu
           (e) => e instanceof AggregateError && e.message === "reward_payment_reconciliation_failed",
         ),
     );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("installed authority blocks payment overrides and rechecks the operator before freezing", async t => {
+  const f = await createWeb2Fixture({ enableRewardsPolicy: false });
+  t.after(f.dispose);
+  const { db, deployment, config } = f;
+  for (const file of ["0014_reward_closure_snapshots.sql", "0030_quicknet.sql"]) {
+    const sql = await readFile(new URL("../apps/community-wizard/infra/migrations/" + file, import.meta.url), "utf8");
+    await db.batch(sql.replace(/--[^\n]*/g, "").split(";").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  }
+  const fixture = installedAuthorityFixture();
+  const learning = fixture.learning;
+  learning.contract = config.learningRecords;
+  const op = learning.karaokeOperator;
+  op.origin = deployment.origin;
+  op.issuerAddress = config.publisher;
+  op.communityAddress = config.controller;
+  const profile = Object.assign(f.rewardProfile, fixture.profile, {
+    resultSourceHash: quicknetOffchainSource({
+      operator: op.address, issuer: config.publisher, contract: learning.contract, token: op.paymentToken,
+    }),
+  });
+  const release = buildWeb2PrivatePracticeFromPolicy(deployment, fixture.baseGraph.durableScope, {
+    schema: "pirate.web2-private-practice-policy/1", learning, rewards: { profile },
+  });
+  const actor = release.actors.find(a => a.service === op.service)!;
+  const remote = Object.fromEntries(actor.bindings.map(b => [b.name, b.text]));
+  const app = Object.fromEntries(release.applicationBindings.map(b => [b.name, b.text]));
+  let lost = false;
+  const env: CommunityEnv = {
+    ...f.env, ...app, KARAOKE_SIGNER_PRIVATE_KEY: hashJson("inert-offline-binding"),
+    SPEECH_BUDGET: {} as NonNullable<CommunityEnv["SPEECH_BUDGET"]>,
+    KARAOKE_OPERATOR: { async fetch(url: string) {
+      assert.equal(url, "http://service/quicknet-karaoke-authority");
+      if (lost) throw Error("lost authority reply");
+      return quicknetOperatorAuthority(remote);
+    } } as unknown as Fetcher,
+  };
+  let guards = 0;
+  const chain = stubChain({ async guard() { guards++; return null; } });
+  const { client, cutoffAt, opensAt } = await installedEvidence(profile, chain);
+  let loseDuringScan = false, rotateDuringScan = false, rotated = false;
+  const ports: CommunityDependencies = {
+    ...f.ports(chain), now: Date.now,
+    freshConfiguration: async () => rotated ? { ...config, publisher: config.postsContract } : config,
+    publicReads: { profile: publicPostsProfile(deployment), client: {
+      ...client, async getChainId() {
+        if (loseDuringScan) lost = true;
+        if (rotateDuringScan) rotated = true;
+        return client.getChainId();
+      },
+    } },
+    releaseRuntime: () => { throw Error("offline release"); },
+  };
+  const origin = deployment.origin;
+  const call = (path: string, target: CommunityEnv, init?: RequestInit) =>
+    communityFetch(new Request(origin + path, init), target, ports);
+  const capability = async (target: CommunityEnv) => {
+    const response = await call("/api/capabilities", target);
+    assert.equal(response.status, 200);
+    return (await response.json() as { rewards?: boolean }).rewards;
+  };
+  const headers = { origin, "content-type": "application/json" };
+  const challenge = await call("/api/auth/challenge", env, {
+    method: "POST", headers, body: JSON.stringify({ address: profile.operatorWallet }),
+  });
+  assert.equal(challenge.status, 200);
+  const { id } = await challenge.json() as { id: string };
+  // The existing offline login verifier issues a real cookie and CSRF session.
+  const auth = await call("/api/auth/verify", env, {
+    method: "POST", headers, body: JSON.stringify({ id, signature: "0xab" }),
+  });
+  assert.equal(auth.status, 200);
+  const cookie = auth.headers.get("set-cookie")!.split(";")[0];
+  const { csrf } = await auth.json() as { csrf: string };
+  const post = (target: CommunityEnv, path: string, body: object) =>
+    call("/api/operator/rewards/offers/" + path, target, {
+      method: "POST", headers: { ...headers, cookie, "x-csrf-token": csrf }, body: JSON.stringify(body),
+    });
+  const terms = { offerId: "guarded_draw", songKey: hashJson("song"), opensAt, cutoffAt, round: "34933571" };
+  const conflict = { ...env, KARAOKE_PAYMENT_TOKEN: config.postsContract };
+  assert.equal(await capability({ ...env, KARAOKE_PAYMENT_TOKEN: profile.token }), true);
+  rotated = true;
+  assert.equal(await capability(env), undefined);
+  rotated = false;
+  for (const target of [conflict, env]) {
+    lost = target === env;
+    assert.equal(await capability(target), undefined);
+    const denied = await post(target, "reserve", terms);
+    assert.equal(denied.status, 503);
+    assert.match(await denied.text(), /web2_quicknet_(binding_invalid|publication_authority_conflict)/);
+    for (const table of ["reward_programs", "reward_inventory", "reward_anchor_slots", "reward_offers"])
+      assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM " + table).first("n"), 0);
+  }
+  lost = false;
+  await f.seedRewardsState();
+  await communityScheduled(conflict, ports);
+  assert.equal(guards, 1);
+  assert.equal(await db.prepare("SELECT state FROM reward_verification_intents WHERE intent_id='intent_expired'").first("state"), "pending");
+
+  // A previously attached, empty draw still needs current authority after
+  // recovery and cutoff verification. Losing the reply cannot freeze it.
+  const { offerId, songKey, round: drawingId } = terms;
+  const purchaseHash = hashJson("opening"), resultSources = [profile.resultSourceHash];
+  const input = { offerId, drawingId, songKey, cutoffAt, purchaseHash, opensAt, ticketIds: [], resultSources };
+  await db.prepare(`INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,
+    opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state) VALUES(?,?,?,?,?,?,?,'[]',?,?,'open')`)
+    .bind(profile.programId, offerId, drawingId, songKey, cutoffAt, opensAt, purchaseHash, hashJson(input),
+      JSON.stringify({ mode: profile.mode, closureVersion: 1, resultSources })).run();
+  ports.now = () => cutoffAt + 2000;
+  loseDuringScan = true;
+  const refused = await post(env, offerId + "/close", {});
+  assert.equal(refused.status, 503);
+  assert.match(await refused.text(), /web2_quicknet_publication_authority_conflict/);
+  assert.equal(lost, true);
+  assert.equal(await db.prepare("SELECT state FROM reward_offers WHERE offer_id=?").bind(offerId).first("state"), "open");
+  assert.equal(await db.prepare("SELECT reserved_atomic FROM reward_inventory").first("reserved_atomic"), "25000");
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_closure_snapshots").first("n"), 0);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_anchor_slots").first("n"), 0);
+  lost = loseDuringScan = false;
+  rotateDuringScan = true;
+  const stale = await post(env, offerId + "/close", {});
+  assert.equal(stale.status, 503);
+  assert.match(await stale.text(), /web2_quicknet_publication_authority_conflict/);
+  assert.equal(rotated, true);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_closure_snapshots").first("n"), 0);
+  rotateDuringScan = rotated = false;
+  const closed = await post(env, offerId + "/close", {});
+  assert.equal(closed.status, 200, await closed.text());
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_closure_snapshots").first("n"), 1);
+});
+
+test("unavailable Quicknet selection cannot initialize or expire but still recovers an existing payment", async () => {
+  const f = await createWeb2Fixture();
+  try {
+    const profile = f.rewardProfile;
+    Object.assign(profile, {
+      mode: "quicknet-6343", ticketWallet: "",
+      quicknet: { numerator: "1", denominator: "2", prizeAtomic: "500", delayMs: 600000,
+        sealMarginMs: 60000, verifierCodeHash: "0x3c6fe6443c7bf40a02dbfa9a57140534799d086df5869fdfd2cfce82beac2bca" },
+    });
+    const selection = JSON.parse(f.env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON!);
+    selection.activities.rewards.profileHash = hashJson(profile);
+    const env = { ...f.env, REWARDS_PROFILE_JSON: JSON.stringify(profile),
+      COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify(selection),
+      KARAOKE_PAYMENT_ASSET: profile.token, KARAOKE_PAYMENT_CHAIN_ID: "6343", KARAOKE_SIGNATURE_CHAIN_ID: "6343" };
+    delete env.WEB2_REWARDS_MEGAPOT_RPC_URL;
+    await communityScheduled(env, f.ports(stubChain()));
+    assert.equal(await f.db.prepare("SELECT COUNT(*) AS n FROM reward_programs").first("n"), 0);
+    const { store, guardNonce } = await f.seedRewardsState();
+    const transactionHash = hashJson(["consumed"]), blockHash = hashJson(["block"]);
+    let guards = 0;
+    const chain = stubChain({
+      async guard(_p, nonce) {
+        guards++;
+        assert.equal(nonce, guardNonce);
+        return {
+          chainId: 6343, account: profile.payoutWallet, nonce, implementation: MOSS_GUARD_IMPLEMENTATION,
+          transactionHash, blockHash, blockNumber: "105", logIndex: 0,
+          transfers: [{ chainId: 6343, transactionHash, blockHash, blockNumber: "105", logIndex: 1,
+            sender: profile.payoutWallet, recipient: LEARNER_WALLET, token: profile.token, amountAtomic: "25000" }],
+        };
+      },
+    });
+    const other = { ...profile, resultSourceHash: hashJson(["other-source"]) };
+    selection.activities.rewards.profileHash = hashJson(other);
+    await assert.rejects(communityScheduled({ ...env, REWARDS_PROFILE_JSON: JSON.stringify(other),
+      COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify(selection) }, f.ports(chain)),
+      /reward_program_configuration_changed/);
+    assert.equal(guards, 0);
+    await communityScheduled(env, f.ports(chain));
+    await communityScheduled(env, f.ports(chain));
+    assert.equal(guards, 1);
+    assert.equal((await store.payment("payment_1")).state, "confirmed");
+    assert.equal(await f.db.prepare("SELECT paid_atomic FROM reward_inventory").first("paid_atomic"), "25000");
+    assert.equal(await f.db.prepare(
+      "SELECT state FROM reward_verification_intents WHERE intent_id='intent_expired'").first("state"), "pending");
   } finally {
     await f.dispose();
   }

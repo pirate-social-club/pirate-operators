@@ -747,6 +747,7 @@ test("karaokeAttempt writes publicKaraokeResult before settleTicket and repairs 
     });
 
     let failSettle = true;
+    let published = false;
     const operatorStub = {
       fetch: async (input: RequestInfo | URL) => {
         const path = new URL(
@@ -756,9 +757,9 @@ test("karaokeAttempt writes publicKaraokeResult before settleTicket and repairs 
         if (path === "/record") {
           return Response.json({
             attemptId: resultBody.attemptId,
-            consented: false,
+            consented: published,
             consent: null,
-            publication: null,
+            publication: published ? { state: "published", revision: 1, confirmed: true } : null,
           });
         }
         return Response.json({ error: "unexpected" }, { status: 404 });
@@ -907,7 +908,8 @@ test("karaokeAttempt writes publicKaraokeResult before settleTicket and repairs 
     // run karaokeAttempt once to prove publicKaraokeResult is written, then
     // delete ONLY publicKaraokeResult (simulating a missing index after settle)
     // and prove a retry of karaokeAttempt durably repairs publicKaraokeResult!
-    const first = await karaokeAttempt(ports, { wallet }, postId);
+    const learner = { wallet, account_id: "learner_01" };
+    const first = await karaokeAttempt(ports, learner, postId);
     assert.equal(first.state, "finished");
     const indexKey = `publicKaraokeResult:${wallet}:${postId}:${ticketId}`;
     assert.ok(
@@ -932,6 +934,17 @@ test("karaokeAttempt writes publicKaraokeResult before settleTicket and repairs 
       .bind(indexKey)
       .first<{ value: string }>();
     assert.ok(repaired?.value, "retry must repair missing publicKaraokeResult index");
+    const observations = async () => (await db.prepare(
+      "SELECT value FROM karaoke_state WHERE key LIKE 'karaokePublication6343:%'",
+    ).all<{ value: string }>()).results.map(row => JSON.parse(row.value));
+    assert.deepEqual(await observations(), []);
+    published = true;
+    const observedAt = resultBody.endedAt * 1000 + 1;
+    for (const time of [observedAt, observedAt + 60_000])
+      await karaokeAttempt({ ...ports, now: () => time }, learner, postId);
+    assert.deepEqual(await observations(), [
+      { accountId: learner.account_id, postId, observedAt, wallet },
+    ]);
   } finally {
     await mf.dispose();
   }

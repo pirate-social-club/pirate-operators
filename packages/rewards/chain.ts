@@ -144,6 +144,21 @@ export function rewardChain(): RewardChain {
       }
       return events;
     },
+    async balanceAt(p, owner, block) {
+      const client = await checkedClient(p);
+      const blockNumber = rewardAmount(block);
+      const safe = await client.getBlock({ blockTag: "safe" });
+      insist(blockNumber <= safe.number, "reward_balance_unsafe", 503);
+      const before = await client.getBlock({ blockNumber });
+      const value = await client.readContract({
+        address: p.token as Hex, abi: erc20Abi, functionName: "balanceOf",
+        args: [rewardAddress(owner) as Hex], blockNumber,
+      });
+      const after = await client.getBlock({ blockNumber });
+      insist(before.number === blockNumber && after.number === blockNumber &&
+        before.hash === after.hash, "reward_balance_changed", 503);
+      return String(value);
+    },
     async balance(p, owner) {
       const client = await checkedClient(p);
       return (
