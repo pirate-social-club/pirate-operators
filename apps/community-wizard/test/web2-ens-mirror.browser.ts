@@ -349,6 +349,27 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       page.getByText("Save your ENS name change before confirming publish."),
     ).toBeVisible();
 
+    // Chromium can discard response bodies across navigation. Read the mounted
+    // reply before forwarding it unchanged to the page, without replaying the POST.
+    const clickAndRead = async (action: "ens-publish" | "ens-refresh", button: typeof publishButton) => {
+      const url = origin + "/api/web2/" + action;
+      const capture: { text?: string } = {};
+      await page.route(url, async (route) => {
+        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+        try {
+          capture.text = await response.text();
+          await route.fulfill({ response });
+        } finally {
+          await response.dispose();
+        }
+      }, { times: 1 });
+      const [reply] = await Promise.all([page.waitForResponse(url), button.click()]);
+      expect(reply.request().method()).toBe("POST");
+      if (capture.text === undefined) throw new Error("Missing mounted ENS response");
+      expect(capture.text.includes(projected)).toBe(false);
+      return { status: reply.status(), text: capture.text };
+    };
+
     // Metadata alone cannot establish a usable credential. Confirm the
     // mounted error survives both bad contents and removal after review.
     await page.getByLabel("ENS name").fill("harbor.eth");
@@ -357,12 +378,10 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       await confirmCheckbox.check();
       await expect(publishButton).toBeEnabled();
       if (removeAfterConfirmation) await rm(tokenFile);
-      const failure = page.waitForResponse(origin + "/api/web2/ens-publish");
       const refresh = page.waitForResponse(origin + "/api/web2/state");
-      await publishButton.click();
-      const reply = await failure;
-      expect(reply.status()).toBe(503);
-      const body = await reply.json();
+      const reply = await clickAndRead("ens-publish", publishButton);
+      expect(reply.status).toBe(503);
+      const body = JSON.parse(reply.text);
       expect(body.code).toBe("ens_mirror_credential_unavailable");
       expect(JSON.stringify(body).includes(projected)).toBe(false);
       await refresh;
@@ -392,11 +411,10 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     await expect(publishButton).toBeDisabled();
     await writeFile(tokenFile + ".next", projected, { mode: 0o600 });
     await rename(tokenFile + ".next", tokenFile);
-    const refreshed = page.waitForResponse(origin + "/api/web2/ens-refresh");
-    await page.getByRole("button", { name: "Refresh IPNS key", exact: true }).click();
-    const refreshReply = await refreshed;
-    expect(refreshReply.status()).toBe(200);
-    expect((await refreshReply.text()).includes(projected)).toBe(false);
+    const refreshReply = await clickAndRead(
+      "ens-refresh", page.getByRole("button", { name: "Refresh IPNS key", exact: true }),
+    );
+    expect(refreshReply.status).toBe(200);
     await expect(confirmCheckbox).toBeEnabled();
     await expect(confirmCheckbox).not.toBeChecked();
     await expect(publishButton).toBeDisabled();
