@@ -1,6 +1,8 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { verifyBeeShipment } from "./web2-bee-shipment.ts";
+import { validateBeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
@@ -230,6 +232,9 @@ export async function validateProductionWeb2BootstrapConfiguration(
       assert(cfg.speech, "web2_telegram_community_speech_required");
     }
   }
+  validateBeeSelection(bindingPolicy);
+  if (bindingPolicy.liveClient?.shipmentSha256)
+    await verifyBeeShipment(bootstrapBody, bindingPolicy.liveClient.shipmentSha256);
   if (bindingPolicy.live) {
     validateWeb2LivePolicy(bindingPolicy.live);
   }

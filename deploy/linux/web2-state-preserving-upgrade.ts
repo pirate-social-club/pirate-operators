@@ -4,6 +4,7 @@
  * across interrupted upgrades, lost Docker replies, retries, rollback, and cold restarts. */
 import { inspectPinJournal, type PinJournalStatus } from "./web2-pin-status.ts";
 import assert from "node:assert/strict";
+import { verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
@@ -661,7 +662,7 @@ export function insistPolicyInstallation(
   );
 }
 
-function validatePolicyContinuity(
+async function validatePolicyContinuity(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
@@ -729,6 +730,7 @@ function validatePolicyContinuity(
     "web2_upgrade_installation_identity_changed",
     409,
   );
+  await verifyBeeSuccessor(prior, successor, bootstrap);
   validateFeatureContinuity(prior, successor);
   // Validate opt-in privatePractice / telegram policies pre-stop and compute
   // the strictly bounded set of additional container roles they authorize.
@@ -2493,7 +2495,7 @@ async function runWeb2StatePreservingUpgrade(
     captured.successorBootstrap,
     captured.trust,
   );
-  const expectedMirrors = validatePolicyContinuity(
+  const expectedMirrors = await validatePolicyContinuity(
     priorPolicy,
     successorPolicy,
     bootstrap,
@@ -4434,7 +4436,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     captured.successorBootstrap,
     captured.trust,
   );
-  const expectedMirrors = validatePolicyContinuity(
+  const expectedMirrors = await validatePolicyContinuity(
     priorPolicy,
     successorPolicy,
     bootstrap,

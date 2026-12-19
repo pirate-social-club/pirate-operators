@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -362,7 +362,28 @@ function summarizeReleaseEntries(
   };
 }
 
+// Model the retained three-file inventory. The receiver is exercised separately.
+async function stageUpgradeBee(boot: Web2BootstrapRelease, source: string, archive: Buffer) {
+  const { stageBeePayload } = await import("../deploy/linux/web2-bee-payload.ts");
+  const body = JSON.stringify(boot) + "\n";
+  const entry = (bytes: string | Buffer) => ({ sha256: sha256(bytes), size: Buffer.byteLength(bytes) });
+  const index = JSON.stringify({ schema: "pirate.web2-release-shipment/2", files: {
+    "bootstrap-body.json": entry(body), "release-primary.tar": entry(archive),
+    "release-build-manifest.json": entry("manifest"), "image.tar": entry("image"),
+    "web2-release-shipment-cli.py": entry("receiver"),
+    "bee-2.8.5-linux-amd64": { size: (await lstat(source)).size,
+      sha256: "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd" },
+  } }) + "\n";
+  const pin = sha256(index);
+  const dir = join(dirname(boot.root), "bee-shipment-" + pin);
+  await writePrivateFile(join(dir, "shipment.json"), index);
+  await writePrivateFile(join(dir, "bootstrap-body.json"), body);
+  await stageBeePayload(source, dir);
+  return pin;
+}
+
 interface SyntheticFixtureOptions {
+  bee?: { source?: string };
   priorGeneration?: number;
   originalGeneration?: number;
   writePriorUpgradeLineage?: boolean;
@@ -440,6 +461,10 @@ async function createSyntheticFixture(
     rootPackageLockBytes: candidateLockRoot,
     bootstrapSourceMarker: "candidate-gen",
   });
+  if (opts.bee) for (const mod of ["pack", "payload", "shipment"]) {
+    candidateEntries.set("source/deploy/linux/web2-bee-" + mod + ".ts",
+      { content: Buffer.from("// packaged " + mod + "\n"), mode: 0o444 });
+  }
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -638,6 +663,20 @@ async function createSyntheticFixture(
     nativeRuntimeDirectory: nativeRuntimeDir,
     ...(opts.priorPolicyOverrides ?? {}),
   };
+  if (opts.bee) {
+    priorGraph.allowedOrigins = [ORIGIN, "https://writer.invalid"];
+    priorPolicyBody.preassignedCommunityKey = COMMUNITY_KEY;
+    priorPolicyBody.liveClient = {
+      schema: "pirate.local-bee-client/1", payment: "required", mode: "light", version: "2.8.5",
+      binarySha256: "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",
+      shipmentSha256: opts.bee.source
+        ? await stageUpgradeBee(priorBootstrapBody, opts.bee.source, Buffer.from("prior"))
+        : "f".repeat(64),
+      chainId: 100, community: COMMUNITY_ID, hostWallet: "0x" + "1".repeat(40),
+      owner: "0x" + "2".repeat(40), writer: "https://writer.invalid", gateway: "https://media.invalid",
+      checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
+    };
+  }
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
     hostIssuer.trust,
@@ -1356,6 +1395,7 @@ async function createSyntheticFixture(
     serviceDir,
     priorReleaseRoot,
     candidateReleaseRoot,
+    priorPolicyBody,
     hostIssuer,
     approvalAuthority,
     approvalBody,
@@ -1375,6 +1415,69 @@ async function createSyntheticFixture(
 }
 
 describe("Web2 offline upgrade candidate preparation and reproducible build verification", () => {
+  it("Bee successor refuses silent carry-forward and unselected restaging before signing", async t => {
+    const fx = await createSyntheticFixture({ bee: {} });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    await assert.rejects(prepare, /web2_prepare_bee_restage_required/);
+    const ordinary = await createSyntheticFixture();
+    t.after(() => ordinary.cleanup());
+    const signed = signRecord({ ...ordinary.approvalBody, beeShipmentSha256: "a".repeat(64) },
+      ordinary.approvalAuthority.trust, ordinary.approvalAuthority.privateKey);
+    await writePrivateFile(ordinary.approvalRecordFile, JSON.stringify(signed));
+    await assert.rejects(prepareWeb2UpgradeCandidate(ordinary.configFile, { now: () => BASE_TIME }),
+      /web2_prepare_bee_restage_unexpected/);
+  });
+
+  it("Bee successor revalidates an approved replacement against changed bootstrap and paired bytes",
+    { skip: !process.env.PIRATE_TEST_BEE_BINARY }, async t => {
+    const source = process.env.PIRATE_TEST_BEE_BINARY!;
+    const fx = await createSyntheticFixture({ bee: { source }, gzipArchive: false });
+    t.after(() => fx.cleanup());
+    const prior = fx.priorPolicyBody;
+    const { files, sourceHashes, sourceDigest, artifactDigest } = fx.candidateSummary;
+    const { execution } = await readPrivateJSON<Pick<Web2BootstrapRelease, "execution">>(
+      fx.primaryBuild.builtArtifactsFile);
+    const boot: Web2BootstrapRelease = {
+      schema: "pirate.linux-web2-bootstrap-release/1", root: fx.candidateReleaseRoot,
+      sourceRoot: join(fx.candidateReleaseRoot, "source"), sourceHead: GEN2_SOURCE_HEAD,
+      sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID, execution,
+      files, sourceHashes, sourceDigest, artifactDigest,
+    };
+    const prepare = async (pin: string) => {
+      const approval = signRecord({ ...fx.approvalBody, beeShipmentSha256: pin },
+        fx.approvalAuthority.trust, fx.approvalAuthority.privateKey);
+      await writePrivateFile(fx.approvalRecordFile, JSON.stringify(approval));
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    await assert.rejects(prepare(prior.liveClient!.shipmentSha256!), /web2_prepare_bee_restage_required/);
+    await assert.rejects(prepare("a".repeat(64)), /web2_bee_shipment_unverified/);
+    const wrong = await stageUpgradeBee(boot, source, Buffer.from("unrelated archive"));
+    await assert.rejects(prepare(wrong), /web2_bee_shipment_unverified/);
+    const pin = await stageUpgradeBee(boot, source, await readFile(fx.primaryBuild.archiveFile));
+    const result = await prepare(pin);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(result.outputPaths.signingRequestFile);
+    const next = request.successorPolicyBody;
+    assert.deepEqual(request.successorBootstrapBody, boot);
+    assert.deepEqual(next.liveClient, { ...prior.liveClient, shipmentSha256: pin });
+    assert.equal(next.live, undefined);
+    assert.equal(result.allSignaturesSupplied, false);
+    const { verifyBeeSuccessor } = await import("../deploy/linux/web2-bee-shipment.ts");
+    for (const change of [{ owner: "0x" + "3".repeat(40) }, { binarySha256: "b".repeat(64) },
+      { identityManifestSha256: "c".repeat(64) }]) {
+      await assert.rejects(verifyBeeSuccessor(prior, { ...next, liveClient: { ...next.liveClient!, ...change } }, boot));
+    }
+    const descriptor = structuredClone(next);
+    delete descriptor.liveClient!.shipmentSha256;
+    await assert.rejects(verifyBeeSuccessor(prior, descriptor, boot));
+    await assert.rejects(verifyBeeSuccessor(prior, { ...next, generation: prior.generation }, boot));
+    await assert.rejects(verifyBeeSuccessor(prior, next, { ...boot, imageId: PRIOR_IMAGE_ID }));
+    const payload = join(dirname(boot.root), "bee-shipment-" + pin, "bee-2.8.5-linux-amd64");
+    await chmod(payload, 0o500);
+    await assert.rejects(verifyBeeSuccessor(prior, next, boot), /web2_bee_shipment_unverified/);
+    t.diagnostic(JSON.stringify({ beeSuccessor: pin, planDigest: result.planDigest }));
+  });
+
   it("prepares an unsigned candidate via API and CLI, differentiates legacy activation lineage from successor admissions, and refuses unapproved execution", async (t) => {
     const fx = await createSyntheticFixture({
       priorGeneration: 2,

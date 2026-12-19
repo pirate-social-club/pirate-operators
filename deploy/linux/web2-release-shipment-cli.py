@@ -22,6 +22,8 @@ ARCHIVE = "release-primary.tar"
 IMAGE = "image.tar"
 CLI = "web2-release-shipment-cli.py"
 NAMES = {MANIFEST, BOOT, ARCHIVE, IMAGE, CLI}
+BEE = "bee-2.8.5-linux-amd64"
+BEE_PIN = "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
@@ -282,9 +284,15 @@ def identities(m, body):
 def verify(inbox, pin):
     private_dir(inbox)
     index = pinned_json(inbox / "shipment.json", pin)
-    require(index["schema"] == "pirate.web2-release-shipment/1" and set(index) == {"schema", "files"})
+    bee = index["schema"] == "pirate.web2-release-shipment/2"
+    require((bee or index["schema"] == "pirate.web2-release-shipment/1") and set(index) == {"schema", "files"})
     files = index["files"]
-    require(set(files) == NAMES and {p.name for p in inbox.iterdir()} == NAMES | {"shipment.json"}, "shipment_incomplete")
+    names = NAMES | {BEE} if bee else NAMES
+    require(set(files) == names and {p.name for p in inbox.iterdir()} == names | {"shipment.json"}, "shipment_incomplete")
+    if bee:
+        with checked(inbox / BEE, 0o400, 96 * MIB) as f:
+            require(files[BEE] == {"size": os.fstat(f.fileno()).st_size, "sha256": BEE_PIN}
+                    and transfer(f) == BEE_PIN, "bee_digest_mismatch")
     for name in sorted(NAMES):
         with checked(inbox / name, limit=TAR_LIMIT if name in (IMAGE, ARCHIVE) else LIMIT) as f:
             require(files[name] == {"size": os.fstat(f.fileno()).st_size, "sha256": transfer(f)}, "checksum_mismatch")
@@ -445,6 +453,45 @@ def persist_or_check_binding(action, resource_dir, binding):
     return str(binding_path), digest(persisted)
 
 
+def bee_install(action, inbox, root, receipt, cfg):
+    policy = cfg["bindingPolicyBody"]
+    if "beeBinarySha256" not in receipt:
+        require("liveClient" not in policy, "bee_shipment_missing")
+        return
+    client = policy.get("liveClient")
+    pin = receipt["shipmentSha256"]
+    require(type(client) is dict and client.get("schema") == "pirate.local-bee-client/1"
+            and client.get("payment") == "required" and client.get("mode") == "light"
+            and client.get("version") == "2.8.5" and client.get("chainId") == 100
+            and client.get("binarySha256") == BEE_PIN and client.get("shipmentSha256") == pin,
+            "bee_policy_mismatch")
+    folder = root.parent / ("bee-shipment-" + pin)
+    require(folder != root and folder != inbox and folder not in inbox.parents)
+    expected = {"shipment.json": (pin, LIMIT, 0o600),
+                BOOT: (receipt["bootstrapSha256"], LIMIT, 0o600),
+                BEE: (BEE_PIN, 96 * MIB, 0o400)}
+    if action == "import" and not os.path.lexists(folder):
+        with tempfile.TemporaryDirectory(prefix=".bee-", dir=root.parent) as scratch:
+            stage = Path(scratch) / "payload"
+            stage.mkdir(mode=0o700)
+            for name, (sha, bound, mode) in expected.items():
+                with checked(inbox / name, mode, bound) as src, (stage / name).open("xb") as dst:
+                    require(transfer(src, dst) == sha, "bee_shipment_changed")
+                    dst.flush()
+                    os.fchmod(dst.fileno(), mode)
+                    os.fsync(dst.fileno())
+            sync_dir(stage)
+            rename = ctypes.CDLL(None, use_errno=True).renameat2
+            require(rename(-100, os.fsencode(stage), -100, os.fsencode(folder), 1) == 0,
+                    "bee_promotion_refused")
+            sync_dir(root.parent)
+    private_dir(folder)
+    require({p.name for p in folder.iterdir()} == set(expected), "bee_inventory")
+    for name, (sha, bound, mode) in expected.items():
+        with checked(folder / name, mode, bound) as src:
+            require(transfer(src) == sha, "bee_install_changed")
+
+
 def install(action, inbox, m, body, expected, image_meta, args, receipt):
     config, config_pin, inspect, inspect_pin = args
     cfg = pinned_json(canonical(config), config_pin)
@@ -475,6 +522,7 @@ def install(action, inbox, m, body, expected, image_meta, args, receipt):
         require(not os.path.lexists(root), "destination_exists")
     inputs = (inbox / ARCHIVE, body["files"], m["fileModesDigest"])
     layout = release_tar(*inputs)
+    bee_install(action, inbox, root, receipt, cfg)
     if action == "import":
         stage = Path(tempfile.mkdtemp(prefix=".shipment-", dir=root.parent))
         sync_dir(root.parent)
@@ -506,6 +554,8 @@ def main():
     receipt = dict(action=action, shipmentSha256=pin, imageId=expected["Id"],
                    imageSha256=files[IMAGE]["sha256"], fileCount=len(body["files"]),
                    bootstrapSha256=files[BOOT]["sha256"], daemonChecked=False)
+    if BEE in files:
+        receipt.update(beeBinarySha256=BEE_PIN)
     if image_meta["derivedManifest"] is not None:
         receipt["derivedManifest"] = image_meta["derivedManifest"]["digest"]
         receipt["derivedManifestSize"] = image_meta["derivedManifest"]["size"]

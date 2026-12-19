@@ -211,6 +211,30 @@ test("paired shipment reaches the signed installed verifier without a checkout",
     const path = join(output, name);
     return put(index, { ...descriptor, files: { ...descriptor.files, [name]: { size: lstatSync(path).size, sha256: pin(path) } } });
   }
+  // A policy declaring a shipped client cannot ride an ordinary shipment.
+  const beeName = "bee-2.8.5-linux-amd64";
+  const beePin = "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd";
+  const withClient = (shipment: string, binary = beePin) => put(provision, {
+    ...host, bindingPolicyBody: { ...policy, liveClient: {
+      schema: "pirate.local-bee-client/1", mode: "light", version: "2.8.5",
+      payment: "required", chainId: 100, binarySha256: binary, shipmentSha256: shipment,
+    } },
+  });
+  withClient(shipmentSha256);
+  run("import", 1);
+  assert(!existsSync(root));
+  put(provision, host);
+  const badOutput = join(base, "bad-bee");
+  await assert.rejects(pack({ output: badOutput, beePayload: projection }), /web2_bee_payload_digest/);
+  assert(!existsSync(join(badOutput, "shipment.json")));
+  const fake = join(output, beeName);
+  put(fake, {});
+  chmodSync(fake, 0o400);
+  const forged = put(index, { schema: "pirate.web2-release-shipment/2",
+    files: { ...descriptor.files, [beeName]: { size: lstatSync(fake).size, sha256: pin(fake) } } });
+  run("verify", 1, forged);
+  unlinkSync(fake);
+  assert.equal(put(index, descriptor), shipmentSha256);
   writeFileSync(archive, "truncated");
   run("import", 1);
   copyFileSync(primaryTar, archive);
@@ -321,6 +345,53 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   run("check", 1);
   assert.equal(lstatSync(join(root, "source/backend.ts")).mode & 0o777, 0o444);
   t.diagnostic(JSON.stringify(receipt));
+
+  // Opt in only with the reviewed public distribution in an isolated lab.
+  const source = process.env.PIRATE_TEST_BEE_BINARY;
+  if (!source) {
+    t.diagnostic("Bee positive shipment UNRUN. Supply PIRATE_TEST_BEE_BINARY for the pinned artifact.");
+    return;
+  }
+  cleanup(root);
+  cleanup(output);
+  const shipped = await pack({ beePayload: source });
+  const cut = shipped.shipmentSha256;
+  assert.equal(run("verify", 0, cut).beeBinarySha256, beePin);
+  run("import", 1, cut);
+  withClient(shipmentSha256);
+  run("import", 1, cut);
+  withClient(cut, sha("other"));
+  run("import", 1, cut);
+  assert(!existsSync(root));
+  withClient(cut);
+  const location = join(base, "bee-shipment-" + cut);
+  symlinkSync(plan, location);
+  run("import", 1, cut);
+  assert(lstatSync(location).isSymbolicLink());
+  unlinkSync(location);
+  const imported = run("import", 0, cut);
+  assert.equal(imported.beeBinarySha256, beePin);
+  assert.equal(imported.shipmentSha256, cut);
+  const binary = join(location, beeName);
+  assert.equal(lstatSync(binary).mode & 0o7777, 0o400);
+  assert.equal(pin(binary), beePin);
+  assert.equal(pin(join(location, "shipment.json")), cut);
+  assert.equal(run("check", 0, cut).beeBinarySha256, beePin);
+  const { verifyBeeShipment } = await import("../deploy/linux/web2-bee-shipment.ts");
+  await verifyBeeShipment(boot, cut);
+  await assert.rejects(verifyBeeShipment({ ...boot, imageId: "sha256:" + sha("other") }, cut));
+  chmodSync(binary, 0o500);
+  run("check", 1, cut);
+  await assert.rejects(verifyBeeShipment(boot, cut));
+  chmodSync(binary, 0o600);
+  writeFileSync(binary, "changed");
+  chmodSync(binary, 0o400);
+  run("check", 1, cut);
+  await assert.rejects(verifyBeeShipment(boot, cut));
+  unlinkSync(binary);
+  run("check", 1, cut);
+  assert(!existsSync(binary));
+  t.diagnostic(JSON.stringify({ beeShipmentVerified: cut, binarySha256: beePin }));
 });
 
 test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 containerd store semantics", async (t) => {

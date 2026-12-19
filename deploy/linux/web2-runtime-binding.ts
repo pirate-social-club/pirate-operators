@@ -12,6 +12,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 /** One-time host binding AFTER the Wizard retains its genuine enrollment.
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
+import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
@@ -138,6 +139,8 @@ export interface Web2RuntimeBindingPolicy {
   telegram?: Web2TelegramPolicySelection;
   /** Optional opt-in Live broadcast and Swarm storage runtime policy. */
   live?: Web2LivePolicySelection;
+  /** Optional signed staging only. Never derives LIVE_ graph bindings. */
+  liveClient?: Web2BeeSelection;
   /** Optional opt-in same-origin `.pirate` names claim proxy policy. */
   pirateNames?: Web2PirateNamesPolicySelection;
   nativeRuntimeDirectory: string;
@@ -276,6 +279,7 @@ export async function validateWeb2PolicyFeatures(
   assertNoDirectQuicknetAuthority(policy.graph);
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
+  validateBeeSelection(policy);
   assertNoDirectLiveGraphBindings(policy.graph);
   if (policy.live) {
     validateWeb2LivePolicy(policy.live);
