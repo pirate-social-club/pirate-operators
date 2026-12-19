@@ -1,0 +1,129 @@
+import { toFunctionSelector, toHex } from "viem";
+import { quotedBlocks } from "./community-live-receipt.ts";
+import type { LiveOrderQuote } from "./community-live-evidence.ts";
+
+export type QuoteRpc = (
+  method: "eth_chainId" | "eth_getBlockByNumber" | "eth_call",
+  params: readonly unknown[],
+) => Promise<unknown>;
+
+const stamp = "0x45a1502382541cd610cc9068e88727426b696293";
+const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
+const oracle = "0x47eef336e7fe5bed98499a4696bce8f28c1b0a8b";
+const blocks = quotedBlocks;
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new Error("invalid_live_quote");
+}
+
+function quantity(value: unknown) {
+  check(typeof value === "string" && /^0x[1-9a-f][0-9a-f]{0,13}$/.test(value));
+  const n = Number(value);
+  check(Number.isSafeInteger(n));
+  return n;
+}
+
+async function header(rpc: QuoteRpc, tag: string) {
+  const value = await rpc("eth_getBlockByNumber", [tag, false]);
+  check(value && typeof value === "object" && !Array.isArray(value));
+  const { number, hash, timestamp } = value as Record<string, unknown>;
+  check(!("chainId" in value) || value.chainId === "0x64");
+  check(typeof hash === "string" && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(hash));
+  const height = quantity(number);
+  const at = quantity(timestamp) * 1000;
+  check(Number.isSafeInteger(at) && (tag === "latest" || number === tag));
+  return { height, hash, at };
+}
+
+function same(a: Awaited<ReturnType<typeof header>>, b: typeof a) {
+  check(a.height === b.height && a.hash === b.hash && a.at === b.at);
+}
+
+function fresh(at: number, observed: number) {
+  check(Number.isSafeInteger(at) && observed <= at && at - observed <= 60_000);
+}
+
+async function terms(rpc: QuoteRpc, tag: string) {
+  async function call(to: string, signature: string) {
+    const data = toFunctionSelector(signature);
+    const result = await rpc("eth_call", [{ to, data }, tag]);
+    check(typeof result === "string" && /^0x[0-9a-f]{64}$/.test(result));
+    return BigInt(result);
+  }
+  const [asset, decimals, target, paused, stopped, expired, price, current, minimum, floor, bucket] =
+    await Promise.all([
+      call(stamp, "bzzToken()"),
+      call(token, "decimals()"),
+      call(oracle, "postageStamp()"),
+      call(stamp, "paused()"),
+      call(oracle, "isPaused()"),
+      call(stamp, "expiredBatchesExist()"),
+      call(stamp, "lastPrice()"),
+      call(oracle, "currentPrice()"),
+      call(stamp, "minimumValidityBlocks()"),
+      call(stamp, "minimumInitialBalancePerChunk()"),
+      call(stamp, "minimumBucketDepth()"),
+    ]);
+  check(asset === BigInt(token) && decimals === 16n && target === BigInt(stamp));
+  check(paused === 0n && stopped === 0n && expired === 0n);
+  check(price > 0n && price === current && minimum > 0n && minimum <= blocks);
+  check(floor === minimum * price && bucket <= 16n);
+  return { price, minimum, bucket };
+}
+
+export function liveOrderQuote(rpcs: readonly [QuoteRpc, QuoteRpc], now = Date.now): LiveOrderQuote {
+  const [left, right] = rpcs;
+  return async () => {
+    try {
+      check(left !== right);
+      const both = <T>(read: (rpc: QuoteRpc) => Promise<T>) => Promise.all([read(left), read(right)] as const);
+      const chain = async (rpc: QuoteRpc) => check((await rpc("eth_chainId", [])) === "0x64");
+      await both(chain);
+
+      // Only price discovery uses recent heads. Receipt verification still
+      // requires finalized inclusion. Bind the numbered reads to the lower head.
+      const [leftHead, rightHead] = await both((rpc) => header(rpc, "latest"));
+      const [pin, peer] =
+        leftHead.height <= rightHead.height
+          ? ([leftHead, rightHead] as const)
+          : ([rightHead, leftHead] as const);
+      if (pin.height === peer.height) same(pin, peer);
+      else check(pin.at < peer.at && pin.hash !== peer.hash);
+      const started = now();
+      fresh(started, pin.at);
+      fresh(started, peer.at);
+      const tag = "0x" + pin.height.toString(16);
+      const confirm = async (rpc: QuoteRpc) => same(pin, await header(rpc, tag));
+      await both(confirm);
+      const [a, b] = await both((rpc) => terms(rpc, tag));
+      check(a.price === b.price && a.minimum === b.minimum && a.bucket === b.bucket);
+      await both(confirm);
+      await both(chain);
+
+      const at = now();
+      check(at >= started);
+      fresh(at, pin.at);
+      fresh(at, peer.at);
+      const expiresAtMs = pin.at + 600_000;
+      const first = pin.height + 1,
+        last = pin.height + 2048;
+      check(Number.isSafeInteger(last) && Number.isSafeInteger(expiresAtMs) && expiresAtMs > at);
+      const perChunk = a.price * blocks;
+      check(perChunk * 2n ** 21n < 2n ** 256n);
+      const order = toHex(crypto.getRandomValues(new Uint8Array(32)));
+      check(order !== "0x" + "0".repeat(64));
+      return {
+        chainId: 100,
+        order,
+        first,
+        last,
+        observedAtMs: pin.at,
+        expiresAtMs,
+        pricePerBlock: String(a.price),
+        perChunk: String(perChunk),
+      };
+    } catch {
+      throw new Error("invalid_live_quote");
+    }
+  };
+}

@@ -29,6 +29,7 @@ import {
   swarmConfiguration,
 } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { checkPaidOrders } from "./fixtures/live-paid-checkout.ts";
 import {
   configuration as baselineConfiguration,
   publisher,
@@ -3380,6 +3381,20 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
     // 5. Complete valid configuration: designated host goes live on Swarm; community owner and other wallets are refused.
     const completeEnv = makeEnv(completeSettings);
     envToClose = completeEnv;
+    // A paid installation must not silently use the fixed-batch path, even
+    // with an authenticated host and an existing setup.
+    const selected: CommunityEnv = { ...completeEnv, LIVE_PAID_OWNER: "0x" + "2".repeat(40) };
+    delete selected.LIVE_SWARM_POSTAGE_BATCH_ID;
+    const missingReader = await communityFetch(new Request(
+      context.origin + "/api/live/setup/" + preExistingSetupId + "/go-live", {
+        method: "POST", headers: {
+          cookie: hostAuth.cookie, origin: context.origin, "x-csrf-token": hostAuth["x-csrf-token"],
+          "x-live-capture": crypto.randomUUID(),
+        },
+      },
+    ), selected, ports);
+    assert.equal(missingReader.status, 503);
+    assert.deepEqual(await missingReader.json(), { error: "live_paid_reader_unavailable" });
     const completeLogs = await capturePrivateErrors(async () => {
       await assertCommunityHealthy(completeEnv);
       const hostSession = (await (
@@ -3440,6 +3455,8 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       assert.equal(ended.status, 200);
     });
     assert.equal(completeLogs.length, 0, "complete valid configuration must not log errors");
+    await checkPaidOrders(selected, ports, hostAuth, otherAuth, ownerAuth,
+      learner.address.toLowerCase(), context.communityId);
   } finally {
     if (envToClose) configuredSwarmLiveTransport(envToClose)?.close();
     await community.dispose();

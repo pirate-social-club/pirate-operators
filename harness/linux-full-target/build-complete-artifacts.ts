@@ -3,6 +3,7 @@ import {mkdir,writeFile,readFile,realpath,chmod,lstat} from "node:fs/promises";
 import {join,dirname,extname,resolve} from "node:path";
 import {createHash,X509Certificate} from "node:crypto";
 import {buildCommunityArtifacts} from "../community-artifacts.ts";
+import {communityMigrations} from "../package-migrations.ts";
 import {runOwnedCommand} from "../../deploy/linux/backend-command.ts";
 import type {OperationLease} from "../../deploy/linux/backend-state.ts";
 import type {Web2SchemaPlan} from "../../deploy/linux/web2-initialization.ts";
@@ -44,6 +45,12 @@ export async function buildCompleteLinuxArtifacts(input:{
  if(input.live){
   assert(web2,"web2_live_requires_web2_profile");
   assert(input.migrations.liveSwarm===true,"web2_live_migrations_required");
+ }
+ if(input.migrations.livePaid===true){
+  assert(web2 && input.live===true && input.migrations.liveSwarm===true &&
+   input.migrations.studyGraderV5===true,"web2_live_paid_schema_required");
+  const names=input.migrationPlan.map(row=>row.name);
+  assert.deepEqual(names,communityMigrations(names,input.migrations),"web2_live_paid_migration_plan_required");
  }
  if(input.pirateNames){
   assert(web2,"web2_pirate_names_requires_web2_profile");
