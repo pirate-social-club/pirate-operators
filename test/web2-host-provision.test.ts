@@ -416,13 +416,20 @@ async function createProvisionFixture(t: test.TestContext) {
   return { root, privateRoot, keyAgentDir, systemdRoot, issuer, managedIssuer, config, configPath, writeConfig };
 }
 
-for (const slot of ["privatePractice", "privatePracticeTemplate"] as const) {
-  test(`Quicknet ${slot} requires the publisher as Karaoke issuer before any signing state`, async (t) => {
+for (const [slot, custody] of [
+  ["privatePractice", "declared"],
+  ["privatePractice", "deferred"],
+  ["privatePracticeTemplate", "declared"],
+  ["privatePracticeTemplate", "deferred"],
+] as const) {
+  test(`Quicknet ${slot} requires the ${custody} publisher as Karaoke issuer before any signing state`, async (t) => {
     const f = await createProvisionFixture(t);
     const { bindingPolicyBody: policy, roles, directories: d } = f.config;
     const address = (digit: string): `0x${string}` => `0x${digit.repeat(40)}`;
     roles.publisherCustody.publisher = address("A");
-    policy.publisherCustody = { ...roles.publisherCustody };
+    const deferred = custody === "deferred";
+    if (deferred) delete policy.publisherCustody;
+    else policy.publisherCustody = { ...roles.publisherCustody };
     if (slot === "privatePracticeTemplate") policy.preassignedCommunityKey = `0x${"4".repeat(64)}`;
 
     const token = address("1");
@@ -471,7 +478,13 @@ for (const slot of ["privatePractice", "privatePracticeTemplate"] as const) {
       d.web2SigningDirectory, d.provisionStateDirectory, policy.ingress.dataDirectory,
       ...Object.values(policy.graph.stateRoots).filter(path => path !== d.bindingDirectory),
     ];
-    for (const issuer of [address("c"), undefined]) {
+    const originalAddress = operator.address;
+    for (const [issuer, operatorAddress] of [
+      [address("c"), originalAddress],
+      [undefined, originalAddress],
+      [address("a"), address("A")],
+    ] as const) {
+      operator.address = operatorAddress;
       chooseIssuer(issuer);
       await f.writeConfig();
       for (const action of ["prepare", "provision", "status"] as const) {
@@ -482,21 +495,24 @@ for (const slot of ["privatePractice", "privatePracticeTemplate"] as const) {
       }
     }
 
-    // Provisioning declares a publisher even when the policy defers custody
-    // to the managed registration.
-    delete policy.publisherCustody;
-    chooseIssuer(address("c"));
+    operator.address = originalAddress;
+    const rewards = selection.rewards!;
+    selection.rewards = {} as typeof rewards;
     await f.writeConfig();
-    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"),
-      /web2_quicknet_publication_authority_conflict/);
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /web2_rewards_mode_unsupported/);
     await assert.rejects(lstat(d.provisionStateDirectory), { code: "ENOENT" });
-    policy.publisherCustody = { ...roles.publisherCustody };
+    selection.rewards = rewards;
 
     // Same publisher, different hex casing. The operator remains distinct.
     chooseIssuer(address("a"));
     await f.writeConfig();
     const prepared = await runWeb2HostProvision(f.configPath, "prepare") as { signingRequests: Record<string, string> };
-    assert(prepared.signingRequests["binding-policy"]);
+    const file = prepared.signingRequests["binding-policy"];
+    assert(file);
+    const request = await readPrivateJSON<{ body: typeof policy }>(file);
+    assert.equal(Object.hasOwn(request.body, "publisherCustody"), !deferred);
+    assert.deepEqual(request.body.publisherCustody, policy.publisherCustody);
+    assert.deepEqual(request.body[slot], selection);
   });
 }
 

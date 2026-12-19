@@ -265,11 +265,17 @@ export function requireQuicknetPublisher(
 ) {
   if (!policy.publisherCustody) return;
   const { publisher } = policy.publisherCustody;
+  const validAddress = (value: unknown): value is string =>
+    typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value) && !/^0x0+$/.test(value);
   for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
-    if (selection?.rewards?.profile.mode !== "quicknet-6343") continue;
-    const issuer = selection.learning?.karaokeOperator?.issuerAddress;
-    assert(typeof issuer === "string" && /^0x[0-9a-fA-F]{40}$/.test(issuer) &&
-      typeof publisher === "string" && issuer.toLowerCase() === publisher.toLowerCase(),
+    if (!selection?.rewards) continue;
+    const mode = selection.rewards.profile?.mode;
+    assert(typeof mode === "string", "web2_rewards_mode_unsupported");
+    if (mode !== "quicknet-6343") continue;
+    const operator = selection.learning?.karaokeOperator;
+    const issuer = operator?.issuerAddress;
+    assert(validAddress(issuer) && validAddress(publisher) && validAddress(operator?.address) &&
+      issuer.toLowerCase() === publisher.toLowerCase() && operator.address.toLowerCase() !== issuer.toLowerCase(),
       "web2_quicknet_publication_authority_conflict");
   }
 }
