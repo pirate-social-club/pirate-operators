@@ -474,7 +474,7 @@ interface SwarmFixtureControls {
   acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
 }
-async function startSwarmFixture(): Promise<SwarmFixtureControls> {
+async function startSwarmFixture(readDelayMs?: (path: string) => number): Promise<SwarmFixtureControls> {
   let failedReads = 0, stallRead = false, holdAck = false, failSlots = false;
   let staleRead: "missing" | "old" | undefined;
   let mediaFailure: "stall" | "gateway" | undefined;
@@ -512,6 +512,11 @@ async function startSwarmFixture(): Promise<SwarmFixtureControls> {
           type: "request", atMs: Date.now(), method: request.method, path: url.pathname,
           name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
         });
+        if (request.method === "GET" && readDelayMs) {
+          const delay = readDelayMs(url.pathname);
+          if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          if (response.destroyed) return;
+        }
         if (request.method === "POST" && url.pathname === "/bzz") {
           if (holdBzzUploads) await new Promise<void>((resolve) => heldBzz.push({ name: url.searchParams.get("name") ?? "", release: resolve }));
           const reference = createHash("sha256").update(body).digest("hex");
@@ -1468,6 +1473,58 @@ test("a viewer retries a stalled feed and verifies a long live playlist before i
     assert.equal(playlist, await (await harness.call(path))!.text());
   } finally {
     fixture.releaseHeldSoc();
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a sealed playlist survives cumulative gateway latency and still rejects a stale live update", { timeout: 90_000 }, async () => {
+  let slow = false;
+  const fixture = await startSwarmFixture((path) => {
+    if (!slow) return 0;
+    if (path.startsWith("/feeds/")) return 2_300;
+    if (path.startsWith("/chunks/")) return 600;
+    return path.startsWith("/bzz/") ? 2_200 : 0;
+  });
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-slow-sealed-reader");
+    const read = () => harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    await harness.upload(broadcast, "init.m4s", "init");
+    await harness.upload(broadcast, "segment-1.m4s", "first");
+    const live = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n#' + "x".repeat(3900) + "\n";
+    await harness.upload(broadcast, "live.m3u8", live);
+    await waitFor(async () => (await read())?.status === 200, "live pointer unavailable");
+    const [owner, prior] = [...fixture.feeds.entries()][0]!;
+    await harness.upload(broadcast, "live.m3u8", live + "#EXT-X-ENDLIST\n");
+    assert.equal((await harness.end(broadcast))!.status, 200);
+    const final = fixture.feeds.get(owner)!;
+    assert.ok(final.index > prior.index);
+    const { reference } = JSON.parse(final.payload.toString()) as { reference: string };
+    const expected = fixture.uploads.get(reference)!;
+    assert.ok(expected);
+    const start = fixture.requests.length;
+    // Delay every attempt, including retries. Each GET fits in four seconds.
+    slow = true;
+    const replay = await read();
+    slow = false;
+    const reads = fixture.requests.slice(start);
+    assert.equal(replay!.status, 200, reads.join("\n"));
+    assert.ok(reads.some(row => row.startsWith("GET /feeds/")));
+    assert.ok(reads.includes(`GET /bzz/${reference}/`));
+    const text = await replay!.text();
+    assert.equal(text, expected.toString());
+    assert.match(text, /#EXT-X-ENDLIST/);
+    assert.equal(text.split("/bzz/").length - 1, 2);
+
+    fixture.feeds.set(owner, prior);
+    assert.equal((await read())!.status, 503, "a signed pre-End version cannot serve as replay");
+    fixture.feeds.set(owner, final);
+    fixture.uploads.set(reference, Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"));
+    assert.equal((await read())!.status, 503, "the verified digest must still cover fresh bytes");
+    assert.ok(!fixture.requests.slice(start).some(row => row.startsWith("POST ")));
+  } finally {
     harness.closeTransport();
     await harness.community.dispose();
     await fixture.close();
