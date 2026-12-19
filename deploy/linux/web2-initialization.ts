@@ -291,6 +291,7 @@ export async function upgradeWeb2Schema(
     const counts: Array<{ table: string; count: number }> = [];
     for (const table of [
       ...populatedTables,
+      ...(transition.allowedAlteredTables.includes("reward_inventory") ? ["reward_inventory"] : []),
       // A rebuilt table must come back with every row it had.
       ...(transition.allowedAlteredTables.includes("study_attempts")
         ? ["study_attempts"]
@@ -337,7 +338,7 @@ export async function upgradeWeb2Schema(
       .join(" ");
     const allowedAltered = new Set(transition.allowedAlteredTables);
     for (const table of allowedAltered) {
-      if (table !== "reward_offers" && table !== "study_attempts") {
+      if (table !== "reward_offers" && table !== "study_attempts" && table !== "reward_inventory") {
         throw Error("web2_upgrade_unreviewed_migration_append_profile");
       }
     }
@@ -351,6 +352,18 @@ export async function upgradeWeb2Schema(
       ...(allowedAltered.has("reward_offers")
         ? [
             `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reward_offers' AND sql LIKE '%settled_at INTEGER%')`,
+          ]
+        : []),
+      ...(allowedAltered.has("reward_inventory")
+        ? [
+            `AND EXISTS(
+              SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
+              JOIN sqlite_schema AS s ON s.type='table' AND s.name='reward_inventory'
+              WHERE json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')=s.name
+                AND s.sql=substr(json_extract(p.value,'$[3]'),1,length(json_extract(p.value,'$[3]'))-1)
+                  || ', funding_high TEXT, audit_high TEXT)'
+            ) AND NOT EXISTS(SELECT 1 FROM reward_inventory WHERE funding_high IS NOT NULL OR audit_high IS NOT NULL)
+              AND NOT EXISTS(SELECT 1 FROM reward_anchor_slots)`,
           ]
         : []),
       ...(allowedAltered.has("study_attempts")

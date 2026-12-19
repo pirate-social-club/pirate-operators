@@ -87,6 +87,7 @@ function buildMigrationPlanDoc(options: {
   privateDance: boolean;
   studyGraderV5?: boolean;
   liveSwarm?: boolean;
+  quicknet?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -108,6 +109,7 @@ function buildMigrationPlanDoc(options: {
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
     ...(options.liveSwarm ? { liveSwarm: true } : {}),
+    ...(options.quicknet ? { quicknet: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const migrations = JSON.parse(
@@ -391,6 +393,149 @@ test("Live appends to Study v5 without replacing the installed ledger or widenin
   }
 });
 
+const liveQuicknetAppend = ["0029_live.sql", "0030_quicknet.sql"];
+
+function liveQuicknetPlans(
+  privateDance: boolean,
+  previousRelease = sha256Text("study-v5"),
+  release = sha256Text("live-quicknet"),
+) {
+  const base = { privateDance, studyGraderV5: true, frozenSchema: null };
+  return {
+    prior: buildMigrationPlanDoc({ ...base, releaseSha256: previousRelease }),
+    next: buildMigrationPlanDoc({
+      ...base, liveSwarm: true, quicknet: true, releaseSha256: release,
+    }),
+  };
+}
+
+test("Quicknet selection requires Study v5, reward closure and the Quicknet file", () => {
+  const files = ["0028_study_grader_v5.sql", ...liveQuicknetAppend];
+  const selected = {
+    rewards: true, ownerPublishing: true, v4: true, rewardClosure: true,
+    studyGraderV5: true, liveSwarm: true, quicknet: true,
+  };
+  assert.deepEqual(communityMigrations([...files].reverse(), selected), files);
+  assert.deepEqual(
+    communityMigrations(files, { ...selected, quicknet: false }),
+    files.slice(0, -1),
+  );
+  for (const options of [
+    { ...selected, studyGraderV5: false },
+    { ...selected, rewardClosure: false },
+    { ...selected, rewards: false, ownerPublishing: false, v4: false, rewardClosure: false },
+  ]) {
+    assert.throws(() => communityMigrations(files, options), /quicknet_schema_required/);
+  }
+  assert.throws(
+    () => communityMigrations(files.slice(0, -1), selected),
+    /quicknet_schema_required/,
+  );
+});
+
+test("Live and Quicknet together preserve the installed Study v5 Dance selection", async () => {
+  for (const privateDance of [false, true]) {
+    const { prior, next } = liveQuicknetPlans(privateDance);
+    assert.equal(prior.migrations.at(-1)!.name, "0028_study_grader_v5.sql");
+    assert.deepEqual(next.migrations.slice(0, prior.migrations.length), prior.migrations);
+    const step = await validateAppendOnlyMigrationTransition(prior.migrations, next.migrations);
+    assert.equal(step.mode, "append_only");
+    assert.equal(step.requiresPrivateDance, privateDance);
+    assert.deepEqual(step.allowedAlteredTables, ["reward_inventory"]);
+    assert.deepEqual(step.appended.map((m) => m.name), liveQuicknetAppend);
+    const eq = await verifyAppendOnlySchemaEquivalence(prior, next);
+    assert.equal(eq.priorPrivateDance, privateDance);
+    assert.equal(eq.successorPrivateDance, privateDance);
+    assert.equal(eq.upgradedSchemaSha256, eq.freshSuccessorSchemaSha256);
+  }
+});
+
+test("the pair requires an installed, unchanged 0028 without legacy Live and cannot be split or reordered", async () => {
+  const plans = liveQuicknetPlans(false);
+  const prior = plans.prior.migrations;
+  const next = plans.next.migrations;
+  const study = prior.at(-1)!;
+  const live = next.at(-2)!;
+  const quicknet = next.at(-1)!;
+  const beforeStudy = prior.slice(0, -1);
+  const legacy = buildMigrationPlanDoc({
+    privateDance: false, liveSwarm: true, frozenSchema: null,
+    releaseSha256: sha256Text("legacy-live"),
+  }).migrations;
+  const changed = "\n" + study.sql;
+  const differentStudy = {
+    ...study, sql: changed, sha256: sha256Text(changed),
+    statements: ["\n" + study.statements[0]!, ...study.statements.slice(1)],
+  };
+  const unreviewed = /web2_upgrade_unreviewed_migration_append_profile/;
+  for (const base of [
+    beforeStudy,
+    [...legacy, study],
+    [...beforeStudy, differentStudy],
+    prior.filter((entry) => entry.name !== "0011_manual_rewards.sql"),
+    prior.filter((entry) => entry.name !== "0014_reward_closure_snapshots.sql"),
+    prior.filter((entry) => entry.name !== "0024_reward_claim_expiry.sql"),
+  ]) {
+    await assert.rejects(
+      validateAppendOnlyMigrationTransition(base, [...base, live, quicknet]),
+      unreviewed,
+    );
+  }
+  await assert.rejects(validateAppendOnlyMigrationTransition(beforeStudy, next), unreviewed);
+  await assert.rejects(validateAppendOnlyMigrationTransition(prior, [...prior, quicknet]), unreviewed);
+  await assert.rejects(validateAppendOnlyMigrationTransition([...prior, live], next), unreviewed);
+  for (const suffix of [[quicknet, live], [live, live, quicknet], [live, quicknet, quicknet]]) {
+    await assert.rejects(
+      validateAppendOnlyMigrationTransition(prior, [...prior, ...suffix]),
+      /web2_upgrade_migration_not_pure_append/,
+    );
+  }
+  await assert.rejects(
+    validateAppendOnlyMigrationTransition(next, prior),
+    /web2_upgrade_migration_not_pure_append/,
+  );
+});
+
+test("neither member of the pair permits changed SQL or forged statement boundaries", async () => {
+  const { prior, next } = liveQuicknetPlans(true);
+  const pair = next.migrations.slice(prior.migrations.length);
+  for (const entry of pair) {
+    const validate = (replacement: typeof entry) =>
+      validateAppendOnlyMigrationTransition(prior.migrations, [
+        ...prior.migrations,
+        ...pair.map((m) => m === entry ? replacement : m),
+      ]);
+    const statements = entry.statements.map((s) =>
+      s.replace("live_broadcasts_visible", "live_broadcasts_other")
+        .replace("funding_high TEXT", "funding_high INTEGER"),
+    );
+    const sql = statements.join("");
+    assert.notEqual(sql, entry.sql);
+    await assert.rejects(validate({ ...entry, sql, statements }), /Migration bytes changed/);
+    await assert.rejects(
+      validate({ ...entry, sql, statements, sha256: sha256Text(sql) }),
+      /web2_upgrade_unreviewed_migration_append_profile/,
+    );
+
+    // Keep the reviewed bytes. Shift a boundary without changing the count,
+    // then merge across each of the first two boundaries.
+    const [first, second, third, ...rest] = entry.statements;
+    assert(first && second && third);
+    const cut = Math.floor(second.length / 2);
+    for (const forged of [
+      [first + second.slice(0, cut), second.slice(cut), third, ...rest],
+      [first + second, third, ...rest],
+      [first, second + third, ...rest],
+    ]) {
+      assert.equal(forged.join(""), entry.sql);
+      await assert.rejects(
+        validate({ ...entry, statements: forged }),
+        /web2_upgrade_non_additive_migration_statement/,
+      );
+    }
+  }
+});
+
 test("0028 is the only rebuild an upgrade may run, from whichever schema it finds", async () => {
   const plan = (
     privateDance: boolean,
@@ -502,7 +647,11 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     modules: true,
     script: "export default { fetch() { return new Response('ok'); } }",
     compatibilityDate: "2026-08-06",
-    d1Databases: { DB: "append-d1-test" },
+    d1Databases: {
+      DB: "append-d1-test",
+      PAIR: "append-live-quicknet",
+      PRIVATE_PAIR: "append-private-live-quicknet",
+    },
     r2Buckets: { MEDIA: "append-r2-test" },
     d1Persist: join(workDir, "d1"),
     r2Persist: join(workDir, "r2"),
@@ -937,6 +1086,93 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.deepEqual(await attempts(), upgraded);
     await assert.rejects(startGen3, /Migration ledger changed/);
     assert.deepEqual(await attempts(), upgraded);
+
+    // Use separate installations so the Live-only upgrade above remains covered.
+    for (const privateDance of [false, true]) {
+      const pairDb = await mf.getD1Database(privateDance ? "PRIVATE_PAIR" : "PAIR");
+      const { prior, next } = liveQuicknetPlans(privateDance, priorReleaseSha, succReleaseSha);
+      const initialize = (plan: MigrationPlanDocument, upgrade?: string) =>
+        maintenanceBootstrap.fetch(
+          new Request("http://maintenance.internal/initialize", { method: "POST" }),
+          {
+            DB: pairDb,
+            MEDIA: media,
+            MIGRATION_PLAN_JSON: JSON.stringify(plan),
+            NATIVE_APPLICATION_ORIGINAL_JSON: origRaw,
+            ...(upgrade ? { NATIVE_APPLICATION_UPGRADE_JSON: upgrade } : {}),
+          },
+        );
+      const installed = await initialize(prior);
+      assert.equal(installed.status, 200, await installed.clone().text());
+      await pairDb.prepare(`INSERT INTO study_attempts
+        (attempt_id,account_id,community_id,request_id,line_json,policy,started_at,state)
+        VALUES ('a1','acc-1',?,'r1','{}','script_aware_token_phonetic_v5',1000,'ready')`)
+        .bind(identity).run();
+      const savedAttempt = () => pairDb.prepare("SELECT * FROM study_attempts WHERE attempt_id='a1'").first();
+      const before = await savedAttempt();
+      assert(before);
+      await pairDb.batch([
+        pairDb.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES ('p1','retained')"),
+        pairDb.prepare(`INSERT INTO reward_inventory
+          (program_id,received_atomic,reserved_atomic,paid_atomic,cost_atomic,audit_cursor)
+          VALUES ('p1','9007199254741001','123','17','41','cursor-a')`),
+      ]);
+      const inventory = () => pairDb.prepare("SELECT * FROM reward_inventory WHERE program_id='p1'").first();
+      const stock = await inventory();
+      assert(stock);
+      const columns = async () => (await pairDb.prepare("PRAGMA table_info(reward_inventory)")
+        .all<{ name: string; type: string; notnull: number }>()).results;
+      const oldColumns = await columns();
+      assert(oldColumns.length > 0);
+      const indexes = async () => (await pairDb.prepare(
+        "SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='index' ORDER BY name",
+      ).all<{ name: string; tbl_name: string; sql: string | null }>()).results;
+      const priorIndexes = await indexes();
+      assert(priorIndexes.some((row) => row.name === "study_attempts_owner"));
+
+      // A failed batch must leave neither a partial Live ledger nor new columns.
+      const wrongPlan = structuredClone(next);
+      const tail = wrongPlan.migrations.at(-1)!;
+      tail.statements = [tail.sql];
+      await assert.rejects(initialize(wrongPlan, upgradeRaw), /web2_upgrade_non_additive_migration_statement/);
+      assert.deepEqual(await inventory(), stock);
+      assert.deepEqual(await columns(), oldColumns);
+      assert.equal(await pairDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='live_broadcasts'").first(), null);
+
+      const response = await initialize(next, upgradeRaw);
+      assert.equal(response.status, 200, await response.clone().text());
+      const result = (await response.json()) as typeof init2;
+      assert.equal(result.upgraded, true);
+      assert.deepEqual(result.appendedMigrations.map((m) => m.name), liveQuicknetAppend);
+      const after = await columns();
+      assert.deepEqual(after.slice(0, oldColumns.length), oldColumns);
+      assert.deepEqual(
+        after.slice(oldColumns.length).map(({ name, type, notnull }) => [name, type, notnull]),
+        [["funding_high", "TEXT", 0], ["audit_high", "TEXT", 0]],
+      );
+      const names = new Set(priorIndexes.map((row) => row.name));
+      assert.deepEqual((await indexes()).filter((row) => names.has(row.name)), priorIndexes);
+      assert.equal(await pairDb.prepare("SELECT count(*) AS n FROM reward_anchor_slots").first("n"), 0);
+      assert.equal(await pairDb.prepare("SELECT count(*) AS n FROM live_broadcasts").first("n"), 0);
+      assert.deepEqual(await inventory(), { ...stock, funding_high: null, audit_high: null });
+      await pairDb.prepare("UPDATE reward_inventory SET funding_high='001',audit_high='002' WHERE program_id='p1'").run();
+      const slot = pairDb.prepare(`INSERT INTO reward_anchor_slots
+        (sender,program_id,offer_id,commitment,opening_nonce,seal_nonce,opening_hash,seal_hash)
+        VALUES (?,?,'o1','commitment','1','2',?,?)`);
+      await assert.rejects(slot.bind("s1", "p1", null, "sealed").run(), /CHECK constraint/);
+      await assert.rejects(slot.bind("s1", "missing", null, null).run(), /FOREIGN KEY constraint/);
+      await slot.bind("s1", "p1", "opened", "sealed").run();
+      await assert.rejects(slot.bind("s1", "p1", null, null).run(), /UNIQUE constraint/);
+      const replay = await initialize(next, upgradeRaw);
+      assert.equal(replay.status, 200, await replay.clone().text());
+      assert.deepEqual(await savedAttempt(), before);
+      assert.deepEqual(await inventory(), { ...stock, funding_high: "001", audit_high: "002" });
+      assert.equal(await pairDb.prepare("SELECT seal_hash FROM reward_anchor_slots WHERE sender='s1'").first("seal_hash"), "sealed");
+      assert.deepEqual(
+        (await pairDb.prepare("SELECT name,sha256 FROM _pirate_linux_migrations ORDER BY ordinal").all()).results,
+        next.migrations.map(({ name, sha256 }) => ({ name, sha256 })),
+      );
+    }
   } finally {
     await mf.dispose();
     await hosted.close();

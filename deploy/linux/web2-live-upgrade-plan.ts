@@ -7,6 +7,7 @@ import type { LiveBroadcastView } from "../../packages/community/live.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import { canonicalProfile, profileDigest } from "./profile-canonical.ts";
 import {
+  LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID,
   validateAppendOnlyMigrationTransition,
   type MigrationPlanEntry,
   type ValidatedAppendOnlyTransition,
@@ -316,10 +317,15 @@ export async function planWeb2LiveUpgrade(input: Web2LiveUpgradePlanInput): Prom
   if (input.successorLive.enabled) {
     validateLiveMigrations(migrationFilesMap(input.successorMigrations));
     if (transition.mode === "append_only" && !priorHasLive) {
-      assert(transition.profileId === LIVE_AFTER_STUDY_PROFILE_ID, "web2_live_upgrade_migration_profile_invalid");
+      assert(
+        transition.profileId === LIVE_AFTER_STUDY_PROFILE_ID ||
+          transition.profileId === LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID,
+        "web2_live_upgrade_migration_profile_invalid",
+      );
     }
   } else {
-    assert(transition.profileId !== LIVE_AFTER_STUDY_PROFILE_ID, "web2_live_upgrade_policy_required_for_0029");
+    assert(!transition.appended.some((m) => m.name === LIVE_AFTER_STUDY_MIGRATION_NAME),
+      "web2_live_upgrade_policy_required_for_0029");
   }
 
   const maintenance = validateMaintenanceConfigurationImmutability(
