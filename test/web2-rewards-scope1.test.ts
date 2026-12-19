@@ -98,7 +98,7 @@ import type { Web2CommunityDeploymentProfile } from "../services/community-deplo
 import { quicknetKaraokeClosure, web2StudyRewardSourceHash } from "../services/web2-song-rewards.ts";
 import { installedEvidence } from "./quicknet-installed-evidence.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
-import { quicknetOffchainSource } from "../services/quicknet-offchain-authority.ts";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
 import { mountedOperator, checkMountedGates } from "./quicknet-mounted-gates.ts";
 import { offchainFixture } from "./quicknet-offchain-fixture.ts";
 import { proofFixture } from "./very-fixture.ts";

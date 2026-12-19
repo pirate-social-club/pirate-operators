@@ -30,7 +30,8 @@ import { RewardStore } from "../packages/rewards/store.ts";
 import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
 import { installedEvidence } from "./quicknet-installed-evidence.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
-import { quicknetOffchainSource, quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
+import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
 import { buildWeb2PrivatePracticeFromPolicy, buildWeb2PrivatePracticeReleaseBindings } from "../deploy/linux/web2-private-practice-release.ts";
 import {
   communityFetch,

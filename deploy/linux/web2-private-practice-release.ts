@@ -6,7 +6,7 @@ import { digest } from "../../packages/protocol/index.ts";
 import {
   operatorAuthorityDigest,
   quicknetOffchainSource,
-} from "../../services/quicknet-offchain-authority.ts";
+} from "../../packages/rewards/quicknet-authority.ts";
 import {
   studyPrivateV5Profile,
   type StudyPrivateV5Profile,
