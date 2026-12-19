@@ -19,6 +19,7 @@
  */
 import assert from "node:assert/strict";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
+import { verifyLiveSigningPolicy } from "./web2-live-release.ts";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
@@ -401,6 +402,7 @@ export async function resolveWeb2HostAgentConfig(
   exactKeys(policyRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
   const policy = verifyRecord(policyRaw as SignedRecord<Web2RuntimeBindingPolicy>, cfg.trust);
   policyMaintenance(policy);
+  await verifyLiveSigningPolicy(policy, cfg.trust);
   const ingress = publicIngressFrom(policy.ingress);
   const stateRoots = policy.graph.stateRoots as Record<string, string | undefined>;
   const targetObj = policy.target as { installationId?: unknown } | undefined;

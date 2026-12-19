@@ -85,6 +85,7 @@ import {
 } from "../deploy/linux/web2-initialization.ts";
 import type { Web2PreMigrationBackupManifest } from "../deploy/linux/web2-append-only-backup.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
+import type { Web2LiveOptIn } from "../deploy/linux/web2-live-release.ts";
 import {
   authenticateWeb2Enrollment,
   type Web2ChainAuthority,
@@ -512,10 +513,15 @@ test("installed CLI retries the 300 to 60 second change on hop two and refuses r
   await runInstalledTwoHopUpgrade(t, "lost-start", 60);
 });
 
+test("installed CLI retries first Live opt-in at generation 3 with a 300 to 60 second transition after a lost start reply", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "lost-start", 60, "live");
+});
+
 async function runInstalledTwoHopUpgrade(
   t: TestContext,
   mode: "clean" | "lost-start" | "restore-backup",
   maintenanceIntervalSeconds?: 60,
+  optIn?: "live",
 ) {
   // This installation has the speech-capable bootstrap on both successors.
   const speechModule = {
@@ -523,7 +529,9 @@ async function runInstalledTwoHopUpgrade(
       new URL("../deploy/linux/community-speech-bootstrap.ts", import.meta.url), "utf8",
     ),
   };
-  const f = await createDisposableInstallationFixture(t, { gen2ExtraFiles: speechModule });
+  const f = await createDisposableInstallationFixture(t, {
+    gen2ExtraFiles: speechModule, studyBaseline: optIn === "live",
+  });
   const clock = maintenanceIntervalSeconds === 60 ? {
     version: 1, scope: f.durableScope, name: "maintenance",
     intervalSeconds: 300, retryDelaySeconds: 15, leaseMs: 120_000,
@@ -695,15 +703,40 @@ async function runInstalledTwoHopUpgrade(
     key, path, sha256: hash(await readFile(path)),
   })));
 
-  // Keep the same schema and image but install a distinct immutable release.
+  // Keep the image and install a distinct immutable release. Only Live appends SQL.
   const prior = f.successorPolicy.body;
   const root = join(f.root, "release-gen3");
   const releaseSha256 = hash("installed-gen3:" + gen2.completed.releaseSha256);
+  const live: Web2LiveOptIn | undefined = optIn === "live" ? {
+    schema: "pirate.web2-live-policy/1", enabled: true,
+    hostWallet: "0x" + "12".repeat(20),
+    swarmNodeUrl: "https://node.example.invalid/api",
+    swarmGatewayUrl: "https://gateway.example.invalid/content",
+    postageBatchId: "22".repeat(32),
+    feedKeyFile: join(f.dirs.secrets, "live-feed.key"),
+  } : undefined;
+  const gen3Plan = live ? await loadMigrationAndSchemaPlan(releaseSha256, {
+    privateDance: true, studyGraderV5: true, liveAfterStudy: true,
+  }) : { ...f.gen2MigrationPlan, releaseSha256 };
+  const extraFiles: Record<string, string> = { ...speechModule };
+  if (live) {
+    assert(clock);
+    assert.equal(prior.live, undefined);
+    assert.equal(prior.liveClient, undefined);
+    assert.equal(prior.target.livePolicyDigest, undefined);
+    const graph = gen2.launch.release.body.graph;
+    assert(![...graph.applicationBindings, ...graph.secretBindings].some(b => b.name.startsWith("LIVE_")));
+    assert.equal(f.gen2MigrationPlan.migrations.at(-1)?.name, "0028_study_grader_v5.sql");
+    assert.deepEqual(gen3Plan.migrations.slice(0, -1), f.gen2MigrationPlan.migrations);
+    assert.equal(gen3Plan.migrations.at(-1)?.name, "0029_live.sql");
+    for (const migration of gen3Plan.migrations) extraFiles["sql/" + migration.name] = migration.sql;
+    await writeFile(live.feedKeyFile, "11".repeat(32) + "\n", { mode: 0o600, flag: "wx" });
+  }
   try {
     const bootstrap = await createImmutableReleaseTree(
       root, f.gen2Bootstrap.body.sourceHead, f.gen2Bootstrap.body.sourceTree,
-      f.gen2Bootstrap.body.imageId, { ...f.gen2MigrationPlan, releaseSha256 },
-      "gen2", f.trust, f.signingKey, undefined, speechModule,
+      f.gen2Bootstrap.body.imageId, gen3Plan,
+      "gen2", f.trust, f.signingKey, undefined, extraFiles,
     );
     const oldRoot = prior.graph.releaseRoot;
     const rebase = (path: string) =>
@@ -732,6 +765,7 @@ async function runInstalledTwoHopUpgrade(
     const generation = gen2.upgradePlan.generation + 1;
     const { artifactDigest, sourceDigest } = bootstrap.body;
     const derived = clock ? deriveWeb2SuccessorInputs({
+      ...(live ? { live } : {}),
       maintenanceIntervalSeconds: 60, priorPolicy: prior, originalPlan: gen2.originalPlan,
       sourceHead: bootstrap.body.sourceHead, sourceTree: bootstrap.body.sourceTree,
       installedReleaseRoot: root, imageId: bootstrap.body.imageId, builtArtifacts: bootstrap.body,
@@ -763,6 +797,14 @@ async function runInstalledTwoHopUpgrade(
       assert.deepEqual(policy.body.graph.maintenanceConfiguration, { ...clock, intervalSeconds: 60 });
       assert(!Object.hasOwn(policy.body.graph, "maintenancePredecessorConfiguration"));
     }
+    if (live) {
+      assert.deepEqual(policy.body.live, live);
+      assert.deepEqual(policy.body.graph.applicationBindings, prior.graph.applicationBindings);
+      assert.deepEqual(policy.body.graph.secretBindings, prior.graph.secretBindings);
+      const { livePolicyDigest, ...clockOnly } = policy.body.target;
+      assert.equal(livePolicyDigest, canonicalDigest(live));
+      assert.notEqual(targetDigest, web2TargetDigest(clockOnly, prior.ingress, prior.nativeRuntimeDirectory));
+    }
     const controllerApproval = await f.signControllerApproval(
       generation, artifactDigest as Hex, sourceDigest as Hex, targetDigest,
     );
@@ -776,12 +818,25 @@ async function runInstalledTwoHopUpgrade(
       const runGen3 = () => runOperatorCli(config, "upgrade");
       const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
 
-      const checkClock = (launch: Web2LaunchConfiguration) => {
+      const checkLaunch = (launch: Web2LaunchConfiguration) => {
         if (!clock) return;
         const graph = launch.release.body.graph;
         assert.equal(graph.stateRoots.scheduler, f.dirs.scheduler);
         assert.deepEqual(graph.maintenanceConfiguration, { ...clock, intervalSeconds: 60 });
         assert.deepEqual(graph.maintenancePredecessorConfiguration, clock);
+        if (live) {
+          const selected = (binding: { name: string }) => binding.name.startsWith("LIVE_");
+          assert.deepEqual(graph.allowedOrigins, [...prior.graph.allowedOrigins, new URL(live.swarmNodeUrl).origin]);
+          assert.deepEqual(graph.applicationBindings.filter(selected), [
+            { name: "LIVE_HOST_WALLET", text: live.hostWallet },
+            { name: "LIVE_SWARM_NODE_URL", text: live.swarmNodeUrl },
+            { name: "LIVE_SWARM_GATEWAY_URL", text: live.swarmGatewayUrl },
+            { name: "LIVE_SWARM_POSTAGE_BATCH_ID", text: live.postageBatchId },
+          ]);
+          assert.deepEqual(graph.secretBindings.filter(selected), [
+            { name: "LIVE_SWARM_FEED_PRIVATE_KEY", path: live.feedKeyFile },
+          ]);
+        }
         const rendered = renderFullNativeConfig(graph, "serve", hash("gen3-boot"));
         const scheduler = rendered.match(/\(name="scheduler",worker=.*?durableObjectNamespaces=/s)?.[0];
         assert(scheduler);
@@ -836,7 +891,12 @@ async function runInstalledTwoHopUpgrade(
         );
         assert.equal(launch.minimumGeneration, 3);
         assert.equal(launch.upgradeDigest, journal.upgradeDigest);
-        checkClock(launch);
+        checkLaunch(launch);
+        if (live) {
+          assert.equal(journal.targetDigest, targetDigest);
+          assert.equal(promoted.record.body.targetDigest, targetDigest);
+          assert.equal(journal.appendProfileId, "live-after-study-v1");
+        }
         assert.deepEqual(
           await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
             join(f.dirs.plan, "web2-upgrade-completed.json"),
@@ -889,6 +949,14 @@ async function runInstalledTwoHopUpgrade(
       assert.equal(await readFile(f.activationFile, "utf8"), activation);
       assert.equal(await readFile(nativePath, "utf8"), nativeOriginal);
       await assertPromoted(gen3.completed, bootstrap, policy);
+      if (live) {
+        const { bindingPolicy } = await readPrivateJSON<{ bindingPolicy: typeof policy }>(
+          boot.backendConfigPath, 16 * 1024 ** 2,
+        );
+        assert.deepEqual(bindingPolicy.body.live, live);
+        assert.equal(bindingPolicy.body.target.livePolicyDigest, canonicalDigest(live));
+        assert.equal(gen3.completed.successorPolicyDigest, canonicalDigest(bindingPolicy));
+      }
 
       // The second backup must contain the actual generation-2 boot files.
       const { backupManifestPath, backupManifestSha256 } = gen3.completed;
@@ -902,6 +970,16 @@ async function runInstalledTwoHopUpgrade(
       const manifest = JSON.parse(bytes.toString("utf8")) as Web2PreMigrationBackupManifest;
       assert.equal(manifest.previousGeneration, 2);
       assert.equal(manifest.targetGeneration, 3);
+      if (live) {
+        const { name, sha256 } = gen3Plan.migrations.at(-1)!;
+        assert.equal(bootstrap.body.files["sql/" + name], sha256);
+        assert.equal(outcome.schemaMigrationMode, "append_only");
+        assert.equal(gen3.completed.appendProfileId, "live-after-study-v1");
+        assert.equal(manifest.appendProfileId, "live-after-study-v1");
+        for (const record of [outcome, gen3.completed, manifest]) {
+          assert.deepEqual(record.appendedMigrations, [{ name, sha256 }]);
+        }
+      }
       for (const { key, path, sha256 } of gen2Files) {
         const saved = manifest.preservedControlFiles.find((file) => file.key === key);
         assert(saved, key);
@@ -935,7 +1013,7 @@ async function runInstalledTwoHopUpgrade(
       }
 
       if (clock) {
-        checkClock(gen3.launch);
+        checkLaunch(gen3.launch);
         assert.equal(gen3.upgradePlan.targetDigest, targetDigest);
         assert.equal(gen3.completed.targetDigest, targetDigest);
         const snapshot = async () => ({

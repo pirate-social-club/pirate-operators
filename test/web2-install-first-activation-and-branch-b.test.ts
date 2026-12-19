@@ -83,11 +83,13 @@ import {
   type Web2InstallPlan,
 } from "../deploy/linux/web2-profile-authority.ts";
 import {
+  applyWeb2PolicyFeatures,
   createWeb2RuntimeBinder,
   validateWeb2PolicyFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
+import { requireLiveGraph, verifyWeb2LiveSecretCustody } from "../deploy/linux/web2-live-release.ts";
 import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
 import {
   managedWeb2ServicesPackage,
@@ -461,8 +463,8 @@ async function createMinimalBootstrap(
   work: string,
   trust: TrustAnchor,
   pkcs8: Buffer,
-  selection?: ReturnType<typeof buildWeb2PrivatePracticeFromPolicy>["migrations"],
-  omitQuicknetFromPlan = false,
+  selection?: ReturnType<typeof buildWeb2PrivatePracticeFromPolicy>["migrations"] & { liveSwarm?: boolean },
+  omitFromPlan?: "0029_live.sql" | "0030_quicknet.sql",
 ) {
   const releaseRoot = join(work, "release");
   await mkdir(join(releaseRoot, "toolchain/node_modules/tsx/dist"), {
@@ -521,7 +523,13 @@ async function createMinimalBootstrap(
     const dir = join(import.meta.dirname, "../apps/community-wizard/infra/migrations");
     const names = communityMigrations(await readdir(dir), selection);
     assert(names.includes("0030_quicknet.sql"));
-    assert(!names.some(name => name.includes("_live")));
+    assert.deepEqual(names.filter(name => name.includes("_live")),
+      selection.liveSwarm ? ["0029_live.sql"] : []);
+    if (selection.liveSwarm) {
+      assert.deepEqual(names.slice(-3), [
+        "0028_study_grader_v5.sql", "0029_live.sql", "0030_quicknet.sql",
+      ]);
+    }
     const { stdout } = await execute("/usr/bin/python3", ["-B",
       join(import.meta.dirname, "../deploy/linux/split-migrations.py"), dir, JSON.stringify(names),
     ], { maxBuffer: 2 * 1024 ** 2 });
@@ -529,8 +537,8 @@ async function createMinimalBootstrap(
     assert.deepEqual(migrations.map(row => row.name), names);
     await mkdir(join(releaseRoot, "sql"));
     for (const row of migrations) requiredFiles["sql/" + row.name] = row.sql;
-    if (omitQuicknetFromPlan) {
-      const i = migrations.findIndex(row => row.name === "0030_quicknet.sql");
+    if (omitFromPlan) {
+      const i = migrations.findIndex(row => row.name === omitFromPlan);
       assert(i >= 0);
       migrations.splice(i, 1);
     }
@@ -1186,7 +1194,62 @@ process.on("SIGINT", stop);
   };
 }
 
-for (const quicknet of [false, true]) test(
+const quicknetPin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
+const livePin = "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936";
+
+async function checkFreshLiveQuicknetLedger(release: Web2BootstrapRelease) {
+  const bytes = await readFile(join(release.root, "migration-plan.json"));
+  assert.equal(sha256Hex(bytes), release.files["migration-plan.json"]);
+  const plan = JSON.parse(bytes.toString("utf8")) as {
+    releaseSha256: string;
+    migrations: { name: string; sha256: string; sql: string; statements: string[] }[];
+  };
+  assert.match(plan.releaseSha256, /^[a-f0-9]{64}$/);
+  for (const [name, pin] of [
+    ["0029_live.sql", livePin],
+    ["0030_quicknet.sql", quicknetPin],
+  ] as const) {
+    const matches = plan.migrations.filter(row => row.name === name);
+    assert.equal(matches.length, 1);
+    const row = matches[0]!;
+    assert.equal(row.sha256, pin);
+    assert.equal(sha256Hex(row.sql), pin);
+    assert.equal(row.statements.join(""), row.sql);
+    assert.equal(release.files["sql/" + name], pin);
+    assert.equal(sha256Hex(await readFile(join(release.root, "sql", name))), pin);
+  }
+
+  // Apply the signed numbered migrations in a fresh local DB before Approval 4.
+  const mf = new Miniflare({
+    modules: true,
+    scriptPath: join(import.meta.dirname, "../deploy/linux/maintenance.worker.mjs"),
+    compatibilityDate: "2026-08-06",
+    bindings: { MIGRATION_PLAN_JSON: bytes.toString("utf8") },
+    d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"],
+    outboundService: () => { throw new Error("unexpected migration egress"); },
+  });
+  try {
+    const result = await mf.dispatchFetch("http://localhost/initialize", { method: "POST" });
+    assert.equal(result.status, 200, await result.text());
+    const db = await mf.getD1Database("DB");
+    const { results } = await db.prepare(
+      "SELECT ordinal, name, sha256, release_sha256 FROM _pirate_linux_migrations ORDER BY ordinal",
+    ).all<{ ordinal: number; name: string; sha256: string; release_sha256: string }>();
+    assert.deepEqual(results, plan.migrations.map(({ name, sha256 }, index) => ({
+      ordinal: index + 1, name, sha256, release_sha256: plan.releaseSha256,
+    })));
+    assert.deepEqual(results.slice(-2).map(row => [row.name, row.sha256]), [
+      ["0029_live.sql", livePin],
+      ["0030_quicknet.sql", quicknetPin],
+    ]);
+  } finally {
+    await mf.dispose();
+  }
+}
+
+for (const [quicknet, live] of [[false, false], [true, false], [true, true]] as const) test(
+  live ? "fresh generation-1 Quicknet and Live survive signed install-first Approval 4" :
   quicknet ? "fresh generation-1 Quicknet selection survives signed install-first Approval 4" :
   "install-first and register-first Approval 4 reconcile with createProductionWeb2BootstrapInputs and coded HTTP errors",
   { timeout: 90_000 },
@@ -1237,9 +1300,21 @@ for (const quicknet of [false, true]) test(
       allowedOrigins.push(new URL(template.rewards.profile.rpcUrl).origin, quicknetRelayOrigin,
         PRODUCTION_VERY_BRIDGE_ORIGIN, PRODUCTION_VERY_VERIFIER_ORIGIN);
     }
-    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8, quicknet
-      ? buildWeb2PrivatePracticeFromPolicy(ctx.draftInstallFirst.deployment, durableScope, template).migrations
-      : undefined);
+    const liveSelection = live ? {
+      schema: "pirate.web2-live-policy/1",
+      enabled: true,
+      hostWallet: ctx.configRev1.controller,
+      swarmNodeUrl: "https://swarm-node.example",
+      swarmGatewayUrl: "https://swarm-gateway.example",
+      postageBatchId: hashText("fresh-approval-4-live").slice(2),
+      feedKeyFile: join(stateBase, "live-feed.key"),
+    } as const : undefined;
+    if (liveSelection) allowedOrigins.push(new URL(liveSelection.swarmNodeUrl).origin);
+    const migrations = quicknet ? {
+      ...buildWeb2PrivatePracticeFromPolicy(ctx.draftInstallFirst.deployment, durableScope, template).migrations,
+      liveSwarm: live,
+    } : undefined;
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8, migrations);
     const runtimeBase = join(work, "runtime");
     const bindDir = join(stateBase, "bind");
     const admissionDir = join(stateBase, "admission");
@@ -1332,6 +1407,7 @@ for (const quicknet of [false, true]) test(
       },
       preassignedCommunityKey: ctx.communityKey,
       privatePracticeTemplate: template,
+      ...(liveSelection && { live: liveSelection }),
       graph: {
         installationId: hostInstallationId,
         durableScope,
@@ -1357,7 +1433,10 @@ for (const quicknet of [false, true]) test(
           "assets",
         ],
         queueConfiguration: { scope: durableScope },
-        maintenanceConfiguration: { scope: durableScope },
+        maintenanceConfiguration: live ? {
+          version: 1, scope: durableScope, name: "maintenance",
+          intervalSeconds: 60, retryDelaySeconds: 30, leaseMs: 120_000,
+        } : { scope: durableScope },
         allowedOrigins,
         secretBindings: [],
         listenAddress: "127.0.0.1:18443",
@@ -1472,6 +1551,18 @@ for (const quicknet of [false, true]) test(
       canonical(signRecord(installFirstPlan, trust, pkcs8)) + "\n",
       { mode: 0o600 },
     );
+
+    if (live) {
+      const policy = verifyRecord(signedPolicy, trust);
+      const release = await verifyWeb2BootstrapRelease(bootstrap.signed, trust);
+      const installed = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(planFile), trust);
+      assert.equal(installed.generation, 1);
+      assert.equal(installed.releaseArtifactDigest, release.artifactDigest);
+      assert.equal(policy.bootstrapArtifactDigest, release.artifactDigest);
+      assert.equal(policy.graph.migrationPlanFile, join(release.root, "migration-plan.json"));
+      await validateWeb2PolicyFeatures(policy, release);
+      await checkFreshLiveQuicknetLedger(release);
+    }
 
     const makeWizardJournal = (
       plan: Web2InstallPlan,
@@ -1891,7 +1982,19 @@ for (const quicknet of [false, true]) test(
         assert.equal(policy.bootstrapArtifactDigest, release.artifactDigest);
         assert.equal(installFirstPlan.releaseArtifactDigest, release.artifactDigest);
         assert.equal(policy.privatePractice, undefined);
-        assert.equal(policy.live, undefined);
+        if (live) {
+          assert(policy.live?.enabled);
+          assert.deepEqual(policy.live, liveSelection);
+          assert.equal((policy.graph.maintenanceConfiguration as { intervalSeconds: number }).intervalSeconds, 60);
+          assert.equal(policy.target.livePolicyDigest, undefined);
+          assert.equal(policy.target.maintenanceTransition, undefined);
+          assert.equal(policy.liveClient, undefined);
+          const direct = structuredClone(policy);
+          direct.graph.applicationBindings.push({ name: "LIVE_HOST_WALLET", text: policy.live.hostWallet });
+          await assert.rejects(validateWeb2PolicyFeatures(direct, release), /web2_live_direct_graph_binding_refused/);
+        } else {
+          assert.equal(policy.live, undefined);
+        }
         assert.equal(policy.graph.fixtureTransport, undefined);
         assert(!policy.graph.applicationBindings.some(b => b.name === "REWARDS_PROFILE_JSON"));
         const selected = policy.privatePracticeTemplate;
@@ -1924,7 +2027,7 @@ for (const quicknet of [false, true]) test(
         assert.equal(sha256Hex(bytes), release.files["migration-plan.json"]);
         const rows = JSON.parse(bytes.toString("utf8")).migrations as { name: string; sha256: string }[];
         const sql = "0030_quicknet.sql";
-        const pin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
+        const pin = quicknetPin;
         assert.deepEqual(rows.filter(row => row.name === sql).map(row => row.sha256), [pin]);
         assert.equal(release.files["sql/" + sql], pin);
         assert.equal(sha256Hex(await readFile(join(release.root, "sql", sql))), pin);
@@ -1937,10 +2040,11 @@ for (const quicknet of [false, true]) test(
         assert.equal(produced.profile.activities.rewards?.profileHash, hashJson(profile));
 
         // Even matching issuer signatures cannot supply an absent or unplanned schema.
-        for (const orphanSql of [false, true]) {
+        for (const omit of [undefined, "0030_quicknet.sql", "0029_live.sql"] as const) {
+          if (!live && omit === "0029_live.sql") continue;
           const alternate = await createMinimalBootstrap(
             await mkdtemp(join(work, "other-release-")), trust, pkcs8,
-            orphanSql ? produced.migrations : undefined, orphanSql,
+            omit ? { ...produced.migrations, liveSwarm: live } : undefined, omit,
           );
           const other = await verifyWeb2BootstrapRelease(alternate.signed, trust);
           const revised = structuredClone(policy);
@@ -1951,11 +2055,31 @@ for (const quicknet of [false, true]) test(
           revised.graph.schemaPath = join(other.root, "workerd.capnp");
           await assert.rejects(validateWeb2PolicyFeatures(
             verifyRecord(signRecord(revised, trust, pkcs8), trust), other,
-          ), /web2_quicknet_migration_required/);
+          ), omit === "0029_live.sql" ? /web2_live_migration_missing/ : /web2_quicknet_migration_required/);
         }
-        const { graph } = applyWeb2PrivatePracticeToGraph({
+        const firstSong = applyWeb2PolicyFeatures({
           ...policy.graph, directoryRuntimeBinding: JSON.stringify(deployment),
-        }, produced);
+        }, policy, installFirstPlan.draft);
+        requireLiveGraph(policy, firstSong);
+        assert(!firstSong.applicationBindings.some(b => b.name === "REWARDS_PROFILE_JSON"));
+        const { graph } = applyWeb2PrivatePracticeToGraph(firstSong, produced);
+        requireLiveGraph(policy, graph);
+        if (liveSelection) {
+          await writeFile(liveSelection.feedKeyFile, randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
+          await verifyWeb2LiveSecretCustody(graph);
+          await chmod(liveSelection.feedKeyFile, 0o644);
+          await assert.rejects(verifyWeb2LiveSecretCustody(graph));
+          await chmod(liveSelection.feedKeyFile, 0o600);
+        } else {
+          assert(!graph.applicationBindings.some(b => b.name.startsWith("LIVE_")));
+          assert(!graph.secretBindings.some(b => b.name.startsWith("LIVE_")));
+        }
+        assert.equal(graph.fixtureTransport, undefined);
+        if (live) {
+          assert.equal((graph.maintenanceConfiguration as { intervalSeconds: number }).intervalSeconds, 60);
+          assert.equal(graph.applicationBindings.find(b => b.name === "LIVE_HOST_WALLET")?.text,
+            ctx.configRev1.controller.toLowerCase());
+        }
         const raw = graph.applicationBindings.find(b => b.name === "REWARDS_PROFILE_JSON")?.text;
         assert(raw);
         assert.deepEqual(web2RewardProfile(raw), profile);
@@ -1966,9 +2090,11 @@ for (const quicknet of [false, true]) test(
         assert(actor);
         assert.equal(actor.bindings.find(b => b.name === sourceName)?.text, profile.resultSourceHash);
         assert(!actor.bindings.some(b => b.name === "RESULTS_V4_CONTRACT"));
-        assert(!graph.applicationBindings.some(b => /^(LIVE_|WEB2_REWARDS_(MEGAPOT|SIMULATED|STUDY))/.test(b.name)));
+        assert(!graph.applicationBindings.some(b => /^WEB2_REWARDS_(MEGAPOT|SIMULATED|STUDY)/.test(b.name)));
         console.log(JSON.stringify({
-          event: "fresh-quicknet-approval-4", generation: verifiedPpAct.generation,
+          event: live ? "fresh-quicknet-live-approval-4" : "fresh-quicknet-approval-4",
+          ...(live && { liveMigrationSha256: livePin }),
+          generation: verifiedPpAct.generation,
           profileHash: hashJson(profile), migrationSha256: pin, providerStarted: false,
         }));
       }

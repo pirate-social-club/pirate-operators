@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { NativeGraph } from "./full-native-config.ts";
 import { requireMaintenanceGraph } from "./web2-maintenance-transition.ts";
+import { requireLiveGraph, verifyLiveSigningPolicy } from "./web2-live-release.ts";
 import { join } from "node:path";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
@@ -81,6 +82,8 @@ export async function upgradeSigningGuard(
     // Also bind to the policy retained when the agent opened, including on generation one.
     if (body.schema === "pirate.complete-linux-web2-release/1" && Object.hasOwn(body, "requiredRoles")) {
       requireMaintenanceGraph(policy, body.graph as NativeGraph);
+      await verifyLiveSigningPolicy(policy, cfg.trust);
+      requireLiveGraph(policy, body.graph as NativeGraph);
     }
     if (policy.generation === 1) return;
     const current = await readPrivateJSON<unknown>(cfg.bindingPolicyFile, 16 * 1024 ** 2);

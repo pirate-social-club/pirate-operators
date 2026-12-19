@@ -6,6 +6,7 @@
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
+import { requireLiveGraph, type Web2LiveOptIn } from "./web2-live-release.ts";
 import { requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
@@ -199,6 +200,7 @@ export interface Web2UpgradePrepareConfiguration {
     privatePractice?: Web2PrivatePracticePolicySelection;
     extraStateRoots?: Record<string, string>;
     maintenanceIntervalSeconds?: 60;
+    live?: Web2LiveOptIn;
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -222,6 +224,7 @@ export interface Web2UpgradePrepareConfiguration {
 
 export interface Web2UpgradeReviewDiff {
   maintenanceTransition?: Web2MaintenanceTransition;
+  livePolicyDigest?: string;
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
   installationId: string;
@@ -2074,6 +2077,7 @@ export async function prepareWeb2UpgradeCandidate(
   );
   const existingLaunchRelease = verifyRecord(existingLaunch.release, trust);
   requireMaintenanceGraph(priorPolicy, existingLaunchRelease.graph);
+  requireLiveGraph(priorPolicy, existingLaunchRelease.graph);
   insist(
     existingLaunchRelease.artifactDigest === priorPolicy.bootstrapArtifactDigest &&
       existingLaunchRelease.graph.installationId === boot.installationId,
@@ -2291,6 +2295,7 @@ export async function prepareWeb2UpgradeCandidate(
     originalPlan,
     successorContainers: cfg.candidate.successorContainers,
     maintenanceIntervalSeconds: cfg.candidate.maintenanceIntervalSeconds,
+    live: cfg.candidate.live,
     ...(cfg.candidate.mirrors !== undefined
       ? { mirrors: cfg.candidate.mirrors }
       : {}),
@@ -2309,7 +2314,12 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_approval_target_digest_mismatch",
     409,
   );
-  const { maintenanceTransition } = derived.successorPolicyBody.target;
+  const { maintenanceTransition, livePolicyDigest } = derived.successorPolicyBody.target;
+  if (cfg.candidate.live !== undefined) {
+    insist(!Object.hasOwn(cfg.candidate, "extraAllowedOrigins"), "web2_prepare_live_origins_derived", 409);
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_live_approval_pin_required", 409);
+  }
   if (maintenanceTransition) {
     insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
       "web2_prepare_maintenance_approval_pin_required", 409);
@@ -2380,6 +2390,7 @@ export async function prepareWeb2UpgradeCandidate(
   await validateWeb2PolicyFeatures(
     derived.successorPolicyBody,
     derived.successorBootstrapBody,
+    primary.archive.migrationPlanBytes,
   );
 
   // Verify existing private-practice template activation (if present) against immutable original + template.
@@ -2452,6 +2463,7 @@ export async function prepareWeb2UpgradeCandidate(
   const telegramSelection = expectedTelegram ? { expectedTelegram } : {};
   const candidateParametersDigest = canonicalDigest({
     ...telegramSelection,
+    ...(cfg.candidate.live !== undefined ? { live: cfg.candidate.live } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
@@ -2782,6 +2794,7 @@ export async function prepareWeb2UpgradeCandidate(
     installationId: boot.installationId,
     origin: priorPolicy.origin,
     releaseId: approval.releaseId,
+    ...(cfg.candidate.live !== undefined ? { livePolicyDigest } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     generation: {
       originalPlan: originalPlan.generation,
