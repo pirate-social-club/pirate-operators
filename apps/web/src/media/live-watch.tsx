@@ -152,10 +152,56 @@ export function LiveWatchPage(props: {
           media.currentTime >= ranges.start(last) &&
           ranges.end(last) > tail.start ? 0 : defaultHole;
       };
+      // If a playlist stops advancing, a live follower can run out of data.
+      // Wait for a fresh edge before resyncing. Never move a paused or rewound viewer.
+      const attachedSlug = props.slug;
+      let waiting: { at: number; position: number; edge: number } | undefined;
+      const clearWait = () => { waiting = undefined; };
+      const noteWait = () => {
+        const details = player.latestLevelDetails;
+        const sync = player.liveSyncPosition;
+        if (waiting || !details?.live || media.paused || media.seeking || media.ended ||
+            media.currentTime <= 0 || sync == null || !Number.isFinite(sync) ||
+            media.currentTime < sync || details.edge - media.currentTime > player.maxLatency) return;
+        waiting = { at: performance.now(), position: media.currentTime, edge: details.edge };
+      };
+      const recoverFollower = () => {
+        if (!waiting || disposed || hls !== player) return;
+        const details = player.latestLevelDetails;
+        if (props.slug !== attachedSlug || (!attachedSlug && props.postId !== current.postId) ||
+            !details?.live || broadcast()?.state !== "live" || media.paused || media.seeking || media.ended ||
+            media.readyState > HTMLMediaElement.HAVE_CURRENT_DATA || media.currentTime !== waiting.position) {
+          clearWait();
+          return;
+        }
+        if (details.edge <= waiting.edge || details.edge - waiting.position <= player.maxLatency ||
+            performance.now() - waiting.at < 4_000) return;
+        const target = player.liveSyncPosition;
+        if (target == null || !Number.isFinite(target) || target <= waiting.position) return;
+        for (let i = 0; i < media.buffered.length; i++) {
+          if (media.buffered.start(i) <= waiting.position && media.buffered.end(i) > waiting.position + 0.25) return;
+        }
+        for (let i = 0; i < media.seekable.length; i++) {
+          if (media.seekable.start(i) <= target && target < media.seekable.end(i)) {
+            clearWait();
+            media.currentTime = target;
+            return;
+          }
+        }
+      };
+      media.addEventListener("waiting", noteWait);
+      media.addEventListener("playing", clearWait);
+      media.addEventListener("pause", clearWait);
+      media.addEventListener("seeking", clearWait);
+      player.on(Hls.Events.LEVEL_UPDATED, recoverFollower);
       media.addEventListener("seeking", restoreHole, true);
       media.addEventListener("timeupdate", checkFinalRange);
       player.on(Hls.Events.LEVEL_UPDATED, checkFinalRange);
       player.on(Hls.Events.DESTROYING, () => {
+        media.removeEventListener("waiting", noteWait);
+        media.removeEventListener("playing", clearWait);
+        media.removeEventListener("pause", clearWait);
+        media.removeEventListener("seeking", clearWait);
         media.removeEventListener("seeking", restoreHole, true);
         media.removeEventListener("timeupdate", checkFinalRange);
       });

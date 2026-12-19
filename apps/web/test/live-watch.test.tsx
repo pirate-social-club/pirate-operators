@@ -69,7 +69,7 @@ async function advance(ms = 0) {
 }
 
 async function watch() {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
   const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
   let view: Record<string, unknown> = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
   vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
@@ -96,6 +96,121 @@ async function watch() {
 function fail(player: InstanceType<typeof FakeHls>, details: string, fatal: boolean, type = "networkError") {
   player.emit(FakeHls.Events.ERROR, { type, details, fatal });
 }
+
+test.each([
+  "live", "paused", "replay", "buffered", "short rewind", "far rewind", "seeking", "resumed", "changed post",
+] as const)(
+  "a fresh edge after a long wait only resyncs a starved live follower (%s)",
+  async mode => {
+    const ui = await watch();
+    const video = ui.video()!;
+    const player = players[0]!;
+    const stop = 30.232392;
+    const rewind = mode === "short rewind" ? 16 : mode === "far rewind" ? 24 : 0;
+    let seeking = false;
+    let readyState = 4;
+    let bufferedEnd = mode === "buffered" ? stop + 8 : stop;
+    let time = stop - 1;
+    let edge = stop;
+    let paused = false;
+    const seek = vi.fn((target: number) => { time = target; });
+    const range = (end: number) => ({ length: 1, start: () => 0, end: () => end });
+    Object.defineProperties(video, {
+      currentTime: { get: () => time, set: seek },
+      paused: { get: () => paused },
+      ended: { value: false },
+      seeking: { get: () => seeking },
+      readyState: { get: () => readyState },
+      buffered: { get: () => rewind ? {
+        length: 2,
+        start: (i: number) => i ? stop - 2 : 0,
+        end: (i: number) => i ? stop : stop - rewind,
+      } : range(bufferedEnd) },
+      seekable: { get: () => range(edge) },
+    });
+    const update = (endSN: number, recipient = player) => {
+      const details = {
+        live: true, edge, endSN, targetduration: 2,
+        fragments: Array.from({ length: endSN }, (_, i) => ({
+          sn: i + 1, start: i ? edge - 2 * (endSN - i) : 0,
+          duration: i ? 2 : edge - 2 * (endSN - 1),
+        })),
+      };
+      Object.assign(recipient, { latestLevelDetails: details, liveSyncPosition: edge - 12, maxLatency: 20 });
+      recipient.emit(FakeHls.Events.LEVEL_UPDATED, { details });
+    };
+    update(16);
+    video.dispatchEvent(new Event("playing"));
+    if (rewind) {
+      seeking = true;
+      time -= rewind;
+      video.dispatchEvent(new Event("seeking"));
+      seeking = false;
+      video.dispatchEvent(new Event("seeked"));
+      video.dispatchEvent(new Event("playing"));
+    }
+    await advance(1_000);
+    time = stop - rewind;
+    readyState = 2;
+    video.dispatchEvent(new Event("timeupdate"));
+    video.dispatchEvent(new Event("waiting"));
+    ui.play.mockClear();
+    await advance(30_000);
+    update(16);
+    expect(seek).not.toHaveBeenCalled();
+
+    if (mode === "seeking") {
+      // Scrub back to the stalled position. Position equality cannot cancel the old wait.
+      seeking = true;
+      video.dispatchEvent(new Event("seeking"));
+      video.dispatchEvent(new Event("waiting"));
+      seeking = false;
+      video.dispatchEvent(new Event("seeked"));
+    }
+    if (mode === "resumed") {
+      // A second stall before the next frame must get its own four seconds.
+      readyState = 4;
+      video.dispatchEvent(new Event("playing"));
+      readyState = 2;
+      video.dispatchEvent(new Event("waiting"));
+    }
+    if (mode === "paused") {
+      paused = true;
+      video.dispatchEvent(new Event("pause"));
+    }
+    if (mode === "replay") ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    // Simulate a newer playlist without an automatic hls.js seek or a fatal error.
+    edge = stop + 32;
+    if (mode === "changed post") ui.showPost(secondPost);
+    update(32); // The old player can still deliver an update before the next metadata poll.
+    if (mode === "changed post") {
+      await advance(1_000);
+      expect(players.map(p => p.source)).toEqual([playlist(firstPost), playlist(secondPost)]);
+      expect(player.destroyed).toBe(true);
+      update(32, players[1]!);
+      expect(seek).not.toHaveBeenCalled();
+      return;
+    }
+    if (mode === "resumed") {
+      expect(seek).not.toHaveBeenCalled();
+      bufferedEnd = stop + 8;
+      readyState = 4;
+      video.dispatchEvent(new Event("playing"));
+      time += 1;
+      video.dispatchEvent(new Event("timeupdate"));
+    }
+    await advance(4_000);
+    update(32);
+    await advance(4_000);
+    expect(seek.mock.calls).toEqual(mode === "live" ? [[edge - 12]] : []);
+    expect(players).toHaveLength(1);
+    expect(player.destroyed).toBe(false);
+    expect(player.starts).toBe(0);
+    expect(ui.video()).toBe(video);
+    expect(ui.play).not.toHaveBeenCalled();
+  },
+);
 
 test.each([...manifestErrors, ...levelErrors])("a nonfatal %s keeps the player through a user pause and into replay", async details => {
   const ui = await watch();

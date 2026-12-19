@@ -73,8 +73,17 @@ const FINALIZE_TIMEOUT_MS = 20_000;
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
-// Each attempt shares a deadline across the feed and the referenced object.
 const VIEWER_READ_TIMEOUT_MS = 4_000;
+// Share the previous two-attempt budget across the whole playlist read. A
+// successful feed lookup should leave time to fetch its referenced object.
+const PLAYLIST_RETRY_DELAY_MS = 100;
+const PLAYLIST_READ_BUDGET_MS = 2 * VIEWER_READ_TIMEOUT_MS + PLAYLIST_RETRY_DELAY_MS;
+
+function viewerSignal(deadline: number) {
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) throw new CommunityError("live_playlist_unavailable", 503);
+  return AbortSignal.timeout(Math.min(remaining, VIEWER_READ_TIMEOUT_MS));
+}
 
 function validHex(value: string, length: number, name: string) {
   if (!new RegExp(`^(0x)?[0-9a-fA-F]{${length}}$`).test(value)) throw new Error(name);
@@ -913,10 +922,11 @@ export function createSwarmLiveTransport(
   }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
-  async function downloadPlaylist(broadcast: LiveBroadcastView, viewer = false) {
+  async function downloadPlaylist(broadcast: LiveBroadcastView, viewerDeadline?: number) {
+    const viewer = viewerDeadline !== undefined;
     try {
       const state = await ensurePublication(broadcast, viewer);
-      const signal = AbortSignal.timeout(viewer ? VIEWER_READ_TIMEOUT_MS : 20_000);
+      const signal = viewer ? viewerSignal(viewerDeadline) : AbortSignal.timeout(20_000);
       const reader = bee.feed.makeReader(
         new Topic(state.feedTopic), key.publicKey().address(),
         { signal },
@@ -935,7 +945,7 @@ export function createSwarmLiveTransport(
       const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
       const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
         redirect: "error",
-        signal,
+        signal: viewer ? viewerSignal(viewerDeadline) : signal,
         ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
       });
       if (!response.ok) return null;
@@ -1524,11 +1534,14 @@ export function createSwarmLiveTransport(
       wake(input.broadcast, runtime);
     },
     async readPlaylist(broadcast) {
-      const first = await downloadPlaylist(broadcast, true);
+      const deadline = performance.now() + PLAYLIST_READ_BUDGET_MS;
+      const first = await downloadPlaylist(broadcast, deadline);
       if (first) return first;
       // An admitted stream can briefly outpace the feed reader. Never retry a write here.
-      await sleep(100);
-      const retry = await downloadPlaylist(broadcast, true);
+      if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline)
+        throw new CommunityError("live_playlist_unavailable", 503);
+      await sleep(PLAYLIST_RETRY_DELAY_MS);
+      const retry = await downloadPlaylist(broadcast, deadline);
       if (!retry) throw new CommunityError("live_playlist_unavailable", 503);
       return retry;
     },
