@@ -46,7 +46,10 @@ import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
-import { KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import {
+  deriveWeb2SuccessorInputs,
+  KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S,
+} from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import {
   runWeb2UpgradeOperation,
   type Web2UpgradeOperationConfiguration,
@@ -385,6 +388,7 @@ async function stageUpgradeBee(boot: Web2BootstrapRelease, source: string, archi
 interface SyntheticFixtureOptions {
   bee?: { source?: string };
   priorGeneration?: number;
+  priorMaintenance?: NativeGraph["maintenanceConfiguration"];
   originalGeneration?: number;
   writePriorUpgradeLineage?: boolean;
   writeCurrentAdmission?: boolean;
@@ -577,7 +581,7 @@ async function createSyntheticFixture(
     probePlanFile: join(nativeRuntimeDir, "probe-plan.json"),
     readbackKeyFile: join(nativeRuntimeDir, "readback.key"),
     queueConfiguration: { scope: DURABLE_SCOPE },
-    maintenanceConfiguration: { scope: DURABLE_SCOPE },
+    maintenanceConfiguration: opts.priorMaintenance ?? { scope: DURABLE_SCOPE },
     allowedOrigins: [ORIGIN],
     requiredRoles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
     stateRoots: {
@@ -1171,6 +1175,7 @@ async function createSyntheticFixture(
 
     return {
       buildDir,
+      builtArtifacts,
       buildInputsFile,
       builtArtifactsFile,
       archiveFile,
@@ -1226,7 +1231,7 @@ async function createSyntheticFixture(
   const candidateExpiresAt =
     opts.candidateExpiresAt ?? candidateIssuedAt + TEN_YEAR_OWNER_WINDOW_MS;
   const restartDeadlineAt = opts.restartDeadlineAt ?? BASE_TIME + 3_600_000;
-  const expectedParametersDigest = canonicalDigest({
+  const approvalParameters = {
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt,
@@ -1235,7 +1240,8 @@ async function createSyntheticFixture(
     extraStateRoots: null,
     ...(opts.expectedTelegram ? { expectedTelegram: opts.expectedTelegram } : {}),
     serviceSpeech: null,
-  });
+  };
+  const expectedParametersDigest = canonicalDigest(approvalParameters);
 
   const approvalTrustFile = join(root, "external-approval", "approval-trust.json");
   await writePrivateFile(
@@ -1396,6 +1402,8 @@ async function createSyntheticFixture(
     priorReleaseRoot,
     candidateReleaseRoot,
     priorPolicyBody,
+    originalPlanBody,
+    approvalParameters,
     hostIssuer,
     approvalAuthority,
     approvalBody,
@@ -1415,6 +1423,130 @@ async function createSyntheticFixture(
 }
 
 describe("Web2 offline upgrade candidate preparation and reproducible build verification", () => {
+  it("binds a 300 to 60 second maintenance change through both preparation passes", async (t) => {
+    const prior = {
+      version: 1, scope: DURABLE_SCOPE, name: "maintenance",
+      intervalSeconds: 300, retryDelaySeconds: 30, leaseMs: 120_000,
+    };
+    const fx = await createSyntheticFixture({ priorMaintenance: prior });
+    t.after(() => fx.cleanup());
+    const { candidate, approval } = fx.config;
+    const inputs = {
+      sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE,
+      installedReleaseRoot: candidate.installedReleaseRoot, imageId: candidate.imageId,
+      builtArtifacts: fx.primaryBuild.builtArtifacts, priorPolicy: fx.priorPolicyBody,
+      originalPlan: fx.originalPlanBody, successorContainers: candidate.successorContainers,
+      issuedAt: candidate.issuedAt, expiresAt: fx.candidateExpiresAt,
+    };
+    const derived = deriveWeb2SuccessorInputs({ ...inputs, maintenanceIntervalSeconds: 60 });
+    const { targetDigest, successorPolicyBody: policy } = derived;
+    const { maintenanceTransition } = policy.target;
+    const successor = { ...prior, intervalSeconds: 60 };
+    const schedulerRoot = fx.priorPolicyBody.graph.stateRoots.scheduler;
+    assert.deepEqual(maintenanceTransition, {
+      schema: "pirate.web2-maintenance-transition/1", installationId: INSTALLATION_ID,
+      priorGeneration: 1, targetGeneration: 2, schedulerRoot,
+      priorPolicyBodyDigest: canonicalDigest(fx.priorPolicyBody), prior, successor,
+    });
+    assert.equal(policy.graph.stateRoots.scheduler, schedulerRoot);
+    assert.deepEqual(policy.graph.maintenanceConfiguration, successor);
+    assert(!("maintenancePredecessorConfiguration" in policy.graph));
+    assert(!("maintenanceTransition" in policy.graph));
+    assert.equal(targetDigest, web2TargetDigest(policy.target, policy.ingress, policy.nativeRuntimeDirectory));
+    assert.notEqual(targetDigest, fx.approvalBody.targetDigest);
+    assert.throws(() => deriveWeb2SuccessorInputs({
+      ...inputs, maintenanceIntervalSeconds: 60, extraStateRoots: { scheduler: join(fx.root, "other") },
+    }));
+
+    const following = {
+      ...inputs, priorPolicy: policy, installedReleaseRoot: join(fx.root, "releases", "next"),
+      successorContainers: inputs.successorContainers.map(c => ({ ...c, name: "pirate-web2-gen-3" })),
+    };
+    const next = deriveWeb2SuccessorInputs(following).successorPolicyBody;
+    assert.deepEqual(next.graph.maintenanceConfiguration, successor);
+    assert(!("maintenanceTransition" in next.target));
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...following, maintenanceIntervalSeconds: 60 }));
+
+    const cfg: Web2UpgradePrepareConfiguration = {
+      ...fx.config, candidate: { ...candidate, maintenanceIntervalSeconds: 60 },
+    };
+    const prepare = async (config: unknown = cfg) => {
+      await writePrivateFile(fx.configFile, JSON.stringify(config));
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    const approve = async (body: Web2ApprovedReleaseRecord) => {
+      const signed = signRecord(body, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey);
+      await writePrivateFile(fx.approvalRecordFile, JSON.stringify(signed));
+    };
+    // An ordinary approval must never authorize a clock change or silently ignore bad input.
+    for (const maintenanceIntervalSeconds of [60, 120, "60"]) {
+      await assert.rejects(prepare({ ...cfg, candidate: { ...candidate, maintenanceIntervalSeconds } }));
+    }
+    const parametersDigest = canonicalDigest({ ...fx.approvalParameters, maintenanceTransition });
+    const approved = { ...fx.approvalBody, targetDigest, parametersDigest };
+    await approve(approved);
+    const admissions = fx.signingAdmissions.map(a =>
+      a.purpose === "host-admission" || a.purpose === "install-plan" ? { ...a, targetDigest } : a);
+    for (const purpose of ["host-admission", "install-plan"]) {
+      const stale = admissions.map(a =>
+        a.purpose === purpose ? { ...a, targetDigest: fx.approvalBody.targetDigest } : a);
+      await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(stale));
+      await assert.rejects(prepare(), /web2_prepare_signing_admission_mismatch/);
+    }
+    await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(admissions));
+
+    // Each stale digest must fail even with a valid independent signature and current agent pins.
+    await approve({ ...fx.approvalBody, targetDigest });
+    await assert.rejects(prepare(), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ ...fx.approvalBody, parametersDigest });
+    await assert.rejects(prepare(), /web2_prepare_approval_target_digest_mismatch/);
+    await approve(approved);
+    for (const expectedTrustPublicKeySha256 of [undefined, "00".repeat(32)]) {
+      await assert.rejects(prepare({ ...cfg, approval: { ...approval, expectedTrustPublicKeySha256 } }));
+    }
+    await assert.rejects(prepare(fx.config));
+
+    const first = await prepare();
+    assert.equal(first.allSignaturesSupplied, false);
+    const req = await readPrivateJSON<Web2UpgradeSigningRequest>(first.outputPaths.signingRequestFile);
+    assert.deepEqual(req.successorPolicyBody, policy);
+    assert.equal(req.targetDigest, targetDigest);
+    assert.deepEqual(req.expectedSigningAdmissions, admissions);
+    assert.equal(req.unsignedControllerCommitment.targetDigest, targetDigest);
+    assert.deepEqual(req.unsignedControllerCommitment, derived.unsignedControllerCommitment);
+    const { bootstrapFile, bindingPolicyFile } = candidate.signingAdmissionPaths!;
+    const controllerApprovalFile = join(fx.root, "controller-approval.json");
+    const { trust, privateKey } = fx.hostIssuer;
+    const typed = req.controllerCommitmentTypedData;
+    const controllerApproval = {
+      schema: "pirate.web2-installation-plan-commitment/1", ...req.unsignedControllerCommitment,
+      controllerSignature: await CONTROLLER_ACCOUNT.signTypedData({
+        ...typed, message: { ...typed.message, generation: BigInt(typed.message.generation) },
+      }),
+    };
+    await writePrivateFile(controllerApprovalFile, JSON.stringify(controllerApproval));
+    const signedBootstrap = signRecord(req.successorBootstrapBody, trust, privateKey);
+    await writePrivateFile(bootstrapFile, JSON.stringify(signedBootstrap));
+    const signed = {
+      ...cfg, outputs: { outputDirectory: join(fx.root, "signed-outputs") },
+      signedInputs: {
+        successorBootstrapFile: bootstrapFile, successorPolicyFile: bindingPolicyFile, controllerApprovalFile,
+      },
+    };
+    const injected = { ...policy, graph: { ...policy.graph, maintenancePredecessorConfiguration: prior } };
+    await writePrivateFile(bindingPolicyFile, JSON.stringify(signRecord(injected, trust, privateKey)));
+    await assert.rejects(prepare(signed));
+    const signedPolicy = signRecord(req.successorPolicyBody, trust, privateKey);
+    await writePrivateFile(bindingPolicyFile, JSON.stringify(signedPolicy));
+    const second = await prepare(signed);
+    assert.equal(second.allSignaturesSupplied, true);
+    assert.equal(second.planDigest, first.planDigest);
+    const op = await readPrivateJSON<Web2UpgradeOperationConfiguration>(second.outputPaths.operationConfigFile);
+    assert.deepEqual(op.successorBootstrap, signedBootstrap);
+    assert.deepEqual(op.successorPolicy, signedPolicy);
+    assert.deepEqual(op.controllerApproval, controllerApproval);
+  });
+
   it("Bee successor refuses silent carry-forward and unselected restaging before signing", async t => {
     const fx = await createSyntheticFixture({ bee: {} });
     t.after(() => fx.cleanup());
