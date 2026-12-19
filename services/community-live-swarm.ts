@@ -1,6 +1,8 @@
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
 // media uploads use bounded parallelism while feed writes remain ordered.
+// Private writer selection and recovery filtering adapted from v26.
+import { invalidPaidWriter, readPaidLiveBatch } from "./community-live-writer.ts";
 import { captureExpired, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import { Bee, FeedIndex, PrivateKey, Topic, type FeedWriter } from "@ethersphere/bee-js";
 import { CommunityError } from "../packages/community/common.ts";
@@ -14,6 +16,11 @@ export interface SwarmLiveConfig {
   readonly feedPrivateKey: string;
   readonly nodeAuthToken?: string;
 }
+type PaidPublicationConfig = Omit<SwarmLiveConfig, "postageBatchId"> & {
+  readonly paidOwner: string;
+  readonly hostWallet: string;
+};
+type PublicationConfig = SwarmLiveConfig | PaidPublicationConfig;
 interface PublicationRow {
   communityId: string;
   broadcastId: string;
@@ -46,6 +53,7 @@ interface EventRow {
   error?: string;
 }
 interface Runtime {
+  prepaidChecked?: boolean;
   active: Map<number, Promise<void>>;
   feedQueued: Set<number>;
   feedChain: Promise<void>;
@@ -229,6 +237,7 @@ export interface SwarmConfigEnvironment {
 }
 export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
   LIVE_HOST_WALLET?: string;
+  LIVE_PAID_OWNER?: string;
 }
 export type LiveConfigKey =
   | "LIVE_HOST_WALLET"
@@ -384,6 +393,8 @@ export function swarmConfiguration(
   env: LiveConfigEnvironment,
   options?: { allowLoopbackHttp?: boolean },
 ): SwarmLiveConfig | null {
+  // Automatic configuration is fixed-batch only. Never mix selections.
+  if ("LIVE_PAID_OWNER" in env) return null;
   const state = inspectLiveConfiguration(env, options);
   if (state.status === "off") return null;
   if (state.status === "incomplete") {
@@ -393,16 +404,59 @@ export function swarmConfiguration(
   return state.swarm;
 }
 
+/** Writer configuration alone does not establish a purchase or advertise a host. */
+export function publicationConfiguration(env: LiveConfigEnvironment): PublicationConfig | null {
+  if (!("LIVE_PAID_OWNER" in env)) return swarmConfiguration(env);
+  const paidOwner = env.LIVE_PAID_OWNER;
+  const hostWallet = env.LIVE_HOST_WALLET?.trim().toLowerCase();
+  if (typeof paidOwner !== "string" || !/^0x(?!0{40}$)[0-9a-f]{40}$/.test(paidOwner) ||
+      !hostWallet || hostWallet === paidOwner || "LIVE_SWARM_POSTAGE_BATCH_ID" in env) return null;
+  // Keep all of the existing endpoint, native HTTPS, feed and token checks.
+  const state = inspectLiveConfiguration(env);
+  if (state.status !== "incomplete" || state.invalid.length || state.missing.length !== 1 ||
+      state.missing[0] !== "LIVE_SWARM_POSTAGE_BATCH_ID") return null;
+  const token = env.LIVE_SWARM_NODE_AUTH_TOKEN?.trim();
+  return { paidOwner, hostWallet, nodeUrl: env.LIVE_SWARM_NODE_URL!.trim(),
+    gatewayUrl: env.LIVE_SWARM_GATEWAY_URL!.trim(), feedPrivateKey: env.LIVE_SWARM_FEED_PRIVATE_KEY!.trim(),
+    ...(token ? { nodeAuthToken: token } : {}) };
+}
+
+// A paid writer has no fixed batch. Match its private construction snapshot
+// to the selected service. The purchase supplies the batch at admission.
+const paidWriters = new WeakMap<LiveMediaTransport, {
+  db: D1Database; bucket: R2Bucket; config: PaidPublicationConfig;
+}>();
+export function livePaidWriterMatches(
+  writer: LiveMediaTransport | undefined, env: SwarmEnvironment, owner: string,
+) {
+  const active = writer && paidWriters.get(writer);
+  if (!active || active.db !== env.DB || active.bucket !== env.MEDIA ||
+      owner !== env.LIVE_PAID_OWNER || active.config.paidOwner !== owner) return false;
+  const selected = publicationConfiguration(env);
+  if (!selected || !("paidOwner" in selected)) return false;
+  const { hostWallet, nodeUrl, gatewayUrl, feedPrivateKey, nodeAuthToken } = active.config;
+  return hostWallet === selected.hostWallet && nodeUrl === selected.nodeUrl &&
+    gatewayUrl === selected.gatewayUrl && feedPrivateKey === selected.feedPrivateKey &&
+    nodeAuthToken === selected.nodeAuthToken;
+}
+
+export function isPaidLiveWriter(writer?: LiveMediaTransport) {
+  return !!writer && paidWriters.has(writer);
+}
+
 export function createSwarmLiveTransport(
   db: D1Database,
   bucket: R2Bucket,
-  config: SwarmLiveConfig,
+  config: PublicationConfig,
   options?: {
     recoverOnStart?: boolean;
     releaseRecoveredLease?: boolean;
     waitUntil?: (promise: Promise<unknown>) => void;
   },
 ): LiveMediaTransport {
+  // Uploads and admission must retain the same batch if the caller mutates its input.
+  config = { ...config };
+  if ("paidOwner" in config && "postageBatchId" in config) invalidPaidWriter();
   const parsedKey = parseFeedPrivateKey(config.feedPrivateKey);
   if (!parsedKey) throw new Error("invalid_swarm_feed_key");
   const nodeAuthToken =
@@ -432,6 +486,32 @@ export function createSwarmLiveTransport(
     }
     return runtime;
   };
+  // A fixed writer can never pick up an admitted paid row, even if passed
+  // the public view. Check once per legacy runtime, including cold takeover.
+  async function checkPublication(broadcast: LiveBroadcastView) {
+    if (closed) throw new Error(LEASE_LOST);
+    if ("paidOwner" in config) {
+      await readPaidLiveBatch(db, broadcast, config);
+      return;
+    }
+    if ("paidAdmission" in broadcast) invalidPaidWriter();
+    const runtime = runtimeFor(broadcast);
+    if (runtime.prepaidChecked) return;
+    if (await hasAdmissionTable()) {
+      const row = await db.prepare(
+        `SELECT json_type(broadcast_json,'$.paidAdmission') AS paid FROM live_broadcasts
+         WHERE community_id=? AND broadcast_id=?`,
+      ).bind(broadcast.communityId, broadcast.id).first<{ paid: string | null }>();
+      if (row?.paid) invalidPaidWriter();
+      if (row) runtime.prepaidChecked = true;
+    }
+  }
+  async function postageFor(broadcast: LiveBroadcastView) {
+    const batch = "paidOwner" in config
+      ? await readPaidLiveBatch(db, broadcast, config) : config.postageBatchId;
+    if (closed) throw new Error(LEASE_LOST);
+    return batch;
+  }
   async function topicFor(broadcast: LiveBroadcastView) {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`pirate-live/${broadcast.communityId}/${broadcast.id}`));
     return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -469,6 +549,7 @@ export function createSwarmLiveTransport(
   }
   async function acquireLease(broadcast: LiveBroadcastView, runtime: Runtime) {
     if (closed) return false;
+    await checkPublication(broadcast);
     await ensurePublication(broadcast);
     if (closed) return false;
     runtime.leaseOwner ??= crypto.randomUUID();
@@ -593,7 +674,7 @@ export function createSwarmLiveTransport(
         if (!object) throw new Error("swarm_versioned_media_missing");
         const bytes = new Uint8Array(await object.arrayBuffer());
         const uploaded = await bee.file.upload(
-          config.postageBatchId, bytes, current.path,
+          await postageFor(broadcast), bytes, current.path,
           { contentType: current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream" },
         );
         if (closed) return;
@@ -651,7 +732,7 @@ export function createSwarmLiveTransport(
         let playlistReference: string | undefined, payload = rewritten;
         if (rewrittenBytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
           const uploadedPlaylist = await bee.file.upload(
-            config.postageBatchId, rewrittenBytes, `playlist-${current.sequence}.m3u8`,
+            await postageFor(broadcast), rewrittenBytes, `playlist-${current.sequence}.m3u8`,
             { contentType: "application/vnd.apple.mpegurl" },
           );
           playlistReference = referenceHex(uploadedPlaylist.reference);
@@ -689,7 +770,7 @@ export function createSwarmLiveTransport(
         }
         let uploadReference: string | undefined;
         try {
-          const uploaded = await writer.uploadPayload(config.postageBatchId, payload, { index });
+          const uploaded = await writer.uploadPayload(await postageFor(broadcast), payload, { index });
           uploadReference = referenceHex(uploaded.reference);
         } catch (error) {
           const uncertain = await payloadState(writer, indexHex, payloadHash);
@@ -1090,6 +1171,7 @@ export function createSwarmLiveTransport(
   async function reconcileAdmission(broadcast: LiveBroadcastView) {
     if (!(await admissionAuthorityPreparing(broadcast))) return;
     if (!(await playlistAdmissionReady(broadcast))) return;
+    await checkPublication(broadcast);
     const now = Date.now();
     await db.prepare(
       `UPDATE live_broadcasts SET admission_state='live', admitted_at_ms=?, revision=revision+1, updated_at_ms=?
@@ -1110,7 +1192,8 @@ export function createSwarmLiveTransport(
             await reconcileAdmission(broadcast);
             if (!runtime.admissionRetryNeeded) return;
             retryDelayMs = 250;
-          } catch {
+          } catch (error) {
+            if (error instanceof CommunityError && error.code === "live_paid_writer_invalid") return;
             await recoverySleep(retryDelayMs);
             if (closed) return;
             retryDelayMs = Math.min(2_000, retryDelayMs * 2);
@@ -1235,6 +1318,7 @@ export function createSwarmLiveTransport(
   }
 
   async function resume(broadcast: Recoverable, revision: number, captureId: string) {
+    await checkPublication(broadcast);
     const capture = broadcast.hostCapture;
     const snapshot = await recordingBoundary(broadcast);
     if (!capture || !snapshot || snapshot.alreadyClosed || snapshot.state.finalSequence !== undefined ||
@@ -1342,7 +1426,7 @@ export function createSwarmLiveTransport(
         const bytes = new TextEncoder().encode(expected);
         let payload = expected;
         if (bytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
-          const reference = referenceHex(await bee.file.upload(config.postageBatchId, bytes, `playlist-${sequence}.m3u8`,
+          const reference = referenceHex(await bee.file.upload(await postageFor(broadcast), bytes, `playlist-${sequence}.m3u8`,
             { contentType: "application/vnd.apple.mpegurl" }));
           payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference });
         }
@@ -1358,7 +1442,7 @@ export function createSwarmLiveTransport(
         if (!claim.meta.changes) return;
         revision++;
         try {
-          await writer.uploadPayload(config.postageBatchId, payload, { index: next });
+          await writer.uploadPayload(await postageFor(broadcast), payload, { index: next });
         } catch {
           // Only verified readback below can turn an uncertain send into a replay.
         }
@@ -1393,27 +1477,64 @@ export function createSwarmLiveTransport(
     ]);
   }
 
+  // Recovery mutates ordering and can remove completed replays. Seek by the
+  // last fetched key rather than offset, and count only eligible broadcasts.
+  async function* recoveryCandidates() {
+    const selected = new Set<string>();
+    let rejected: CommunityError | undefined;
+    let cursor: [number, number, string, string] = [-1, 0, "", ""];
+    while (!closed && selected.size < 25) {
+      const page = await db.prepare(
+        `SELECT broadcast_json,revision,admission_state,admission_state='ended' AS ended,
+                updated_at_ms,community_id,broadcast_id FROM live_broadcasts
+         WHERE (admission_state IN ('preparing','live')
+            OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1))
+           AND ((admission_state='ended'),updated_at_ms,community_id,broadcast_id) > (?,?,?,?)
+         ORDER BY ended,updated_at_ms,community_id,broadcast_id LIMIT 25`,
+      ).bind(...cursor).all<{
+        broadcast_json: string; revision: number; admission_state: string; ended: number;
+        updated_at_ms: number; community_id: string; broadcast_id: string;
+      }>();
+      for (const row of page.results) {
+        if (closed) return;
+        cursor = [row.ended, row.updated_at_ms, row.community_id, row.broadcast_id];
+        const key = JSON.stringify([row.community_id, row.broadcast_id]);
+        if (selected.has(key)) continue;
+        let broadcast: Recoverable | null;
+        try {
+          broadcast = recoveredBroadcast(JSON.parse(row.broadcast_json));
+        } catch {
+          continue;
+        }
+        if (!broadcast || ("paidAdmission" in broadcast) !== ("paidOwner" in config)) continue;
+        try {
+          // Validate the row we selected, never a different broadcast named by stale JSON.
+          if ("paidOwner" in config &&
+              (broadcast.communityId !== row.community_id || broadcast.id !== row.broadcast_id)) invalidPaidWriter();
+          await checkPublication(broadcast);
+        } catch (error) {
+          if (!(error instanceof CommunityError && error.code === "live_paid_writer_invalid")) throw error;
+          rejected ??= error;
+          continue;
+        }
+        selected.add(key);
+        yield { broadcast, row };
+        if (selected.size === 25) break;
+      }
+      if (page.results.length < 25) break;
+    }
+    // Preserve the caller's failure signal after other eligible work ran.
+    if (rejected) throw rejected;
+  }
+
   async function recoverActiveBroadcasts() {
     if (closed) return;
     const table = await db.prepare(
       `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
     ).first<Record<string, unknown>>();
     if (!table) return;
-    const rows = await db.prepare(
-      `SELECT broadcast_json,revision,admission_state FROM live_broadcasts
-       WHERE admission_state IN ('preparing','live')
-          OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1)
-       ORDER BY admission_state='ended',updated_at_ms LIMIT 25`,
-    ).all<Record<string, unknown>>();
-    for (const row of rows.results) {
+    for await (const { broadcast, row } of recoveryCandidates()) {
       if (closed) return;
-      let broadcast: Recoverable | null = null;
-      try {
-        broadcast = recoveredBroadcast(JSON.parse(String(row.broadcast_json)));
-      } catch {
-        continue;
-      }
-      if (!broadcast) continue;
       if (broadcast.replayPending) {
         await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
         continue;
@@ -1461,17 +1582,20 @@ export function createSwarmLiveTransport(
         try {
           await recoverActiveBroadcasts();
           return;
-        } catch {
+        } catch (error) {
+          // A rejected binding cannot be repaired by retrying the startup scan.
+          if (error instanceof CommunityError && error.code === "live_paid_writer_invalid") return;
           await recoverySleep(retryDelayMs);
           retryDelayMs = Math.min(2_000, retryDelayMs * 2);
         }
       }
     })().catch(() => undefined);
-  return {
+  const transport: LiveMediaTransport = {
     mode: "swarm",
     playback: "direct-gateway",
     resume,
     async accept(raw) {
+      await checkPublication(raw.broadcast);
       const input = await continueUpload(raw);
       const runtime = runtimeFor(input.broadcast);
       const state = await ensurePublication(input.broadcast);
@@ -1611,13 +1735,16 @@ export function createSwarmLiveTransport(
       throw new CommunityError("live_media_unavailable", 503);
     },
     async status(broadcast) {
+      await checkPublication(broadcast);
       const state = await ensurePublication(broadcast);
       return summarize(await events(broadcast), state);
     },
     async admissionReady(broadcast) {
+      await checkPublication(broadcast);
       return playlistAdmissionReady(broadcast);
     },
     async journal(broadcast) {
+      await checkPublication(broadcast);
       const runtime = runtimeFor(broadcast);
       const state = await ensurePublication(broadcast);
       const rows = await events(broadcast);
@@ -1664,6 +1791,7 @@ export function createSwarmLiveTransport(
       await waitForRuntime(runtime);
     },
     async finalize(broadcast, captureId) {
+      await checkPublication(broadcast);
       const fence = captureId ? `AND EXISTS (SELECT 1 FROM live_broadcasts
         WHERE community_id=? AND broadcast_id=? AND json_extract(broadcast_json,'$.hostCapture.id')=?)` : "";
       const args = captureId ? [broadcast.communityId, broadcast.id, captureId] : [];
@@ -1728,10 +1856,13 @@ export function createSwarmLiveTransport(
     },
     recover: recoverActiveBroadcasts,
     close() {
+      paidWriters.delete(transport);
       closed = true;
       for (const runtime of runtimes.values()) runtime.wakeResolve();
     },
   };
+  if ("paidOwner" in config) paidWriters.set(transport, { db, bucket, config });
+  return transport;
 }
 
 type SwarmEnvironment = LiveConfigEnvironment & {

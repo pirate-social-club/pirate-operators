@@ -1,3 +1,6 @@
+// Host start and private purchase binding adapted from the v26 live service.
+import { readPaidLiveBatch } from "./community-live-writer.ts";
+import { checkedPurchase, type LiveStartAdmission, type PurchaseBinding } from "./community-live-start.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -6,7 +9,7 @@ import {
   type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { CommunityError, exact, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
+import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   LIVE_BROADCAST_VERSION,
@@ -18,6 +21,8 @@ import {
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import {
   configuredSwarmLiveTransport,
+  isPaidLiveWriter,
+  livePaidWriterMatches,
   inspectLiveConfiguration,
   reportIncompleteLiveConfiguration,
   type LiveConfigEnvironment,
@@ -47,8 +52,9 @@ interface LiveAuthorityRuntime {
 }
 type LiveAuthority = () => Promise<LiveAuthorityRuntime>;
 
-type StoredLiveSetup = LiveSetupView;
+type StoredLiveSetup = LiveSetupView & { paidOwner?: string };
 type StoredLiveBroadcast = LiveBroadcastView & {
+  paidAdmission?: PurchaseBinding;
   authorId?: string;
   hostCapture?: HostCapture;
   recovery?: unknown;
@@ -58,6 +64,27 @@ type StoredLiveBroadcast = LiveBroadcastView & {
 
 const REPLAY_HOURS = 72;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// An empty POST can reach a Worker as a stream with no bytes.
+async function requireEmptyPost(request: Request) {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (value.byteLength) {
+        void reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } catch {
+    // An interrupted body cannot prove an empty request.
+  } finally {
+    reader.releaseLock();
+  }
+  throw new CommunityError("invalid_request", 400);
+}
 
 function key(communityId: string, id: string) {
   return `live/${communityId}/setup/${id}.json`;
@@ -116,6 +143,7 @@ function validBroadcast(value: StoredLiveBroadcast | null): StoredLiveBroadcast 
     typeof value.replayUntilMs !== "number"
   )
     return null;
+  if (Object.hasOwn(value, "paidAdmission") && value.mediaTransport !== "swarm") return null;
   const slug = value.slug ?? liveSlug(value.title, value.postId);
   return { ...value, slug, postPath: livePostPath(slug), mediaTransport: value.mediaTransport ?? "local-service" };
 }
@@ -143,8 +171,12 @@ async function liveBroadcastTableExists(db: D1Database) {
   ).first<Record<string, unknown>>();
   return !!row;
 }
+// R2 predates paid admission. Only a D1 winner may carry a purchase.
+function legacyBroadcast(value: StoredLiveBroadcast | null) {
+  return value && !Object.hasOwn(value, "paidAdmission") ? validBroadcast(value) : null;
+}
 async function legacyBroadcastById(bucket: R2Bucket, communityId: string, id: string) {
-  return validBroadcast(await readJson<StoredLiveBroadcast>(bucket, broadcastKey(communityId, id)));
+  return legacyBroadcast(await readJson<StoredLiveBroadcast>(bucket, broadcastKey(communityId, id)));
 }
 async function legacyBroadcastByPostId(bucket: R2Bucket, communityId: string, postId: string) {
   const pointer = await readJson<{ id?: unknown }>(bucket, `live/${communityId}/post/${postId}/broadcast.json`);
@@ -182,26 +214,40 @@ async function legacyLiveBroadcasts(bucket: R2Bucket, communityId: string) {
   do {
     const page: R2Objects = await bucket.list({ prefix: `live/${communityId}/broadcast/`, delimiter: "/", cursor });
     for (const prefix of page.delimitedPrefixes) {
-      const stored = validBroadcast(await readJson<StoredLiveBroadcast>(bucket, prefix + "broadcast.json"));
+      const stored = legacyBroadcast(await readJson<StoredLiveBroadcast>(bucket, prefix + "broadcast.json"));
       if (stored?.communityId === communityId) rows.push(stored);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return rows;
 }
+function boundAuthority(row: Record<string, unknown> | null) {
+  const result = authorityFromRow(row);
+  if (!row) return null;
+  const broadcast = result?.broadcast;
+  if (broadcast && !Object.hasOwn(broadcast, "paidAdmission")) return result;
+  insist(broadcast && broadcast.id === row.broadcast_id && broadcast.accountId === row.account_id &&
+    broadcast.communityId === row.community_id && broadcast.setupId === row.setup_id &&
+    broadcast.postId === row.post_id &&
+    (broadcast.state === "live") === (row.admission_state === "preparing" || row.admission_state === "live"),
+    "live_purchase_required", 409);
+  return result;
+}
 async function broadcastAuthority(db: D1Database, communityId: string, id: string) {
   if (!(await liveBroadcastTableExists(db))) return null;
   const row = await db.prepare(
-    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
+    `SELECT community_id,broadcast_id,setup_id,account_id,post_id,admission_state,broadcast_json,revision
+     FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`,
   ).bind(communityId, id).first<Record<string, unknown>>();
-  return authorityFromRow(row);
+  return boundAuthority(row);
 }
 async function broadcastAuthorityBySetup(db: D1Database, communityId: string, setupId: string) {
   if (!(await liveBroadcastTableExists(db))) return null;
   const row = await db.prepare(
-    `SELECT admission_state,broadcast_json,revision FROM live_broadcasts WHERE community_id=? AND setup_id=?`,
+    `SELECT community_id,broadcast_id,setup_id,account_id,post_id,admission_state,broadcast_json,revision
+     FROM live_broadcasts WHERE community_id=? AND setup_id=?`,
   ).bind(communityId, setupId).first<Record<string, unknown>>();
-  return authorityFromRow(row);
+  return boundAuthority(row);
 }
 async function visibleBroadcastAuthority(db: D1Database, communityId: string, column: "post_id" | "slug", value: string) {
   if (!(await liveBroadcastTableExists(db))) return null;
@@ -276,6 +322,7 @@ export function liveHostWallet(env: { LIVE_HOST_WALLET?: string }) {
  * the designated host. Partial or invalid configuration reports privately and
  * leaves Go live hidden. */
 export function isLiveHost(env: LiveConfigEnvironment, wallet: string | undefined) {
+  if ("LIVE_PAID_OWNER" in env) return false;
   const state = inspectLiveConfiguration(env);
   if (state.status === "incomplete") {
     reportIncompleteLiveConfiguration(env, state);
@@ -291,6 +338,7 @@ function requireLiveHost(
   session: AccountSession,
   ports: LiveAuthorityRuntime["ports"],
 ) {
+  insist(!("LIVE_PAID_OWNER" in env) && !isPaidLiveWriter(ports.liveTransport), "live_unavailable", 403);
   if (ports.allowLocalDiskFixture === true) {
     const host = liveHostWallet(env);
     insist(host, "live_unavailable", 403);
@@ -306,6 +354,23 @@ function requireLiveHost(
   insist(session.wallet.toLowerCase() === state.hostWallet, "live_host_only", 403);
   insist(ports.liveTransport, "live_swarm_transport_unavailable", 503);
 }
+function requirePaidHost(env: LiveEnv, session: AccountSession, transport: LiveMediaTransport | undefined) {
+  const hostWallet = liveHostWallet(env);
+  insist(hostWallet && session.wallet.toLowerCase() === hostWallet, "live_host_only", 403);
+  const paidOwner = env.LIVE_PAID_OWNER;
+  insist(paidOwner && livePaidWriterMatches(transport, env, paidOwner), "live_purchase_required", 409);
+  return { hostWallet, paidOwner };
+}
+
+function requireSetupHost(
+  env: LiveEnv, session: AccountSession, ports: LiveAuthorityRuntime["ports"], reader?: LiveStartAdmission,
+) {
+  if (!("LIVE_PAID_OWNER" in env) && reader === undefined) return requireLiveHost(env, session, ports);
+  insist(reader && typeof reader.read === "function" && reader.owner === env.LIVE_PAID_OWNER,
+    "live_paid_reader_unavailable", 503);
+  requirePaidHost(env, session, ports.liveTransport);
+}
+
 async function resolveLivePorts(
   env: LiveEnv,
   authority: LiveAuthority,
@@ -341,6 +406,7 @@ function hostView(row: StoredLiveBroadcast) {
   const {
     hostCapture,
     recovery: _recovery,
+    paidAdmission: _paidAdmission,
     replayMediaCleanedAtMs: _cleanedAt,
     replayCleanupAttempts: _cleanupAttempts,
     ...view
@@ -371,7 +437,9 @@ export async function findLiveBroadcastBySlug(
   const authority = await visibleBroadcastAuthority(db, communityId, "slug", slug);
   const legacy = authority ? null : await legacyBroadcastBySlug(bucket, communityId, slug);
   if (legacy) await adoptLegacyBroadcast(db, legacy);
-  return authority?.broadcast ?? legacy;
+  const row = authority?.broadcast ?? legacy;
+  if (row && Object.hasOwn(row, "paidAdmission")) return hostView(row);
+  return row;
 }
 
 /** List admitted broadcasts, carrying forward publicly admitted pre-authority R2 rows. */
@@ -422,9 +490,8 @@ export async function liveFeedPosts(
   }));
 }
 
-/** Live setup and broadcast publication for the community's designated host.
- * Pirate pays for storage centrally, so there is no host payment step; media
- * go to Swarm when a transport is configured, otherwise to service objects. */
+/** Paid starts require an explicitly injected, independently verifying server reader.
+ * Neither configuration nor an observation from a client grants admission. */
 export async function communityLiveApi(
   request: Request,
   env: LiveEnv,
@@ -432,6 +499,7 @@ export async function communityLiveApi(
   reply: (body: unknown, status?: number) => Response,
   authority: LiveAuthority,
   now: () => number = Date.now,
+  paidStart?: LiveStartAdmission,
 ) {
   const url = new URL(request.url);
   const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
@@ -501,12 +569,15 @@ export async function communityLiveApi(
   if (url.pathname === "/api/live/active") {
     insist(request.method === "GET", "method_not_allowed", 405);
     const session = await accountSession(request, env.DB, context);
-    requireLiveHost(env, session, livePorts);
-    const row = authorityFromRow(await env.DB.prepare(
-      `SELECT broadcast_json, revision, admission_state FROM live_broadcasts
+    if ("LIVE_PAID_OWNER" in env) requirePaidHost(env, session, configuredTransport);
+    else requireLiveHost(env, session, livePorts);
+    const row = boundAuthority(await env.DB.prepare(
+      `SELECT community_id,broadcast_id,setup_id,account_id,post_id,broadcast_json,revision,admission_state FROM live_broadcasts
        WHERE community_id=? AND account_id=? AND admission_state='live' LIMIT 1`,
     ).bind(context.communityId, session.account_id).first<Record<string, unknown>>());
     const b = row?.broadcast;
+    if (b && (Object.hasOwn(b, "paidAdmission") || "LIVE_PAID_OWNER" in env))
+      await readPaidLiveBatch(env.DB, b, requirePaidHost(env, session, configuredTransport));
     const active = row && b?.hostCapture && b.mediaTransport === "swarm" && !captureExpired(b.hostCapture, nowMs)
       ? { id: b.id, title: b.title, revision: row.revision, interrupted: !!hostView(b).interrupted } : null;
     const response = reply({ active });
@@ -517,7 +588,7 @@ export async function communityLiveApi(
   if (url.pathname === "/api/live/setup") {
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
-    requireLiveHost(env, session, livePorts);
+    requireSetupHost(env, session, livePorts, paidStart);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -525,23 +596,54 @@ export async function communityLiveApi(
     const title = text(body.title, 300).trim();
     insist(title, "invalid_request", 400);
     const idemKey = requestKey(context.communityId, session.account_id, requestId);
-    const existingPointer = await readJson<{ id?: unknown }>(env.MEDIA, idemKey);
-    if (existingPointer && typeof existingPointer.id === "string") {
-      const existing = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, existingPointer.id)));
-      insist(existing, "live_setup_not_found", 404);
-      return reply({ setup: setupView(existing, nowMs) });
+    // Claim the paid setup ID before writing the setup.
+    // A retry can complete an interrupted write using the winning request.
+    let id: string = crypto.randomUUID(), created = nowMs, status = 201;
+    if (paidStart) {
+      const claim = { id, host: session.wallet.toLowerCase(), owner: paidStart.owner, created, titleHash: hashJson(title) };
+      const won = await env.MEDIA.put(idemKey, JSON.stringify(claim), {
+        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+      });
+      if (!won) {
+        const prior = await readJson<typeof claim>(env.MEDIA, idemKey);
+        insist(prior && prior.host === claim.host && prior.owner === claim.owner &&
+          prior.titleHash === claim.titleHash && typeof prior.id === "string" && /^[a-f0-9-]{36}$/.test(prior.id) &&
+          Number.isSafeInteger(prior.created), "live_setup_conflict", 409);
+        id = prior.id;
+        created = prior.created;
+        status = 200;
+      }
+    } else {
+      const existingPointer = await readJson<{ id?: unknown }>(env.MEDIA, idemKey);
+      if (existingPointer && typeof existingPointer.id === "string") {
+        const existing = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, existingPointer.id)));
+        insist(existing, "live_setup_not_found", 404);
+        insist(existing.paidOwner === undefined, "live_setup_conflict", 409);
+        return reply({ setup: setupView(existing, nowMs) });
+      }
     }
-    const id = crypto.randomUUID();
     const stored: StoredLiveSetup = {
       schema: LIVE_VERSION,
+      ...(paidStart ? { paidOwner: paidStart.owner } : {}),
       id,
       communityId: context.communityId,
       accountId: session.account_id,
       title,
       replayHours: REPLAY_HOURS,
-      createdAtMs: nowMs,
-      updatedAtMs: nowMs,
+      createdAtMs: created,
+      updatedAtMs: created,
     };
+    if (paidStart) {
+      const setupKey = key(context.communityId, id);
+      await env.MEDIA.put(setupKey, JSON.stringify(stored), {
+        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+      });
+      const saved = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, setupKey));
+      insist(saved && saved.id === id && saved.communityId === context.communityId &&
+        saved.accountId === session.account_id && saved.title === title &&
+        saved.paidOwner === paidStart.owner && saved.createdAtMs === created, "live_setup_conflict", 409);
+      return reply({ setup: setupView(saved, nowMs) }, status);
+    }
     await writeJson(env.MEDIA, key(context.communityId, id), stored);
     await writeJson(env.MEDIA, idemKey, { id });
     return reply({ setup: setupView(stored, nowMs) }, 201);
@@ -559,18 +661,59 @@ export async function communityLiveApi(
       "live_setup_not_found",
       404,
     );
+    insist(stored.id === id, "live_setup_not_found", 404);
+    if (setupItem[2]) insist(request.method === "POST", "method_not_allowed", 405);
+    if (setupItem[2] || paidStart || "LIVE_PAID_OWNER" in env)
+      requireSetupHost(env, session, livePorts, paidStart);
+    insist(stored.paidOwner === paidStart?.owner, "live_purchase_required", 409);
     if (!setupItem[2]) {
       insist(read, "method_not_allowed", 405);
       return reply({ setup: setupView(stored, nowMs) });
     }
-    insist(request.method === "POST", "method_not_allowed", 405);
-    requireLiveHost(env, session, livePorts);
+    if (paidStart) {
+      await requireEmptyPost(request);
+      insist(captureId, "live_capture_changed", 409);
+    }
+    const binding = { communityId: context.communityId, setupId: id,
+      accountId: session.account_id, hostWallet: session.wallet.toLowerCase() };
+    // Keep observation deadlines in memory only. Legacy adoption, a queued
+    // INSERT or a delayed retry lookup can outlive the last verified read.
+    let validThrough = 0;
+    const readPurchase = (reader: LiveStartAdmission) => checkedPurchase({
+      owner: reader.owner,
+      async read(scope) {
+        const p = await reader.read(scope);
+        if (p) validThrough = Math.min(p.verifiedAt + 60_000, p.observedAt + 60_000, p.fundedUntilMs - 1);
+        return p;
+      },
+    }, binding, now);
+    const paid = paidStart === undefined ? undefined : await readPurchase(paidStart);
+    const checkExisting = (row: StoredLiveBroadcast) => {
+      if (paid || Object.hasOwn(row, "paidAdmission")) {
+        requireSetupHost(env, session, livePorts, paidStart);
+        const saved = row.paidAdmission;
+        insist(paid && now() <= validThrough && saved?.binding === paid.binding &&
+          saved.order === paid.order && saved.tx === paid.tx && saved.batch === paid.batch &&
+          saved.writer?.schema === paid.writer.schema && saved.writer.digest === paid.writer.digest &&
+          saved.writer.batchId === paid.writer.batchId &&
+          row.accountId === session.account_id && row.setupId === id && row.communityId === context.communityId,
+          "live_purchase_required", 409);
+        // Only the current capture can recover a lost start reply. A retry
+        // must neither attach a capture to an old row nor renew its lease.
+        insist(row.hostCapture && row.hostCapture.id === captureId, "live_capture_changed", 409);
+        if (row.state === "live") {
+          insist(!captureExpired(row.hostCapture, Date.now()), "live_capture_expired", 409);
+        }
+      }
+      return hostView(row);
+    };
     const current = setupView(stored, nowMs);
     const authorityTable = await liveBroadcastTableExists(env.DB);
     if (authorityTable) {
       const existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
-      if (existingAuthority) return reply({ setup: current, broadcast: hostView(existingAuthority.broadcast) });
+      if (existingAuthority) return reply({ setup: current, broadcast: checkExisting(existingAuthority.broadcast) });
     } else {
+      insist(!paid, "live_admission_migration_required", 503);
       const pointer = await readJson<{ id?: unknown }>(env.MEDIA, `live/${context.communityId}/setup/${id}/broadcast.json`);
       if (pointer && typeof pointer.id === "string") {
         const existing = await legacyBroadcastById(env.MEDIA, context.communityId, pointer.id);
@@ -586,6 +729,7 @@ export async function communityLiveApi(
       schema: LIVE_BROADCAST_VERSION,
       id: broadcastId,
       setupId: id,
+      ...(paid ? { paidAdmission: paid } : {}),
       authorId: session.author_id,
       communityId: context.communityId,
       accountId: session.account_id,
@@ -607,18 +751,41 @@ export async function communityLiveApi(
     for (const legacy of await legacyLiveBroadcasts(env.MEDIA, context.communityId))
       await adoptLegacyBroadcast(env.DB, legacy);
     const upgradedExisting = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
-    if (upgradedExisting) return reply({ setup: current, broadcast: hostView(upgradedExisting.broadcast) });
+    if (upgradedExisting) return reply({ setup: current, broadcast: checkExisting(upgradedExisting.broadcast) });
     const active = await env.DB.prepare(
       `SELECT broadcast_id FROM live_broadcasts WHERE community_id=? AND admission_state IN ('preparing','live') LIMIT 1`,
     ).bind(context.communityId).first<Record<string, unknown>>();
+    if (active && paid) {
+      // A simultaneous same-setup insert may have won after the first lookup.
+      const winner = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+      if (winner) return reply({ setup: current, broadcast: checkExisting(winner.broadcast) });
+    }
     insist(!active, "live_broadcast_active", 409);
+    if (paidStart) {
+      const fresh = await readPurchase(paidStart);
+      insist(paid && paid.binding === fresh.binding, "live_purchase_required", 409);
+      requireSetupHost(env, session, livePorts, paidStart);
+    }
+    // Compare and consume in the INSERT itself. Never reserve a claim in a
+    // preceding write that can outlive a failed or competing admission.
+    // Start the paid heartbeat window in the winning statement, after both
+    // purchase reads, legacy adoption and any wait for the database writer.
+    const values = paid ? `SELECT ?,?,?,?,?,?,?,'preparing',
+        json_set(?, '$.hostCapture.lastAtMs', CAST(unixepoch('subsec') * 1000 AS INTEGER)),0,?,?
+      WHERE CAST(unixepoch('subsec') * 1000 AS INTEGER) <= ?
+        AND NOT EXISTS (SELECT 1 FROM live_broadcasts
+        WHERE json_extract(broadcast_json,'$.paidAdmission.order')=?
+           OR json_extract(broadcast_json,'$.paidAdmission.tx')=?
+           OR json_extract(broadcast_json,'$.paidAdmission.batch')=?)`
+      : "VALUES (?,?,?,?,?,?,?,'preparing',?,0,?,?)";
     await env.DB.prepare(
       `INSERT OR IGNORE INTO live_broadcasts
        (community_id,broadcast_id,setup_id,account_id,author_id,post_id,slug,admission_state,broadcast_json,revision,created_at_ms,updated_at_ms)
-       VALUES (?,?,?,?,?,?,?,'preparing',?,0,?,?)`,
+       ${values}`,
     ).bind(
       context.communityId, broadcastId, id, session.account_id, session.author_id ?? null,
       postId, slug, JSON.stringify(broadcast), nowMs, nowMs,
+      ...(paid ? [validThrough, paid.order, paid.tx, paid.batch] : []),
     ).run();
     const admittedAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
     if (!admittedAuthority) {
@@ -626,9 +793,10 @@ export async function communityLiveApi(
         `SELECT broadcast_id FROM live_broadcasts WHERE community_id=? AND admission_state IN ('preparing','live') LIMIT 1`,
       ).bind(context.communityId).first<Record<string, unknown>>();
       insist(!conflictingActive, "live_broadcast_active", 409);
+      insist(!paid, "live_purchase_required", 409);
       insist(false, "live_broadcast_not_found", 404);
     }
-    return reply({ setup: current, broadcast: hostView(admittedAuthority.broadcast) },
+    return reply({ setup: current, broadcast: checkExisting(admittedAuthority.broadcast) },
       admittedAuthority.broadcast.id === broadcastId ? 201 : 200);
   }
 
@@ -645,10 +813,20 @@ export async function communityLiveApi(
     "live_broadcast_not_found",
     404,
   );
+  // Resume, heartbeat, status, upload and End follow the private winning row.
+  // Recovery never tries to reconstruct a purchase from an observation.
+  const paidRow = Object.hasOwn(stored, "paidAdmission");
+  if (paidRow) {
+    const selection = requirePaidHost(env, session, configuredTransport);
+    await readPaidLiveBatch(env.DB, stored, selection);
+    insist(livePaidWriterMatches(configuredTransport, env, selection.paidOwner), "live_purchase_required", 409);
+  } else if (stored.mediaTransport === "swarm") {
+    insist(!("LIVE_PAID_OWNER" in env) && !isPaidLiveWriter(configuredTransport), "live_purchase_required", 409);
+  }
   const capture = stored.hostCapture;
   if (broadcastItem?.[2] === "/resume") {
     insist(request.method === "POST", "method_not_allowed", 405);
-    requireLiveHost(env, session, livePorts);
+    if (!paidRow) requireLiveHost(env, session, livePorts);
     const body = object(await jsonBody(request));
     exact(body, ["revision"]);
     insist(captureId && typeof body.revision === "number" && Number.isSafeInteger(body.revision), "invalid_request", 400);
@@ -685,7 +863,7 @@ export async function communityLiveApi(
   if (!read && capture) insist(capture.id === captureId, "live_capture_changed", 409);
   if (broadcastItem?.[2] === "/heartbeat") {
     insist(request.method === "POST", "method_not_allowed", 405);
-    requireLiveHost(env, session, livePorts);
+    if (!paidRow) requireLiveHost(env, session, livePorts);
     const body = object(await jsonBody(request));
     exact(body, ["failed"]);
     insist(typeof body.failed === "boolean", "invalid_request", 400);
