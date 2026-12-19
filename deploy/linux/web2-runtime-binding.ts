@@ -12,6 +12,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 /** One-time host binding AFTER the Wizard retains its genuine enrollment.
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
+import { policyMaintenance, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
@@ -115,7 +116,7 @@ export interface Web2RuntimeBindingPolicy {
   origin: string;
   hostFingerprint: string;
   graph: Omit<NativeGraph, "directoryRuntimeBinding">;
-  target: InstalledTarget;
+  target: InstalledTarget & { maintenanceTransition?: Web2MaintenanceTransition };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The
    * managed registration may appear only after the original registration
@@ -287,6 +288,7 @@ export async function validateWeb2PolicyFeatures(
   policy: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
 ) {
+  policyMaintenance(policy);
   if (policy.generation === 1 &&
       (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
@@ -382,13 +384,12 @@ export async function validateWeb2PolicyFeatures(
  * can silently omit a selected feature. */
 export function applyWeb2PolicyFeatures(
   baseGraph: NativeGraph,
-  policy: Pick<
-    Web2RuntimeBindingPolicy,
-    "privatePractice" | "telegram" | "live" | "pirateNames"
-  >,
+  policy: Web2RuntimeBindingPolicy,
   draft: LinuxWeb2Draft,
 ): NativeGraph {
-  let graph = baseGraph;
+  const clock = policyMaintenance(policy);
+  assert(!Object.hasOwn(baseGraph, "maintenancePredecessorConfiguration"), "web2_maintenance_direct_binding");
+  let graph = clock ? { ...baseGraph, maintenancePredecessorConfiguration: clock.prior } : baseGraph;
   if (policy.privatePractice)
     graph = applyWeb2PrivatePracticeToGraph(
       graph,
@@ -435,6 +436,7 @@ export async function createWeb2RuntimeBinder(
     policy: input.policy,
   });
   const policy = verifyRecord(captured.policy, captured.trust);
+  policyMaintenance(policy);
   const chain = ownWeb2ChainAuthority({
     ...input.chain,
     ...(policy.privatePractice

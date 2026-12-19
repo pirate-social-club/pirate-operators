@@ -6,7 +6,36 @@ This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upg
 
 For an installation whose migration ledger ends at the reviewed `0028_study_grader_v5.sql` and has no earlier Live migrations, a Live-enabled release appends `0029_live.sql`. It adds the Live tables and indexes without rebuilding existing tables. A fresh Web2 release with Study v5 and Live uses the same sequence. The operator must also enable Live in the signed policy and provision the required service settings.
 
-Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. To return to the earlier schema after applying `0029`, use the verified pre-migration backup and restore procedure below.
+For a combined Live and Quicknet testnet release, review the migration
+profile `live-quicknet-after-study-v1`. It requires the existing manual
+rewards, closure snapshot and claim expiry migrations and the Study v5 ledger described
+above. It appends `0029_live.sql` and `0030_quicknet.sql` together. The
+second migration adds two nullable columns to `reward_inventory` and creates
+the empty `reward_anchor_slots` table. Check the ordered pair and schema
+equivalence in the preparation output. Check the inherited Dance selection
+in the offline Live plan under `migrationTransition.requiresPrivateDance`. Scope the
+independent approval to this profile. A database that already has Live
+cannot use this pair to add Quicknet alone. Enabling either service still
+requires its own signed settings and operating checks.
+
+Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. For an unchanged scheduler interval, use the verified pre-migration backup and restore procedure below to return to the earlier schema after applying `0029`.
+
+### Scheduler recovery
+
+An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)
+updates the existing scheduler store. The scheduler preserves pending
+retries, active leases and earlier deadlines. It advances a later idle
+tick to within 60 seconds. An empty store or an unexpected identity
+stops startup. Keep the original scheduler directory in place.
+
+The pre-migration backup covers the database and control files. The
+scheduler has separate storage. For the upgrade that changes the
+interval, `restore-backup` refuses with
+`web2_restore_maintenance_transition_forward_only`. Before `starting`,
+the normal stopped rollback rules still apply. From `starting` onward,
+resume the same signed upgrade with its original operation digest.
+After startup verify the recurring alarm and the next maintenance run.
+Later upgrades that keep the interval follow the ordinary restore rules.
 
 ## Operator Boot Selector and Phone Configuration
 

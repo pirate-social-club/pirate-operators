@@ -223,6 +223,7 @@ async function provisionFixture(t: TestContext) {
       hostFingerprint: "host-fp",
       graph: {
         installationId: INSTALLATION,
+        applicationBindings: [], secretBindings: [], actors: [],
         releaseRoot,
         requiredRoles: ["application"],
         tls: { certificateFile: cert, keyFile: key },

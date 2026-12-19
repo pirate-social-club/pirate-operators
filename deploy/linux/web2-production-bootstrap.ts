@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { policyMaintenance } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment } from "./web2-bee-shipment.ts";
 import { validateBeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -204,8 +205,9 @@ export async function validateProductionWeb2BootstrapConfiguration(
     bindingPolicy.bootstrapArtifactDigest === bootstrapBody.artifactDigest &&
     bindingPolicy.bootstrapSourceDigest === bootstrapBody.sourceDigest &&
     bindingPolicy.installationId === cfg.installationId &&
-    bindingPolicy.graph.installationId === cfg.installationId,
+    bindingPolicy.graph?.installationId === cfg.installationId,
     "production_install_binding_changed");
+  policyMaintenance(bindingPolicy);
   if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
     const policyCustody = bindingPolicy.publisherCustody;
     assert(policyCustody && typeof policyCustody.keyReference === "string" &&

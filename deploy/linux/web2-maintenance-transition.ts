@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { profileDigest } from "./profile-canonical.ts";
+import type { NativeGraph } from "./full-native-config.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import type { Web2MaintenanceConfiguration } from "./web2-live-upgrade-plan.ts";
+
+type Policy = Web2RuntimeBindingPolicy;
+type Clock = Web2MaintenanceConfiguration;
+const refusal = "web2_maintenance_transition_invalid";
+const binding = "MAINTENANCE_PREDECESSOR_CONFIGURATION";
+
+/** The complete selection is part of the target signed by the controller. */
+export interface Web2MaintenanceTransition {
+  schema: "pirate.web2-maintenance-transition/1";
+  installationId: string;
+  priorGeneration: number;
+  targetGeneration: number;
+  schedulerRoot: string;
+  priorPolicyBodyDigest: string;
+  prior: Clock;
+  successor: Clock;
+}
+
+function source(value: unknown, scope: string): Clock {
+  const c = value as Clock;
+  assert(c && typeof c === "object" && !Array.isArray(c) &&
+    Object.keys(c).length === 6 && c.version === 1 && c.scope === scope &&
+    /^[0-9a-f]{64}$/.test(scope) && typeof c.name === "string" &&
+    /^[a-z][a-z0-9_-]{0,63}$/.test(c.name) && c.intervalSeconds === 300 &&
+    Number.isSafeInteger(c.retryDelaySeconds) && c.retryDelaySeconds >= 1 && c.retryDelaySeconds <= 86400 &&
+    Number.isSafeInteger(c.leaseMs) && c.leaseMs >= 30_000 && c.leaseMs <= 3_600_000, refusal);
+  return { version: 1, scope, name: c.name, intervalSeconds: 300,
+    retryDelaySeconds: c.retryDelaySeconds, leaseMs: c.leaseMs };
+}
+
+type ClockGraph = Policy["graph"];
+
+function checkBindings(graph: ClockGraph) {
+  assert(graph && Array.isArray(graph.applicationBindings) && Array.isArray(graph.secretBindings) &&
+    Array.isArray(graph.actors) && graph.actors.every(actor => actor && Array.isArray(actor.bindings)), refusal);
+  assert(![...graph.applicationBindings, ...graph.secretBindings,
+    ...graph.actors.flatMap(actor => actor.bindings)].some(b => !b || b.name === binding), refusal);
+}
+
+/** Validate prior and current values even for a cold start from a signed release. */
+export function validateMaintenanceGraph(graph: ClockGraph) {
+  checkBindings(graph);
+  if (!Object.hasOwn(graph, "maintenancePredecessorConfiguration")) return;
+  const prior = source(graph.maintenancePredecessorConfiguration, graph.durableScope);
+  assert(graph.maintenanceConfiguration && profileDigest(graph.maintenanceConfiguration) ===
+    profileDigest({ ...prior, intervalSeconds: 60 }), refusal);
+}
+
+function selection(policy: Policy, priorGeneration: number, priorPolicyBodyDigest: string, value: unknown): Web2MaintenanceTransition {
+  const { durableScope, stateRoots } = policy.graph;
+  const prior = source(value, durableScope);
+  assert(Number.isSafeInteger(priorGeneration) && priorGeneration > 0 &&
+    Number.isSafeInteger(priorGeneration + 1) && /^[0-9a-f]{64}$/.test(priorPolicyBodyDigest) &&
+    typeof stateRoots?.scheduler === "string" && stateRoots.scheduler.startsWith("/"), refusal);
+  return { schema: "pirate.web2-maintenance-transition/1", installationId: policy.installationId,
+    priorGeneration, targetGeneration: priorGeneration + 1, schedulerRoot: stateRoots.scheduler,
+    priorPolicyBodyDigest, prior, successor: { ...prior, intervalSeconds: 60 } };
+}
+
+export function deriveMaintenanceTransition(prior: Policy, seconds: number) {
+  assert(seconds === 60, refusal);
+  return selection(prior, prior.generation, profileDigest(prior), prior.graph.maintenanceConfiguration);
+}
+
+/** The predecessor is derived when materializing the verified graph. It is
+ * never accepted as an application binding or supplied by a raw policy graph. */
+export function policyMaintenance(policy: Policy): Web2MaintenanceTransition | undefined {
+  const { graph, target } = policy;
+  assert(target && typeof target === "object" && !Array.isArray(target), refusal);
+  checkBindings(graph);
+  assert(!Object.hasOwn(graph, "maintenancePredecessorConfiguration"), refusal);
+  if (!Object.hasOwn(target, "maintenanceTransition")) return;
+  const change = target.maintenanceTransition;
+  assert(change, refusal);
+  const expected = selection(policy, policy.generation - 1, change.priorPolicyBodyDigest, change.prior);
+  assert(graph.maintenanceConfiguration && profileDigest(change) === profileDigest(expected) &&
+    profileDigest(graph.maintenanceConfiguration) === profileDigest(expected.successor), refusal);
+  return expected;
+}
+
+export function requireMaintenanceContinuity(prior: Policy, next: Policy) {
+  policyMaintenance(prior);
+  const change = policyMaintenance(next);
+  if (change) {
+    assert(profileDigest(change) === profileDigest(deriveMaintenanceTransition(prior, 60)), refusal);
+  } else {
+    assert(profileDigest(prior.graph.maintenanceConfiguration) ===
+      profileDigest(next.graph.maintenanceConfiguration), "web2_maintenance_changed_without_transition");
+  }
+}
+
+export function requireMaintenanceGraph(policy: Policy, graph: NativeGraph) {
+  const change = policyMaintenance(policy);
+  validateMaintenanceGraph(graph);
+  assert(graph.installationId === policy.installationId &&
+    graph.durableScope === policy.graph.durableScope &&
+    typeof graph.stateRoots?.scheduler === "string" && graph.stateRoots.scheduler === policy.graph.stateRoots?.scheduler &&
+    graph.maintenanceConfiguration && policy.graph.maintenanceConfiguration &&
+    profileDigest(graph.maintenanceConfiguration) === profileDigest(policy.graph.maintenanceConfiguration) &&
+    (change ? graph.maintenancePredecessorConfiguration &&
+      profileDigest(graph.maintenancePredecessorConfiguration) === profileDigest(change.prior)
+      : !Object.hasOwn(graph, "maintenancePredecessorConfiguration")), "web2_maintenance_launch_mismatch");
+}
