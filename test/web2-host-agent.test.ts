@@ -41,6 +41,7 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { deriveMaintenanceTransition } from "../deploy/linux/web2-maintenance-transition.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import {
@@ -428,6 +429,10 @@ test("real managed key channel serve + authenticated secret read + profile signi
     }));
     assert.deepEqual(await signedFiles(), before);
   }
+  await refuseRelease(client, 1, {
+    ...release.graph,
+    applicationBindings: [...release.graph.applicationBindings, { name: "LIVE_HOST_WALLET", text: "0x" + "34".repeat(20) }],
+  });
   const transition = deriveMaintenanceTransition(f.policyBody, 60);
   await refuseRelease(client, 1, { ...release.graph, maintenancePredecessorConfiguration: transition.prior });
 
@@ -486,11 +491,22 @@ test("real managed key channel serve + authenticated secret read + profile signi
   // An installed agent must not silently follow a changed policy. Only
   // the separately pinned successor can use the staged upgrade admission.
   const previousUnit = await emitWeb2HostAgentUnit(f.configFile);
+  const live = {
+    schema: "pirate.web2-live-policy/1", enabled: true,
+    hostWallet: "0x" + "12".repeat(20),
+    swarmNodeUrl: "https://node.example.test/api",
+    swarmGatewayUrl: "https://gateway.example.test/content",
+    postageBatchId: "22".repeat(32),
+    feedKeyFile: join(f.policyBody.bindingDirectory, "unused-feed.key"),
+  } as const;
   const successor = {
-    ...f.policyBody,
+    ...f.policyBody, live,
     generation: 2,
-    target: { ...f.policyBody.target, maintenanceTransition: transition },
-    graph: { ...f.policyBody.graph, maintenanceConfiguration: transition.successor },
+    target: { ...f.policyBody.target, maintenanceTransition: transition, livePolicyDigest: canonicalDigest(live) },
+    graph: {
+      ...f.policyBody.graph, maintenanceConfiguration: transition.successor,
+      allowedOrigins: [new URL(live.swarmNodeUrl).origin],
+    },
   };
   const successorTargetDigest = web2TargetDigest(
     successor.target, publicIngressFrom(successor.ingress), successor.nativeRuntimeDirectory,
@@ -515,6 +531,39 @@ test("real managed key channel serve + authenticated secret read + profile signi
     controllerApprovalDigest: canonicalDigest({ approval: "fixture" }),
   };
   const updated = { ...f.config, upgrade: pins };
+  // A separately signed policy cannot opt in with the old, clock-only target.
+  const uncommitted = signRecord({
+    ...successor, target: { ...f.policyBody.target, maintenanceTransition: transition },
+  }, f.issuer.trust, f.issuer.pkcs8);
+  await writeFile(f.config.bindingPolicyFile, canonical(uncommitted) + "\n", { mode: 0o600 });
+  await f.writeCfg({ ...updated, upgrade: { ...pins, successorPolicyDigest: canonicalDigest(uncommitted) } });
+  const uncommittedRefused = () =>
+    assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_live_selection_uncommitted/);
+  await uncommittedRefused();
+
+  // A legacy installation can carry the same Live policy forward only if it
+  // was already present in the signed release for its admitted generation.
+  const launchFile = join(successor.bindingDirectory, "web2-launch.json");
+  const legacyGraph = {
+    ...f.policyBody.graph, directoryRuntimeBinding: "{}",
+    allowedOrigins: successor.graph.allowedOrigins,
+  };
+  const recordLaunch = async (graph: typeof legacyGraph) => {
+    const launch = {
+      schema: "pirate.linux-web2-launch/1", minimumGeneration: 1,
+      currentAdmissionFile: successor.currentAdmissionFile,
+      release: signRecord({ ...release, graph }, f.issuer.trust, f.issuer.pkcs8),
+    };
+    await writeFile(launchFile, canonical(launch) + "\n", { mode: 0o600 });
+  };
+  await recordLaunch(legacyGraph);
+  await uncommittedRefused();
+  await recordLaunch(applyWeb2LiveToGraph(legacyGraph, { ...live, postageBatchId: "33".repeat(32) }).graph);
+  await uncommittedRefused();
+  await recordLaunch(applyWeb2LiveToGraph(legacyGraph, live).graph);
+  await resolveWeb2HostAgentConfig(f.configFile);
+  await unlink(launchFile);
+  await writeFile(f.config.bindingPolicyFile, canonical(signed) + "\n", { mode: 0o600 });
   await f.writeCfg({ ...updated, upgrade: { ...pins, successorPolicyDigest: canonicalDigest(f.policyBody) } });
   await assert.rejects(() => resolveWeb2HostAgentConfig(f.configFile), /web2_agent_policy_binding_mismatch/);
   const wrong = { ...updated, registrationAuthority: { ...updated.registrationAuthority, registrarRevision: "2" } };
@@ -565,10 +614,12 @@ test("real managed key channel serve + authenticated secret read + profile signi
   await writeFile(restorePath, "{}", { mode: 0o600 });
   await denied();
   await unlink(restorePath);
-  const nextRelease = {
-    ...release,
-    graph: { ...successor.graph, maintenancePredecessorConfiguration: transition.prior },
-  };
+  const base = { ...successor.graph, directoryRuntimeBinding: "{}", maintenancePredecessorConfiguration: transition.prior };
+  const nextRelease = { ...release, graph: applyWeb2LiveToGraph(base, live).graph };
+  await refuseRelease(next, 2, base);
+  await refuseRelease(next, 2, { ...nextRelease.graph, secretBindings: [] });
+  await refuseRelease(next, 2, { ...nextRelease.graph, allowedOrigins: [...base.allowedOrigins, "https://extra.example.test"] });
+  await refuseRelease(next, 2, applyWeb2LiveToGraph(base, { ...live, postageBatchId: "33".repeat(32) }).graph);
   const signedNext = await next.signWeb2Record({ purpose: "full-release", generation: 2, body: nextRelease });
   assert.deepEqual(verifyRecord(signedNext as SignedRecord<typeof nextRelease>, f.issuer.trust), nextRelease);
   await refuseRelease(next, 2, { ...nextRelease.graph, maintenanceConfiguration: transition.prior });

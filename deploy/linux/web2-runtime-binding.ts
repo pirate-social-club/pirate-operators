@@ -86,6 +86,7 @@ import {
 } from "./web2-telegram-release.ts";
 import {
   applyWeb2LiveToGraph,
+  validateLiveTarget,
   assertNoDirectLiveGraphBindings,
   validateWeb2LivePolicy,
   validateLiveMigrations,
@@ -116,7 +117,10 @@ export interface Web2RuntimeBindingPolicy {
   origin: string;
   hostFingerprint: string;
   graph: Omit<NativeGraph, "directoryRuntimeBinding">;
-  target: InstalledTarget & { maintenanceTransition?: Web2MaintenanceTransition };
+  target: InstalledTarget & {
+    maintenanceTransition?: Web2MaintenanceTransition;
+    livePolicyDigest?: string;
+  };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The
    * managed registration may appear only after the original registration
@@ -240,6 +244,25 @@ export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
     throw error;
   }
 }
+/** The inventory may include SQL files that this release does not apply. */
+export async function requireLiveLedger(bootstrap: Web2BootstrapRelease, archivePlan?: Buffer) {
+  const refusal = "web2_live_migration_plan_invalid";
+  validateLiveMigrations(bootstrap.files);
+  const bytes = archivePlan ?? await readFile(join(bootstrap.root, "migration-plan.json"));
+  assert(createHash("sha256").update(bytes).digest("hex") === bootstrap.files["migration-plan.json"], refusal);
+  const plan = JSON.parse(bytes.toString("utf8"));
+  assert(plan?.schema === "pirate.linux-migration-plan/1" && Array.isArray(plan.migrations), refusal);
+  const applied: Record<string, string> = Object.create(null);
+  for (const row of plan.migrations) {
+    assert(typeof row?.name === "string" && typeof row.sql === "string", refusal);
+    const path = "sql/" + row.name;
+    assert(!Object.hasOwn(applied, path) && bootstrap.files[path] === row.sha256 &&
+      createHash("sha256").update(row.sql).digest("hex") === row.sha256, refusal);
+    applied[path] = row.sha256;
+  }
+  validateLiveMigrations(applied);
+}
+
 // A generation-one template can be dormant until Approval 4. Check its schema
 // against the verified release before binding even the first-song graph.
 async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
@@ -259,25 +282,44 @@ async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
     row.statements.join("") === row.sql, refusal);
 }
 
+/** Check a declared publisher before provisioning creates signing requests.
+ * Older installations can resolve custody from the managed registration. */
+export function requireQuicknetPublisher(
+  policy: Pick<Web2RuntimeBindingPolicy, "publisherCustody" | "privatePracticeTemplate" | "privatePractice">,
+) {
+  if (!policy.publisherCustody) return;
+  const { publisher } = policy.publisherCustody;
+  const validAddress = (value: unknown): value is string =>
+    typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value) && !/^0x0+$/.test(value);
+  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
+    if (!selection?.rewards) continue;
+    const mode = selection.rewards.profile?.mode;
+    assert(typeof mode === "string", "web2_rewards_mode_unsupported");
+    if (mode !== "quicknet-6343") continue;
+    const operator = selection.learning?.karaokeOperator;
+    const issuer = operator?.issuerAddress;
+    assert(validAddress(issuer) && validAddress(publisher) && validAddress(operator?.address) &&
+      issuer.toLowerCase() === publisher.toLowerCase() && operator.address.toLowerCase() !== issuer.toLowerCase(),
+      "web2_quicknet_publication_authority_conflict");
+  }
+}
+
 /** Refuse a signed host policy whose opt-in features this release cannot run.
  * An in-place upgrade checks this before stopping the running generation, so
  * its control service cannot refuse the same policy afterwards. */
 export async function validateWeb2PolicyFeatures(
   policy: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
+  archivePlan?: Buffer,
 ) {
   policyMaintenance(policy);
+  validateLiveTarget(policy);
   if (policy.generation === 1 &&
       (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
     await requireFreshQuicknetMigration(bootstrap);
   }
-  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
-    if (selection?.rewards?.profile.mode !== "quicknet-6343" || !policy.publisherCustody) continue;
-    const issuer = selection.learning?.karaokeOperator.issuerAddress;
-    assert(issuer && issuer.toLowerCase() === policy.publisherCustody.publisher.toLowerCase(),
-      "web2_quicknet_publication_authority_conflict");
-  }
+  requireQuicknetPublisher(policy);
   assertNoDirectQuicknetAuthority(policy.graph);
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
@@ -285,7 +327,7 @@ export async function validateWeb2PolicyFeatures(
   assertNoDirectLiveGraphBindings(policy.graph);
   if (policy.live) {
     validateWeb2LivePolicy(policy.live);
-    if (policy.live.enabled) validateLiveMigrations(bootstrap.files);
+    if (policy.live.enabled) await requireLiveLedger(bootstrap, archivePlan);
   }
   assertNoDirectPirateNamesGraphBindings(policy.graph);
   if (policy.pirateNames) {
@@ -371,6 +413,7 @@ export function applyWeb2PolicyFeatures(
   draft: LinuxWeb2Draft,
 ): NativeGraph {
   const clock = policyMaintenance(policy);
+  validateLiveTarget(policy);
   assert(!Object.hasOwn(baseGraph, "maintenancePredecessorConfiguration"), "web2_maintenance_direct_binding");
   let graph = clock ? { ...baseGraph, maintenancePredecessorConfiguration: clock.prior } : baseGraph;
   if (policy.privatePractice)
@@ -420,6 +463,7 @@ export async function createWeb2RuntimeBinder(
   });
   const policy = verifyRecord(captured.policy, captured.trust);
   policyMaintenance(policy);
+  validateLiveTarget(policy);
   const chain = ownWeb2ChainAuthority({
     ...input.chain,
     ...(policy.privatePractice
