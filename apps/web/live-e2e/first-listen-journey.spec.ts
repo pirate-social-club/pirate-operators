@@ -910,9 +910,11 @@ test("songs read before the ones on show never replace them", async ({
 }) => {
   const srv = await startFirstListenServer({ signedIn: true });
   const secondId = "0x" + "e".repeat(64);
+  const releaseGates: Array<() => void> = [];
   const gate = () => {
     let open!: () => void;
     const opened = new Promise<void>((resolve) => (open = resolve));
+    releaseGates.push(open);
     return { open, opened };
   };
   type Read = {
@@ -931,6 +933,8 @@ test("songs read before the ones on show never replace them", async ({
   let poll: Read | undefined;
   let reload: Read | undefined;
   let polls = 0;
+  const finalPoll = read(1);
+  let finalResponseSent = false;
   let communityId = COMMUNITY_ID;
   const go = (hash: string) =>
     page.evaluate((next) => {
@@ -948,6 +952,7 @@ test("songs read before the ones on show never replace them", async ({
       const next = polling ? poll : reload;
       if (polling) poll = undefined;
       else reload = undefined;
+      if (polling && !next) return route.fulfill({ status: 503, body: "" });
       const response = await route.fetch();
       const data = await response.json();
       if (next) {
@@ -963,8 +968,9 @@ test("songs read before the ones on show never replace them", async ({
           song.postUrl = `/#song-${secondId}`;
           data.posts.push(song);
         }
-      } else if (polling) return route.fulfill({ status: 503, body: "" });
+      }
       await route.fulfill({ response, json: data });
+      if (next === finalPoll) finalResponseSent = true;
     });
 
     await page.route("**/.well-known/pirate-client.json", async (route) => {
@@ -1027,7 +1033,10 @@ test("songs read before the ones on show never replace them", async ({
     await go("#/");
     await lastPoll.started.opened;
     const last = polls;
+    // Leave a real feed response pending across the community switch and teardown.
+    poll = finalPoll;
     await expect.poll(() => polls).toBeGreaterThan(last);
+    await finalPoll.started.opened;
     move.answer.open();
     await expect(
       page.getByRole("heading", { name: "Elsewhere", level: 1 }),
@@ -1035,8 +1044,15 @@ test("songs read before the ones on show never replace them", async ({
     await expect(page.locator("[data-community-post]")).toHaveCount(1);
     await expect(second).toHaveCount(0);
   } finally {
-    await srv.close();
+    // Release held responses even if a UI assertion interrupted either arrival order.
+    for (const release of releaseGates) release();
+    try {
+      await page.unrouteAll({ behavior: "wait" });
+    } finally {
+      await srv.close();
+    }
   }
+  expect(finalResponseSent).toBe(true);
 });
 
 test("generation-staged refresh handles both arrival orders across same-origin community switch and clears stale scope on post-load mismatch", async ({
