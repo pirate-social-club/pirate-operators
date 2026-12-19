@@ -53,6 +53,12 @@ export async function manualRewardsFixture(
           .map((s) => runtime.db.prepare(s)),
       );
     }
+    if (profile.mode === "quicknet-6343") {
+      await runtime.db.batch([
+        runtime.db.prepare("ALTER TABLE reward_inventory ADD COLUMN funding_high TEXT"),
+        runtime.db.prepare("ALTER TABLE reward_inventory ADD COLUMN audit_high TEXT"),
+      ]);
+    }
     const principals = [
       { accountId: "learner_01", wallet: `0x${"55".repeat(20)}` },
       { accountId: "learner_02", wallet: `0x${"66".repeat(20)}` },

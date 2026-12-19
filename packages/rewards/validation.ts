@@ -45,7 +45,22 @@ export function rewardTime(value: unknown): number {
   );
   return value;
 }
+// Keccak-256 of DrandOracleQuicknet runtime at 6343 safe block 37893625.
+// A profile alone cannot authorize a different verifier implementation.
+export const quicknetRuntimePin = "0x3c6fe6443c7bf40a02dbfa9a57140534799d086df5869fdfd2cfce82beac2bca";
+
+export const quicknetRelayOrigin = "https://api.drand.sh";
+
 export function rewardProfile(raw: string): RewardsProfile {
+  return parseProfile(raw, false);
+}
+
+// Only the signed Web2 binding and its release builder admit this mode.
+export function web2RewardProfile(raw: string): RewardsProfile {
+  return parseProfile(raw, true);
+}
+
+function parseProfile(raw: string, web2: boolean): RewardsProfile {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -53,6 +68,7 @@ export function rewardProfile(raw: string): RewardsProfile {
     throw new Error("rewards_profile_invalid");
   }
   const p = object(value);
+  const group = web2 && p.mode === "quicknet-6343";
   const keys = [
     "schema",
     "programId",
@@ -69,13 +85,14 @@ export function rewardProfile(raw: string): RewardsProfile {
   ];
   exact(p, [
     ...keys,
+    ...(group ? ["quicknet"] : []),
     ...(Object.hasOwn(p, "rehearsal") ? ["rehearsal"] : []),
     ...(Object.hasOwn(p, "rehearsalHistory") ? ["rehearsalHistory"] : []),
   ]);
   insist(
     p.schema === "pirate.manual-rewards/1" &&
       p.chainId === 6343 &&
-      ["simulated", "live-testnet"].includes(String(p.mode)),
+      (group || p.mode === "simulated" || p.mode === "live-testnet"),
     "rewards_profile_invalid",
   );
   bytes32(p.programId);
@@ -96,9 +113,27 @@ export function rewardProfile(raw: string): RewardsProfile {
     "invalid_reward_rpc",
   );
   insist(
-    p.mode === "simulated" || p.mode === "live-testnet",
+    p.mode === "simulated" || p.mode === "live-testnet" || (web2 && p.mode === "quicknet-6343"),
     "invalid_reward_mode",
   );
+  let quicknet: RewardsProfile["quicknet"];
+  if (group) {
+    const policy = object(p.quicknet);
+    exact(policy, ["numerator", "denominator", "prizeAtomic", "delayMs", "sealMarginMs", "verifierCodeHash"]);
+    const numerator = rewardAmount(policy.numerator), denominator = rewardAmount(policy.denominator);
+    const prize = rewardAmount(policy.prizeAtomic);
+    const delayMs = rewardTime(policy.delayMs), sealMarginMs = rewardTime(policy.sealMarginMs);
+    const url = new URL(p.rpcUrl);
+    insist(p.ticketWallet === "" && !Object.hasOwn(p, "rehearsal") && !Object.hasOwn(p, "rehearsalHistory") &&
+      rewardAddress(p.operatorWallet) !== rewardAddress(p.payoutWallet) &&
+      !url.username && !url.password && !url.search && !url.hash &&
+      numerator > 0n && numerator < denominator && prize >= 500n &&
+      sealMarginMs > 0 && sealMarginMs < delayMs && delayMs < REWARD_CLAIM_EXPIRY_MS &&
+      policy.verifierCodeHash === quicknetRuntimePin,
+      "reward_quicknet_profile", 503);
+    quicknet = { numerator: String(numerator), denominator: String(denominator), prizeAtomic: String(prize),
+      delayMs, sealMarginMs, verifierCodeHash: quicknetRuntimePin };
+  }
   const rehearsalConfig = (value: unknown) => {
     const r = object(value);
     exact(r, ["schema", "offerId", "prizeUsdcAtomic"]);
@@ -146,7 +181,8 @@ export function rewardProfile(raw: string): RewardsProfile {
     token: rewardAddress(p.token),
     operatorWallet: rewardAddress(p.operatorWallet),
     payoutWallet: rewardAddress(p.payoutWallet),
-    ticketWallet: rewardAddress(p.ticketWallet),
+    ticketWallet: group ? "" : rewardAddress(p.ticketWallet),
+    ...(quicknet ? { quicknet } : {}),
     resultSourceHash: bytes32(p.resultSourceHash),
     ...(rehearsal ? { rehearsal } : {}),
     ...(rehearsalHistory ? { rehearsalHistory } : {}),

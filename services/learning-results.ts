@@ -1,5 +1,5 @@
 import { encodeFunctionData, zeroHash, type Address, type Hex } from "viem";
-import { check, type Signed, type Ticket } from "../packages/protocol/index.ts";
+import { check, digest, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import {
   orderedExercisesHash,
   packOutcomes,
@@ -189,6 +189,7 @@ export async function bindAuthorization(
   });
 }
 type FrozenBundle = {
+  signedHash?: Hex;
   target?: ResultsTarget;
   result: TerminalResult;
   outcomes: Hex;
@@ -448,7 +449,13 @@ export async function publishV2(
               header.status,
             ],
           });
-    job = { target: destination, result: header, outcomes, data };
+    // Bind the exact signed revision before submission. Never infer this
+    // from a later reload or a replacement signature on the same ticket.
+    job = {
+      target: destination, result: header, outcomes, data,
+      ...(authorization && destination.chainId === 6343 && destination.version === 4
+        ? { signedHash: digest(signed) } : {}),
+    };
     store.set(`workV2:${ref}`, durableValue(job));
   }
   // Withheld after its nonce was allocated: private only while the chain

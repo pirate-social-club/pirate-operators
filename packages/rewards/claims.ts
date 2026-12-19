@@ -1,3 +1,4 @@
+import { releaseExpired } from "./group-reserve.ts";
 import { insist, token } from "../community/common.ts";
 import type {
   ClaimOutcome,
@@ -45,7 +46,7 @@ export class RewardClaims {
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
       .statement(
-        `SELECT c.*,p.state AS payment_state,o.settled_at AS offer_settled_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
+        `SELECT c.*,p.state AS payment_state,o.${this.store.claimStartColumn} AS claim_start_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
         this.store.program,
         rewardId(id),
         principal.accountId,
@@ -66,7 +67,7 @@ export class RewardClaims {
          JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
          WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
            AND c.claim_state='unclaimed'
-           AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+           AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
          LIMIT 1`,
         this.store.program,
         principal.accountId,
@@ -83,7 +84,7 @@ export class RewardClaims {
          JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
          WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
            AND c.claim_state='unclaimed'
-           AND o.settled_at IS NOT NULL AND o.settled_at + ? <= ?
+           AND o.${this.store.claimStartColumn} IS NOT NULL AND o.${this.store.claimStartColumn} + ? <= ?
          LIMIT 1`,
         this.store.program,
         principal.accountId,
@@ -115,10 +116,14 @@ export class RewardClaims {
       const at = this.now();
       const row = await this.owned(principal, id);
       insist(
-        !isRewardCreditExpired(row.claim_state, row.offer_settled_at, at),
+        !isRewardCreditExpired(row.claim_state, row.claim_start_at, at),
         "reward_credit_expired",
         410,
       );
+      if (this.store.profile.mode === "quicknet-6343" && row.claim_state === "unclaimed") {
+        const offer = await this.store.offer(row.offer_id);
+        insist(!JSON.parse(offer.purchase_evidence).releasedAt, "reward_credit_expired", 410);
+      }
       if (row.claim_state !== "unclaimed")
         return {
           value:
@@ -153,7 +158,7 @@ export class RewardClaims {
                  SELECT 1 FROM reward_offers o
                  WHERE o.program_id=reward_credits.program_id
                    AND o.offer_id=reward_credits.offer_id
-                   AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+                   AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
                )`,
             this.store.program,
             id,
@@ -226,7 +231,7 @@ export class RewardClaims {
                JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
                WHERE c.program_id=? AND c.account_id=? AND c.wallet=?
                  AND c.claim_state='unclaimed'
-                 AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+                 AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
              )`,
             intentId,
             this.store.program,
@@ -294,6 +299,8 @@ export class RewardClaims {
     await this.store.atomic(async () => ({
       value: null,
       statements: [
+        ...(this.store.profile.mode === "quicknet-6343"
+          ? await releaseExpired(this.store, this.now()) : []),
         this.store.statement(
           "UPDATE reward_verification_intents SET state='expired',key_hex='',launch_url='' WHERE program_id=? AND state IN ('opening','pending') AND expires_at<=?",
           this.store.program,
@@ -434,7 +441,7 @@ export class RewardClaims {
                            SELECT 1 FROM reward_offers o
                            WHERE o.program_id=reward_credits.program_id
                              AND o.offer_id=reward_credits.offer_id
-                             AND (o.settled_at IS NULL OR o.settled_at + ? > ?)
+                             AND (o.${this.store.claimStartColumn} IS NULL OR o.${this.store.claimStartColumn} + ? > ?)
                          )`,
                       this.store.program,
                       principal.accountId,

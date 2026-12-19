@@ -11,7 +11,7 @@ import {
 import { studyVersion, type StudyEnv } from "./study-community.ts";
 import { karaokeAvailable } from "./karaoke-community.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
-import { rewardProfile } from "../packages/rewards/validation.ts";
+import { web2RewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 export interface CommunityPrivatePracticeEnv extends StudyEnv {
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
@@ -79,7 +79,7 @@ export function requirePrivateRewards(
     "rewards_web2_runtime_required",
     503,
   );
-  const profile = rewardProfile(env.REWARDS_PROFILE_JSON);
+  const profile = web2RewardProfile(env.REWARDS_PROFILE_JSON);
   insist(
     hashJson(profile) === selected.profileHash,
     "rewards_web2_runtime_required",

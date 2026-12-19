@@ -1,3 +1,4 @@
+import { preparePrivateTicket, privateScopeHash, privateWeb2 } from "./karaoke-private-reconnect.ts";
 import {
   recoveryScope,
   reservationFence,
@@ -43,6 +44,7 @@ import {
 import type { Env } from "./runtime.ts";
 import { call, signatureChainId } from "./service-call.ts";
 import { consentTypes } from "../packages/protocol/records.ts";
+import { rememberKaraokePublication } from "./quicknet-karaoke.ts";
 import { D1Store } from "./storage.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { publishedKaraoke } from "./karaoke-song.ts";
@@ -78,6 +80,7 @@ export interface KaraokeLearner {
   wallet: string;
   /** The signed-in account; a V4 run binds its recorded sign-in. */
   account_id?: string;
+  binding_id?: string;
 }
 
 const configured = (env: KaraokeEnv, config: CommunityConfig) =>
@@ -275,6 +278,9 @@ export async function karaokeTicket(
         maxDurationMs: lastEndMs + 5000,
         issuedAt: now,
         expiresAt: now + Math.ceil(lastEndMs / 1000) + 120,
+        ...(privateWeb2(ports) && !authorizationId && !current?.open?.authorizationId
+          ? { privateScopeHash: privateScopeHash(ports, learner, postId) }
+          : {}),
         ...(authorizationId
           ? {
               authorizationId,
@@ -304,7 +310,11 @@ export async function karaokeTicket(
   const fence = open.recoveryScope
     ? reservationFence(ports, learner, env, store, postId, open, manifestSha256)
     : undefined;
-  const ticket = await ensureTicket(
+  const preparedPrivate = (open.privateScopeHash || privateWeb2(ports)) && !open.authorizationId
+    ? await preparePrivateTicket(ports, learner, env, store, postId, open, manifestSha256)
+    : undefined;
+  insist(preparedPrivate !== null, "karaoke_reservation_expired", 409);
+  const ticket = preparedPrivate?.ticket ?? await ensureTicket(
     env,
     store,
     wallet,
@@ -330,6 +340,7 @@ export async function karaokeTicket(
   });
   const proof = await connectionProof(store, open.sessionKey, open.ticketId);
   await fence?.live();
+  await preparedPrivate?.live();
   return { ticket, socketUrl: socketUrl(ports.env), proof };
 }
 
@@ -364,10 +375,34 @@ async function ownedTicket(store: KaraokeStore, wallet: string, ticketId: Hex) {
   return ticket;
 }
 
+// A Web2 ticket signs the wallet. Retain its account separately, outside
+// public readback. Older tickets can use only the unique MOSS binding that
+// already existed in the ticket issuance second. Never repoint an owner.
+export async function pinKaraokeOwner(db: D1Database, ticket: Ticket, accountId?: string) {
+  const key = "karaokeTicketOwner:" + ticket.ticketId;
+  const wallet = ticket.participant.toLowerCase();
+  const bound = await db.prepare(
+    `SELECT binding_id,account_id FROM credential_bindings WHERE namespace='moss'
+     AND network=6343 AND subject=? AND created_at<?`,
+  ).bind(wallet, (ticket.issuedAt + 1) * 1000).first<{binding_id: string; account_id: string}>();
+  insist(bound && (accountId === undefined || bound.account_id === accountId),
+    "reward_karaoke_binding", 409);
+  const value = JSON.stringify({ accountId: bound.account_id, bindingId: bound.binding_id,
+    wallet, ticketHash: digest(ticket) });
+  await db.prepare("INSERT OR IGNORE INTO karaoke_state(key,value) VALUES(?,?)").bind(key, value).run();
+  const saved = await db.prepare(
+    `SELECT 1 AS present FROM karaoke_state k JOIN credential_bindings b
+       ON b.binding_id=? AND b.account_id=? AND b.subject=? AND b.namespace='moss' AND b.network=6343
+     WHERE k.key=? AND k.value=?`,
+  ).bind(bound.binding_id, bound.account_id, wallet, key, value).first();
+  insist(saved, "reward_karaoke_binding", 409);
+  return bound.account_id;
+}
+
 /** The operator's signed result, bound to this community's ticket, manifest and quote. */
-async function boundResult(
-  env: Env,
-  store: KaraokeStore,
+export async function boundResult(
+  env: Pick<Env, "OPERATOR" | "OPERATOR_ADDRESS" | "SIGNATURE_CHAIN_ID">,
+  store: Pick<D1Store, "get">,
   ticket: Ticket,
 ): Promise<Signed<KaraokeResultBody> | null> {
   let signed: Signed<KaraokeResultBody>;
@@ -447,7 +482,15 @@ export async function karaokeAttempt(
     : undefined;
   let preparationChecked = false;
   let signedTicket = await store.get<Signed<Ticket>>(`ticket:${ticketId}`);
-  if (!signedTicket && open) {
+  let recoveredPrivate: Awaited<ReturnType<typeof preparePrivateTicket>> | undefined;
+  if (!signedTicket && open?.privateScopeHash) {
+    recoveredPrivate = await preparePrivateTicket(ports, learner, env, store, postId, open, digest(manifest));
+    if (!recoveredPrivate) {
+      await settleTicket(env, store, wallet, ticketId, false);
+      return { state: "none" as const };
+    }
+    signedTicket = recoveredPrivate.ticket;
+  } else if (!signedTicket && open) {
     // No manual hidden ticket POST, new reservation, key, quote or sequence.
     insist(fence, "karaoke_recovery_scope_required", 409);
     await fence.live();
@@ -468,7 +511,14 @@ export async function karaokeAttempt(
     await fence.live();
     signedTicket = await ensureTicket(env, store, wallet, open, fence.live);
   }
-  if (
+  const preparedPrivate = recoveredPrivate ?? (!result && open && (open.privateScopeHash || privateWeb2(ports)) &&
+      !open.authorizationId && (await store.now()) < open.expiresAt
+    ? await preparePrivateTicket(ports, learner, env, store, postId, open, digest(manifest), signedTicket)
+    : undefined);
+  if (preparedPrivate && open) {
+    signedTicket = preparedPrivate.ticket;
+    open.startedAt = preparedPrivate.startedAt;
+  } else if (
     state?.open?.ticketId === ticketId &&
     env.SERVICE_MODE === "internal" &&
     !result
@@ -501,6 +551,7 @@ export async function karaokeAttempt(
       insist(signedTicket, "ticket_not_found", 404);
       const proof = await connectionProof(store, ticket.sessionKey, ticketId);
       await fence?.live();
+      await preparedPrivate?.live();
       return {
         state: "open" as const,
         ticket: signedTicket,
@@ -533,8 +584,15 @@ export async function karaokeAttempt(
     attemptId: Hex;
     consented: boolean;
     consent: { domain: unknown; message: unknown } | null;
-    publication: { state: string; reason?: string } | null;
+    publication: { state: string; reason?: string; revision?: number; confirmed?: boolean } | null;
   }>(env.OPERATOR, "/record", { ticketId });
+  if (learner.account_id && env.SERVICE_MODE === "internal") {
+    await rememberKaraokePublication({
+      db: ports.db, config: ports.config, operatorAddress: env.OPERATOR_ADDRESS,
+      signatureChainId: signatureChainId(env), accountId: learner.account_id,
+      postId, result, record, observedAt: (ports.now ?? Date.now)(),
+    });
+  }
   return {
     state: "finished" as const,
     result,

@@ -1,3 +1,4 @@
+import { backing, requireBacking } from "./group-reserve.ts";
 import { bytes32, hashJson, insist } from "../community/common.ts";
 import type { RewardChain, RewardPayment, RewardSources } from "./contracts.ts";
 import { RewardStore, type PaymentRow } from "./store.ts";
@@ -13,6 +14,7 @@ interface Inventory {
   paid_atomic: string;
   cost_atomic: string;
   audit_cursor: string | null;
+  funding_high?: string | null;
 }
 export class RewardPayments {
   readonly store: RewardStore;
@@ -69,7 +71,10 @@ export class RewardPayments {
               rewardAmount(source.sourceUsdcAtomic),
       "invalid_reward_funding_source",
     );
-    if (source.kind === "conversion") bytes32(source.sourceTransactionHash);
+    if (source.kind === "conversion") {
+      insist(this.store.profile.mode !== "quicknet-6343", "reward_prefunding_required", 409);
+      bytes32(source.sourceTransactionHash);
+    }
     const receipt = await this.chain.incoming(
       this.store.profile,
       hash,
@@ -100,6 +105,14 @@ export class RewardPayments {
         return { value: null, statements: [] };
       }
       const inventory = await this.inventory();
+      const group = this.store.profile.mode === "quicknet-6343";
+      if (group)
+        insist(inventory.funding_high != null || inventory.received_atomic === "0",
+          "reward_audit_history_missing", 503);
+      const block = rewardAmount(receipt.blockNumber);
+      const received = (rewardAmount(inventory.received_atomic) + amount).toString();
+      const cursor = inventory.audit_cursor === null || rewardAmount(inventory.audit_cursor) > block
+        ? receipt.blockNumber : inventory.audit_cursor;
       return {
         value: null,
         statements: [
@@ -115,16 +128,18 @@ export class RewardPayments {
             hash,
             logIndex,
           ),
-          this.store.statement(
-            "UPDATE reward_inventory SET received_atomic=?,audit_cursor=? WHERE program_id=?",
-            (rewardAmount(inventory.received_atomic) + amount).toString(),
-            inventory.audit_cursor === null ||
-              rewardAmount(inventory.audit_cursor) >
-                rewardAmount(receipt.blockNumber)
-              ? receipt.blockNumber
-              : inventory.audit_cursor,
-            this.store.program,
-          ),
+          group
+            ? this.store.statement(
+                "UPDATE reward_inventory SET received_atomic=?,audit_cursor=?,funding_high=? WHERE program_id=?",
+                received, cursor,
+                inventory.funding_high != null && rewardAmount(inventory.funding_high) > block
+                  ? inventory.funding_high : receipt.blockNumber,
+                this.store.program,
+              )
+            : this.store.statement(
+                "UPDATE reward_inventory SET received_atomic=?,audit_cursor=? WHERE program_id=?",
+                received, cursor, this.store.program,
+              ),
         ],
       };
     });
@@ -156,10 +171,14 @@ export class RewardPayments {
       insist(previous.account_id === accountId, "reward_payment_conflict", 409);
       return this.revalidatePreparation(previous);
     }
-    const audit = await new RewardTreasury(this.store, this.chain).audit();
-    insist(audit.complete, "reward_audit_catching_up", 409);
-    insist(audit.unmatched.length === 0, "reward_unmatched_outgoing", 409);
-    const balance = rewardAmount(
+    const group = this.store.profile.mode === "quicknet-6343";
+    const checked = group ? await backing(this.store, this.chain) : undefined;
+    if (!checked) {
+      const audit = await new RewardTreasury(this.store, this.chain).audit();
+      insist(audit.complete, "reward_audit_catching_up", 409);
+      insist(audit.unmatched.length === 0, "reward_unmatched_outgoing", 409);
+    }
+    const balance = checked?.balance ?? rewardAmount(
       await this.chain.balance(
         this.store.profile,
         this.store.profile.payoutWallet,
@@ -222,7 +241,8 @@ export class RewardPayments {
       );
       rewardAmount(amount.toString());
       const inventory = await this.inventory();
-      insist(
+      if (checked) requireBacking(inventory, checked, amount);
+      else insist(
         rewardAmount(inventory.received_atomic) -
           rewardAmount(inventory.reserved_atomic) -
           rewardAmount(inventory.paid_atomic) -
@@ -269,7 +289,7 @@ export class RewardPayments {
           ),
           this.store.statement(
             "UPDATE reward_inventory SET reserved_atomic=? WHERE program_id=?",
-            (rewardAmount(inventory.reserved_atomic) + amount).toString(),
+            (rewardAmount(inventory.reserved_atomic) + (group ? 0n : amount)).toString(),
             this.store.program,
           ),
         ],
@@ -339,7 +359,8 @@ export class RewardPayments {
           ),
           this.store.statement(
             "UPDATE reward_inventory SET reserved_atomic=? WHERE program_id=?",
-            (rewardAmount(inventory.reserved_atomic) - amount).toString(),
+            (rewardAmount(inventory.reserved_atomic) -
+              (this.store.profile.mode === "quicknet-6343" ? 0n : amount)).toString(),
             this.store.program,
           ),
         ],

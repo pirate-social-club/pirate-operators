@@ -36,12 +36,19 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
           Date.now() + 1000000,
         )
         .run();
+    let purchases = 0;
     const ports = {
       db: f.db,
       profile: rewardTestProfile,
       chain: f.chain,
       verification: f.provider,
-      sources: f.sources,
+      sources: {
+        ...f.sources,
+        purchase: (...args: Parameters<typeof f.sources.purchase>) => {
+          purchases++;
+          return f.sources.purchase(...args);
+        },
+      },
       now: f.now,
       songs: async () => [{ songKey: rewardHash(500), title: "Fixture song" }],
     };
@@ -108,6 +115,43 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       ).status,
       404,
     );
+    // A draw request must never be interpreted as a ticket operation.
+    const offersPath = "/api/operator/rewards/offers";
+    const draw = { mode: "quicknet-6343", round: "34932144" };
+    const mixed = await call(2, offersPath, "POST", {
+      ...draw,
+      offerId: "offer_mixed_01",
+      drawingId: "77",
+      songKey: rewardHash(500),
+      opensAt: f.now() + 1000,
+      cutoffAt: f.now() + 10000,
+      purchaseHash: rewardHash(1077),
+      ticketIds: ["77"],
+    });
+    assert.equal(mixed.status, 400);
+    assert.equal(purchases, 0);
+    const state = (id: string) =>
+      f.db
+        .prepare("SELECT state FROM reward_offers WHERE offer_id=?")
+        .bind(id)
+        .first<string>("state");
+    assert.equal(await state("offer_mixed_01"), null);
+
+    const legacy = await f.offer("offer_legacy_01", "78");
+    f.setNow(legacy.cutoffAt);
+    const legacyPath = `${offersPath}/${legacy.offerId}`;
+    assert.equal(
+      (await call(2, legacyPath + "/close", "POST", draw)).status,
+      400,
+    );
+    assert.equal(await state(legacy.offerId), "open");
+    await f.offers.close(legacy.offerId);
+    assert.equal(
+      (await call(2, legacyPath + "/settle", "POST", draw)).status,
+      400,
+    );
+    assert.equal(await state(legacy.offerId), "closed");
+
     await f.settle("offer_0001", "1");
     const page = (await (
       await call(0, "/api/rewards/credits?limit=1")
