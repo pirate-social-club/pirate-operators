@@ -861,6 +861,33 @@ test("paid host start requires fresh matching authority even after a lost reply"
     ).bind(communityId).all<{ broadcast_id: string; post_id: string; admission_state: string;
       revision: number; broadcast_json: string }>()).results;
 
+    await t.test("a fixed-batch setup cannot change payment modes", async () => {
+      const previous = await h.createSetup("paid-host-before-selection");
+      const fixedPath = "/api/live/setup/" + previous.id;
+      let reads = 0;
+      evidence = async () => { reads++; return null; };
+      try {
+        const lookup = await call(fixedPath, { method: "GET", headers: h.ownerHeaders });
+        const start = await call(fixedPath + "/go-live");
+        assert.deepEqual([lookup.status, start.status, reads], [409, 409, 0]);
+        assert.deepEqual(await rows(), []);
+      } finally { evidence = async () => null; }
+    });
+    await t.test("an empty request stream reaches payment verification and any supplied bytes are refused", async () => {
+      let reads = 0;
+      evidence = async () => { reads++; return null; };
+      try {
+        for (const body of [" ", "{}", "\u0000"]) {
+          assert.equal((await call(path, { body })).status, 400);
+        }
+        assert.equal(reads, 0);
+        const empty = await call(path, { body: "" });
+        assert.equal(empty.status, 409);
+        assert.deepEqual(await empty.json(), { error: "live_purchase_required" });
+        assert.equal(reads, 1);
+        assert.deepEqual(await rows(), []);
+      } finally { evidence = async () => null; }
+    });
     await t.test("absent payment, client evidence and wrong host or writer leave no broadcast", async () => {
       assert.equal((await call(path, { missingReader: true })).status, 503);
       assert.equal((await call(path, { fixedWriter: true })).status, 409);

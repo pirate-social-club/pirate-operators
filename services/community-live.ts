@@ -65,6 +65,27 @@ type StoredLiveBroadcast = LiveBroadcastView & {
 const REPLAY_HOURS = 72;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+// An empty POST can reach a Worker as a stream with no bytes.
+async function requireEmptyPost(request: Request) {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (value.byteLength) {
+        void reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } catch {
+    // An interrupted body cannot prove an empty request.
+  } finally {
+    reader.releaseLock();
+  }
+  throw new CommunityError("invalid_request", 400);
+}
+
 function key(communityId: string, id: string) {
   return `live/${communityId}/setup/${id}.json`;
 }
@@ -644,14 +665,13 @@ export async function communityLiveApi(
     if (setupItem[2]) insist(request.method === "POST", "method_not_allowed", 405);
     if (setupItem[2] || paidStart || "LIVE_PAID_OWNER" in env)
       requireSetupHost(env, session, livePorts, paidStart);
-    if (stored.paidOwner !== undefined)
-      insist(stored.paidOwner === paidStart?.owner, "live_purchase_required", 409);
+    insist(stored.paidOwner === paidStart?.owner, "live_purchase_required", 409);
     if (!setupItem[2]) {
       insist(read, "method_not_allowed", 405);
       return reply({ setup: setupView(stored, nowMs) });
     }
     if (paidStart) {
-      insist(request.body === null, "invalid_request", 400);
+      await requireEmptyPost(request);
       insist(captureId, "live_capture_changed", 409);
     }
     const binding = { communityId: context.communityId, setupId: id,
