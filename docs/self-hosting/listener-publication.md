@@ -82,9 +82,36 @@ SHA-256 matches `carSha256`, and explicit server `ensConfig` (HTTPS `rpcUrl`,
 never authorize mirror publication or release bindings, and explicit ENS mirror
 admission is refused in exclusive hosted-origin named mode.
 
-The operator confirms the ENS name and archive in the Wizard. The host uses
-the saved bucket token through `mediaStorage.useToken` for that publication
-and subsequent refreshes. To reuse a key, set `allowCreate: false` and supply
+The operator confirms the ENS name and archive in the Wizard. The installed
+host requires a dedicated Filebase IPNS credential for both publication and
+refresh. The media vault cannot supply it. Before upgrading a host with an
+active mirror, arrange the dedicated credential or renewal will fail.
+Confirm it can access the original IPNS key and recursively pinned root.
+Preserve the current key and target. Stop the upgrade if access is unproven.
+
+An authorized host operator projects the managed secret at
+`<wizardDirectory>/ens-mirror/filebase-ipns.token` in the private directory
+owned by the service user. Use a regular file owned by that user with mode
+`0400` or `0600`, no links, and one bearer token of at most 1024 ASCII bytes
+with an optional final LF. Keep the plaintext projection out of snapshots,
+release artifacts, evidence, browser requests and admission records. Rotate
+by atomic replacement. The host reopens the file on every operation. The
+Wizard checks file metadata only. Actual authorization is checked on use.
+
+If the Wizard started without the file, open the saved ENS mirror after the
+operator installs the projection by atomic replacement. Choose “Refresh IPNS
+key” beside the missing-key notice. Reloading the page can reuse cached
+readiness. Refresh checks local file metadata without reading the token,
+changing the saved name, creating a key or publishing. If the notice remains,
+check the path, ownership, permissions and size before refreshing again.
+
+For a saved unpublished name, verify the unchanged name and archive CID,
+then check the confirmation box and choose “Publish listener”. A malformed
+file can pass the metadata check. If publication reports a credential error,
+have the operator correct the projection and confirm again. Keep the same
+admitted key. Refresh does not reset a scheduled renewal or its retry delay.
+
+To reuse a key, set `allowCreate: false` and supply
 the exact `expectedIpns`. Verify the key appears in the bucket's `key/list`.
 Resolve missing or conflicting keys before retrying. Never replace a key just
 because its label is unavailable.
@@ -118,3 +145,52 @@ signed release inputs through `deriveWeb2EnsMirrorSuccessorInputs` (which wraps
 as active only after a no-redirect readback of `/.well-known/pirate-client.json`
 on the exact verified Web2 origin confirms `communityId`, `canonicalOrigin`,
 non-fixture mode, and `mirrors` containing `rootCid`.
+
+## Rehearsing additional entrances on an existing installation
+
+First record the installed release, host installation ID, Directory community
+ID, canonical origin, current mirror list and a published song with its audio
+digest. Keep the host installation ID separate from the public registration
+identifier. Check the bootstrap directly over trusted HTTPS without redirects.
+Compare the community and feed with the recorded identity and song. From a
+different origin, check anonymous access to bootstrap, community, feed, author,
+proof and ranged audio. Expect wildcard CORS without credentials on these
+public reads. A successful same-origin player alone cannot establish this.
+
+### When media and IPNS custody must stay separate
+
+Use a dedicated destination and a credential scoped to that destination.
+Never project the media token into the IPNS file. The service cannot infer
+provider permissions or detect copied values from file metadata. Require
+independent confirmation of scope. For an existing key the publisher needs
+key listing, recursive pin inspection, archive import when missing, name
+publication and resolution. Keep key creation disabled for this rehearsal.
+Confirm the exact key label and public IPNS ID and establish that no existing
+entrance depends on that key.
+Verify custody and the prior target independently. Preserve the prior target
+and its pin for rollback. Stop on unknown ownership or a conflicting target.
+Require a checked archive, independent retention and retrieval, a signed
+successor preserving prior mirrors, and readback of the admitted CID.
+Record uncached IPNS resolution and renewal evidence separately. An unchanged
+resolution after a lost renewal reply cannot prove extension of validity.
+
+### Handshake redirect on a host already serving HTTPS
+
+Confirm a dedicated listener address or a reviewed routing plan for TCP 443.
+The redirect uses a separate Caddy configuration. An existing
+wildcard listener can prevent a second bind. Preserve the canonical service
+and authoritative DNS on both transports. Compare the existing delegation,
+signed zone, addresses and TLSA records before considering any change.
+
+The operator CLI in `harness/hns-entrance-cli.ts` expects a running redirect.
+Even `verify` requires local TLS file access and supplied custody evidence.
+It rejects anchored custody. The reconciliation mode can publish challenges
+and change records. Neither mode is a public probe. For public observations,
+query the authority over UDP and TCP and independently validate the parent
+DS through a Handshake trust path. Check signed A and AAAA answers or denial
+and the leaf SPKI against TLSA `3 1 1` at `_443._tcp.club.<tld>.`.
+
+With validated trust, request a disposable path and query. Expect a no-store
+302 to the exact canonical root with no cookie, path or query carried over.
+Verify the destination bootstrap again and open the recorded song there.
+Repeat after restart. Preserve the existing entrances if any step fails.

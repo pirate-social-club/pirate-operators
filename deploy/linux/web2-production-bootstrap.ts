@@ -912,7 +912,6 @@ export async function createProductionWeb2BootstrapInputs(
               bindingPolicy,
               canonicalIngress: cfg.canonicalIngress,
               lease,
-              mediaStorage,
               ...(proofSeam.ensMirrorProvider
                 ? { provider: proofSeam.ensMirrorProvider }
                 : {}),

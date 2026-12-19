@@ -17,7 +17,7 @@ import {
 import { exact, insist, object, text } from "../../packages/community/common.ts";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
 import { privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
-import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { filebaseIpnsCredential } from "./filebase-ipns-credential.ts";
 import {
   readPrivateJSON,
   verifyRecord,
@@ -235,7 +235,6 @@ export async function openProductionWeb2EnsMirror(input: {
   bindingPolicy: Web2RuntimeBindingPolicy;
   canonicalIngress: { port: number; caFile: string };
   lease: OperationLease;
-  mediaStorage: CommunityMediaStorage;
   provider?: EnsListenerProvider;
   fetcher?: typeof fetch;
   clientBootstrapTransport?: (request: Request) => Promise<Response>;
@@ -277,7 +276,7 @@ export async function openProductionWeb2EnsMirror(input: {
   return createWeb2EnsMirrorSetup({
     directory: stateDirectory,
     lease: input.lease,
-    mediaStorage: input.mediaStorage,
+    ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease),
     checkedListener: {
       receipt: admission.receipt,
       async loadCar() {
@@ -349,7 +348,6 @@ export interface CommunityPackageEnsMirror {
 export async function openInstalledCommunityEnsMirror(
   wizardDirectory: string,
   binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
-  mediaStorage: CommunityMediaStorage,
   options: CommunityPackageEnsMirror,
 ) {
   const policy = verifyRecord(binding.policy, binding.trust);
@@ -366,7 +364,6 @@ export async function openInstalledCommunityEnsMirror(
     bindingPolicy: policy,
     canonicalIngress: options.canonicalIngress,
     lease: binding.lease,
-    mediaStorage,
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
     ...(options.clientBootstrapTransport

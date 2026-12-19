@@ -757,11 +757,10 @@ export async function launchWeb2LocalInstallation(
         inputs.communityDanceRenderer,
       );
     }
-    if (inputs.communityEnsMirror && storage) {
+    if (inputs.communityEnsMirror) {
       ensMirror = await openInstalledCommunityEnsMirror(
         runtime.wizardDirectory,
         inputs.binding,
-        storage.vault,
         inputs.communityEnsMirror,
       );
     }

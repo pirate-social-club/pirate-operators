@@ -1530,7 +1530,7 @@ export async function createWeb2Setup(
         409,
       );
       outcome = await ensMirror.act(action, body, selection);
-      ensMirrorCache = await ensMirror.read(selection);
+      ensMirrorCache = await ensMirror.readAfterAction(ensMirrorCache, selection, outcome);
     } finally {
       busy = false;
     }

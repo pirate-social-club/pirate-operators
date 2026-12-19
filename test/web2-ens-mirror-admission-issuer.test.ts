@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -386,15 +388,25 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
 
   // Round-trip through openProductionWeb2EnsMirror (select, publish, renew).
   let nowSeconds = 1_750_000_000;
+  // A legacy media vault must never satisfy missing, invalid or revoked
+  // mirror custody. Rotation must take effect without restarting the service.
+  const credential = join(fx.wizardDir, "ens-mirror", "filebase-ipns.token");
+  const first = randomBytes(32).toString("hex");
+  const rotated = randomBytes(32).toString("hex");
+  let publishCount = 0;
   let republishCount = 0;
   const provider: EnsListenerProvider = {
     async publishEnsListener(input) {
+      publishCount++;
+      assert(input.token === first);
+      assert.equal(input.expectedIpns, PINNED_IPNS);
       assert.equal(input.carSha256, CAR_SHA256);
       assert.equal(input.rootCid, ROOT_CID);
       return { ipns: PINNED_IPNS, rootCid: ROOT_CID };
     },
     async republishEnsListener(input) {
       republishCount += 1;
+      assert(input.token === rotated);
       assert.equal(input.expectedIpns, PINNED_IPNS);
       assert.equal(input.rootCid, ROOT_CID);
       return { ipns: PINNED_IPNS, rootCid: ROOT_CID };
@@ -405,7 +417,21 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   };
 
   const bindingPolicy = makeBindingPolicy(fx.workDir);
-  const setup = await openProductionWeb2EnsMirror({
+  const mediaStorage = makeMediaStorage();
+  let mediaUses = 0;
+  const legacy = {
+    mediaStorage: {
+      async status() {
+        mediaUses++;
+        return mediaStorage.status();
+      },
+      async useToken<T>(action: (token: string) => Promise<T>) {
+        mediaUses++;
+        return mediaStorage.useToken(action);
+      },
+    },
+  };
+  const openMirror = () => openProductionWeb2EnsMirror({
     wizardDirectory: fx.wizardDir,
     admissionFile: outFile,
     trust: fx.issuer.trust,
@@ -413,7 +439,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
     bindingPolicy,
     canonicalIngress: { port: 8443, caFile: join(fx.workDir, "ca.pem") },
     lease: fx.lease,
-    mediaStorage: makeMediaStorage(),
+    ...legacy,
     provider,
     clientBootstrapTransport: makeAdmittedTransport([
       EXISTING_MIRROR_CID,
@@ -421,35 +447,131 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
     ]),
     clock: () => nowSeconds,
   });
-  assert(setup !== undefined);
+  const initial = await openMirror();
+  assert(initial);
 
   const selection = {
     communityId: COMMUNITY_ID,
     origin: CANONICAL_ORIGIN,
   };
-  const selected = await setup.act("ens-select", { ens: "pirate.eth" }, selection);
+  const selected = await initial.act("ens-select", { ens: "pirate.eth" }, selection);
   assert.equal(selected.state, "selected");
+  await initial.stopRenewal();
 
-  const published = await setup.act(
-    "ens-publish",
-    {
-      confirmPublish: true,
-      expectedEns: "pirate.eth",
-      expectedRootCid: ROOT_CID,
-      expectedCarSha256: CAR_SHA256,
-    },
-    selection,
+  const setup = await openMirror();
+  assert(setup);
+  const startup = await setup.read(selection);
+  assert.equal(startup.ens, "pirate.eth");
+  assert.equal(startup.published, null);
+  assert.equal(startup.storageReady, false);
+  await assert.rejects(
+    () => setup.act("ens-refresh", { confirmPublish: true }, selection),
+    /invalid_fields/,
   );
+  assert.deepEqual(await setup.act("ens-refresh", {}, selection), {
+    action: "ens-refresh", state: "refreshed", storageReady: false,
+  });
+
+  const attempt = () => setup.act("ens-publish", {
+    confirmPublish: true,
+    expectedEns: "pirate.eth",
+    expectedRootCid: ROOT_CID,
+    expectedCarSha256: CAR_SHA256,
+  }, selection);
+  const refused = async () => {
+    await assert.rejects(attempt, (err: unknown) =>
+      err instanceof Error && err.message === "ens_mirror_credential_unavailable" &&
+      ![first, rotated].some((value) => String(err.stack).includes(value) ||
+        JSON.stringify(err).includes(value)),
+    );
+    assert.equal(publishCount, 0);
+  };
+  assert.equal((await setup.read(selection)).storageReady, false);
+  await refused();
+  const other = join(fx.wizardDir, "other.token");
+  await writeFile(other, first, { mode: 0o600 });
+  await symlink(other, credential);
+  await refused();
+  await rm(credential);
+  await link(other, credential);
+  await refused();
+  await rm(credential);
+  await writeFile(credential, first, { mode: 0o600 });
+  await chmod(credential, 0o644);
+  await refused();
+  await chmod(credential, 0o600);
+  for (const invalid of ["", first + "\n" + rotated, first.repeat(17), first + "\0"]) {
+    await writeFile(credential, invalid);
+    await refused();
+  }
+  const stagingFile = credential + ".ready";
+  await rm(credential);
+  await writeFile(stagingFile, first + "\n", { mode: 0o600 });
+  await rename(stagingFile, credential);
+  const ready = await setup.act("ens-refresh", {}, selection);
+  assert.deepEqual(ready, {
+    action: "ens-refresh", state: "refreshed", storageReady: true,
+  });
+  const refreshed = await setup.readAfterAction(startup, selection, ready);
+  assert.deepEqual(refreshed, { ...startup, storageReady: true });
+  assert.equal((await setup.read(selection)).storageReady, true);
+  assert.equal(publishCount, 0);
+  assert.equal(republishCount, 0);
+  assert.equal(mediaUses, 0);
+  const published = await attempt();
+  assert.equal(publishCount, 1);
   if (published.state !== "published") {
     assert.fail(`expected published state, got ${published.state}`);
   }
   assert.equal(published.ipns, PINNED_IPNS);
   assert.equal(published.mirrorAdmission, "admitted");
 
+  // Replace an existing file atomically while the original instance is live.
+  const replacement = credential + ".next";
+  await writeFile(replacement, rotated, { mode: 0o400 });
+  await rename(replacement, credential);
   nowSeconds += IPNS_REFRESH_INTERVAL_SECONDS + 10;
   const renewed = await setup.renewIfDue();
-  assert.equal(renewed.outcome, "renewed");
+  assert(renewed.outcome === "renewed");
+  assert.equal(renewed.ipns, PINNED_IPNS);
   assert.equal(republishCount, 1);
+
+  await rm(credential);
+  nowSeconds = renewed.nextCheckAt + 1;
+  const missing = await setup.renewIfDue();
+  assert(missing.outcome === "failed");
+  assert.equal(republishCount, 1);
+  await setup.stopRenewal();
+
+  const reopened = await openMirror();
+  assert(reopened);
+  const unavailable = await reopened.read(selection);
+  assert.equal(unavailable.storageReady, false);
+  assert.equal(unavailable.published?.ipns, PINNED_IPNS);
+  assert.equal(unavailable.published?.publishedAt, renewed.publishedAt);
+  nowSeconds = missing.nextCheckAt - 1;
+  assert.equal((await reopened.renewIfDue()).outcome, "backoff");
+  nowSeconds = missing.nextCheckAt + 1;
+  const stillMissing = await reopened.renewIfDue();
+  assert(stillMissing.outcome === "failed");
+  assert.equal(republishCount, 1);
+  await writeFile(credential, rotated, { mode: 0o600 });
+  nowSeconds = stillMissing.nextCheckAt + 1;
+  const recovered = await reopened.renewIfDue();
+  assert(recovered.outcome === "renewed");
+  assert.equal(recovered.ipns, PINNED_IPNS);
+  assert.equal(recovered.rootCid, ROOT_CID);
+  assert.equal(republishCount, 2);
+  assert.equal(publishCount, 1);
+  const journal = await readFile(join(fx.wizardDir, "ens-mirror", "web2-ens-mirror-original.json"), "utf8");
+  const observations = JSON.stringify([
+    published, renewed, missing, unavailable, stillMissing, recovered, await reopened.read(selection),
+  ]);
+  assert.equal(mediaUses, 0);
+  for (const secret of [first, rotated]) {
+    assert(!journal.includes(secret));
+    assert(!observations.includes(secret));
+  }
 
   // Round-trip through deriveWeb2EnsMirrorSuccessorInputs.
   const nodeSha = "6".repeat(64);
@@ -664,7 +786,6 @@ test("verifyAdmission rejects tampered releaseManifestSha256, carFile, rpcUrl, a
     bindingPolicy: makeBindingPolicy(fx.workDir),
     canonicalIngress: { port: 8443, caFile: join(fx.workDir, "ca.pem") },
     lease: fx.lease,
-    mediaStorage: makeMediaStorage(),
     provider,
     clientBootstrapTransport: makeAdmittedTransport([
       EXISTING_MIRROR_CID,
@@ -674,6 +795,8 @@ test("verifyAdmission rejects tampered releaseManifestSha256, carFile, rpcUrl, a
   });
   assert(setup !== undefined);
 
+  await writeFile(join(fx.wizardDir, "ens-mirror", "filebase-ipns.token"),
+    randomBytes(32).toString("hex"), { mode: 0o600 });
   const selection = { communityId: COMMUNITY_ID, origin: CANONICAL_ORIGIN };
   await setup.act("ens-select", { ens: "pirate.eth" }, selection);
   const pub = await setup.act(

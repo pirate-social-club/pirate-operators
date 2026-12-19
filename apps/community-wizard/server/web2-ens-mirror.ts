@@ -2,7 +2,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Hex } from "viem";
-import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import {
   bytes32,
   CommunityError,
@@ -117,6 +116,7 @@ export interface Web2EnsMirrorView {
 }
 
 export type Web2EnsMirrorOutcome =
+  | { action: "ens-refresh"; state: "refreshed"; storageReady: boolean }
   | { action: "ens-select"; state: "selected"; ens: string }
   | {
       action: "ens-publish";
@@ -164,7 +164,10 @@ interface PersistedEnsMirrorJournal {
 export interface Web2EnsMirrorInputs {
   directory: string;
   lease?: { assertHeld(): Promise<void> };
-  mediaStorage: Pick<CommunityMediaStorage, "useToken" | "status"> | null;
+  ipnsCredential: {
+    isConfigured(): Promise<boolean>;
+    useIpnsToken<T>(action: (token: string) => Promise<T>): Promise<T>;
+  };
   checkedListener: {
     receipt: CheckedListenerReceipt;
     loadCar(): Promise<Uint8Array>;
@@ -404,16 +407,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     );
   }
 
-  async function isStorageReady(): Promise<boolean> {
-    if (!input.mediaStorage) return false;
-    try {
-      const status = await input.mediaStorage.status();
-      return Boolean(status && status.observation.outcome !== "declined");
-    } catch {
-      return false;
-    }
-  }
-
   async function readAdmission(
     selection: Web2EnsMirrorSelection | null,
   ): Promise<MirrorAdmissionResult> {
@@ -442,7 +435,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       selection.communityId.toLowerCase() ===
         receipt.expectedCommunityId.toLowerCase();
     const admission = await readAdmission(selection);
-    const storageReady = await isStorageReady();
+    const storageReady = await input.ipnsCredential.isConfigured();
     const usableState =
       matched && selection !== null && stateMatchesSelection(selection);
     const published = usableState ? state.published : null;
@@ -479,6 +472,20 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       check: check ? { ...check } : null,
       storageReady,
     };
+  }
+
+  async function readAfterAction(
+    cached: Web2EnsMirrorView | null,
+    selection: Web2EnsMirrorSelection,
+    outcome: Web2EnsMirrorOutcome,
+  ): Promise<Web2EnsMirrorView> {
+    // A projection refresh changes only local readiness. Keep the prior
+    // admission observation without a second request to the canonical app.
+    if (outcome.action === "ens-refresh" && cached?.checkedListener &&
+        cached.canonicalOrigin === selection.origin) {
+      return { ...cached, storageReady: outcome.storageReady };
+    }
+    return read(selection);
   }
 
   function syncView(
@@ -532,6 +539,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         409,
       );
 
+      if (action === "ens-refresh") {
+        exact(body, []);
+        return {
+          action,
+          state: "refreshed",
+          storageReady: await input.ipnsCredential.isConfigured(),
+        };
+      }
+
       if (action === "ens-select") {
         exact(body, ["ens"]);
         const ens = canonicalEnsName(body.ens);
@@ -573,7 +589,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           "ens_mirror_receipt_changed",
           409,
         );
-        insist(input.mediaStorage !== null, "media_storage_unavailable", 503);
         if (input.verifyAdmission) {
           await input.verifyAdmission();
         }
@@ -621,7 +636,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         let effectivePinnedIpns = pinnedIpns;
         let result: unknown;
         try {
-          result = await input.mediaStorage.useToken(async (token) =>
+          result = await input.ipnsCredential.useIpnsToken(async (token) =>
             provider.publishEnsListener({
               token,
               car,
@@ -936,20 +951,11 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         );
       }
 
-      if (!input.mediaStorage) {
-        return await recordRenewalFailure(
-          now,
-          "ens_mirror_publish_unavailable",
-          initialRetrySeconds,
-          maxRetrySeconds,
-        );
-      }
-
       const expectedIpns = state.published.ipns;
       const expectedRootCid = state.published.rootCid;
       let result: unknown;
       try {
-        result = await input.mediaStorage.useToken(async (token) =>
+        result = await input.ipnsCredential.useIpnsToken(async (token) =>
           provider.republishEnsListener({
             token,
             rootCid: expectedRootCid,
@@ -1043,6 +1049,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   return {
     read,
+    readAfterAction,
     syncView,
     act,
     renewIfDue,

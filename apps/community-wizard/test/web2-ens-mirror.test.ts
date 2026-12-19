@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,7 +58,7 @@ import {
 //    verified ordinary Web2 selection.
 // 2. Allowing browser requests to supply filesystem paths, RPC URLs, key labels,
 //    IPNS creation flags, or raw storage tokens.
-// 3. Leaking the mediaStorage token into disk state, views, outcomes, or
+// 3. Leaking the IPNS token into disk state, views, outcomes, or
 //    sanitized outage errors, or reading the token outside ens-publish.
 // 4. Publishing without explicit operator confirmation bound to the reviewed
 //    rootCid, carSha256, and saved ENS name, or silently creating a second IPNS
@@ -146,22 +146,16 @@ async function makeFixtureArtifacts() {
   };
 }
 
-function makeMediaStorage(token: string | null) {
+function makeIpnsCredential(token: string | null) {
   let useCount = 0;
   return {
     get useCount() {
       return useCount;
     },
-    async status() {
-      if (token === null) return null;
-      return {
-        generation: 1,
-        savedAt: 1_700_000_000,
-        check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1_700_000_000 },
-        observation: { outcome: "ok" as const, checkedAt: 1_700_000_000, pinCount: 1 },
-      };
+    async isConfigured() {
+      return token !== null;
     },
-    async useToken<T>(action: (value: string) => Promise<T>): Promise<T> {
+    async useIpnsToken<T>(action: (value: string) => Promise<T>): Promise<T> {
       useCount++;
       if (token === null) {
         throw new CommunityError("media_storage_credential_missing", 409);
@@ -193,7 +187,7 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
   assert.ok(fx.rsaIpnsKey.startsWith("k2k4"));
   assert.equal(canonicalBareIpnsKey(fx.rsaIpnsKey), fx.rsaIpnsKey);
 
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
   let activeMirrors: string[] = [fx.activeMirrorCid];
   let createdKey = false;
   let pinnedRoot = false;
@@ -304,7 +298,7 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
   const makeSetup = () =>
     createWeb2EnsMirrorSetup({
       directory: dir,
-      mediaStorage: storage,
+      ipnsCredential: storage,
       checkedListener: {
         receipt: fx.receipt,
         loadCar: async () => fx.car,
@@ -423,10 +417,10 @@ test("publishes via real Filebase/ENS providers, checks read-only, verifies admi
   // If a later signed ensConfig.expectedIpns conflicts with persisted state.published.ipns,
   // refuse publish with custody conflict before touching storage token or provider.
   let conflictProviderCalled = false;
-  const conflictStorage = makeMediaStorage(SECRET_TOKEN);
+  const conflictStorage = makeIpnsCredential(SECRET_TOKEN);
   const conflicted = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: conflictStorage,
+    ipnsCredential: conflictStorage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: {
       rpcUrl: RPC_URL,
@@ -468,7 +462,7 @@ test("enforces provider validators, busy serialization, 502 malformed provider r
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const fx = await makeFixtureArtifacts();
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
 
   // Provider validateRpcUrl rejects http:// and validateKeyLabel rejects "self".
   assert.throws(
@@ -542,7 +536,7 @@ test("enforces provider validators, busy serialization, 502 malformed provider r
 
   const setup = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: storage,
+    ipnsCredential: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "listener", allowCreate: true },
     provider,
@@ -794,7 +788,6 @@ test("verifies signed admission, opens production mirror, derives successor mirr
     bindingPolicy: fakePolicy,
     canonicalIngress: { port: 8443, caFile: join(dir, "ca.pem") },
     lease: { assertHeld: async () => {} } as never,
-    mediaStorage: makeMediaStorage(SECRET_TOKEN) as never,
     clientBootstrapTransport: async () =>
       Response.json({
         schema: "pirate.community-client-config/1",
@@ -1060,7 +1053,7 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
     },
   };
   assert.equal(ensMirrorIsConnected(retryingPublish), true);
-  assert.match(ensRenewalAlert(retryingPublish) ?? "", /storage key/i);
+  assert.match(ensRenewalAlert(retryingPublish) ?? "", /IPNS storage key/i);
   assert.match(ensRenewalAlert(retryingPublish) ?? "", /retrying/i);
 });
 
@@ -1069,7 +1062,7 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const fx = await makeFixtureArtifacts();
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
   let nowSec = 1_765_000_000;
   let activeMirrors: string[] = [fx.activeMirrorCid];
   let createdKey = false;
@@ -1143,7 +1136,7 @@ test("unattended renewal requires prior explicit publish, refreshes at 24h under
           if (!leaseHeld) throw new CommunityError("web2_service_lease_lost", 409);
         },
       },
-      mediaStorage: storage,
+      ipnsCredential: storage,
       checkedListener: {
         receipt: fx.receipt,
         async loadCar() {
@@ -1390,8 +1383,6 @@ test("single-flight serializes unattended renewal with manual ens-publish, and h
   } as unknown as Web2RuntimeBindingPolicy;
 
   const signedPolicy = signRecord(bindingPolicy, trust, privateKey);
-  const storage = makeMediaStorage(SECRET_TOKEN);
-
   const serviceEns = await openInstalledCommunityEnsMirror(
     dir,
     {
@@ -1404,7 +1395,6 @@ test("single-flight serializes unattended renewal with manual ens-publish, and h
         },
       } as never,
     },
-    storage as never,
     {
       admissionFile,
       canonicalIngress: { port: 8443, caFile: join(dir, "ca.pem") },
@@ -1426,6 +1416,8 @@ test("single-flight serializes unattended renewal with manual ens-publish, and h
     await serviceEns.close();
   });
 
+  await writeFile(join(dir, "ens-mirror", "filebase-ipns.token"),
+    randomBytes(32).toString("hex"), { mode: 0o600 });
   // Initial explicit publish via Wizard setup.
   await serviceEns.setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
   await serviceEns.setup.act(
@@ -1491,7 +1483,7 @@ test("late manual ens-publish of the same already-published CID/IPNS rejects los
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const fx = await makeFixtureArtifacts();
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
   let nowSec = 1_765_000_000;
   let createdKey = false;
   let pinnedRoot = false;
@@ -1500,7 +1492,7 @@ test("late manual ens-publish of the same already-published CID/IPNS rejects los
 
   const setup = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: storage,
+    ipnsCredential: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
@@ -1590,7 +1582,7 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const fx = await makeFixtureArtifacts();
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
   const legacyPublishedAt = 1_765_000_000;
   let nowSec = legacyPublishedAt + 48 * 60 * 60;
   let observedValidity: string | null = null;
@@ -1620,7 +1612,7 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
 
   const setup = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: storage,
+    ipnsCredential: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", expectedIpns: fx.ipnsKey, allowCreate: false },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
@@ -1690,7 +1682,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   // 1. Transient dag/import failure after key/gen -> createdIpns persisted under lease -> restart & retry succeeds.
   const dirImport = await mkdtemp(join(tmpdir(), "wizard-ens-recover-import-"));
   t.after(() => rm(dirImport, { recursive: true, force: true }));
-  const storageImport = makeMediaStorage(SECRET_TOKEN);
+  const storageImport = makeIpnsCredential(SECRET_TOKEN);
   let keyExists = false;
   let pinnedRoot = false;
   let failImport = true;
@@ -1706,7 +1698,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
           leaseChecks += 1;
         },
       },
-      mediaStorage: storageImport,
+      ipnsCredential: storageImport,
       checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
       ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
       mirrorAdmission: createOriginMirrorAdmissionVerifier({
@@ -1778,10 +1770,10 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
 
   // Conflicting ensConfig.expectedIpns against persisted createdIpns refuses before loadCar/useToken.
   let conflictLoadCar = 0;
-  const conflictStorage = makeMediaStorage(SECRET_TOKEN);
+  const conflictStorage = makeIpnsCredential(SECRET_TOKEN);
   const conflicted = await createWeb2EnsMirrorSetup({
     directory: dirImport,
-    mediaStorage: conflictStorage,
+    ipnsCredential: conflictStorage,
     checkedListener: {
       receipt: fx.receipt,
       async loadCar() {
@@ -1825,7 +1817,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
 
   const setupPublish = await createWeb2EnsMirrorSetup({
     directory: dirPublish,
-    mediaStorage: makeMediaStorage(SECRET_TOKEN),
+    ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
@@ -1898,7 +1890,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   let occupiedGenCalls = 0;
   const setupOccupied = await createWeb2EnsMirrorSetup({
     directory: dirOccupied,
-    mediaStorage: makeMediaStorage(SECRET_TOKEN),
+    ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
     fetcher: async (input) => {
@@ -1928,7 +1920,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   assert.equal(occupiedJournal.createdIpns ?? null, null);
 });
 
-test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.useToken, failing closed on tampered or removed admission", async (t) => {
+test("act('ens-publish') calls verifyAdmission before loadCar and ipnsCredential.useIpnsToken, failing closed on tampered or removed admission", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "wizard-ens-verify-adm-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await chmod(dir, 0o700);
@@ -1943,10 +1935,10 @@ test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.u
 
   // 1. Direct verifyAdmission refusal prevents loadCar and useToken.
   let loadCarCalls = 0;
-  const storage = makeMediaStorage(SECRET_TOKEN);
+  const storage = makeIpnsCredential(SECRET_TOKEN);
   const setup = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: storage,
+    ipnsCredential: storage,
     checkedListener: {
       receipt: fx.receipt,
       async loadCar() {
@@ -2007,7 +1999,7 @@ test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.u
     },
   } as unknown as Web2RuntimeBindingPolicy;
 
-  const prodStorage = makeMediaStorage(SECRET_TOKEN);
+  let providerCalls = 0;
   const prodMirror = await openProductionWeb2EnsMirror({
     wizardDirectory: prodDir,
     admissionFile,
@@ -2016,9 +2008,9 @@ test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.u
     bindingPolicy: prodPolicy,
     canonicalIngress: { port: 8443, caFile: join(prodDir, "ca.pem") },
     lease: { assertHeld: async () => {} } as never,
-    mediaStorage: prodStorage as never,
     provider: {
       async publishEnsListener() {
+        providerCalls++;
         throw new Error("provider must not run after admission removal");
       },
       async checkEnsContent() {
@@ -2027,9 +2019,11 @@ test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.u
     },
   });
   assert.ok(prodMirror);
+  const projection = randomBytes(32).toString("hex");
+  await writeFile(join(prodDir, "ens-mirror", "filebase-ipns.token"), projection, { mode: 0o600 });
   await prodMirror.act("ens-select", { ens: "harbor.eth" }, fx.selection);
 
-  // Tamper admission file on disk -> ens-publish must fail closed before touching mediaStorage.
+  // Both refusals must identify the admission even with a usable projection.
   const tamperedBody: Web2EnsMirrorAdmission = {
     ...admissionBody,
     ensConfig: {
@@ -2048,12 +2042,16 @@ test("act('ens-publish') calls verifyAdmission before loadCar and mediaStorage.u
       err instanceof CommunityError &&
       err.code === "web2_ens_mirror_admission_pin_mismatch",
   );
-  assert.equal(prodStorage.useCount, 0);
+  assert.equal(providerCalls, 0);
 
-  // Remove admission file on disk -> ens-publish must fail closed before touching mediaStorage.
   await rm(admissionFile);
-  await assert.rejects(() => prodMirror.act("ens-publish", publishBody, fx.selection));
-  assert.equal(prodStorage.useCount, 0);
+  await assert.rejects(
+    () => prodMirror.act("ens-publish", publishBody, fx.selection),
+    (err: unknown) =>
+      err instanceof Error && "code" in err && err.code === "ENOENT" &&
+      "path" in err && err.path === admissionFile && !err.message.includes(projection),
+  );
+  assert.equal(providerCalls, 0);
 });
 
 test("ensActionErrorAlert maps server action error codes to terse plain copy", () => {
@@ -2065,6 +2063,7 @@ test("ensActionErrorAlert maps server action error codes to terse plain copy", (
     "web2_ens_mirror_admission_pin_mismatch",
     "web2_ens_mirror_live_community_required",
     "media_storage_unavailable",
+    "ens_mirror_credential_unavailable",
   ] as const;
 
   for (const code of mappedCodes) {
@@ -2084,12 +2083,12 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const fx = await makeFixtureArtifacts();
-  const storage = makeMediaStorage("filebase-fixture-token-quota-test");
+  const storage = makeIpnsCredential("filebase-fixture-token-quota-test");
   let listCalls = 0;
 
   const setup = await createWeb2EnsMirrorSetup({
     directory: dir,
-    mediaStorage: storage,
+    ipnsCredential: storage,
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
