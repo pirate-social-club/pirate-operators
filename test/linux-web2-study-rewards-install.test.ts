@@ -2697,7 +2697,7 @@ if (cmd[0] === "info") {
       // Attach reward offer opening strictly after Account E finished.
       const offerId = "offer_study_installed_01";
       const opensAt = Date.now() + 2_000;
-      const cutoffAt = opensAt + 35_000;
+      const cutoffAt = opensAt + 60_000;
       const attachRes = await rt.call("/api/operator/rewards/offers", {
         method: "POST",
         headers: rewardHeaders(operator),
