@@ -8,7 +8,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { Bee, FeedIndex, PrivateKey, Topic } from "@ethersphere/bee-js";
 import { privateKeyToAccount } from "viem/accounts";
-import { keccak256, type Hex } from "viem";
+import type { LiveStartAdmission } from "../services/community-live-start.ts";
+import { encodeAbiParameters, keccak256, toHex, type Hex } from "viem";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { accountSession, loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
@@ -24,6 +25,7 @@ import {
   configuredSwarmLiveTransport,
   createSwarmLiveTransport,
   inspectLiveConfiguration,
+  publicationConfiguration,
   swarmConfiguration,
 } from "../services/community-live-swarm.ts";
 import { communityRuntime } from "./community-runtime.ts";
@@ -474,7 +476,10 @@ interface SwarmFixtureControls {
   acceptHeldSocAndLoseAck(): void;
   close(): Promise<void>;
 }
-async function startSwarmFixture(readDelayMs?: (path: string) => number): Promise<SwarmFixtureControls> {
+async function startSwarmFixture(
+  readDelayMs?: (path: string) => number,
+  onPostage?: (path: string, batch: string | string[] | undefined) => void,
+): Promise<SwarmFixtureControls> {
   let failedReads = 0, stallRead = false, holdAck = false, failSlots = false;
   let staleRead: "missing" | "old" | undefined;
   let mediaFailure: "stall" | "gateway" | undefined;
@@ -508,6 +513,7 @@ async function startSwarmFixture(readDelayMs?: (path: string) => number): Promis
       void (async () => {
         const url = new URL(request.url ?? "/", "http://bee.fixture"), body = Buffer.concat(chunks);
         requests.push(`${request.method} ${url.pathname}`);
+        if (request.method === "POST") onPostage?.(url.pathname, request.headers["swarm-postage-batch-id"]);
         requestEvents.push({
           type: "request", atMs: Date.now(), method: request.method, path: url.pathname,
           name: url.searchParams.get("name") ?? undefined, bytes: body.byteLength,
@@ -772,7 +778,7 @@ async function swarmServiceHarness(
     { ...ownerHeaders, "content-type": "application/json" },
   );
   return {
-    community, configuration, swarm, call, createSetup, startBroadcast, upload, end, ownerHeaders,
+    community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders,
     replaceTransport() {
       liveTransport.close();
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
@@ -788,6 +794,166 @@ async function swarmServiceHarness(
     },
   };
 }
+
+test("paid host start requires fresh matching authority even after a lost reply", async (t) => {
+  const writes: Array<{ path: string; batch: unknown }> = [];
+  const fixture = await startSwarmFixture(undefined, (path, batch) => writes.push({ path, batch }));
+  const h = await swarmServiceHarness(fixture);
+  const { LIVE_SWARM_POSTAGE_BATCH_ID: fixedBatch, ...settings } = h.swarmEnv;
+  const owner = "0x" + "ba".repeat(20);
+  const env = { DB: h.community.db, MEDIA: h.community.media, ...settings, LIVE_PAID_OWNER: owner };
+  const { communityId, app: { origin } } = h.configuration;
+  const config = publicationConfiguration(env);
+  assert.ok(config && "paidOwner" in config);
+  let writer = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false });
+  try {
+    const headers = { ...h.ownerHeaders, "x-live-capture": crypto.randomUUID() };
+    const authority = async () => ({ config: h.configuration, ports: { liveTransport: writer } });
+    type Purchase = NonNullable<Awaited<ReturnType<LiveStartAdmission["read"]>>>;
+    let evidence: LiveStartAdmission["read"] = async () => null;
+    const reader: LiveStartAdmission = { owner, read: (binding) => evidence(binding) };
+    const call = async (path: string, options: {
+      method?: string; body?: string; headers?: Record<string, string>; missingReader?: boolean;
+      fixedWriter?: boolean; loseReply?: boolean; host?: string;
+    } = {}) => {
+      try {
+        const response = await communityLiveApi(new Request(origin + path, {
+          method: options.method ?? "POST", body: options.body, headers: options.headers ?? headers,
+        }), options.host ? { ...env, LIVE_HOST_WALLET: options.host } : env, { communityId, origin },
+        (value, status = 200) => {
+          if (options.loseReply) throw new Error("lost start reply");
+          return Response.json(value, { status });
+        }, options.fixedWriter ? h.authority : authority, Date.now, options.missingReader ? undefined : reader);
+        assert.ok(response);
+        return response;
+      } catch (error) {
+        if (error instanceof CommunityError) return Response.json({ error: error.code }, { status: error.status });
+        throw error;
+      }
+    };
+    const create = async (requestId: string, status = 201) => {
+      const response = await call("/api/live/setup", {
+        body: JSON.stringify({ requestId, title: "Paid start" }),
+        headers: { ...h.ownerHeaders, "content-type": "application/json" },
+      });
+      assert.equal(response.status, status);
+      return (await response.json() as { setup: { id: string; accountId: string } }).setup;
+    };
+    const setup = await create("paid-host-integration-first");
+    assert.equal((await create("paid-host-integration-first", 200)).id, setup.id);
+    const path = "/api/live/setup/" + setup.id + "/go-live";
+    const order = ("0x" + "ab".repeat(32)) as Hex;
+    const payer = learner.address.toLowerCase() as Hex;
+    const batch = keccak256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }], [payer, order]));
+    const otherTx = "0x" + "ce".repeat(32);
+    // Synthetic output of the trusted server reader. No HTTP input supplies these fields.
+    function purchase(target = setup): Purchase {
+      const now = Date.now();
+      return {
+        community: communityId, setup: keccak256(toHex(JSON.stringify([communityId, target.id]))),
+        accountId: target.accountId, hostWallet: publisher.address.toLowerCase(), owner, payer, order,
+        chainId: 100, finalized: true, total: "2097152", tx: "0x" + "cd".repeat(32), batch,
+        verifiedAt: now, observedAt: now, fundedUntilMs: now + 604_800_000,
+      };
+    }
+    const rows = async () => (await env.DB.prepare(
+      "SELECT broadcast_id,post_id,admission_state,revision,broadcast_json FROM live_broadcasts WHERE community_id=?",
+    ).bind(communityId).all<{ broadcast_id: string; post_id: string; admission_state: string;
+      revision: number; broadcast_json: string }>()).results;
+
+    await t.test("absent payment, client evidence and wrong host or writer leave no broadcast", async () => {
+      assert.equal((await call(path, { missingReader: true })).status, 503);
+      assert.equal((await call(path, { fixedWriter: true })).status, 409);
+      assert.equal((await call(path, { host: payer })).status, 403);
+      assert.equal((await call(path, { body: JSON.stringify(purchase()) })).status, 400);
+      assert.equal((await call(path)).status, 409);
+      evidence = async () => { throw new Error("unavailable observer"); };
+      assert.deepEqual(await (await call(path)).json(), { error: "live_purchase_required" });
+      evidence = async () => purchase();
+      assert.equal((await call(path, { headers: h.ownerHeaders })).status, 409);
+      assert.deepEqual(await rows(), []);
+    });
+    await t.test("unfinalized, stale, expired and conflicting reads cannot consume a setup", async () => {
+      for (const change of [
+        { finalized: false }, { observedAt: Date.now() - 60_001 }, { verifiedAt: Date.now() - 60_001 },
+        { fundedUntilMs: Date.now() }, { accountId: "another_account" }, { batch: "0x" + fixedBatch },
+      ]) {
+        evidence = async () => ({ ...purchase(), ...change });
+        assert.deepEqual(await (await call(path)).json(), { error: "live_purchase_required" });
+      }
+      let first = true;
+      evidence = async () => {
+        if (!first) return { ...purchase(), tx: otherTx };
+        first = false;
+        return purchase();
+      };
+      assert.equal((await call(path)).status, 409);
+      assert.deepEqual(await rows(), []);
+      assert.deepEqual(writes, []);
+    });
+    evidence = async () => purchase();
+    await assert.rejects(call(path, { loseReply: true }), /lost start reply/);
+    const before = await rows();
+    assert.equal(before.length, 1);
+    const winner = before[0]!;
+    assert.equal(winner.admission_state, "preparing");
+    assert.equal((await h.call("/api/public/live/" + winner.post_id))!.status, 404);
+    writer.close();
+    writer = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false });
+    await t.test("only the original capture and purchase recover the committed reply without renewal", async () => {
+      evidence = async () => null;
+      assert.equal((await call(path)).status, 409);
+      evidence = async () => ({ ...purchase(), tx: otherTx });
+      assert.equal((await call(path)).status, 409);
+      evidence = async () => purchase();
+      const changed = await call(path, { headers: { ...headers, "x-live-capture": crypto.randomUUID() } });
+      assert.deepEqual(await changed.json(), { error: "live_capture_changed" });
+      const retry = await call(path);
+      assert.equal(retry.status, 200);
+      const { broadcast } = await retry.json() as { broadcast: { id: string; postId: string } };
+      assert.equal(broadcast.id, winner.broadcast_id);
+      assert.equal(broadcast.postId, winner.post_id);
+      assert.equal("paidAdmission" in broadcast, false);
+      assert.equal("hostCapture" in broadcast, false);
+      assert.deepEqual(await rows(), before);
+    });
+    const item = "/api/live/broadcast/" + winner.broadcast_id;
+    // A fixed-batch publisher must never adopt a paid winner, even on cold recovery.
+    const fixed = (await h.authority()).ports.liveTransport!;
+    await fixed.recover();
+    assert.equal(await env.DB.prepare("SELECT 1 FROM live_swarm_publications WHERE broadcast_id=?")
+      .bind(winner.broadcast_id).first(), null);
+    await writer.recover();
+    const upload = await call(item + "/file/init.m4s", {
+      method: "PUT", body: "init", headers: { ...headers, "content-length": "4" },
+    });
+    assert.equal(upload.status, 201);
+    await waitFor(async () => !!await env.DB.prepare(
+      "SELECT 1 FROM live_swarm_publication_events WHERE broadcast_id=? AND status='confirmed'",
+    ).bind(winner.broadcast_id).first(), "paid init was not confirmed");
+    assert.deepEqual(writes, [{ path: "/bzz", batch: batch.slice(2) }]);
+    assert.equal((await call(item + "/end", {
+      body: "{}", headers: { ...headers, "content-type": "application/json" },
+    })).status, 200);
+    assert.equal((await rows())[0]!.admission_state, "unpublished");
+    const next = await create("paid-host-integration-next");
+    const newOrder = ("0x" + "ef".repeat(32)) as Hex;
+    const newBatch = keccak256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }], [payer, newOrder]));
+    for (const change of [{ tx: otherTx }, { order: newOrder, batch: newBatch }]) {
+      evidence = async () => ({ ...purchase(next), ...change });
+      const duplicate = await call("/api/live/setup/" + next.id + "/go-live");
+      assert.deepEqual(await duplicate.json(), { error: "live_purchase_required" });
+    }
+    assert.equal((await rows()).length, 1);
+    assert.deepEqual(await liveFeedPosts(env.DB, env.MEDIA, communityId), []);
+    t.diagnostic(JSON.stringify({ lostReplyRecovered: true, broadcasts: 1, visible: 0, uploads: writes.length }));
+  } finally {
+    writer.close();
+    h.closeTransport();
+    await h.community.dispose();
+    await fixture.close();
+  }
+});
 
 test("legacy public live posts remain visible with and without the admission migration", async () => {
   const fixture = await startSwarmFixture();
