@@ -14,7 +14,8 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { open, readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
   linuxWeb2DraftFrom,
@@ -68,6 +69,7 @@ import {
 import type { NativeGraph } from "./full-native-config.ts";
 import {
   applyWeb2PrivatePracticeToGraph,
+  assertNoDirectQuicknetAuthority,
   buildWeb2PrivatePracticeFromPolicy,
   web2PrivatePracticeActorModules,
   web2PrivatePracticeRevisionBinding,
@@ -234,6 +236,25 @@ export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
     throw error;
   }
 }
+// A generation-one template can be dormant until Approval 4. Check its schema
+// against the verified release before binding even the first-song graph.
+async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
+  const name = "0030_quicknet.sql";
+  const pin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
+  const refusal = "web2_quicknet_migration_required";
+  assert(bootstrap.files["sql/" + name] === pin, refusal);
+  const bytes = await readFile(join(bootstrap.root, "migration-plan.json"));
+  assert(createHash("sha256").update(bytes).digest("hex") === bootstrap.files["migration-plan.json"], refusal);
+  const plan = JSON.parse(bytes.toString("utf8"));
+  assert(plan?.schema === "pirate.linux-migration-plan/1" && Array.isArray(plan.migrations), refusal);
+  const matches = plan.migrations.filter((row: { name?: unknown }) => row?.name === name);
+  const row = matches[0];
+  assert(matches.length === 1 && row.sha256 === pin && typeof row.sql === "string" &&
+    createHash("sha256").update(row.sql).digest("hex") === pin &&
+    Array.isArray(row.statements) && row.statements.every((part: unknown) => typeof part === "string") &&
+    row.statements.join("") === row.sql, refusal);
+}
+
 /** Refuse a signed host policy whose opt-in features this release cannot run.
  * An in-place upgrade checks this before stopping the running generation, so
  * its control service cannot refuse the same policy afterwards. */
@@ -241,6 +262,18 @@ export async function validateWeb2PolicyFeatures(
   policy: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
 ) {
+  if (policy.generation === 1 &&
+      (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
+       policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
+    await requireFreshQuicknetMigration(bootstrap);
+  }
+  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
+    if (selection?.rewards?.profile.mode !== "quicknet-6343" || !policy.publisherCustody) continue;
+    const issuer = selection.learning?.karaokeOperator.issuerAddress;
+    assert(issuer && issuer.toLowerCase() === policy.publisherCustody.publisher.toLowerCase(),
+      "web2_quicknet_publication_authority_conflict");
+  }
+  assertNoDirectQuicknetAuthority(policy.graph);
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);
   assertNoDirectLiveGraphBindings(policy.graph);

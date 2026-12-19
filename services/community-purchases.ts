@@ -61,6 +61,8 @@ export interface Reservation {
   authorizationId?: Hex;
   /** Only server-derived metadata; committed in the same wallet CAS. */
   recoveryScope?: KaraokeRecoveryScope;
+  /** Private Web2 authority captured with the reservation, never on the wire. */
+  privateScopeHash?: Hex;
 }
 export interface WalletState {
   usage: string;
@@ -104,19 +106,7 @@ export async function openTicket(
   return state.open!;
 }
 
-/** Rebuilds, signs and delivers the ticket; deterministic, so safe to repeat. */
-export async function ensureTicket(
-  env: Env,
-  store: AsyncStore,
-  wallet: Address,
-  open: Reservation,
-  fence?: () => Promise<void>,
-) {
-  check(!open.recoveryScope || fence, "karaoke_recovery_fence_required");
-  if (open.recoveryScope) await fence!();
-  const manifest = (await store.get<KaraokeManifest>(
-    `manifest:${open.manifestSha256}`,
-  ))!;
+export function signReservedTicket(env: Env, wallet: Address, open: Reservation) {
   const body: Ticket = {
     ticketId: open.ticketId,
     communityId: env.COMMUNITY_ID,
@@ -135,12 +125,28 @@ export async function ensureTicket(
     // Present only on a V4 ticket, so V2/V3 ticket bytes are unchanged.
     ...(open.authorizationId ? { authorizationId: open.authorizationId } : {}),
   };
-  const ticket = await sign(
+  return sign(
     "ticket",
     body,
     env.PRIVATE_KEY,
     signatureChainId(env),
   );
+}
+
+/** Rebuilds, signs and delivers the ticket; deterministic, so safe to repeat. */
+export async function ensureTicket(
+  env: Env,
+  store: AsyncStore,
+  wallet: Address,
+  open: Reservation,
+  fence?: () => Promise<void>,
+) {
+  check(!open.recoveryScope || fence, "karaoke_recovery_fence_required");
+  if (open.recoveryScope) await fence!();
+  const manifest = (await store.get<KaraokeManifest>(
+    `manifest:${open.manifestSha256}`,
+  ))!;
+  const ticket = await signReservedTicket(env, wallet, open);
   if (!open.recoveryScope) {
     await store.set(`ticket:${open.ticketId}`, ticket);
     await call(env.OPERATOR, "/prepare", { ticket, manifest });

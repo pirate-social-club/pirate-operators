@@ -1,3 +1,4 @@
+import { requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
@@ -223,6 +224,9 @@ import {
 } from "./rewards-community-api.ts";
 import { rewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
+import { quicknetRewards } from "./quicknet-rewards.ts";
+import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
+import { repairKaraokeRewardResults } from "./karaoke-reward-repair.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import {
@@ -262,6 +266,7 @@ export interface DancePrivatePracticeRuntimeInputs {
   verdictPublisher?: import("./dance-private-verdict-publisher.ts").DancePrivateVerdictPublisher;
 }
 export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
+  QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
   /** The community's designated live host wallet; unset disables Live. */
@@ -360,6 +365,7 @@ export interface CommunityDependencies {
   rewards?: Partial<Omit<RewardsApiPorts, "db" | "profile" | "now">> & {
     megapotFetch?: typeof fetch;
     veryFetch?: typeof fetch;
+    quicknetFetch?: typeof fetch;
   };
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
   privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
@@ -1667,7 +1673,12 @@ async function communityFetchBusiness(
                 : {}),
             })
           : undefined;
+      const chain = ports.rewards?.chain ?? rewardChain();
+      const groupSources = profile.mode === "quicknet-6343"
+        ? await installedQuicknet(env, config, privatePractice, profile, ports, chain)
+        : undefined;
       const sources =
+        groupSources ??
         ports.rewards?.sources ??
         web2SimulatedSources ??
         web2LiveTestnetSources ??
@@ -1766,11 +1777,11 @@ async function communityFetchBusiness(
         {
           db: env.DB,
           profile,
-          chain: ports.rewards?.chain ?? rewardChain(),
+          chain,
           verification,
           sources,
           now: ports.now,
-          confirmedCutoffTimestamp:
+          confirmedCutoffTimestamp: groupSources ? readChainCutoffTimestamp :
             ports.rewards?.confirmedCutoffTimestamp ??
             (web2 && profile.mode === "simulated"
               ? () => Promise.resolve((ports.now ?? Date.now)())
@@ -2294,7 +2305,14 @@ async function communityFetchBusiness(
       }
       let privateRewards=false;
       if(web2 && privatePractice?.activities.rewards) {
-        try { requirePrivateRewards(env,privatePractice); privateRewards=true; }
+        try {
+          const selected = requirePrivateRewards(env, privatePractice);
+          if (selected.mode === "quicknet-6343") {
+            validateWeb2RewardsPolicy(env, selected);
+            await installedQuicknet(env, await configuration(true), privatePractice, selected, ports);
+          }
+          privateRewards = true;
+        }
         catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       }
       const capabilities: CommunityCapabilities = {
@@ -2899,6 +2917,48 @@ async function alignWeb2Karaoke(
     );
   }
 }
+// Use the same private Web2 reader for capability, HTTP and scheduled
+// readiness. A partial dependency set must not silently acquire a default RPC.
+async function installedQuicknet(
+  env: CommunityEnv,
+  config: CommunityConfig,
+  selection: ReturnType<typeof communityPrivatePractice>,
+  profile: RewardsProfile,
+  ports: CommunityDependencies,
+  chain = ports.rewards?.chain ?? rewardChain(),
+) {
+  insist(selection?.activities.rewards && !ports.rewards?.sources &&
+    !ports.rewards?.verification && !ports.rewards?.megapotFetch,
+    "web2_quicknet_provider_refused", 503);
+  requirePrivateKaraoke(env, config, selection);
+  insist(env.STUDY_RESULTS_V4_CONTRACT === undefined &&
+    typeof env.KARAOKE_OPERATOR?.fetch === "function",
+    "web2_quicknet_publication_authority_conflict", 503);
+  const reads = ports.publicReads;
+  insist(reads && typeof reads.client?.getBlock === "function" &&
+    typeof reads.client.getChainId === "function" && typeof chain.balanceAt === "function",
+    "reward_karaoke_cutoff_unavailable", 503);
+  // Keep Karaoke chain and token checks inside the shared admission gate.
+  // A failed gate still allows scheduled recovery of existing payment guards.
+  await requireQuicknetAuthority(env, config, profile);
+  return quicknetRewards({
+    async recheckAuthority() {
+      const current = await ports.freshConfiguration?.().catch(() => undefined);
+      insist(current && current.schema === "pirate.community-config/4" &&
+        current.communityId === config.communityId && current.postsContract === config.postsContract &&
+        current.publisher === config.publisher && current.learningRecords === config.learningRecords,
+        "web2_quicknet_publication_authority_conflict", 503);
+      await requireQuicknetAuthority(env, current, profile);
+    },
+    db: env.DB, config, profile, reads,
+    operatorAddress: env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address,
+    signatureChainId: Number(env.KARAOKE_SIGNATURE_CHAIN_ID),
+  }, chain, input => ({
+    ...quicknetKaraokeReads(input),
+    offchain: offer => repairKaraokeRewardResults({ env, db: env.DB, config }, offer),
+  }), ports.rewards?.quicknetFetch);
+}
+
 /** Shared Web2 rewards policy validation enforced by both request and scheduled paths. */
 function validateWeb2RewardsPolicy(
   env: CommunityEnv,
@@ -2912,7 +2972,7 @@ function validateWeb2RewardsPolicy(
     );
     return undefined;
   }
-  if (profile.mode === "live-testnet") {
+  if (profile.mode === "live-testnet" || profile.mode === "quicknet-6343") {
     insist(
       profile.rehearsal === undefined &&
         profile.rehearsalHistory === undefined,
@@ -2936,6 +2996,13 @@ function validateWeb2RewardsPolicy(
       "web2_live_rewards_rpc_invalid",
       503,
     );
+    if (profile.mode === "quicknet-6343") {
+      insist(env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined &&
+        env.REWARDS_RESULT_SUCCESSORS_JSON === undefined && env.WEB2_REWARDS_STUDY_SOURCE_HASH === undefined &&
+        env.DANCE_REWARD_SOURCE_JSON === undefined && env.DANCE_REWARD_SOURCE_SELECTION_HASH === undefined,
+        "web2_quicknet_binding_invalid", 503);
+      return undefined;
+    }
     const rpcUrl =
       env.WEB2_REWARDS_MEGAPOT_RPC_URL ?? MEGAPOT_DEFAULT_RPC_URL;
     assertPublicHttpsRewardsUrl(
@@ -2952,6 +3019,7 @@ function validateWeb2RewardsPolicy(
  * submits or retries a payment. */
 async function maintainWeb2Rewards(
   env: CommunityEnv,
+  config: CommunityConfig,
   deployment: CommunityDeploymentProfile,
   ports: CommunityDependencies,
 ) {
@@ -2959,6 +3027,22 @@ async function maintainWeb2Rewards(
   if (!privatePractice?.activities.rewards) return;
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
+  if (profile.mode === "quicknet-6343") {
+    // A background tick must never claim the installation's single program.
+    const stored = await env.DB.prepare("SELECT program_id,profile_hash FROM reward_programs LIMIT 1")
+      .first<{ program_id: string; profile_hash: string }>();
+    if (!stored) return;
+    insist(stored.program_id === profile.programId && stored.profile_hash === hashJson(profile),
+      "reward_program_configuration_changed", 503);
+    try {
+      await installedQuicknet(env, config, privatePractice, profile, ports);
+    } catch {
+      // Publication outages cannot strand an already consumed wallet guard.
+      // Leave claims, holds and the audit cursor alone until eligibility returns.
+      await reconcileRewardPayments(env.DB, profile, ports.rewards?.chain, ports.now, "guards-only");
+      return;
+    }
+  }
   await reconcileRewardPayments(
     env.DB,
     profile,
@@ -3008,7 +3092,7 @@ export async function communityScheduled(
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
     // and visible to the scheduler. It never submits or retries a payment.
     try {
-      await maintainWeb2Rewards(env, deployment, ports);
+      await maintainWeb2Rewards(env, config, deployment, ports);
     } catch (error) {
       errors.push(error);
     }

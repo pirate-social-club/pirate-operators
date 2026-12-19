@@ -3,6 +3,7 @@
 // golden-digest preservation for simulated and reward-free installs, and
 // read-only external probe.
 import test from "node:test";
+import { walletJourney } from "./quicknet-wallet-journey.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -94,7 +95,12 @@ import {
   type CommunityEnv,
 } from "../services/community-application.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
-import { web2StudyRewardSourceHash } from "../services/web2-song-rewards.ts";
+import { quicknetKaraokeClosure, web2StudyRewardSourceHash } from "../services/web2-song-rewards.ts";
+import { installedEvidence } from "./quicknet-installed-evidence.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
+import { quicknetOffchainSource } from "../services/quicknet-offchain-authority.ts";
+import { mountedOperator, checkMountedGates } from "./quicknet-mounted-gates.ts";
+import { offchainFixture } from "./quicknet-offchain-fixture.ts";
 import { proofFixture } from "./very-fixture.ts";
 
 const execFileAsync = promisify(execFile);
@@ -796,8 +802,8 @@ async function splitSql(
   return JSON.parse(stdout) as SplitRow[];
 }
 
-async function createFreshWeb2Db(mf: Miniflare) {
-  const db = (await mf.getD1Database("DB")) as unknown as D1Database;
+async function createFreshWeb2Db(mf: Miniflare, binding = "DB", quicknet = false) {
+  const db = (await mf.getD1Database(binding)) as unknown as D1Database;
   const migrationDir = "apps/community-wizard/infra/migrations";
   const all = await readdir(migrationDir);
   const selected = web2PrivatePracticeMigrations({
@@ -805,7 +811,7 @@ async function createFreshWeb2Db(mf: Miniflare) {
     karaoke: true,
     rewards: true,
   });
-  const names = communityMigrations(all, selected);
+  const names = communityMigrations(all, { ...selected, quicknet });
   const numbered = await splitSql(migrationDir, names);
   for (const row of numbered) {
     await db.batch(row.statements.map((sql) => db.prepare(sql)));
@@ -1369,7 +1375,7 @@ test(
     const mf = new Miniflare({
       modules: true,
       script: "export default { fetch() { return new Response('ok'); } }",
-      d1Databases: { DB: "web2-scope1-rewards" },
+      d1Databases: { DB: "web2-scope1-rewards", GROUP: "web2-quicknet" },
     });
     try {
       const db = await createFreshWeb2Db(mf);
@@ -1380,7 +1386,8 @@ test(
       const directory = ("0x" + "21".repeat(20)) as Address;
       const postsContract = ("0x" + "22".repeat(20)) as Address;
       const controller = ("0x" + "23".repeat(20)) as Address;
-      const publisher = ("0x" + "24".repeat(20)) as Address;
+      const issuerSeed = generatePrivateKey();
+      const publisher = privateKeyToAccount(issuerSeed).address.toLowerCase() as Address;
       const moderationSigner = ("0x" + "25".repeat(20)) as Address;
       const studyContract = ("0x" + "26".repeat(20)) as Address;
       const tokenAddress = ("0x" + "27".repeat(20)) as Address;
@@ -1494,7 +1501,7 @@ test(
         resultSourceHash: karaokeSourceHash,
       };
 
-      const release = buildWeb2PrivatePracticeReleaseBindings({
+      const releaseInput = {
         deployment,
         learning: {
           study: true,
@@ -1520,7 +1527,8 @@ test(
           profile: rewardProfileConfig,
           megapotRpcUrl: MEGAPOT_DEFAULT_RPC_URL,
         },
-      });
+      } as const;
+      const release = buildWeb2PrivatePracticeReleaseBindings(releaseInput);
       const bindingTexts = Object.fromEntries(
         release.applicationBindings
           .filter((b): b is { name: string; text: string } => "text" in b)
@@ -1554,8 +1562,8 @@ test(
       // Injected production Very HTTP double (proving exact bridge.very.org &
       // verify.very.org URLs without hitting live Very).
       const veryUrls: string[] = [];
-      const verySessions = new Map<string, string>();
-      const veryFetch: typeof fetch = async (input, init) => {
+      const palmFixture = (db: D1Database, veryUrls: string[],
+        verySessions = new Map<string, string>()): typeof fetch => async (input, init) => {
         const url =
           typeof input === "string"
             ? input
@@ -1606,6 +1614,7 @@ test(
         }
         throw new Error(`unexpected Very URL: ${url}`);
       };
+      const veryFetch = palmFixture(db, veryUrls);
 
       // Injected MegaETH 6343 RewardChain double for funding + guarded payout.
       const incomingTransfers = new Map<
@@ -1727,7 +1736,7 @@ test(
         KARAOKE_OPERATOR: {
           fetch: async () => new Response("ok"),
         } as unknown as Fetcher,
-        KARAOKE_SIGNER_PRIVATE_KEY: generatePrivateKey(),
+        KARAOKE_SIGNER_PRIVATE_KEY: issuerSeed,
         SPEECH_BUDGET: {} as CommunityEnv["SPEECH_BUDGET"],
       };
       const ports = {
@@ -1752,24 +1761,24 @@ test(
       ) =>
         communityFetch(new Request(`${origin}${urlPath}`, init), customEnv, ports);
 
-      async function signIn(acct: ReturnType<typeof privateKeyToAccount>) {
+      async function signIn(acct: ReturnType<typeof privateKeyToAccount>, target: CommunityEnv = env) {
         const ch = (await (
           await call("/api/auth/challenge", {
             method: "POST",
             headers: { origin, "content-type": "application/json" },
             body: JSON.stringify({ address: acct.address }),
-          })
+          }, target)
         ).json()) as { id: string; message: string };
         const signature = await acct.signMessage({ message: ch.message });
         const verRes = await call("/api/auth/verify", {
           method: "POST",
           headers: { origin, "content-type": "application/json" },
           body: JSON.stringify({ id: ch.id, signature }),
-        });
+        }, target);
         assert.equal(verRes.status, 200);
         const cookie = verRes.headers.get("set-cookie")!.split(";")[0]!;
         const { csrf } = (await verRes.json()) as { csrf: string };
-        const binding = await db
+        const binding = await target.DB
           .prepare(
             "SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?",
           )
@@ -1809,12 +1818,207 @@ test(
         );
 
       const operator = await signIn(operatorAccount);
-      const studyLearner = await signIn(
-        privateKeyToAccount(generatePrivateKey()),
-      );
-      const karaokeLearner = await signIn(
-        privateKeyToAccount(generatePrivateKey()),
-      );
+      const studyAccount = privateKeyToAccount(generatePrivateKey());
+      const studyLearner = await signIn(studyAccount);
+      const karaokeAccount = privateKeyToAccount(generatePrivateKey());
+      const karaokeLearner = await signIn(karaokeAccount);
+
+      // Exercise the installed reader with public chain reads and no injected closure.
+      async function mountedGroup() {
+        const group = quicknetProfile(rewardProfileConfig);
+        group.resultSourceHash = quicknetOffchainSource({
+          operator: karaokeOpAccount.address, issuer: publisher, contract: studyContract, token: tokenAddress,
+        });
+        const learning = { ...releaseInput.learning, karaokeOperator: {
+          ...releaseInput.learning.karaokeOperator, issuerAddress: publisher, operatorKeyFile: "/unused/offline-operator",
+        } };
+        const bindings = (profile: RewardsProfile) => {
+          const selected = buildWeb2PrivatePracticeReleaseBindings({ ...releaseInput, learning, rewards: { profile } });
+          const actor = selected.actors.find(a => a.service === learning.karaokeOperator.service);
+          assert.ok(actor);
+          const texts = (rows: typeof selected.applicationBindings) => Object.fromEntries(rows
+            .filter((b): b is { name: string; text: string } => "text" in b).map(b => [b.name, b.text]));
+          return { app: texts(selected.applicationBindings), actor: texts(actor.bindings) };
+        };
+        const selected = bindings(group);
+        assert.equal(selected.app.QUICKNET_KARAOKE_SOURCE, group.resultSourceHash);
+        assert.equal(selected.actor.QUICKNET_KARAOKE_SOURCE, group.resultSourceHash);
+        const clean = { ...env };
+        delete clean.WEB2_REWARDS_MEGAPOT_RPC_URL;
+        delete clean.WEB2_REWARDS_STUDY_SOURCE_HASH;
+        const mounted = { ...clean, ...selected.app, DB: await createFreshWeb2Db(mf, "GROUP", true) };
+        const signer = await signIn(operatorAccount, mounted);
+        const palmCalls: string[] = [];
+        const groupPalm = palmFixture(mounted.DB, palmCalls);
+        const evidence = await installedEvidence(group, rewardChainDouble);
+        const { state, opensAt, cutoffAt } = evidence;
+        const journal = await offchainFixture({
+          db: mounted.DB, song: { chainId: 6343, posts: postsContract, communityId, postId },
+          operator: karaokeOpAccount.address, community: controller, token: tokenAddress,
+          issuerSeed, operatorSeed: karaokeOpKey, opensAt, cutoffAt,
+        });
+        const actor = mountedOperator(selected.actor, journal.binding);
+        const installed: CommunityEnv = { ...mounted, KARAOKE_OPERATOR: actor.binding() };
+        assert.equal(installed.STUDY_RESULTS_V4_CONTRACT, undefined);
+        const reserve = { offerId: "group_mounted_01", songKey, opensAt, cutoffAt, round: "34933571" };
+        const publicReads = { profile: publicPostsProfile(deployment), client: evidence.client };
+        const groupPorts = {
+          ...ports, now: () => state.now, publicReads,
+          rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain: evidence.pool, veryFetch: groupPalm },
+        };
+        const post = (change: Partial<CommunityEnv>, path = "/reserve", body: object = reserve,
+          deps: Parameters<typeof communityFetch>[2] = groupPorts) =>
+          communityFetch(new Request(origin + "/api/operator/rewards" +
+            (path === "/funding" ? path : "/offers" + path), {
+            method: "POST", headers: { cookie: signer.cookie, origin, "x-csrf-token": signer.csrf,
+              "content-type": "application/json" }, body: JSON.stringify(body),
+          }), { ...installed, ...change }, deps);
+        assert.equal((await post({}, "/reserve", reserve, { ...groupPorts, publicReads: undefined })).status, 503);
+        const { checkSchedule, checkPending } = await checkMountedGates({
+          installed, ports: groupPorts, pool: evidence.pool, operator: actor, origin,
+          reserve: (change, deps) => post(change, "/reserve", reserve, deps),
+        });
+        assert.equal(await mounted.DB.prepare("SELECT COUNT(*) AS n FROM reward_programs").first("n"), 0);
+        for (const change of [
+          { REWARDS_PROFILE_JSON: JSON.stringify({ ...group, quicknet: { ...group.quicknet, prizeAtomic: "501" } }) },
+          { REWARDS_PROFILE_JSON: JSON.stringify({ ...group, resultSourceHash: hashText("wrong-source") }) },
+          { WEB2_REWARDS_MEGAPOT_RPC_URL: MEGAPOT_DEFAULT_RPC_URL },
+          { WEB2_REWARDS_SIMULATED_PRIZE_USDC_ATOMIC: "9" },
+          { REWARDS_RESULT_SUCCESSORS_JSON: "[]" },
+          { KARAOKE_SIGNATURE_CHAIN_ID: "1" },
+        ]) assert.equal((await post(change)).status, 503);
+        // A different release has no paired selection. Copying the valid runtime pin
+        // or supplying caller assertions cannot turn that release into this one.
+        const unselected = bindings({ ...group, resultSourceHash: hashText("unselected") });
+        assert.equal(unselected.app.QUICKNET_KARAOKE_SOURCE, undefined);
+        assert.equal(unselected.actor.QUICKNET_KARAOKE_SOURCE, undefined);
+        const bypass = await post({ ...unselected.app, QUICKNET_KARAOKE_SOURCE: group.resultSourceHash },
+          "/reserve", { ...reserve, authority: group.resultSourceHash });
+        assert.equal(bypass.status, 503);
+        assert.match(await bypass.text(), /web2_quicknet_publication_authority_conflict/);
+        assert.equal(await mounted.DB.prepare("SELECT COUNT(*) AS n FROM reward_programs").first("n"), 0);
+        assert.equal(state.counts, 0);
+        const first = await post({});
+        const plan = await first.json() as { openingNonce: string; sealNonce: string; commitment: string };
+        assert.equal(first.status, 200, JSON.stringify(plan));
+        for (const contract of [studyContract, postsContract]) {
+          const refused = await post({ STUDY_RESULTS_V4_CONTRACT: contract });
+          assert.equal(refused.status, 503);
+          assert.match(await refused.text(), /web2_quicknet_publication_authority_conflict/);
+        }
+        assert.equal(plan.openingNonce, "7");
+        assert.equal(plan.sealNonce, "8");
+        assert.deepEqual(await (await post({})).json(), plan);
+        const switched = await post(bindings({ ...group, programId: hashText("replaced-program") }).app);
+        assert.equal(switched.status, 503);
+        assert.match(await switched.text(), /reward_program_configuration_changed/);
+        assert.equal(state.counts, 6);
+        for (const path of ["seal-plan", "confirm-seal", "settle"])
+          assert.equal((await post({}, "/" + reserve.offerId + "/" + path, { hit: true })).status, 400);
+
+        async function ok(path: string, body: object = {}) {
+          const response = await post({}, path, body);
+          assert.equal(response.status, 200, path + " " + await response.clone().text());
+          return await response.json() as Record<string, unknown>;
+        }
+        await ok("/funding", { id: "prefund_group", kind: "prefunding", sourceUsdcAtomic: "0",
+          sourceTransactionHash: null, feeUsdcAtomic: "0", hash: evidence.deposit, logIndex: 2 });
+        await checkSchedule();
+        assert.equal(journal.state.reads, 0);
+        state.opening = plan.commitment;
+        state.next = 8;
+        const attachment = { ...reserve, anchorHash: evidence.opening };
+        await ok("", attachment);
+        await ok("", attachment);
+        const db = mounted.DB;
+        assert.equal(await db.prepare("SELECT reserved_atomic FROM reward_inventory").first("reserved_atomic"), "500");
+        const learner = await signIn(karaokeAccount, mounted);
+        const peer = await signIn(studyAccount, mounted);
+        // The fixed historical draw needs fixture bindings predating its tickets.
+        await db.prepare("UPDATE credential_bindings SET created_at=? WHERE namespace='moss' AND network=6343")
+          .bind(opensAt - 3600000).run();
+        const start = opensAt / 1000;
+        const firstTake = await journal.retain(learner.wallet, 0, start);
+        await journal.retain(learner.wallet, 1, start + 90);
+        await journal.retain(peer.wallet, 0, start + 30, false);
+        const secondTake = await journal.retain(peer.wallet, 1, start + 120);
+        await journal.retain(signer.wallet, 0, start - 1);
+        // This ticket can finish early. Its nominal song end is after cutoff.
+        const boundary = await journal.retain(signer.wallet, 1, cutoffAt / 1000, true, 10);
+        journal.state.pendingId = boundary.body.ticketId;
+        const publicTakes = async () => {
+          const res = await communityFetch(new Request(origin + "/api/public/karaoke/results?postId=" + postId),
+            installed, { ...ports, publicReads, now: () => state.now });
+          assert.equal(res.status, 200);
+          const page = await res.json() as { items: { ticketId: string; signature: string }[] };
+          assert.doesNotMatch(JSON.stringify(page), /accountId|audioRelay|recognizedWords|lyrics|billing|sessionKey/);
+          return page.items;
+        };
+        assert.deepEqual(await publicTakes(), []);
+        state.now = cutoffAt + 2000;
+        const id = "/" + reserve.offerId;
+        const close = () => post({}, id + "/close", {});
+        state.wrongChain = true;
+        assert.equal((await close()).status, 503);
+        state.wrongChain = false;
+        assert.equal((await post({ KARAOKE_OPERATOR: undefined }, id + "/close", {})).status, 503);
+        assert.equal(journal.state.reads, 0);
+        for (const fault of ["pending", "tampered"]) {
+          journal.state.fault = fault;
+          const refused = await close();
+          assert.equal(refused.status, fault === "pending" ? 409 : 503);
+          assert.match(await refused.text(), fault === "pending" ? /reward_karaoke_pending/ : /reward_karaoke_repair_unavailable/);
+          assert.equal(await db.prepare("SELECT state FROM reward_offers").first("state"), "open");
+          assert.equal(await db.prepare("SELECT reserved_atomic FROM reward_inventory").first("reserved_atomic"), "500");
+          assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_closure_snapshots").first("n"), 0);
+        }
+        journal.state.fault = "";
+        const closed = await ok(id + "/close");
+        const readsAtClose = journal.state.reads;
+        const entries = closed.entries as { accountId: string; completedAt: number }[];
+        assert.deepEqual(entries.map(e => [e.accountId, e.completedAt]).sort(),
+          [[learner.accountId, opensAt], [peer.accountId, opensAt + 120000]].sort());
+        const published = await publicTakes();
+        for (const take of [firstTake, secondTake])
+          assert.equal(published.find(e => e.ticketId === take.body.ticketId)?.signature, take.signature);
+        // Seal and settlement must use the frozen roster, even if repair later fails.
+        journal.state.fault = "pending";
+        state.adjacent = true;
+        assert.equal((await post({}, id + "/seal-plan", {})).status, 503);
+        state.adjacent = false;
+        const seal = await ok(id + "/seal-plan");
+        assert.equal(seal.beforeMs, cutoffAt + 540000);
+        state.seal = String(seal.commitment);
+        state.next = 9;
+        await ok(id + "/confirm-seal", { sealHash: evidence.seal });
+        state.now = 1797604081000;
+        state.fork = true;
+        assert.equal((await post({}, id + "/settle", {})).status, 503);
+        assert.equal(state.reveals, 0);
+        state.fork = false;
+        const settled = await ok(id + "/settle");
+        assert.deepEqual(await ok(id + "/settle"), settled);
+        assert.equal(state.reveals, 1);
+        assert.equal(journal.state.reads, readsAtClose);
+        const output = "0x3d3b540b3ea4799232c582f7ae8d2d54b76c577c876d6c976f26279dc7a4ccb7";
+        const draw = sha256Hex(JSON.stringify(["pirate.quicknet-group/1", 6343,
+          group.programId, songKey, reserve.round, output, 0]));
+        const saved = JSON.parse((await db.prepare("SELECT settlement_evidence FROM reward_offers")
+          .first<string>("settlement_evidence"))!);
+        assert.equal(saved.digest, draw);
+        assert.equal(saved.proof.chainOutput, output);
+        assert.equal(BigInt(draw) % 2n, 0n, "wallet fixture requires the recorded winning draw");
+        assert.equal(settled.state, "settled");
+        assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM reward_credits").first("n"), 2);
+        await walletJourney({
+          origin, signer, learner, peer, db, offerId: reserve.offerId, cutoffAt, state,
+          pool: evidence.pool, veryUrls: palmCalls, checkPending,
+          send: (request, chain) => communityFetch(request, installed, {
+            ...ports, now: () => state.now, publicReads,
+            rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain, veryFetch: groupPalm },
+          }),
+        });
+      }
 
       // Runtime fail-closed checks: simulated env vars or local Megapot RPC refused.
       const simVarLeak = await authed(
@@ -1999,6 +2203,7 @@ test(
         paidCount: 0,
         paidAmount: "0",
       };
+      await mountedGroup();
       const karaokeSigned = await sign("result", kBody, karaokeOpKey, 6343);
       await db
         .prepare("INSERT INTO karaoke_state(key, value) VALUES(?, ?)")
@@ -2007,6 +2212,53 @@ test(
           JSON.stringify({ postId, result: karaokeSigned }),
         )
         .run();
+
+      // Reuse the signed Karaoke take with no Dance or Study source.
+      // The cutoff is exactly block 401. Block 400 is the last eligible one.
+      {
+        const start = BigInt(cutoffAt / 1000) - 401n;
+        let safe = 400n, fork = false;
+        let publishedAt: number | null = null;
+        const block = (number: bigint) => ({
+          number, timestamp: start + number,
+          hash: hashJson([String(number), number === 400n && fork]),
+        });
+        const read = quicknetKaraokeClosure({
+          config, db, operatorAddress: karaokeOpAccount.address,
+          profile: {
+            ...rewardProfileConfig, ticketWallet: "", mode: "quicknet-6343",
+            quicknet: { numerator: "1", denominator: "2", prizeAtomic: "500",
+              delayMs: 600000, sealMarginMs: 60000, verifierCodeHash: hashText("verifier") },
+          },
+        }, {
+          safe: async () => ({ ...block(safe), chainId: 6343 }),
+          numbered: async (n) => block(n),
+          publishedAt: async (result, cutoff) => {
+            assert.equal(result.ticketId, kTicketId);
+            assert.equal(cutoff.number, 400n);
+            return publishedAt;
+          },
+        });
+        const offer = {
+          offerId: "karaoke_only", songKey, opensAt, cutoffAt,
+          drawingId: String(1 + Math.ceil((cutoffAt + 600000 - 1692803367000) / 3000)),
+          resultSources: [karaokeSourceHash], purchaseHash: hashText("opening"), ticketIds: [],
+        };
+        const scan = () => read.scan(offer, hashJson(offer));
+        await assert.rejects(scan(), /reward_cutoff_not_confirmed/);
+        safe = 402n;
+        assert.deepEqual((await scan()).entries, []);
+        publishedAt = cutoffAt;
+        assert.deepEqual((await scan()).entries, []);
+        publishedAt = cutoffAt - 1000;
+        const closed = await scan();
+        assert.deepEqual(closed.entries.map((e) => e.wallet), [karaokeLearner.wallet.toLowerCase()]);
+        assert.equal(closed.evidence.cutoffNumber, "400");
+        assert.deepEqual(await scan(), closed);
+        await read.verify(offer, closed.evidence);
+        fork = true;
+        await assert.rejects(read.verify(offer, closed.evidence), /reward_cutoff_changed/);
+      }
 
       // Close offer past cutoff, settle against real Base 8453 winning claim (10 USDC -> 5 each).
       now = cutoffAt + 5_000;
@@ -2244,3 +2496,55 @@ test(
     }
   },
 );
+
+function quicknetProfile(base: RewardsProfile): RewardsProfile {
+  return {
+    ...base, mode: "quicknet-6343", ticketWallet: "",
+    programId: hashText("quicknet-release-program"),
+    quicknet: {
+      numerator: "1", denominator: "2", prizeAtomic: "500",
+      delayMs: 600000, sealMarginMs: 60000,
+      verifierCodeHash: "0x3c6fe6443c7bf40a02dbfa9a57140534799d086df5869fdfd2cfce82beac2bca",
+    },
+  };
+}
+
+test("Web2 signs a single 6343 policy, refuses provider mixing and selects the anchor schema", async () => {
+  const g = goldenInputs(), profile = quicknetProfile(g.baseProfile);
+  const selected = { deployment: g.deployment, learning: g.learning, durableScope: g.scope };
+  const build = (p: RewardsProfile) =>
+    buildWeb2PrivatePracticeReleaseBindings({ ...selected, rewards: { profile: p } });
+  const produced = build(profile);
+  assert.equal(produced.profile.activities.rewards?.profileHash, hashJson(profile));
+  const names = produced.applicationBindings.map(b => b.name);
+  assert.equal(names.includes("WEB2_REWARDS_MEGAPOT_RPC_URL"), false);
+  assert.equal(names.includes("WEB2_REWARDS_STUDY_SOURCE_HASH"), false);
+  const { rewardProfile } = await import("../packages/rewards/validation.ts");
+  assert.throws(() => rewardProfile(JSON.stringify(profile)));
+  for (const bad of [
+    { chainId: 1 }, { ticketWallet: g.baseProfile.ticketWallet }, { token: profile.operatorWallet },
+    { payoutWallet: profile.operatorWallet }, { rpcUrl: "https://localhost/rpc" },
+    { quicknet: undefined }, { mode: "simulated" },
+    ...[{ numerator: "0" }, { denominator: "1" }, { prizeAtomic: "499" },
+      { sealMarginMs: 600000 }, { sealMarginMs: undefined }, { verifierCodeHash: hashText("other") },
+      { hit: true }].map(change => ({ quicknet: { ...profile.quicknet, ...change } })),
+  ]) assert.throws(() => build({ ...profile, ...bad } as RewardsProfile));
+  assert.throws(() => buildWeb2PrivatePracticeReleaseBindings({
+    ...selected, learning: { ...g.learning, karaoke: false }, rewards: { profile },
+  }));
+  for (const mixed of [{ megapotRpcUrl: MEGAPOT_DEFAULT_RPC_URL }, { simulatedPrizeUsdcAtomic: "1" }])
+    assert.throws(() => buildWeb2PrivatePracticeReleaseBindings({
+      ...selected, rewards: { profile, ...mixed },
+    }));
+  const graph = { ...g.baseGraph, allowedOrigins: [
+    ...g.baseGraph.allowedOrigins, PRODUCTION_VERY_BRIDGE_ORIGIN, PRODUCTION_VERY_VERIFIER_ORIGIN,
+  ] };
+  assert.throws(() => applyWeb2PrivatePracticeToGraph(graph, produced), /relay_origin/);
+  applyWeb2PrivatePracticeToGraph({
+    ...graph, allowedOrigins: [...graph.allowedOrigins, "https://api.drand.sh"],
+  }, produced);
+  const all = await readdir("apps/community-wizard/infra/migrations");
+  assert.ok(communityMigrations(all, produced.migrations).includes("0030_quicknet.sql"));
+  assert.ok(!communityMigrations(all, web2PrivatePracticeMigrations({ rewards: true }))
+    .includes("0030_quicknet.sql"));
+});

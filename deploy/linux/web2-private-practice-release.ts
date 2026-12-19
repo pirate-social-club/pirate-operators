@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { posix } from "node:path";
 import type { Address } from "viem";
 import { hashJson, insist } from "../../packages/community/common.ts";
 import { digest } from "../../packages/protocol/index.ts";
+import {
+  operatorAuthorityDigest,
+  quicknetOffchainSource,
+} from "../../services/quicknet-offchain-authority.ts";
 import {
   studyPrivateV5Profile,
   type StudyPrivateV5Profile,
@@ -16,7 +21,8 @@ import type { RewardsProfile } from "../../packages/rewards/contracts.ts";
 import { MEGAPOT_DEFAULT_RPC_URL } from "../../packages/rewards/megapot.ts";
 import {
   rewardAmount,
-  rewardProfile,
+  web2RewardProfile,
+  quicknetRelayOrigin,
 } from "../../packages/rewards/validation.ts";
 export interface SpeechAdmissionPolicy {
   communityId: string;
@@ -245,6 +251,7 @@ export function web2PrivatePracticeRevisionBinding(
 
 export interface Web2PrivatePracticeReleaseBindings {
   profile: PrivatePracticeProfile;
+  quicknetSource?: string;
   migrations: {
     rewards: true;
     ownerPublishing: true;
@@ -254,6 +261,7 @@ export interface Web2PrivatePracticeReleaseBindings {
     dance: true;
     studyGraderV5: true;
     privateDance?: true;
+    quicknet?: true;
   };
   actorModules: Array<{ source: string; output: string }>;
   actors: NativeGraph["actors"];
@@ -665,9 +673,10 @@ export function buildWeb2PrivatePracticeReleaseBindings(
     }
   }
 
+  let quicknetSource: string | undefined;
   let rewardsProfileHash: string | null = null;
   if (rewards) {
-    const validatedRewards = rewardProfile(JSON.stringify(rewards.profile));
+    const validatedRewards = web2RewardProfile(JSON.stringify(rewards.profile));
     rewardsProfileHash = hashJson(validatedRewards);
     if (validatedRewards.mode === "simulated") {
       insist(
@@ -719,7 +728,7 @@ export function buildWeb2PrivatePracticeReleaseBindings(
       );
     } else {
       insist(
-        validatedRewards.mode === "live-testnet",
+        validatedRewards.mode === "live-testnet" || validatedRewards.mode === "quicknet-6343",
         "web2_rewards_mode_unsupported",
         409,
       );
@@ -741,24 +750,37 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         "web2_live_rewards_rpc_invalid",
         409,
       );
-      const megapotRpcUrl = rewards.megapotRpcUrl ?? MEGAPOT_DEFAULT_RPC_URL;
-      assertPublicHttpsRewardsUrl(
-        megapotRpcUrl,
-        "web2_live_rewards_megapot_rpc_invalid",
-        409,
-      );
-      applicationBindings.push(
-        {
-          name: "REWARDS_PROFILE_JSON",
-          text: JSON.stringify(validatedRewards),
-        },
-        {
-          name: "WEB2_REWARDS_MEGAPOT_RPC_URL",
-          text: megapotRpcUrl,
-        },
-      );
+      applicationBindings.push({ name: "REWARDS_PROFILE_JSON", text: JSON.stringify(validatedRewards) });
+      if (validatedRewards.mode === "quicknet-6343") {
+        insist(learning?.karaoke && deployment.directoryProfile.chainId === 6343 &&
+          learning.karaokeOperator.signatureChainId === 6343 && learning.karaokeOperator.paymentChainId === 6343 &&
+          learning.karaokeOperator.paymentToken.toLowerCase() === validatedRewards.token &&
+          rewards.megapotRpcUrl === undefined,
+          "web2_quicknet_karaoke_required", 409);
+        // The existing signed resultSourceHash is the opt-in. A private V5
+        // practice graph with any other source carries no draw authority.
+        const op = learning.karaokeOperator;
+        if (op.issuerAddress && validatedRewards.resultSourceHash === quicknetOffchainSource({
+          operator: op.address, issuer: op.issuerAddress,
+          contract: learning.profile.contract, token: validatedRewards.token,
+        })) {
+          const actor = actors.find(a => a.service === op.service);
+          insist(actor && actor.module === WEB2_OPERATOR_ACTOR_MODULE.output &&
+            op.operatorKeyFile && posix.normalize(op.operatorKeyFile) !== posix.normalize(op.signerKeyFile) &&
+            op.address.toLowerCase() !== op.issuerAddress.toLowerCase() &&
+            learning.profile.chainId === 6343 && learning.profile.sourceChainId === 6343,
+            "web2_quicknet_publication_authority_conflict", 409);
+          quicknetSource = validatedRewards.resultSourceHash;
+          applicationBindings.push({ name: "QUICKNET_KARAOKE_SOURCE", text: quicknetSource });
+          actor.bindings.push({ name: "QUICKNET_KARAOKE_SOURCE", text: quicknetSource });
+        }
+      } else {
+        const megapotRpcUrl = rewards.megapotRpcUrl ?? MEGAPOT_DEFAULT_RPC_URL;
+        assertPublicHttpsRewardsUrl(megapotRpcUrl, "web2_live_rewards_megapot_rpc_invalid", 409);
+        applicationBindings.push({ name: "WEB2_REWARDS_MEGAPOT_RPC_URL", text: megapotRpcUrl });
+      }
     }
-    if (studySelected && learning && studyProfileHash) {
+    if (validatedRewards.mode !== "quicknet-6343" && studySelected && learning && studyProfileHash) {
       const studyRewardSourceHash = web2StudyRewardSourceHash({
         communityId,
         profileHash: studyProfileHash,
@@ -852,12 +874,13 @@ export function buildWeb2PrivatePracticeReleaseBindings(
 
   return {
     profile,
-    migrations: web2PrivatePracticeMigrations({
+    ...(quicknetSource ? { quicknetSource } : {}),
+    migrations: { ...web2PrivatePracticeMigrations({
       study: studySelected,
       karaoke: karaokeSelected,
       dance: danceSelected,
       rewards: rewardsSelected,
-    }),
+    }), ...(rewards?.profile.mode === "quicknet-6343" ? { quicknet: true as const } : {}) },
     actorModules: web2PrivatePracticeActorModules({
       study: studySelected,
       karaoke: karaokeSelected,
@@ -873,6 +896,26 @@ export function buildWeb2PrivatePracticeReleaseBindings(
   };
 }
 
+/** Both purchase paths prefer the token alias over the emitted asset.
+ * A file or service override cannot be checked against the signed token. */
+export function assertQuicknetTokenAlias(
+  bindings: NativeBinding[], secrets: { name: string }[], name: string, token: string,
+) {
+  const aliases = bindings.filter(b => b.name === name);
+  assert(!secrets.some(b => b.name === name) && aliases.length <= 1 &&
+    aliases.every(b => b.text?.toLowerCase() === token && Object.keys(b).length === 2),
+    "web2_quicknet_publication_authority_conflict");
+}
+
+/** A signed template may select a source. Raw graph bindings never can. */
+export function assertNoDirectQuicknetAuthority(
+  graph: Pick<NativeGraph, "applicationBindings" | "secretBindings" | "actors">,
+) {
+  assert(![...graph.applicationBindings, ...graph.secretBindings,
+    ...graph.actors.flatMap(a => a.bindings)].some(b => b.name === "QUICKNET_KARAOKE_SOURCE"),
+    "web2_quicknet_publication_authority_conflict");
+}
+
 /** Merges produced private-practice bindings, actors, roles, and state roots
  * into a NativeGraph and validates the resulting workerd configuration via
  * renderFullNativeConfig. */
@@ -881,6 +924,7 @@ export function applyWeb2PrivatePracticeToGraph(
   produced: Web2PrivatePracticeReleaseBindings,
   options?: { communityPins?: boolean },
 ): { graph: NativeGraph; renderedConfig: string } {
+  assertNoDirectQuicknetAuthority(graph);
   const existingApp = new Set(graph.applicationBindings.map((b) => b.name));
   const existingSecret = new Set(graph.secretBindings.map((b) => b.name));
   const existingActors = new Set(graph.actors.map((a) => a.service));
@@ -902,9 +946,42 @@ export function applyWeb2PrivatePracticeToGraph(
   const rewardsProfileBinding = produced.applicationBindings.find(
     (b) => b.name === "REWARDS_PROFILE_JSON" && typeof b.text === "string",
   );
+  const source = produced.quicknetSource;
+  const conflict = "web2_quicknet_publication_authority_conflict";
+  const pin = "QUICKNET_KARAOKE_SOURCE";
+  assert(!produced.secretBindings.some(b => b.name === pin), conflict);
+  const appPins = produced.applicationBindings.filter(b => b.name === pin);
+  const actorPins = produced.actors.flatMap(a => a.bindings).filter(b => b.name === pin);
+  if (source || appPins.length || actorPins.length) {
+    const bindings = produced.applicationBindings;
+    const service = bindings.find(b => b.name === "KARAOKE_OPERATOR")?.service;
+    const actor = produced.actors.find(a => a.service === service);
+    assert(source && rewardsProfileBinding?.text && appPins.length === 1 && appPins[0].text === source &&
+      actorPins.length === 1 && actorPins[0].text === source && actor &&
+      actor.module === WEB2_OPERATOR_ACTOR_MODULE.output, conflict);
+    const rewards = web2RewardProfile(rewardsProfileBinding.text);
+    assertQuicknetTokenAlias([...graph.applicationBindings, ...bindings],
+      [...graph.secretBindings, ...produced.secretBindings], "KARAOKE_PAYMENT_TOKEN", rewards.token);
+    assertQuicknetTokenAlias(actor.bindings, [], "PAYMENT_TOKEN", rewards.token);
+    const issuerFile = produced.secretBindings.find(b => b.name === "KARAOKE_SIGNER_PRIVATE_KEY")?.path;
+    const operatorFile = actor.bindings.find(b => b.name === "PRIVATE_KEY")?.file;
+    assert(issuerFile && operatorFile && posix.normalize(issuerFile) !== posix.normalize(operatorFile), conflict);
+    const app = Object.fromEntries(bindings.map(b => [b.name, b.text]));
+    const op = Object.fromEntries(actor.bindings.map(b => [b.name, b.text]));
+    assert(rewards.mode === "quicknet-6343" && rewards.resultSourceHash === source &&
+      app.KARAOKE_OPERATOR_ADDRESS === op.OPERATOR_ADDRESS &&
+      app.KARAOKE_COMMUNITY_ADDRESS === op.COMMUNITY_ADDRESS &&
+      app.KARAOKE_SERVICE_MODE === "internal" && app.KARAOKE_SIGNATURE_CHAIN_ID === "6343" &&
+      app.KARAOKE_PAYMENT_CHAIN_ID === "6343" && app.KARAOKE_PAYMENT_ASSET === op.PAYMENT_ASSET &&
+      op.COMMUNITY_ID === produced.profile.communityId &&
+      app.STUDY_PRIVATE_V5_PROFILE && app.STUDY_PRIVATE_V5_PROFILE === op.STUDY_PRIVATE_V5_PROFILE &&
+      hashJson(JSON.parse(app.STUDY_PRIVATE_V5_PROFILE)) === produced.profile.activities.karaoke?.profileHash,
+      conflict);
+    operatorAuthorityDigest(op);
+  }
   if (rewardsProfileBinding?.text) {
-    const validatedRewards = rewardProfile(rewardsProfileBinding.text);
-    if (validatedRewards.mode === "live-testnet") {
+    const validatedRewards = web2RewardProfile(rewardsProfileBinding.text);
+    if (validatedRewards.mode === "live-testnet" || validatedRewards.mode === "quicknet-6343") {
       insist(
         validatedRewards.rehearsal === undefined &&
           validatedRewards.rehearsalHistory === undefined,
@@ -924,11 +1001,6 @@ export function applyWeb2PrivatePracticeToGraph(
         (b) =>
           b.name === "WEB2_REWARDS_MEGAPOT_RPC_URL" &&
           typeof b.text === "string",
-      );
-      const megapotRpc = assertPublicHttpsRewardsUrl(
-        megapotBinding?.text ?? MEGAPOT_DEFAULT_RPC_URL,
-        "web2_live_rewards_megapot_rpc_invalid",
-        409,
       );
       const allAppBindings = [
         ...graph.applicationBindings,
@@ -956,10 +1028,33 @@ export function applyWeb2PrivatePracticeToGraph(
         graph.allowedOrigins.includes(rewardRpc.origin),
         "web2_live_rewards_rpc_origin_not_allowed",
       );
-      assert(
-        graph.allowedOrigins.includes(megapotRpc.origin),
-        "web2_live_rewards_megapot_origin_not_allowed",
-      );
+      if (validatedRewards.mode === "quicknet-6343") {
+        assert(produced.migrations.quicknet && produced.profile.activities.karaoke &&
+          produced.profile.activities.rewards?.profileHash === hashJson(validatedRewards),
+          "web2_quicknet_selection_changed");
+        assert(!allAppBindings.some(b => [
+          "WEB2_REWARDS_MEGAPOT_RPC_URL", "WEB2_REWARDS_STUDY_SOURCE_HASH",
+          "REWARDS_RESULT_SUCCESSORS_JSON", "DANCE_REWARD_SOURCE_JSON", "DANCE_REWARD_SOURCE_SELECTION_HASH",
+        ].includes(b.name)), "web2_quicknet_provider_refused");
+        // The signed selection binds private V5. Neither a base graph nor a
+        // retained actor can delegate V4 publication by adding an address.
+        const operators = new Set(allAppBindings
+          .filter(b => b.name === "KARAOKE_OPERATOR")
+          .map(b => b.service));
+        assert(
+          ![...allAppBindings, ...graph.secretBindings, ...produced.secretBindings]
+            .some(b => b.name === "STUDY_RESULTS_V4_CONTRACT" || b.name === "RESULTS_V4_CONTRACT") &&
+          ![...graph.actors, ...produced.actors].some(actor =>
+            operators.has(actor.service) &&
+            actor.bindings.some(b => b.name === "RESULTS_V4_CONTRACT" || b.name === "STUDY_RESULTS_V4_CONTRACT")),
+          "web2_quicknet_publication_authority_conflict",
+        );
+        assert(graph.allowedOrigins.includes(quicknetRelayOrigin), "web2_quicknet_relay_origin_not_allowed");
+      } else {
+        const megapotRpc = assertPublicHttpsRewardsUrl(
+          megapotBinding?.text ?? MEGAPOT_DEFAULT_RPC_URL, "web2_live_rewards_megapot_rpc_invalid", 409);
+        assert(graph.allowedOrigins.includes(megapotRpc.origin), "web2_live_rewards_megapot_origin_not_allowed");
+      }
     }
   }
   const mergedRoles = [...graph.requiredRoles];

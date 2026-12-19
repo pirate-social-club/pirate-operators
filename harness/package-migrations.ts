@@ -46,6 +46,7 @@ export function communityMigrations(
     liveSwarm?: boolean;
     /** Study attempts graded by v5; Web2 releases select it. */
     studyGraderV5?: boolean;
+    quicknet?: boolean;
   },
 ) {
   insist(
@@ -75,9 +76,12 @@ export function communityMigrations(
   );
   // A Study v5 installation already ends at 0028. Keep the legacy sequence
   // for non-Study packages and append once after Study everywhere else.
+  insist(!selected.quicknet || (selected.rewards && selected.rewardClosure && selected.studyGraderV5 &&
+    names.includes("0030_quicknet.sql")), "quicknet_schema_required", 409);
   const legacyLive = selected.liveSwarm && !selected.studyGraderV5;
   return names
     .filter((p) => /^\d{4}_.+\.sql$/.test(p))
+    .filter((p) => p !== "0030_quicknet.sql" || selected.quicknet)
     .filter((p) => p !== LIVE_AFTER_STUDY_MIGRATION || (selected.liveSwarm && selected.studyGraderV5))
     .filter((p) => p !== "0011_manual_rewards.sql" || selected.rewards)
     .filter((p) => p !== OWNER_PUBLISHING_MIGRATION || selected.ownerPublishing)

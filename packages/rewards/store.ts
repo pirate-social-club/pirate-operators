@@ -18,7 +18,7 @@ export interface CreditRow {
   claim_state: "unclaimed" | "accepted" | "subject_conflict";
   payment_id: string | null;
   payment_state: RewardPayment["state"] | null;
-  offer_settled_at?: number | null;
+  claim_start_at?: number | null;
 }
 export interface OfferRow {
   offer_id: string;
@@ -64,6 +64,11 @@ export class RewardStore {
   get program() {
     return this.profile.programId;
   }
+  // Shared draws use the singing cutoff even when settlement arrives late.
+  // Only these fixed identifiers are interpolated into the offer joins.
+  get claimStartColumn() {
+    return this.profile.mode === "quicknet-6343" ? "cutoff_at" : "settled_at";
+  }
   statement(sql: string, ...values: (string | number | null)[]) {
     return this.db.prepare(sql).bind(...values);
   }
@@ -100,7 +105,7 @@ export class RewardStore {
   }
   /** Program revision serializes read/compute/write batches without SQL numeric money casts. */
   async atomic<T>(
-    build: () => Promise<{ statements: D1PreparedStatement[]; value: T }>,
+    build: () => Promise<{ statements: D1PreparedStatement[]; value: T; closeBeforeMs?: number }>,
   ): Promise<T> {
     await this.init();
     let lastError: unknown;
@@ -142,6 +147,13 @@ export class RewardStore {
             guard,
           ),
           ...statements,
+          // Check the database clock after both roster writes. Failing the
+          // existing CHECK rolls back the revision and the entire batch.
+          ...(built.closeBeforeMs === undefined ? [] : [this.statement(
+            `UPDATE transaction_guards SET valid=CASE
+               WHEN ROUND(unixepoch('subsec') * 1000) < ? THEN 1 ELSE 0 END WHERE guard_id=?`,
+            built.closeBeforeMs, guard,
+          )]),
           this.statement(
             "DELETE FROM transaction_guards WHERE guard_id=?",
             guard,
@@ -156,6 +168,18 @@ export class RewardStore {
           )
         )
           throw error;
+        if (built.closeBeforeMs !== undefined) {
+          // A concurrent on-time close can still win. Retry that revision
+          // so the caller receives the frozen roster without closing again.
+          const latest = await this.statement(
+            `SELECT revision, ROUND(unixepoch('subsec') * 1000) AS db_ms
+             FROM reward_programs WHERE program_id=?`, this.program,
+          ).first<{ revision: number; db_ms: number | null }>();
+          if (latest?.revision === row.revision) {
+            insist(latest.db_ms !== null, "reward_clock_unavailable", 503);
+            insist(latest.db_ms < built.closeBeforeMs, "reward_group_close_late", 409);
+          }
+        }
       }
     }
     // Under sustained contention, report the invariant that kept failing.
@@ -185,7 +209,7 @@ export class RewardStore {
     limit = 100,
   ): Promise<CreditRow[]> {
     const rows = await this.statement(
-      `SELECT c.*,p.state AS payment_state,o.settled_at AS offer_settled_at FROM reward_credits c
+      `SELECT c.*,p.state AS payment_state,o.${this.claimStartColumn} AS claim_start_at FROM reward_credits c
       JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
       LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
       WHERE c.program_id=? AND c.account_id=? AND c.credit_id>? ORDER BY c.credit_id LIMIT ?`,
@@ -199,7 +223,7 @@ export class RewardStore {
   creditView(row: CreditRow, now: number = Date.now()): RewardCredit {
     const status: RewardCredit["claim"]["status"] = isRewardCreditExpired(
       row.claim_state,
-      row.offer_settled_at,
+      row.claim_start_at,
       now,
     )
       ? "expired"

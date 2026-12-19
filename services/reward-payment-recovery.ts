@@ -16,10 +16,13 @@ export async function reconcileRewardPayments(
   profile: RewardsProfile,
   chain: RewardChain = rewardChain(),
   now: () => number = Date.now,
+  scope: "maintenance" | "guards-only" = "maintenance",
 ) {
   const store = new RewardStore(db, profile);
-  await store.init();
-  await new RewardClaims(store, rewardVeryProvider(), now).expire();
+  if (scope === "maintenance") {
+    await store.init();
+    await new RewardClaims(store, rewardVeryProvider(), now).expire();
+  }
   const rows = await store
     .statement(
       "SELECT * FROM reward_payments WHERE program_id=? AND state IN ('awaiting_signature','submitted','review_required') ORDER BY prepared_at,payment_id LIMIT 10",
@@ -35,11 +38,13 @@ export async function reconcileRewardPayments(
       failures.push(error);
     }
   }
-  try {
-    const audit = await new RewardTreasury(store, chain).audit();
-    insist(audit.unmatched.length === 0, "reward_unmatched_outgoing", 409);
-  } catch (error) {
-    failures.push(error);
+  if (scope === "maintenance") {
+    try {
+      const audit = await new RewardTreasury(store, chain).audit();
+      insist(audit.unmatched.length === 0, "reward_unmatched_outgoing", 409);
+    } catch (error) {
+      failures.push(error);
+    }
   }
   if (failures.length)
     throw new AggregateError(failures, "reward_payment_reconciliation_failed");

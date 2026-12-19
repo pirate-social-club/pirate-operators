@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { winningViews } from "../apps/web/src/wallet/established/winnings-model.ts";
+import { hashText } from "../packages/community/common.ts";
+import type {
+  RewardChain, RewardCreditList, RewardPayment, RewardWalletView, VerificationIntent,
+} from "../packages/rewards/contracts.ts";
+import { minedPaymentGuard } from "./fixtures/quicknet-payment-guard.ts";
+
+type Session = { accountId: string; wallet: string; cookie: string; csrf: string };
+
+export async function walletJourney(input: {
+  origin: string; signer: Session; learner: Session; peer: Session; offerId: string;
+  cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
+  checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
+  db: D1Database; send: (request: Request, chain: RewardChain) => Promise<Response>;
+}) {
+  const { origin, signer, learner, peer, offerId, cutoffAt, state, veryUrls, db } = input;
+  let mined: RewardChain["guard"] | undefined;
+  const chain: RewardChain = {
+    ...input.pool,
+    position: async () => "37893625",
+    guard: async (...args) => mined ? mined(...args) : null,
+    balance: async (profile, owner) => {
+      if (owner === profile.payoutWallet) return mined ? "250" : "500";
+      assert.ok(owner === learner.wallet || owner === peer.wallet);
+      return mined && owner === learner.wallet ? "250" : "0";
+    },
+  };
+  function send(user: Session, path: string, body?: object, owner = user.accountId) {
+    return input.send(new Request(origin + path, {
+      method: body ? "POST" : "GET",
+      headers: { cookie: user.cookie, origin, "x-csrf-token": user.csrf,
+        ...(body ? { "content-type": "application/json" } : { "x-pirate-reward-owner": owner }) },
+      body: body ? JSON.stringify(body) : undefined,
+    }), chain);
+  }
+  async function call<T>(user: Session, path: string, body?: object, status = 200,
+    owner = user.accountId): Promise<T> {
+    const response = await send(user, path, body, owner);
+    assert.equal(response.status, status, path + " returned " + response.status);
+    return await response.json() as T;
+  }
+  const credits = "/api/rewards/credits?limit=100";
+  async function credit(user: Session) {
+    const list = await call<RewardCreditList & { accountId: string }>(user, credits);
+    assert.equal(list.accountId, user.accountId);
+    assert.equal(list.object, "reward_credit_list");
+    assert.equal(list.next_cursor, null);
+    assert.equal(list.items.length, 1);
+    const row = list.items[0]!;
+    assert.equal(row.account_id, user.accountId);
+    assert.equal(row.offer_id, offerId);
+    assert.equal(row.amount_atomic, "250");
+    assert.equal(row.chain_id, 6343);
+    return row;
+  }
+  async function wallet(user: Session, balance: string) {
+    const view = await call<RewardWalletView & { accountId: string }>(user, "/api/rewards/wallet");
+    assert.equal(view.accountId, user.accountId);
+    assert.equal(view.address, user.wallet);
+    assert.equal(view.chainId, 6343);
+    assert.equal(view.operator, false);
+    assert.equal(view.balanceAtomic, balance);
+    assert.equal(view.drawings.find(d => d.offerId === offerId)?.qualified, true);
+  }
+  const reserved = () => db.prepare("SELECT reserved_atomic FROM reward_inventory").first("reserved_atomic");
+  await wallet(learner, "0");
+  await wallet(peer, "0");
+  const first = await credit(learner), omitted = await credit(peer);
+  assert.notEqual(first.credit_id, omitted.credit_id);
+  for (const row of [first, omitted]) {
+    assert.equal(row.claim.status, "unclaimed");
+    assert.equal(row.paid_atomic, "0");
+    assert.equal(row.payment_id, null);
+  }
+  await call(peer, credits, undefined, 403, learner.accountId);
+  const claim = (id: string) => "/api/rewards/credits/" + id + "/claim";
+  await call(peer, claim(first.credit_id), {}, 404);
+  const submit = () => call<{ outcome: string }>(learner, claim(first.credit_id), {});
+  assert.equal((await submit()).outcome, "verification_missing");
+  assert.deepEqual(veryUrls, []);
+  const open = "/api/rewards/claim-verification-intents";
+  // Missing the palm session does not forfeit the share before the offer deadline.
+  const abandoned = await call<VerificationIntent>(learner, open, {});
+  const deadline = cutoffAt + 30 * 86400000;
+  state.now = deadline - 2;
+  assert.ok(abandoned.expires_at < state.now);
+  const intent = await call<VerificationIntent>(learner, open, {});
+  assert.notEqual(intent.intent_id, abandoned.intent_id);
+  const stale = await call<VerificationIntent>(learner,
+    "/api/rewards/verification-intents/" + abandoned.intent_id + "/complete", {});
+  assert.equal(stale.state, "expired");
+  assert.equal(stale.launch_url, null);
+  assert.equal((await call<VerificationIntent>(learner, open, {})).intent_id, intent.intent_id);
+  const read = "/api/rewards/verification-intents/" + intent.intent_id;
+  assert.equal((await call<VerificationIntent>(learner, read)).state, "pending");
+  for (let n = 0; n < 2; n++)
+    assert.equal((await call<VerificationIntent>(learner, read + "/complete", {})).state, "verified");
+  for (let n = 0; n < 2; n++) assert.equal((await submit()).outcome, "accepted");
+  assert.equal((await credit(learner)).claim.status, "accepted");
+  const payments = "/api/operator/rewards/payments";
+  const prepare = { id: "pay_group_001", accountId: learner.accountId };
+  await call(learner, payments, prepare, 403);
+  const prepareAgain = () => call<RewardPayment>(signer, payments, prepare);
+  const payment = await prepareAgain();
+  assert.equal(payment.state, "prepared");
+  assert.equal(payment.chainId, 6343);
+  assert.equal(payment.recipient, learner.wallet);
+  assert.equal(payment.amountAtomic, "250");
+  assert.deepEqual(payment.creditIds, [first.credit_id]);
+  assert.deepEqual(await prepareAgain(), payment);
+  const path = payments + "/" + payment.paymentId;
+  const attemptId = "attempt_group_01", hash = hashText("group-payout");
+  await call(signer, path + "/dispatch", { attemptId, action: "pay" });
+  const ack = { attemptId, outcome: "approved", hash };
+  const acknowledge = () => call<RewardPayment>(signer, path + "/outcome", ack);
+  const submitted = await acknowledge();
+  assert.deepEqual(await acknowledge(), submitted);
+  assert.equal(submitted.state, "submitted");
+  assert.equal(submitted.transactionHash, null);
+  assert.equal(submitted.attempts.length, 1);
+  assert.equal(submitted.attempts[0]!.transactionHash, hash);
+  await call(signer, path + "/outcome", { ...ack, hash: hashText("different") }, 409);
+  const waiting = await credit(learner);
+  assert.equal(waiting.claim.payout_status, "sending");
+  assert.equal(waiting.paid_atomic, "0");
+  assert.equal(await reserved(), "500");
+
+  await input.checkPending(chain, payment.guardNonce);
+  assert.deepEqual(await credit(learner), waiting);
+  assert.equal(await reserved(), "500");
+
+  // Only a confirmed guard receipt can turn acknowledgement into payment.
+  mined = await minedPaymentGuard({
+    chainId: 6343, sender: payment.sender, recipient: learner.wallet, token: payment.token,
+    transactionHash: hash, blockHash: hashText("block-37893626"), blockNumber: "37893626",
+    logIndex: 2, amountAtomic: "250",
+  }, payment.guardNonce);
+  // The server commits, but the operator loses the response before decoding it.
+  const lost = await send(signer, path + "/outcome", ack);
+  await lost.body?.cancel();
+  assert.equal((await credit(learner)).claim.payout_status, "confirmed");
+  assert.equal(await reserved(), "250");
+  const paid = await acknowledge();
+  assert.equal(paid.state, "confirmed");
+  assert.equal(paid.transactionHash, hash);
+  assert.equal(paid.guardNonce, payment.guardNonce);
+  assert.equal(paid.attempts.length, 1);
+  assert.deepEqual(await acknowledge(), paid);
+  assert.deepEqual(await call(signer, path + "/reconcile", {}), paid);
+  assert.deepEqual(await prepareAgain(), paid);
+  const settled = await credit(learner);
+  assert.equal(settled.payment_id, payment.paymentId);
+  assert.equal(settled.paid_atomic, "250");
+  assert.equal(settled.claim.payout_status, "confirmed");
+  await wallet(learner, "250");
+  await wallet(peer, "0");
+  state.now = deadline - 1;
+  const held = await credit(peer);
+  assert.deepEqual(held, omitted);
+  const [view] = winningViews([held]);
+  assert.equal(view?.canClaim, true);
+  assert.equal(view?.status, "Held for you");
+  assert.equal(view?.detail, "Verify with a palm scan to claim it.");
+  assert.equal(await reserved(), "250");
+  const pending = await call<VerificationIntent>(peer, open, {});
+  assert.equal(pending.state, "pending");
+  assert.ok(pending.expires_at > deadline);
+  const complete = "/api/rewards/verification-intents/" + pending.intent_id + "/complete";
+  state.now = deadline;
+  const denied = await call<{ error: string }>(peer, complete, {}, 410);
+  assert.equal(denied.error, "reward_credit_expired");
+  const retry = await call<VerificationIntent>(peer, complete, {});
+  assert.equal(retry.state, "expired");
+  assert.equal(retry.launch_url, null);
+  const expired = await credit(peer);
+  assert.equal(expired.claim.status, "expired");
+  assert.deepEqual(winningViews([expired]), []);
+  for (const route of [claim(omitted.credit_id), open]) {
+    const late = await call<{ error: string }>(peer, route, {}, 410);
+    assert.equal(late.error, "reward_credit_expired");
+  }
+  assert.deepEqual(await acknowledge(), paid);
+  assert.equal(await reserved(), "0");
+  assert.equal(await db.prepare("SELECT paid_atomic FROM reward_inventory").first("paid_atomic"), "250");
+  assert.equal((await credit(peer)).payment_id, null);
+  assert.deepEqual(await credit(learner), settled);
+  // Only the successful scan is polled. Neither expired session is verified.
+  assert.deepEqual(veryUrls, [
+    "https://bridge.very.org/api/v1/sessions",
+    "https://bridge.very.org/api/v1/sessions",
+    "https://bridge.very.org/api/v1/session/very_prod_session_1",
+    "https://verify.very.org/api/v1/verify",
+    "https://bridge.very.org/api/v1/sessions",
+  ]);
+}

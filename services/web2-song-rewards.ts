@@ -34,11 +34,13 @@ import {
   megapotPurchase,
   megapotWinnings,
 } from "../packages/rewards/megapot.ts";
+import { groupTerms } from "../packages/rewards/quicknet.ts";
 import { MAX_QUALIFIER_RESULTS, offerInput } from "../packages/rewards/offers.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import {
   resolveRewardQualifiers,
+  rewardCutoffBlock,
   rewardOfferBlocks,
   type CategoricalRewardReader,
 } from "./reward-sources.ts";
@@ -429,6 +431,86 @@ export interface Web2LiveTestnetSongRewardSourcesInput
 
 type Cutoff = { number: bigint; timestamp: bigint; hash: Hex };
 
+// Server-only ports. The public result index is a candidate list, not a
+// publication timestamp. Return null for a private or unpublished take and
+// throw on unavailable evidence so an outage cannot silently remove entrants.
+type SignedTake = { postId: Hex; result: Signed<KaraokeResultBody>; accountId: string };
+type RecoveredTake = SignedTake & { publishedAt: number };
+interface KaraokeCutoffReads {
+  offchain?(offer: RewardOfferInput): Promise<SignedTake[]>;
+  recover?(offer: RewardOfferInput, cutoff: Cutoff): Promise<RecoveredTake[]>;
+  safe(): Promise<Cutoff & { chainId: number }>;
+  numbered(number: bigint): Promise<Cutoff>;
+  publishedAt(result: KaraokeResultBody, cutoff: Cutoff, signature: string): Promise<number | null>;
+}
+
+export function quicknetKaraokeClosure(
+  input: Web2SongRewardSourcesBaseInput,
+  reads: KaraokeCutoffReads,
+): NonNullable<RewardSources["closure"]> {
+  insist(input.profile.mode === "quicknet-6343" && input.config.chainId === 6343 &&
+    (input.signatureChainId ?? 6343) === 6343 && input.operatorAddress &&
+    !input.dance && !input.study, "reward_karaoke_only", 503);
+  const { profile, qualifyKaraoke } = web2SongRewardQualifierBase(input);
+  const sourceHash = bytes32(profile.resultSourceHash);
+  const policyEvidenceHash = hashJson({
+    schema: reads.offchain ? "pirate.quicknet-karaoke-offchain/1" : "pirate.quicknet-karaoke/1",
+    ...(reads.offchain ? { issuer: rewardAddress(input.config.publisher) } : {}),
+    communityId: input.config.communityId,
+    posts: input.config.postsContract, operator: rewardAddress(input.operatorAddress),
+    signatureChainId: 6343, sourceHash,
+  });
+  const evidence = (cutoff: Cutoff): RewardClosureEvidence => ({
+    chainId: 6343, cutoffNumber: String(cutoff.number), cutoffHash: bytes32(cutoff.hash),
+    cutoffTimestampSeconds: String(cutoff.timestamp), sources: [{ sourceHash, policyEvidenceHash }],
+  });
+  async function safe() {
+    const head = await reads.safe();
+    insist(head.chainId === 6343 && head.number > 0n, "reward_cutoff_chain", 503);
+    const block = await reads.numbered(head.number);
+    insist(block.number === head.number && block.hash === bytes32(head.hash) &&
+      block.timestamp === head.timestamp, "reward_cutoff_changed", 503);
+    return head;
+  }
+  async function verify(offer: RewardOfferInput, saved: RewardClosureEvidence) {
+    groupTerms(profile, offer);
+    const n = rewardAmount(saved.cutoffNumber);
+    const head = await safe();
+    insist(head.number > n, "reward_cutoff_not_confirmed", 409);
+    const last = await reads.numbered(n), next = await reads.numbered(n + 1n);
+    insist(last.number === n && next.number === n + 1n &&
+      last.timestamp * 1000n < BigInt(offer.cutoffAt) &&
+      next.timestamp * 1000n >= BigInt(offer.cutoffAt) && next.timestamp <= head.timestamp &&
+      hashJson(evidence(last)) === hashJson(saved), "reward_cutoff_changed", 503);
+  }
+  return {
+    requires: () => true,
+    async scan(offer, inputHash) {
+      const { beforeMs } = groupTerms(profile, offer);
+      insist(hashJson(offer) === inputHash, "reward_offer_input_changed", 503);
+      const head = await safe();
+      insist(head.timestamp * 1000n < BigInt(beforeMs), "reward_group_close_late", 409);
+      const cutoff = await rewardCutoffBlock(0n, head, offer.cutoffAt, n => reads.numbered(n));
+      // The block brackets the offer cutoff. It cannot attest when an
+      // off-chain performance ended or when its result became available.
+      let entries: QualificationEntry[];
+      if (reads.offchain) {
+        const takes = await reads.offchain(offer);
+        insist(Array.isArray(takes), "reward_karaoke_repair_incomplete", 503);
+        entries = await qualifyKaraoke(offer, undefined, takes);
+      } else {
+        const recovered = await reads.recover?.(offer, cutoff);
+        entries = await qualifyKaraoke(offer,
+          (result, signature) => reads.publishedAt(result, cutoff, signature), recovered);
+      }
+      const saved = evidence(cutoff);
+      await verify(offer, saved);
+      return { entries, captured: new Set<string>(), evidence: saved };
+    },
+    verify,
+  };
+}
+
 function deduplicateQualifiers(
   entries: readonly QualificationEntry[],
 ): QualificationEntry[] {
@@ -525,6 +607,8 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
 
   async function qualifyKaraoke(
     offer: RewardOfferInput,
+    publication?: (result: KaraokeResultBody, signature: string) => Promise<number | null>,
+    recovered?: (SignedTake & { publishedAt?: number })[],
   ): Promise<QualificationEntry[]> {
     insist(operatorAddress !== null, "reward_result_source_unavailable", 503);
     const prefix = "publicKaraokeResult:";
@@ -533,9 +617,17 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
     const candidates: Omit<QualificationEntry, "accountId">[] = [];
     let cursorKey: string | null = null;
 
-    type KaraokeStateRow = { key: string; value: string };
+    // An installed recovery reader supplies the entire authoritative
+    // set. Never merge it with a browser index, even when the set is empty.
+    let offset = 0;
+    const owners = new Map<string, string>();
+    const offchain = recovered !== undefined && !publication;
+    type KaraokeStateRow = { key: string; value?: string; take?: SignedTake & { publishedAt?: number } };
     for (;;) {
-      const rows: KaraokeStateRow[] = (
+      const rows: KaraokeStateRow[] = recovered
+        ? recovered.slice(offset, offset + SCAN_BATCH_SIZE)
+            .map(take => ({ key: take.result.body.ticketId, take }))
+        : (
         await input.db
           .prepare(
             `SELECT key, value
@@ -566,12 +658,13 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
           .all<KaraokeStateRow>()
       ).results;
       if (rows.length === 0) break;
+      offset += rows.length;
       cursorKey = rows[rows.length - 1]!.key;
 
       for (const row of rows) {
         let parsed: { postId?: string; result?: Signed<KaraokeResultBody> };
         try {
-          parsed = JSON.parse(row.value);
+          parsed = row.take ?? JSON.parse(row.value!);
         } catch {
           continue;
         }
@@ -600,7 +693,13 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
             signatureChainId,
           );
         } catch {
+          insist(!offchain, "reward_karaoke_signature_invalid", 503);
           continue;
+        }
+        if (offchain) {
+          insist(body.serviceMode === "internal" && body.finality === "final" &&
+            body.attemptId === digest(body.ticketId) && Number.isSafeInteger(body.endedAt),
+            "reward_karaoke_result_invalid", 503);
         }
         if (
           body.communityId.toLowerCase() !== communityLower ||
@@ -637,11 +736,27 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
         ) {
           continue;
         }
+        let publishedAt: number | null = null;
+        if ((publication || offchain) && (body.status !== "completed" || body.finality !== "final")) continue;
+        if (publication) {
+          publishedAt = row.take?.publishedAt ?? await publication(body, parsed.result.signature);
+          if (publishedAt === null || !Number.isSafeInteger(publishedAt) ||
+            publishedAt < completedAt || publishedAt >= offer.cutoffAt) continue;
+        }
+        const wallet = rewardAddress(body.participant);
+        if (row.take) {
+          const original = row.take.accountId;
+          insist(original && (!owners.has(wallet) || owners.get(wallet) === original),
+            "reward_qualifier_wallet_changed", 409);
+          owners.set(wallet, original);
+        }
         candidates.push({
-          wallet: rewardAddress(body.participant),
+          wallet,
           completedAt,
           evidenceHash: hashJson({
-            schema: "pirate.web2-karaoke-qualifier/1",
+            schema: offchain ? "pirate.web2-karaoke-offchain/1" : "pirate.web2-karaoke-qualifier/1",
+            ...(publication ? { publishedAt } : {}),
+            ...(row.take && publication ? { publicationV4: input.config.learningRecords.toLowerCase() } : {}),
             communityId: input.config.communityId,
             postId,
             ticketId: body.ticketId,
@@ -657,7 +772,10 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
       if (rows.length < SCAN_BATCH_SIZE) break;
     }
 
-    return resolveRewardQualifiers(input.db, candidates);
+    const resolved = await resolveRewardQualifiers(input.db, candidates);
+    if (recovered) insist(resolved.length === new Set(candidates.map(c => c.wallet)).size &&
+      resolved.every(e => owners.get(e.wallet) === e.accountId), "reward_qualifier_wallet_changed", 409);
+    return resolved;
   }
 
   async function repairMissingStudyRewardResults(
@@ -1097,6 +1215,7 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
 
   return {
     profile,
+    qualifyKaraoke,
     ...(studySourceHash !== null || danceSourceHash !== null
       ? {
           resultSources: {

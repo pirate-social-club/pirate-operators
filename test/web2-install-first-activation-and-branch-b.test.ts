@@ -49,7 +49,11 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
-import type { FullRelease, Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import {
+  verifyWeb2BootstrapRelease,
+  type FullRelease,
+  type Web2BootstrapRelease,
+} from "../deploy/linux/installed-release.ts";
 import {
   createManagedKeyClient,
   startManagedKeyAgent,
@@ -61,7 +65,16 @@ import {
 } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "../deploy/linux/web2-pending-private-practice.ts";
 import { verifyWeb2PlanForSigning } from "../deploy/linux/web2-plan-signing.ts";
-import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
+import {
+  applyWeb2PrivatePracticeToGraph,
+  buildWeb2PrivatePracticeFromPolicy,
+  PRODUCTION_VERY_BRIDGE_ORIGIN,
+  PRODUCTION_VERY_VERIFIER_ORIGIN,
+  type Web2PrivatePracticePolicySelection,
+} from "../deploy/linux/web2-private-practice-release.ts";
+import { communityMigrations } from "../harness/package-migrations.ts";
+import { quicknetRelayOrigin, quicknetRuntimePin, web2RewardProfile } from "../packages/rewards/validation.ts";
+import { rewardTestProfile } from "./manual-rewards-fixture.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
 import {
   authenticateWeb2Enrollment,
@@ -71,6 +84,7 @@ import {
 } from "../deploy/linux/web2-profile-authority.ts";
 import {
   createWeb2RuntimeBinder,
+  validateWeb2PolicyFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
@@ -447,6 +461,8 @@ async function createMinimalBootstrap(
   work: string,
   trust: TrustAnchor,
   pkcs8: Buffer,
+  selection?: ReturnType<typeof buildWeb2PrivatePracticeFromPolicy>["migrations"],
+  omitQuicknetFromPlan = false,
 ) {
   const releaseRoot = join(work, "release");
   await mkdir(join(releaseRoot, "toolchain/node_modules/tsx/dist"), {
@@ -501,6 +517,36 @@ async function createMinimalBootstrap(
     "full-launch.mjs": "export {};\n",
     "migration-plan.json": "[]\n",
   };
+  if (selection) {
+    const dir = join(import.meta.dirname, "../apps/community-wizard/infra/migrations");
+    const names = communityMigrations(await readdir(dir), selection);
+    assert(names.includes("0030_quicknet.sql"));
+    assert(!names.some(name => name.includes("_live")));
+    const { stdout } = await execute("/usr/bin/python3", ["-B",
+      join(import.meta.dirname, "../deploy/linux/split-migrations.py"), dir, JSON.stringify(names),
+    ], { maxBuffer: 2 * 1024 ** 2 });
+    const migrations = JSON.parse(stdout) as { name: string; sql: string; sha256: string }[];
+    assert.deepEqual(migrations.map(row => row.name), names);
+    await mkdir(join(releaseRoot, "sql"));
+    for (const row of migrations) requiredFiles["sql/" + row.name] = row.sql;
+    if (omitQuicknetFromPlan) {
+      const i = migrations.findIndex(row => row.name === "0030_quicknet.sql");
+      assert(i >= 0);
+      migrations.splice(i, 1);
+    }
+    const files = Object.fromEntries(Object.entries(requiredFiles)
+      .filter(([name]) => name !== "migration-plan.json")
+      .map(([name, body]) => [name, sha256Hex(body)]));
+    const sourceHashes = Object.fromEntries(Object.entries(files)
+      .filter(([name]) => name.startsWith("source/"))
+      .map(([name, sha]) => [name.slice(7), sha]));
+    const releaseSha256 = sha256Hex(JSON.stringify({
+      sourceHashes, files, migrations: migrations.map(({ name, sha256 }) => ({ name, sha256 })),
+    }));
+    requiredFiles["migration-plan.json"] = JSON.stringify({
+      schema: "pirate.linux-migration-plan/1", qualificationOnly: true, releaseSha256, migrations,
+    });
+  }
   const files: Record<string, string> = {};
   const sourceHashes: Record<string, string> = {};
   for (const [rel, content] of Object.entries(requiredFiles)) {
@@ -511,6 +557,7 @@ async function createMinimalBootstrap(
     if (rel.startsWith("source/")) sourceHashes[rel.slice(7)] = sha;
   }
   for (const dir of [
+    ...(selection ? ["sql"] : []),
     "toolchain/node_modules/tsx/dist",
     "toolchain/node_modules/tsx",
     "toolchain/node_modules",
@@ -1139,7 +1186,8 @@ process.on("SIGINT", stop);
   };
 }
 
-test(
+for (const quicknet of [false, true]) test(
+  quicknet ? "fresh generation-1 Quicknet selection survives signed install-first Approval 4" :
   "install-first and register-first Approval 4 reconcile with createProductionWeb2BootstrapInputs and coded HTTP errors",
   { timeout: 90_000 },
   async (t) => {
@@ -1162,9 +1210,36 @@ test(
       managedOrigin: "https://managed.web2.example",
     });
     const { trust, pkcs8 } = makeEd25519Issuer();
-    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8);
-
     const stateBase = join(work, "state");
+    const durableScope = "a".repeat(64);
+    const template = ctx.makePrivatePracticePolicy(stateBase);
+    const allowedOrigins = [origin];
+    if (quicknet) {
+      assert(template.learning);
+      const operator = template.learning.karaokeOperator;
+      assert(operator.issuerAddress);
+      // Test policy data only. The installation adapter below never starts a provider.
+      template.rewards = { profile: {
+        ...rewardTestProfile,
+        programId: hashText("fresh-install-approval-4-quicknet/1"),
+        resultSourceHash: hashJson({
+          schema: "pirate.quicknet-karaoke-operator/1", chainId: 6343,
+          operator: operator.address, issuer: operator.issuerAddress,
+          contract: template.learning.contract, token: operator.paymentToken,
+        }),
+        mode: "quicknet-6343", ticketWallet: "",
+        token: operator.paymentToken.toLowerCase(), rpcUrl: "https://carrot.megaeth.com/rpc",
+        quicknet: {
+          numerator: "1", denominator: "2", prizeAtomic: "500",
+          delayMs: 600_000, sealMarginMs: 60_000, verifierCodeHash: quicknetRuntimePin,
+        },
+      } };
+      allowedOrigins.push(new URL(template.rewards.profile.rpcUrl).origin, quicknetRelayOrigin,
+        PRODUCTION_VERY_BRIDGE_ORIGIN, PRODUCTION_VERY_VERIFIER_ORIGIN);
+    }
+    const bootstrap = await createMinimalBootstrap(work, trust, pkcs8, quicknet
+      ? buildWeb2PrivatePracticeFromPolicy(ctx.draftInstallFirst.deployment, durableScope, template).migrations
+      : undefined);
     const runtimeBase = join(work, "runtime");
     const bindDir = join(stateBase, "bind");
     const admissionDir = join(stateBase, "admission");
@@ -1239,8 +1314,6 @@ test(
       installationId: hostInstallationId,
       stateRoot: stateBase,
     });
-    const durableScope = "a".repeat(64);
-    const template = ctx.makePrivatePracticePolicy(stateBase);
     const nowMs = Date.now();
     const policyBody: Web2RuntimeBindingPolicy = {
       schema: "pirate.web2-runtime-binding-policy/1",
@@ -1285,7 +1358,7 @@ test(
         ],
         queueConfiguration: { scope: durableScope },
         maintenanceConfiguration: { scope: durableScope },
-        allowedOrigins: [origin],
+        allowedOrigins,
         secretBindings: [],
         listenAddress: "127.0.0.1:18443",
         tls: {
@@ -1807,6 +1880,98 @@ test(
         publishTxHash.toLowerCase(),
       );
       assert.equal(verifiedPpAct.learningRecords, ctx.learningResults);
+      if (quicknet) {
+        const policy = verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(policyFile), trust);
+        const release = await verifyWeb2BootstrapRelease(
+          await readPrivateJSON<SignedRecord<Web2BootstrapRelease>>(bootstrap.file), trust,
+        );
+        await validateWeb2PolicyFeatures(policy, release);
+        assert.equal(policy.generation, 1);
+        assert.equal(verifiedPpAct.generation, 1);
+        assert.equal(policy.bootstrapArtifactDigest, release.artifactDigest);
+        assert.equal(installFirstPlan.releaseArtifactDigest, release.artifactDigest);
+        assert.equal(policy.privatePractice, undefined);
+        assert.equal(policy.live, undefined);
+        assert.equal(policy.graph.fixtureTransport, undefined);
+        assert(!policy.graph.applicationBindings.some(b => b.name === "REWARDS_PROFILE_JSON"));
+        const selected = policy.privatePracticeTemplate;
+        assert(selected?.rewards);
+        assert.equal(verifiedPpAct.privatePracticeDigest, hashJson(selected));
+        const profile = selected.rewards.profile;
+        assert.equal(profile.mode, "quicknet-6343");
+        assert.equal(profile.chainId, 6343);
+        assert.equal(profile.ticketWallet, "");
+        assert.equal(profile.resultSourceHash, template.rewards?.profile.resultSourceHash);
+        const injected = structuredClone(policy);
+        injected.graph.applicationBindings.push({ name: "QUICKNET_KARAOKE_SOURCE", text: profile.resultSourceHash });
+        await assert.rejects(validateWeb2PolicyFeatures(injected, release), /authority_conflict/);
+        // A different ticket issuer cannot claim the enrolled publisher's authority.
+        const otherIssuer = structuredClone(policy);
+        assert(otherIssuer.publisherCustody && otherIssuer.privatePracticeTemplate?.learning);
+        otherIssuer.privatePracticeTemplate.learning.karaokeOperator.issuerAddress =
+          otherIssuer.privatePracticeTemplate.learning.contract;
+        await assert.rejects(validateWeb2PolicyFeatures(otherIssuer, release), /authority_conflict/);
+        const redirected = structuredClone(selected);
+        redirected.rewards!.profile.resultSourceHash = hashText("different-source");
+        assert.throws(() => web2PrivatePracticeActivationBody(verifiedPpAct, installFirstPlan, redirected),
+          /web2_private_practice_activation_changed/);
+        const changed = structuredClone(selected);
+        changed.rewards!.profile.programId = hashText("different-program");
+        assert.throws(() => web2PrivatePracticeActivationBody(verifiedPpAct, installFirstPlan, changed),
+          /web2_private_practice_activation_changed/);
+
+        const bytes = await readFile(policy.graph.migrationPlanFile);
+        assert.equal(sha256Hex(bytes), release.files["migration-plan.json"]);
+        const rows = JSON.parse(bytes.toString("utf8")).migrations as { name: string; sha256: string }[];
+        const sql = "0030_quicknet.sql";
+        const pin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
+        assert.deepEqual(rows.filter(row => row.name === sql).map(row => row.sha256), [pin]);
+        assert.equal(release.files["sql/" + sql], pin);
+        assert.equal(sha256Hex(await readFile(join(release.root, "sql", sql))), pin);
+
+        // Recreate the launcher's graph from the verified activation. Never start it here.
+        const deployment = installFirstPlan.draft.deployment;
+        const produced = buildWeb2PrivatePracticeFromPolicy(
+          deployment, policy.graph.durableScope, verifiedPpAct.privatePractice,
+        );
+        assert.equal(produced.profile.activities.rewards?.profileHash, hashJson(profile));
+
+        // Even matching issuer signatures cannot supply an absent or unplanned schema.
+        for (const orphanSql of [false, true]) {
+          const alternate = await createMinimalBootstrap(
+            await mkdtemp(join(work, "other-release-")), trust, pkcs8,
+            orphanSql ? produced.migrations : undefined, orphanSql,
+          );
+          const other = await verifyWeb2BootstrapRelease(alternate.signed, trust);
+          const revised = structuredClone(policy);
+          revised.bootstrapArtifactDigest = other.artifactDigest;
+          revised.bootstrapSourceDigest = other.sourceDigest;
+          revised.graph.releaseRoot = other.root;
+          revised.graph.migrationPlanFile = join(other.root, "migration-plan.json");
+          revised.graph.schemaPath = join(other.root, "workerd.capnp");
+          await assert.rejects(validateWeb2PolicyFeatures(
+            verifyRecord(signRecord(revised, trust, pkcs8), trust), other,
+          ), /web2_quicknet_migration_required/);
+        }
+        const { graph } = applyWeb2PrivatePracticeToGraph({
+          ...policy.graph, directoryRuntimeBinding: JSON.stringify(deployment),
+        }, produced);
+        const raw = graph.applicationBindings.find(b => b.name === "REWARDS_PROFILE_JSON")?.text;
+        assert(raw);
+        assert.deepEqual(web2RewardProfile(raw), profile);
+        const sourceName = "QUICKNET_KARAOKE_SOURCE";
+        assert.equal(graph.applicationBindings.find(b => b.name === sourceName)?.text, profile.resultSourceHash);
+        const service = graph.applicationBindings.find(b => b.name === "KARAOKE_OPERATOR")?.service;
+        const actor = graph.actors.find(a => a.service === service);
+        assert(actor);
+        assert.equal(actor.bindings.find(b => b.name === sourceName)?.text, profile.resultSourceHash);
+        assert(!actor.bindings.some(b => b.name === "RESULTS_V4_CONTRACT"));
+        assert(!graph.applicationBindings.some(b => /^(LIVE_|WEB2_REWARDS_(MEGAPOT|SIMULATED|STUDY))/.test(b.name)));
+        console.log(JSON.stringify({
+          event: "fresh-quicknet-approval-4", generation: verifiedPpAct.generation,
+          profileHash: hashJson(profile), migrationSha256: pin, providerStarted: false,
+        }));
+      }
 
       // Idempotent activation-reconcile returns 200 with unchanged activation file.
       const beforeBytes = await readFile(ppActFile, "utf8");

@@ -31,6 +31,7 @@ import {
 import type { FullRelease } from "./installed-release.ts";
 import {
   applyWeb2PrivatePracticeToGraph,
+  assertQuicknetTokenAlias,
   buildWeb2PrivatePracticeFromPolicy,
   WEB2_DANCE_RENDERER_ACTOR_MODULE,
   WEB2_OPERATOR_ACTOR_MODULE,
@@ -73,6 +74,7 @@ const PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES = new Set([
   "KARAOKE_SERVICE_MODE",
   "KARAOKE_OPERATOR",
   "KARAOKE_OPERATOR_ADDRESS",
+  "QUICKNET_KARAOKE_SOURCE",
   "KARAOKE_OPERATOR_ORIGIN",
   "KARAOKE_COMMUNITY_ADDRESS",
   "KARAOKE_PAYMENT_CHAIN_ID",
@@ -171,6 +173,17 @@ function assertGraphPrivatePracticeMatches(
   const actualSecrets = graph.secretBindings.filter((entry) =>
     PRIVATE_PRACTICE_SECRET_BINDING_NAMES.has(entry.name),
   );
+  if (expected.quicknetSource) {
+    const token = expected.applicationBindings.find(b => b.name === "KARAOKE_PAYMENT_ASSET")?.text;
+    assert(token);
+    assertQuicknetTokenAlias(graph.applicationBindings, graph.secretBindings,
+      "KARAOKE_PAYMENT_TOKEN", token.toLowerCase());
+    assert(!graph.applicationBindings.some(b =>
+      b.name === "STUDY_RESULTS_V4_CONTRACT" || b.name === "RESULTS_V4_CONTRACT") &&
+      !graph.secretBindings.some(b => b.name === "QUICKNET_KARAOKE_SOURCE" ||
+        b.name === "STUDY_RESULTS_V4_CONTRACT" || b.name === "RESULTS_V4_CONTRACT"),
+      "web2_quicknet_publication_authority_conflict");
+  }
   const actualAppByName = new Map<string, (typeof actualApp)[number]>();
   for (const entry of actualApp) {
     assert(!actualAppByName.has(entry.name));

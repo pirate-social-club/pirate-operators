@@ -2,7 +2,8 @@
 export interface RewardsProfile {
   schema: "pirate.manual-rewards/1";
   programId: string;
-  mode: "simulated" | "live-testnet";
+  mode: "simulated" | "live-testnet" | "quicknet-6343";
+  quicknet?: import("./quicknet.ts").GroupPolicy;
   chainId: 6343;
   token: string;
   decimals: number;
@@ -189,6 +190,7 @@ export interface RewardClosureEvidence {
 }
 /** Provider ports must validate original chain/proof evidence before returning these values. */
 export interface RewardSources {
+  readonly quicknet?: import("./quicknet.ts").GroupSource;
   readonly mode: RewardsProfile["mode"];
   /**
    * Live result sources, in append order, and the one the community currently
@@ -245,6 +247,7 @@ export interface RewardChain {
     nonce: string,
     minimumBlock: string,
   ): Promise<RewardGuardEvidence | null>;
+  balanceAt?(profile: RewardsProfile, owner: string, block: string): Promise<string>;
   balance(profile: RewardsProfile, owner: string): Promise<string>;
   position(profile: RewardsProfile): Promise<string>;
   confirmedPosition(profile: RewardsProfile): Promise<string>;

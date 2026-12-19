@@ -1,3 +1,6 @@
+import { bindOpening, bindSeal, reservePair, resolveMissed } from "./group-slots.ts";
+import { backing, reserveChange } from "./group-reserve.ts";
+import { groupOutcome, groupTerms, sealCommitment } from "./quicknet.ts";
 import { bytes32, hashJson, insist, object } from "../community/common.ts";
 import {
   assertRehearsalOffer,
@@ -37,7 +40,7 @@ export function offerView(row: OfferRow): RewardOffer {
   const evidence = object(JSON.parse(row.purchase_evidence)),
     mode = evidence.mode;
   insist(
-    mode === "simulated" || mode === "live-testnet",
+    mode === "simulated" || mode === "live-testnet" || mode === "quicknet-6343",
     "reward_purchase_mode_missing",
     503,
   );
@@ -52,6 +55,7 @@ export function offerView(row: OfferRow): RewardOffer {
   );
   return {
     evidenceMode: mode,
+    ...(mode === "quicknet-6343" && evidence.missed ? { missed: evidence.missed } : {}),
     offerId: row.offer_id,
     drawingId: row.drawing_id,
     songKey: row.song_key,
@@ -83,11 +87,33 @@ export function offerInput(offer: RewardOfferInput): RewardOfferInput {
       : { resultSources: offer.resultSources }),
   };
 }
+async function snapshotHash(store: RewardStore, id: string) {
+  return bytes32(await store.statement(
+    "SELECT snapshot_hash FROM reward_closure_snapshots WHERE program_id=? AND offer_id=?",
+    store.program, id,
+  ).first<string>("snapshot_hash"));
+}
+
 export async function verifyStoredRewardClosure(
   store: RewardStore,
   source: RewardSources | undefined,
   row: OfferRow,
 ) {
+  if (store.profile.mode === "quicknet-6343") {
+    insist(offerView(row).evidenceMode === store.profile.mode &&
+      source?.mode === store.profile.mode && requiresRewardClosure(row),
+      "reward_group_closure_required", 503);
+    if (row.settlement_evidence)
+      insist(JSON.parse(row.settlement_evidence).snapshotHash === await snapshotHash(store, row.offer_id),
+        "reward_seal_changed", 503);
+    if (row.state === "settled" || row.state === "no_prize") {
+      insist(row.entries_json && row.settlement_evidence, "reward_draw_missing", 503);
+      const result = await groupOutcome(store.profile, offerInput(offerView(row)),
+        row.entries_json, source.quicknet, undefined, row.settlement_evidence);
+      insist(row.payout_atomic === String(result.payout) &&
+        row.state === (result.payout ? "settled" : "no_prize"), "reward_draw_changed", 503);
+    }
+  }
   if (requiresRewardClosure(row))
     await verifyRewardClosure(store, source, row, offerInput(offerView(row)));
 }
@@ -178,6 +204,31 @@ export class RewardOffers {
       503,
     );
   }
+  async reserveOpening(raw: Omit<RewardOfferInput, "purchaseHash">) {
+    const anchor = this.source.quicknet;
+    insist(this.store.profile.mode === "quicknet-6343" && anchor && this.source.closure,
+      "reward_group_closure_required", 503);
+    const terms = {
+      offerId: rewardId(raw.offerId), drawingId: raw.drawingId, songKey: bytes32(raw.songKey),
+      opensAt: rewardTime(raw.opensAt), cutoffAt: rewardTime(raw.cutoffAt),
+      ticketIds: raw.ticketIds,
+      resultSources: offerSources(this.source.resultSources, raw.resultSources),
+    };
+    insist(terms.opensAt < terms.cutoffAt, "reward_window_invalid");
+    groupTerms(this.store.profile, terms);
+    return reservePair(this.store, terms, () => anchor.nextNonce(), this.now);
+  }
+
+  async resolveMissed(raw: RewardOfferInput, nextHash: string) {
+    const anchor = this.source.quicknet;
+    insist(anchor && this.source.closure, "reward_group_closure_required", 503);
+    const input = offerInput({ ...raw, offerId: rewardId(raw.offerId), songKey: bytes32(raw.songKey),
+      purchaseHash: bytes32(raw.purchaseHash),
+      resultSources: offerSources(this.source.resultSources, raw.resultSources) });
+    insist(rewardTime(input.opensAt) < rewardTime(input.cutoffAt), "reward_window_invalid");
+    return resolveMissed(this.store, anchor, input, bytes32(nextHash), this.now);
+  }
+
   async attach(raw: RewardOfferInput) {
     let input = offerInput(raw);
     rewardId(input.offerId);
@@ -208,7 +259,9 @@ export class RewardOffers {
         "reward_offer_conflict",
         409,
       );
-      return offerView(await this.store.offer(input.offerId));
+      const stored = await this.store.offer(input.offerId);
+      insist(!JSON.parse(stored.purchase_evidence).missed, "reward_group_missed", 409);
+      return offerView(stored);
     }
     // A retired rehearsal keeps its original offer and terms; it never reopens.
     insist(
@@ -225,17 +278,30 @@ export class RewardOffers {
       input.resultSources,
     );
     input = offerInput({ ...input, resultSources });
+    const group = this.store.profile.mode === "quicknet-6343";
+    if (group) {
+      groupTerms(this.store.profile, input);
+      insist(this.source.quicknet && this.source.closure?.requires(input),
+        "reward_group_closure_required", 503);
+    }
     insist(
-      input.ticketIds.length > 0 &&
+      group || (input.ticketIds.length > 0 &&
         input.ticketIds.length <= 50 &&
-        new Set(input.ticketIds).size === input.ticketIds.length,
+        new Set(input.ticketIds).size === input.ticketIds.length),
       "invalid_reward_tickets",
     );
     for (const id of input.ticketIds) rewardAmount(id);
     const closureVersion = this.source.closure?.requires(input) ? 1 : undefined;
     if (closureVersion === 1) await this.source.closure?.admit?.(input);
-    const evidence = await this.source.purchase(input, this.store.profile);
+    const opening = group
+      ? await this.source.quicknet!.admit(input, hashJson(this.store.profile)) : undefined;
+    const evidence = group
+      ? { mode: "quicknet-6343" as const, receiptHash: opening!.transactionHash }
+      : await this.source.purchase(input, this.store.profile);
+    if (group) insist(evidence.receiptHash === input.purchaseHash, "reward_anchor_changed", 409);
     bytes32(evidence.receiptHash);
+    const checked = group ? await backing(this.store, this.source.quicknet!.chain) : undefined;
+    const hold = group ? groupTerms(this.store.profile, input).prize : 0n;
     const expectedMode =
       this.store.profile.rehearsal?.offerId === input.offerId
         ? "simulated"
@@ -268,6 +334,13 @@ export class RewardOffers {
         "reward_attachment_late",
         409,
       );
+      if (group) {
+        const duplicate = await this.store.statement(
+          "SELECT 1 FROM reward_offers WHERE program_id=? AND drawing_id=? AND song_key=?",
+          this.store.program, input.drawingId, input.songKey,
+        ).first();
+        insist(!duplicate, "reward_duplicate_group_draw", 409);
+      }
       const insert = this.store.statement(
         `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,opens_at,cutoff_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state) VALUES(?,?,?,?,?,?,?,?,?,?,'open')`,
         this.store.program,
@@ -281,6 +354,7 @@ export class RewardOffers {
         hash,
         JSON.stringify({
           ...evidence,
+          ...(group ? { holdAtomic: String(hold) } : {}),
           ...(input.resultSources === undefined
             ? {}
             : { resultSources: input.resultSources }),
@@ -300,6 +374,11 @@ export class RewardOffers {
         },
         statements: [
           insert,
+          ...(group ? [
+            await reserveChange(this.store, hold, checked),
+            await bindOpening(this.store, input, opening!.nonce,
+              () => this.source.quicknet!.nextNonce(), this.now),
+          ] : []),
           ...input.ticketIds.map((id) =>
             this.store.statement(
               "INSERT INTO reward_tickets(source_ticket_id,program_id,offer_id) VALUES(?,?,?)",
@@ -317,6 +396,15 @@ export class RewardOffers {
   async close(id: string) {
     const stored = await this.store.offer(rewardId(id)),
       input = offerView(stored);
+    let beforeMs: number | undefined;
+    let closeBeforeMs: number | undefined;
+    if (input.evidenceMode === "quicknet-6343") {
+      insist(!JSON.parse(stored.purchase_evidence).missed, "reward_group_missed", 409);
+      beforeMs = groupTerms(this.store.profile, offerInput(input)).beforeMs;
+      insist(requiresRewardClosure(stored) && this.source.quicknet,
+        "reward_group_closure_required", 503);
+      if (input.state === "open") insist(this.now() < beforeMs, "reward_group_close_late", 409);
+    }
     if (input.state !== "open") return input;
     insist(this.now() >= input.cutoffAt, "reward_cutoff_not_reached", 409);
     // The sources read are exactly those pinned when the offer was attached.
@@ -410,6 +498,7 @@ export class RewardOffers {
             409,
           );
       }
+      if (beforeMs !== undefined) insist(this.now() < beforeMs, "reward_group_close_late", 409);
       const snapshot: RewardClosureSnapshot | null = scanned && {
         schema: "pirate.reward-closure/1",
         programId: this.store.program,
@@ -418,7 +507,16 @@ export class RewardOffers {
         evidence: scanned.evidence,
       };
       if (snapshot) await closure!.verify(offerInput(input), snapshot.evidence);
+      if (beforeMs !== undefined) {
+        // Verification can cross the deadline. Translate a supplied clock's
+        // remaining time to UTC for SQLite. A retry cannot extend that window.
+        const utc = Date.now();
+        const remaining = beforeMs - (this.now === Date.now ? utc : this.now());
+        insist(remaining > 0, "reward_group_close_late", 409);
+        closeBeforeMs = Math.min(closeBeforeMs ?? Infinity, utc + remaining);
+      }
       return {
+        closeBeforeMs,
         value: { ...offerView(row), state: "closed" as const, entries: sorted },
         statements: [
           this.store.statement(
@@ -442,9 +540,66 @@ export class RewardOffers {
       };
     });
   }
+  async sealPlan(id: string) {
+    const row = await this.store.offer(rewardId(id));
+    insist(this.store.profile.mode === "quicknet-6343" && row.state === "closed" &&
+      row.entries_json, "reward_seal_not_closed", 409);
+    await verifyStoredRewardClosure(this.store, this.source, row);
+    const input = offerInput(offerView(row));
+    const snapshot = await snapshotHash(this.store, id);
+    return {
+      commitment: sealCommitment(this.store.profile, input, row.entries_json, snapshot),
+      snapshotHash: snapshot,
+      beforeMs: groupTerms(this.store.profile, input).beforeMs,
+    };
+  }
+
+  async confirmSeal(id: string, hash: string) {
+    const plan = await this.sealPlan(id);
+    const closed = await this.store.offer(id);
+    const source = this.source.quicknet;
+    insist(source, "reward_seal_source_missing", 503);
+    if (closed.settlement_evidence) {
+      insist(JSON.parse(closed.settlement_evidence).seal.transactionHash === hash,
+        "reward_seal_conflict", 409);
+    } else insist(this.now() >= closed.cutoff_at, "reward_seal_late", 409);
+    // The deadline applies to canonical inclusion. After a lost reply the
+    // same pre-reveal commitment can be observed later, even after restart.
+    const seal = await source.verifySeal(offerInput(offerView(closed)),
+      plan.commitment, plan.beforeMs, bytes32(hash));
+    insist(seal.transactionHash === hash && seal.commitment === plan.commitment &&
+      Number.isSafeInteger(seal.timestampMs) &&
+      seal.timestampMs >= closed.cutoff_at && seal.timestampMs < plan.beforeMs,
+      "reward_seal_changed", 409);
+    return this.store.atomic(async () => {
+      const row = await this.store.offer(id);
+      insist(row.state === "closed" && row.input_hash === closed.input_hash &&
+        row.entries_json === closed.entries_json && await snapshotHash(this.store, id) === plan.snapshotHash,
+        "reward_seal_changed", 409);
+      const evidence = { commitment: plan.commitment, snapshotHash: plan.snapshotHash, seal };
+      if (row.settlement_evidence) {
+        insist(hashJson(JSON.parse(row.settlement_evidence)) === hashJson(evidence),
+          "reward_seal_conflict", 409);
+        return { value: seal, statements: [] };
+      }
+      return { value: seal, statements: [this.store.statement(
+        "UPDATE reward_offers SET settlement_evidence=? WHERE program_id=? AND offer_id=?",
+        JSON.stringify(evidence), this.store.program, id,
+      ), await bindSeal(this.store, id, row.purchase_hash, seal)] };
+    });
+  }
+
   async settle(id: string, claimHash?: string) {
     const stored = await this.store.offer(rewardId(id));
     const input = offerView(stored);
+    const group = this.store.profile.mode === "quicknet-6343";
+    insist(group === (input.evidenceMode === "quicknet-6343"), "reward_group_mode", 503);
+    if (group) {
+      insist(claimHash === undefined, "reward_group_no_override", 400);
+      insist(!JSON.parse(stored.purchase_evidence).missed, "reward_group_missed", 409);
+      if (input.state === "settled" || input.state === "no_prize")
+        await verifyStoredRewardClosure(this.store, this.source, stored);
+    }
     // A rehearsal ID that names an offer attached with real evidence would
     // route its settlement to the simulated prize; only that offer is refused.
     insist(
@@ -467,38 +622,51 @@ export class RewardOffers {
     if (input.state === "settled" || input.state === "no_prize") return input;
     insist(input.state !== "open", "reward_entries_not_closed", 409);
     await verifyStoredRewardClosure(this.store, this.source, stored);
-    if (claimHash) bytes32(claimHash);
-    const observed = await this.source.winnings(
-      input,
-      this.store.profile,
-      claimHash,
-    );
-    insist(
-      observed.mode === input.evidenceMode,
-      "reward_settlement_mode_mismatch",
-      503,
-    );
-    const usdc = rewardAmount(observed.usdcAtomic);
-    if (
-      input.evidenceMode === "simulated" &&
-      this.store.profile.mode === "live-testnet"
-    ) {
-      const terms = assertRehearsalOffer(this.store.profile, input);
-      insist(
-        claimHash === undefined &&
-          observed.usdcAtomic === terms.prizeUsdcAtomic,
-        "reward_rehearsal_settlement_changed",
-        409,
+    let observed: unknown;
+    let usdcAtomic: string | null = null;
+    let payout: bigint;
+    if (group) {
+      insist(stored.entries_json, "reward_entries_not_closed", 409);
+      const result = await groupOutcome(this.store.profile, offerInput(input),
+        stored.entries_json, this.source.quicknet, this.now(), stored.settlement_evidence);
+      observed = result.evidence;
+      payout = result.payout;
+    } else {
+      if (claimHash) bytes32(claimHash);
+      const ticket = await this.source.winnings(
+        input,
+        this.store.profile,
+        claimHash,
       );
+      insist(
+        ticket.mode === input.evidenceMode,
+        "reward_settlement_mode_mismatch",
+        503,
+      );
+      const usdc = rewardAmount(ticket.usdcAtomic);
+      if (
+        input.evidenceMode === "simulated" &&
+        this.store.profile.mode === "live-testnet"
+      ) {
+        const terms = assertRehearsalOffer(this.store.profile, input);
+        insist(
+          claimHash === undefined &&
+            ticket.usdcAtomic === terms.prizeUsdcAtomic,
+          "reward_rehearsal_settlement_changed",
+          409,
+        );
+      }
+      if (input.evidenceMode === "live-testnet" && usdc > 0n) {
+        bytes32(ticket.transactionHash);
+        bytes32(ticket.blockHash);
+        rewardAmount(ticket.blockNumber);
+      }
+      bytes32(ticket.receiptHash);
+      // Owner direction: preserve the nominal settled dollar amount; treasury covers conversion fees.
+      payout = usdc * 10n ** BigInt(this.store.profile.decimals - 6);
+      observed = ticket;
+      usdcAtomic = usdc.toString();
     }
-    if (input.evidenceMode === "live-testnet" && usdc > 0n) {
-      bytes32(observed.transactionHash);
-      bytes32(observed.blockHash);
-      rewardAmount(observed.blockNumber);
-    }
-    bytes32(observed.receiptHash);
-    // Owner direction: preserve the nominal settled dollar amount; treasury covers conversion fees.
-    const payout = usdc * 10n ** BigInt(this.store.profile.decimals - 6);
     rewardAmount(payout.toString());
     return this.store.atomic(async () => {
       const row = await this.store.offer(id);
@@ -507,9 +675,13 @@ export class RewardOffers {
         "reward_settlement_mode_mismatch",
         503,
       );
+      if (group)
+        insist(row.entries_json === stored.entries_json && row.input_hash === stored.input_hash &&
+          row.purchase_evidence === stored.purchase_evidence, "reward_draw_changed", 503);
       if (row.state === "settled" || row.state === "no_prize") {
         insist(
-          row.winnings_usdc_atomic === usdc.toString(),
+          row.winnings_usdc_atomic === usdcAtomic &&
+            (!group || row.payout_atomic === String(payout)),
           "reward_settlement_changed",
           409,
         );
@@ -520,17 +692,22 @@ export class RewardOffers {
         "reward_entries_not_closed",
         409,
       );
+      if (group) insist(row.settlement_evidence === stored.settlement_evidence,
+        "reward_seal_changed", 503);
       await verifyStoredRewardClosure(this.store, this.source, row);
       const entries: QualificationEntry[] = JSON.parse(row.entries_json);
       const share = entries.length ? payout / BigInt(entries.length) : 0n;
       const remainder = payout - share * BigInt(entries.length);
-      const state: RewardOffer["state"] = usdc === 0n ? "no_prize" : "settled";
+      const state: RewardOffer["state"] = payout === 0n ? "no_prize" : "settled";
+      const hold = group ? groupTerms(this.store.profile, offerInput(input)).prize : 0n;
+      if (group) insist(JSON.parse(row.purchase_evidence).holdAtomic === String(hold),
+        "reward_reservation_corrupt", 503);
       const settledAt = state === "settled" ? this.now() : null;
       return {
         value: {
           ...offerView(row),
           state,
-          winningsUsdcAtomic: usdc.toString(),
+          winningsUsdcAtomic: usdcAtomic,
           payoutAtomic: payout.toString(),
           remainderAtomic: remainder.toString(),
           settledAt,
@@ -539,7 +716,7 @@ export class RewardOffers {
           this.store.statement(
             "UPDATE reward_offers SET state=?,winnings_usdc_atomic=?,payout_atomic=?,remainder_atomic=?,settlement_evidence=?,settled_at=? WHERE program_id=? AND offer_id=?",
             state,
-            usdc.toString(),
+            usdcAtomic,
             payout.toString(),
             remainder.toString(),
             JSON.stringify(observed),
@@ -547,6 +724,7 @@ export class RewardOffers {
             this.store.program,
             id,
           ),
+          ...(group ? [await reserveChange(this.store, payout - remainder - hold)] : []),
           ...(share === 0n
             ? []
             : entries.map((entry) =>
