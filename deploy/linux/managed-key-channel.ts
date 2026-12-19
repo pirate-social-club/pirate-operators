@@ -13,6 +13,8 @@ import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
 import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
 import {web2PrivatePracticeActivationBody} from "../../packages/community/web2-private-practice-activation.ts";
 import type {Web2RuntimeBindingPolicy} from "./web2-runtime-binding.ts";
+import type {NativeGraph} from "./full-native-config.ts";
+import {requireMaintenanceGraph,validateMaintenanceGraph} from "./web2-maintenance-transition.ts";
 
 /** Per-exchange time limit shared by the managed key client and agent.
  * Full-release and application-release signing re-verify the installed release
@@ -265,6 +267,18 @@ export async function startManagedKeyAgent(input:{
           for(const key of ["sourceHead","sourceTree","root","sourceRoot","execution","files","sourceHashes","artifactDigest","sourceDigest","imageId"] as const)
             assert(canonicalDigest(body[key])===canonicalDigest(bootstrap[key]),"web2_record_signing_denied");
           assert(canonicalDigest(body.requiredRoles)===canonicalDigest((graph as {requiredRoles?:unknown}).requiredRoles),"web2_record_signing_denied");
+          const plan=web2.admissions.find((a):a is Web2InstallPlanSigningAdmission=>
+            a.purpose==="install-plan" && a.generation===admission.generation);
+          const policyFile=plan?.registeredPlan?.bindingPolicyFile;
+          if(policyFile){
+            const policy=verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(policyFile,16*1024**2),input.trust);
+            assert(policy.schema==="pirate.web2-runtime-binding-policy/1" && policy.generation===admission.generation &&
+              policy.installationId===input.installationId,"web2_record_signing_denied");
+            requireMaintenanceGraph(policy,body.graph as NativeGraph);
+          }else{
+            assert(!Object.hasOwn(graph!,"maintenancePredecessorConfiguration"),"web2_maintenance_policy_required");
+            validateMaintenanceGraph(body.graph as NativeGraph);
+          }
         } else {
           exactKeys(body,["schema","artifactDigest","sourceDigest","graph",...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[])]);
           exactKeys(graph!,["installationId","durableScope","directoryRuntimeBinding"]);

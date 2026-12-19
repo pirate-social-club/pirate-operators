@@ -521,8 +521,10 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
           generation: 1,
           publisher: "0x00000000000000000000000000000000000000c2",
         },
+        target: { installationId },
         graph: {
           installationId,
+          applicationBindings: [], secretBindings: [], actors: [],
           allowedOrigins: [fixtureOrigin],
           fixtureTransport: {
             schema: "pirate.linux-local-fixture-transport/1",

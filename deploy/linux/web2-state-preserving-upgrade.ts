@@ -4,6 +4,9 @@
  * across interrupted upgrades, lost Docker replies, retries, rollback, and cold restarts. */
 import { inspectPinJournal, type PinJournalStatus } from "./web2-pin-status.ts";
 import assert from "node:assert/strict";
+import {
+  deriveMaintenanceTransition, requireMaintenanceContinuity, requireMaintenanceGraph,
+} from "./web2-maintenance-transition.ts";
 import { verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
@@ -734,6 +737,7 @@ async function validatePolicyContinuity(
     "web2_upgrade_installation_identity_changed",
     409,
   );
+  requireMaintenanceContinuity(prior, successor);
   await verifyBeeSuccessor(prior, successor, bootstrap);
   validateFeatureContinuity(prior, successor);
   // Validate opt-in privatePractice / telegram policies pre-stop and compute
@@ -2443,6 +2447,7 @@ async function verifyPredecessor(
 ) {
   const prior = policy.body;
   const verified = await web2NativeUpgrade(nativeCanonical(saved.upgrade), nativeCanonical(original));
+  requireMaintenanceGraph(prior, verifyRecord(launch.release, trust).graph);
   const plan = verified.upgrade.record.body;
   const receipt = saved.receipt;
   const target = web2TargetDigest(prior.target, publicIngressFrom(prior.ingress), prior.nativeRuntimeDirectory);
@@ -2961,6 +2966,8 @@ async function runWeb2StatePreservingUpgrade(
     16 * 1024 ** 2,
   );
   const existingRelease = verifyRecord(existingLaunch.release, captured.trust);
+  requireMaintenanceGraph(existingLaunch.minimumGeneration === successorPolicy.generation
+    ? successorPolicy : priorPolicy, existingRelease.graph);
   const preservedOwnerBindingNames = new Set([
     "OWNER_GRANT_JSON",
     "OWNER_AUTHORIZATION_JSON",
@@ -3774,6 +3781,7 @@ async function runWeb2StatePreservingUpgrade(
       }
     }
     const graph = buildGraph();
+    requireMaintenanceGraph(successorPolicy, graph);
     const releaseBody: FullRelease = {
       ...structuredClone(bootstrap),
       schema: "pirate.complete-linux-web2-release/1",
@@ -3890,7 +3898,8 @@ async function runWeb2StatePreservingUpgrade(
       "web2_upgrade_staged_artifacts_changed",
       409,
     );
-    await verifyInstalledRelease(staged.release, captured.trust);
+    const verifiedRelease = await verifyInstalledRelease(staged.release, captured.trust);
+    requireMaintenanceGraph(successorPolicy, verifiedRelease.graph);
   }
 
   let upgradeDigest: string;
@@ -4958,7 +4967,8 @@ export async function tryRecoverCompletedWeb2Upgrade(
     launchPath,
     16 * 1024 ** 2,
   );
-  verifyRecord(existingLaunch.release, captured.trust);
+  const running = verifyRecord(existingLaunch.release, captured.trust);
+  requireMaintenanceGraph(successorPolicy, running.graph);
   let originalNative =
     await optionalWeb2Record<Web2NativeOriginal>(originalNativePath);
   if (!originalNative) {
@@ -5909,6 +5919,13 @@ async function runWeb2BackupRestore(
     "web2_restore_installation_mismatch",
     409,
   );
+  // The database archive cannot rewind the separate scheduler namespace.
+  // Never swap a database beneath a worker expecting a different identity.
+  if (successorPolicy) {
+    requireMaintenanceContinuity(priorPolicy, successorPolicy);
+    insist(!successorPolicy.target.maintenanceTransition,
+      "web2_restore_maintenance_transition_forward_only", 409);
+  }
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
   const originalPath = join(planDirectory, "web2-original.json");
@@ -7470,6 +7487,7 @@ export function deriveWeb2SuccessorInputs(input: {
   mirrors?: readonly string[];
   privatePractice?: Web2PrivatePracticePolicySelection;
   extraStateRoots?: Record<string, string>;
+  maintenanceIntervalSeconds?: 60;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -7555,8 +7573,14 @@ export function deriveWeb2SuccessorInputs(input: {
         ]
       : prior.graph.applicationBindings;
 
+  // Transition authority is for one pair of generations. Later upgrades
+  // inherit the new clock but never reissue the prior authorization.
+  const { maintenanceTransition: _previous, ...target } = prior.target;
+  const maintenanceTransition = input.maintenanceIntervalSeconds === undefined
+    ? undefined : deriveMaintenanceTransition(prior, input.maintenanceIntervalSeconds);
   const successorGraph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
     ...prior.graph,
+    ...(maintenanceTransition ? { maintenanceConfiguration: maintenanceTransition.successor } : {}),
     releaseRoot: input.installedReleaseRoot,
     schemaPath: join(input.installedReleaseRoot, "workerd.capnp"),
     migrationPlanFile: join(input.installedReleaseRoot, "migration-plan.json"),
@@ -7580,12 +7604,14 @@ export function deriveWeb2SuccessorInputs(input: {
       ? { privatePractice: structuredClone(input.privatePractice) }
       : {}),
     target: {
-      ...prior.target,
+      ...target,
+      ...(maintenanceTransition ? { maintenanceTransition } : {}),
       containers,
     },
     graph: successorGraph,
   };
 
+  requireMaintenanceContinuity(prior, successorPolicyBody);
   const ingress = publicIngressFrom(successorPolicyBody.ingress);
   const targetDigest = web2TargetDigest(
     successorPolicyBody.target,
