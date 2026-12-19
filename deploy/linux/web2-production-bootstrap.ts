@@ -46,7 +46,7 @@ import {
   validateWeb2TelegramPolicy,
   web2TelegramPolicyIsWizardManaged,
 } from "./web2-telegram-release.ts";
-import { validateWeb2LivePolicy } from "./web2-live-release.ts";
+import { validateLiveTarget, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import {
   assertDurablePirateNamesSigningKeyStorage,
   validateWeb2PirateNamesPolicy,
@@ -208,6 +208,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     bindingPolicy.graph?.installationId === cfg.installationId,
     "production_install_binding_changed");
   policyMaintenance(bindingPolicy);
+  validateLiveTarget(bindingPolicy);
   if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
     const policyCustody = bindingPolicy.publisherCustody;
     assert(policyCustody && typeof policyCustody.keyReference === "string" &&
