@@ -6,7 +6,24 @@ This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upg
 
 For an installation whose migration ledger ends at the reviewed `0028_study_grader_v5.sql` and has no earlier Live migrations, a Live-enabled release appends `0029_live.sql`. It adds the Live tables and indexes without rebuilding existing tables. A fresh Web2 release with Study v5 and Live uses the same sequence. The operator must also enable Live in the signed policy and provision the required service settings.
 
-Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. To return to the earlier schema after applying `0029`, use the verified pre-migration backup and restore procedure below.
+Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. For an unchanged scheduler interval, use the verified pre-migration backup and restore procedure below to return to the earlier schema after applying `0029`.
+
+### Scheduler recovery
+
+An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)
+updates the existing scheduler store. The scheduler preserves pending
+retries, active leases and earlier deadlines. It advances a later idle
+tick to within 60 seconds. An empty store or an unexpected identity
+stops startup. Keep the original scheduler directory in place.
+
+The pre-migration backup covers the database and control files. The
+scheduler has separate storage. For the upgrade that changes the
+interval, `restore-backup` refuses with
+`web2_restore_maintenance_transition_forward_only`. Before `starting`,
+the normal stopped rollback rules still apply. From `starting` onward,
+resume the same signed upgrade with its original operation digest.
+After startup verify the recurring alarm and the next maintenance run.
+Later upgrades that keep the interval follow the ordinary restore rules.
 
 ## Operator Boot Selector and Phone Configuration
 

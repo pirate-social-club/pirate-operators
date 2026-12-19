@@ -29,6 +29,8 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import type { FullRelease } from "./installed-release.ts";
+import { policyMaintenance, requireMaintenanceGraph } from "./web2-maintenance-transition.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import {
   applyWeb2PrivatePracticeToGraph,
   assertQuicknetTokenAlias,
@@ -50,19 +52,6 @@ export interface RegisteredPlanPolicy {
   registrationAuthority: Web2InstallPlan["registrationAuthority"];
   boundRuntimeFile: string;
   bindingPolicyFile?: string;
-}
-
-interface BindingPolicyDocument {
-  schema?: string;
-  installationId?: string;
-  generation?: number;
-  hostFingerprint?: string;
-  origin?: string;
-  currentAdmissionFile?: string;
-  bindingDirectory?: string;
-  preassignedCommunityKey?: Hex;
-  privatePractice?: Web2PrivatePracticePolicySelection;
-  privatePracticeTemplate?: Web2PrivatePracticePolicySelection;
 }
 
 const PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES = new Set([
@@ -260,7 +249,7 @@ function assertFullReleasePrivatePracticeMatches(
 }
 
 async function assertNoActiveTemplateActivation(
-  policyBody: BindingPolicyDocument | undefined,
+  policyBody: Web2RuntimeBindingPolicy | undefined,
 ) {
   if (!policyBody?.privatePracticeTemplate) return;
   assertAbsolutePrivatePath(policyBody.currentAdmissionFile);
@@ -373,7 +362,7 @@ export async function verifyWeb2PlanForSigning(
   if (document) assert(document.plan.commitment === expected.commitment);
   const { op, receipt } = registrationReceipt(draft);
   const signedPolicy = policy?.bindingPolicyFile
-    ? await readPrivateJSON<SignedRecord<BindingPolicyDocument>>(
+    ? await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(
         policy.bindingPolicyFile,
         16 * 1024 ** 2,
       )
@@ -392,6 +381,7 @@ export async function verifyWeb2PlanForSigning(
         policyBody.origin === config.app.origin &&
         policyBody.origin === draft.deployment.origin,
     );
+    policyMaintenance(policyBody);
     assert(!(policyBody.privatePractice && policyBody.privatePracticeTemplate));
   }
   const staticPrivatePractice = policyBody?.privatePractice;
@@ -450,6 +440,9 @@ export async function verifyWeb2PlanForSigning(
       typeof bound.intent?.policyDigest === "string" &&
         canonicalDigest(signedPolicy) === bound.intent.policyDigest,
     );
+    assert(policyBody);
+    if (bound.release) requireMaintenanceGraph(policyBody, verifyRecord(bound.release, trust).graph);
+    else assert(!policyBody.target.maintenanceTransition, "web2_maintenance_release_required");
   }
   if (
     !staticPrivatePractice &&

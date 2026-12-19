@@ -57,7 +57,8 @@ async function provisionHostedStartup(t: TestContext, kind: "ens" | "hns") {
   const binding = {
     schema: "pirate.web2-runtime-binding-policy/1",
     installationId,
-    graph: { installationId },
+    graph: { installationId, applicationBindings: [], secretBindings: [], actors: [] },
+    target: { installationId },
     bootstrapArtifactDigest: "1".repeat(64),
     bootstrapSourceDigest: "2".repeat(64),
     origin: named.origin,

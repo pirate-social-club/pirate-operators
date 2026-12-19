@@ -16,6 +16,8 @@ interface MaintenanceState {
 }
 interface MaintenanceEnvironment {
   MAINTENANCE_CONFIGURATION: string;
+  // Only the private controller may set this scheduler binding after verification.
+  MAINTENANCE_PREDECESSOR_CONFIGURATION?: string;
   MAINTENANCE_STATE: DurableObjectNamespace;
   CONSUMER: { scheduled(options: { scheduledTime: Date }): Promise<unknown> };
 }
@@ -34,6 +36,17 @@ function configuration(json: string): MaintenanceConfiguration {
   return Object.freeze({ version: 1, scope: c.scope, name: c.name, intervalSeconds: c.intervalSeconds,
     retryDelaySeconds: c.retryDelaySeconds, leaseMs: c.leaseMs });
 }
+function schedulerConfiguration(env: MaintenanceEnvironment) {
+  const current = configuration(env.MAINTENANCE_CONFIGURATION);
+  const binding = env.MAINTENANCE_PREDECESSOR_CONFIGURATION;
+  if (binding === undefined) return { current, predecessor: undefined };
+  // Both identities use the same fixed field order as the original v1 writer.
+  const predecessor = JSON.stringify(configuration(binding));
+  requireQueue(current.intervalSeconds === 60 &&
+    predecessor === JSON.stringify({ ...current, intervalSeconds: 300 }),
+    "maintenance_transition_invalid");
+  return { current, predecessor };
+}
 function unavailable(error: unknown) {
   return Response.json({ error: error instanceof QueueFailure ? error.message : "maintenance_internal_failure" },
     { status: error instanceof QueueFailure ? error.status : 503 });
@@ -44,8 +57,9 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
   constructor(ctx: DurableObjectState, env: MaintenanceEnvironment) {
     super(ctx, env);
     requireQueue(typeof env.CONSUMER?.scheduled === "function", "maintenance_native_consumer_binding_missing");
-    this.#config = configuration(env.MAINTENANCE_CONFIGURATION);
-    this.#ready = ctx.blockConcurrencyWhile(() => this.#initialize());
+    const { current, predecessor } = schedulerConfiguration(env);
+    this.#config = current;
+    this.#ready = ctx.blockConcurrencyWhile(() => this.#initialize(predecessor));
   }
   async #state(tx: DurableObjectTransaction) {
     const state = await tx.get<MaintenanceState>("state");
@@ -61,18 +75,41 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
     "maintenance_last_result_invalid");
     return state;
   }
-  async #initialize() {
+  async #initialize(predecessor: string | undefined) {
     const now = Date.now(), id = crypto.randomUUID();
     await this.ctx.storage.transaction(async (tx) => {
       const expected = JSON.stringify(this.#config), existing = await tx.get<string>("identity");
       if (existing === undefined) {
+        requireQueue(predecessor === undefined, "maintenance_predecessor_missing");
         requireQueue((await tx.list({ limit: 1 })).size === 0, "maintenance_existing_state_not_adopted");
         await tx.put("identity", expected);
         const state: MaintenanceState = { nextAt: now, tick: { id, scheduledAt: now, attempts: 0, lease: null }, last: null };
         await tx.put("state", state);
-      } else requireQueue(existing === expected, "maintenance_identity_or_config_changed");
+      } else requireQueue(existing === expected || existing === predecessor, "maintenance_identity_or_config_changed");
       const state = await this.#state(tx);
-      if (await tx.getAlarm() === null) await tx.setAlarm(Math.max(now + 1, state.nextAt));
+      const alarm = await tx.getAlarm();
+      if (predecessor !== undefined) {
+        // A v1 scheduler owns exactly identity and state. Check on replay too.
+        requireQueue((await tx.list({ limit: 3 })).size === 2, "maintenance_unexpected_storage");
+        requireQueue(alarm === null || integer(alarm, 0, 8_640_000_000_000_000), "maintenance_alarm_invalid");
+        const { tick } = state;
+        // Wall-clock corrections can move a retry deadline before the original tick.
+        if (tick.attempts === 0) requireQueue(tick.lease === null &&
+          state.nextAt === tick.scheduledAt, "maintenance_state_invalid");
+      }
+      if (predecessor !== undefined && existing === predecessor) {
+        await tx.put("identity", expected);
+        // A retry has a null lease too. Only idle ticks follow the new interval.
+        const at = Math.min(state.nextAt, now + this.#config.intervalSeconds * 1000);
+        if (state.tick.attempts === 0 && at < state.nextAt) {
+          state.tick.scheduledAt = at;
+          state.nextAt = at;
+          await tx.put("state", state);
+          await tx.setAlarm(at);
+          return;
+        }
+      }
+      if (alarm === null) await tx.setAlarm(Math.max(now + 1, state.nextAt));
     });
     await this.ctx.storage.sync();
   }
@@ -141,7 +178,7 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
 export default {
   async fetch(request: Request, env: MaintenanceEnvironment): Promise<Response> {
     try {
-      const config = configuration(env.MAINTENANCE_CONFIGURATION);
+      const { current: config } = schedulerConfiguration(env);
       return await env.MAINTENANCE_STATE.get(env.MAINTENANCE_STATE.idFromName(config.scope + ":" + config.name)).fetch(request);
     } catch (error) { return unavailable(error); }
   },

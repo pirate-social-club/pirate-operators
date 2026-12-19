@@ -139,7 +139,8 @@ test("production paired setup " + mode + " recovers the registrar's original aft
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
-              graph: { installationId: installed.installationId }, origin: "https://" + hostname,
+              graph: { installationId: installed.installationId, applicationBindings: [], secretBindings: [], actors: [] },
+              target: { installationId: installed.installationId }, origin: "https://" + hostname,
               ...(named ? { ingress: named.ingress } : {}),
               currentAdmissionFile: join(directory, "admission.json"), bindingDirectory: directory,
             }),
@@ -362,7 +363,8 @@ test("paired prepare succeeds with managed record absent and late grant transpor
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
-              graph: { installationId: installed.installationId }, origin: "https://" + hostname,
+              graph: { installationId: installed.installationId, applicationBindings: [], secretBindings: [], actors: [] },
+              target: { installationId: installed.installationId }, origin: "https://" + hostname,
               publisherCustody: { keyReference: services.registration.custody.keyReference,
                 generation: services.registration.custody.generation, publisher: services.registration.custody.publisher },
               currentAdmissionFile: join(directory, "admission.json"), bindingDirectory: directory,
@@ -596,7 +598,7 @@ test("production paired wizard drives consumed registration through managed atta
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
-              graph: { installationId: installed.installationId, durableScope },
+              graph: { installationId: installed.installationId, durableScope, applicationBindings: [], secretBindings: [], actors: [] },
               origin, target, ingress, nativeRuntimeDirectory, hostFingerprint,
               publisherCustody: { keyReference: services.registration.custody.keyReference,
                 generation: services.registration.custody.generation, publisher: services.registration.custody.publisher },
@@ -1143,7 +1145,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
             bindingPolicy: installed.provisionSigner({
               schema: "pirate.web2-runtime-binding-policy/1", bootstrapArtifactDigest: artifactDigest,
               bootstrapSourceDigest: sourceDigest, installationId: installed.installationId, generation: 1,
-              graph: { installationId: installed.installationId, durableScope, readbackKeyFile },
+              graph: { installationId: installed.installationId, durableScope, readbackKeyFile, applicationBindings: [], secretBindings: [], actors: [] },
               origin, target, ingress, nativeRuntimeDirectory, hostFingerprint,
               telegram: {
                 schema: "pirate.web2-telegram-policy/1",
@@ -1659,7 +1661,7 @@ test("production bootstrap gates Wizard Telegram and socket on signed wizard-man
                 bootstrapSourceDigest: sourceDigest,
                 installationId: installed.installationId,
                 generation: 1,
-                graph: { installationId: installed.installationId, durableScope, readbackKeyFile },
+                graph: { installationId: installed.installationId, durableScope, readbackKeyFile, applicationBindings: [], secretBindings: [], actors: [] },
                 origin,
                 target,
                 ingress,

@@ -484,6 +484,8 @@ async function createFixture(t: TestContext): Promise<Fixture & { cleanup: Array
   const activationFile = join(admissionDir, "web2-private-practice-activation.json");
 
   const policyBody = {
+    graph: baseGraph,
+    target: { installationId: INSTALLATION_ID },
     schema: "pirate.web2-runtime-binding-policy/1",
     installationId: INSTALLATION_ID,
     generation: 2,
