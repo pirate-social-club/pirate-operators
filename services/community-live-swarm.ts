@@ -79,10 +79,20 @@ const VIEWER_READ_TIMEOUT_MS = 4_000;
 const PLAYLIST_RETRY_DELAY_MS = 100;
 const PLAYLIST_READ_BUDGET_MS = 2 * VIEWER_READ_TIMEOUT_MS + PLAYLIST_RETRY_DELAY_MS;
 
-function viewerSignal(deadline: number) {
-  const remaining = Math.ceil(deadline - performance.now());
-  if (remaining <= 0) throw new CommunityError("live_playlist_unavailable", 503);
-  return AbortSignal.timeout(Math.min(remaining, VIEWER_READ_TIMEOUT_MS));
+interface ViewerRead {
+  deadline: number;
+  signal: AbortSignal;
+  onSlowFeed?: () => void;
+}
+
+function viewerRemaining(viewer: ViewerRead) {
+  const remaining = Math.ceil(viewer.deadline - performance.now());
+  if (remaining <= 0 || viewer.signal.aborted) throw new CommunityError("live_playlist_unavailable", 503);
+  return remaining;
+}
+
+function viewerSignal(viewer: ViewerRead, limit = VIEWER_READ_TIMEOUT_MS) {
+  return AbortSignal.any([viewer.signal, AbortSignal.timeout(Math.min(viewerRemaining(viewer), limit))]);
 }
 
 function validHex(value: string, length: number, name: string) {
@@ -922,16 +932,25 @@ export function createSwarmLiveTransport(
   }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
-  async function downloadPlaylist(broadcast: LiveBroadcastView, viewerDeadline?: number) {
-    const viewer = viewerDeadline !== undefined;
+  async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
     try {
-      const state = await ensurePublication(broadcast, viewer);
-      const signal = viewer ? viewerSignal(viewerDeadline) : AbortSignal.timeout(20_000);
+      const state = await ensurePublication(broadcast, viewer !== undefined);
+      // Either sealed feed lookup can use the remaining budget. Only the first
+      // can trigger a retry, even if it fails while the retry is in flight.
+      const sealed = state.finalSequence !== undefined;
+      const onSlowFeed = sealed ? viewer?.onSlowFeed : undefined;
+      const signal = viewer
+        ? viewerSignal(viewer, sealed ? PLAYLIST_READ_BUDGET_MS : VIEWER_READ_TIMEOUT_MS)
+        : AbortSignal.timeout(20_000);
       const reader = bee.feed.makeReader(
         new Topic(state.feedTopic), key.publicKey().address(),
         { signal },
       );
-      const result = await reader.downloadPayload();
+      const timer = onSlowFeed && setTimeout(onSlowFeed, VIEWER_READ_TIMEOUT_MS);
+      const result = await reader.downloadPayload().finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      if (viewer) viewerRemaining(viewer);
       const payload = result.payload.toUint8Array();
       const index = result.feedIndex.toHex();
       if (viewer && state.finalSequence !== undefined &&
@@ -945,16 +964,18 @@ export function createSwarmLiveTransport(
       const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
       const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
         redirect: "error",
-        signal: viewer ? viewerSignal(viewerDeadline) : signal,
+        signal: viewer ? viewerSignal(viewer) : signal,
         ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
       });
       if (!response.ok) return null;
       const playlist = new Uint8Array(await response.arrayBuffer());
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
+        viewerRemaining(viewer);
         const hash = await sha256Hex(payload);
         const cacheKey = JSON.stringify([broadcast.communityId, broadcast.id, index, hash, state.finalSequence]);
         const actual = await sha256Hex(playlist);
+        viewerRemaining(viewer);
         if (verifiedVersion?.key === cacheKey) return actual === verifiedVersion.digest ? playlist : null;
         const rows = await events(broadcast);
         // A signed update can become visible before its acknowledgement reaches the writer.
@@ -963,8 +984,12 @@ export function createSwarmLiveTransport(
             ? row.status === "confirmed" || row.status === "uploading" || row.status === "pending"
             : row.status === "confirmed" && row.sequence === state.finalSequence));
         if (!version) return null;
-        const expected = await rewrittenVersion(broadcast, version, rows, state);
+        // Database and bucket reads do not take an AbortSignal. Check again
+        // between operations so a losing attempt cannot populate the cache.
+        viewerRemaining(viewer);
+        const expected = await rewrittenVersion(broadcast, version, rows, state, false, viewer);
         if (actual !== await sha256Hex(expected)) return null;
+        viewerRemaining(viewer);
         if (version.status === "confirmed") verifiedVersion = { key: cacheKey, digest: actual };
       }
       return playlist;
@@ -974,10 +999,13 @@ export function createSwarmLiveTransport(
   }
   async function rewrittenVersion(
     broadcast: LiveBroadcastView, version: EventRow, rows: EventRow[], state: PublicationRow, requireEnd = false,
+    viewer?: ViewerRead,
   ) {
     const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, version));
     if (!object) throw new Error("swarm_versioned_playlist_missing");
+    if (viewer) viewerRemaining(viewer);
     const original = new TextDecoder().decode(await object.arrayBuffer());
+    if (viewer) viewerRemaining(viewer);
     if (requireEnd && !original.includes("#EXT-X-ENDLIST")) throw new CommunityError("live_closing_playlist_unconfirmed", 503);
     const references = new Map<string, string>();
     for (const row of rows) {
@@ -1535,15 +1563,37 @@ export function createSwarmLiveTransport(
     },
     async readPlaylist(broadcast) {
       const deadline = performance.now() + PLAYLIST_READ_BUDGET_MS;
-      const first = await downloadPlaylist(broadcast, deadline);
-      if (first) return first;
-      // An admitted stream can briefly outpace the feed reader. Never retry a write here.
-      if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline)
-        throw new CommunityError("live_playlist_unavailable", 503);
-      await sleep(PLAYLIST_RETRY_DELAY_MS);
-      const retry = await downloadPlaylist(broadcast, deadline);
-      if (!retry) throw new CommunityError("live_playlist_unavailable", 503);
-      return retry;
+      const controller = new AbortController();
+      const viewer = { deadline, signal: controller.signal };
+      let timer!: ReturnType<typeof setTimeout>;
+      const expired = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), PLAYLIST_READ_BUDGET_MS);
+      });
+      let onSlowFeed!: () => void;
+      const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
+      const first = downloadPlaylist(broadcast, { ...viewer, onSlowFeed });
+      async function retry() {
+        // A slow sealed feed and a failed attempt share the same single retry.
+        if (await Promise.race([first, slow])) return null;
+        if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline) return null;
+        await sleep(PLAYLIST_RETRY_DELAY_MS);
+        if (viewer.signal.aborted) return null;
+        return downloadPlaylist(broadcast, viewer);
+      }
+      try {
+        const second = retry();
+        // A failed read must not outrun a still-pending verified result.
+        const bytes = await Promise.race([
+          first.then(result => result ?? second),
+          second.then(result => result ?? first),
+          expired,
+        ]);
+        if (!bytes || performance.now() >= deadline) throw new CommunityError("live_playlist_unavailable", 503);
+        return bytes;
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
+      }
     },
     async readMedia(broadcast, path) {
       const rows = await events(broadcast);
