@@ -1531,6 +1531,122 @@ test("a sealed playlist survives cumulative gateway latency and still rejects a 
   }
 });
 
+test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms playlist read", { timeout: 90_000 }, async () => {
+  const delays = new Map<string, number>();
+  let immediateFeed: string | undefined;
+  const fixture = await startSwarmFixture(path => {
+    if (path === immediateFeed) {
+      immediateFeed = undefined;
+      return 0;
+    }
+    return delays.get(path) ?? 0;
+  });
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-sealed-feed-latency");
+    const read = () => harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    await harness.upload(broadcast, "init.m4s", "init");
+    await harness.upload(broadcast, "segment-1.m4s", "first");
+    const live = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n#' + "x".repeat(3900) + "\n";
+    await harness.upload(broadcast, "live.m3u8", live);
+    await waitFor(async () => (await read())?.status === 200, "live pointer unavailable");
+    const feedPath = fixture.requests.find(row => row.startsWith("GET /feeds/"))?.slice(4);
+    assert.ok(feedPath);
+    await harness.upload(broadcast, "live.m3u8", live + "#EXT-X-ENDLIST\n");
+    assert.equal((await harness.end(broadcast))!.status, 200);
+    const final = fixture.feeds.get(feedPath.split("/")[2]!)!;
+    const pointer = JSON.parse(final.payload.toString());
+    assert.equal(pointer.schema, "pirate.live-playlist-reference/1");
+    const playlistPath = `/bzz/${pointer.reference}/`;
+    const expected = fixture.uploads.get(pointer.reference);
+    assert.ok(expected);
+    assert.match(expected.toString(), /#EXT-X-ENDLIST\s*$/);
+
+    // Delay every attempt only after sealing. A fast retry must not mask a timeout.
+    delays.set(feedPath, 5_518);
+    delays.set(playlistPath, 692);
+    const start = fixture.requests.length;
+    const before = performance.now();
+    const replay = await read();
+    const bytes = Buffer.from(await replay!.arrayBuffer());
+    const elapsed = performance.now() - before;
+    const reads = fixture.requests.slice(start);
+    assert.equal(replay!.status, 200, reads.join("\n"));
+    assert.ok(elapsed <= 8_100, `sealed replay took ${elapsed} ms`);
+    assert.ok(reads.includes(`GET ${feedPath}`));
+    assert.ok(reads.indexOf(`GET ${playlistPath}`) > reads.indexOf(`GET ${feedPath}`));
+    assert.deepEqual(bytes, expected);
+
+    // Return an immediate 503, then apply the same delays to the retry and object.
+    fixture.failFeedReads(1);
+    immediateFeed = feedPath;
+    const retryStart = fixture.requests.length;
+    const retryBefore = performance.now();
+    const retry = await read();
+    const retryBytes = Buffer.from(await retry!.arrayBuffer());
+    const retryElapsed = performance.now() - retryBefore;
+    const retryReads = fixture.requests.slice(retryStart);
+    assert.equal(retry!.status, 200, retryReads.join("\n"));
+    assert.ok(retryElapsed <= 8_100, `sealed replay with retry took ${retryElapsed} ms`);
+    assert.deepEqual(retryReads.filter(row => row.startsWith("GET /feeds/") || row.startsWith("GET /bzz/")),
+      [`GET ${feedPath}`, `GET ${feedPath}`, `GET ${playlistPath}`]);
+    assert.deepEqual(retryBytes, expected);
+
+    delays.clear();
+    fixture.uploads.set(pointer.reference, Buffer.concat([expected, Buffer.from("\n")]));
+    assert.equal((await read())!.status, 503, "even a trailing byte changes the sealed digest");
+    assert.ok(!fixture.requests.slice(start).some(row => row.startsWith("POST ")));
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
+test("a sealed replay retry spends only the remaining viewer budget", { timeout: 35_000 }, async () => {
+  let measured = false, feedReads = 0;
+  const fixture = await startSwarmFixture((path) => {
+    if (!measured) return 0;
+    // Let stallNextFeedRead consume the first four seconds without a fixture delay.
+    if (path.startsWith("/feeds/")) return ++feedReads === 1 ? 0 : 3_631;
+    return path.startsWith("/bzz/") ? 739 : 0;
+  });
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-sealed-retry-budget");
+    await harness.upload(broadcast, "init.m4s", "init");
+    await harness.upload(broadcast, "segment-1.m4s", "first");
+    const playlist = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n#' +
+      "x".repeat(3900) + "\n#EXT-X-ENDLIST\n";
+    await harness.upload(broadcast, "live.m3u8", playlist);
+    assert.equal((await harness.end(broadcast))!.status, 200);
+    const { reference } = JSON.parse([...fixture.feeds.values()][0]!.payload.toString());
+    const expected = fixture.uploads.get(reference)!;
+    assert.match(expected.toString(), /#EXT-X-ENDLIST/);
+
+    const read = () => harness.call(`/api/public/live/${broadcast.postId}/live.m3u8`);
+    const start = fixture.requests.length;
+    fixture.stallNextFeedRead();
+    measured = true;
+    // After the stall and backoff, at most 369 ms remain for the 739 ms object.
+    const retry = await read();
+    assert.equal(retry?.status, 503);
+    assert.equal(feedReads, 2);
+    assert.deepEqual(fixture.requests.slice(start).filter(row => row.startsWith("GET /bzz/")),
+      [`GET /bzz/${reference}/`]);
+
+    measured = false;
+    const fresh = await read();
+    assert.equal(fresh?.status, 200);
+    assert.equal(await fresh!.text(), expected.toString());
+    assert.ok(fixture.requests.slice(start).every(row => row.startsWith("GET ")));
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
 test("a long Swarm replay playlist is carried by reference while the feed payload stays bounded", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
