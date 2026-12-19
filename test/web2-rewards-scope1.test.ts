@@ -1934,6 +1934,20 @@ test(
         assert.equal(await db.prepare("SELECT reserved_atomic FROM reward_inventory").first("reserved_atomic"), "500");
         const learner = await signIn(karaokeAccount, mounted);
         const peer = await signIn(studyAccount, mounted);
+        const songOffers = async (at: number) => {
+          const response = await communityFetch(new Request(origin + "/api/rewards/offers", {
+            headers: { cookie: learner.cookie },
+          }), installed, { ...groupPorts, now: () => at });
+          assert.equal(response.status, 200);
+          return await response.json();
+        };
+        const empty = { practiceOnly: true, offers: [] };
+        assert.deepEqual(await songOffers(opensAt - 1), empty);
+        assert.deepEqual(await songOffers(opensAt), { practiceOnly: true, offers: [{
+          mode: "quicknet-6343", offerId: reserve.offerId, postId, drawingId: reserve.round,
+          opensAt, cutoffAt, ticketCount: 0,
+        }] });
+        assert.deepEqual(await songOffers(cutoffAt), empty);
         // The fixed historical draw needs fixture bindings predating its tickets.
         await db.prepare("UPDATE credential_bindings SET created_at=? WHERE namespace='moss' AND network=6343")
           .bind(opensAt - 3600000).run();

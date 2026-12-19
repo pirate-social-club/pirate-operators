@@ -1,6 +1,6 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
-import { For, lazy, Show } from "solid-js";
+import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -83,6 +83,40 @@ export interface CommunityPagesProps {
 
 const back = () =>
   history.length > 1 ? history.back() : location.assign("/#/");
+
+function KaraokeDraw(props: { cutoffAt: number }) {
+  // The authenticated feed only returns open draws. Retire stale copy
+  // even when the learner leaves this song open across the cutoff.
+  const [closed, setClosed] = createSignal(false);
+  let timer: number | undefined;
+  function refresh() {
+    const remaining = props.cutoffAt - Date.now();
+    if (remaining > 0)
+      timer = window.setTimeout(refresh, Math.min(remaining, 2_147_483_647));
+    else setClosed(true);
+  }
+  refresh();
+  onCleanup(() => window.clearTimeout(timer));
+  return (
+    <section aria-label="Karaoke draw" class="flex flex-col gap-2 pt-2 text-sm" aria-live="polite">
+      <Show when={!closed()} fallback={<p>Entry closed. You can still sing for practice.</p>}>
+        <h3 class="font-semibold">One shared chance per song per draw</h3>
+        <p>
+          Finish a recorded Karaoke performance while entry is open.
+          At least one line must be assessed. Any score counts.
+        </p>
+        <p>
+          The first 500 accounts with a qualifying public Karaoke result enter
+          automatically. Singing again won’t add another entry.
+        </p>
+        <p class="text-muted-foreground">
+          If the song wins, those accounts get equal shares. You need a palm
+          scan only to claim your share in Wallet. Test tokens have no cash value.
+        </p>
+      </Show>
+    </section>
+  );
+}
 
 /** Pure page assembly. Reference layout/markup lives in the copied components. */
 export function CommunityPages(props: CommunityPagesProps) {
@@ -434,7 +468,11 @@ export function CommunityPages(props: CommunityPagesProps) {
                     (offer) => offer.postId === cardPost()!.id,
                   )}
                 >
-                  {(offer) => (
+                  {(offer) => offer.mode === "quicknet-6343" ? (
+                    <Show when={props.karaoke !== false}>
+                      <KaraokeDraw cutoffAt={offer.cutoffAt} />
+                    </Show>
+                  ) : (
                     <details>
                       <summary>
                         {offer.ticketCount === 1
@@ -462,6 +500,11 @@ export function CommunityPages(props: CommunityPagesProps) {
                     </details>
                   )}
                 </For>
+              </Show>
+              <Show when={cardPost() && props.session && props.rewards}>
+                <a class={buttonVariants({ variant: "secondary", class: "md:hidden" })} href="/wallet">
+                  Wallet
+                </a>
               </Show>
             </>
           }

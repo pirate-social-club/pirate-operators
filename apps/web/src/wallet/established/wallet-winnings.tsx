@@ -154,13 +154,16 @@ export function WalletWinnings(props: WalletWinningsProps) {
     },
   );
 
-  const views = () =>
-    winningViews(
+  const views = () => {
+    const rows = winningViews(
       (props.currentCredits ?? credits() ?? []).filter(
         (credit) =>
           props.chainId === undefined || credit.chain_id === props.chainId,
       ),
     );
+    // Credits arrive in ID order. Keep the actions above the history.
+    return [...rows].sort((a, b) => Number(b.canClaim) - Number(a.canClaim));
+  };
   return (
     <Show
       when={
@@ -181,14 +184,6 @@ export function WalletWinnings(props: WalletWinningsProps) {
             Try again
           </Button>
         </Show>
-        <For each={props.drawings ?? []}>
-          {(drawing) => (
-            <Type variant="caption">
-              {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}
-              {drawingStatus(drawing)}
-            </Type>
-          )}
-        </For>
         <For each={views()}>
           {(view) => (
             <div class="flex flex-wrap items-center justify-between gap-3">
@@ -208,6 +203,14 @@ export function WalletWinnings(props: WalletWinningsProps) {
                 </Button>
               </Show>
             </div>
+          )}
+        </For>
+        <For each={props.drawings ?? []}>
+          {(drawing) => (
+            <Type variant="caption">
+              {new Date(drawing.cutoffAt).toLocaleDateString()}:{" "}
+              {drawingStatus(drawing)}
+            </Type>
           )}
         </For>
         <Show when={notice().length > 0}>
