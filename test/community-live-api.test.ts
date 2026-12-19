@@ -1673,6 +1673,58 @@ test("a viewer retries a stalled feed and verifies a long live playlist before i
   }
 });
 
+test("live viewers receive advancing playlist bytes when every feed lookup takes 5518 ms", { timeout: 45_000 }, async () => {
+  let slow = false;
+  const fixture = await startSwarmFixture(path => {
+    if (!slow) return 0;
+    if (path.startsWith("/feeds/")) return 5_518;
+    return path.startsWith("/bzz/") ? 692 : 0;
+  });
+  const harness = await swarmServiceHarness(fixture);
+  try {
+    const broadcast = await harness.startBroadcast("fixture-live-slow-feed");
+    const read = () => harness.call('/api/public/live/' + broadcast.postId + '/live.m3u8');
+    await harness.upload(broadcast, "init.m4s", "init");
+    let live = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#' + "x".repeat(3900) + "\n";
+    let last = "";
+    for (let segment = 1; segment <= 3; segment++) {
+      const name = "segment-" + segment + ".m4s";
+      await harness.upload(broadcast, name, "media-" + segment);
+      live += "#EXTINF:2,\n" + name + "\n";
+      await harness.upload(broadcast, "live.m3u8", live);
+      await waitFor(() => {
+        const feed = [...fixture.feeds.values()][0];
+        return !!feed && feed.payload.toString() !== last;
+      }, "next live feed update unavailable");
+      last = [...fixture.feeds.values()][0]!.payload.toString();
+      const { reference } = JSON.parse(last);
+      const expected = fixture.uploads.get(reference)!;
+      assert.equal((expected.toString().match(/#EXTINF:/g) ?? []).length, segment);
+      if (segment === 1) await waitFor(async () => (await read())?.status === 200, "first post unavailable");
+      const start = fixture.requests.length;
+      slow = segment > 1;
+      const before = performance.now();
+      const response = await read();
+      const bytes = Buffer.from(await response!.arrayBuffer());
+      const elapsed = performance.now() - before;
+      slow = false;
+      const gets = fixture.requests.slice(start).filter(row => row.startsWith("GET /feeds/"));
+      assert.equal(response!.status, 200, JSON.stringify({segment, status: response!.status, lookups: gets.length, elapsed}));
+      assert.ok(elapsed < 8_100, "live playlist exceeded viewer budget");
+      assert.ok(gets.length >= 1 && gets.length <= 2);
+      assert.deepEqual(bytes, expected);
+      if (segment === 3) {
+        fixture.uploads.set(reference, Buffer.concat([expected, Buffer.from("\n")]));
+        assert.equal((await read())!.status, 503, "changed bytes must fail even on a cached live pointer");
+      }
+    }
+  } finally {
+    harness.closeTransport();
+    await harness.community.dispose();
+    await fixture.close();
+  }
+});
+
 test("a sealed playlist survives cumulative gateway latency and still rejects a stale live update", { timeout: 90_000 }, async () => {
   let slow = false;
   const fixture = await startSwarmFixture((path) => {

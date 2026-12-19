@@ -194,6 +194,7 @@ export async function loadMigrationAndSchemaPlan(
     frozenSchema?: string;
     /** A release that grades Study by v5 carries 0028; earlier ones do not. */
     studyGraderV5?: boolean;
+    liveAfterStudy?: boolean;
   } = {},
 ) {
   const migrationDir = join(
@@ -216,7 +217,11 @@ export async function loadMigrationAndSchemaPlan(
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
+    ...(options.liveAfterStudy ? { liveSwarm: true } : {}),
   });
+  if (options.liveAfterStudy) {
+    assert.deepEqual(files.slice(-2), ["0028_study_grader_v5.sql", "0029_live.sql"]);
+  }
   const { stdout: migOut } = await execFileAsync(
     "/usr/bin/python3",
     [
@@ -1837,6 +1842,7 @@ export async function createDisposableInstallationFixture(
   options: {
     seedPost?: boolean;
     appendPrivateDance?: boolean;
+    studyBaseline?: boolean;
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -1898,17 +1904,17 @@ export async function createDisposableInstallationFixture(
     }
   });
 
-  // Build real gen-1 and gen-2 immutable release trees (either identical schema
-  // overlays or bounded b427d02b -> privateDance 0022+0023 append-only migration).
+  // The first Live opt-in on hop two needs an installed Study ledger on hop one.
+  const baseline = options.studyBaseline ? { privateDance: true, studyGraderV5: true } : {};
   const gen1ReleaseSha256 = hash("release-tree:" + GEN1_SOURCE_HEAD);
   const gen2ReleaseSha256 = hash("release-tree:" + GEN2_SOURCE_HEAD);
   const gen1MigrationPlan = await loadMigrationAndSchemaPlan(
     gen1ReleaseSha256,
-    appendPrivateDance ? { frozenSchema: FIRST_RELEASE_SCHEMA } : {},
+    appendPrivateDance ? { frozenSchema: FIRST_RELEASE_SCHEMA } : baseline,
   );
   const gen2MigrationPlan = await loadMigrationAndSchemaPlan(
     gen2ReleaseSha256,
-    appendPrivateDance ? { privateDance: true } : {},
+    appendPrivateDance ? { privateDance: true } : baseline,
   );
   const gen1ImageId = "sha256:" + hash("image:gen1");
   const gen2ImageId = "sha256:" + hash("image:gen2");
