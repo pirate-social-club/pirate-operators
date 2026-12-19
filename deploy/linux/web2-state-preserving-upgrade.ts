@@ -88,7 +88,10 @@ import {
   type InstalledWeb2ManagedServiceInputs,
 } from "./web2-managed-service-inputs.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
-import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
+import {
+  liveUpgradeOrigins, requireLiveContinuity, requireLiveGraph,
+  verifyWeb2LiveSecretCustody, type Web2LiveOptIn,
+} from "./web2-live-release.ts";
 import {
   ensureWeb2PirateNamesSigningKey,
   verifyWeb2PirateNamesSecretCustody,
@@ -143,6 +146,7 @@ import {
   applyWeb2PolicyFeatures,
   optionalWeb2Record,
   retainWeb2Record,
+  requireLiveLedger,
   validateWeb2PolicyFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
@@ -738,6 +742,7 @@ async function validatePolicyContinuity(
     409,
   );
   requireMaintenanceContinuity(prior, successor);
+  requireLiveContinuity(prior, successor);
   await verifyBeeSuccessor(prior, successor, bootstrap);
   validateFeatureContinuity(prior, successor);
   // Validate opt-in privatePractice / telegram policies pre-stop and compute
@@ -2448,6 +2453,7 @@ async function verifyPredecessor(
   const prior = policy.body;
   const verified = await web2NativeUpgrade(nativeCanonical(saved.upgrade), nativeCanonical(original));
   requireMaintenanceGraph(prior, verifyRecord(launch.release, trust).graph);
+  requireLiveGraph(prior, verifyRecord(launch.release, trust).graph);
   const plan = verified.upgrade.record.body;
   const receipt = saved.receipt;
   const target = web2TargetDigest(prior.target, publicIngressFrom(prior.ingress), prior.nativeRuntimeDirectory);
@@ -2967,6 +2973,8 @@ async function runWeb2StatePreservingUpgrade(
   );
   const existingRelease = verifyRecord(existingLaunch.release, captured.trust);
   requireMaintenanceGraph(existingLaunch.minimumGeneration === successorPolicy.generation
+    ? successorPolicy : priorPolicy, existingRelease.graph);
+  requireLiveGraph(existingLaunch.minimumGeneration === successorPolicy.generation
     ? successorPolicy : priorPolicy, existingRelease.graph);
   const preservedOwnerBindingNames = new Set([
     "OWNER_GRANT_JSON",
@@ -3782,6 +3790,7 @@ async function runWeb2StatePreservingUpgrade(
     }
     const graph = buildGraph();
     requireMaintenanceGraph(successorPolicy, graph);
+    requireLiveGraph(successorPolicy, graph);
     const releaseBody: FullRelease = {
       ...structuredClone(bootstrap),
       schema: "pirate.complete-linux-web2-release/1",
@@ -3900,6 +3909,7 @@ async function runWeb2StatePreservingUpgrade(
     );
     const verifiedRelease = await verifyInstalledRelease(staged.release, captured.trust);
     requireMaintenanceGraph(successorPolicy, verifiedRelease.graph);
+    requireLiveGraph(successorPolicy, verifiedRelease.graph);
   }
 
   let upgradeDigest: string;
@@ -4969,6 +4979,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
   );
   const running = verifyRecord(existingLaunch.release, captured.trust);
   requireMaintenanceGraph(successorPolicy, running.graph);
+  requireLiveGraph(successorPolicy, running.graph);
   let originalNative =
     await optionalWeb2Record<Web2NativeOriginal>(originalNativePath);
   if (!originalNative) {
@@ -4991,6 +5002,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
   const priorMigrationPlan = await readVerifiedMigrationPlan(
     priorPolicy.graph.migrationPlanFile,
   );
+  if (successorPolicy.live?.enabled) await requireLiveLedger(bootstrap);
   const successorMigrationPlan = await readVerifiedMigrationPlan(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
@@ -5923,6 +5935,7 @@ async function runWeb2BackupRestore(
   // Never swap a database beneath a worker expecting a different identity.
   if (successorPolicy) {
     requireMaintenanceContinuity(priorPolicy, successorPolicy);
+    requireLiveContinuity(priorPolicy, successorPolicy);
     insist(!successorPolicy.target.maintenanceTransition,
       "web2_restore_maintenance_transition_forward_only", 409);
   }
@@ -7488,6 +7501,7 @@ export function deriveWeb2SuccessorInputs(input: {
   privatePractice?: Web2PrivatePracticePolicySelection;
   extraStateRoots?: Record<string, string>;
   maintenanceIntervalSeconds?: 60;
+  live?: Web2LiveOptIn;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -7578,8 +7592,10 @@ export function deriveWeb2SuccessorInputs(input: {
   const { maintenanceTransition: _previous, ...target } = prior.target;
   const maintenanceTransition = input.maintenanceIntervalSeconds === undefined
     ? undefined : deriveMaintenanceTransition(prior, input.maintenanceIntervalSeconds);
+  const live = input.live === undefined ? undefined : structuredClone(input.live);
   const successorGraph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
     ...prior.graph,
+    ...(live !== undefined ? { allowedOrigins: liveUpgradeOrigins(prior, live) } : {}),
     ...(maintenanceTransition ? { maintenanceConfiguration: maintenanceTransition.successor } : {}),
     releaseRoot: input.installedReleaseRoot,
     schemaPath: join(input.installedReleaseRoot, "workerd.capnp"),
@@ -7603,8 +7619,10 @@ export function deriveWeb2SuccessorInputs(input: {
     ...(input.privatePractice
       ? { privatePractice: structuredClone(input.privatePractice) }
       : {}),
+    ...(live ? { live } : {}),
     target: {
       ...target,
+      ...(live ? { livePolicyDigest: canonicalDigest(live) } : {}),
       ...(maintenanceTransition ? { maintenanceTransition } : {}),
       containers,
     },
@@ -7612,6 +7630,7 @@ export function deriveWeb2SuccessorInputs(input: {
   };
 
   requireMaintenanceContinuity(prior, successorPolicyBody);
+  requireLiveContinuity(prior, successorPolicyBody);
   const ingress = publicIngressFrom(successorPolicyBody.ingress);
   const targetDigest = web2TargetDigest(
     successorPolicyBody.target,

@@ -3,6 +3,12 @@
  * private-practice release wiring so Live remains an explicit operator opt-in. */
 import assert from "node:assert/strict";
 import { privateFile } from "./backend-state.ts";
+import { join } from "node:path";
+import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import type { Web2HostAdmission } from "./web2-profile-authority.ts";
+import type { Web2LaunchConfiguration } from "./web2-launch.ts";
+import { profileDigest } from "./profile-canonical.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 
 const SECP256K1_CURVE_ORDER =
@@ -306,6 +312,89 @@ export function applyWeb2LiveToGraph(
   ];
 
   return { graph, liveEnabled: true };
+}
+
+export type Web2LiveOptIn = Extract<Web2LivePolicySelection, { enabled: true }>;
+
+export function liveUpgradeOrigins(prior: Web2RuntimeBindingPolicy, live: Web2LiveOptIn) {
+  validateWeb2LivePolicy(live);
+  assert(live.enabled && !prior.live?.enabled && !prior.liveClient, "web2_live_selection_invalid");
+  const origin = new URL(live.swarmNodeUrl).origin;
+  const origins = prior.graph.allowedOrigins;
+  assert(Array.isArray(origins), "web2_live_selection_origin");
+  return origins.includes(origin) ? [...origins] : [...origins, origin];
+}
+
+/** Earlier signed policies have no opt-in digest. Never add one retroactively. */
+export function validateLiveTarget(policy: Web2RuntimeBindingPolicy) {
+  if (!Object.hasOwn(policy.target, "livePolicyDigest")) return;
+  const { live, graph } = policy;
+  assert(policy.generation > 1 && live?.enabled && !policy.liveClient, "web2_live_selection_invalid");
+  validateWeb2LivePolicy(live);
+  assert(profileDigest(live) === policy.target.livePolicyDigest, "web2_live_selection_mismatch");
+  const clock = graph.maintenanceConfiguration as { intervalSeconds?: unknown } | undefined;
+  assert(clock?.intervalSeconds === 60, "web2_live_selection_requires_60s");
+  assert(Array.isArray(graph.allowedOrigins) && graph.allowedOrigins.includes(new URL(live.swarmNodeUrl).origin), "web2_live_selection_origin");
+}
+
+/** An older Live installation may predate target commitments. Require its
+ * signed, admitted release to prove the same selection before signing again. */
+export async function verifyLiveSigningPolicy(policy: Web2RuntimeBindingPolicy, trust: TrustAnchor) {
+  validateLiveTarget(policy);
+  if (!policy.live?.enabled || policy.generation === 1 || policy.target.livePolicyDigest) return;
+  try {
+    const admission = verifyRecord(
+      await readPrivateJSON<SignedRecord<Web2HostAdmission>>(policy.currentAdmissionFile), trust,
+    );
+    const launch = await readPrivateJSON<Web2LaunchConfiguration>(
+      join(policy.bindingDirectory, "web2-launch.json"), 16 * 1024 ** 2,
+    );
+    const release = verifyRecord(launch.release, trust);
+    assert(admission.schema === "pirate.linux-web2-host-admission/1" &&
+      admission.installationId === policy.installationId && admission.hostFingerprint === policy.hostFingerprint &&
+      (admission.generation === policy.generation - 1 || admission.generation === policy.generation) &&
+      launch.schema === "pirate.linux-web2-launch/1" && launch.minimumGeneration === admission.generation &&
+      launch.currentAdmissionFile === policy.currentAdmissionFile &&
+      release.schema === "pirate.complete-linux-web2-release/1" &&
+      release.artifactDigest === admission.releaseArtifactDigest &&
+      release.graph.installationId === policy.installationId &&
+      release.graph.durableScope === policy.graph.durableScope);
+    requireLiveGraph(policy, release.graph);
+  } catch {
+    throw new Error("web2_live_selection_uncommitted");
+  }
+}
+
+export function requireLiveContinuity(prior: Web2RuntimeBindingPolicy, next: Web2RuntimeBindingPolicy) {
+  validateLiveTarget(prior);
+  validateLiveTarget(next);
+  if (!prior.live?.enabled && next.live?.enabled) {
+    assert(next.target.livePolicyDigest &&
+      profileDigest(next.graph.allowedOrigins) === profileDigest(liveUpgradeOrigins(prior, next.live)),
+      "web2_live_selection_mismatch");
+  } else {
+    assert(prior.target.livePolicyDigest === next.target.livePolicyDigest, "web2_live_selection_changed");
+  }
+}
+
+/** Sign only the Live bindings selected by the policy. No secret file is opened here. */
+export function requireLiveGraph(policy: Web2RuntimeBindingPolicy, graph: NativeGraph) {
+  validateLiveTarget(policy);
+  if (!policy.live?.enabled) {
+    assertNoDirectLiveGraphBindings(graph);
+    return;
+  }
+  const expected = applyWeb2LiveToGraph({
+    ...policy.graph, directoryRuntimeBinding: graph.directoryRuntimeBinding,
+  }, policy.live).graph;
+  const selected = (binding: { name: string }) => binding.name.startsWith("LIVE_");
+  const projection = (g: NativeGraph) => profileDigest({
+    application: g.applicationBindings.filter(selected),
+    secrets: g.secretBindings.filter(selected),
+    origins: g.allowedOrigins,
+  });
+  assert(!graph.actors.some(actor => actor.bindings.some(selected)) &&
+    projection(graph) === projection(expected), "web2_live_release_mismatch");
 }
 
 function sanitizePrivateFileError(error: unknown): Error {

@@ -107,7 +107,31 @@ The external release approver computes three binding digests from the actual can
 
 1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
-3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram and maintenance selections. Normalize the other optional fields to `null` and use the normalized service speech selection.
+3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), ...(live ? { live } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram, maintenance and Live selections. Normalize the other optional fields to `null` and use the normalized service speech selection.
+
+### Enabling Live on an installed community
+
+For the first opt-in, supply `candidate.live` with schema
+`pirate.web2-live-policy/1`, `enabled` set to true, `hostWallet`,
+`swarmNodeUrl`, `swarmGatewayUrl`, `postageBatchId`, `feedKeyFile`
+and optionally `nodeAuthTokenFile`. Use private file paths. Keep the
+credentials out of the configuration. The release must include the
+Live migrations. The scheduler must run at 60 seconds, either already
+installed or approved in the same upgrade as described below.
+
+Pin `approval.expectedTrustPublicKeySha256`. Pass the same selection to
+`deriveWeb2SuccessorInputs`. Check that `target.livePolicyDigest` and
+the opt-in digest in `review-diff.json` both equal `canonicalDigest(live)`.
+The approval parameters include the full selection. The controller
+signs the target digest. Compare the signed policy to the previous
+policy. The only additional allowed origin is the HTTPS node origin.
+The preparer derives it and rejects `candidate.extraAllowedOrigins`.
+
+Preparation does not read the feed key, buy postage or check the node.
+Verify custody, node readiness and postage separately before cutover.
+The runner checks the private files before stopping the application.
+On subsequent upgrades omit `candidate.live` to keep the signed selection.
+This option cannot rotate an existing Live policy or enable a staged Bee client.
 
 ### Shortening the installed scheduler interval
 
