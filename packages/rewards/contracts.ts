@@ -77,6 +77,7 @@ export interface RewardAvailableOffers {
     opensAt: number;
     cutoffAt: number;
     ticketCount: number;
+    mode?: "quicknet-6343";
   }[];
 }
 export interface RewardWalletView {

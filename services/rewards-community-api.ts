@@ -122,6 +122,7 @@ export async function rewardsCommunityApi(
         opensAt: r.opens_at,
         cutoffAt: r.cutoff_at,
         ticketCount: (JSON.parse(r.ticket_ids_json) as string[]).length,
+        ...(ports.profile.mode === "quicknet-6343" ? { mode: ports.profile.mode } : {}),
       })),
     });
   }

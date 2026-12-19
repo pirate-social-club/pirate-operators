@@ -19,6 +19,7 @@ async function fixture(
     paid = false,
     accepted = false,
     expired = false,
+    includeEarlierClaim = false,
     openingIntent = false,
     openingPoll = false,
     intents = 0,
@@ -176,7 +177,16 @@ async function fixture(
       return json({
         object: "reward_credit_list",
         accountId: "11111111-1111-4111-8111-111111111111",
-        items: [credit()],
+        items: includeEarlierClaim ? [
+          {
+            ...credit(),
+            credit_id: "credit_0000",
+            offer_id: "offer_0000",
+            amount_atomic: "250",
+            claim: { status: "accepted", payout_status: "awaiting_payment" },
+          },
+          credit(),
+        ] : [credit()],
         next_cursor: null,
       });
     }
@@ -312,6 +322,9 @@ async function fixture(
     return route.fulfill({ contentType, body: await readFile(file) });
   });
   return {
+    includeEarlierClaim: () => {
+      includeEarlierClaim = true;
+    },
     verify: () => {
       verified = true;
     },
@@ -349,6 +362,31 @@ async function expectZeroBalance(page: Page) {
   ).toHaveCount(0);
   await expect(page.getByText("Your wallets", { exact: true })).toHaveCount(0);
 }
+
+test("Wallet puts an earned credit before prior claims and drawing history", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const f = await fixture(page);
+  f.includeEarlierClaim();
+  await page.goto(origin + "/wallet");
+  const winnings = page.getByRole("group", { name: "Pool winnings" });
+  const claim = winnings.getByRole("button", { name: "Claim", exact: true });
+  await expect(claim).toBeEnabled();
+  const prior = winnings.getByText("Claimed", { exact: true });
+  const history = winnings.getByText(/This drawing had no prize/);
+  await expect(prior).toBeVisible();
+  await expect(history).toBeVisible();
+  const top = await claim.evaluate((el) => el.getBoundingClientRect().top);
+  for (const row of [prior, history])
+    expect(top).toBeLessThan(await row.evaluate((el) => el.getBoundingClientRect().top));
+  expect(f.claims()).toBe(0);
+  expect(f.intents()).toBe(0);
+  await claim.click();
+  const prompt = page.locator('[data-claim-sheet-state="prompt"]');
+  await expect(prompt).toBeVisible();
+  await expect(prompt).toContainText("Claim 0.18 test USDm");
+  expect(f.claims()).toBe(1);
+  expect(f.intents()).toBe(0);
+});
 
 test("claim survives reload, credits stay separate from balance, and the learner page stays simple", async ({
   page,

@@ -267,3 +267,97 @@ for (const viewport of [
     });
   }
 }
+
+for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entry and keeps Karaoke available (" + phase + ")", async ({ page }) => {
+  if (phase === "closed") await page.setViewportSize({ width: 390, height: 844 });
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const { postId } = state.firstLesson.song;
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/__fixture/wallet" || (path.startsWith("/api/") && request.method() !== "GET"))
+      writes.push(path);
+  });
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+    schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
+    upload: false, publication: false, learningServiceMode: "internal", membership: false,
+    study: true, rewards: true, policyVersion: "fixture",
+  } }));
+  const offer = {
+    offerId: "group_song", postId, drawingId: "34933571", ticketCount: 0,
+    mode: "quicknet-6343", opensAt: now - 60000, cutoffAt: now + 60000,
+  };
+  await page.route(origin + "/api/rewards/offers", (route) => route.fulfill({ json: {
+    practiceOnly: true, offers: [offer, { ...offer, offerId: "other", postId: null }],
+  } }));
+  await page.route(origin + "/api/public/posts/" + postId + "/karaoke", (route) =>
+    route.fulfill({ json: { lines: [{
+      lineId: "0x" + "4".repeat(64), ordinal: 0, text: "Fixture timing", startMs: 0, endMs: 800,
+      words: [{ text: "Fixture", startMs: 0, endMs: 400 }, { text: "timing", startMs: 400, endMs: 800 }],
+    }], segments: [] } }));
+  await page.route(
+    (url) => url.origin === origin && url.pathname === "/api/karaoke/attempt",
+    (route) => {
+      expect(new URL(route.request().url()).searchParams.get("postId")).toBe(postId);
+      return route.fulfill({ json: { state: "none" } });
+    },
+  );
+  await page.route(origin + "/api/karaoke/posts/" + postId + "/instrumental", (route) =>
+    route.fulfill({ contentType: "audio/wav", body: silentBacking() }));
+  await page.goto(origin + "/#song-" + postId);
+  const draw = page.getByRole("region", { name: "Karaoke draw" });
+  await expect(draw).toHaveCount(1);
+  await expect(draw).toContainText("One shared chance per song per draw");
+  await expect(draw).toContainText("Finish a recorded Karaoke performance while entry is open.");
+  await expect(draw).toContainText("At least one line must be assessed. Any score counts.");
+  await expect(draw).toContainText("qualifying public Karaoke result");
+  await expect(draw).toContainText("automatically");
+  await expect(draw).toContainText("first 500 accounts");
+  await expect(draw).toContainText("equal shares");
+  await expect(draw).toContainText("only to claim");
+  await expect(draw).toContainText("no cash value");
+  await expect(draw).not.toContainText(/Megapot|ticket|prize|deadline|30 days|[0-9]:[0-9]/i);
+  await expect(draw.getByRole("button")).toHaveCount(0);
+  const sing = page.getByRole("navigation", { name: "Song activities" }).getByRole("link", { name: "Karaoke" });
+  await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
+  const wallet = page.getByRole("article").getByRole("link", { name: "Wallet", exact: true });
+  if (phase === "closed") {
+    await page.clock.fastForward(61000);
+    await expect(draw).toContainText("Entry closed");
+    await expect(wallet).toBeVisible();
+    await expect(draw).not.toContainText("automatically");
+    await expect(draw).not.toContainText("Finish a recorded Karaoke performance");
+  }
+  await sing.click();
+  await expect(overlay(page).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+  expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  expect(writes).toEqual([]);
+  if (phase === "closed") {
+    // A returning learner no longer receives the closed offer.
+    await page.route(origin + "/api/rewards/offers", (route) =>
+      route.fulfill({ json: { practiceOnly: true, offers: [] } }));
+    const accountId = "11111111-1111-4111-8111-111111111111";
+    await page.route(origin + "/api/rewards/wallet", (route) => route.fulfill({ json: {
+      schema: "pirate.learner-wallet/1", accountId, address: accounts.first,
+      chainId: 6343, token: "0x" + "11".repeat(20), decimals: 6, balanceAtomic: "0",
+      operator: false, practiceOnly: true, drawings: [],
+    } }));
+    await page.route((url) => url.origin === origin && url.pathname === "/api/rewards/credits",
+      (route) => route.fulfill({ json: { object: "reward_credit_list", accountId, items: [], next_cursor: null } }));
+    const offersRead = page.waitForResponse(origin + "/api/rewards/offers");
+    await page.goto(origin + "/#song-" + postId);
+    await offersRead;
+    await expect(draw).toHaveCount(0);
+    await expect(wallet).toHaveAttribute("href", "/wallet");
+    await wallet.click();
+    await expect(page).toHaveURL(origin + "/wallet");
+    await expect(page.getByRole("button", { name: "Refresh balances" })).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(writes).toEqual([]);
+  }
+});
