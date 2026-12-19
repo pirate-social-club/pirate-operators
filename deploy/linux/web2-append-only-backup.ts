@@ -3,6 +3,7 @@
  * private control-file custody, object-storage dependency accounting,
  * successor-state preservation, and atomic resumable database directory swap. */
 import { createHash, randomBytes } from "node:crypto";
+import type { UpgradePredecessor } from "./web2-state-preserving-upgrade.ts";
 import {
   chmod,
   copyFile,
@@ -84,6 +85,8 @@ export interface Web2PreMigrationBackupManifest {
   /** Absent when the successor keeps the predecessor's exact schema. */
   appendProfileId?: string;
   predecessorBaseline: unknown;
+  predecessor?: UpgradePredecessor;
+  upgradeDigest?: string;
   applicationDatabaseRelPath: string;
   databaseFiles: BackupFileRecord[];
   preservedControlFiles: PreservedControlFileRecord[];
@@ -989,6 +992,7 @@ export async function createAndVerifyPreMigrationBackup(options: {
   /** Absent when the successor keeps the predecessor's exact schema. */
   appendProfileId?: string;
   predecessorBaseline: unknown;
+  lineage?: { predecessor: UpgradePredecessor; upgradeDigest: string };
   controlFilesToPreserve: Array<{
     key: PreservedControlFileRecord["key"];
     sourcePath: string;
@@ -1163,6 +1167,7 @@ export async function createAndVerifyPreMigrationBackup(options: {
         ? { appendProfileId: options.appendProfileId }
         : {}),
       predecessorBaseline: options.predecessorBaseline,
+      ...(options.lineage ?? {}),
       applicationDatabaseRelPath,
       databaseFiles,
       preservedControlFiles,

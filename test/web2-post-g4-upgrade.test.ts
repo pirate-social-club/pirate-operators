@@ -40,8 +40,16 @@ import {
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
+  abortPreSwapWeb2Restore,
   deriveWeb2SuccessorInputs,
   executeWeb2StatePreservingUpgrade,
+  inspectWeb2UpgradeStatus,
+  restoreWeb2PreMigrationBackup,
+  rollbackStoppedWeb2Upgrade,
+  type Web2RestoreCompletedReceipt,
+  type Web2RestoreJournal,
+  type Web2RestorePhase,
+  type Web2UpgradePhase,
   readVerifiedCompletedWeb2Upgrade,
   tryRecoverCompletedWeb2Upgrade,
   type CompletedWeb2UpgradeReceipt,
@@ -89,6 +97,8 @@ import {
   GEN2_SOURCE_HEAD,
   createDisposableInstallationFixture,
   createImmutableReleaseTree,
+  loadMigrationAndSchemaPlan,
+  makeContainerSpec,
   execFileAsync,
   httpsCall,
   releaseSafeTempRoot,
@@ -1052,6 +1062,34 @@ test("upgraded generation-2 host with both activations passes normal installed r
   assert.equal(gen2Settled.activationDigest, activationDigest);
   assert.equal(gen2Settled.privatePracticeActivationDigest, ppDigest);
 
+  // Preparing a second hop leaves a private archive even on rollback.
+  // Renewal must still verify the active signed lineage and reject impostors.
+  const archived = {
+    upgrade: gen2Upgrade,
+    receipt: completedReceipt,
+    launchDigest: canonicalDigest(await readPrivateJSON(join(dir, "web2-launch.json"), 16 * 1024 ** 2)),
+    successorPolicyDigest: hash("next-policy"),
+  };
+  const archivePath = (value: unknown) =>
+    join(dir, "web2-upgrade-predecessor-" + canonicalDigest(value) + ".json");
+  const inspectAgain = () => inspectInstalledWeb2RenewalHost(gen2Inputs, draft, gen2Controller);
+  const archive = archivePath(archived);
+  await writeCanonicalPrivate(archive, archived);
+  assert.deepEqual(await inspectAgain(), gen2Settled);
+  const altered = { ...archived, receipt: { ...completedReceipt, originalDigest: hash("different") } };
+  await writeCanonicalPrivate(archive, altered);
+  await assert.rejects(inspectAgain(), { code: "web2_renewal_host_unsettled" });
+  await writeCanonicalPrivate(archive, archived);
+  const unrelated = archivePath(altered);
+  await writeCanonicalPrivate(unrelated, altered);
+  await assert.rejects(inspectAgain(), { code: "web2_renewal_host_unsettled" });
+  await rm(unrelated);
+  await writeCanonicalPrivate(archive + ".tmp", archived);
+  await assert.rejects(inspectAgain(), { code: "web2_renewal_host_unsettled" });
+  await rm(archive + ".tmp");
+  await rm(archive);
+  assert.deepEqual(await inspectAgain(), gen2Settled);
+
   // 2. Real production renewal review entrypoint (reviewInstalledRenewal)
   //    accepts the upgraded host with upgradeDigest and a fresh renewed grant!
   const renewalStartSec = Math.floor(inputs.now() / 1000) - 60;
@@ -1247,4 +1285,719 @@ test("upgraded generation-2 host with both activations passes normal installed r
     { code: "web2_upgrade_activation_receipt_unsettled" },
   );
   await rm(wizardFence);
+
+  await t.test("a publishing-only upgrade accepts a later verified practice pair after publishing renewal", async () => {
+    const rotated = canonicalDigest(renewalReview.body);
+    assert.notEqual(rotated, activationDigest);
+    const pin = {
+      publishingActivationDigest: activationDigest,
+      priorPublishingReceiptSha256: completedPin.priorPublishingReceiptSha256,
+      priorContainers: gen1PostRestart,
+      successorContainers: gen2Running,
+    };
+    const verify = () => verifyCompletedActivationReattestation({
+      pin, planDirectory: dir, wizardDirectory: inputs.wizardDirectory,
+      trust: inputs.trust, policy: gen2Policy, originalPlan: original.body,
+      currentPublishingActivationDigest: rotated,
+      activePrivatePractice: { digest: ppDigest, body: pp },
+      currentRunning: restartedGen2Instances,
+    });
+    const previous = await readFile(pubAppliedPath);
+    const applied = {
+      ...JSON.parse(previous.toString()), activationDigest: rotated,
+      privatePracticeActivationDigest: ppDigest, containers: restartedGen2Instances,
+    };
+    await writeCanonicalPrivate(pubAppliedPath, applied);
+    await verify();
+    await writeCanonicalPrivate(pubAppliedPath, {
+      ...applied, privatePracticeActivationDigest: hash("unrelated practice"),
+    });
+    await assert.rejects(verify, { code: "web2_upgrade_activation_receipt_unsettled" });
+    await writeCanonicalPrivate(pubAppliedPath, applied);
+    await put(sidecarPath, { ...confirmedSidecar, confirmedOnChain: false });
+    await assert.rejects(verify, { code: "web2_upgrade_activation_receipt_unsettled" });
+    await writeFile(sidecarPath, savedSidecar);
+    await verify();
+    await writeFile(pubAppliedPath, previous);
+  });
+
+  await t.test("installed renewal follows the second upgrade to gen-3 and restore to gen-2", async (t) => {
+    const root = gen2ReleaseRoot + "-gen3";
+    await mkdir(root, { mode: 0o700 });
+    t.after(async () => {
+      await restoreWritable(root);
+      await rm(root, { recursive: true, force: true });
+    });
+    const imageId = "sha256:" + hash("image:gen3");
+    const releaseSha256 = hash("release-tree:gen3");
+    const tree = await createImmutableReleaseTree(
+      root, "3".repeat(40), "4".repeat(40), imageId,
+      {
+        schema: "pirate.linux-migration-plan/1", qualificationOnly: true, releaseSha256,
+        migrations: [], web2Schema: { schema: "pirate.linux-web2-schema/1", overlays: [] },
+      },
+      "gen3", disposableTrust, disposableKey,
+    );
+    const bootstrap = f.host.sign(tree.body);
+    const body = structuredClone(gen2PolicyBody);
+    body.generation = 3;
+    body.bootstrapArtifactDigest = tree.body.artifactDigest;
+    body.bootstrapSourceDigest = tree.body.sourceDigest;
+    body.graph.releaseRoot = root;
+    body.graph.schemaPath = join(root, "workerd.capnp");
+    body.graph.migrationPlanFile = join(root, "migration-plan.json");
+    body.target.containers = body.target.containers.map((spec) => ({
+      ...spec, name: spec.name.replace(/-gen2$/, "-gen3"), imageId,
+    }));
+    const policy = f.host.sign(body);
+    const targetDigest = web2TargetDigest(body.target, body.ingress, body.nativeRuntimeDirectory);
+    const release = f.host.sign({
+      ...tree.body, schema: "pirate.complete-linux-web2-release/1" as const,
+      graph: {
+        ...body.graph,
+        directoryRuntimeBinding: gen2ReleaseBody.graph.directoryRuntimeBinding,
+        applicationBindings: gen2ReleaseBody.graph.applicationBindings,
+      },
+      requiredRoles: body.graph.requiredRoles,
+    });
+    const applicationRelease = f.host.sign(web2ApplicationReleaseBody(release.body));
+    const plan = {
+      ...gen2PlanBody, generation: 3, targetDigest,
+      releaseArtifactDigest: tree.body.artifactDigest, releaseSourceDigest: tree.body.sourceDigest,
+    };
+    const upgrade: Web2NativeUpgrade = {
+      ...gen2Upgrade, record: f.host.sign(plan), release: applicationRelease, releaseSha256,
+      previousGeneration: 2, previousPlanDigest: nativeDigest(gen2PlanBody),
+      previousReleaseSha256: gen2Upgrade.releaseSha256, previousUpgradeDigest: upgradeDigest,
+    };
+    const digest = nativeDigest(upgrade);
+    const path = (name: string) => join(dir, "web2-" + name + ".json");
+    const gen2Launch = await readFile(path("launch"), "utf8");
+
+    const pinFor = async (priorContainers: typeof restartedGen2Instances) => ({
+      priorContainers, publishingActivationDigest: activationDigest,
+      privatePracticeActivationDigest: ppDigest, restartElapsedMs: confirmedSidecar.restartElapsedMs,
+      priorPublishingReceiptSha256: hash(await readFile(pubAppliedPath)),
+      priorPrivatePracticeReceiptSha256: hash(await readFile(ppAppliedPath)),
+    });
+    const predecessor = {
+      ...archived, successorPolicyDigest: canonicalDigest(policy),
+      wizardDirectory: inputs.wizardDirectory, activationPin: await pinFor(restartedGen2Instances),
+    };
+    await writeCanonicalPrivate(archivePath(predecessor), predecessor);
+    const predecessorDigest = canonicalDigest(predecessor);
+
+    const observe = (p: Web2RuntimeBindingPolicy, stage: string, startedAt: string) => {
+      const state = structuredClone(gen2AfterSecondRestart);
+      const instances = state.resources.map((resource, i) => {
+        resource.spec = { ...p.target.containers[i]! };
+        const { key } = resource.spec;
+        const id = hash(stage + ":" + key);
+        resource.actual.Id = id;
+        resource.actual.State.StartedAt = startedAt;
+        return { key, id, startedAt };
+      });
+      return { instances, controller: { inspect: async () => structuredClone(state) } };
+    };
+    const transition = {
+      planDirectory: dir, originalPlan: original.body, activePrivatePractice: { digest: ppDigest, body: pp },
+    };
+    const gen3 = observe(body, "gen3", "2026-12-10T12:15:00.000000001Z");
+    const receipt: CompletedWeb2UpgradeReceipt = {
+      ...completedReceipt, generation: 3, previousGeneration: 2, predecessorDigest,
+      previousReleaseSha256: gen2Upgrade.releaseSha256, releaseSha256, targetDigest,
+      priorPolicyDigest: canonicalDigest(gen2Policy), successorPolicyDigest: canonicalDigest(policy),
+      successorBootstrapDigest: canonicalDigest(bootstrap), controllerApprovalDigest: hash("approval:gen3"),
+      upgradeDigest: digest,
+      activationPin: await reattestAppliedActivationReceipts({
+        ...transition, pin: predecessor.activationPin, successorRunning: gen3.instances,
+      }),
+    };
+    await writeFile(path("upgrade"), nativeCanonical(upgrade) + "\n");
+    await writeCanonicalPrivate(path("upgrade-completed"), receipt);
+    await writeCanonicalPrivate(body.currentAdmissionFile, f.host.sign({
+      ...gen2Admission.body, generation: 3, targetDigest, releaseArtifactDigest: tree.body.artifactDigest,
+    }));
+    await writeCanonicalPrivate(path("launch"), {
+      ...gen1Launch, release, applicationRelease, minimumGeneration: 3, upgradeDigest: digest,
+    });
+    const settled = await inspectInstalledWeb2RenewalHost(
+      { ...inputs, bootstrap, policy, runningRelease: release }, draft, gen3.controller,
+    );
+    assert.deepEqual(settled, {
+      ...gen2Settled, activePlanDigest: canonicalDigest(plan), upgradeDigest: digest,
+    });
+
+    // Model the completed restore with the archived upgrade and recreated containers.
+    const restored = observe(gen2PolicyBody, "restored-gen2", "2026-12-10T12:20:00.000000001Z");
+    await reattestAppliedActivationReceipts({
+      ...transition, pin: await pinFor(gen3.instances), successorRunning: restored.instances,
+    });
+    const restoredReceipt = {
+      ...completedReceipt,
+      activationPin: { ...predecessor.activationPin, successorContainers: restored.instances },
+    };
+    await writeFile(path("upgrade"), nativeCanonical(gen2Upgrade) + "\n");
+    await writeCanonicalPrivate(path("upgrade-completed"), restoredReceipt);
+    await writeFile(path("launch"), gen2Launch);
+    await writeCanonicalPrivate(body.currentAdmissionFile, gen2Admission);
+    const done: Web2RestoreCompletedReceipt = {
+      schema: "pirate.web2-pre-migration-restore-completed/1",
+      predecessorDigest, upgradeDigest: digest, targetGeneration: 3, restoredGeneration: 2,
+      restoredReceiptDigest: canonicalDigest(restoredReceipt),
+      priorPolicyDigest: receipt.priorPolicyDigest, successorPolicyDigest: receipt.successorPolicyDigest,
+      installationId: receipt.installationId, durableScope: receipt.durableScope,
+      originalDigest: originalNativeDigest, restoreId: "restore-gen2", restoredAt: new Date(inputs.now()).toISOString(),
+      backupManifestPath: join(dir, "backup.json"), backupManifestSha256: hash("backup:gen2"),
+      preservedSuccessorDir: join(dir, "preserved"), preservedSuccessorManifestSha256: hash("preserved:gen3"),
+      preUpgradeObjectsVerified: 0, postUpgradeAddedObjects: [], postUpgradeObjectsRetainedOnDisk: true,
+      queueState: { sqliteFilesChecked: 0, pendingMessages: 0, deadMessages: 0, pendingAlarms: 0 },
+      rewoundDatabaseNote: "Restored the generation-2 snapshot.",
+    };
+    await writeCanonicalPrivate(path("restore-completed"), done);
+    const inspectRestored = () => inspectInstalledWeb2RenewalHost(
+      gen2Inputs, draft, restored.controller,
+    );
+    assert.deepEqual(await inspectRestored(), gen2Settled);
+    await writeCanonicalPrivate(path("restore-completed"), {
+      ...done, restoredReceiptDigest: canonicalDigest(completedReceipt),
+    });
+    await assert.rejects(inspectRestored(), { code: "web2_renewal_host_unsettled" });
+    await writeCanonicalPrivate(path("restore-completed"), done);
+  });
 });
+
+for (const scenario of [
+  "retired_prior", "committed", "forward", "restore", "split_receipts", "abort_pre_swap",
+  "rollback_tail", "rollback_tail_late_activation",
+  "restore_late_practice", "rollback_tail_late_practice",
+] as const) {
+  test(`second hop with both activations, generation 1 to 2 to 3, ${scenario}`, async (t) => {
+    const f = await createDisposableInstallationFixture(t, {
+      fixtureTransport: FIXTURE_RENDERER_TRANSPORT,
+    });
+    const first = await setupDualActivePostG4Gen1(f);
+    const path = (name: string) => join(f.dirs.plan, `web2-${name}.json`);
+    const immutable = [path("original"), f.activationFile, first.ppActivationFile, first.sidecarPath];
+    const snapshot = () => Promise.all(immutable.map((file) => readFile(file)));
+    const before = await snapshot();
+    const sessionCookieFile = join(f.root, "second-hop-cookie");
+    await writeFile(sessionCookieFile, f.sessionCookie + "\n", { mode: 0o600 });
+    const readback = {
+      expectedPostId: f.postId,
+      expectedPostAudioRange: "bytes=0-1023",
+      expectedPostAudioRangeSha256: hash(f.audioBytes.subarray(0, 1024)),
+      sessionCookieFile,
+      expectedSessionAuthorId: f.gen1Session.authorId,
+      expectedProfileDisplayName: f.gen1Profile.profile.displayName,
+      timeoutMs: 30_000,
+    };
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    const root = join(f.root, "release3");
+    try {
+      const common = { lease: control.lease, trust: f.trust, now: Date.now, readback };
+      const expectedPurposes = ["full-release", "application-release", "host-admission", "install-plan"];
+      const gen2Purposes: string[] = [];
+      const gen3Purposes: string[] = [];
+      const assertSignedOnce = () => {
+        assert.deepEqual(gen2Purposes, expectedPurposes);
+        assert.deepEqual(gen3Purposes, expectedPurposes);
+      };
+      const hop1 = {
+        priorPolicy: first.priorPolicy, successorPolicy: first.successorPolicy,
+        successorBootstrap: first.gen2Bootstrap, controllerApproval: first.gen2Approval,
+      };
+      const run = async (hop: typeof hop1, purposes: string[], stop?: Web2UpgradePhase) => {
+        const signer = await openFixtureUpgradeSigner(f, { lease: control.lease, ...hop }, purposes);
+        try {
+          return await executeWeb2StatePreservingUpgrade({
+            ...common, ...hop, chain: f.chain, allowHeadlessWithoutServiceBoot: true,
+            wizardDirectory: first.wizardDir,
+            ...signer.callbacks,
+            onPhasePersisted(phase) {
+              if (phase === stop) throw new Error("interrupt_" + phase);
+            },
+          });
+        } finally {
+          await signer.close();
+        }
+      };
+      const prior = await run(hop1, gen2Purposes);
+      assert.equal(prior.generation, 2);
+      assert.deepEqual(gen2Purposes, expectedPurposes);
+      const record = () => readPrivateJSON<Web2NativeUpgrade>(path("upgrade"));
+      const receipt = () => readPrivateJSON<CompletedWeb2UpgradeReceipt>(path("upgrade-completed"));
+      const gen2 = await record();
+      const gen2Receipt = await receipt();
+      const state = await f.docker.readState();
+      const oldId = state.containers[0]!.Id;
+      const latePractice =
+        scenario === "restore_late_practice" || scenario === "rollback_tail_late_practice";
+      if (latePractice) {
+        // The fixture enrolls both together. Model the local Hop 1 completion
+        // with publishing alone, keeping its real gen-1 and gen-2 lifetimes.
+        const pin = gen2Receipt.activationPin;
+        assert(pin?.successorContainers);
+        assert.equal(pin.publishingActivationDigest, first.pubDigest);
+        assert.equal(pin.successorContainers[0]?.id, oldId);
+        const publishing: Record<string, unknown> = { ...first.gen1PubApplied };
+        delete publishing.privatePracticeActivationDigest;
+        gen2Receipt.activationPin = {
+          publishingActivationDigest: first.pubDigest,
+          priorPublishingReceiptSha256: hash(canonical(publishing) + "\n"),
+          priorContainers: pin.priorContainers,
+          successorContainers: pin.successorContainers,
+        };
+        await writeCanonicalPrivate(path("upgrade-completed"), gen2Receipt);
+        await writeCanonicalPrivate(first.pubAppliedPath, {
+          ...publishing, containers: pin.successorContainers,
+        });
+        const activation = await readFile(first.ppActivationFile);
+        const sidecar = await readFile(first.sidecarPath);
+        await rm(first.ppActivationFile);
+        await rm(first.ppAppliedPath);
+        await rm(first.sidecarPath);
+        assert.deepEqual(await run(hop1, gen2Purposes), prior);
+        assert.deepEqual((await f.docker.readState()).counts, state.counts);
+        await writeFile(first.ppActivationFile, activation, { mode: 0o600 });
+        await writeFile(first.sidecarPath, sidecar, { mode: 0o600 });
+      }
+      if (scenario === "committed" || latePractice) {
+        await execFileAsync(f.docker.docker, ["container", "stop", "--time", "30", oldId]);
+        await execFileAsync(f.docker.docker, ["container", "start", oldId]);
+        await waitForUpstreamOrSurfaceStartupCode(f, "gen2-restart");
+        const restarted = await f.docker.readState();
+        assert.equal(restarted.containers[0]!.Id, oldId);
+        assert.notEqual(restarted.containers[0]!.State.StartedAt, state.containers[0]!.State.StartedAt);
+        Object.assign(state, restarted);
+      }
+      let latePin: CompletedWeb2UpgradeReceipt["activationPin"];
+      if (latePractice) {
+        // Practice is newer and binds publishing. Its arrival does not rewrite
+        // the earlier publishing receipt or the completed Hop 1 pin.
+        const containers = [{
+          key: first.containerKey, id: oldId, startedAt: state.containers[0]!.State.StartedAt,
+        }];
+        const publishingStart = gen2Receipt.activationPin?.successorContainers?.[0]?.startedAt;
+        assert(publishingStart && Date.parse(containers[0]!.startedAt) > Date.parse(publishingStart));
+        await writeCanonicalPrivate(first.ppAppliedPath, {
+          ...first.gen1PpApplied, publishingActivationDigest: first.pubDigest, containers,
+        });
+        assert.deepEqual(await receipt(), gen2Receipt);
+        assert.deepEqual(await snapshot(), before);
+        latePin = {
+          publishingActivationDigest: first.pubDigest,
+          priorPublishingReceiptSha256: hash(await readFile(first.pubAppliedPath)),
+          privatePracticeActivationDigest: first.ppDigest,
+          priorPrivatePracticeReceiptSha256: hash(await readFile(first.ppAppliedPath)),
+          restartElapsedMs: first.restartElapsedMs,
+          priorContainers: containers,
+        };
+      }
+      const image = "sha256:" + hash("image:gen3");
+      state.availableImages.push(image);
+      await f.docker.writeState(state);
+      const bootstrap = await createImmutableReleaseTree(
+        root, "3".repeat(40), "4".repeat(40), image,
+        await loadMigrationAndSchemaPlan(hash("release-tree:gen3")),
+        "gen3", f.trust, f.signingKey, undefined,
+        { "operator.mjs": "// fixture operator\n", "dance-renderer.mjs": "// fixture renderer\n" },
+      );
+      const body = structuredClone(first.successorPolicyBody);
+      body.generation = 3;
+      body.bootstrapArtifactDigest = bootstrap.body.artifactDigest;
+      body.bootstrapSourceDigest = bootstrap.body.sourceDigest;
+      body.graph.releaseRoot = root;
+      body.graph.schemaPath = join(root, "workerd.capnp");
+      body.graph.migrationPlanFile = join(root, "migration-plan.json");
+      body.target.containers = [makeContainerSpec(
+        f.installationId, root, image, f.dirs.plan, state.networkId,
+        body.graph.stateRoots, f.dirs.runtime, "pirate-web2-gen3", f.upstreamPort,
+      )];
+      const policies = {
+        priorPolicy: first.successorPolicy,
+        successorPolicy: signRecord(body, f.trust, f.signingKey),
+      };
+      const controllerApproval = await f.signControllerApproval(
+        3, bootstrap.body.artifactDigest as Hex, bootstrap.body.sourceDigest as Hex,
+        web2TargetDigest(body.target, f.ingress, f.dirs.runtime),
+      );
+      const hop2 = { ...policies, successorBootstrap: bootstrap, controllerApproval };
+      const upgrade = (stop?: Web2UpgradePhase) => run(hop2, gen3Purposes, stop);
+      const interrupt = (phase: Web2UpgradePhase) =>
+        assert.rejects(upgrade(phase), new RegExp("interrupt_" + phase));
+      const rollback = () => rollbackStoppedWeb2Upgrade({ ...common, ...policies });
+      const status = () => inspectWeb2UpgradeStatus({ ...policies, trust: f.trust });
+      const readReceipts = (retainedPath: string) => Promise.all(
+        [path("upgrade-completed"), first.pubAppliedPath, first.ppAppliedPath, retainedPath]
+          .map((file) => readFile(file)),
+      );
+      const checkPrior = async () => {
+        await waitForUpstreamOrSurfaceStartupCode(f, "recreated-predecessor");
+        assert.deepEqual(await record(), gen2);
+        const current = await receipt();
+        assert.deepEqual({ ...current, activationPin: gen2Receipt.activationPin }, gen2Receipt);
+        const row = (await f.docker.readState()).containers[0]!;
+        assert.notEqual(row.Id, oldId);
+        assert.equal(row.Name, "/pirate-web2-gen2");
+        const instances = [{ key: first.containerKey, id: row.Id, startedAt: row.State.StartedAt }];
+        assert.deepEqual(current.activationPin?.successorContainers, instances);
+        if (latePin) {
+          assert.equal(current.activationPin?.publishingActivationDigest, first.pubDigest);
+          assert.equal(current.activationPin?.privatePracticeActivationDigest, first.ppDigest);
+          assert.equal(
+            current.activationPin?.priorPrivatePracticeReceiptSha256,
+            latePin.priorPrivatePracticeReceiptSha256,
+          );
+          assert.equal(current.activationPin?.restartElapsedMs, first.restartElapsedMs);
+          assert.equal(await readFile(first.pubAppliedPath, "utf8"), canonical({
+            ...first.gen1PubApplied, privatePracticeActivationDigest: first.ppDigest, containers: instances,
+          }) + "\n");
+          assert.equal(await readFile(first.ppAppliedPath, "utf8"), canonical({
+            ...first.gen1PpApplied, publishingActivationDigest: first.pubDigest, containers: instances,
+          }) + "\n");
+        }
+        for (const file of [first.pubAppliedPath, first.ppAppliedPath]) {
+          assert.deepEqual((await readPrivateJSON<{ containers: unknown }>(file)).containers, instances);
+        }
+        assert.deepEqual(await snapshot(), before);
+        assert.equal((await run(hop1, gen2Purposes)).generation, 2);
+        assert.equal((await status()).state, "idle");
+        await interrupt("prepared");
+        await rollback();
+        assertSignedOnce();
+      };
+
+      assert.equal((await status()).state, "idle");
+      if (
+        scenario === "rollback_tail" || scenario === "rollback_tail_late_activation" ||
+        scenario === "rollback_tail_late_practice"
+      ) {
+        const completedPath = path("upgrade-completed");
+        const journalPath = path("upgrade-journal");
+        const predecessor = { ...gen2Receipt };
+        assert(predecessor.activationPin);
+        if (scenario === "rollback_tail_late_activation") {
+          // Model Hop 1 completing before activation. Keep the real gen-2 applied
+          // pair so Hop 2 captures its own pin before retiring the predecessor.
+          delete predecessor.activationPin;
+          await writeCanonicalPrivate(completedPath, predecessor);
+        }
+        await interrupt("committed");
+        assertSignedOnce();
+        const committed = await readPrivateJSON<
+          import("../deploy/linux/web2-state-preserving-upgrade.ts").Web2UpgradeJournal
+        >(journalPath);
+        assert.equal(committed.phase, "committed");
+        assert(committed.predecessorDigest && committed.activationPin);
+        assert.equal(committed.activationPin.priorContainers[0]?.id, oldId);
+        assert.equal(committed.activationPin.successorContainers, undefined);
+        const retainedPath = path("upgrade-predecessor-" + committed.predecessorDigest);
+        const retained = await readPrivateJSON<{
+          receipt: CompletedWeb2UpgradeReceipt;
+          activationPin: typeof committed.activationPin;
+        }>(retainedPath);
+        assert.equal(canonicalDigest(retained), committed.predecessorDigest);
+        assert.deepEqual(retained.receipt, predecessor);
+        assert.deepEqual(retained.activationPin, committed.activationPin);
+        if (latePin) assert.deepEqual(committed.activationPin, latePin);
+
+        await rollback();
+        const recreated = await f.docker.readState();
+        assert.equal(recreated.containers.length, 1);
+        const row = recreated.containers[0]!;
+        assert.equal(row.State.Running, true);
+        assert.notEqual(row.Id, oldId);
+        const instances = [{ key: first.containerKey, id: row.Id, startedAt: row.State.StartedAt }];
+        assert.deepEqual(await record(), gen2);
+        const recovered = await receipt();
+        if (latePin) {
+          assert.equal(recovered.activationPin?.privatePracticeActivationDigest, first.ppDigest);
+          assert.deepEqual(recovered.activationPin?.successorContainers, instances);
+        } else {
+          assert.deepEqual(recovered, {
+            ...predecessor,
+            activationPin: {
+              ...(predecessor.activationPin ?? committed.activationPin),
+              successorContainers: instances,
+            },
+          });
+        }
+        for (const file of [first.pubAppliedPath, first.ppAppliedPath]) {
+          assert.deepEqual((await readPrivateJSON<{ containers: unknown }>(file)).containers, instances);
+        }
+        const updated = await readReceipts(retainedPath);
+
+        // Replay a crash just before the last unlink. All other staging files
+        // are gone and the real rollback has already written all three receipts.
+        await writeCanonicalPrivate(journalPath, {
+          ...committed,
+          phase: "rolling_back",
+          rollbackFromPhase: committed.phase,
+          rollbackEffectsApplied: true,
+          rollbackContainers: instances,
+        });
+        const interrupted = await status();
+        assert.equal(interrupted.state, "rolling_back");
+        assert.equal(interrupted.rollbackFromPhase, "committed");
+        assert.equal(interrupted.rollbackEffectsApplied, true);
+        assert.equal(interrupted.forwardOnlyBoundaryCrossed, false);
+        await rollback();
+        await assert.rejects(readFile(journalPath), { code: "ENOENT" });
+        const retried = await f.docker.readState();
+        assert.deepEqual(retried.counts, recreated.counts);
+        assert.deepEqual(retried.containers, recreated.containers);
+        assert.deepEqual(await readReceipts(retainedPath), updated);
+        await checkPrior();
+        return;
+      }
+
+      if (scenario === "retired_prior" || scenario === "committed") {
+        if (scenario === "retired_prior") {
+          await interrupt("prepared");
+          const journalPath = path("upgrade-journal");
+          const prepared = await readPrivateJSON<
+            import("../deploy/linux/web2-state-preserving-upgrade.ts").Web2UpgradeJournal
+          >(journalPath);
+          assert.equal(prepared.phase, "prepared");
+          await assert.rejects(readFile(path("upgrade-prior-launch")), { code: "ENOENT" });
+          await writeCanonicalPrivate(journalPath, {
+            ...prepared,
+            phase: "rolling_back",
+            rollbackFromPhase: "prepared",
+            rollbackEffectsApplied: false,
+          });
+        }
+        await interrupt(scenario);
+        assertSignedOnce();
+        assert.equal((await status()).forwardOnlyBoundaryCrossed, false);
+        await rollback();
+        await checkPrior();
+        return;
+      }
+
+      await interrupt("committed");
+      assertSignedOnce();
+      const journal = await readPrivateJSON<
+        import("../deploy/linux/web2-state-preserving-upgrade.ts").Web2UpgradeJournal
+      >(path("upgrade-journal"));
+      const pending = await status();
+      assert.equal(pending.completedOutcome, null);
+      assert.equal(pending.forwardOnlyBoundaryCrossed, false);
+      assert(journal.backupManifestPath && journal.backupManifestSha256);
+      assert.notEqual(journal.backupManifestPath, prior.backupManifestPath);
+      assert.equal(pending.backupManifestPath, journal.backupManifestPath);
+      assert.equal(pending.backupManifestSha256, journal.backupManifestSha256);
+      const archiveBytes = await readFile(journal.backupManifestPath);
+      assert.equal(hash(archiveBytes), journal.backupManifestSha256);
+      const archive = JSON.parse(archiveBytes.toString("utf8"));
+      assert.equal(archive.previousGeneration, 2);
+      assert.equal(archive.targetGeneration, 3);
+      assert.equal(archive.upgradeDigest, journal.upgradeDigest);
+      assert.deepEqual(archive.predecessor.upgrade, gen2);
+      assert.deepEqual(archive.predecessor.receipt, gen2Receipt);
+      if (latePin) {
+        assert.deepEqual(journal.activationPin, latePin);
+        assert.deepEqual(archive.predecessor.activationPin, latePin);
+      }
+      assert.equal((await record()).previousUpgradeDigest, prior.upgradeDigest);
+      assert.equal((await record()).previousPlanDigest, nativeDigest(gen2.record.body));
+
+      // An altered prior receipt must block retry before creating generation 3.
+      const counts = (await f.docker.readState()).counts;
+      const retained = path("upgrade-predecessor-" + canonicalDigest(archive.predecessor));
+      const retainedBytes = await readFile(retained);
+      await writeCanonicalPrivate(retained, { ...archive.predecessor, upgrade: await record() });
+      await assert.rejects(upgrade(), /web2_upgrade_prior_record_changed/);
+      await assert.rejects(rollback(), /web2_upgrade_prior_record_changed/);
+      assert.deepEqual((await f.docker.readState()).counts, counts);
+      await writeFile(retained, retainedBytes);
+      await writeCanonicalPrivate(path("upgrade-completed"), {
+        ...gen2Receipt, successorPolicyDigest: "0".repeat(64),
+      });
+      await assert.rejects(upgrade(), /web2_upgrade_.*(mismatch|conflict|changed)/);
+      assert.deepEqual((await f.docker.readState()).counts, counts);
+      await writeCanonicalPrivate(path("upgrade-completed"), gen2Receipt);
+      await interrupt("starting");
+      await assert.rejects(rollback(), /web2_upgrade_rollback_past_start_boundary/);
+      assert.equal((await status()).forwardOnlyBoundaryCrossed, true);
+      const lost = await f.docker.readState();
+      lost.injectLostReply = "start";
+      await f.docker.writeState(lost);
+      await assert.rejects(upgrade());
+      await waitForUpstreamOrSurfaceStartupCode(f, "lost-gen3-start");
+      assert.equal((await f.docker.readState()).injectLostReply, null);
+      assert.equal((await receipt()).generation, 2);
+      await assert.rejects(rollback(), /web2_upgrade_rollback_past_start_boundary/);
+      assertSignedOnce();
+
+      const restore = (stop?: Web2RestorePhase) => restoreWeb2PreMigrationBackup({
+        ...common, ...policies, backupManifestPath: journal.backupManifestPath,
+        expectedBackupManifestSha256: journal.backupManifestSha256,
+        onRestorePhasePersisted(phase) {
+          if (phase === stop) throw new Error("restore_" + phase);
+        },
+      });
+      if (scenario === "split_receipts") {
+        const practice = await readFile(first.ppAppliedPath);
+        // Stop before cleanup, then rewind to the gap between the two applied writes.
+        await interrupt("completed");
+        const pinned = await readPrivateJSON<typeof journal>(path("upgrade-journal"));
+        const row = (await f.docker.readState()).containers[0]!;
+        assert.equal(row.Name, "/pirate-web2-gen3");
+        const instances = [{ key: first.containerKey, id: row.Id, startedAt: row.State.StartedAt }];
+        assert.deepEqual(pinned.activationPin?.successorContainers, instances);
+        const publishing = await readPrivateJSON<{ containers: unknown }>(first.pubAppliedPath);
+        assert.deepEqual(publishing.containers, instances);
+        assert.equal(hash(practice), pinned.activationPin?.priorPrivatePracticeReceiptSha256);
+        await writeCanonicalPrivate(path("upgrade-journal"), { ...pinned, phase: "starting" });
+        await writeCanonicalPrivate(path("upgrade-completed"), gen2Receipt);
+        await writeFile(first.ppAppliedPath, practice);
+
+        // A mixed pair is valid only for the two exact, independently pinned lifetimes.
+        await writeFile(first.ppAppliedPath, Buffer.concat([practice, Buffer.from(" ")]));
+        await assert.rejects(restore(), /web2_upgrade_activation_receipt_unsettled/);
+        await writeFile(first.ppAppliedPath, practice);
+        const restored = await restoreWeb2PreMigrationBackup({ ...common, ...policies });
+        assert.equal(restored.restoredGeneration, 2);
+        assert.equal(restored.backupManifestSha256, journal.backupManifestSha256);
+        await checkPrior();
+        return;
+      }
+
+      if (scenario === "restore" || scenario === "restore_late_practice") {
+        await assert.rejects(restoreWeb2PreMigrationBackup({
+          ...common, ...policies, backupManifestPath: prior.backupManifestPath,
+          expectedBackupManifestSha256: prior.backupManifestSha256,
+        }), /web2_restore_backup_binding_mismatch/);
+        await assert.rejects(restore("starting_predecessor"), /restore_starting_predecessor/);
+        if (latePin) {
+          const interrupted = await readPrivateJSON<Web2RestoreJournal>(path("restore-journal"));
+          assert.equal(interrupted.phase, "starting_predecessor");
+          assert.deepEqual(interrupted.recoveryPin, latePin);
+          assert.deepEqual(await receipt(), gen2Receipt);
+        }
+        assert.deepEqual(await record(), gen2);
+        assert.equal((await status()).backupManifestPath, journal.backupManifestPath);
+        assert.equal((await restore()).restoredGeneration, 2);
+        const restored = await f.docker.readState();
+        const updated = await readReceipts(retained);
+        assert.equal((await restore()).idempotentReplay, true);
+        const replayed = await f.docker.readState();
+        assert.deepEqual(replayed.counts, restored.counts);
+        assert.deepEqual(replayed.containers, restored.containers);
+        assert.deepEqual(await readReceipts(retained), updated);
+        const completed = await receipt();
+        await writeCanonicalPrivate(path("upgrade-completed"), {
+          ...completed, targetDigest: hash("unrelated restored target"),
+        });
+        await assert.rejects(restore(), /web2_restore_completed_conflict/);
+        await writeCanonicalPrivate(path("upgrade-completed"), completed);
+        await checkPrior();
+        return;
+      }
+
+      if (scenario === "abort_pre_swap") {
+        const abort = () => abortPreSwapWeb2Restore({ ...common, ...policies });
+        const restorePath = path("restore-journal");
+        const guard = join(body.target.maintenanceDirectory, "maintenance-guard.json");
+        const controls = [
+          path("launch"), body.currentAdmissionFile, path("upgrade"), path("upgrade-journal"),
+          path("upgrade-completed"), retained, first.pubAppliedPath, first.ppAppliedPath,
+        ];
+        const readControls = () => Promise.all(controls.map((file) => readFile(file)));
+        const successor = await readControls();
+        const running = (await f.docker.readState()).containers[0]!;
+        assert.equal(running.Name, "/pirate-web2-gen3");
+        assert.equal(running.State.Running, true);
+
+        // The phase is persisted after preservation and before the first database move.
+        await assert.rejects(restore("swapping_database"), /restore_swapping_database/);
+        const original = await readFile(restorePath);
+        const interrupted = await readPrivateJSON<Web2RestoreJournal>(restorePath);
+        assert.equal(interrupted.phase, "swapping_database");
+        assert.equal(interrupted.predecessorDigest, canonicalDigest(archive.predecessor));
+        assert.equal(interrupted.boundSuccessorIds?.[first.containerKey], running.Id);
+        const stopped = await f.docker.readState();
+        assert.equal(stopped.containers[0]!.Id, running.Id);
+        assert.equal(stopped.containers[0]!.State.Running, false);
+        const fence = await readFile(guard);
+        const database = join(body.graph.stateRoots.database!, archive.applicationDatabaseRelPath);
+        const databaseHash = hash(await readFile(database));
+
+        // Supply a genuine path and matching hash from the unrelated 1 -> 2 operation.
+        assert(prior.backupManifestPath && prior.backupManifestSha256);
+        await writeCanonicalPrivate(restorePath, {
+          ...interrupted,
+          backupManifestPath: prior.backupManifestPath,
+          backupManifestSha256: prior.backupManifestSha256,
+        });
+        const unrelated = await readFile(restorePath);
+        await assert.rejects(abort(), /web2_restore_successor_policy_mismatch/);
+        assert.deepEqual(await f.docker.readState(), stopped);
+        assert.deepEqual(await readFile(restorePath), unrelated);
+        assert.deepEqual(await readFile(guard), fence);
+        assert.equal(hash(await readFile(database)), databaseHash);
+        assert.deepEqual(await readControls(), successor);
+
+        await writeCanonicalPrivate(restorePath, {
+          ...interrupted, predecessorDigest: hash("other predecessor"),
+        });
+        await assert.rejects(status(), /web2_restore_journal_conflict/);
+        await assert.rejects(abort(), /web2_restore_(journal_conflict|backup_binding_mismatch)/);
+        assert.deepEqual(await f.docker.readState(), stopped);
+        assert.deepEqual(await readFile(guard), fence);
+        assert.equal(hash(await readFile(database)), databaseHash);
+        assert.deepEqual(await readControls(), successor);
+
+        await writeFile(restorePath, original);
+        const aborted = await abort();
+        assert.equal(aborted.aborted, true);
+        assert.equal(aborted.restoreId, interrupted.restoreId);
+        assert.equal(aborted.fromPhase, "swapping_database");
+        assert.equal(aborted.restartedGeneration, 3);
+        assert.deepEqual(aborted.queueState, interrupted.queueState);
+        assert(interrupted.preservedSuccessorDir && interrupted.preservedSuccessorManifestSha256);
+        const preserved = join(interrupted.preservedSuccessorDir, "web2-preserved-successor.json");
+        assert.equal(hash(await readFile(preserved)), interrupted.preservedSuccessorManifestSha256);
+        await waitForUpstreamOrSurfaceStartupCode(f, "aborted-restore-gen3");
+        const restarted = (await f.docker.readState()).containers;
+        assert.equal(restarted.length, 1);
+        assert.equal(restarted[0]!.Id, running.Id);
+        assert.equal(restarted[0]!.State.Running, true);
+        await assert.rejects(readFile(restorePath), { code: "ENOENT" });
+        await assert.rejects(readFile(guard), { code: "ENOENT" });
+        assert.deepEqual(await readControls(), successor);
+        assert.deepEqual(await snapshot(), before);
+        const resumed = await status();
+        assert.equal(resumed.state, "in_progress");
+        assert.equal(resumed.journalPhase, "starting");
+        assert.equal(resumed.activeGeneration, 3);
+        assert.equal(resumed.activeUpgradeDigest, journal.upgradeDigest);
+        // Continue through normal forward recovery, replay and restore below.
+      }
+
+      const result = await upgrade();
+      assert.equal(result.generation, 3);
+      assert.equal(result.upgradeDigest, journal.upgradeDigest);
+      assert.equal((await receipt()).previousGeneration, 2);
+      assert.equal((await status()).completedOutcome?.upgradeDigest, result.upgradeDigest);
+      assert.deepEqual(await snapshot(), before);
+      const row = (await f.docker.readState()).containers[0]!;
+      await execFileAsync(f.docker.docker, ["container", "stop", "--time", "30", row.Id]);
+      await execFileAsync(f.docker.docker, ["container", "start", row.Id]);
+      await waitForUpstreamOrSurfaceStartupCode(f, "gen3-restart");
+      assert.deepEqual(await upgrade(), result);
+      assertSignedOnce();
+      // The completed receipt now belongs to generation 3. Its two applied
+      // receipts were already moved forward, unlike the lost-start case.
+      assert.equal((await restoreWeb2PreMigrationBackup({
+        ...common, ...policies,
+      })).restoredGeneration, 2);
+      await checkPrior();
+    } finally {
+      await control.closeControl();
+      await restoreWritable(root);
+    }
+  });
+}

@@ -82,6 +82,7 @@ import {
   upgradeWeb2Schema,
   type Web2SchemaPlan,
 } from "../deploy/linux/web2-initialization.ts";
+import type { Web2PreMigrationBackupManifest } from "../deploy/linux/web2-append-only-backup.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import {
   authenticateWeb2Enrollment,
@@ -99,6 +100,7 @@ import {
   executeWeb2StatePreservingUpgrade,
   inspectWeb2UpgradeStatus,
   isKnownLegacy17KeyCompatibleBootstrapRelease,
+  readVerifiedCompletedWeb2Upgrade,
   restoreWeb2PreMigrationBackup,
   type CompletedWeb2UpgradeReceipt,
   type Web2RestoreCompletedReceipt,
@@ -492,6 +494,403 @@ test("installed operator CLI executes state-preserving upgrade on disposable HTT
   assert.equal(capabilitiesBody.publication, true);
   assert.equal(capabilitiesBody.upload, true);
 });
+
+test("installed CLI upgrades the same installation from 1 to 2 to 3 with original lineage", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "clean");
+});
+
+test("installed CLI retries 2 to 3 after a lost start reply with the same backup and lineage", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "lost-start");
+});
+
+test("installed CLI restores the generation 2 service boot files after upgrading to 3", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "restore-backup");
+});
+
+async function runInstalledTwoHopUpgrade(
+  t: TestContext,
+  mode: "clean" | "lost-start" | "restore-backup",
+) {
+  // This installation has the speech-capable bootstrap on both successors.
+  const speechModule = {
+    "source/deploy/linux/community-speech-bootstrap.ts": await readFile(
+      new URL("../deploy/linux/community-speech-bootstrap.ts", import.meta.url), "utf8",
+    ),
+  };
+  const f = await createDisposableInstallationFixture(t, { gen2ExtraFiles: speechModule });
+  const originalPath = join(f.dirs.plan, "web2-original.json");
+  const original = await readFile(originalPath, "utf8");
+  const activation = await readFile(f.activationFile, "utf8");
+  const boot = await createInstalledBootEntry(f);
+  const serviceSpeech = { keyRef: "speech-vault-v1", keyGeneration: 1 };
+  const speechKeyPath = join(f.root, "two-hop-speech.key");
+  await writeFile(speechKeyPath, randomBytes(32), { mode: 0o400 });
+
+  // Both CLI agents probe the same vault key. Each can sign only its own hop.
+  const withHopAgent = async <T>(
+    successor: Web2RuntimeBindingPolicy,
+    bootstrap: SignedRecord<Web2BootstrapRelease>,
+    originalPlan: Web2InstallPlan,
+    run: (config: Pick<
+      Web2UpgradeOperationConfiguration, "keyAuthenticationFile" | "keyAgent"
+    >) => Promise<T>,
+  ) => {
+    const { generation, hostFingerprint, target, ingress, nativeRuntimeDirectory } = successor;
+    const { artifactDigest, sourceDigest } = bootstrap.body;
+    const targetDigest = web2TargetDigest(target, ingress, nativeRuntimeDirectory);
+    const directory = join(f.root, `hop${generation}`);
+    const op = join(f.root, `hop-op${generation}`);
+    const web2SigningDirectory = join(f.root, `hop-sign${generation}`);
+    for (const dir of [directory, op, web2SigningDirectory]) await mkdir(dir, { mode: 0o700 });
+    const socket = join(directory, "agent.sock");
+    const bootstrapFile = join(directory, "bootstrap.json");
+    const signingKeyFile = join(directory, "issuer.pkcs8");
+    const keyAuthenticationFile = join(directory, "agent.auth");
+    const authenticationKey = randomBytes(32);
+    await writeFile(bootstrapFile, JSON.stringify(bootstrap) + "\n", { mode: 0o600 });
+    await writeFile(signingKeyFile, f.signingKey, { mode: 0o400 });
+    await writeFile(keyAuthenticationFile, authenticationKey, { mode: 0o600 });
+    const self = await processIdentity(process.pid);
+    assert(self);
+    const lease = await acquireOperation(op, `upgrade-gen${generation}`, f.installationId,
+      { kind: "test-upgrade" }, self.pidNamespace);
+    const release = { generation, bootstrapFile, durableScope: f.durableScope };
+    const admission = {
+      generation, hostFingerprint,
+      releaseArtifactDigest: artifactDigest, targetDigest,
+    };
+    let agent: Awaited<ReturnType<typeof startManagedKeyAgent>> | undefined;
+    try {
+      agent = await startManagedKeyAgent({
+        directory, socket, installationId: f.installationId, authenticationKey, lease,
+        keys: [{
+          ref: serviceSpeech.keyRef, generation: serviceSpeech.keyGeneration,
+          path: speechKeyPath, bytes: 32,
+        }],
+        signingKeyFile, trust: f.trust, permittedProfileDigests: new Set<string>(),
+        capturedRoots: [f.dirs.plan, f.dirs.database, f.dirs.objects],
+        web2Signing: {
+          directory: web2SigningDirectory,
+          admissions: [
+            { purpose: "full-release", ...release },
+            { purpose: "application-release", ...release },
+            { purpose: "host-admission", ...admission },
+            {
+              purpose: "install-plan", ...admission,
+              durableScope: f.durableScope, releaseSourceDigest: sourceDigest,
+              registeredPlan: {
+                currentAdmissionFile: join(f.dirs.plan, "web2-upgrade-admission.json"),
+                boundRuntimeFile: join(f.dirs.plan, "web2-upgrade-bound-runtime.json"),
+                registrationAuthority: originalPlan.registrationAuthority,
+              },
+            },
+          ],
+        },
+      });
+      return await run({ keyAuthenticationFile, keyAgent: { socket, web2SigningDirectory } });
+    } finally {
+      try {
+        await agent?.close();
+      } finally {
+        // The fixture owns the operation directory until it removes the whole tree.
+        await assert.rejects(lease.release(), {
+          message: "backend_release_authority_join_missing_preserve_original_operation",
+        });
+      }
+    }
+  };
+
+  const assertPromoted = async (
+    receipt: CompletedWeb2UpgradeReceipt,
+    release: SignedRecord<Web2BootstrapRelease>,
+    bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>,
+  ) => {
+    assert.equal(receipt.serviceConfigurationFile, boot.serviceConfigPath);
+    assert.equal(receipt.serviceSpeechDigest, canonicalDigest(serviceSpeech));
+    const command = await resolveWeb2ServiceBootCommand(boot.serviceConfigPath);
+    assert.equal(command.installationId, f.installationId);
+    assert.equal(command.releaseRoot, release.body.root);
+    assert.equal(command.artifactDigest, release.body.artifactDigest);
+    assert.equal(command.node, join(release.body.root, "toolchain/node"));
+    assert.equal(command.argv[2], join(release.body.root, "source/deploy/linux/web2-service.ts"));
+    assert.equal(command.argv[3], boot.serviceConfigPath);
+    for (const [path, expected] of [
+      [boot.serviceConfigPath, { ...boot.gen1LocalConfigObj, release }],
+      [boot.runtimeProfilePath, {
+        ...boot.gen1RuntimeProfileObj,
+        backendConfigurationFile: join(release.body.root, "source/backend.ts"),
+      }],
+      [boot.backendConfigPath, {
+        ...boot.gen1BackendConfigObj, bootstrap: release, bindingPolicy, speech: serviceSpeech,
+      }],
+    ] as const) {
+      const actual = await readPrivateJSON<unknown>(path, 16 * 1024 ** 2);
+      assert.equal(canonicalDigest(actual), canonicalDigest(expected), path);
+    }
+  };
+
+  assert.equal((await resolveWeb2ServiceBootCommand(boot.serviceConfigPath)).releaseRoot, f.dirs.gen1Release);
+  const first = await withHopAgent(
+    f.successorPolicy.body, f.gen2Bootstrap, f.gen1OriginalPlanBody,
+    async (agentConfig) => {
+      const config = await f.writeCliConfig({
+        ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath, serviceSpeech,
+      }, join(f.root, "two-hop-gen2.json"));
+      return runOperatorCli(config, "upgrade");
+    },
+  );
+  assert.equal(first.exitCode, 0, first.stderr);
+  const gen2 = await readVerifiedCompletedWeb2Upgrade({
+    policy: f.successorPolicy, bootstrap: f.gen2Bootstrap, trust: f.trust,
+  });
+  assert(gen2);
+  assert.equal(gen2.completed.previousGeneration, 1);
+  assert.equal(gen2.upgradePlan.generation, 2);
+  assert.equal(gen2.upgradeDigest, JSON.parse(first.stdout).upgradeDigest);
+  assert.equal(gen2.completed.releaseSha256, f.gen2MigrationPlan.releaseSha256);
+  assert.equal(gen2.originalNativeDigest, nativeDigest(f.gen1OriginalNative));
+  await assertPromoted(gen2.completed, f.gen2Bootstrap, f.successorPolicy);
+  assert.equal(await readFile(originalPath, "utf8"), original);
+  assert.equal(await readFile(f.activationFile, "utf8"), activation);
+  const nativePath = join(f.dirs.plan, "web2-original-native.json");
+  const nativeOriginal = await readFile(nativePath, "utf8");
+  const firstBackup = gen2.completed.backupManifestPath;
+  assert(firstBackup && gen2.completed.backupManifestSha256);
+  const gen2Controls = [
+    ["serviceLocalInstallation", boot.serviceConfigPath],
+    ["serviceRuntimeProfile", boot.runtimeProfilePath],
+    ["serviceBackend", boot.backendConfigPath],
+  ] as const;
+  const gen2Files = await Promise.all(gen2Controls.map(async ([key, path]) => ({
+    key, path, sha256: hash(await readFile(path)),
+  })));
+
+  // Keep the same schema and image but install a distinct immutable release.
+  const prior = f.successorPolicy.body;
+  const root = join(f.root, "release-gen3");
+  const releaseSha256 = hash("installed-gen3:" + gen2.completed.releaseSha256);
+  try {
+    const bootstrap = await createImmutableReleaseTree(
+      root, f.gen2Bootstrap.body.sourceHead, f.gen2Bootstrap.body.sourceTree,
+      f.gen2Bootstrap.body.imageId, { ...f.gen2MigrationPlan, releaseSha256 },
+      "gen2", f.trust, f.signingKey, undefined, speechModule,
+    );
+    const oldRoot = prior.graph.releaseRoot;
+    const rebase = (path: string) =>
+      path === oldRoot || path.startsWith(oldRoot + "/")
+        ? root + path.slice(oldRoot.length)
+        : path;
+    const spec = prior.target.containers[0]!;
+    const running = (await f.docker.readState()).containers[0]!;
+    assert.equal(running.Name, "/" + spec.name);
+    assert.equal(running.State.Running, true);
+    const name = "pirate-web2-gen3";
+    const argv = spec.argv.map(rebase);
+    const target = {
+      ...prior.target,
+      allowedReadOnlyRoots: prior.target.allowedReadOnlyRoots.map(rebase),
+      containers: [{
+        ...spec, name, argv,
+        configurationDigest: canonicalDigest({
+          ...running.Config, Hostname: name, Entrypoint: [argv[0]!], Cmd: argv.slice(1),
+        }),
+        mounts: spec.mounts.map((m) => ({
+          ...m, source: rebase(m.source), target: rebase(m.target),
+        })),
+      }],
+    };
+    const generation = gen2.upgradePlan.generation + 1;
+    const { artifactDigest, sourceDigest } = bootstrap.body;
+    const policy = signRecord({
+      ...prior, generation, target,
+      bootstrapArtifactDigest: artifactDigest,
+      bootstrapSourceDigest: sourceDigest,
+      graph: {
+        ...prior.graph, releaseRoot: root,
+        schemaPath: join(root, "workerd.capnp"),
+        migrationPlanFile: join(root, "migration-plan.json"),
+      },
+    }, f.trust, f.signingKey);
+    const targetDigest = web2TargetDigest(target, prior.ingress, prior.nativeRuntimeDirectory);
+    const controllerApproval = await f.signControllerApproval(
+      generation, artifactDigest as Hex, sourceDigest as Hex, targetDigest,
+    );
+
+    await withHopAgent(policy.body, bootstrap, gen2.originalPlan, async (agentConfig) => {
+      const config = await f.writeCliConfig({
+        ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath,
+        priorPolicy: f.successorPolicy, successorBootstrap: bootstrap, successorPolicy: policy,
+        controllerApproval, readback: { expectedPostId: f.postId, timeoutMs: 30_000 },
+      }, join(f.root, "upgrade-gen3.json"));
+      const runGen3 = () => runOperatorCli(config, "upgrade");
+      const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+
+      const loseStartReply = async () => {
+        const before = await f.docker.readState();
+        before.injectLostReply = "start";
+        await f.docker.writeState(before);
+        const journal = await assertInjectedDockerFailureReached({
+          label: "gen3-lost-start-reply",
+          result: await runGen3(),
+          docker: f.docker,
+          injectedField: "injectLostReply",
+          journalPath,
+          expectedJournalPhase: "starting",
+        });
+        assert(journal);
+        assert.equal(journal.previousGeneration, 2);
+        assert.equal(journal.targetGeneration, 3);
+        assert.equal(journal.targetReleaseSha256, releaseSha256);
+        assert(journal.upgradeDigest);
+        assert(journal.backupManifestPath && journal.backupManifestSha256);
+        assert.notEqual(journal.backupManifestPath, gen2.completed.backupManifestPath);
+        const manifestHash = hash(await readFile(journal.backupManifestPath));
+
+        // The boot entry stays on generation 2 until the new receipt is durable.
+        assert.equal(journal.serviceConfigurationFile, boot.serviceConfigPath);
+        assert.equal(journal.serviceSpeechDigest, gen2.completed.serviceSpeechDigest);
+        assert.equal((await resolveWeb2ServiceBootCommand(boot.serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
+        for (const { path, sha256 } of gen2Files) {
+          assert.equal(hash(await readFile(path)), sha256, path);
+        }
+
+        // Stage 4 has published generation 3, but completion still belongs to 2.
+        const promoted = await readPrivateJSON<Web2NativeUpgrade>(
+          join(f.dirs.plan, "web2-upgrade.json"), 16 * 1024 ** 2,
+        );
+        assert.equal(promoted.record.body.generation, 3);
+        assert.equal(promoted.previousUpgradeDigest, gen2.upgradeDigest);
+        assert.equal(nativeDigest(promoted), journal.upgradeDigest);
+        const launch = await readPrivateJSON<Web2LaunchConfiguration>(
+          join(f.dirs.plan, "web2-launch.json"), 16 * 1024 ** 2,
+        );
+        assert.equal(launch.minimumGeneration, 3);
+        assert.equal(launch.upgradeDigest, journal.upgradeDigest);
+        assert.deepEqual(
+          await readPrivateJSON<CompletedWeb2UpgradeReceipt>(
+            join(f.dirs.plan, "web2-upgrade-completed.json"),
+          ),
+          gen2.completed,
+        );
+
+        const started = await f.docker.readState();
+        assert.equal(started.counts.start, before.counts.start + 1);
+        assert.equal(started.containers.length, 1);
+        assert.equal(started.containers[0]!.Name, "/" + name);
+        assert.equal(started.containers[0]!.State.Running, true);
+        await waitForUpstreamReady(
+          f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost,
+        );
+        const initialized = await readPrivateJSON<{ generation: number; upgradeDigest: string }>(
+          join(f.dirs.readiness, "web2-initialize-receipt.json"),
+        );
+        assert.equal(initialized.generation, 3);
+        assert.equal(initialized.upgradeDigest, journal.upgradeDigest);
+        return { journal, manifestHash, counts: started.counts, id: started.containers[0]!.Id };
+      };
+
+      const interrupted = mode === "lost-start" ? await loseStartReply() : undefined;
+      const second = await runGen3();
+      assert.equal(second.exitCode, 0, second.stderr);
+      const outcome = JSON.parse(second.stdout) as Web2StatePreservingUpgradeOutcome;
+      assert.equal(outcome.installationId, f.installationId);
+      assert.equal(outcome.previousGeneration, 2);
+      assert.equal(outcome.generation, 3);
+      assert.equal(outcome.previousReleaseSha256, gen2.completed.releaseSha256);
+      assert.equal(outcome.releaseSha256, releaseSha256);
+      assert.equal(outcome.originalDigest, gen2.originalNativeDigest);
+      assert.notEqual(outcome.upgradeDigest, gen2.upgradeDigest);
+
+      const gen3 = await readVerifiedCompletedWeb2Upgrade({ policy, bootstrap, trust: f.trust });
+      assert(gen3);
+      assert.equal(gen3.upgradeDigest, outcome.upgradeDigest);
+      assert.equal(gen3.completed.previousGeneration, 2);
+      assert.equal(gen3.completed.priorPolicyDigest, gen2.completed.successorPolicyDigest);
+      assert.equal(gen3.launch.minimumGeneration, 3);
+      assert.equal(gen3.upgradePlan.generation, 3);
+      assert.equal(gen3.upgrade.previousGeneration, 2);
+      assert.equal(gen3.upgrade.previousUpgradeDigest, gen2.upgradeDigest);
+      assert.equal(gen3.upgrade.previousPlanDigest, nativeDigest(gen2.upgradePlan));
+      assert.equal(gen3.originalPlan.generation, 1);
+      assert.equal(gen3.originalNativeDigest, gen2.originalNativeDigest);
+      assert.equal(gen3.completed.predecessorBaseline?.samplePost?.postId, f.postId);
+      assert.equal(await readFile(originalPath, "utf8"), original);
+      assert.equal(await readFile(f.activationFile, "utf8"), activation);
+      assert.equal(await readFile(nativePath, "utf8"), nativeOriginal);
+      await assertPromoted(gen3.completed, bootstrap, policy);
+
+      // The second backup must contain the actual generation-2 boot files.
+      const { backupManifestPath, backupManifestSha256 } = gen3.completed;
+      assert(backupManifestPath && backupManifestSha256);
+      assert.equal(outcome.backupManifestPath, backupManifestPath);
+      assert.equal(outcome.backupManifestSha256, backupManifestSha256);
+      assert.notEqual(backupManifestPath, firstBackup);
+      assert.equal(hash(await readFile(firstBackup)), gen2.completed.backupManifestSha256);
+      const bytes = await readFile(backupManifestPath);
+      assert.equal(hash(bytes), backupManifestSha256);
+      const manifest = JSON.parse(bytes.toString("utf8")) as Web2PreMigrationBackupManifest;
+      assert.equal(manifest.previousGeneration, 2);
+      assert.equal(manifest.targetGeneration, 3);
+      for (const { key, path, sha256 } of gen2Files) {
+        const saved = manifest.preservedControlFiles.find((file) => file.key === key);
+        assert(saved, key);
+        assert.equal(saved.originalPath, path);
+        assert.equal(saved.sha256, sha256);
+        const copy = join(dirname(backupManifestPath), saved.backupRelPath);
+        assert.equal(hash(await readFile(copy)), sha256, key);
+      }
+
+      if (interrupted) {
+        const { journal, manifestHash, counts, id } = interrupted;
+        assert.equal(outcome.upgradeDigest, journal.upgradeDigest);
+        assert.equal(gen3.completed.upgradeDigest, journal.upgradeDigest);
+        assert.deepEqual(gen3.completed.predecessorBaseline, journal.predecessorBaseline);
+        for (const result of [outcome, gen3.completed]) {
+          assert.equal(result.backupManifestPath, journal.backupManifestPath);
+          assert.equal(result.backupManifestSha256, journal.backupManifestSha256);
+        }
+        assert(outcome.backupManifestPath);
+        assert.equal(hash(await readFile(outcome.backupManifestPath)), manifestHash);
+        const recovered = await f.docker.readState();
+        assert.deepEqual(recovered.counts, counts);
+        assert.equal(recovered.containers.length, 1);
+        assert.equal(recovered.containers[0]!.Id, id);
+        assert.equal(recovered.containers[0]!.State.Running, true);
+        await assert.rejects(() => lstat(journalPath), { code: "ENOENT" });
+        await assert.rejects(
+          () => lstat(join(f.dirs.plan, "web2-upgrade-staged.json")),
+          { code: "ENOENT" },
+        );
+      }
+
+      if (mode === "restore-backup") {
+        const restore = await runOperatorCli(config, "restore-backup", [
+          "--expected-manifest-sha256", backupManifestSha256,
+        ]);
+        assert.equal(restore.exitCode, 0, restore.stderr);
+        const result = JSON.parse(restore.stdout) as Web2RestoreOutcome;
+        assert.equal(result.restored, true);
+        assert.equal(result.idempotentReplay, false);
+        assert.equal(result.installationId, f.installationId);
+        assert.equal(result.restoredGeneration, 2);
+        assert.equal(result.backupManifestPath, backupManifestPath);
+        assert.equal(result.backupManifestSha256, backupManifestSha256);
+
+        const restored = await readVerifiedCompletedWeb2Upgrade({
+          policy: f.successorPolicy, bootstrap: f.gen2Bootstrap, trust: f.trust,
+        });
+        assert(restored);
+        assert.deepEqual(restored.completed, gen2.completed);
+        await assertPromoted(restored.completed, f.gen2Bootstrap, f.successorPolicy);
+        for (const { path, sha256 } of gen2Files) {
+          assert.equal(hash(await readFile(path)), sha256, path);
+        }
+      }
+    });
+  } finally {
+    await restoreWritable(root);
+  }
+}
 
 test("operator CLI reconciles interrupted upgrades, completion-tail file-write boundaries, and durable rollback across failures", async (t) => {
   const f = await createDisposableInstallationFixture(t);
@@ -3805,10 +4204,9 @@ test("installed control service resumes gen-1 before upgrade, refuses in-progres
   await assert.rejects(() => lstat(join(f.dirs.control, "active-web2-service.json")), /ENOENT/);
 });
 
-test("service boot-entry promotion with crash/retry and custody checks, plus pre-stop predecessor baseline capture, empty-feed/missing-post/changed-bytes refusals, legitimate new posts, and legitimately empty communities", async (t) => {
-  // --- Part A & B: Service boot-entry promotion, custody checks, crash/retry, and
-  //     populated predecessor baseline capture with caller omitting expectedPostId ---
-  const f = await createDisposableInstallationFixture(t);
+async function createInstalledBootEntry(
+  f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
+) {
   const serviceDir = join(f.root, "installed-service-boot");
   const serviceSecretsDir = join(serviceDir, "service-secrets");
   const serviceWizardDir = join(f.root, "boot-wizard");
@@ -3880,6 +4278,21 @@ test("service boot-entry promotion with crash/retry and custody checks, plus pre
     await writeFile(backendConfigPath, JSON.stringify(gen1BackendConfigObj, null, 2) + "\n", { mode: 0o600 });
   };
   await writeGen1BootEntry();
+  return {
+    serviceConfigPath, runtimeProfilePath, backendConfigPath,
+    gen1RuntimeProfileObj, gen1BackendConfigObj, writeGen1BootEntry,
+    gen1LocalConfigObj,
+  };
+}
+
+test("service boot-entry promotion with crash/retry and custody checks, plus pre-stop predecessor baseline capture, empty-feed/missing-post/changed-bytes refusals, legitimate new posts, and legitimately empty communities", async (t) => {
+  // --- Part A & B: Service boot-entry promotion, custody checks, crash/retry, and
+  //     populated predecessor baseline capture with caller omitting expectedPostId ---
+  const f = await createDisposableInstallationFixture(t);
+  const {
+    serviceConfigPath, runtimeProfilePath, backendConfigPath,
+    gen1RuntimeProfileObj, gen1BackendConfigObj, writeGen1BootEntry,
+  } = await createInstalledBootEntry(f);
 
   // Before upgrade: the single operator boot selector resolves GEN-1!
   const preBootCmd = await resolveWeb2ServiceBootCommand(serviceConfigPath);
