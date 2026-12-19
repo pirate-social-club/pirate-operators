@@ -290,14 +290,16 @@ export async function publicSongResource(
     { status: 206, headers },
   );
 }
-export async function firstSongPublicReady(
+export type FirstSongPublicCheck = "ready" | "empty" | "unavailable";
+
+export async function checkFirstSongPublic(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-) {
+): Promise<FirstSongPublicCheck> {
   try {
     const songs = await publicSongs(db, config, ports);
-    if (!songs.length) return false;
+    if (!songs.length) return "empty";
     for (const { post } of songs)
       await publicLyricManifest(post, ports.transport, ports.contentCache);
     const audio = songs[0]!.post.media.find((m) => m.role === "audio")!;
@@ -308,8 +310,16 @@ export async function firstSongPublicReady(
       ports.transport,
       ports.contentCache,
     );
-    return bytes.length === audio.byteLength;
+    return bytes.length === audio.byteLength ? "ready" : "unavailable";
   } catch {
-    return false;
+    return "unavailable";
   }
+}
+
+export async function firstSongPublicReady(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+) {
+  return (await checkFirstSongPublic(db, config, ports)) === "ready";
 }

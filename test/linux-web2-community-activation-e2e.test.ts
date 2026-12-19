@@ -1135,10 +1135,13 @@ if (cmd[0] === "info") {
   const s = load();
   if (!s.running || !isAlive(s.pid)) {
     const fd = openSync(LOG_PATH, "a", 0o600);
+    // The container starts independently of the host unit's private umask.
+    const previousMask = process.umask(0o022);
     const child = spawn(SPEC.argv[0], SPEC.argv.slice(1), {
       detached: true,
       stdio: ["ignore", fd, fd],
     });
+    process.umask(previousMask);
     child.unref();
     s.startCount++;
     s.running = true;
@@ -2079,6 +2082,7 @@ test(
         mounts: [
           { source: releaseRoot, target: "/opt/pirate/release", readOnly: true },
           { source: stateBase, target: "/var/lib/pirate", readOnly: false },
+          { source: privateRuntimeDirectory, target: privateRuntimeDirectory, readOnly: false },
         ],
         ports: [
           {
@@ -4225,6 +4229,14 @@ test(
         await new Promise((r) => setTimeout(r, 150));
       }
       assert.ok(renderedRecord?.rendition, "Dance media render timed out");
+      // Real workerd has initialized D1 and delivered a job. Both stores
+      // must be inspectable without chmod, even after the activation restart.
+      for (const root of [databaseRoot, join(stateBase, "jobs")]) {
+        const file = await findSqliteFile(root);
+        assert.notEqual(dirname(file), root);
+        assert.equal((await lstat(dirname(file))).mode & 0o777, 0o700);
+        assert.equal((await lstat(file)).mode & 0o077, 0);
+      }
       assert.ok(renderedRecord.rendition.bytes > 0);
       assert.match(renderedRecord.rendition.sha256, /^[0-9a-f]{64}$/);
       assert.equal(renderedRecord.rendition.videoCodec, "h264");

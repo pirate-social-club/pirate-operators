@@ -224,6 +224,7 @@ async function makeHealthFixture(options?: {
   const callHealth = async (
     withCtx = true,
     envOverrides?: Partial<CommunityEnv>,
+    waitForSong = false,
   ) => {
     const requestEnv = {
       ...baseEnv,
@@ -232,7 +233,7 @@ async function makeHealthFixture(options?: {
     } as CommunityEnv;
     const response = await withFailTimeout(
       communityFetch(
-        new Request(firstSong.origin + "/health"),
+        new Request(firstSong.origin + (waitForSong ? "/health?firstSong=wait" : "/health")),
         requestEnv,
         ports,
       ),
@@ -291,6 +292,7 @@ test("/health never blocks inline on gated configuration or public-post reads an
       assert.equal(first.body.schema, "pirate.community-application/1");
       assert.equal(first.body.infrastructure, "provisioned");
       assert.equal(first.body.firstSong, "not_ready");
+      assert.equal(first.body.firstSongRefreshing, true);
       assert.equal(first.body.creatorConnection, "unavailable");
       assert.equal(
         f.pendingCount(),
@@ -302,6 +304,11 @@ test("/health never blocks inline on gated configuration or public-post reads an
       const second = await f.callHealth(true);
       assert.equal(second.status, 200);
       assert.equal(second.body.firstSong, "not_ready");
+      assert.equal(second.body.firstSongRefreshing, true);
+      // Waiting on another request's workerd I/O is unsafe.
+      const observer = await f.callHealth(true, undefined, true);
+      assert.equal(observer.body.firstSongCheck, "checking");
+      assert.equal(observer.body.firstSong, "not_ready");
       assert.equal(
         f.pendingCount(),
         1,
@@ -337,6 +344,8 @@ test("/health without LIVE_WAIT_UNTIL or on sync waitUntil rejection returns hon
     const noCtx = await f.callHealth(false);
     assert.equal(noCtx.status, 200);
     assert.equal(noCtx.body.firstSong, "not_ready");
+    assert.equal(noCtx.body.firstSongRefreshing, false);
+    assert.equal((await f.callHealth(false, undefined, true)).body.firstSongCheck, "unchecked");
     assert.deepEqual(
       f.counts(),
       { configCalls: 0, rpcCalls: 0, ipfsCalls: 0 },
@@ -351,6 +360,8 @@ test("/health without LIVE_WAIT_UNTIL or on sync waitUntil rejection returns hon
     });
     assert.equal(throwingWaitUntil.status, 200);
     assert.equal(throwingWaitUntil.body.firstSong, "not_ready");
+    assert.equal(throwingWaitUntil.body.firstSongRefreshing, false);
+    assert.equal(throwingWaitUntil.body.firstSongCheck, "unavailable");
     await new Promise((r) => setImmediate(r));
     assert.deepEqual(
       f.counts(),
@@ -417,6 +428,7 @@ test("/health expires stale readiness honestly, backs off after failures, and re
     const failedCounts = f.counts().configCalls;
     const duringBackoff = await f.callHealth(true);
     assert.equal(duringBackoff.body.firstSong, "not_ready");
+    assert.equal(duringBackoff.body.firstSongRefreshing, false);
     assert.equal(
       f.counts().configCalls,
       failedCounts,
@@ -432,6 +444,74 @@ test("/health expires stale readiness honestly, backs off after failures, and re
     await f.drainWaitUntil();
     const recovered = await f.callHealth(true);
     assert.equal(recovered.body.firstSong, "ready");
+  } finally {
+    await f.runtime.dispose();
+  }
+});
+
+test("an on-demand health check after idle verifies once and distinguishes empty from unavailable", async () => {
+  const f = await makeHealthFixture();
+  const empty = await makeHealthFixture({ publishSong: false });
+  try {
+    const wait = () => f.callHealth(true, undefined, true);
+    const cold = await wait();
+    assert.equal(cold.body.firstSong, "ready");
+    assert.equal(cold.body.firstSongCheck, "ready");
+    await f.drainWaitUntil();
+    const before = f.counts();
+    f.advanceMs(60_000);
+    const fresh = await wait();
+    assert.equal(fresh.body.firstSong, "ready");
+    assert.equal(fresh.body.firstSongRefreshing, false);
+    assert.equal(f.counts().configCalls, before.configCalls + 1);
+    assert(f.counts().rpcCalls > before.rpcCalls);
+    const warm = f.counts();
+    assert.equal((await wait()).body.firstSong, "ready");
+    assert.deepEqual(f.counts(), warm);
+
+    f.advanceMs(60_000);
+    f.setConfigError(new Error("offline"));
+    const failed = await wait();
+    assert.equal(failed.body.firstSong, "not_ready");
+    assert.equal(failed.body.firstSongCheck, "unavailable");
+    const backedOff = f.counts();
+    assert.equal((await wait()).body.firstSongCheck, "unavailable");
+    assert.deepEqual(f.counts(), backedOff);
+    const none = await empty.callHealth(true, undefined, true);
+    assert.equal(none.body.firstSong, "not_ready");
+    assert.equal(none.body.firstSongCheck, "empty");
+  } finally {
+    await Promise.all([f.drainWaitUntil(), empty.drainWaitUntil()]);
+    await Promise.all([f.runtime.dispose(), empty.runtime.dispose()]);
+  }
+});
+
+test("/health never promotes a successful read that outlived its refresh budget", async () => {
+  const f = await makeHealthFixture();
+  try {
+    const release = f.pauseConfig();
+    try {
+      assert.equal((await f.callHealth()).body.firstSongRefreshing, true);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(f.counts().configCalls, 1);
+      // Simulate a suspended worker whose timeout callback has not run yet.
+      f.advanceMs(16_000);
+    } finally {
+      release();
+    }
+    await f.drainWaitUntil();
+    const late = await f.callHealth();
+    assert.equal(late.body.firstSong, "not_ready");
+    assert.equal(late.body.firstSongRefreshing, false);
+    f.advanceMs(11_000);
+    assert.equal((await f.callHealth()).body.firstSongRefreshing, true);
+    await f.drainWaitUntil();
+    const current = await f.callHealth();
+    assert.equal(current.body.firstSong, "ready");
+    assert.equal(current.body.firstSongRefreshing, false);
+    // A clock rollback must not extend the lifetime of the proof.
+    f.advanceMs(-1_000);
+    assert.equal((await f.callHealth(false)).body.firstSong, "not_ready");
   } finally {
     await f.runtime.dispose();
   }
@@ -644,10 +724,10 @@ test("Web2 /health returns immediately without inline config/RPC waits, coalesce
       now: () => nowMs,
     };
 
-    const callWeb2Health = async () => {
+    const callWeb2Health = async (wait = false) => {
       const res = await withFailTimeout(
         communityFetch(
-          new Request(`${origin}/health`),
+          new Request(`${origin}/health${wait ? "?firstSong=wait" : ""}`),
           {
             ...baseEnv,
             LIVE_WAIT_UNTIL: (promise: Promise<unknown>) => {
@@ -669,6 +749,7 @@ test("Web2 /health returns immediately without inline config/RPC waits, coalesce
       assert.equal(cold1.status, 200);
       assert.equal(cold1.body.schema, "pirate.community-application/1");
       assert.equal(cold1.body.firstSong, "not_ready");
+      assert.equal(cold1.body.firstSongRefreshing, true);
       assert.equal(cold1.body.creatorConnection, "unavailable");
       assert.equal(cold1.body.danceOwnerContextExpiresAt, 1999999999);
       assert.equal(pending.length, 1);
@@ -676,6 +757,7 @@ test("Web2 /health returns immediately without inline config/RPC waits, coalesce
       const cold2 = await callWeb2Health();
       assert.equal(cold2.status, 200);
       assert.equal(cold2.body.firstSong, "not_ready");
+      assert.equal(cold2.body.firstSongRefreshing, true);
       assert.equal(pending.length, 1);
       assert.equal(freshConfigCalls, 0);
     } finally {
@@ -693,6 +775,13 @@ test("Web2 /health returns immediately without inline config/RPC waits, coalesce
       callsAfterWarmup,
       "warm Web2 /health must make zero config/RPC calls",
     );
+    nowMs += 61_000;
+    const afterIdle = await callWeb2Health(true);
+    assert.equal(afterIdle.body.firstSong, "ready");
+    assert.equal(afterIdle.body.firstSongCheck, "ready");
+    assert.equal(configCalls, callsAfterWarmup.configCalls + 1);
+    assert(rpcCalls > callsAfterWarmup.rpcCalls);
+    await withFailTimeout(Promise.all(pending.splice(0)), "web2 waitUntil");
   } finally {
     await runtime.dispose();
   }

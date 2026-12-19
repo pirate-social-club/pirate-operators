@@ -38,6 +38,16 @@ Exit `0` emits a single allowlisted JSON report on stdout. Exit `1` emits a sani
 - Private JSON records and their parent directories must be canonical, non-symlink, user-owned, and mode `0600`/`0700` (no group/other bits). Workerd/SQLite files inside mode `0700` protected directories must be canonical, non-symlink, single-link (`nlink === 1`), user-owned, and non-world-writable (accommodating workerd default umask inside `0700` roots while failing closed on links or insecure directories).
 - Outputs are strictly allowlisted. Backend secrets (`rpcTransportUrl` credentials, `keyAuthenticationFile`, `keyAgent`), `lease_token`, `signedTransaction` raw bytes, queue message bodies, lyrics, and raw provider receipts are never emitted.
 
+The Web2 launcher starts workerd with umask `0077` during initialization and serving. This protects new queue and database directories. Existing directories retain their original permissions. If inspection reports `insecure_file_or_directory` for `stateRoots.jobs` or `stateRoots.database`, check the root and nested directories against the signed paths and service UID. Inspection never changes permissions. Correct only individually verified directories under host administration and repeat the read-only check.
+
+## First song readiness
+
+Ordinary `GET /health` starts a background check when due and returns without waiting for public song reads. After idle, use `GET /health?firstSong=wait` to wait up to 15 seconds for the song check started by that request. A probe arriving during another request's check shares the result on a later read. It starts no additional work.
+
+`firstSong` is `ready` only after verification of the public index, lyrics and audio. The result expires 60 seconds from the start of the check. An observed publication invalidates it immediately in the current worker. A periodic check can start after 30 seconds while the earlier result remains valid. `firstSongRefreshing` reports work in progress in either case.
+
+When `firstSong` is `not_ready`, use `firstSongCheck` to interpret the result. `checking` means a check is underway. `unchecked` means there is no current result or active check. `empty` means the confirmed public index has no visible songs. `unavailable` means verification could not finish successfully. Empty and failed checks back off for ten seconds. Read health again after a pending check completes. A health probe never requests another publication.
+
 ## Offline default vs explicit `--chain-read`
 
 - Offline by default: no network or RPC traffic occurs. `installation.installEnrollmentSafeBlock` reports the install-time snapshot recorded in `web2-original.json` and is never substituted for a live safe head. `safeHead.status` is `offline_not_checked`.

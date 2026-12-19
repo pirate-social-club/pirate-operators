@@ -153,6 +153,7 @@ async function createSignedFixture(
     root,
     stateRoot,
     binding: { policy, trust, lease },
+    signed: (candidate: Web2RuntimeBindingPolicy) => signRecord(candidate, trust, signingDer),
     async cleanup() {
       await rm(root, { recursive: true, force: true });
     },
@@ -438,4 +439,121 @@ test("custody check refuses tampered static bindings in wizard mode", async () =
     () => verifyWeb2TelegramSecretCustody(tamperedStaticSecret),
     /web2_telegram_wizard_managed_static_secret_refused/,
   );
+});
+
+test("installed upgrade owns the connected Telegram socket only under the same Wizard custody", async (t) => {
+  const { writeFile } = await import("node:fs/promises");
+  const { openUpgradeTelegram } = await import("../deploy/linux/web2-upgrade-telegram.ts");
+  const { waitForCommunityTelegramSocket } = await import("../deploy/linux/community-telegram-socket.ts");
+  const f = await createSignedFixture({
+    schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed",
+    stateRoot: "/var/lib/pirate/telegram", apiOrigin: "https://policy-api.example",
+  });
+  t.after(() => f.cleanup());
+  const { trust, lease, policy } = f.binding;
+  const { installationId, graph } = policy.body;
+  const { transport, seenUrls } = makeRecordingTransport();
+  const initial = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
+  try {
+    await exerciseBootstrapRoundtrip(initial);
+  } finally {
+    await initial.close();
+  }
+  const calls = seenUrls.length;
+  const serviceConfigurationFile = join(f.root, "web2-local-installation.json");
+  const runtimeProfileFile = join(f.root, "runtime.json");
+  const controlDirectory = join(f.root, "lease");
+  const save = (path: string, data: unknown) => writeFile(path, JSON.stringify(data), { mode: 0o600 });
+  await mkdir(join(f.root, "service-secrets"), { mode: 0o700 });
+  await save(serviceConfigurationFile, { schema: "pirate.web2-local-installation/1", trust, runtimeProfileFile });
+  await save(runtimeProfileFile, {
+    installationId, wizardDirectory: f.stateRoot, pairingNonceDirectory: join(f.root, "nonce"),
+    frontPort: 17631, innerPort: 17632, backendConfigurationFile: join(graph.releaseRoot, "source/backend.ts"),
+  });
+  const backend = {
+    schema: "pirate.production-web2-bootstrap/1", trust, installationId, controlDirectory,
+    wizardDirectory: f.stateRoot, bindingPolicy: policy,
+  };
+  const backendFile = join(f.root, "service-secrets/backend.json");
+  const expected = { botId: TEST_BOT_ID, generation: 1 };
+  const input = { serviceConfigurationFile, controlDirectory, lease, trust, policies: [policy], expected };
+  await save(backendFile, { ...backend, wizardDirectory: f.root });
+  await assert.rejects(openUpgradeTelegram(input), /web2_upgrade_telegram_binding_changed/);
+  await save(backendFile, backend);
+  const unavailable = () => assert.rejects(
+    waitForCommunityTelegramSocket(graph.readbackKeyFile, { timeoutMs: 50 }),
+    /community_telegram_socket_required|ECONNREFUSED/,
+  );
+  await unavailable();
+  await assert.rejects(openUpgradeTelegram({ ...input, expected: { ...expected, generation: 2 } }), /web2_upgrade_telegram_custody/);
+  await assert.rejects(openUpgradeTelegram({ ...input, expected: { ...expected, botId: "123456" } }), /web2_upgrade_telegram_custody/);
+  await assert.rejects(openUpgradeTelegram({ ...input, expected: undefined }), /web2_upgrade_telegram_custody/);
+  const current = policy.body.telegram;
+  assert(current?.enabled && current.mode === "wizard-managed");
+  const redirected = f.signed({ ...policy.body, generation: 2,
+    telegram: { ...current, apiOrigin: "https://other.example" } });
+  await assert.rejects(openUpgradeTelegram({ ...input, policies: [policy, redirected] }), /web2_upgrade_telegram_binding_changed/);
+  const { rename, readFile } = await import("node:fs/promises");
+  for (const [file, wrong] of [
+    [initial.setup.generationTokenPath(1), TEST_BOT_CREDENTIAL.replace(TEST_BOT_ID, "1234567")],
+    [initial.setup.generationTokenPath(1), "bad"],
+    [initial.setup.generationSecretPath(1), "bad"],
+  ] as const) {
+    const delivered = await readFile(initial.setup.tokenPath);
+    const webhook = await readFile(initial.setup.secretPath);
+    const bytes = await readFile(file);
+    try {
+      await writeFile(file, wrong);
+      await assert.rejects(openUpgradeTelegram(input, { transport }), /web2_upgrade_telegram_custody/);
+      assert((await readFile(initial.setup.tokenPath)).equals(delivered));
+      assert((await readFile(initial.setup.secretPath)).equals(webhook));
+      await unavailable();
+    } finally {
+      await writeFile(file, bytes);
+    }
+  }
+  for (const file of [initial.setup.statePath, initial.setup.generationTokenPath(1), initial.setup.generationSecretPath(1)]) {
+    await rename(file, file + ".aside");
+    try {
+      await assert.rejects(openUpgradeTelegram(input), /web2_upgrade_telegram_custody/);
+      await unavailable();
+    } finally {
+      await rename(file + ".aside", file);
+    }
+  }
+  const owner = await openUpgradeTelegram(input, { transport });
+  assert(owner);
+  try {
+    const socket = await waitForCommunityTelegramSocket(graph.readbackKeyFile);
+    const response = await fetchCommunityTelegramSocket(socket, new Request("https://telegram.internal/v1/active"));
+    assert.equal(response.status, 200);
+    const active = await response.json() as { botId: string; generation: number };
+    assert.equal(active.botId, TEST_BOT_ID);
+    assert.equal(active.generation, 1);
+    assert.equal(seenUrls.length, calls);
+  } finally {
+    await owner.close();
+  }
+  await unavailable();
+
+  // Enabling Telegram uses the signed successor. Rolling back to a release
+  // without the bot must not create a socket or a new custody directory.
+  const { telegram: _off, ...off } = policy.body;
+  const disabled = f.signed(off);
+  const successor = f.signed({ ...policy.body, generation: 2 });
+  await save(backendFile, { ...backend, bindingPolicy: disabled });
+  const changing = { ...input, policies: [disabled, successor], expected: { disconnected: true as const, generation: 0 } };
+  await rename(initial.setup.directory, initial.setup.directory + ".aside");
+  assert.equal(await openUpgradeTelegram({ ...changing, usePrior: true }), undefined);
+  await unavailable();
+  const enabled = await openUpgradeTelegram(changing, { transport });
+  assert(enabled);
+  try {
+    const probe = await fetchCommunityTelegramSocket(enabled.socketPath, new Request("https://telegram.internal/v1/active"));
+    assert.equal(probe.status, 404);
+    assert.equal(seenUrls.length, calls);
+  } finally {
+    await enabled.close();
+  }
+  await assert.rejects(openUpgradeTelegram({ ...changing, policies: [successor, disabled] }), /web2_upgrade_telegram_binding_changed/);
 });

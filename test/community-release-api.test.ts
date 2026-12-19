@@ -7,6 +7,8 @@ import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { CommunityError } from "../packages/community/common.ts";
+import { communityFetch, communityQueue, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
+import { firstSong } from "../services/first-song-profile.ts";
 import { communityReleaseApi } from "../services/community-release-api.ts";
 import {
   runCommunityJob,
@@ -355,6 +357,53 @@ test("authenticated release HTTP retains one upload/job through reload and queue
     );
     assert.equal(range!.status, 206);
     assert.equal((await range!.arrayBuffer()).byteLength, 10);
+    // The queue can observe publication while an earlier health proof is
+    // still warm. Recheck the public bytes before claiming readiness again.
+    const pending: Promise<unknown>[] = [];
+    const healthEnv = {
+      ...env,
+      APPLICATION_PROFILE_HASH: "0x" + "a".repeat(64),
+      PLAN_ID: firstSong.planId,
+      LIVE_WAIT_UNTIL: (task: Promise<unknown>) => pending.push(task),
+    } as unknown as CommunityEnv;
+    let lyricsAvailable = true;
+    const ports: CommunityDependencies = {
+      deployment: {
+        ...firstSong, origin: context.origin,
+        directoryProfile: { ...firstSong.directoryProfile, communityId: context.communityId },
+      },
+      configuration: async () => configuration,
+      creatorHealth: async () => false,
+      verifyLogin: verifyLoginOffline,
+      releaseRuntime: () => f.ports,
+      publicReads: {
+        ...publicPorts,
+        transport: request => lyricsAvailable ? publicPorts.transport(request) : unavailableLyrics.transport(request),
+      },
+    };
+    const health = async () => {
+      const response = await communityFetch(new Request(context.origin + "/health"), healthEnv, ports);
+      assert.equal(response.status, 200);
+      return await response.json() as { firstSong: string; firstSongRefreshing: boolean; firstSongCheck: string };
+    };
+    assert.equal((await health()).firstSong, "not_ready");
+    await Promise.all(pending.splice(0));
+    assert.equal((await health()).firstSong, "ready");
+    lyricsAvailable = false;
+    let acknowledged = false;
+    await communityQueue({ messages: [{
+      body: { jobId: sealed.jobId },
+      ack() { acknowledged = true; },
+      retry() { assert.fail("published job retried"); },
+    } as unknown as Message<{ jobId: string }>] }, healthEnv, ports);
+    assert(acknowledged);
+    const refreshing = await health();
+    assert.equal(refreshing.firstSong, "not_ready");
+    assert.equal(refreshing.firstSongRefreshing, true);
+    await Promise.all(pending.splice(0));
+    const afterFailure = await health();
+    assert.equal(afterFailure.firstSong, "not_ready");
+    assert.equal(afterFailure.firstSongCheck, "unavailable");
     await recoverCommunityJobs(f.community.db, jobs);
     await runCommunityJob(f.ports, jobs, sealed.jobId);
     assert.equal(f.posts.broadcasts(), 1);

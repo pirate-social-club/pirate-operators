@@ -10,6 +10,7 @@
  *    another evidence directory.
  * 7. A stopped Docker daemon is reported as denied access. */
 import assert from "node:assert/strict";
+import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
@@ -154,7 +155,7 @@ async function provisionFixture(t: TestContext) {
     wizardDirectory: join(privateRoot, "wizard"),
     pairingNonceDirectory: join(privateRoot, "pairing"),
     bindingDirectory: join(privateRoot, "binding"),
-    nativeRuntimeDirectory: join(privateRoot, "native"),
+    nativeRuntimeDirectory: await provisionRuntime(t),
     web2SigningDirectory: join(privateRoot, "signing"),
     provisionStateDirectory: join(privateRoot, "provision"),
   };
@@ -231,7 +232,10 @@ async function provisionFixture(t: TestContext) {
             .map((name) => [name, join(privateRoot, "state-" + name)])),
         },
       },
-      target: { installationId: INSTALLATION, socket },
+      target: {
+        installationId: INSTALLATION, socket,
+        ...provisionApplication(releaseRoot, "sha256:" + "c".repeat(64), directories.bindingDirectory, directories.nativeRuntimeDirectory),
+      },
       ingress: {
         schema: "pirate.linux-public-ingress/1",
         origin,

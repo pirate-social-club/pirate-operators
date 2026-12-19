@@ -4,6 +4,8 @@
  * control lease, signed host/bootstrap policies, and the installed managed key
  * agent over Unix socket (no embedded private keys or fixture callbacks). */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Hex } from "viem";
@@ -15,6 +17,7 @@ import { communityIpfsTransport } from "../../services/community-deployment-prof
 import { privateFile } from "./backend-state.ts";
 import {
   readPrivateJSON,
+  readPrivateBytes,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -27,6 +30,7 @@ import {
 import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { openUpgradeTelegram, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import {
   endAbandonedWeb2UpgradeRenderers,
@@ -67,6 +71,7 @@ export interface Web2UpgradeOperationConfiguration {
   backupManifestPath?: string;
   expectedBackupManifestSha256?: string;
   readback?: Web2UpgradeReadbackExpectation;
+  expectedTelegram?: TelegramExpectation;
 }
 
 export type Web2UpgradeOperationAction =
@@ -116,6 +121,7 @@ export async function runWeb2UpgradeOperation(
     expectedBackupManifestSha256?: string;
     allowAbsentPreSwapSuccessor?: boolean;
   },
+  expectedOperationSha256?: string,
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
@@ -131,10 +137,12 @@ export async function runWeb2UpgradeOperation(
       action === "abort-restore-pre-swap",
     "web2_upgrade_cli_action_invalid",
   );
-  const cfg = await readPrivateJSON<Web2UpgradeOperationConfiguration>(
-    configurationFile,
-    16 * 1024 ** 2,
-  );
+  const operation = await readPrivateBytes(configurationFile, 16 * 1024 ** 2);
+  if (expectedOperationSha256 !== undefined) {
+    assert(createHash("sha256").update(operation).digest("hex") === expectedOperationSha256,
+      "web2_upgrade_operation_pin_mismatch");
+  }
+  const cfg = JSON.parse(operation.toString("utf8")) as Web2UpgradeOperationConfiguration;
   const row = object(cfg);
   exact(row, [
     "schema",
@@ -163,6 +171,7 @@ export async function runWeb2UpgradeOperation(
       ? ["expectedBackupManifestSha256"]
       : []),
     ...(Object.hasOwn(row, "readback") ? ["readback"] : []),
+    ...(Object.hasOwn(row, "expectedTelegram") ? ["expectedTelegram"] : []),
   ]);
   assert(
     cfg.schema === "pirate.linux-web2-upgrade-operation/1" &&
@@ -195,6 +204,11 @@ export async function runWeb2UpgradeOperation(
     });
   }
 
+  if (cfg.expectedTelegram !== undefined ||
+      web2TelegramPolicyIsWizardManaged(priorPolicy.telegram) ||
+      (cfg.successorPolicy && web2TelegramPolicyIsWizardManaged(verifyRecord(cfg.successorPolicy, cfg.trust).telegram))) {
+    assert(expectedOperationSha256, "web2_upgrade_operation_pin_required");
+  }
   const control = await acquireWeb2ServiceControl(
     cfg.controlDirectory,
     cfg.installationId,
@@ -212,6 +226,7 @@ export async function runWeb2UpgradeOperation(
         lease,
       })
     : undefined;
+  let telegram: Awaited<ReturnType<typeof openUpgradeTelegram>>;
   let keyClient: Awaited<ReturnType<typeof createManagedKeyClient>> | undefined;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined;
   let authentication: Buffer | undefined;
@@ -236,6 +251,15 @@ export async function runWeb2UpgradeOperation(
       });
     }
 
+    const openTelegram = () => openUpgradeTelegram({
+      usePrior: action === "rollback" || action === "restore-backup",
+      expected: cfg.expectedTelegram,
+      serviceConfigurationFile: cfg.serviceConfigurationFile,
+      controlDirectory: cfg.controlDirectory,
+      lease, trust: cfg.trust,
+      policies: cfg.successorPolicy ? [cfg.priorPolicy, cfg.successorPolicy] : [cfg.priorPolicy],
+    });
+    if (action !== "upgrade") telegram = await openTelegram();
     if (action === "rollback") {
       await rollbackStoppedWeb2Upgrade(
         {
@@ -342,6 +366,7 @@ export async function runWeb2UpgradeOperation(
       signal,
     );
     if (recovered.recovered) return recovered.outcome;
+    telegram = await openTelegram();
 
     assert(
       typeof cfg.keyAuthenticationFile === "string" &&
@@ -492,7 +517,11 @@ export async function runWeb2UpgradeOperation(
     authentication?.fill(0);
     if (authFile) await authFile.close().catch(() => {});
     keyClient?.dispose();
-    await control.closeControl();
+    try {
+      await telegram?.close();
+    } finally {
+      await control.closeControl();
+    }
   }
 }
 
@@ -502,6 +531,7 @@ if (
 ) {
   const args = process.argv.slice(2);
   let configArg: string | undefined;
+  let operationDigest: string | undefined;
   let actionArg: string | undefined;
   let backupArg: string | undefined;
   let expectedDigestArg: string | undefined;
@@ -516,6 +546,7 @@ if (
     const value = args[i + 1];
     assert(typeof value === "string" && value.length > 0, "web2_upgrade_cli_args_invalid");
     if (flag === "--config") configArg = value;
+    else if (flag === "--operation-sha256" && operationDigest === undefined) operationDigest = value;
     else if (flag === "--action") actionArg = value;
     else if (flag === "--backup") backupArg = value;
     else if (flag === "--expected-manifest-sha256") expectedDigestArg = value;
@@ -533,7 +564,7 @@ if (
         actionArg === "status" ||
         actionArg === "restore-backup" ||
         actionArg === "abort-restore-pre-swap"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap> [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor]",
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -556,6 +587,7 @@ if (
               : {}),
           }
         : undefined,
+      operationDigest,
     );
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {

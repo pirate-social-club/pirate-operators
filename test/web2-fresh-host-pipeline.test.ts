@@ -3,6 +3,7 @@
 // are fixtures. No installed code runs and there is no running host service.
 // Never install a unit, contact a provider or start the application here.
 import assert from "node:assert/strict";
+import { provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
 import { execFile } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
@@ -353,7 +354,7 @@ async function syntheticRegistration(root: string, publisher: `0x${string}`) {
     commitment: packet.commitment, sealDigest: hashJson(packet) };
 }
 
-async function syntheticHost(root: string, issuer: Web2HostIssuerPublic) {
+async function syntheticHost(root: string, issuer: Web2HostIssuerPublic, nativeRuntimeDirectory: string) {
   const state = join(root, "host"), roleDirectory = join(root, "roles"), channel = join(root, "k");
   const release = join(root, "release"), binding = join(state, "binding");
   for (const path of [state, roleDirectory, join(channel, "socket"), join(channel, "control"), join(root, "out")]) {
@@ -389,7 +390,7 @@ async function syntheticHost(root: string, issuer: Web2HostIssuerPublic) {
     },
     binding: {
       currentAdmissionFile: join(binding, "current-admission.json"),
-      nativeRuntimeDirectory: join(state, "native"), hostFingerprint: hash("host"),
+      nativeRuntimeDirectory, hostFingerprint: hash("host"),
       graph: {
         installationId, durableScope: scope, releaseRoot: release, schemaPath: join(release, "workerd.capnp"),
         stateRoots: { configuration: binding, database: join(state, "db"), objects: join(state, "objects"),
@@ -411,10 +412,13 @@ async function syntheticHost(root: string, issuer: Web2HostIssuerPublic) {
           key: "application", name: "offline", roles: ["application"], ingress: true, network: "offline",
           imageId: bootstrapBody.imageId, user: "1000:1000", configurationDigest: hash("offline container"),
           argv: [join(release, "toolchain/node"), join(release, "full-launch.mjs"), join(binding, "web2-launch.json")],
-          mounts: [{ source: binding, target: binding, readOnly: true }],
+          mounts: [
+            { source: binding, target: binding, readOnly: true },
+            { source: nativeRuntimeDirectory, target: nativeRuntimeDirectory, readOnly: false },
+          ],
           ports: [{ ip: "127.0.0.1", host: 18443, container: 8443 }],
         }],
-        allowedReadOnlyRoots: [release], allowedWritableRoots: [state],
+        allowedReadOnlyRoots: [release, binding], allowedWritableRoots: [state, nativeRuntimeDirectory],
       },
       ingress: {
         schema: "pirate.linux-public-ingress/1", origin: "https://community.example",
@@ -440,6 +444,9 @@ async function deliverToStoppedHost(root: string, provisioned: Provisioned, deli
   const paths = provisioned.diagnostics.paths;
   const { cfg, bootstrapBody, bindingPolicy, policy } =
     await validateProductionWeb2BootstrapConfiguration(await readPrivateJSON(paths.backend));
+  const runtime = bindingPolicy.nativeRuntimeDirectory;
+  assert.deepEqual(bindingPolicy.target.containers[0]!.mounts.filter(m => m.target === runtime),
+    [{ source: runtime, target: runtime, readOnly: false }]);
   const report = await invoke<Web2HostInspectionReport>(root, "inspect", paths.localInstallation);
   assert.equal(report.readOnly, true);
   assert.equal(report.chainReadEnabled, false);
@@ -600,7 +607,7 @@ test("fresh host CLIs share issuer trust, provisioned records and a supervised s
   assert.deepEqual(issuer, initialized);
   assert.equal(issuer.issuerDigest, canonicalPublicKeyIdentity(issuer.trust));
 
-  const { host, shipmentInputs, delivery } = await syntheticHost(root, issuer);
+  const { host, shipmentInputs, delivery } = await syntheticHost(root, issuer, await provisionRuntime(t));
   // Provisioning reads only the ownership and mode of this stand-in for Docker.
   const dockerSocket = host.bindingPolicyBody.target.socket;
   await new Promise<void>((resolve, reject) => {
