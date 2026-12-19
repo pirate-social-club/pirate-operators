@@ -41,6 +41,7 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { deriveMaintenanceTransition } from "../deploy/linux/web2-maintenance-transition.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import {
@@ -542,7 +543,6 @@ test("real managed key channel serve + authenticated secret read + profile signi
 
   // A legacy installation can carry the same Live policy forward only if it
   // was already present in the signed release for its admitted generation.
-  const { applyWeb2LiveToGraph } = await import("../deploy/linux/web2-live-release.ts");
   const launchFile = join(successor.bindingDirectory, "web2-launch.json");
   const legacyGraph = {
     ...f.policyBody.graph, directoryRuntimeBinding: "{}",
