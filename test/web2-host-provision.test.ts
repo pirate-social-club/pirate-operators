@@ -7,6 +7,9 @@ import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
+import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
+import { rewardTestProfile } from "./manual-rewards-fixture.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { assertBeeContinuity, beeCheckPath, beeState, type BeePack } from "../deploy/linux/web2-bee-pack.ts";
 import { stageBeePayload } from "../deploy/linux/web2-bee-payload.ts";
@@ -411,6 +414,90 @@ async function createProvisionFixture(t: test.TestContext) {
   await writeConfig(config);
 
   return { root, privateRoot, keyAgentDir, systemdRoot, issuer, managedIssuer, config, configPath, writeConfig };
+}
+
+for (const slot of ["privatePractice", "privatePracticeTemplate"] as const) {
+  test(`Quicknet ${slot} requires the publisher as Karaoke issuer before any signing state`, async (t) => {
+    const f = await createProvisionFixture(t);
+    const { bindingPolicyBody: policy, roles, directories: d } = f.config;
+    const address = (digit: string): `0x${string}` => `0x${digit.repeat(40)}`;
+    roles.publisherCustody.publisher = address("A");
+    policy.publisherCustody = { ...roles.publisherCustody };
+    if (slot === "privatePracticeTemplate") policy.preassignedCommunityKey = `0x${"4".repeat(64)}`;
+
+    const token = address("1");
+    const controller = address("2");
+    const selection: NonNullable<typeof policy.privatePractice> = {
+      schema: "pirate.web2-private-practice-policy/1",
+      learning: {
+        study: true, karaoke: true, contract: address("3"), releaseHash: `0x${"5".repeat(64)}`,
+        speechAdmission: {
+          keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0,
+        },
+        speechBudget: { service: "operator", className: "SpeechBudget" },
+        karaokeOperator: {
+          service: "operator", address: address("6"), communityAddress: controller,
+          paymentChainId: 6343, signatureChainId: 6343, paymentToken: token, rpcUrl: f.config.rpcTransportUrl,
+          signerKeyFile: join(f.privateRoot, "karaoke.key"), operatorKeyFile: join(f.privateRoot, "operator.key"),
+          quoteValidFrom: 1_700_000_000, quoteValidUntil: 2_000_000_000,
+        },
+      },
+      rewards: {
+        profile: {
+          ...rewardTestProfile, mode: "quicknet-6343", ticketWallet: "", token, rpcUrl: f.config.rpcTransportUrl,
+          programId: `0x${"9".repeat(64)}`,
+          quicknet: {
+            numerator: "1", denominator: "2", prizeAtomic: "500",
+            delayMs: 600_000, sealMarginMs: 60_000, verifierCodeHash: quicknetRuntimePin,
+          },
+        },
+      },
+    };
+    policy[slot] = selection;
+    const operator = selection.learning!.karaokeOperator;
+    const chooseIssuer = (issuer: typeof operator.issuerAddress) => {
+      if (issuer) operator.issuerAddress = issuer;
+      else delete operator.issuerAddress;
+      selection.rewards!.profile.resultSourceHash = quicknetOffchainSource({
+        operator: operator.address, issuer: issuer ?? roles.publisherCustody.publisher,
+        contract: selection.learning!.contract, token,
+      });
+    };
+    const collectSignature = t.mock.fn(async () => null);
+    // The fixture already owns the binding and native runtime directories.
+    // All signing events live under provisionStateDirectory/attempts.
+    const absent = [
+      d.serviceDirectory, d.controlDirectory, d.wizardDirectory, d.pairingNonceDirectory,
+      d.web2SigningDirectory, d.provisionStateDirectory, policy.ingress.dataDirectory,
+      ...Object.values(policy.graph.stateRoots).filter(path => path !== d.bindingDirectory),
+    ];
+    for (const issuer of [address("c"), undefined]) {
+      chooseIssuer(issuer);
+      await f.writeConfig();
+      for (const action of ["prepare", "provision", "status"] as const) {
+        await assert.rejects(runWeb2HostProvision(f.configPath, action, { collectSignature }),
+          /web2_quicknet_publication_authority_conflict/);
+        assert.equal(collectSignature.mock.callCount(), 0);
+        for (const path of absent) await assert.rejects(lstat(path), { code: "ENOENT" });
+      }
+    }
+
+    // Provisioning declares a publisher even when the policy defers custody
+    // to the managed registration.
+    delete policy.publisherCustody;
+    chooseIssuer(address("c"));
+    await f.writeConfig();
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"),
+      /web2_quicknet_publication_authority_conflict/);
+    await assert.rejects(lstat(d.provisionStateDirectory), { code: "ENOENT" });
+    policy.publisherCustody = { ...roles.publisherCustody };
+
+    // Same publisher, different hex casing. The operator remains distinct.
+    chooseIssuer(address("a"));
+    await f.writeConfig();
+    const prepared = await runWeb2HostProvision(f.configPath, "prepare") as { signingRequests: Record<string, string> };
+    assert(prepared.signingRequests["binding-policy"]);
+  });
 }
 
 test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {

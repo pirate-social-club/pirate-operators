@@ -258,6 +258,22 @@ async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
     row.statements.join("") === row.sql, refusal);
 }
 
+/** Check a declared publisher before provisioning creates signing requests.
+ * Older installations can resolve custody from the managed registration. */
+export function requireQuicknetPublisher(
+  policy: Pick<Web2RuntimeBindingPolicy, "publisherCustody" | "privatePracticeTemplate" | "privatePractice">,
+) {
+  if (!policy.publisherCustody) return;
+  const { publisher } = policy.publisherCustody;
+  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
+    if (selection?.rewards?.profile.mode !== "quicknet-6343") continue;
+    const issuer = selection.learning?.karaokeOperator?.issuerAddress;
+    assert(typeof issuer === "string" && /^0x[0-9a-fA-F]{40}$/.test(issuer) &&
+      typeof publisher === "string" && issuer.toLowerCase() === publisher.toLowerCase(),
+      "web2_quicknet_publication_authority_conflict");
+  }
+}
+
 /** Refuse a signed host policy whose opt-in features this release cannot run.
  * An in-place upgrade checks this before stopping the running generation, so
  * its control service cannot refuse the same policy afterwards. */
@@ -270,12 +286,7 @@ export async function validateWeb2PolicyFeatures(
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
     await requireFreshQuicknetMigration(bootstrap);
   }
-  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice]) {
-    if (selection?.rewards?.profile.mode !== "quicknet-6343" || !policy.publisherCustody) continue;
-    const issuer = selection.learning?.karaokeOperator.issuerAddress;
-    assert(issuer && issuer.toLowerCase() === policy.publisherCustody.publisher.toLowerCase(),
-      "web2_quicknet_publication_authority_conflict");
-  }
+  requireQuicknetPublisher(policy);
   assertNoDirectQuicknetAuthority(policy.graph);
   assertNoDirectTelegramGraphBindings(policy.graph);
   if (policy.telegram) validateWeb2TelegramPolicy(policy.telegram);

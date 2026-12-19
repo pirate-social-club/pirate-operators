@@ -41,7 +41,7 @@ import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-chan
 import { publicIngressFrom } from "./public-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
-import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { requireQuicknetPublisher, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
 import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
 
@@ -942,6 +942,7 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   if (cfg.bindingPolicyBody.publisherCustody) {
     assert.deepEqual(cfg.bindingPolicyBody.publisherCustody, publisherCustody, "web2_provision_role_custody_mismatch");
   }
+  requireQuicknetPublisher({ ...cfg.bindingPolicyBody, publisherCustody });
   const d = cfg.directories;
   assert.equal(cfg.bindingPolicyBody.installationId, cfg.installationId, "web2_provision_installation_id_mismatch");
   assert.equal(cfg.bindingPolicyBody.graph.installationId, cfg.installationId, "web2_provision_installation_id_mismatch");
