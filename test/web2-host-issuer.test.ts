@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -293,6 +293,7 @@ async function createIssuerAndHostFixture(t: test.TestContext) {
         durableScope: "d".repeat(64),
         releaseRoot,
         requiredRoles: ["application", "queue", "maintenance"],
+        applicationBindings: [], secretBindings: [], actors: [],
         tls: { certificateFile: serverCertFile, keyFile: serverKeyFile },
         stateRoots: {
           configuration: bindingDirectory,
@@ -406,17 +407,29 @@ test("init and public enforce private 0700/0600 custody, root disjointness, no o
     { stdout: (line) => initOut.push(line) },
   );
   assert.equal(initRes.ok, true);
-  const initJson = JSON.parse(initOut.join(""));
-  assert.equal(initJson.trust.keyId, "issuer-cli-1");
-  assert.equal(initJson.issuerDigest, canonicalPublicKeyIdentity(initJson.trust));
-  assert(!/private|pkcs8|der/i.test(initOut.join("")));
-
   // Verify exact file modes: 0700 dir, 0600 DER PKCS8 private key, 0600 public metadata
   const dirStat = await lstat(issuerDir);
   assert.equal(dirStat.mode & 0o777, 0o700);
   const keyStat = await lstat(join(issuerDir, "issuer-ed25519.pkcs8.der"));
   assert.equal(keyStat.mode & 0o777, 0o600);
   const keyBytesBefore = await readFile(join(issuerDir, "issuer-ed25519.pkcs8.der"));
+
+  // A valid Base64 public key can contain "der". Compare every byte without logging unexpected output.
+  const key = createPrivateKey({ key: keyBytesBefore, format: "der", type: "pkcs8" });
+  assert.equal(key.asymmetricKeyType, "ed25519");
+  const trust = {
+    keyId: "issuer-cli-1",
+    spki: createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64"),
+  };
+  const expectedOutput = JSON.stringify({
+    schema: "pirate.web2-host-issuer-public/1",
+    trust,
+    issuerDigest: canonicalPublicKeyIdentity(trust),
+  }) + "\n";
+  assert(initOut.join("") === expectedOutput, "issuer_init_public_output_mismatch");
+  const initJson = JSON.parse(initOut.join(""));
+  assert.equal(initJson.trust.keyId, "issuer-cli-1");
+  assert.equal(initJson.issuerDigest, canonicalPublicKeyIdentity(initJson.trust));
 
   // Re-init refuses without overwriting private key
   await assert.rejects(
@@ -431,6 +444,7 @@ test("init and public enforce private 0700/0600 custody, root disjointness, no o
     stdout: (line) => pubOut.push(line),
   });
   assert.equal(pubRes.ok, true);
+  assert(pubOut.join("") === expectedOutput, "issuer_public_output_mismatch");
   const pubJson = JSON.parse(pubOut.join(""));
   assert.deepEqual(pubJson.trust, initJson.trust);
   assert.equal(pubJson.issuerDigest, initJson.issuerDigest);

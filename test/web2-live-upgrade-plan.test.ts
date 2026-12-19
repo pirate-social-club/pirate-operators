@@ -35,7 +35,7 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-function loadRealMigrations(liveSwarm: boolean): MigrationPlanEntry[] {
+function loadRealMigrations(liveSwarm: boolean, quicknet = false): MigrationPlanEntry[] {
   const allNames = readdirSync(MIGRATIONS_DIR).sort();
   const selectedNames = communityMigrations(allNames, {
     rewards: true,
@@ -47,6 +47,7 @@ function loadRealMigrations(liveSwarm: boolean): MigrationPlanEntry[] {
     privateDance: true,
     studyGraderV5: true,
     liveSwarm,
+    quicknet,
   });
   return JSON.parse(
     execFileSync(
@@ -206,6 +207,23 @@ test("plans real 23->24 migration gen-1 to gen-2 Live upgrade for Topology A (:4
     "https://gateway.live.example:8444",
   ]);
   assert.notEqual(resultB.planDigest, firstA.planDigest);
+});
+
+test("the paired append requires the Live policy and reports both migrations", async () => {
+  const input = {
+    baseGraph: makeBaseGraph(60),
+    priorMigrations: loadRealMigrations(false),
+    successorMigrations: loadRealMigrations(true, true),
+    extraAllowedOrigins: ["https://bee.live.example"],
+  };
+  await assert.rejects(planWeb2LiveUpgrade({
+    ...input, successorLive: { schema: "pirate.web2-live-policy/1", enabled: false },
+  }), /web2_live_upgrade_policy_required_for_0029/);
+  const { plan } = await planWeb2LiveUpgrade({ ...input, successorLive: makeLivePolicy() });
+  assert.equal(plan.liveEnabled, true);
+  assert.equal(plan.migrationTransition.profileId, "live-quicknet-after-study-v1");
+  assert.deepEqual(plan.migrationTransition.appendedNames, ["0029_live.sql", "0030_quicknet.sql"]);
+  assert.deepEqual(plan.migrationTransition.allowedAlteredTables, ["reward_inventory"]);
 });
 
 test("enforces registered transition profiles without a 0029 ceiling and refuses disabling prior Live", async () => {

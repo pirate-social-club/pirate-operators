@@ -357,6 +357,7 @@ async function createProvisionFixture(t: test.TestContext) {
         durableScope: "d".repeat(64),
         releaseRoot,
         requiredRoles: ["application", "queue", "maintenance"],
+        applicationBindings: [], secretBindings: [], actors: [],
         tls: { certificateFile: serverCertFile, keyFile: serverKeyFile },
         stateRoots: {
           configuration: bindingDirectory,

@@ -54,11 +54,24 @@ const STUDY_GRADER_V5_ENTRY = {
   sha256: STUDY_GRADER_V5_MIGRATION_SHA256,
 } as const;
 
+export const LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID = "live-quicknet-after-study-v1";
+
+const LIVE_AFTER_STUDY_ENTRY = {
+  name: "0029_live.sql",
+  sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
+} as const;
+
+const QUICKNET_ENTRY = {
+  name: "0030_quicknet.sql",
+  sha256: "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627",
+} as const;
+
 /** Bounded supported append-only migration profiles:
  * - private-dance-v1: 0022 + 0023 (pre-PR-139 privateDance)
  * - private-dance-rewards-expiry-v1: 0022 + 0023 + 0024 (current main privateDance + reward claim expiry)
  * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance)
  * - live-after-study-v1: 0029 only, after Study v5 without legacy Live
+ * - live-quicknet-after-study-v1: 0029 + 0030 on Study v5 with reward inventory
  * - study-grader-v5-v1: 0028 only, on an installation that is otherwise current
  * - the two 0024 profiles again, each followed by 0028 */
 export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyMigrationProfile> =
@@ -89,10 +102,13 @@ export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyM
       id: "live-after-study-v1",
       privateDance: "inherited",
       allowedAlteredTables: [],
-      migrations: [{
-        name: "0029_live.sql",
-        sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
-      }],
+      migrations: [LIVE_AFTER_STUDY_ENTRY],
+    },
+    {
+      id: LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID,
+      privateDance: "inherited",
+      allowedAlteredTables: ["reward_inventory"],
+      migrations: [LIVE_AFTER_STUDY_ENTRY, QUICKNET_ENTRY],
     },
     {
       id: "study-grader-v5-v1",
@@ -612,6 +628,20 @@ function verifyReviewedStudyGraderV5Statements(
     refuse();
 }
 
+// The SQL digest pins the file. Check the split that D1 actually executes too.
+function verifyQuicknetStatements(statements: readonly string[]) {
+  const [funding, audit, slots] = statements;
+  if (
+    statements.length !== 3 ||
+    funding !== "ALTER TABLE reward_inventory ADD COLUMN funding_high TEXT;" ||
+    audit !== "\nALTER TABLE reward_inventory ADD COLUMN audit_high TEXT;" ||
+    !slots
+  ) throw Error("web2_upgrade_non_additive_migration_statement");
+  const created = parseTopLevelAdditiveSqlStatement(slots, 30);
+  if (created.kind !== "table" || created.objectName !== "reward_anchor_slots")
+    throw Error("web2_upgrade_non_additive_migration_statement");
+}
+
 function parseMigrationNumericPrefix(name: string): number {
   const m = /^(\d{4})_[A-Za-z0-9_]+\.sql$/.exec(name);
   if (!m) throw Error("web2_upgrade_migration_not_pure_append");
@@ -658,7 +688,7 @@ async function verifyMigrationEntries(
  *   1. Exact match against a bounded reviewed append-only profile, AND
  *   2. Top-level parsed additive SQL verification of every statement in every
  *      appended migration (including proper CREATE TRIGGER BEGIN..END parsing),
- *      or the exact statements of a reviewed 0024 or 0028. */
+ *      or the exact statements of a reviewed 0024, 0028 or 0030. */
 export async function validateAppendOnlyMigrationTransition(
   priorPrefix: ReadonlyArray<{ name: string; sha256: string }>,
   successorMigrations: readonly MigrationPlanEntry[],
@@ -707,7 +737,14 @@ export async function validateAppendOnlyMigrationTransition(
   );
   if (
     !matchedProfile ||
-    (matchedProfile.id === "live-after-study-v1" &&
+    (matchedProfile.id === LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID &&
+      (!priorPrefix.some((m) => m.name === "0011_manual_rewards.sql" &&
+        m.sha256 === "7de556f8d9619f17eef00f982e5bc483bc15b46afb51967972b1815b2acef7eb") ||
+       !priorPrefix.some((m) => m.name === "0014_reward_closure_snapshots.sql" &&
+        m.sha256 === "f473e9aa10574255000a3cb9632d887aeb0b03cfc50546ccadf45ed5c521666d") ||
+       !priorPrefix.some((m) => m.name === REWARD_CLAIM_EXPIRY_ENTRY.name &&
+        m.sha256 === REWARD_CLAIM_EXPIRY_ENTRY.sha256))) ||
+    (matchedProfile.migrations[0]?.name === LIVE_AFTER_STUDY_ENTRY.name &&
       (priorPrefix.at(-1)?.name !== STUDY_GRADER_V5_ENTRY.name ||
         priorPrefix.at(-1)?.sha256 !== STUDY_GRADER_V5_ENTRY.sha256 ||
         priorPrefix.some((m) => /^002[567]_/.test(m.name))))
@@ -716,6 +753,10 @@ export async function validateAppendOnlyMigrationTransition(
   }
 
   for (const migration of appended) {
+    if (migration.name === QUICKNET_ENTRY.name) {
+      verifyQuicknetStatements(migration.statements);
+      continue;
+    }
     if (
       migration.name === REWARD_CLAIM_EXPIRY_MIGRATION_NAME &&
       migration.sha256 === REWARD_CLAIM_EXPIRY_MIGRATION_SHA256

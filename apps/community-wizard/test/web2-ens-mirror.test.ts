@@ -773,6 +773,12 @@ test("verifies signed admission, opens production mirror, derives successor mirr
       installationId: INSTALLATION_ID,
       durableScope: "66".repeat(32),
       releaseRoot: "/opt/pirate/release-1",
+      secretBindings: [],
+      actors: [],
+      maintenanceConfiguration: {
+        version: 1, scope: "66".repeat(32), name: "maintenance",
+        intervalSeconds: 300, retryDelaySeconds: 30, leaseMs: 120_000,
+      },
       allowedOrigins: [CANONICAL_ORIGIN],
       applicationBindings: [
         { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([fx.priorMirrorCid]) },
@@ -862,6 +868,7 @@ test("verifies signed admission, opens production mirror, derives successor mirr
     admissionBody,
     [fx.activeMirrorCid],
   );
+  assert.deepEqual(derived.successorPolicyBody.graph.maintenanceConfiguration, fakePolicy.graph.maintenanceConfiguration);
   const mirrorBinding = derived.successorPolicyBody.graph.applicationBindings.find(
     (b) => b.name === "COMMUNITY_MIRRORS_JSON",
   );
@@ -923,7 +930,8 @@ test("verifies signed admission, opens production mirror, derives successor mirr
     origin: CANONICAL_ORIGIN,
     bootstrapArtifactDigest: bootstrapBody.artifactDigest,
     bootstrapSourceDigest: bootstrapBody.sourceDigest,
-    graph: { installationId: INSTALLATION_ID },
+    graph: fakePolicy.graph,
+    target: fakePolicy.target,
     ingress: fakePolicy.ingress,
   };
   await assert.rejects(
