@@ -935,12 +935,11 @@ export function createSwarmLiveTransport(
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
     try {
       const state = await ensurePublication(broadcast, viewer !== undefined);
-      // Either sealed feed lookup can use the remaining budget. Only the first
-      // can trigger a retry, even if it fails while the retry is in flight.
-      const sealed = state.finalSequence !== undefined;
-      const onSlowFeed = sealed ? viewer?.onSlowFeed : undefined;
+      // A feed lookup can outlast the retry threshold. Keep it in flight
+      // until a verified result wins or the shared viewer budget expires.
+      const onSlowFeed = viewer?.onSlowFeed;
       const signal = viewer
-        ? viewerSignal(viewer, sealed ? PLAYLIST_READ_BUDGET_MS : VIEWER_READ_TIMEOUT_MS)
+        ? viewerSignal(viewer, PLAYLIST_READ_BUDGET_MS)
         : AbortSignal.timeout(20_000);
       const reader = bee.feed.makeReader(
         new Topic(state.feedTopic), key.publicKey().address(),
@@ -1573,7 +1572,7 @@ export function createSwarmLiveTransport(
       const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
       const first = downloadPlaylist(broadcast, { ...viewer, onSlowFeed });
       async function retry() {
-        // A slow sealed feed and a failed attempt share the same single retry.
+        // A slow feed and a failed attempt share the same single retry.
         if (await Promise.race([first, slow])) return null;
         if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline) return null;
         await sleep(PLAYLIST_RETRY_DELAY_MS);
