@@ -96,12 +96,22 @@ each attempt. Keep partial results for reconciliation.
 node deploy/linux/web2-release-shipment.ts --config /review/pack.json
 ```
 
-The new output contains `release-primary.tar` once for both byte-identical
+The default v1 output contains `release-primary.tar` once for both byte-identical
 builds, `release-build-manifest.json`, `image.tar`, `bootstrap-body.json` and
 `web2-release-shipment-cli.py`. The last file written is `shipment.json`, which
 binds the other five names, sizes and SHA-256 values. The unsigned bootstrap
 contains the file, authored source and execution maps. Build inputs, temporary
 paths, graph, roles, mode map, signatures and receipts stay outside it.
+
+For an approved Bee shipment, add `beePayload` to the pack input with the
+absolute private path to the reviewed Linux amd64 Bee 2.8.5 binary. This
+selects `pirate.web2-release-shipment/2`. The index also binds
+`bee-2.8.5-linux-amd64`, a non-executable file at mode `0400`.
+Keep the other six files at `0600`. The receiver remains a Python file
+in each inbox. Obtain its exact SHA-256 and the index SHA-256 independently
+for each release. A v1-only receiver cannot verify v2. Never replace the
+receiver inside an already indexed shipment or use the inbox to approve
+its own receiver.
 
 Independently review the output descriptor and receiver digests against the
 approved cut. The pack summary alone cannot establish provenance or validate
@@ -110,7 +120,8 @@ output before admitting transfer. Retain the original records unchanged.
 
 ## Receive and verify before loading
 
-Copy only the six files into an exclusively created private inbox. Recheck
+Copy exactly six files for v1 or seven for v2, including `shipment.json`,
+into an exclusively created private inbox. Preserve the specified modes. Recheck
 the source and destination bytes against the external review. Preserve a
 partial inbox and start another exclusive attempt if transfer is interrupted.
 Keep the inbox under exclusive custody until final readback. In a clean shell
@@ -123,6 +134,13 @@ printf '%s  %s\n' "$receiver_sha256" "$receiver" | /usr/bin/sha256sum --check -
 printf '%s  %s\n' "$shipment_sha256" "$inbox/shipment.json" | /usr/bin/sha256sum --check -
 /usr/bin/python3 -I -B "$receiver" verify "$inbox" "$shipment_sha256"
 ```
+
+For v2 also compare `beeBinarySha256` with the reviewed binary digest.
+For a fresh v2 installation, the full `bindingPolicyBody.liveClient` must
+include that `binarySha256` and the verified index digest as `shipmentSha256`.
+A fresh v1 import refuses a client selection. For an existing installation,
+follow [successor preparation](../../deploy/linux/README-web2-upgrade-prepare.md)
+after verification. The `import` and `check` actions below require generation one.
 
 Use Python 3.11 or newer with the standard library. Verification checks the
 single untagged Docker save manifest, config hash against the image ID,

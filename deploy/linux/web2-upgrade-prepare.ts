@@ -6,7 +6,7 @@
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
-import { assertBeeContinuity } from "./web2-bee-pack.ts";
+import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, readFile, realpath } from "node:fs/promises";
@@ -136,6 +136,8 @@ export interface Web2ApprovedReleaseRecord {
   installedReleaseRoot: string;
   targetDigest: string;
   parametersDigest: string;
+  /** Required only for an already shipped client on a distinct successor. */
+  beeShipmentSha256?: string;
   requiredControllerSigner: string;
   artifactDigest: Hex;
   sourceDigest: Hex;
@@ -962,6 +964,7 @@ function parseApprovedReleaseRecord(raw: unknown): Web2ApprovedReleaseRecord {
     "installedReleaseRoot",
     "targetDigest",
     "parametersDigest",
+    ...(Object.hasOwn(row, "beeShipmentSha256") ? ["beeShipmentSha256"] : []),
     "requiredControllerSigner",
     "artifactDigest",
     "sourceDigest",
@@ -994,6 +997,8 @@ function parseApprovedReleaseRecord(raw: unknown): Web2ApprovedReleaseRecord {
   );
   assertHex64(row.targetDigest, "web2_prepare_approval_record_invalid");
   assertHex64(row.parametersDigest, "web2_prepare_approval_record_invalid");
+  if (Object.hasOwn(row, "beeShipmentSha256"))
+    assertHex64(row.beeShipmentSha256, "web2_prepare_approval_record_invalid");
   assertAddress(
     row.requiredControllerSigner,
     "web2_prepare_approval_record_invalid",
@@ -1362,7 +1367,6 @@ function validatePolicyContinuityPreStop(
       409,
     );
   }
-  assertBeeContinuity(prior.liveClient, successor.liveClient);
   if (prior.live?.enabled) {
     insist(successor.live?.enabled, "web2_prepare_live_changed", 409);
   }
@@ -2342,6 +2346,20 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_owning_application_source_missing",
     409,
   );
+  const oldPin = priorPolicy.liveClient?.shipmentSha256;
+  const newPin = approval.beeShipmentSha256;
+  if (oldPin !== undefined) {
+    insist(newPin && newPin !== oldPin, "web2_prepare_bee_restage_required", 409);
+    insist(primary.archive.archiveSha256 === paired.archive.archiveSha256,
+      "web2_prepare_bee_paired_archive_mismatch", 409);
+    await verifyBeeShipment(priorBootstrap, oldPin);
+    // Derivation cloned the signed prior selection. Never accept a replacement client.
+    derived.successorPolicyBody.liveClient!.shipmentSha256 = newPin;
+  } else {
+    insist(newPin === undefined, "web2_prepare_bee_restage_unexpected", 409);
+  }
+  await verifyBeeSuccessor(priorPolicy, derived.successorPolicyBody,
+    derived.successorBootstrapBody, primary.archive.archiveSha256);
   validatePolicyContinuityPreStop(
     priorPolicy,
     derived.successorPolicyBody,

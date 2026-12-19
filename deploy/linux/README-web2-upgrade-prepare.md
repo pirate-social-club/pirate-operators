@@ -109,6 +109,32 @@ The external release approver computes three binding digests from the actual can
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
 3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit the Telegram property when absent. Normalize the other optional fields to `null` and use the normalized service speech selection.
 
+### Upgrading an already shipped Bee client
+
+Read the verified predecessor policy first. A v1 shipment or a descriptor without
+a signed shipment pin cannot enroll a client through upgrade. Keep the ordinary
+upgrade path for those installations. A pinned client needs both its retained
+v2 inventory and a distinct successor v2 inventory. Follow the
+[shipment verification procedure](../../docs/self-hosting/web2-release-shipment.md#receive-and-verify-before-loading)
+using each complete inbox's own independently pinned receiver. The three retained
+files alone are sufficient for the predecessor check during preparation.
+
+The predecessor and successor shipments are different releases. Obtain both
+build bundles of the successor from the release reviewer, including each
+build's original `build-inputs.json`, `built-artifacts.json`, web and Wizard
+lockfiles and the two distinct archive paths. Use the original byte-identical
+`release-primary.tar` and `release-paired.tar` for the two `archiveFile` entries
+instead of the compressed examples above. The v2 index binds the raw tar digest.
+The shipment transports only the primary tar. Keep all additional inputs outside
+the inbox. Use independently authenticated, restaging-capable successor tools
+for both preparation passes, issuance and execution.
+
+For an installation with a signed `liveClient.shipmentSha256`, retain the predecessor inventory for rollback. Have the independent approver verify a new v2 shipment against both byte-identical release archives and the exact successor bootstrap. Include the new lowercase SHA-256 of `shipment.json` as the top-level `beeShipmentSha256` in the signed release approval. Omit this field for all other installations. The approval cannot add, remove or change a client or replace its binary.
+
+Before preparing, use the independently pinned shipment receiver's `verify` action on the complete new inbox. The fresh importer is generation-one only. Stage an exact private copy of `shipment.json` and `bootstrap-body.json` (0600) and `bee-2.8.5-linux-amd64` (0400) in a new 0700 sibling of the successor release root named `bee-shipment-<beeShipmentSha256>`. Use the installation account, regular single-link files and no replacement of existing paths. On retry, verify existing bytes and modes. Preparation checks both inventories. Confirm the request preserves every client field except the approved shipment digest. Execution checks the new inventory again. This does not start Bee, replace the original provision descriptor or grant Live access.
+
+### Review and issue the successor records
+
 Omit `signedInputs` on the first pass. Have the reviewer pin the plan digest, the SHA-256 of the complete signing-request.json bytes, the independent release approval SPKI SHA-256 and both output paths. Keep these pins outside the writable preparation directory. Confirm the issuer and service are idle and exclude concurrent writers.
 
 Run the successor command from the independently authenticated extracted release. The generation 1 provisioning command cannot issue a successor.
