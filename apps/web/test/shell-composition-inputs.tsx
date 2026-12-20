@@ -55,7 +55,7 @@ const feed: CommunityFeed = {
       language: "en",
       rating: "general",
     },
-    audioUrl: `/fixture-audio/${id}.wav`,
+    audioUrl: "/storybook/silence.wav",
     postUrl: `/posts/${id}`,
     transactionHash: "offline-fixture-receipt",
     lyricsText: "Fixture lyric line",
@@ -78,7 +78,7 @@ const longTitleFeed: CommunityFeed = {
         declarationSource: "operator_declared",
         automatedContent: "deferred",
       },
-      audioUrl: "/fixture-audio/long-song-1.wav",
+      audioUrl: "/storybook/silence.wav",
       postUrl: "/#song-long-song-1",
       transactionHash: "offline-fixture-receipt",
       lyricsText:

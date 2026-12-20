@@ -1,6 +1,8 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
+import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import { publicPlaybackAccess } from "./playback-access.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import {
@@ -11,15 +13,7 @@ import {
   type SongEarnActivity,
 } from "./song-detail-screen.tsx";
 
-// Tiny valid 1-second silent PCM WAV so clicking Play in Storybook works offline.
-const STORY_SILENT_WAV_URL =
-  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=";
-
-const readStoryPlayback = async () => ({
-  playback_url: STORY_SILENT_WAV_URL,
-  expires_at: Date.now() + 60_000,
-  renew_after: Date.now() + 30_000,
-});
+const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
 // Paper Parts/Rewards/SongEarnSheet (node DG9-0) fixtures.
 const EARN_ACTIVITIES: readonly SongEarnActivity[] = [
@@ -117,19 +111,19 @@ const THREAD_COMMENTS: readonly PostComment[] = [
   },
 ];
 
-const MEMBER_COMPOSER: PostCommentComposer = {
+const MEMBER_COMPOSER = {
   mode: "member",
   avatarFallback: "H",
   placeholder: "Add a comment",
   onSubmit: fn(),
   onSwitchProfile: fn(),
-};
+} satisfies PostCommentComposer;
 
-const VISITOR_COMPOSER: PostCommentComposer = {
+const VISITOR_COMPOSER = {
   mode: "visitor",
   label: "Join to comment",
   onJoin: fn(),
-};
+} satisfies PostCommentComposer;
 
 interface SongPostStoryProps extends SongDetailScreenProps {
   readonly signedIn?: boolean;
@@ -182,7 +176,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The song post route (`src/shell/song-detail-screen.tsx` mounted by `src/shell/community-pages.tsx`), matching Paper `Screens/Posts/Post` (`BWD-0`, `BYM-0`, `C3G-0`) and `Parts/Rewards/SongEarnSheet` (`DG9-0`).",
+          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use this screen’s local controls. See Patterns/Engagement for the kit pills.",
       },
     },
   },
@@ -191,24 +185,60 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+export const AppRoute: Story = {
+  name: "App route with activities",
+  parameters: { controls: { disable: true } },
+  render: () => <ShellCompositionPreview scenario="song-detail" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const activities = within(await page.findByRole("navigation", { name: "Song activities" }));
+    await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
+    await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
+    await expect(page.queryByRole("group", { name: "Post actions" })).toBeNull();
+    await expect(page.queryByRole("form", { name: "Comment on this song" })).toBeNull();
+    const options = page.getByRole("button", { name: "Post options" });
+    await userEvent.click(options);
+    const menu = within(canvasElement.ownerDocument.body);
+    await expect(await menu.findByText("Publication receipt")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+  },
+};
+
 export const SignedIn: Story = {
+  name: "Member engagement (planned)",
   play: async ({ canvasElement }) => {
     const main = within(canvasElement).getByRole("main");
     const form = within(main).getByRole("form", { name: "Comment on this song" });
-    await expect(within(form).getByRole("textbox", { name: "Add a comment" })).toBeVisible();
-    await expect(within(form).getByRole("button", { name: "Send comment" })).toBeDisabled();
+    const field = within(form).getByRole("textbox", { name: "Add a comment" });
+    const send = within(form).getByRole("button", { name: "Send comment" });
+    await expect(field).toBeVisible();
+    await expect(send).toBeDisabled();
+    await userEvent.type(field, "  Play it again  ");
+    await userEvent.click(send);
+    await expect(MEMBER_COMPOSER.onSubmit).toHaveBeenCalledWith("Play it again");
+    await expect(field).toHaveValue("");
+    await expect(send).toBeDisabled();
   },
 };
 
 export const Visitor: Story = {
+  name: "Visitor thread (planned)",
   args: {
     signedIn: false,
     comments: THREAD_COMMENTS,
     commentComposer: VISITOR_COMPOSER,
   },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("Same. The second verse.")).toBeVisible();
+    await expect(page.queryByRole("textbox", { name: "Add a comment" })).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Join to comment" }));
+    await expect(VISITOR_COMPOSER.onJoin).toHaveBeenCalledOnce();
+  },
 };
 
 export const EarnSheet: Story = {
+  name: "Activity rewards (planned)",
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "3 rewards" }));

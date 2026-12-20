@@ -32,6 +32,9 @@ const checks = [
   ["shell-parts-playback-controls--paused", 1440],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
   ["community-screens-song-detail--loading", 1440],
+  ["community-screens-song-detail--app-route", 390],
+  ["community-parts-posts--playback-failure", 1440],
+  // This story exercises the planned composer with a local callback.
   ["community-screens-song-detail--signed-in", 390],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
