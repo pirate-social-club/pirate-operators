@@ -42,6 +42,9 @@ async function counts(client: PublicClient, address: Address) {
 }
 
 type Attempt = {
+  attempt_id: string;
+  subject_id: string;
+  local_integrity_hash: string;
   raw_transaction: TransactionSerializedLegacy;
   transaction_hash: Hex;
   nonce: string;
@@ -69,23 +72,26 @@ export async function sendDanceCommand(
   };
   const id = hashJson(payload);
   const db = input.db.withSession("first-primary");
-  const prior = await db
-    .prepare(
-      `SELECT a.raw_transaction,a.transaction_hash,a.nonce,b.payload_json
-    FROM dance_transaction_attempts a JOIN dance_outbox b ON a.command_id=b.command_id
-    WHERE a.command_id=? AND b.community_id=? AND b.kind='canonical_v2'`,
-    )
-    .bind(id, communityId)
-    .first<Attempt>();
-  const call = { account: address, to: verifier, data, value: 0n };
-  let raw: Hex;
-  let nonce: number;
-  if (prior) {
-    raw = prior.raw_transaction;
-    const tx = parseTransaction(raw);
+  async function readAttempt(racing = false) {
+    const { results } = await db
+      .prepare(
+        `SELECT a.attempt_id,a.raw_transaction,a.transaction_hash,a.nonce,
+          b.payload_json,b.subject_id,b.local_integrity_hash
+        FROM dance_transaction_attempts a JOIN dance_outbox b ON a.command_id=b.command_id
+        WHERE a.command_id=? AND b.community_id=? AND b.kind='canonical_v2' LIMIT 2`,
+      )
+      .bind(id, communityId)
+      .all<Attempt>();
+    const prior = results[0];
+    if (!prior) return null;
+    const tx = parseTransaction(prior.raw_transaction);
     insist(
-      prior.payload_json === canonical(payload) &&
-        prior.transaction_hash === keccak256(raw) &&
+      results.length === 1 &&
+        prior.attempt_id === id &&
+        prior.subject_id === id &&
+        prior.local_integrity_hash === id &&
+        prior.payload_json === canonical(payload) &&
+        prior.transaction_hash === keccak256(prior.raw_transaction) &&
         tx.type === "legacy" &&
         tx.chainId === 6343 &&
         tx.nonce !== undefined &&
@@ -98,21 +104,53 @@ export async function sendDanceCommand(
             serializedTransaction: prior.raw_transaction,
           })
         ).toLowerCase() === payload.publisher,
-      "dance_signed_command_changed",
-      503,
+      racing ? "publication_nonce_conflict" : "dance_signed_command_changed",
+      racing ? 409 : 503,
     );
-    nonce = tx.nonce;
+    return {
+      raw: prior.raw_transaction,
+      hash: prior.transaction_hash,
+      nonce: tx.nonce,
+    };
+  }
+
+  // HTTP and maintenance can publish the same decision. Its next step
+  // may already own the current nonce. Check this command's own claim.
+  async function deferToRecordedCommand() {
+    const winner = await readAttempt(true);
+    if (!winner) return;
+    insist(
+      (await publisherNonce(db, address, winner.nonce).owner()) === winner.hash,
+      "publication_nonce_conflict",
+      409,
+    );
+    throw new CommunityError("dance_canonical_tx_pending", 503);
+  }
+
+  const prior = await readAttempt();
+  const call = { account: address, to: verifier, data, value: 0n };
+  let raw: Hex;
+  let nonce: number;
+  if (prior) {
+    raw = prior.raw;
+    nonce = prior.nonce;
   } else {
     const [latest, pending] = await counts(client, address);
-    insist(latest === pending, "publication_operator_not_quiescent", 409);
     nonce = latest;
     const guard = publisherNonce(db, address, nonce);
-    insist(!(await guard.owner()), "publication_nonce_conflict", 409);
+    const owner = latest === pending ? await guard.owner() : undefined;
+    await deferToRecordedCommand();
+    insist(latest === pending, "publication_operator_not_quiescent", 409);
+    insist(!owner, "publication_nonce_conflict", 409);
     const [gasPrice, estimate, balance] = await Promise.all([
       client.getGasPrice(),
       client.estimateGas(call),
       client.getBalance({ address }),
-    ]);
+    ]).catch(async (error) => {
+      // A concurrent transaction may have made this estimate revert.
+      await deferToRecordedCommand();
+      throw error;
+    });
     const gas = (estimate * 120n + 99n) / 100n;
     insist(
       gas > 0n &&
@@ -153,11 +191,11 @@ export async function sendDanceCommand(
           .bind(id, id, String(nonce), raw, hash),
       ]);
     } catch (error) {
-      // Even if only the acknowledgement was lost, defer to a fresh read.
-      const winner = await guard.owner();
-      insist(!winner || winner === hash, "publication_nonce_conflict", 409);
-      if (winner === hash)
-        throw new CommunityError("dance_canonical_tx_pending", 503);
+      // Concurrent fee quotes can produce different signatures. Only
+      // the bytes already journaled for this command may ever be sent.
+      const claimed = await guard.owner();
+      await deferToRecordedCommand();
+      insist(!claimed, "publication_nonce_conflict", 409);
       throw error;
     }
   }

@@ -199,3 +199,264 @@ test("recovering a pre-signed Dance command does not need a second gas estimate"
   );
   assert.equal(f.sent.length, 2);
 });
+
+// Delay delivery of the two counts until another caller has claimed the
+// observed nonce. Only the responses are delayed, the chain and journal are real.
+for (const outcome of [
+  "before delivery",
+  "after mining",
+  "different command",
+  "missing attempt",
+  "changed payload",
+  "different owner",
+] as const) {
+  test(`overlapping Dance requests with a winner ${outcome}`, async (t) => {
+    const f = await fixture(t);
+    let reads = 0;
+    let signs = 0;
+    let sends = 0;
+    const same = outcome === "before delivery" || outcome === "after mining";
+    async function claim() {
+      if (outcome === "before delivery") {
+        await assert.rejects(f.submit("before"), {
+          code: "dance_canonical_tx_pending",
+        });
+      } else {
+        assert.equal((await f.submit()).status, "success");
+      }
+      if (outcome === "missing attempt") {
+        await f.db.prepare("DROP TRIGGER dance_attempt_no_delete").run();
+        await f.db.prepare("DELETE FROM dance_transaction_attempts").run();
+      }
+      if (outcome === "changed payload") {
+        await f.db.prepare("DROP TRIGGER dance_outbox_payload_no_update").run();
+        await f.db.prepare("UPDATE dance_outbox SET payload_json='{}'").run();
+      }
+      if (outcome === "different owner") {
+        const { publisherNonce } = await import(
+          "../packages/community/publisher-nonce.ts"
+        );
+        const db = f.db.withSession("first-primary");
+        await db.prepare("DELETE FROM transaction_guards").run();
+        await publisherNonce(db, f.publisher.address, 0)
+          .claim(keccak256(toHex("another transaction")), "exclusive")
+          .run();
+      }
+    }
+    const rpc = f.client;
+    const result = sendDanceCommand({
+      db: f.db,
+      publisher: {
+        ...f.publisher,
+        signTransaction: async () => {
+          signs++;
+          throw Error("unexpected new signature");
+        },
+      },
+      verifier: f.verifier,
+      communityId: keccak256(toHex("community")),
+      data: toHex(outcome === "different command" ? "other" : "register"),
+      client: {
+        ...rpc,
+        getTransactionCount: async (arg) => {
+          const observed = await rpc.getTransactionCount(arg);
+          if (++reads === 2) await claim();
+          return observed;
+        },
+        sendRawTransaction: async () => {
+          sends++;
+          throw Error("unexpected send");
+        },
+      },
+    });
+    if (same) {
+      await assert.rejects(result, {
+        code: "dance_canonical_tx_pending",
+        status: 503,
+      });
+    } else {
+      await assert.rejects(result, {
+        code: "publication_nonce_conflict",
+        status: 409,
+      });
+    }
+    assert.equal(signs, 0);
+    assert.equal(sends, 0);
+    assert.equal(f.sent.length, 1);
+    assert.equal(await f.count("transaction_guards"), 1);
+    if (same) {
+      const winner = await f.submit();
+      assert.equal(winner.transactionHash, keccak256(f.sent[0]!));
+      assert.equal(await f.count("dance_transaction_attempts"), 1);
+      assert.equal(f.sent.length, outcome === "before delivery" ? 2 : 1);
+      assert.ok(f.sent.every((raw) => raw === f.sent[0]));
+    }
+  });
+}
+
+for (const outcome of [
+  "matching",
+  "new quote",
+  "different command",
+  "lost journal",
+] as const) {
+  test(`a Dance claim while signing with ${outcome}`, async (t) => {
+    const f = await fixture(t);
+    const quote = 2_000_000n;
+    let sends = 0;
+    const attempt = sendDanceCommand({
+      db: f.db,
+      publisher: f.publisher,
+      verifier: f.verifier,
+      communityId: keccak256(toHex("community")),
+      data: toHex(outcome === "different command" ? "other" : "register"),
+      client: {
+        ...f.client,
+        getGasPrice: async () => {
+          await assert.rejects(f.submit("before", quote), {
+            code: "dance_canonical_tx_pending",
+          });
+          if (outcome === "lost journal") {
+            await f.db.prepare("DROP TRIGGER dance_attempt_no_delete").run();
+            await f.db.prepare("DELETE FROM dance_transaction_attempts").run();
+          }
+          return outcome === "new quote" ? quote + 1n : quote;
+        },
+        sendRawTransaction: async () => {
+          sends++;
+          throw Error("unexpected send");
+        },
+      },
+    });
+    await assert.rejects(
+      attempt,
+      outcome === "matching" || outcome === "new quote"
+        ? { code: "dance_canonical_tx_pending", status: 503 }
+        : { code: "publication_nonce_conflict", status: 409 },
+    );
+    assert.equal(sends, 0);
+    assert.equal(await f.count("transaction_guards"), 1);
+    assert.equal(
+      await f.count("dance_transaction_attempts"),
+      outcome === "lost journal" ? 0 : 1,
+    );
+    if (outcome !== "lost journal") {
+      assert.equal((await f.submit()).transactionHash, keccak256(f.sent[0]!));
+      assert.deepEqual(f.sent, [f.sent[0], f.sent[0]]);
+    }
+  });
+}
+
+for (const stage of [
+  "pending",
+  "unrelated pending",
+  "next signed",
+  "next mined",
+  "estimate failure",
+  "unrelated estimate failure",
+] as const) {
+  test(`Dance overlap during nonce and fee reads with ${stage}`, async (t) => {
+    const f = await fixture(t);
+    const input = {
+      db: f.db,
+      publisher: f.publisher,
+      verifier: f.verifier,
+      communityId: keccak256(toHex("community")),
+      data: toHex("register"),
+    };
+    const rpc = f.client;
+    const pending = stage.endsWith("pending");
+    const estimate = stage.endsWith("estimate failure");
+    const unrelated = stage.startsWith("unrelated");
+    let sends = 0;
+    async function advance() {
+      if (pending) {
+        await f.node.rpc("evm_setAutomine", [false]);
+        if (unrelated) {
+          const account = f.publisher;
+          const raw = await account.signTransaction({
+            chainId: 6343,
+            gas: 21000n,
+            gasPrice: 2000000n,
+            type: "legacy",
+            nonce: 0,
+            to: account.address,
+            value: 0n,
+          });
+          await rpc.sendRawTransaction({ serializedTransaction: raw });
+        } else {
+          await assert.rejects(f.submit("after"), {
+            code: "dance_canonical_tx_pending",
+          });
+        }
+        assert.equal(
+          await rpc.getTransactionCount({
+            address: f.publisher.address,
+            blockTag: "pending",
+          }),
+          1,
+        );
+        return;
+      }
+      if (unrelated) return;
+      assert.equal((await f.submit()).status, "success");
+      if (!estimate) {
+        const next = sendDanceCommand({
+          ...input,
+          data: toHex("verdict"),
+          client:
+            stage === "next signed"
+              ? {
+                  ...rpc,
+                  sendRawTransaction: async () => {
+                    throw Error("offline");
+                  },
+                }
+              : rpc,
+        });
+        if (stage === "next signed")
+          await assert.rejects(next, { code: "dance_canonical_tx_pending" });
+        else assert.equal((await next).status, "success");
+      }
+    }
+    let progress: Promise<void> | undefined;
+    const attempt = sendDanceCommand({
+      ...input,
+      client: {
+        ...rpc,
+        getTransactionCount: async (arg) => {
+          if (!estimate) await (progress ??= advance());
+          return rpc.getTransactionCount(arg);
+        },
+        estimateGas: async () => {
+          if (estimate) await (progress ??= advance());
+          throw Error("estimate unavailable");
+        },
+        sendRawTransaction: async () => {
+          sends++;
+          throw Error("unexpected send");
+        },
+      },
+    });
+    if (unrelated) {
+      await assert.rejects(
+        attempt,
+        pending
+          ? { code: "publication_operator_not_quiescent", status: 409 }
+          : { message: "estimate unavailable" },
+      );
+    } else {
+      await assert.rejects(attempt, {
+        code: "dance_canonical_tx_pending",
+        status: 503,
+      });
+      if (pending) await f.node.rpc("evm_mine");
+      assert.equal((await f.submit()).transactionHash, keccak256(f.sent[0]!));
+      assert.equal(f.sent.length, 1);
+    }
+    assert.equal(sends, 0);
+    const expected = unrelated ? 0 : stage.startsWith("next") ? 2 : 1;
+    assert.equal(await f.count("transaction_guards"), expected);
+    assert.equal(await f.count("dance_transaction_attempts"), expected);
+  });
+}
