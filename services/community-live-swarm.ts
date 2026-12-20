@@ -1049,11 +1049,11 @@ export function createSwarmLiveTransport(
       if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
       const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
       const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-        redirect: "error",
+        redirect: "manual",
         signal: viewer ? viewerSignal(viewer) : signal,
         ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
       });
-      if (!response.ok) return null;
+      if (response.status !== 200 || response.redirected) return null;
       const playlist = new Uint8Array(await response.arrayBuffer());
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
@@ -1730,11 +1730,11 @@ export function createSwarmLiveTransport(
       if (!row?.reference) return null;
       try {
         const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${row.reference}/`, {
-          redirect: "error",
+          redirect: "manual",
           signal: AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS),
           ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
         });
-        if (response.ok) return new Uint8Array(await response.arrayBuffer());
+        if (response.status === 200 && !response.redirected) return new Uint8Array(await response.arrayBuffer());
       } catch {
         // A transport or body timeout does not invalidate a published reference.
       }
