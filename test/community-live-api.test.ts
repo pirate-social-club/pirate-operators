@@ -3447,6 +3447,16 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
     ), selected, ports);
     assert.equal(missingReader.status, 503);
     assert.deepEqual(await missingReader.json(), { error: "live_paid_reader_unavailable" });
+    // A stray paid reader must never fall back to the fixed stamp.
+    const partialPaid = { ...completeEnv, LIVE_PAID_RPC_A: "https://reader-a.invalid" };
+    const partialSession = await callApp(partialPaid, "/api/session", { headers: { cookie: hostAuth.cookie } });
+    assert.equal((await partialSession.json() as { liveHost: boolean }).liveHost, false);
+    assert.equal((await callApp(partialPaid, "/api/live/setup", {
+      method: "POST",
+      headers: { cookie: hostAuth.cookie, origin: hostAuth.origin, "x-csrf-token": hostAuth["x-csrf-token"],
+        "content-type": "application/json" },
+      body: JSON.stringify({ requestId: "partial-paid-settings", title: "Incomplete" }),
+    })).status, 503);
     const completeLogs = await capturePrivateErrors(async () => {
       await assertCommunityHealthy(completeEnv);
       const hostSession = (await (
@@ -3508,7 +3518,7 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
     });
     assert.equal(completeLogs.length, 0, "complete valid configuration must not log errors");
     await checkPaidOrders(selected, ports, hostAuth, otherAuth, ownerAuth,
-      learner.address.toLowerCase(), context.communityId);
+      learner.address.toLowerCase(), context.communityId, waitFor);
   } finally {
     if (envToClose) configuredSwarmLiveTransport(envToClose)?.close();
     await community.dispose();

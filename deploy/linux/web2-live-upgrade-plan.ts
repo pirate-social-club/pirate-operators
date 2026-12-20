@@ -235,6 +235,8 @@ export function validateLiveTransportStability(input: {
       swarmGatewayUrlChanged: false, postageBatchIdChanged: false, swarmNodeUrlChanged: false,
     };
   }
+  assert(input.priorLive.paidOwner === undefined && input.successorLive.paidOwner === undefined,
+    "web2_live_paid_fresh_only");
   const hasOwners = input.priorFeedOwner !== undefined || input.successorFeedOwner !== undefined;
   const priorOwner = hasOwners ? normalizeAddress(input.priorFeedOwner, "web2_live_upgrade_feed_owner_invalid") : null;
   const nextOwner = hasOwners ? normalizeAddress(input.successorFeedOwner, "web2_live_upgrade_feed_owner_invalid") : null;
@@ -310,6 +312,9 @@ export function validateAndMergeExtraAllowedOrigins(
 export async function planWeb2LiveUpgrade(input: Web2LiveUpgradePlanInput): Promise<Web2LiveUpgradePlanResult> {
   if (input.priorLive !== undefined) validateWeb2LivePolicy(input.priorLive);
   validateWeb2LivePolicy(input.successorLive);
+  assert(!(input.priorLive?.enabled && input.priorLive.paidOwner !== undefined) &&
+    !(input.successorLive.enabled && input.successorLive.paidOwner !== undefined),
+    "web2_live_paid_fresh_only");
   if (input.priorLive?.enabled) assert(input.successorLive.enabled, "web2_upgrade_live_changed");
 
   const transition = await validateAppendOnlyMigrationTransition(input.priorMigrations, input.successorMigrations);

@@ -23,6 +23,7 @@ import type { OwnerVerification } from "../packages/community/owner-authorizatio
 import {
   configuredSwarmLiveTransport,
   isPaidLiveWriter,
+  paidLiveSelected,
   livePaidWriterMatches,
   inspectLiveConfiguration,
   reportIncompleteLiveConfiguration,
@@ -380,7 +381,7 @@ export function liveHostWallet(env: { LIVE_HOST_WALLET?: string }) {
  * the designated host. Partial or invalid configuration reports privately and
  * leaves Go live hidden. */
 export function isLiveHost(env: LiveConfigEnvironment, wallet: string | undefined) {
-  if ("LIVE_PAID_OWNER" in env) return false;
+  if (paidLiveSelected(env)) return false;
   const state = inspectLiveConfiguration(env);
   if (state.status === "incomplete") {
     reportIncompleteLiveConfiguration(env, state);
@@ -396,7 +397,7 @@ function requireLiveHost(
   session: AccountSession,
   ports: LiveAuthorityRuntime["ports"],
 ) {
-  insist(!("LIVE_PAID_OWNER" in env) && !isPaidLiveWriter(ports.liveTransport), "live_unavailable", 403);
+  insist(!paidLiveSelected(env) && !isPaidLiveWriter(ports.liveTransport), "live_unavailable", 403);
   if (ports.allowLocalDiskFixture === true) {
     const host = liveHostWallet(env);
     insist(host, "live_unavailable", 403);
@@ -423,7 +424,7 @@ function requirePaidHost(env: LiveEnv, session: AccountSession, transport: LiveM
 function requireSetupHost(
   env: LiveEnv, session: AccountSession, ports: LiveAuthorityRuntime["ports"], reader?: LiveStartAdmission,
 ) {
-  if (!("LIVE_PAID_OWNER" in env) && reader === undefined) return requireLiveHost(env, session, ports);
+  if (!paidLiveSelected(env) && reader === undefined) return requireLiveHost(env, session, ports);
   insist(reader && typeof reader.read === "function" && reader.owner === env.LIVE_PAID_OWNER,
     "live_paid_reader_unavailable", 503);
   requirePaidHost(env, session, ports.liveTransport);
@@ -604,16 +605,23 @@ export async function communityLiveApi(
       host && address.test(host) && owner && address.test(owner) && host !== owner, "live_payment_not_found", 404);
     const link = await storedPaymentLink(env, context.communityId, host, owner, handle).catch(() => null);
     insist(link, "live_payment_not_found", 404);
-    const funding = await payerLiveReview(env.DB, link, session.wallet.toLowerCase(), now).catch(() => null);
-    insist(funding, "live_payment_not_found", 404);
-    const { ports } = await authority();
-    // A previously issued handle can outlive the writer or lose priority
-    // when an older purchase settles. Recheck both before returning calldata.
-    const current = await currentReservedSetup(env, context.communityId, link.accountId, host, owner, now)
-      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
-    insist(current?.setupId === link.setupId && current.order === link.order && current.unpurchased &&
-      now() < funding.expiresAtMs, "live_payment_not_found", 404);
-    insist(livePaidWriterMatches(ports.liveTransport, env, owner), "live_payment_unavailable", 503);
+    const current = async () => {
+      const reservation = await currentReservedSetup(env, context.communityId, link.accountId, host, owner, now);
+      return reservation?.setupId === link.setupId && reservation.order === link.order && reservation.unpurchased;
+    };
+    // Only a matching payer reaches this check. A late payment can supersede
+    // the link before the provider reads or while they are in progress.
+    const funding = await payerLiveReview(env.DB, link, session.wallet.toLowerCase(), now, async (binding, order) => {
+      if (!await current()) return false;
+      const { ports } = await authority();
+      const available = () => livePaidWriterMatches(ports.liveTransport, env, owner);
+      insist(available(), "live_payment_unavailable", 503);
+      if (paidStart?.canOffer && !await paidStart.canOffer(binding, order)) return false;
+      if (!await current()) return false;
+      insist(available(), "live_payment_unavailable", 503);
+      return true;
+    }).catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
     const response = reply({ handle, chainId: 100, funding });
     response.headers.set("cache-control", "private, no-store");
     return response;
@@ -768,14 +776,14 @@ export async function communityLiveApi(
   if (url.pathname === "/api/live/active") {
     insist(request.method === "GET", "method_not_allowed", 405);
     const session = await accountSession(request, env.DB, context);
-    if ("LIVE_PAID_OWNER" in env) requirePaidHost(env, session, configuredTransport);
+    if (paidLiveSelected(env)) requirePaidHost(env, session, configuredTransport);
     else requireLiveHost(env, session, livePorts);
     const row = boundAuthority(await env.DB.prepare(
       `SELECT community_id,broadcast_id,setup_id,account_id,post_id,broadcast_json,revision,admission_state FROM live_broadcasts
        WHERE community_id=? AND account_id=? AND admission_state='live' LIMIT 1`,
     ).bind(context.communityId, session.account_id).first<Record<string, unknown>>());
     const b = row?.broadcast;
-    if (b && (Object.hasOwn(b, "paidAdmission") || "LIVE_PAID_OWNER" in env))
+    if (b && (Object.hasOwn(b, "paidAdmission") || paidLiveSelected(env)))
       await readPaidLiveBatch(env.DB, b, requirePaidHost(env, session, configuredTransport));
     const active = row && b?.hostCapture && b.mediaTransport === "swarm" && !captureExpired(b.hostCapture, nowMs)
       ? { id: b.id, title: b.title, revision: row.revision, interrupted: !!hostView(b).interrupted } : null;
@@ -883,7 +891,7 @@ export async function communityLiveApi(
     );
     insist(stored.id === id, "live_setup_not_found", 404);
     if (setupItem[2]) insist(request.method === "POST", "method_not_allowed", 405);
-    if (setupItem[2] || paidStart || "LIVE_PAID_OWNER" in env)
+    if (setupItem[2] || paidStart || paidLiveSelected(env))
       requireSetupHost(env, session, livePorts, paidStart);
     if (setupItem[2] === "/payment-link")
       insist(paidStart && stored.paidOwner === paidStart.owner, "live_payment_not_found", 404);
@@ -1064,7 +1072,7 @@ export async function communityLiveApi(
     await readPaidLiveBatch(env.DB, stored, selection);
     insist(livePaidWriterMatches(configuredTransport, env, selection.paidOwner), "live_purchase_required", 409);
   } else if (stored.mediaTransport === "swarm") {
-    insist(!("LIVE_PAID_OWNER" in env) && !isPaidLiveWriter(configuredTransport), "live_purchase_required", 409);
+    insist(!paidLiveSelected(env) && !isPaidLiveWriter(configuredTransport), "live_purchase_required", 409);
   }
   const capture = stored.hostCapture;
   if (broadcastItem?.[2] === "/resume") {

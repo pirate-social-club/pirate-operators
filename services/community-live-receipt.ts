@@ -73,6 +73,12 @@ import { encodeAbiParameters, keccak256, parseAbiParameters } from "viem";
 // can still reduce the actual lifetime, so require a fresh issuer observation.
 const minRemainingSeconds = 7 * 86400;
 export const quotedBlocks = 8n * 17280n;
+
+// Bee reports remaining seconds in whole blocks. Reserve one five-second
+// step so a boundary during the ledger write cannot extend either sample.
+export function conservativeFundingEnd(observedAt: number, batchTTL: number) {
+  return observedAt + (batchTTL - 5) * 1000;
+}
 const postage = "0x45a1502382541cd610cc9068e88727426b696293";
 const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
 export const batchCreatedTopic =

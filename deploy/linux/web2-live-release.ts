@@ -52,16 +52,18 @@ export type Web2LivePolicySelection =
       schema: "pirate.web2-live-policy/1";
       enabled: false;
     }
-  | {
+  | ({
       schema: "pirate.web2-live-policy/1";
       enabled: true;
       hostWallet: string;
       swarmNodeUrl: string;
       swarmGatewayUrl: string;
-      postageBatchId: string;
       feedKeyFile: string;
       nodeAuthTokenFile?: string;
-    };
+    } & (
+      | { postageBatchId: string; paidOwner?: never; gnosisRpcUrls?: never }
+      | { paidOwner: string; gnosisRpcUrls: readonly [string, string]; postageBatchId?: never }
+    ));
 
 const SECRET_LITERAL_FIELDS = new Set([
   "feedPrivateKey",
@@ -88,6 +90,11 @@ const ENABLED_POLICY_KEYS = new Set([
   "nodeAuthTokenFile",
 ]);
 
+const PAID_POLICY_KEYS = new Set([
+  ...[...ENABLED_POLICY_KEYS].filter(key => key !== "postageBatchId"),
+  "paidOwner", "gnosisRpcUrls",
+]);
+
 const DISABLED_POLICY_KEYS = new Set(["schema", "enabled"]);
 
 const LIVE_APPLICATION_BINDING_NAMES = [
@@ -95,6 +102,11 @@ const LIVE_APPLICATION_BINDING_NAMES = [
   "LIVE_SWARM_NODE_URL",
   "LIVE_SWARM_GATEWAY_URL",
   "LIVE_SWARM_POSTAGE_BATCH_ID",
+] as const;
+
+const LIVE_PAID_BINDING_NAMES = [
+  "LIVE_HOST_WALLET", "LIVE_SWARM_NODE_URL", "LIVE_SWARM_GATEWAY_URL",
+  "LIVE_PAID_OWNER", "LIVE_PAID_RPC_A", "LIVE_PAID_RPC_B",
 ] as const;
 
 const LIVE_FEED_KEY_BINDING = "LIVE_SWARM_FEED_PRIVATE_KEY";
@@ -186,6 +198,20 @@ function assertStrictHttpsEndpoint(value: unknown, code: string): URL {
   return url;
 }
 
+// Payment reads are public and carry no writer credentials. Keep the two
+// signed origins distinct from each other and the authenticated Bee origin.
+function paymentReaders(value: unknown, writer: string, allowed?: readonly string[]) {
+  const invalid = "web2_live_paid_rpc_invalid";
+  assert(Array.isArray(value) && value.length === 2, invalid);
+  const hosts = new Set([new URL(writer).hostname]);
+  for (const endpoint of value) {
+    const url = assertStrictHttpsEndpoint(endpoint, invalid);
+    assert(endpoint === url.origin && !url.hostname.endsWith(".") && !hosts.has(url.hostname), invalid);
+    if (allowed) assert(allowed.includes(url.origin), "web2_live_paid_rpc_origin_not_allowed");
+    hosts.add(url.hostname);
+  }
+}
+
 export function validateWeb2LivePolicy(
   selection: Web2LivePolicySelection,
 ): void {
@@ -200,7 +226,8 @@ export function validateWeb2LivePolicy(
     assertClosedKeys(raw, DISABLED_POLICY_KEYS);
     return;
   }
-  assertClosedKeys(raw, ENABLED_POLICY_KEYS);
+  const paid = Object.hasOwn(raw, "paidOwner");
+  assertClosedKeys(raw, paid ? PAID_POLICY_KEYS : ENABLED_POLICY_KEYS);
   assertNonZeroAddress(selection.hostWallet, "web2_live_host_wallet_invalid");
   assertStrictHttpsEndpoint(
     selection.swarmNodeUrl,
@@ -210,10 +237,13 @@ export function validateWeb2LivePolicy(
     selection.swarmGatewayUrl,
     "web2_live_swarm_gateway_url_invalid",
   );
-  assertNonZeroBatchId(
-    selection.postageBatchId,
-    "web2_live_postage_batch_id_invalid",
-  );
+  if (paid) {
+    const owner = assertNonZeroAddress(raw.paidOwner, "web2_live_paid_owner_invalid");
+    assert(owner !== selection.hostWallet.toLowerCase(), "web2_live_paid_host_collision");
+    paymentReaders(raw.gnosisRpcUrls, selection.swarmNodeUrl);
+  } else {
+    assertNonZeroBatchId(selection.postageBatchId, "web2_live_postage_batch_id_invalid");
+  }
   assertPrivatePath(selection.feedKeyFile, "web2_live_feed_key_file_invalid");
   if (selection.nodeAuthTokenFile !== undefined) {
     assertPrivatePath(
@@ -269,10 +299,8 @@ export function applyWeb2LiveToGraph(
     selection.swarmGatewayUrl,
     "web2_live_swarm_gateway_url_invalid",
   );
-  const postageBatchId = assertNonZeroBatchId(
-    selection.postageBatchId,
-    "web2_live_postage_batch_id_invalid",
-  );
+  if (selection.paidOwner !== undefined)
+    paymentReaders(selection.gnosisRpcUrls, selection.swarmNodeUrl, graph.allowedOrigins);
   assert(
     graph.allowedOrigins.includes(nodeUrl.origin),
     "web2_live_swarm_node_origin_not_allowed",
@@ -296,7 +324,14 @@ export function applyWeb2LiveToGraph(
     { name: "LIVE_HOST_WALLET", text: hostWallet },
     { name: "LIVE_SWARM_NODE_URL", text: selection.swarmNodeUrl },
     { name: "LIVE_SWARM_GATEWAY_URL", text: selection.swarmGatewayUrl },
-    { name: "LIVE_SWARM_POSTAGE_BATCH_ID", text: postageBatchId },
+    ...(selection.paidOwner !== undefined ? [
+      { name: "LIVE_PAID_OWNER", text: selection.paidOwner.toLowerCase() },
+      { name: "LIVE_PAID_RPC_A", text: selection.gnosisRpcUrls[0] },
+      { name: "LIVE_PAID_RPC_B", text: selection.gnosisRpcUrls[1] },
+    ] : [{
+      name: "LIVE_SWARM_POSTAGE_BATCH_ID",
+      text: assertNonZeroBatchId(selection.postageBatchId, "web2_live_postage_batch_id_invalid"),
+    }]),
   ];
   graph.secretBindings = [
     ...graph.secretBindings,
@@ -319,6 +354,7 @@ export type Web2LiveOptIn = Extract<Web2LivePolicySelection, { enabled: true }>;
 export function liveUpgradeOrigins(prior: Web2RuntimeBindingPolicy, live: Web2LiveOptIn) {
   validateWeb2LivePolicy(live);
   assert(live.enabled && !prior.live?.enabled && !prior.liveClient, "web2_live_selection_invalid");
+  assert(live.paidOwner === undefined, "web2_live_paid_fresh_only");
   const origin = new URL(live.swarmNodeUrl).origin;
   const origins = prior.graph.allowedOrigins;
   assert(Array.isArray(origins), "web2_live_selection_origin");
@@ -326,7 +362,19 @@ export function liveUpgradeOrigins(prior: Web2RuntimeBindingPolicy, live: Web2Li
 }
 
 /** Earlier signed policies have no opt-in digest. Never add one retroactively. */
-export function validateLiveTarget(policy: Web2RuntimeBindingPolicy) {
+export function validateLiveTarget(
+  policy: Pick<Web2RuntimeBindingPolicy, "generation" | "live" | "liveClient" | "graph" | "target">,
+) {
+  if (policy.live?.enabled && Object.hasOwn(policy.live, "paidOwner")) {
+    assert(policy.generation === 1 && !policy.liveClient, "web2_live_paid_fresh_only");
+    const clock = policy.graph.maintenanceConfiguration as { intervalSeconds?: unknown } | undefined;
+    assert(clock?.intervalSeconds === 60, "web2_live_paid_requires_60s");
+    validateWeb2LivePolicy(policy.live);
+    const nodeOrigin = new URL(policy.live.swarmNodeUrl).origin;
+    assert(Array.isArray(policy.graph.allowedOrigins) && policy.graph.allowedOrigins.includes(nodeOrigin),
+      "web2_live_selection_origin");
+    paymentReaders(policy.live.gnosisRpcUrls, policy.live.swarmNodeUrl, policy.graph.allowedOrigins);
+  }
   if (!Object.hasOwn(policy.target, "livePolicyDigest")) return;
   const { live, graph } = policy;
   assert(policy.generation > 1 && live?.enabled && !policy.liveClient, "web2_live_selection_invalid");
@@ -368,6 +416,10 @@ export async function verifyLiveSigningPolicy(policy: Web2RuntimeBindingPolicy, 
 export function requireLiveContinuity(prior: Web2RuntimeBindingPolicy, next: Web2RuntimeBindingPolicy) {
   validateLiveTarget(prior);
   validateLiveTarget(next);
+  // A paid ledger currently has no registered successor migration profile.
+  for (const selection of [prior.live, next.live]) {
+    assert(!selection?.enabled || !Object.hasOwn(selection, "paidOwner"), "web2_live_paid_fresh_only");
+  }
   if (!prior.live?.enabled && next.live?.enabled) {
     assert(next.target.livePolicyDigest &&
       profileDigest(next.graph.allowedOrigins) === profileDigest(liveUpgradeOrigins(prior, next.live)),
@@ -449,7 +501,9 @@ export async function verifyWeb2LiveSecretCustody(
     ),
     "web2_live_node_auth_must_be_secret_binding",
   );
-  const allowedAppNames = new Set<string>(LIVE_APPLICATION_BINDING_NAMES);
+  const paid = appLiveBindings.some(entry => entry.name === "LIVE_PAID_OWNER");
+  const required = paid ? LIVE_PAID_BINDING_NAMES : LIVE_APPLICATION_BINDING_NAMES;
+  const allowedAppNames = new Set<string>(required);
   const allowedSecretNames = new Set<string>([
     LIVE_FEED_KEY_BINDING,
     LIVE_NODE_AUTH_TOKEN_BINDING,
@@ -471,7 +525,7 @@ export async function verifyWeb2LiveSecretCustody(
   );
 
   const missing: string[] = [];
-  for (const name of LIVE_APPLICATION_BINDING_NAMES) {
+  for (const name of required) {
     const entry = appLiveBindings.find((item) => item.name === name);
     if (!entry || typeof entry.text !== "string" || entry.text.length === 0) {
       missing.push(name);
@@ -498,9 +552,7 @@ export async function verifyWeb2LiveSecretCustody(
   const gatewayUrlText = appLiveBindings.find(
     (entry) => entry.name === "LIVE_SWARM_GATEWAY_URL",
   )!.text!;
-  const postageBatchId = appLiveBindings.find(
-    (entry) => entry.name === "LIVE_SWARM_POSTAGE_BATCH_ID",
-  )!.text!;
+  const text = (name: string) => appLiveBindings.find(entry => entry.name === name)!.text!;
 
   assertNonZeroAddress(hostWallet, "web2_live_host_wallet_invalid");
   const nodeUrl = assertStrictHttpsEndpoint(
@@ -511,7 +563,13 @@ export async function verifyWeb2LiveSecretCustody(
     gatewayUrlText,
     "web2_live_swarm_gateway_url_invalid",
   );
-  assertNonZeroBatchId(postageBatchId, "web2_live_postage_batch_id_invalid");
+  if (paid) {
+    const owner = assertNonZeroAddress(text("LIVE_PAID_OWNER"), "web2_live_paid_owner_invalid");
+    assert(owner === text("LIVE_PAID_OWNER") && owner !== hostWallet.toLowerCase(), "web2_live_paid_owner_invalid");
+    paymentReaders([text("LIVE_PAID_RPC_A"), text("LIVE_PAID_RPC_B")], nodeUrlText, graph.allowedOrigins);
+  } else {
+    assertNonZeroBatchId(text("LIVE_SWARM_POSTAGE_BATCH_ID"), "web2_live_postage_batch_id_invalid");
+  }
   assert(
     graph.allowedOrigins.includes(nodeUrl.origin),
     "web2_live_swarm_node_origin_not_allowed",

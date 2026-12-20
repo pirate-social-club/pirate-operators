@@ -36,6 +36,8 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Only the designated host needs the paid setup controls. */
+  livePaid?: true;
   /** Whether this account is the community controller on a community with
    * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId
    * enforces controller authority and runtime policy on every write. */
