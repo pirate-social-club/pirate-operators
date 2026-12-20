@@ -4,6 +4,7 @@ import type { Observation } from "./live-checkout.ts";
 // Only a recorded transaction is authoritative on the next server check.
 type Purchase =
   | { kind: "none" }
+  | { kind: "submitted"; tx?: string }
   | { kind: "seen" | "missing" | "recorded"; tx: string };
 
 type Check =
@@ -18,6 +19,7 @@ export interface PaymentState {
 }
 
 type Event =
+  | { type: "submitted"; tx?: string }
   | { type: "verify" }
   | { type: "verified"; result: Observation }
   | { type: "failed"; message: string }
@@ -34,6 +36,12 @@ export function initialPayment(view: { phase: string; purchaseHash?: string }): 
 
 export function paymentTransition(state: PaymentState, event: Event): PaymentState {
   switch (event.type) {
+    case "submitted":
+      // A wallet reply can arrive while a server check is in flight.
+      // Never replace a transaction already observed by the service.
+      return state.purchase.kind === "none"
+        ? { ...state, purchase: { kind: "submitted", tx: event.tx } }
+        : state;
     case "verify":
       return { ...state, check: { kind: "checking" } };
     case "failed":
@@ -51,7 +59,9 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       if (purchase.kind !== "recorded") {
         if (result.tx) {
           purchase = { kind: result.phase === "confirming" ? "seen" : "recorded", tx: result.tx };
-        } else if (purchase.kind !== "none") {
+        } else if (purchase.kind === "seen") {
+          // A submitted buy may still be waiting to be mined. Only a
+          // transaction previously seen by the service can disappear.
           purchase = { kind: "missing", tx: purchase.tx };
         }
       }
@@ -78,6 +88,7 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
   const error = check.kind === "failed" ? check.message
     : check.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
   const message = () => {
+    if (purchase.kind === "submitted") return "Check your wallet. Don’t pay again.";
     if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
     if (purchase.kind === "none" && quote === "expired") return messages.expired;
     if (result) return messages[result.phase];
@@ -91,6 +102,7 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
     recorded: purchase.kind === "recorded" ? purchase.tx : undefined,
     ready: result?.phase === "ready" ? result : undefined,
     checking: check.kind === "checking",
+    showReview: open || purchase.kind === "submitted",
     canPay: open && check.kind !== "checking" && !error,
     open,
   };

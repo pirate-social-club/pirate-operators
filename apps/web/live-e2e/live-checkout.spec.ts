@@ -238,7 +238,7 @@ test("a payer can see the fee and approve on a phone without a covered button", 
   expect(sends()).toEqual([]);
 });
 
-async function wallet(page: Page) {
+async function wallet(page: Page, buy = () => Promise.resolve(purchase)) {
   const calls: {method: string; params?: Record<string, string>[]}[] = [];
   let approved = false;
   await page.exposeFunction("simulateWallet", (req: typeof calls[number]) => {
@@ -254,7 +254,7 @@ async function wallet(page: Page) {
       case "eth_getBalance": return "0x1000000000000000";
       case "eth_getTransactionReceipt": return { status: "0x1", transactionHash: approval, from: payer, to: token };
       case "eth_sendTransaction":
-        if (approved) return purchase;
+        if (approved) return buy();
         approved = true;
         return approval;
       default: throw new Error("Unexpected wallet request");
@@ -306,15 +306,62 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
   for (const action of ["Review wallet order", "Approve xBZZ", "Buy storage"])
     await expect(button(page, action)).toHaveCount(0);
+  await page.route(origin + "/api/live/payment-confirmation/" + handle,
+    route => route.fulfill({json: {handle, chainId: 100, phase: "waiting"}}), {times: 1});
+  await button(page, "Verify purchase").click();
+  await expect(button(page, "Verify purchase")).toBeEnabled();
+  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
+  await expect(page.getByText(payer, {exact: true})).toBeVisible();
+  await expect(page.getByRole("link", {name:"Approval transaction"})).toBeVisible();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("link", {name:"Purchase transaction"})).toBeVisible();
+  await button(page, "Close review").click();
+  await expect(page.getByRole("link", {name:"Purchase transaction"}))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  state.expired = true;
+  await button(page, "Verify purchase").click();
+  await expect(button(page, "Verify purchase")).toBeEnabled();
+  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
+  await expect(page.getByRole("link", {name:"Purchase transaction"}))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  await expect(button(page, "Review wallet order")).toHaveCount(0);
+  state.expired = false;
   await page.reload();
   await button(page, "Review wallet order").click();
   await expect(page.getByText(/already submitted|Check your wallet/)).toBeVisible();
+  await expect(page.getByRole("link", {name:"Purchase transaction"}))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(button(page, "Buy storage")).toHaveCount(0);
   state.ready = true;
   await button(page,"Verify purchase").click();
   await expect(page.getByText(/Storage is ready/)).toBeVisible();
   await expect(button(page, "Go live")).toHaveCount(0);
   expect(sends()).toHaveLength(2);
+});
+
+test("closing a review during a wallet purchase keeps the warning without inventing a receipt", async ({page}) => {
+  const {visit} = checkout();
+  let finish!: (value: string) => void;
+  const held = new Promise<string>(resolve => { finish = resolve; });
+  const {sends} = await wallet(page, () => held);
+  await visit(page, "payer", payment);
+  for (const step of ["Review wallet order", "Connect wallet", "Check wallet", "Approve xBZZ", "Check wallet", "Buy storage"])
+    await button(page, step).click();
+  await expect.poll(() => sends().length).toBe(2);
+  await button(page, "Close review").click();
+  try {
+    await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+    await expect(button(page, "Review wallet order")).toHaveCount(0);
+    await expect(page.getByRole("link", {name:"Purchase transaction"})).toHaveCount(0);
+    await expect(button(page, "Verify purchase")).toBeEnabled();
+  } finally { finish(purchase); }
 });
 
 test("a private expiry closes the wallet review even when the public page is still open", async ({page}) => {

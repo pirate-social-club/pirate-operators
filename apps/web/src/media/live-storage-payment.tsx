@@ -16,6 +16,7 @@ export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: st
 
 interface PayerProps {
   paused: boolean;
+  submitted: (tx?: string) => void;
   handle: string; terms: MountedFunding; client: LiveCheckout; payer: string;
   current: () => string;
 }
@@ -36,7 +37,8 @@ export function LivePayerReview(props: PayerProps) {
       const pending = await pendingStoragePurchase(order.funding.review!.order, props.payer);
       props.current();
       if (lifetime.signal.aborted) return;
-      if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
+      if (pending?.action === "buy") props.submitted(pending.hash);
+      else if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
       else setReviewed(order);
     } catch {
       if (!lifetime.signal.aborted)
@@ -49,7 +51,7 @@ export function LivePayerReview(props: PayerProps) {
         <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
       </Show>
     }>
-      {order => <WalletSteps paused={props.paused} order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
+      {order => <WalletSteps paused={props.paused} submitted={props.submitted} order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
     </Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
   </div>;
@@ -80,8 +82,7 @@ const problems = {
   changed: "Order details changed. Close this review and verify the purchase.",
 };
 
-function WalletSteps(props: {
-  paused: boolean;
+function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
   order: WalletOrder; current: () => string; refresh(signal: AbortSignal): Promise<WalletOrder>; close(): void;
 }) {
   const calls = sponsorReview(props.order.funding).view.requests!;
@@ -143,6 +144,9 @@ function WalletSteps(props: {
         });
       }
       const result = await wallet[action]();
+      // Closing the review cancels the wait, not an already dispatched buy.
+      if ((result.state === "pending" || result.state === "unknown") && result.action === "buy")
+        props.submitted(result.hash);
       if (!current()) { stop(); return; }
       setLast(result);
       if (result.state === "connected") setConnected(true);
@@ -156,7 +160,7 @@ function WalletSteps(props: {
           setApproval(result.hash);
           setNotice("Approval sent. Check again after it confirms.");
         } else if (result.action) {
-          setNotice("Check your wallet. Don’t pay again.");
+          if (result.action === "approve") setNotice("Check your wallet. Don’t pay again.");
           setStopped(true);
         } else setNotice("A wallet request is already open.");
       } else setNotice(problems[result.state]);
@@ -167,10 +171,6 @@ function WalletSteps(props: {
   const estimate = () => {
     const view = last();
     return view?.state === "estimate" ? view : undefined;
-  };
-  const purchase = () => {
-    const view = last();
-    return view?.state === "pending" && view.action === "buy" ? view.hash : undefined;
   };
 
   return <section aria-label="Wallet order" class="grid min-w-0 gap-2 text-sm sm:gap-3">
@@ -192,7 +192,6 @@ function WalletSteps(props: {
       </div>
     </details>
     <Show when={approval()} keyed>{hash => <TransactionLink label="Approval" hash={hash} />}</Show>
-    <Show when={purchase()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
     <Show when={!stopped() && !props.paused}>
       <Show when={estimate()} keyed fallback={

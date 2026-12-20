@@ -128,8 +128,9 @@ export function LiveOrder(props: {
           <Show when={props.signIn && view()?.canPay}><Button onClick={props.signIn}>Sign in to pay</Button></Show>
         }>
           {payer => <>
-            <Show when={view()?.open}>
+            <Show when={view()?.showReview}>
               <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
+                submitted={tx => send({ type: "submitted", tx })}
                 paused={!view()?.canPay} client={props.client} current={props.current} />
             </Show>
             <Show when={view()?.ready} fallback={
