@@ -52,31 +52,38 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
       release:()=>atStage("journal_release",journal.release)});
   }};
 }
-/** No-match is acceptable only under the namespace gate and complete catalog.
- * Same-creator reuse never grants permission to another creator, even with permissive terms. */
-export async function originalDisposition(store:RecognitionStore,intent:AcceptedIntent,receipt:ProviderResponse) {
+/** Only a raw no-match permits a new enrollment. The adapter's video-only
+ * fallback is not a no-match here. Validate all rows before using any hit. */
+export function originalMatches(receipt:ProviderResponse) {
   const body=providerJson(receipt), code=object(body.status).code;
   if(code===1001) return null;
   insist(code===0,"recognition_original_inconclusive",409);
-  const metadata=object(body.metadata), candidates:{kind:string;id:string}[]=[];
+  insist(parseAcrResponse(receipt).code===0,"recognition_candidates_invalid",503);
+  const metadata=object(body.metadata), privateIds:string[]=[];
+  let music=false;
   for(const kind of ["music","custom_files"]) {
     const rows=metadata[kind]??[];
     insist(Array.isArray(rows)&&rows.length<=64,"recognition_candidates_invalid",503);
     for(const item of rows) {
       const row=object(item), meta=row.user_defined==null?{}:object(row.user_defined);
+      insist(typeof row.acrid==='string'&&row.acrid.trim().length>0,"recognition_candidates_invalid",503);
       if(meta.content_type==='video_audio') continue;
-      insist(typeof row.acrid==='string'&&row.acrid.length>0,"recognition_candidates_invalid",503);
-      candidates.push({kind,id:row.acrid});
+      if(kind==="music") music=true;
+      else privateIds.push(row.acrid);
     }
   }
-  if(candidates.length===1 && candidates[0]!.kind==="music") {
-    // Apply the provider adapter's full validation to every row, including
-    // excluded candidates. Its video-only fallback cannot grant admission.
-    insist(candidates[0]!.id.trim() && parseAcrResponse(receipt).code===0,"recognition_candidates_invalid",503);
-    return "music_match" as const;
+  insist(music||privateIds.length>0,"recognition_original_ambiguous",409);
+  return {music,privateIds};
+}
+/** Only one unambiguous private recording can authorize same-creator reuse.
+ * The refusal write independently checks every private hit under the gate. */
+export async function originalDisposition(store:RecognitionStore,intent:AcceptedIntent,receipt:ProviderResponse) {
+  const hits=originalMatches(receipt);
+  if(!hits) return null;
+  if(!hits.music && hits.privateIds.length===1) {
+    const r=await store.matched(hits.privateIds[0]!);
+    insist(r,"recognition_original_ambiguous",409);
+    if(r.creator_key===intent.creatorKey) return {id:r.recording_id,evidence:hashJson(receipt)};
   }
-  insist(candidates.length===1&&candidates[0]!.kind==='custom_files',"recognition_original_ambiguous",409);
-  const r=await store.matched(candidates[0]!.id);
-  insist(r&&r.creator_key===intent.creatorKey,"recognition_original_creator_conflict",409);
-  return {id:r.recording_id,evidence:hashJson(receipt)};
+  return "music_match" as const;
 }

@@ -8,7 +8,7 @@ import type { ReservationFixture } from "./recognition-reservation-fixture.ts";
 /** Every accepted intent is produced through actual login/upload/stem/seal handlers. */
 export async function submit(f:ReservationFixture,index=0,encoding='master',allowsDerivatives=false) {
   const app=f.apps[index]!,session=await app.signIn(),audio=new Uint8Array(app.f.managed.audio);
-  if(encoding==='alternate')for(let i=4;i<audio.length;i+=417)audio[i]=7;
+  if(encoding==='alternate'||encoding==='distinct')for(let i=4;i<audio.length;i+=417)audio[i]=encoding==='alternate'?7:11;
   const response=await session.write('/api/uploads','POST',JSON.stringify({title:`Catalog ${encoding}`,language:'en',lyrics:app.f.managed.lyrics,
     original:true,acceptedPolicy:CATALOG_OWNER_POLICY_VERSION,rating:'general',terms:{revision:1,allowsDerivatives},audioSha256:sha256(audio),audioBytes:audio.length}),
     {'content-type':'application/json','idempotency-key':`catalog-${index}-${encoding}-${crypto.randomUUID()}`});
