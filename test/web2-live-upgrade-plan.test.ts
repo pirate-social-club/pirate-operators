@@ -113,7 +113,8 @@ function makeBaseGraph(intervalSeconds = 60): NativeGraph {
   };
 }
 
-function makeLivePolicy(overrides: Partial<Extract<Web2LivePolicySelection, { enabled: true }>> = {}): Extract<Web2LivePolicySelection, { enabled: true }> {
+type FixedLive = Extract<Web2LivePolicySelection, { enabled: true; postageBatchId: string }>;
+function makeLivePolicy(overrides: Partial<FixedLive> = {}): FixedLive {
   return {
     schema: "pirate.web2-live-policy/1",
     enabled: true,

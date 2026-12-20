@@ -4,6 +4,7 @@
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, normalize } from "node:path";
+import { requirePaidLivePlan } from "./web2-live-paid-ledger.ts";
 import { privateFile } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import { validateLiveMigrations, verifyWeb2LiveSecretCustody, WEB2_LIVE_REQUIRED_MIGRATIONS } from "./web2-live-release.ts";
@@ -90,6 +91,10 @@ function normalizeBatchId(raw: unknown): string | null {
 }
 
 async function readRegularJsonFile(filePath: string): Promise<unknown> {
+  return JSON.parse((await readRegularBytes(filePath)).toString("utf8")) as unknown;
+}
+
+async function readRegularBytes(filePath: string) {
   if (typeof filePath !== "string" || !isAbsolute(filePath) || normalize(filePath) !== filePath ||
       filePath === "/" || /[\x00-\x1f\x7f]/.test(filePath)) throw new Error("invalid_file_path");
   if ((await realpath(filePath)) !== filePath) throw new Error("path_not_canonical");
@@ -99,7 +104,7 @@ async function readRegularJsonFile(filePath: string): Promise<unknown> {
   try {
     const actual = await handle.stat();
     if (!actual.isFile() || actual.size > MAX_JSON_FILE_BYTES) throw new Error("regular_file_required");
-    return JSON.parse((await handle.readFile()).toString("utf8")) as unknown;
+    return await handle.readFile();
   } finally { await handle.close(); }
 }
 
@@ -168,7 +173,23 @@ export async function inspectInstalledLiveReadiness(options: InspectInstalledLiv
   let migrationOk = false;
   let migrationMode: "0029_live.sql" | "0025-0027" | "none" = "none";
   let migrationCode = "live_migration_metadata_missing";
-  if (metadataPaths.length > 0) {
+  const paid = graph.applicationBindings.some(b => b.name === "LIVE_PAID_OWNER");
+  if (paid) {
+    try {
+      // Never infer executable paid migrations from a union of file names.
+      const file = graph.migrationPlanFile;
+      if (!options.releaseManifestFile || !file ||
+          (options.migrationPlanFile !== undefined && options.migrationPlanFile !== file))
+        throw new Error("web2_live_paid_ledger_required");
+      const manifest = await readRegularJsonFile(options.releaseManifestFile);
+      if (!isPlainObject(manifest) || !isPlainObject(manifest.files))
+        throw new Error("web2_live_paid_ledger_required");
+      requirePaidLivePlan(manifest.files as Record<string, string>, await readRegularBytes(file));
+      migrationOk = true;
+      migrationMode = "0029_live.sql";
+      migrationCode = "ok";
+    } catch (err) { migrationCode = safeErrorCode(err, "live_migration_invalid"); }
+  } else if (metadataPaths.length > 0) {
     try {
       const merged: Record<string, boolean> = {};
       for (const path of metadataPaths) Object.assign(merged, extractMigrationFiles(await readRegularJsonFile(path)));

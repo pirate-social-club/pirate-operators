@@ -41,7 +41,7 @@ import { openProductionWeb2EnsMirror } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { web2TargetDigest } from "./web2-runtime-binding.ts";
+import { verifyPaidLiveRelease, web2TargetDigest } from "./web2-runtime-binding.ts";
 import {
   validateWeb2TelegramPolicy,
   web2TelegramPolicyIsWizardManaged,
@@ -209,6 +209,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     "production_install_binding_changed");
   policyMaintenance(bindingPolicy);
   validateLiveTarget(bindingPolicy);
+  await verifyPaidLiveRelease(bindingPolicy, bootstrapBody);
   if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
     const policyCustody = bindingPolicy.publisherCustody;
     assert(policyCustody && typeof policyCustody.keyReference === "string" &&
