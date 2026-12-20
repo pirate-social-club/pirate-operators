@@ -16,6 +16,7 @@ import {
   Show,
 } from "solid-js";
 import { Button, toast } from "../design-system.ts";
+import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
@@ -547,7 +548,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     for (const media of document.querySelectorAll<HTMLMediaElement>(
       "audio, video",
     ))
-      media.pause();
+      pauseMedia(media);
   }
   function openStudy(
     song: { postId: string; title: string },

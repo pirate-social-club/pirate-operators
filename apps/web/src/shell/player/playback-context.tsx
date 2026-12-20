@@ -4,16 +4,38 @@ import {
   createSignal,
   onCleanup,
   useContext,
+  untrack,
 } from "solid-js";
 import type { Accessor } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { SongPlaybackGrant } from "../playback-access.ts";
 import { createPlaybackAccessCache } from "./access-cache.ts";
-import { mediaFacts, seekMedia } from "./media-state.ts";
+import {
+  mediaFacts,
+  pauseMedia,
+  registerPlaybackPause,
+  seekMedia,
+} from "./media-state.ts";
 
 type PlayerGrant = Omit<SongPlaybackGrant, "expires_at" | "renew_after"> & {
   readonly expires_at?: number;
   readonly renew_after?: number;
+};
+
+export const playbackMessages = {
+  access: {
+    short: "Couldn’t play",
+    detail: "This song could not be played. Try again.",
+  },
+  audio: {
+    short: "Couldn’t play",
+    detail: "Audio could not be loaded. Retry playback.",
+  },
+  blocked: { short: "Press play", detail: "Press play to start the song." },
+  seek: {
+    short: "Couldn’t seek",
+    detail: "This position could not be reached. Try again.",
+  },
 };
 
 export interface PersistentPlaybackTrack {
@@ -23,9 +45,10 @@ export interface PersistentPlaybackTrack {
   readonly busy: Accessor<boolean>;
   readonly playing: Accessor<boolean>;
   readonly waiting: Accessor<boolean>;
+  readonly stalled: Accessor<boolean>;
   readonly position: Accessor<number | undefined>;
   readonly duration: Accessor<number | undefined>;
-  readonly issue: Accessor<string | undefined>;
+  readonly issue: Accessor<keyof typeof playbackMessages | undefined>;
   readonly canSeek: Accessor<boolean>;
   readonly play: () => void;
   readonly pause: () => void;
@@ -39,10 +62,7 @@ export interface SongPlaybackContextValue {
     postId: string,
     reader: (postId: string) => Promise<SongPlaybackGrant>,
   ) => PersistentPlaybackTrack | null;
-  readonly attach: (
-    track: PersistentPlaybackTrack,
-    host: HTMLElement,
-  ) => void;
+  readonly attach: (track: PersistentPlaybackTrack, host: HTMLElement) => void;
   readonly park: (track: PersistentPlaybackTrack, host: HTMLElement) => void;
   readonly activateAndPlay: (options: {
     postId: string;
@@ -89,38 +109,43 @@ function moveNode(parent: HTMLElement, child: Node) {
 
 const sharedAccessCache = createPlaybackAccessCache();
 
-function createTrackSession(options: {
-  postId: string;
-  title: string;
-  reader: (postId: string) => Promise<SongPlaybackGrant>;
-  cacheAccess?: boolean;
-  now?: () => number;
-  crossOrigin?: "anonymous" | "use-credentials";
-  parking: HTMLElement;
-}) {
+export function createTrackSession(
+  options: {
+    postId: string;
+    title: string;
+    reader: (postId: string) => Promise<SongPlaybackGrant>;
+    cacheAccess?: boolean;
+    now?: () => number;
+    crossOrigin?: "anonymous" | "use-credentials";
+    parking?: HTMLElement;
+  },
+  access = sharedAccessCache,
+) {
   const audio = document.createElement("audio");
   audio.hidden = true;
   audio.preload = "metadata";
   audio.setAttribute("aria-label", "Audio for " + options.title);
   if (options.crossOrigin) audio.crossOrigin = options.crossOrigin;
-  options.parking.appendChild(audio);
+  options.parking?.appendChild(audio);
 
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let resumeAt = 0;
   let shouldResume = false;
+  let playAttempt = 0;
 
   const now = () => Math.floor((options.now?.() ?? Date.now()) / 1000);
   const [busy, setBusy] = createSignal(false);
   const [playing, setPlaying] = createSignal(false);
+  const [stalled, setStalled] = createSignal(false);
   const [waiting, setWaiting] = createSignal(false);
   const [position, setPosition] = createSignal<number>();
   const [duration, setDuration] = createSignal<number>();
-  const [issue, setIssue] = createSignal<string>();
+  const [issue, setIssue] = createSignal<keyof typeof playbackMessages>();
   const [grant, setGrant] = createSignal<PlayerGrant | undefined>(
     options.cacheAccess === false
       ? undefined
-      : sharedAccessCache.read(options.reader, options.postId, now()),
+      : access.read(options.reader, options.postId, now()),
   );
 
   const clearTimer = () => {
@@ -138,54 +163,62 @@ function createTrackSession(options: {
     const current = grant();
     if (!current || disposed || current.renew_after === undefined) return;
     if (now() >= current.renew_after) {
-      void renew(true);
+      void renew();
       return;
     }
     timer = setTimeout(
       () => {
-        if (!disposed && !audio.paused) void renew(true);
+        if (!disposed && !audio.paused) void renew();
       },
       Math.max(1, (current.renew_after - now()) * 1000),
     );
   };
-  const renew = async (start: boolean): Promise<void> => {
+  const startAudio = () => {
+    const attempt = ++playAttempt;
+    shouldResume = false;
+    setWaiting(true);
+    void audio.play().catch((error: unknown) => {
+      if (disposed || attempt !== playAttempt) return;
+      setWaiting(false);
+      setStalled(false);
+      setPlaying(false);
+      setIssue(
+        error instanceof DOMException && error.name === "NotAllowedError"
+          ? "blocked"
+          : "audio",
+      );
+    });
+  };
+  const renew = async (): Promise<void> => {
     if (busy() || disposed) return;
     clearTimer();
+    ++playAttempt;
+    setStalled(false);
     const retrying = issue() !== undefined;
     setIssue(undefined);
     const cached =
       options.cacheAccess === false
         ? undefined
-        : sharedAccessCache.read(options.reader, options.postId, now());
+        : access.read(options.reader, options.postId, now());
     if (cached !== undefined) {
       resumeAt = audio.currentTime || 0;
-      shouldResume = start;
-      setWaiting(start);
-      if (grant() !== cached) {
-        setGrant(cached);
-        audio.src = cached.playback_url;
-      }
+      shouldResume = true;
+      setWaiting(true);
+      if (grant() !== cached) setGrant(cached);
+      if (audio.src !== cached.playback_url) audio.src = cached.playback_url;
       if (retrying) {
         audio.load();
         return;
       }
-      if (start && audio.readyState > 0) {
-        shouldResume = false;
-        void audio.play().catch(() => {
-          if (!disposed) {
-            setWaiting(false);
-            setIssue("Press play to start the song.");
-          }
-        });
-      }
+      if (audio.readyState > 0) startAudio();
       return;
     }
     setBusy(true);
     resumeAt = audio.currentTime || 0;
     const previousSource = audio.currentSrc || audio.src;
-    shouldResume = start;
+    shouldResume = true;
     audio.pause();
-    setWaiting(start);
+    setWaiting(true);
     try {
       const response = await options.reader(options.postId);
       const next: PlayerGrant = {
@@ -213,7 +246,7 @@ function createTrackSession(options: {
       )
         throw new Error("Invalid playback grant");
       if (options.cacheAccess !== false)
-        sharedAccessCache.publish(options.reader, options.postId, next);
+        access.publish(options.reader, options.postId, next);
       if (disposed) return;
       setGrant(next);
       if (audio.src !== next.playback_url) {
@@ -223,11 +256,12 @@ function createTrackSession(options: {
       }
     } catch {
       if (!disposed) {
+        setStalled(false);
         shouldResume = false;
         setWaiting(false);
         setPlaying(false);
         setGrant(undefined);
-        setIssue("This song could not be played. Try again.");
+        setIssue("access");
       }
     } finally {
       if (!disposed) setBusy(false);
@@ -239,37 +273,35 @@ function createTrackSession(options: {
     updateFacts();
     if (Number.isFinite(audio.duration))
       audio.currentTime = Math.min(resumeAt, Math.max(0, audio.duration));
-    if (shouldResume) {
-      shouldResume = false;
-      void audio.play().catch(() => {
-        if (!disposed) {
-          setWaiting(false);
-          setIssue("Press play to start the song.");
-        }
-      });
-    }
+    if (shouldResume) startAudio();
   };
   const onPlaying = () => {
-    if (disposed) return;
+    if (disposed || audio.paused) return;
+    setStalled(false);
+    if (issue() === "seek") setIssue(undefined);
     setPlaying(true);
     setWaiting(false);
     updateFacts();
     schedule();
   };
   const onPlayEvent = () => {
-    if (disposed) return;
+    if (disposed || audio.paused) return;
     for (const media of document.querySelectorAll<HTMLMediaElement>(
       "audio, video",
     ))
-      if (media !== audio) media.pause();
+      if (media !== audio) pauseMedia(media);
   };
   const onWaiting = () => {
     if (!disposed && !audio.paused) setWaiting(true);
   };
+  const onStalled = () => {
+    if (!disposed && (shouldResume || waiting())) setStalled(true);
+  };
   const onPause = () => {
-    if (disposed) return;
+    if (disposed || (!audio.paused && !audio.ended)) return;
     setPlaying(false);
-    setWaiting(false);
+    setWaiting(shouldResume);
+    setStalled(false);
     clearTimer();
     updateFacts();
   };
@@ -282,11 +314,13 @@ function createTrackSession(options: {
   };
   const onError = () => {
     if (disposed) return;
+    ++playAttempt;
     shouldResume = false;
+    setStalled(false);
     clearTimer();
     setPlaying(false);
     setWaiting(false);
-    setIssue("Audio could not be loaded. Retry playback.");
+    setIssue("audio");
   };
 
   audio.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -295,14 +329,14 @@ function createTrackSession(options: {
   audio.addEventListener("playing", onPlaying);
   audio.addEventListener("play", onPlayEvent);
   audio.addEventListener("waiting", onWaiting);
-  audio.addEventListener("stalled", onWaiting);
+  audio.addEventListener("stalled", onStalled);
   audio.addEventListener("pause", onPause);
   audio.addEventListener("ended", onPause);
   audio.addEventListener("seeked", updateFacts);
   audio.addEventListener("emptied", onEmptied);
   audio.addEventListener("error", onError);
 
-  const unsubscribe = sharedAccessCache.subscribe(
+  const unsubscribe = access.subscribe(
     options.reader,
     options.postId,
     (next) => {
@@ -313,37 +347,51 @@ function createTrackSession(options: {
     },
   );
 
+  // The cache can outlive an audio element, including A → B → A.
+  const initial = untrack(grant);
+  if (initial) audio.src = initial.playback_url;
+
   const play = () => {
-    if (disposed || busy()) return;
+    if (disposed) return;
+    if (busy()) {
+      shouldResume = true;
+      setWaiting(true);
+      return;
+    }
     const current = grant();
     if (
       !current ||
-      issue() ||
       !audio.src ||
-      (current.renew_after !== undefined && current.renew_after <= now())
+      (current.renew_after !== undefined && current.renew_after <= now()) ||
+      (issue() && issue() !== "blocked")
     ) {
-      void renew(true);
+      void renew();
       return;
     }
-    void audio.play().catch(() => {
-      if (!disposed) {
-        setWaiting(false);
-        setIssue("Press play to start the song.");
-      }
-    });
+    setIssue(undefined);
+    startAudio();
   };
   const pause = () => {
-    if (!disposed) audio.pause();
+    if (disposed) return;
+    ++playAttempt;
+    shouldResume = false;
+    setWaiting(false);
+    setStalled(false);
+    setPlaying(false);
+    clearTimer();
+    audio.pause();
   };
+  const unregister = registerPlaybackPause(audio, pause);
   const seek = (ms: number) => {
     if (disposed) return;
     try {
       if (seekMedia(audio, ms)) {
         resumeAt = audio.currentTime;
+        if (issue() === "seek") setIssue(undefined);
         updateFacts();
       }
     } catch {
-      setIssue("This position could not be reached. Try again.");
+      setIssue("seek");
     }
   };
   const dispose = () => {
@@ -351,13 +399,14 @@ function createTrackSession(options: {
     disposed = true;
     clearTimer();
     unsubscribe();
+    unregister();
     audio.removeEventListener("loadedmetadata", onLoadedMetadata);
     audio.removeEventListener("durationchange", updateFacts);
     audio.removeEventListener("timeupdate", updateFacts);
     audio.removeEventListener("playing", onPlaying);
     audio.removeEventListener("play", onPlayEvent);
     audio.removeEventListener("waiting", onWaiting);
-    audio.removeEventListener("stalled", onWaiting);
+    audio.removeEventListener("stalled", onStalled);
     audio.removeEventListener("pause", onPause);
     audio.removeEventListener("ended", onPause);
     audio.removeEventListener("seeked", updateFacts);
@@ -376,14 +425,16 @@ function createTrackSession(options: {
     busy,
     playing,
     waiting,
+    stalled,
     position,
     duration,
     issue,
-    canSeek: () => duration() !== undefined && grant() !== undefined,
+    canSeek: () =>
+      duration() !== undefined && grant() !== undefined && issue() !== "audio",
     play,
     pause,
     seek,
-    retry: () => void renew(true),
+    retry: play,
   };
 
   return { track, dispose };
@@ -426,12 +477,14 @@ export function SongPlaybackProvider(props: {
         ? current
         : null;
     },
+    // The caller already tracks match(). These moves only need a snapshot
+    // to guard against a stale effect or cleanup moving a replaced track.
     attach: (track, host) => {
-      if (active() === track) moveNode(host, track.audio);
+      if (untrack(active) === track) moveNode(host, track.audio);
     },
     park: (track, host) => {
       if (
-        active() === track &&
+        untrack(active) === track &&
         parking &&
         track.audio.parentNode === host
       ) {

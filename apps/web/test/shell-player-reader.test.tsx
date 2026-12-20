@@ -1,8 +1,10 @@
-// UNRUN. Actual custom SongPlayer mounted with explicit media method doubles.
+// Actual custom SongPlayer mounted with explicit media method doubles.
 // Native decoding, playback timing and keyboard seeking remain browser gates.
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { ShellPlayerReaderInput } from "./shell-player-inputs.tsx";
+import { SongPlaybackProvider } from "../src/shell/player/playback-context.tsx";
+import { SongPlayer } from "../src/shell/reference/song-player.tsx";
 const disposers: (() => void)[] = [];
 afterEach(() => {
   disposers.splice(0).forEach((dispose) => dispose());
@@ -89,9 +91,13 @@ for (const mode of ["replace", "remount"] as const) {
     expect(load).not.toHaveBeenCalled();
     expect(host.textContent).not.toContain("Audio could not be loaded.");
     expect(audio().src).toMatch(/fixture-b\.wav$/);
+    // B is still loading and cancellable. No event on A may complete B.
     expect(
-      host.querySelector('[aria-label="Pause Fixture same post"]'),
-    ).toBeNull(); // no genuine playing event
+      host
+        .querySelector('[aria-label="Pause Fixture same post"]')
+        ?.getAttribute("aria-busy"),
+    ).toBe("true");
+    expect(audio().play).not.toHaveBeenCalled();
     click("Fixture hide player");
     await vi.waitFor(() => expect(host.querySelector("audio")).toBeNull());
     click("Fixture show reader A");
@@ -149,4 +155,92 @@ test("same immutable reader receives late access after remount without a second 
   await vi.waitFor(() => expect(audio().src).toMatch(/fixture-a\.wav$/));
   expect(state().dataset.aCalls).toBe("1");
   expect(state().dataset.bCalls).toBe("0");
+});
+
+for (const stage of ["grant", "metadata"] as const) {
+  test(`Pause during pending ${stage} cancels the start and reuses the same grant`, async () => {
+    const { host, state, audio, click } = mount();
+    const toggle = () =>
+      host.querySelector('button[aria-label$="Fixture same post"]')!;
+    await vi.waitFor(() => expect(audio()).not.toBeNull());
+    click("Play Fixture same post");
+    await vi.waitFor(() => expect(state().dataset.aCalls).toBe("1"));
+    const resolve = async () => {
+      click("Fixture resolve reader A");
+      await vi.waitFor(() => expect(audio().src).toMatch(/fixture-a\.wav$/));
+    };
+    if (stage === "metadata") await resolve();
+    toggle().dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    if (stage === "grant") await resolve();
+    audio().dispatchEvent(new Event("loadedmetadata"));
+    expect(audio().play).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(toggle().getAttribute("aria-busy")).toBe("false"),
+    );
+    click("Play Fixture same post");
+    expect(audio().play).toHaveBeenCalledTimes(1);
+    expect(state().dataset.aCalls).toBe("1");
+  });
+}
+
+test("a second Play during access retrieval reuses the pending request", async () => {
+  const { audio, click, state } = mount();
+  await vi.waitFor(() => expect(audio()).not.toBeNull());
+  click("Play Fixture same post");
+  await vi.waitFor(() => expect(state().dataset.aCalls).toBe("1"));
+  click("Pause Fixture same post");
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('[aria-label="Play Fixture same post"]'),
+    ).not.toBeNull(),
+  );
+  click("Play Fixture same post");
+  click("Fixture resolve reader A");
+  await vi.waitFor(() => expect(audio().src).toMatch(/fixture-a\.wav$/));
+  audio().dispatchEvent(new Event("loadedmetadata"));
+  expect(audio().play).toHaveBeenCalledTimes(1);
+  expect(state().dataset.aCalls).toBe("1");
+});
+
+test("switching back to a cached public track loads the source in the new audio element", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const reader = vi.fn(async (id: string) => ({
+    playback_url: new URL(`/${id}.wav`, location.origin).href,
+  }));
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(
+    render(
+      () => (
+        <SongPlaybackProvider scopeKey="test">
+          <SongPlayer title="First" postId="first" readAccess={reader} />
+          <SongPlayer title="Second" postId="second" readAccess={reader} />
+        </SongPlaybackProvider>
+      ),
+      host,
+    ),
+  );
+  for (const [title, id] of [
+    ["First", "first"],
+    ["Second", "second"],
+    ["First", "first"],
+  ]) {
+    const button = () =>
+      host.querySelector<HTMLButtonElement>(`[aria-label="Play ${title}"]`);
+    await vi.waitFor(() => expect(button()).not.toBeNull());
+    button()!.click();
+    const current = () =>
+      host.querySelector<HTMLAudioElement>(`audio[src$="/${id}.wav"]`);
+    await vi.waitFor(() =>
+      expect(
+        current(),
+        `source for ${id} after ${play.mock.calls.length} starts`,
+      ).not.toBeNull(),
+    );
+    current()!.dispatchEvent(new Event("loadedmetadata"));
+  }
+  expect(reader).toHaveBeenCalledTimes(2);
+  expect(play).toHaveBeenCalledTimes(3);
 });
