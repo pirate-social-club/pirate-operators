@@ -497,6 +497,19 @@ test("in-flight camera flip cleans up opened tracks if broadcast ends or flow un
   expect(ui2.replaceVideoTrack).not.toHaveBeenCalled();
 });
 
+test("a stopped camera removes the live indicator but retains the end action", async () => {
+  const ui = await mountMobileLive();
+  ui.frontVideo.endExternally();
+  await advance();
+  expect(ui.host.textContent).toContain("upload stopped");
+  expect(ui.host.textContent).not.toContain("You are live");
+  expect(ui.host.textContent).not.toContain("Copy post link");
+  expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
+  ui.endButton().click();
+  await advance();
+  expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+});
+
 test("heartbeat authority loss after a camera flip stops the new camera track", async () => {
   const ui = await mountMobileLive();
   const rearVideo = new FakeTrack("video", "rear-auth");

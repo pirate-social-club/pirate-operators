@@ -26,6 +26,17 @@ import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 
 export class LiveStorageCheckFailed extends Error {}
 
+type HostPhase =
+  | { phase: "preview" | "starting" }
+  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession }
+  | { phase: "ended"; broadcast: LiveBroadcastView }
+  | { phase: "blocked"; message: string };
+
+function lossOfControl(failure: unknown) {
+  return failure instanceof Error &&
+    ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(failure.message);
+}
+
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
   readonly audio?: boolean;
@@ -92,18 +103,33 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
   const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
-  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
-  const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
+  const [host, setHost] = createSignal<HostPhase>({ phase: "preview" });
+  const phase = () => host().phase;
+  const busy = () => phase() === "starting" || phase() === "ending";
+  const broadcast = () => {
+    const state = host();
+    return "broadcast" in state ? state.broadcast : null;
+  };
+  const capture = () => {
+    const state = host();
+    return "session" in state ? state.session : null;
+  };
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
-  const [busy, setBusy] = createSignal(false);
-  const [startFailure, setStartFailure] = createSignal("");
-  function blockStart(message: string) {
-    stream()?.getTracks().forEach(track => track.stop());
+  function leaveCamera(message: string) {
+    if (disposed || phase() === "blocked") return;
+    stopRefreshing();
+    stopPulses?.();
+    setConfirmEnd(false);
+    stopTracks(stream()?.getTracks() ?? []);
     setStream(null);
-    setStartFailure(message);
+    void capture()?.cancel().catch(() => undefined);
+    setHost({ phase: "blocked", message });
+  }
+  function lostCamera() {
+    leaveCamera("This camera is no longer broadcasting. Close Live to check the stream.");
   }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -150,24 +176,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await heartbeat(id, false);
       } catch (error) {
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && error instanceof Error &&
-            ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(error.message)) {
-          stop();
-          const currentTracks = stream()?.getTracks() ?? [];
-          stopTracks(currentTracks.length ? currentTracks : initialMedia.getTracks());
-          void session.cancel().catch(() => undefined);
-          setError("This camera is no longer broadcasting.");
-        }
+        if (!stopped && lossOfControl(error)) lostCamera();
       } finally {
         pending = false;
       }
     };
     const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
     const reportFailure = () => {
-      if (stopped || disposed) return;
+      if (stopped || disposed || phase() === "ending") return;
       stop();
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted" } : state);
       setError("The live upload stopped. End the live and try again.");
-      void heartbeat?.(id, true).catch(() => undefined);
+      void heartbeat?.(id, true).catch(failure => {
+        if (capture() === session && lossOfControl(failure)) lostCamera();
+      });
     };
     const syncTracks = (media: MediaStream) => {
       if (stopped) return;
@@ -231,12 +253,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
-  const phase = () => {
-    const current = broadcast();
-    if (current?.state === "live") return "broadcasting" as const;
-    if (current?.state === "ended") return "ended" as const;
-    return "preview" as const;
-  };
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
@@ -332,13 +348,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
-    if (startFailure() || busy() || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
+    if (phase() !== "preview" || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
     }
     stopRefreshing();
-    setBusy(true);
+    setHost({ phase: "starting" });
     setError("");
     try {
       try {
@@ -347,11 +363,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (disposed) return;
         const reason = failure instanceof Error ? failure.message : "";
         if (reason === "live_capture_capability_unavailable") {
-          blockStart(props.initialSetup
+          leaveCamera(props.initialSetup
             ? "This browser can’t stream video. Open Live on another device with the same account. Don’t pay again."
             : "This browser can’t stream video. Try another browser.");
           return;
         }
+        setHost({ phase: "preview" });
         setError(reason === "live_capture_requires_camera_and_microphone"
           ? "The camera or microphone stopped. Close Live and open it again."
           : "Couldn’t load the recorder. Check your connection and try again.");
@@ -372,7 +389,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       // A duplicate start can return the original broadcast even after End.
       if (started.state !== "live") {
-        blockStart(props.initialSetup
+        leaveCamera(props.initialSetup
           ? "This stream has ended. Don’t pay again."
           : "This stream has ended. Close Live to start a new stream.");
         return;
@@ -392,10 +409,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (disposed) return;
         // If End was not confirmed, keep this page’s capture ID for retry.
         if (ended?.state !== "ended") {
+          setHost({ phase: "preview" });
           setError("Recording couldn’t start. Try again here.");
           return;
         }
-        blockStart(props.initialSetup
+        leaveCamera(props.initialSetup
           ? "Recording couldn’t start. Don’t pay again."
           : "Recording couldn’t start. Close Live and try again.");
         return;
@@ -405,49 +423,48 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await session.cancel();
         return;
       }
+      setHost({ phase: "broadcasting", broadcast: started, session });
       monitor(started.id, session, currentStream);
-      setCapture(session);
-      setBroadcast(started);
       props.onGoLive?.(started);
     } catch (failure) {
       if (disposed) return;
-      if (!prior && failure instanceof Error && ["live_capture_changed", "live_capture_expired"].includes(failure.message)) {
-        blockStart(props.initialSetup
+      if (!prior && lossOfControl(failure)) {
+        leaveCamera(props.initialSetup
           ? "This camera can no longer start the stream. Don’t pay again."
           : "This camera can no longer start the stream. Close Live and try again.");
         return;
       }
+      setHost({ phase: "preview" });
       setError(failure instanceof LiveStorageCheckFailed
         ? "Couldn’t check the purchase. Nothing started. Try again."
         : prior ? "Couldn’t resume. Check the other page and try again." : "Couldn’t start the stream. Try again.");
       if (!broadcast()) void refreshActive();
-    } finally {
-      setBusy(false);
     }
   };
   const endLive = async () => {
-    const current = broadcast();
-    if (!current || current.state !== "live" || busy()) return;
-    setBusy(true);
+    const state = host();
+    if (state.phase !== "broadcasting" && state.phase !== "interrupted") return;
+    const { session, broadcast: current } = state;
+    setHost({ ...state, phase: "ending" });
     setError("");
-    let incomplete = false;
+    let incomplete = state.phase === "interrupted";
     try {
-      const activeCapture = capture();
-      await activeCapture?.stop().catch(() => {
-        incomplete = true;
-      });
-      setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
+      await session.stop().catch(() => { incomplete = true; });
+      if (disposed || phase() !== "ending") return;
+      setEncoderStoppedAtMs(session.encoderStoppedAtMs());
       stopPulses?.();
       const ended = await ports.endBroadcast(current.id);
-      stream()?.getTracks().forEach(track => track.stop());
+      if (disposed || phase() !== "ending") return;
+      if (ended.state !== "ended") throw new Error("live_end_unconfirmed");
+      stopTracks(stream()?.getTracks() ?? []);
       setStream(null);
-      setBroadcast(ended);
-      setCapture(null);
+      setHost({ phase: "ended", broadcast: ended });
       if (incomplete) setError("The end of the recording may be incomplete.");
-    } catch {
-      setError("The live could not be ended safely.");
-    } finally {
-      setBusy(false);
+    } catch (failure) {
+      if (disposed || phase() !== "ending") return;
+      if (lossOfControl(failure)) return lostCamera();
+      setHost({ ...state, phase: "interrupted" });
+      setError("Couldn’t confirm that the stream ended. Try End live again.");
     }
   };
 
@@ -487,7 +504,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Flip camera"
       class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-      disabled={flipping() || busy() || !stream() || phase() === "ended"}
+      disabled={flipping() || busy() || !stream() || phase() === "ended" || phase() === "interrupted"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
@@ -555,19 +572,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
     <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
-      <div class="flex items-center gap-2">
-        <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
-        <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
-      </div>
-      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
-        Signed-out viewers can watch at this post link while you are live.
-      </Type>
-      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
-        {postHref(current)}
-      </code>
-      <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
-        {copied() ? "Copied" : "Copy post link"}
-      </Button>
+      <Show when={phase() === "broadcasting"}>
+        <div class="flex items-center gap-2">
+          <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
+          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
+        </div>
+        <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+          Signed-out viewers can watch at this post link while you are live.
+        </Type>
+        <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
+          {postHref(current)}
+        </code>
+        <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
+          {copied() ? "Copied" : "Copy post link"}
+        </Button>
+      </Show>
       <Button
         class="h-12 w-full rounded-xl"
         disabled={busy()}
@@ -671,9 +690,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </section>
   );
 
+  const blocked = () => {
+    const state = host();
+    return state.phase === "blocked" && state.message;
+  };
   return (
     <>
-      <Show when={startFailure()} fallback={
+      <Show when={blocked()} fallback={
         <Show when={phone()} fallback={desktopSurface()}>{mobileSurface()}</Show>
       }>
         {message => (

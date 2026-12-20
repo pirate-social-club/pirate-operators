@@ -429,3 +429,26 @@ test("an unsupported host can share a reservation but cannot start or spend it",
   await button(page, "Post").click();
   await expect(page.getByLabel("Payment link")).toHaveValue(payment);
 });
+
+test("after a takeover the old camera closes without ending the new host’s stream", async ({page}) => {
+  const {visit, calls, state} = checkout();
+  await visit(page, "host", origin);
+  await button(page, "Post").click();
+  await page.getByLabel("Live title").fill("Evening session");
+  await button(page, "Create invitation").click();
+  await button(page, "Reserve for myself").click();
+  await button(page, "Show payment link").click();
+  state.ready = true;
+  await button(page, "Verify purchase").click();
+  await button(page, "Open camera").click();
+  await page.route(origin + "/api/live/broadcast/*/heartbeat", route =>
+    route.fulfill({status: 409, json: {error: "live_capture_changed"}}));
+  await button(page, "Go live").click();
+  await expect(page.getByRole("alert")).toContainText("This camera is no longer broadcasting.");
+  await expect(page.getByText("You are live")).toHaveCount(0);
+  await expect(button(page, "End live")).toHaveCount(0);
+  await expect(button(page, "Close")).toBeFocused();
+  await button(page, "Close").click();
+  await expect(button(page, "Post")).toBeVisible();
+  expect(calls.filter(call => call.endsWith("/end"))).toEqual([]);
+});
