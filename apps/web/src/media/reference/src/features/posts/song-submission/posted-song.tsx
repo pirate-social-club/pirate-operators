@@ -17,7 +17,7 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
-import { PendingSongs, songWaitText } from "./pending-songs.tsx";
+import { musicMatchMessage, PendingSongs, songWaitText } from "./pending-songs.tsx";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 /** The song a page's after-Post state names: who posted it, and which one. */
@@ -188,7 +188,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               class="size-14 text-destructive-text"
             />,
             "Couldn't process this song",
-            "Nothing was published.",
+            musicMatchMessage(view()) ?? "Nothing was published.",
             "alert",
           )}
         </Match>

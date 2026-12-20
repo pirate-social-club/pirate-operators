@@ -81,6 +81,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     const community=owned.community_id;
     const s=store(),r=await s.snapshot(id,community);
     insist(r,"recognition_reservation_not_found",404);
+    if(r.state==='held') return 'held';
     const p=acceptedIntent(JSON.parse(r.intent_json));
     const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
     const a=attempt?validateAuthority(attempt.authority):await authority(community);
@@ -147,6 +148,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       stage='disposition';
       const matched=await originalDisposition(new RecognitionStore(ports.db,profile.namespace,now),p,JSON.parse(call.receipt_json));
       await verifyIntentAndAuthority();
+      if(matched==="music_match") {
+        await s.refuseMusic(p,call);
+        return "held";
+      }
       refreshedBeforeReady=true;
       const enrolled=await s.disposition(p,call,matched);
       if(enrolled.recording_id) await ports.wakeRecording(enrolled.recording_id);
@@ -300,11 +305,12 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           });
         } else {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
         insist(r,"recognition_reservation_not_found",404);
+        const state=await s.receiptState(p,r);
         const before=canonical(r),issuedAt=Math.floor(now()/1000),
           purpose:ReservationReceipt['purpose']=action==='intent_bind'?'posting_bound':action==='intent_commit'?'publication_promoted':'accepted_intent',
           payload:ReservationReceipt={schema:'pirate.recognition-reservation-receipt/1',purpose,namespace:profile.namespace,profileSha256:profile.sha256,
             communityId:a.communityId,configurationRevision:a.configurationRevision,requestSha256:wireHash,intentSha256:hashJson(p),reservationId:id,
-            recordingId:r.recording_id,state:r.state,recordingState:r.recording_state,postingSha256:r.posting_json?hashJson(JSON.parse(r.posting_json)):null,
+            recordingId:r.recording_id,state,recordingState:r.recording_state,postingSha256:r.posting_json?hashJson(JSON.parse(r.posting_json)):null,
             publicationSha256:r.publication_json?hashJson(JSON.parse(r.publication_json)):null,issuedAt,expiresAt:Math.min(issuedAt+60,auth.authorization.expiresAt)};
         stage='receipt_signing';
         const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));

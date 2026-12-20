@@ -35,6 +35,22 @@ for(const permission of [false,true])test(`a different creator cannot reuse an o
     const job=await drive(f,b.jobId,1,10);assert.notEqual(job.phase,'published');
     assert.equal(f.apps[1]!.f.posts.broadcasts(),0);assert.equal(f.counts.uploads,1);
     assert.equal((await rows(f.db,'shared_recognition_publications')).length,1);
+    assert.equal(job.phase,'failed');
+    const status=await b.app.call('/api/jobs/'+encodeURIComponent(b.jobId),{headers:{cookie:b.session.cookie}});
+    assert.equal(status.status,200);
+    const view=await status.json() as Record<string,unknown>;
+    assert.equal(view.errorCode,'recognition_music_match');
+    assert.equal(view.resumable,false);
+    assert.equal(view.catalog,undefined);
+    assert.equal((await rows(f.db,'shared_recognition_original_gate'))[0]!.reservation_id,null);
+    const saved=await rows(f.db,'shared_recognition_original_calls');
+    assert.equal(saved.length,2);
+    assert.equal(saved[1]!.state,'received');
+    f.restart();
+    await f.runShared(reservationId(b.intent));
+    assert.deepEqual(await rows(f.db,'shared_recognition_original_calls'),saved);
+    assert.equal(f.apps[1]!.f.posts.broadcasts(),0);
+    assert.equal(f.counts.uploads,1);
   }finally{await f.dispose();}
 });
 test('wrong publisher, profile and action are refused before a reservation or provider intent exists',async()=>{

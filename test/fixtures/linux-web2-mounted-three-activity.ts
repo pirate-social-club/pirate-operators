@@ -129,6 +129,9 @@ import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-pr
 import { digest } from "../../packages/protocol/index.ts";
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { danceCommand, type DanceDomain } from "../../packages/dance-chain/v2/wire.ts";
+import { parseWeb2Configuration } from "../../packages/community/web2-config-manifest.ts";
+import { canonicalPath, signCanonicalRequest, verifyCanonicalResponse } from "../../packages/recognition/canonical-protocol.ts";
+import { originalOperationId } from "../../packages/recognition/intent.ts";
 import { signReservation } from "../../packages/recognition/reservation-receipt.ts";
 import type { DancePrivatePolicyV2 } from "../../services/dance-private-catalogue.ts";
 import { ensureRfc1918Peer } from "./rfc1918-peer.ts";
@@ -684,6 +687,10 @@ export function lowFeeActivationWallet(
 export function mountedRecognition(
   databaseRoot: string, recognitionPin: { namespace: Hex; sha256: Hex },
   expectedCommunityId: Hex, operatorSignerAccount: Parameters<typeof signReservation>[0],
+  host: {
+    configuration: () => unknown;
+    call: (path: string, init: RequestInit) => Promise<Response>;
+  },
 ) {
   const recognitionStates = new Map<
     string,
@@ -712,10 +719,11 @@ export function mountedRecognition(
     const jobId = wire.body.jobId;
     const obligation = await readSqliteRow<{
       intent_sha256: string;
+      intent_json: string;
       reservation_id: string;
     }>(
       databaseRoot,
-      "SELECT intent_sha256, reservation_id FROM publication_catalog_obligations WHERE job_id=?",
+      "SELECT intent_sha256, intent_json, reservation_id FROM publication_catalog_obligations WHERE job_id=?",
       [jobId],
     );
     assert.ok(obligation, `missing catalog obligation for job ${jobId}`);
@@ -730,6 +738,22 @@ export function mountedRecognition(
       | "posting_bound"
       | "publication_promoted" = "accepted_intent";
     if (pathname === "/v1/reservations") {
+      // Exercise the installed host's actual charge authorization before the
+      // simulated service signs readiness. Replays share one lookup identity.
+      const config = parseWeb2Configuration(host.configuration());
+      const source = JSON.parse(obligation.intent_json);
+      assert.equal(hashJson(source), obligation.intent_sha256);
+      const authorization = await signCanonicalRequest(operatorSignerAccount, config, "authorize", {
+        source, operationId: originalOperationId(obligation.reservation_id),
+      });
+      const response = await host.call(canonicalPath, {
+        method: "POST", headers: { "content-type": "application/json" }, body: canonical(authorization),
+      });
+      assert.equal(response.status, 200, "the host must authorize the simulated lookup");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      await verifyCanonicalResponse(JSON.parse(response.headers.get("x-pirate-canonical-receipt") ?? "null"),
+        authorization, config, bytes);
+      assert.equal(JSON.parse(new TextDecoder().decode(bytes)).authorized, true);
       recognitionStates.set(jobId, current);
     } else if (pathname === "/v1/reservations/bind") {
       current.state = "committing";
@@ -1712,7 +1736,10 @@ export async function startMountedThreeActivityCommunity(
         }
       | undefined;
     const databaseRoot = join(stateBase, "database");
-    const handleRecognition = mountedRecognition(databaseRoot, recognitionPin, expectedCommunityId, operatorSignerAccount);
+    const handleRecognition = mountedRecognition(databaseRoot, recognitionPin, expectedCommunityId, operatorSignerAccount, {
+      configuration: () => configRev2,
+      call: (path, init) => callHttpsListener(httpsPort, MOUNTED_ORIGIN, tlsCertPem, path, init),
+    });
 
     const { peer: fixturePeer, cleanup: cleanupPeer } = await ensureRfc1918Peer();
     cleanups.push(cleanupPeer);
