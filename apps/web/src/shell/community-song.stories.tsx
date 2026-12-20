@@ -1,14 +1,16 @@
+import { createSignal, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { ShellCompositionPreview, songEarnActivities, songPostComment } from "../../test/shell-composition-inputs.tsx";
+import { createDiscussion, PlannedSong, type PostComment } from "../../test/song-engagement.tsx";
+import { VerifySheet } from "../../test/verify-sheet.tsx";
+import { SignInSheet } from "../live/sign-in-sheet.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import {
   SongDetailScreen,
-  type PostComment,
-  type PostCommentComposer,
   type SongDetailScreenProps,
 } from "./song-detail-screen.tsx";
 
@@ -71,25 +73,44 @@ const THREAD_COMMENTS: readonly PostComment[] = [
   },
 ];
 
-const MEMBER_COMPOSER = {
-  mode: "member",
-  avatarFallback: "H",
-  placeholder: "Add a comment",
-  onSubmit: fn(),
-  onSwitchProfile: fn(),
-} satisfies PostCommentComposer;
-
-const VISITOR_COMPOSER = {
-  mode: "visitor",
-  label: "Join to comment",
-  onJoin: fn(),
-} satisfies PostCommentComposer;
-
 interface SongPostStoryProps extends SongDetailScreenProps {
   readonly signedIn?: boolean;
+  readonly member?: boolean;
+  readonly comments?: readonly PostComment[];
 }
 
 function SongPostStoryFrame(props: SongPostStoryProps) {
+  const [signedIn, setSignedIn] = createSignal(props.signedIn ?? true);
+  const [joined, setJoined] = createSignal(props.signedIn !== false && props.member === true);
+  const [dialog, setDialog] = createSignal<"sign-in" | "verify">();
+  let pending: { resume: () => void; opener: Element | null; focus?: "composer" } | undefined;
+  const finish = (confirmed: boolean) => {
+    const action = pending;
+    pending = undefined;
+    setDialog(undefined);
+    if (!action) return;
+    if (confirmed) {
+      setJoined(true);
+      action.resume();
+    }
+    if (confirmed && action.focus === "composer") return;
+    if (action.opener instanceof HTMLElement) {
+      const opener = action.opener;
+      requestAnimationFrame(() => { if (opener.isConnected) opener.focus({ preventScroll: true }); });
+    }
+  };
+  const afterSignIn = () => {
+    setSignedIn(true);
+    setDialog(undefined);
+    const action = pending;
+    if (action) requestAnimationFrame(() => { if (pending === action) setDialog("verify"); });
+  };
+  const request = (resume: () => void, focus?: "composer") => {
+    if (joined()) return resume();
+    pending = { resume, focus, opener: document.activeElement };
+    setDialog(signedIn() ? "verify" : "sign-in");
+  };
+  const thread = createDiscussion(props.comments ?? [], { ready: joined, request });
   return (
     <SongPlaybackProvider scopeKey="story:harbor-collective">
       <CommunityAppShell
@@ -98,14 +119,23 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
         view="song"
         walletPage={false}
         practiceOpen={false}
-        signedIn={props.signedIn ?? true}
+        signedIn={signedIn()}
         ready
         busy={false}
         canSignIn
-        accountHandle={(props.signedIn ?? true) ? "harbor.8s28" : undefined}
-        onSignIn={fn()}
+        accountHandle={signedIn() ? "harbor.8s28" : undefined}
+        onSignIn={() => setDialog("sign-in")}
       >
-        <SongDetailScreen {...props} />
+        <Show when={props.comments} fallback={<SongDetailScreen {...props} />}>
+          <PlannedSong {...props} thread={thread} earnActivities={EARN_ACTIVITIES} />
+        </Show>
+        <Show when={dialog() === "sign-in"}>
+          <SignInSheet open state="choose" onContinue={afterSignIn}
+            onOpenChange={open => { if (!open) finish(false); }} />
+        </Show>
+        <Show when={dialog() === "verify"}>
+          <VerifySheet community={props.communityName} onCancel={() => finish(false)} onVerified={() => finish(true)} />
+        </Show>
       </CommunityAppShell>
     </SongPlaybackProvider>
   );
@@ -119,12 +149,8 @@ const meta = {
     communityName: "Harbor Collective",
     post: SONG_POST,
     ageLabel: "2h",
-    voteCount: 18,
-    commentCount: 24,
-    giftCount: 3,
-    earnActivities: EARN_ACTIVITIES,
     comments: MEMBER_COMMENTS,
-    commentComposer: MEMBER_COMPOSER,
+    member: true,
     menuActions: [{ label: "Publication receipt", run: fn() }],
     signedIn: true,
     onBack: fn(),
@@ -136,7 +162,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use this screen’s local controls. See Patterns/Engagement for the kit pills.",
+          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. Continue simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies. The palm scan uses a sample code and a local timer. No identity or comment leaves this story.",
       },
     },
   },
@@ -175,7 +201,10 @@ export const SignedIn: Story = {
     await expect(send).toBeDisabled();
     await userEvent.type(field, "  Play it again  ");
     await userEvent.click(send);
-    await expect(MEMBER_COMPOSER.onSubmit).toHaveBeenCalledWith("Play it again");
+    await expect(await within(main).findByText("Play it again")).toBeVisible();
+    await userEvent.click(within(main).getAllByRole("button", { name: "Reply" })[0]);
+    await expect(await within(form).findByRole("textbox", { name: "Add a reply" })).toBeVisible();
+    await userEvent.click(within(main).getByRole("button", { name: "Cancel" }));
     await expect(field).toHaveValue("");
     await expect(send).toBeDisabled();
   },
@@ -186,14 +215,26 @@ export const Visitor: Story = {
   args: {
     signedIn: false,
     comments: THREAD_COMMENTS,
-    commentComposer: VISITOR_COMPOSER,
+    member: false,
   },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     await expect(page.getByText("Same. The second verse.")).toBeVisible();
     await expect(page.queryByRole("textbox", { name: "Add a comment" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Join to comment" }));
-    await expect(VISITOR_COMPOSER.onJoin).toHaveBeenCalledOnce();
+    const dialog = await within(document.body).findByRole("dialog", { name: "Sign in" });
+    await expect(within(dialog).getByRole("button", { name: "Continue" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+  },
+};
+
+export const PalmJoin: Story = {
+  name: "Join with a palm scan (planned)",
+  args: { signedIn: true, member: false, comments: THREAD_COMMENTS },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(within(canvasElement).getByRole("button", { name: "Join to comment" }));
+    const dialog = await within(document.body).findByRole("dialog");
+    await expect(within(dialog).getByText("Join Harbor Collective")).toBeVisible();
   },
 };
 
@@ -201,7 +242,7 @@ export const EarnSheet: Story = {
   name: "Activity rewards (planned)",
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "3 rewards" }));
+    await userEvent.click(canvas.getByRole("button", { name: "Rewards, 3 activities" }));
     const dialog = await within(document.body).findByRole("dialog");
     await expect(within(dialog).getByText("Rewards")).toBeVisible();
     await expect(within(dialog).getByText("Study")).toBeVisible();
@@ -215,12 +256,7 @@ export const AnonymousSongOnlyLongTitle: Story = {
     signedIn: false,
     post: LONG_TITLE_ANONYMOUS_SONG_POST,
     ageLabel: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
-    giftCount: undefined,
-    earnActivities: undefined,
     comments: undefined,
-    commentComposer: undefined,
     activities: undefined,
   },
 };
@@ -233,21 +269,13 @@ export const Loading: Story = {
   args: {
     loading: true,
     post: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
-    giftCount: undefined,
     comments: undefined,
-    commentComposer: undefined,
   },
 };
 
 export const Unavailable: Story = {
   args: {
     post: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
-    giftCount: undefined,
     comments: undefined,
-    commentComposer: undefined,
   },
 };

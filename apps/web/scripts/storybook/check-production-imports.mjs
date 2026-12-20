@@ -36,6 +36,8 @@ const supportPaths = [
   "../../packages/dance-chain/v2/abi.ts",
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
+  "test/song-engagement.tsx",
+  "test/verify-sheet.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

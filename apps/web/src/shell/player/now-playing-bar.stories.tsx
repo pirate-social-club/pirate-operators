@@ -15,7 +15,7 @@ import { CommunityPageShell } from "../reference/community-page-shell.tsx";
 import { AppSidebar } from "../reference/app-sidebar.tsx";
 import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-footer-nav.tsx";
 import { primaryNavigation } from "../reference/navigation-model.ts";
-import { SongDetailScreen, type PostComment } from "../song-detail-screen.tsx";
+import { createDiscussion, PlannedSong, PostActions, type PostComment } from "../../../test/song-engagement.tsx";
 import { YourSongsPage, type LibrarySong } from "../reference/your-songs-page.tsx";
 import { PlayPauseButton } from "./playback-controls.tsx";
 import { timeLabel } from "./media-state.ts";
@@ -29,14 +29,13 @@ const meta = {
   parameters: {
     layout: "fullscreen",
     docs: { description: { component:
-      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Scroll past the current song in a community or its comments. Select the player title to find it again. For You pauses playback. The bar, artist credit, voting and comments are planned. Votes reset on leaving the post. New comments stay in this preview until reload.",
+      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Scroll past the current song in a community or its comments. Select the player title to find it again. For You pauses playback. The bar, artist credit, voting and comments are planned. Votes, comments and replies follow the song until reload.",
     } },
   },
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const member = "harbor.8s28";
 const artwork = "/storybook/karaoke-artwork.svg";
 const first = { id: "dawn", title: "Signal at Dawn", artist: "The Tidewater", artwork };
 const songs: LibrarySong[] = [
@@ -140,16 +139,8 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   const community = () => { const p = page(); return p?.kind === "community" ? p.name : undefined; };
   const outside = () => { const p = page(); return p?.kind === "outside" ? p.label : undefined; };
   const history: { page?: Page; top: number; opener: Element | null }[] = [];
-  const [threads, setThreads] = createSignal<Record<string, readonly PostComment[]>>(
-    Object.fromEntries(catalog.map(song => [song.id, commentsFor(song)])),
-  );
-  const comment = (id: string, body: string) => setThreads(prev => ({
-    ...prev,
-    [id]: [{
-      id: `comment-${id}-${prev[id].length}`, authorHandle: member, authorPersonaId: member,
-      ageLabel: "now", body, voteCount: 0,
-    }, ...prev[id]],
-  }));
+  const threads = new Map(catalog.map(song => [song.id, createDiscussion(commentsFor(song))]));
+  const replying = () => threads.get(detail()?.id ?? "")?.target();
   const onForYou = () => tab() === "home" && !page();
   const activeTab = () => community() ? "none" : tab();
   let content!: HTMLDivElement;
@@ -214,9 +205,11 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   });
 
   const focusPage = (opener?: Element | null, songId?: string) => requestAnimationFrame(() => {
+    const link = songId && community() ? content.querySelector(`a[href="/#song-${songId}"]`) : null;
     const target = opener && content.contains(opener) ? opener
-      : opener instanceof HTMLAnchorElement && songId && community()
-        ? content.querySelector(`a[href="/#song-${songId}"]`) : null;
+      : opener instanceof HTMLButtonElement && opener.getAttribute("aria-label")?.startsWith("Comments,")
+        ? link?.closest("article")?.querySelector('button[aria-label^="Comments,"]') ?? link
+        : link;
     if (target instanceof HTMLElement && target.getClientRects().length) {
       target.focus({ preventScroll: true });
       return;
@@ -253,6 +246,9 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
     content.scrollTop = 0;
   };
   const previewOutside = (label: string) => visit({ kind: "outside", label });
+  const activitiesFor = (id: string) => songEarnActivities(id).map(activity => ({
+    ...activity, onClick: () => previewOutside(activity.label),
+  }));
   const close = () => {
     playback.stop();
     focusPage();
@@ -298,7 +294,9 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
       {/* The fixed phone composer replaces the tabs. Reserve its field, padding and divider below the player. */}
       <div class={cn(
         "flex min-w-0 flex-1 flex-col",
-        detail() && "pb-[calc(4.5rem+1px+env(safe-area-inset-bottom))] md:pb-0",
+        detail() && (replying()
+          ? "pb-[calc(7.25rem+1px+env(safe-area-inset-bottom))] md:pb-0"
+          : "pb-[calc(4.5rem+1px+env(safe-area-inset-bottom))] md:pb-0"),
       )}>
         <div ref={el => { content = el; }} class="min-h-0 flex-1 overflow-y-auto">
           <Switch>
@@ -312,22 +310,15 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
             <Match when={detail()} keyed>
               {song => {
                 const name = communityOf(song);
-                const activities = songEarnActivities(song.id).map(activity => ({
-                  ...activity, onClick: () => previewOutside(activity.label),
-                }));
                 return (
-                  <SongDetailScreen
+                  <PlannedSong
                     mainClass="pb-5"
                     communityName={name}
                     onOpenCommunity={() => visit({ kind: "community", name })}
                     onBack={back}
                     post={songPost(song)}
-                    ageLabel="2h" voteCount={18} giftCount={activities.length} earnActivities={activities}
-                    comments={threads()[song.id]} commentCount={threads()[song.id].length}
-                    commentComposer={{
-                      mode: "member", avatarFallback: "H", onSubmit: text => comment(song.id, text),
-                      onSwitchProfile: () => previewOutside("Switch profile"),
-                    }}
+                    ageLabel="2h" thread={threads.get(song.id)!} earnActivities={activitiesFor(song.id)}
+                    onSwitchProfile={() => previewOutside("Switch profile")}
                   />
                 );
               }}
@@ -341,6 +332,13 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
                   open(link.hash.slice("#song-".length));
                 }}>
                   <CommunityPageShell
+                    renderPost={(post, render) => render(
+                      <PostActions title={post.title} thread={threads.get(post.id)!}
+                        activities={activitiesFor(post.id)} onComment={() => {
+                          open(post.id);
+                          requestAnimationFrame(() => content.querySelector<HTMLInputElement>("form input")?.focus());
+                        }} />,
+                    )}
                     community={{
                       id: name, name, description: "New recordings and songs from the community.",
                       posts: catalog.filter(song => communityOf(song) === name).map(songPost),

@@ -144,3 +144,7 @@ export { MobilePageHeader } from "@/patterns/navigation/mobile-page-header/mobil
 
 export { cn } from "@/lib/cn";
 export { createMediaQuery } from "@/lib/media-query";
+
+export { VotePill } from "@/patterns/engagement/vote-pill/vote-pill";
+export { CommentPill } from "@/patterns/engagement/comment-pill/comment-pill";
+export { RewardPill } from "@/patterns/engagement/reward-pill/reward-pill";

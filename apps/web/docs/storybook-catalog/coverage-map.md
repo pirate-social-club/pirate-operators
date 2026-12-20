@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 530 stories. The app owns 291 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 531 stories. The app owns 292 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -12,12 +12,12 @@ Counts come from the built Storybook index. The first three columns count tier t
 | Karaoke | 11 | 13 | 7 | 20 |
 | Wallet | 16 | 0 | 0 | 13 |
 | Shell | 31 | 18 | 10 | 30 |
-| Community | 30 | 19 | 23 | 27 |
+| Community | 31 | 19 | 23 | 28 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
 | Live | 3 | 12 | 0 | 15 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 105 | 118 | 68 | 162 |
+| Total | 106 | 118 | 68 | 163 |
 
 Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -43,9 +43,11 @@ Use `Community/Parts/Posts` for a published song, failed playback, a live broadc
 
 In `Community/Screens/Song detail`, open App route with activities to see `CommunityPages` with Study and Karaoke enabled. The receipt menu is available. The feed supplies no engagement actions and the song route passes no votes, comment thread, composer or gift count. These examples use a local silent audio clip.
 
-The planned examples preserve the design target. Text post uses the shared card. Member engagement, Visitor thread and Activity rewards use optional inputs and controls defined inside `SongDetailScreen`. These examples do not use the linked kit pills. Comment submission and Join use test callbacks. The activity count opens an example rewards sheet. The kit links for `VotePill`, `CommentPill` and `RewardPill` identify the intended controls. Use `Patterns/Engagement/VotePill` to review vote behavior.
+The planned song and community examples use the linked kit controls. `VotePill` lets a member change or clear a vote. `CommentPill` opens the thread. `RewardPill` counts activities and opens the rewards sheet. The published song route keeps its own activity links. Text post uses the shared card.
 
-Before wiring engagement into the app, preserve the activity links. Passing `giftCount` hides the Study, Karaoke and Dance links. Without `earnActivities`, the gift button opens nothing. The local vote control saves nothing, and the composer clears its draft before a send is confirmed.
+Anyone can read or listen. Upvotes, downvotes, comments and replies require joining with a palm scan. In Visitor thread, select an action and choose Continue to simulate signing in with an existing handle. Join with a palm scan opens the same prompt for a signed-in visitor. It follows Paper `Parts/Verification/VerifySheet`, with a desktop dialog and a phone bottom sheet. The sample code and timer simulate the check locally. Cancel leaves the post unchanged. Joining applies the selected vote once or focuses the selected field.
+
+These fixtures run in the catalog only. The app still needs server-side membership checks, public handles, write endpoints and failure recovery. Keep drafts in the open tab until a send succeeds. Handle selection has its own stories. The reward claim route is a separate flow.
 
 Keep `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedActions` as Paper compositions until there is an equivalent reusable export. The shared card accepts a post and optional action slots. Its source link does not establish that every Paper field is available.
 
@@ -57,13 +59,13 @@ In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into 
 
 In Scroll through a community, scroll past Signal at Dawn. The bar takes over when the song’s Play or Pause button leaves the viewport. Scroll back to use the card again. The same handoff works in a long comment thread. Tapping the bar title there returns to the song controls. Back restores your reading position. The bar closes when the song ends. No other track starts.
 
-The library, community feed, For You and the player title open the planned member view of `SongDetailScreen`. Select the community name to visit its feed. The same audio session follows the song. Votes reset when the post closes. Comments stay with their song until the story reloads. Reply has no handler. The bar, artist credit and page transitions are examples. Wallet, Profile and activity destinations are placeholders. The app still needs coverage for real route changes, window scrolling, recording and activity handoffs.
+The library, community feed, For You and the player title open the planned member view of `SongDetailScreen`. Select the community name to visit its feed. The same audio session follows the song. Votes, comments, replies and drafts stay with each song until the story reloads. Replies appear below the parent in time order. Cancel returns to the original comment draft. The bar, artist credit and page transitions are examples. Wallet, Profile and activity destinations are placeholders. The app still needs coverage for real route changes, window scrolling, recording and activity handoffs.
 
 ## Paper links
 
 Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Paper’s default sidebar also offers Create community. Whether that action belongs inside an installed community is open. The four-tab footer and the VerticalFeed demo belong to the kit.
 
-[The link map](../../scripts/storybook/paper-links.json) records the 40 linked exports in the Pirate file reviewed on 2026-12-21. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 26 definitions have no production link, including the proposed player.
+[The link map](../../scripts/storybook/paper-links.json) records the 40 linked exports in the Pirate file reviewed on 2026-12-21. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 27 definitions have no production link, including the proposed player and VerifySheet.
 
 The optional third field records how the export is used at the reviewed revision. The Storybook sidebar reads it to label library samples, planned controls and controls on an inactive tab. Maintain the classification by hand. The check verifies every link regardless of its classification.
 
@@ -72,7 +74,7 @@ The optional third field records how the export is used at the reviewed revision
 | No qualifier | 28 | Direct app call site found in web or wizard source |
 | `via ModalContent` | 1 | The kit renders `DialogContent` inside `ModalContent`. |
 | `inactive` | 2 | The composer imports `Chip` and `Switch` for its live tab. Both app mounts enable only the song tab. |
-| `planned` | 3 | The three engagement pills point to kit examples for the proposed design. |
+| `planned` | 3 | The three engagement pills have kit examples and planned feed and song interactions. |
 | `kit-only` | 6 | Other shared controls with stories and no identified app use |
 
 ### Phone headers

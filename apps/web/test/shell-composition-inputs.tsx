@@ -12,7 +12,7 @@ import { CommunityPages } from "../src/shell/community-pages.tsx";
 import { projectSongPosts } from "../src/shell/decentralized-adapter.ts";
 import type { ShellIntegrations } from "../src/shell/interfaces.ts";
 import type { ProfileActivityDependencies } from "../src/shell/reference/profile-activity.tsx";
-import type { PostComment, SongEarnActivity } from "../src/shell/song-detail-screen.tsx";
+import type { PostComment, SongEarnActivity } from "./song-engagement.tsx";
 import type { AppView } from "../src/shell/routing.ts";
 
 export const shellCompositionCases = [
