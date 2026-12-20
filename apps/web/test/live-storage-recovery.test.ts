@@ -1,0 +1,354 @@
+import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createRecoveryWallet, type RecoveryBrowser } from "../src/media/live-storage-recovery.ts";
+import type { WalletOrder, WalletResult } from "../src/media/live-storage-wallet.ts";
+
+const payer = "0x" + "ab".repeat(20);
+const owner = "0x" + "2".repeat(40);
+const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
+const postage = "0x45a1502382541cd610cc9068e88727426b696293";
+const order = "0x" + "4".repeat(64);
+const slot = "pirate.live-payment.v1." + createHash("sha256").update(order + ":" + payer).digest("hex");
+const approval = "0x" + "5".repeat(64);
+const purchase = "0x" + "6".repeat(64);
+const receipt = { transactionHash: approval, from: payer, to: token, status: "0x1" };
+const word = (value: bigint) => value.toString(16).padStart(64, "0");
+const total = 1n << 21n;
+
+function review(): WalletOrder {
+  return {
+    handle: "7".repeat(64), chainId: 100,
+    funding: {
+      method: "contract", network: "Gnosis", amountDisplay: "0.0000000002097152 xBZZ",
+      expiresAtMs: Date.now() + 120000, community: "0x" + "3".repeat(64), contractAddress: postage,
+      phase: "review", transactions: [],
+      review: {
+        community: "0x" + "3".repeat(64), owner, payer, token, order, depth: 21, bucketDepth: 16,
+        perChunk: "1", total: String(total), immutable: true,
+        approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
+        purchase: "0x5239af71" + word(BigInt(owner)) + word(1n) + word(21n) +
+          word(16n) + order.slice(2) + word(1n),
+      },
+    },
+  };
+}
+
+function fixture() {
+  const records = new Map<string, string>();
+  const locks = new Set<string>();
+  const sends: string[] = [];
+  const receipts: unknown[] = [];
+  const state = {
+    allowance: 0n, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    onRead: () => {},
+    reply: (to: string): unknown => to === token ? approval : purchase,
+  };
+  const browser: RecoveryBrowser = {
+    locks: {
+      async request(key, options, work) {
+        assert.deepEqual(options, { mode: "exclusive", ifAvailable: true });
+        if (state.fault === "lock") throw Error();
+        if (state.busy || locks.has(key)) return work(null);
+        locks.add(key);
+        try { return await work({}); } finally { locks.delete(key); }
+      },
+    },
+    localStorage: {
+      getItem(key) {
+        if (state.fault === "read") throw Error();
+        return records.get(key) ?? null;
+      },
+      setItem(key, value) {
+        if (state.fault === "write") throw Error();
+        if (state.fault !== "drop") records.set(key, value);
+      },
+      removeItem(key) {
+        if (state.fault === "remove") throw Error();
+        records.delete(key);
+      },
+    },
+  };
+  function tab(reviewed = review()) {
+    return createRecoveryWallet({
+      reviewed, payer: payer.toUpperCase(), signal: new AbortController().signal,
+      visible: () => true, current: () => true,
+      async readCurrent() { state.onRead(); return reviewed; },
+      provider: {
+        async request({ method, params }) {
+          switch (method) {
+            case "eth_chainId": return state.chain;
+            case "eth_accounts": return [payer];
+            case "eth_getCode": return "0x";
+            case "eth_call": {
+              const { data } = params![0] as { data: string };
+              return "0x" + word(data.startsWith("0xdd62ed3e") ? state.allowance : total);
+            }
+            case "eth_estimateGas":
+            case "eth_gasPrice":
+            case "eth_getBalance": return "0x1";
+            case "eth_getTransactionReceipt":
+              receipts.push(params![0]);
+              return state.receipt;
+            case "eth_sendTransaction": {
+              const { to } = params![0] as { to: string };
+              sends.push(to);
+              return state.reply(to);
+            }
+            default: throw Error("unexpected_method");
+          }
+        },
+      },
+    }, browser);
+  }
+  return { tab, browser, state, sends, receipts, locks, records };
+}
+
+function estimate(result: WalletResult, action: string) {
+  assert.ok(result.state === "estimate" && result.action === action);
+}
+
+test("one lock covers approval and purchase, and a crash leaves a durable block", async () => {
+  const { tab, state, sends, locks, records } = fixture();
+  const first = tab();
+  const second = tab();
+  estimate(await first.check(), "approve");
+  state.allowance = total;
+  estimate(await second.check(), "buy");
+  state.allowance = 0n;
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  let finish!: (hash: string) => void;
+  state.reply = () => new Promise<string>(resolve => { finish = resolve; started(); });
+  const sending = first.approve();
+  await entered;
+  assert.equal(locks.size, 1);
+  assert.deepEqual([...records.values()], ["approve:?"]);
+  state.allowance = total;
+  assert.equal((await second.buy()).state, "busy");
+  assert.equal((await first.check()).state, "busy");
+  first.cancel();
+  assert.equal((await sending).state, "unknown");
+  finish(approval);
+  assert.equal((await tab().check()).state, "unknown");
+  assert.deepEqual(sends, [token]);
+});
+
+test("a wallet prompt outliving its estimate can settle before the quote expires", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { tab, state, sends, records } = fixture();
+  const wallet = tab();
+  estimate(await wallet.check(), "approve");
+  t.mock.timers.tick(50_000);
+  state.reply = () => {
+    t.mock.timers.tick(15_000);
+    return approval;
+  };
+  assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: approval });
+  assert.deepEqual([...records.values()], ["approve:" + approval]);
+  state.receipt = receipt;
+  state.allowance = total;
+  estimate(await wallet.check(), "buy");
+  t.mock.timers.tick(40_000);
+  state.reply = () => {
+    t.mock.timers.tick(16_000);
+    return purchase;
+  };
+  assert.deepEqual(await wallet.buy(), { state: "unknown", action: "buy" });
+  assert.deepEqual([...records.values()], ["buy:?"]);
+  assert.deepEqual(sends, [token, postage]);
+});
+
+test("a wallet rejection after estimate expiry releases only this approval attempt", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { tab, state, sends, records } = fixture();
+  const wallet = tab();
+  estimate(await wallet.check(), "approve");
+  state.reply = () => {
+    t.mock.timers.tick(65_000);
+    throw { code: 4001 };
+  };
+  assert.deepEqual(await wallet.approve(), { state: "rejected" });
+  assert.equal(records.size, 0);
+  estimate(await tab().check(), "approve");
+  assert.deepEqual(sends, [token]);
+});
+
+test("a new tab checks the pinned receipt, exact allowance and a separate buy click", async () => {
+  const { tab, state, sends, receipts, records } = fixture();
+  const first = tab();
+  await first.check();
+  assert.deepEqual(await first.approve(), { state: "pending", action: "approve", hash: approval });
+  assert.deepEqual([...records], [[slot, "approve:" + approval]]);
+  state.allowance = total;
+  const remounted = review();
+  remounted.handle = "8".repeat(64);
+  const next = tab(remounted);
+  assert.deepEqual(await next.check(), { state: "pending", action: "approve", hash: approval });
+  assert.deepEqual(receipts, [approval]);
+  state.receipt = receipt;
+  await next.buy();
+  assert.deepEqual(sends, [token]);
+  estimate(await next.check(), "buy");
+  state.receipt = null;
+  assert.equal((await next.buy()).state, "pending");
+  assert.deepEqual(sends, [token]);
+  state.receipt = receipt;
+  estimate(await next.check(), "buy");
+  assert.deepEqual(await next.buy(), { state: "pending", action: "buy", hash: purchase });
+  state.allowance = 0n;
+  assert.deepEqual(await tab().check(), { state: "pending", action: "buy", hash: purchase });
+  assert.deepEqual(sends, [token, postage]);
+});
+
+test("a stored hash never overrides receipt, network, allowance or private order checks", async () => {
+  const { tab, state, sends } = fixture();
+  const first = tab();
+  await first.check();
+  await first.approve();
+  state.allowance = total;
+  for (const change of [{ status: "0x0" }, { transactionHash: purchase }, { from: owner }, { to: postage }]) {
+    state.receipt = { ...receipt, ...change };
+    assert.notEqual((await tab().check()).state, "estimate");
+  }
+  state.receipt = receipt;
+  state.chain = "0x1";
+  assert.notEqual((await tab().check()).state, "estimate");
+  state.chain = "0x64";
+  for (const allowance of [0n, 1n, total + 1n]) {
+    state.allowance = allowance;
+    assert.notEqual((await tab().check()).state, "estimate");
+  }
+  const changed = review();
+  state.allowance = total;
+  const next = tab(changed);
+  estimate(await next.check(), "buy");
+  changed.funding.phase = "ready";
+  await next.buy();
+  assert.deepEqual(sends, [token]);
+});
+
+test("stale checked tabs cannot cross an intervening approval or duplicate a purchase", async () => {
+  const { tab, state, sends } = fixture();
+  const a = tab(), b = tab(), c = tab();
+  state.allowance = total;
+  await b.check();
+  state.allowance = 0n;
+  await a.check();
+  await a.approve();
+  state.allowance = total;
+  state.receipt = receipt;
+  await b.buy();
+  assert.deepEqual(sends, [token]);
+  estimate(await b.check(), "buy");
+  estimate(await c.check(), "buy");
+  await Promise.all([b.buy(), c.buy()]);
+  await b.buy();
+  await c.buy();
+  assert.deepEqual(sends, [token, postage]);
+});
+
+test("lost, invalid and already pending replies block both actions across reloads", async () => {
+  for (const buy of [false, true]) {
+    for (const reply of [() => undefined, () => "0x" + "0".repeat(64), () => { throw { code: -32002 }; },
+      () => { throw { code: "4001" }; }, () => { throw Error("lost"); }]) {
+      const { tab, state, sends } = fixture();
+      state.allowance = buy ? total : 0n;
+      state.reply = reply;
+      const first = tab();
+      await first.check();
+      await (buy ? first.buy() : first.approve());
+      state.allowance = buy ? 0n : total;
+      const next = tab();
+      assert.equal((await next.check()).state, "unknown");
+      await next.approve();
+      await next.buy();
+      assert.equal(sends.length, 1);
+    }
+  }
+});
+
+test("only a definite rejection rolls back this attempt, preserving any prior approval", async () => {
+  const { tab, state, sends, records } = fixture();
+  const first = tab();
+  const reject = () => { throw { code: 4001 }; };
+  state.reply = reject;
+  await first.check();
+  assert.equal((await first.approve()).state, "rejected");
+  assert.equal(records.size, 0);
+  await first.approve();
+  assert.equal(sends.length, 1);
+  state.reply = () => approval;
+  await first.check();
+  await first.approve();
+  state.allowance = total;
+  state.receipt = receipt;
+  state.reply = reject;
+  const next = tab();
+  estimate(await next.check(), "buy");
+  assert.equal((await next.buy()).state, "rejected");
+  state.receipt = null;
+  assert.equal((await tab().check()).state, "pending");
+  assert.deepEqual([...records.values()], ["approve:" + approval]);
+});
+
+test("busy or unavailable locks and storage failures never fall through to the provider", async () => {
+  for (const fault of ["lock", "busy", "read", "write", "drop"]) {
+    const { tab, state, sends } = fixture();
+    const first = tab();
+    estimate(await first.check(), "approve");
+    state.fault = fault;
+    state.busy = fault === "busy";
+    const result = await first.approve();
+    assert.equal(result.state, state.busy ? "busy" : "unavailable");
+    assert.deepEqual(sends, []);
+  }
+});
+
+test("failed settlement, failed rollback and malformed records stay blocked", async () => {
+  for (const fault of ["write", "remove"]) {
+    const { tab, state, records, sends } = fixture();
+    const first = tab();
+    await first.check();
+    state.reply = () => {
+      state.fault = fault;
+      if (fault === "remove") throw { code: 4001 };
+      return approval;
+    };
+    assert.equal((await first.approve()).state, "unknown");
+    state.fault = "";
+    assert.equal((await tab().check()).state, "unknown");
+    const [key] = records.keys();
+    for (const value of ["", "approve:0x" + "0".repeat(64), "ok", "buy:bad"]) {
+      records.set(key!, value);
+      assert.equal((await tab().check()).state, "unavailable");
+    }
+    assert.deepEqual(sends, [token]);
+  }
+});
+
+test("a record that changes during preflight cannot be overwritten at dispatch", async () => {
+  const { tab, state, records, sends } = fixture();
+  const first = tab();
+  estimate(await first.check(), "approve");
+  state.onRead = () => { records.set(slot, "buy:?"); };
+  assert.equal((await first.approve()).state, "unavailable");
+  assert.deepEqual([...records.values()], ["buy:?"]);
+  assert.deepEqual(sends, []);
+});
+
+test("a purchase returning the restored approval hash leaves the purchase blocked", async () => {
+  const { tab, state, records, sends } = fixture();
+  const first = tab();
+  await first.check();
+  await first.approve();
+  state.allowance = total;
+  state.receipt = receipt;
+  state.reply = () => approval;
+  const next = tab();
+  estimate(await next.check(), "buy");
+  assert.equal((await next.buy()).state, "unknown");
+  assert.deepEqual([...records.values()], ["buy:?"]);
+  assert.equal((await tab().check()).state, "unknown");
+  assert.deepEqual(sends, [token, postage]);
+});

@@ -101,6 +101,9 @@ const LazyPublicVideoFeedSection = lazy(
 const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
   export: "LiveWatchPage",
 });
+const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
+  export: "LivePaymentPage",
+});
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
 });
@@ -350,6 +353,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     pendingSignInLearning = undefined;
   }
   const sessionReady = () => sessionStatus() !== "pending";
+  // A changed route or sign-in disposes the old order and wallet listeners.
+  const paymentPage = createMemo(() => {
+    const route = fragment(), community = boot()?.communityId;
+    return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
+      community && sessionReady() && !settling() ? {route, community, session: session()} : null;
+  });
   const sessionRetryMessage = "Couldn’t check your sign-in. Please try again.";
   const featureContext = (): ShellFeatureContext => ({
     version: 1,
@@ -1372,6 +1381,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         session() &&
         videoPublishing(),
     );
+  type HostSession = CommunitySessionView & { livePaid?: true };
+  const hostOnly = createMemo<HostSession | null>((prior) => {
+    const next: HostSession | null = session();
+    if (!next?.liveHost || settling() || view() !== "publish" || canOpenComposer()) return null;
+    // An unchanged read must not interrupt the camera. Changed authority must
+    // dispose the old checkout, including its wallet listeners and pending reads.
+    return prior && prior.csrf === next.csrf && prior.authorId === next.authorId &&
+      prior.mossAddress === next.mossAddress && prior.livePaid === next.livePaid ? prior : next;
+  });
   let composerScope = "",
     composerGeneration = "";
   const composerContext = (): CommunityHostContext | null => {
@@ -1764,10 +1782,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
+  const recheckRestoredHost = (event: PageTransitionEvent) => {
+    if (event.persisted && boot() && hostOnly()) void refreshSession();
+  };
+  window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
   onCleanup(() => {
+    window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
@@ -2084,7 +2107,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           />
         </div>
       </Show>
-      <Show when={!walletPage && !practiceOpen()}>
+      <Show when={!walletPage && !practiceOpen() && paymentPage()} keyed>
+        {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
+            exitLabel="Back to community" onExit={() => navigateInApp("/#/community")}>
+          <LazyLivePaymentPage route={page.route} community={page.community} session={session()}
+            signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
+        </DeferredFeatureBoundary>}
+      </Show>
+      <Show when={!walletPage && !practiceOpen() && !paymentPage()}>
         <Show when={status()}>
           <p
             class={`live-status${statusError() ? " live-error" : ""}${fullScreenHome() ? " live-status-over" : ""}`}
@@ -2274,12 +2304,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               pendingSongCount={composerRuntime.count()}
               composer={() => (
                 <Show
-                  when={
-                    !canOpenComposer() &&
-                    view() === "publish" &&
-                    !settling() &&
-                    session()?.liveHost === true
-                  }
+                  when={hostOnly()}
+                  keyed
                   fallback={
                     <Show
                       when={composerReady()}
@@ -2353,18 +2379,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                     </Show>
                   }
                 >
-                  {/* The designated live host who is not the song publisher: the post form holds only Live. */}
-                  <DeferredFeatureBoundary
+                  {host => <DeferredFeatureBoundary
                     feature="Live broadcast"
                     loadingFallback={null}
                     exitLabel="Back to community"
                     onExit={() => navigateInApp("/#/community")}
                   >
                     <LazyLiveBroadcastMount
+                      host={host}
                       onClose={() => navigateInApp("/#/community")}
-                      csrf={() => session()!.csrf}
+                      csrf={() => session()?.csrf ?? ""}
                     />
-                  </DeferredFeatureBoundary>
+                  </DeferredFeatureBoundary>}
                 </Show>
               )}
             />

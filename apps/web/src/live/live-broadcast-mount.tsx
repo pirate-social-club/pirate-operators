@@ -1,14 +1,162 @@
+import { createSignal, onCleanup, Show } from "solid-js";
+import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
+import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
+import { CheckoutUnavailable, liveCheckout } from "./live-checkout.ts";
+import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
 
-export function LiveBroadcastMount(props: {
+interface HostProps {
   csrf: () => string;
+  host: { mossAddress: string; livePaid?: true };
   onClose: () => void;
-}) {
-  return (
-    <LiveBroadcastFlow
-      onClose={props.onClose}
-      ports={browserLivePorts(props.csrf)}
-    />
-  );
+}
+
+export function LiveBroadcastMount(props: HostProps) {
+  if (props.host.livePaid === true) return <PaidLiveHost {...props} />;
+  return <LiveBroadcastFlow onClose={props.onClose} ports={browserLivePorts(props.csrf)} />;
+}
+
+type Reservation = { setup: LiveSetupView; handle?: string };
+type Capture = { setup: LiveSetupView; handle: string; tx: string } | { active: ActiveLiveHost };
+
+function PaidLiveHost(props: HostProps) {
+  const lifetime = new AbortController();
+  const csrf = props.csrf();
+  const currentToken = () => {
+    if (lifetime.signal.aborted || csrf !== props.csrf()) throw new CheckoutUnavailable();
+    return csrf;
+  };
+  const client = liveCheckout(currentToken, lifetime.signal);
+  const ports = browserLivePorts(currentToken);
+  const [title, setTitle] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [problem, setProblem] = createSignal("");
+  const [loaded, setLoaded] = createSignal(false);
+  const [invitation, setInvitation] = createSignal<string>();
+  const [reservation, setReservation] = createSignal<Reservation>();
+  const [capture, setCapture] = createSignal<Capture>();
+  let creation: { title: string; requestId: string } | undefined;
+  onCleanup(() => lifetime.abort());
+
+  async function perform(action: () => Promise<void>) {
+    if (busy()) return;
+    setBusy(true);
+    setProblem("");
+    try { await action(); }
+    catch {
+      if (!lifetime.signal.aborted) setProblem("Couldn’t check live storage. Try again before starting.");
+    } finally {
+      if (!lifetime.signal.aborted) setBusy(false);
+    }
+  }
+  async function recover(initial = false) {
+    if (!ports.active) throw new CheckoutUnavailable();
+    const active = await ports.active();
+    currentToken();
+    if (active) {
+      setCapture({active});
+      return;
+    }
+    const setup = await client.reserved();
+    if (setup) {
+      let handle: string | undefined;
+      try { handle = await client.paymentLink(setup, false); }
+      catch (e) {
+        // A reservation can exist before its host issues the public link.
+        if (!(e instanceof CheckoutUnavailable) || e.status !== 404) throw e;
+      }
+      currentToken();
+      setReservation({setup, handle});
+    } else if (!initial) {
+      setProblem("No reservation yet. Ask the payer to use the invitation, then check again.");
+    }
+    setLoaded(true);
+  }
+  void perform(() => recover(true));
+
+  async function create() {
+    const text = title().trim();
+    if (!text) return;
+    if (creation?.title !== text) creation = {title: text, requestId: crypto.randomUUID()};
+    const created = await client.create(creation.requestId, text);
+    currentToken();
+    setInvitation(created.invitation);
+  }
+  async function issue(setup: LiveSetupView) {
+    const handle = await client.paymentLink(setup, true);
+    currentToken();
+    setReservation({setup, handle});
+  }
+  function camera(allowed: Capture) {
+    // A resume never reserves a new order. A new capture rechecks readiness
+    // for this setup even if the preview has been open for several minutes.
+    const setup = "setup" in allowed ? allowed.setup : undefined;
+    return <LiveBroadcastFlow onClose={props.onClose} initialSetup={setup}
+      resumeHost={"active" in allowed ? allowed.active : undefined}
+      ports={{
+        ...ports,
+        createSetup: async () => { throw new CheckoutUnavailable(); },
+        async goLive(id) {
+          if (!("setup" in allowed) || allowed.setup.id !== id) throw new CheckoutUnavailable();
+          const result = await client.confirm(allowed.handle, allowed.tx);
+          if (result.phase !== "ready") throw new CheckoutUnavailable();
+          currentToken();
+          return ports.goLive(id);
+        },
+      }} />;
+  }
+
+  return <Show when={capture()} keyed fallback={
+    <section aria-label="Live setup" class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
+      <div class="flex items-center justify-between gap-3">
+        <h1 class="text-xl font-semibold">Set up a live stream</h1>
+        <Button variant="ghost" onClick={props.onClose}>Close</Button>
+      </div>
+      <Show when={loaded()} fallback={
+        <Show when={busy()} fallback={<Button onClick={() => void perform(() => recover(true))}>Try again</Button>}>
+          <p role="status">Checking for an existing stream…</p>
+        </Show>
+      }>
+        <Show when={reservation()} keyed fallback={
+          <Show when={invitation()} keyed fallback={
+            <>
+              <p>Pay for storage or invite a sponsor.</p>
+              <label class="grid gap-2">Live title
+                <Input maxlength={300} value={title()} disabled={busy()}
+                  placeholder="Give your live a title" onInput={e => setTitle(e.currentTarget.value)} />
+              </label>
+              <Button disabled={busy() || !title().trim()} onClick={() => void perform(create)}>Create invitation</Button>
+            </>
+          }>
+            {invite => <>
+              <h2 class="break-words font-semibold">{title()}</h2>
+              <ShareLink label="Invitation link" route="live-invite" handle={invite} />
+              <p>Share with one sponsor. Once they reserve, send the payment link.</p>
+              <Button disabled={busy()} onClick={() => void perform(() => recover())}>Check reservation</Button>
+              <Button disabled={busy()} variant="outline" onClick={() => void perform(async () => {
+                await client.reserve(invite);
+                await recover();
+              })}>Reserve for myself</Button>
+            </>}
+          </Show>
+        }>
+          {row => <>
+            <h2 class="break-words font-semibold">{row.setup.title}</h2>
+            <Show when={row.handle} keyed fallback={
+              <Button disabled={busy()} onClick={() => void perform(() => issue(row.setup))}>Show payment link</Button>
+            }>
+              {handle => <>
+                <ShareLink label="Payment link" route="live-payment" handle={handle} />
+                <LiveOrder handle={handle} community={row.setup.communityId} client={client}
+                  payer={props.host.mossAddress} current={currentToken}
+                  ready={tx => setCapture({setup: row.setup, handle, tx})} />
+              </>}
+            </Show>
+          </>}
+        </Show>
+      </Show>
+      <Show when={problem()}><p role="alert">{problem()}</p></Show>
+    </section>
+  }>{camera}</Show>;
 }

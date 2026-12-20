@@ -1,0 +1,128 @@
+import type { LiveSetupView } from "../../../../packages/community/live.ts";
+import { sponsorReview, type MountedFunding } from "../media/live-storage-review.ts";
+import type { WalletOrder } from "../media/live-storage-wallet.ts";
+
+const id = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const hash = /^0x(?!0{64}$)[0-9a-f]{64}$/;
+const key = /^[a-f0-9]{64}$/;
+const setupPath = "/api/live/setup/";
+const publicPath = "/api/public/live-payment/";
+
+export class CheckoutUnavailable extends Error {
+  constructor(readonly status = 0) {
+    super("live_checkout_unavailable");
+  }
+}
+
+function check(value: unknown): asserts value {
+  if (!value) throw new CheckoutUnavailable();
+}
+
+function parseLink(prefix: string, value: unknown) {
+  check(typeof value === "string" && value.startsWith(prefix));
+  const handle = value.slice(prefix.length);
+  check(key.test(handle));
+  return handle;
+}
+
+export type Observation = {
+  phase: "waiting" | "expired" | "confirming" | "preparing" | "ready";
+  tx?: string;
+  validUntilMs?: number;
+};
+
+// Private reads are scoped to this page and its session. Only the host capture
+// client can start a broadcast. No wallet reply is sent to these endpoints.
+export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
+  async function request<T>(path: string, options: {
+    post?: boolean; body?: string; public?: boolean; signal?: AbortSignal;
+  } = {}): Promise<T> {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]);
+    signal.throwIfAborted();
+    const headers = new Headers();
+    if (!options.public) {
+      const token = csrf();
+      check(token);
+      headers.set("x-csrf-token", token);
+    }
+    if (options.body) headers.set("content-type", "application/json");
+    const response = await fetch(path, {
+      headers, method: options.post ? "POST" : "GET", body: options.body, signal,
+      cache: "no-store", credentials: options.public ? "omit" : "same-origin",
+      referrerPolicy: "no-referrer", redirect: "error",
+    });
+    if (!response.ok) throw new CheckoutUnavailable(response.status);
+    const body = await response.json();
+    signal.throwIfAborted();
+    return body;
+  }
+  return {
+    async create(requestId: string, title: string) {
+      const body = await request<{ setup: LiveSetupView; reservationPath: string }>("/api/live/setup", {
+        post: true, body: JSON.stringify({ requestId, title }),
+      });
+      check(id.test(body.setup.id) && body.setup.title === title);
+      return { setup: body.setup, invitation: parseLink(setupPath + "reserve/", body.reservationPath) };
+    },
+    async reserve(handle: string) {
+      check(key.test(handle));
+      const reply = await request<{ reserved: boolean }>(setupPath + "reserve/" + handle, { post: true });
+      check(reply.reserved === true);
+    },
+    async reserved() {
+      const { setupId } = await request<{ setupId: string | null }>("/api/live/reserved-setup");
+      if (setupId === null) return null;
+      check(typeof setupId === "string" && id.test(setupId));
+      const { setup } = await request<{ setup: LiveSetupView }>(setupPath + setupId);
+      check(setup.id === setupId && typeof setup.title === "string" && setup.title.trim());
+      return setup;
+    },
+    async paymentLink(setup: LiveSetupView, issue: boolean) {
+      check(id.test(setup.id));
+      const reply = await request<{sponsorUrl: string}>(setupPath + setup.id + "/payment-link", { post: issue });
+      return parseLink(publicPath, reply.sponsorUrl);
+    },
+    async status(handle: string, community: string) {
+      check(key.test(handle));
+      const { funding } = await request<{ funding: MountedFunding }>(publicPath + handle, { public: true });
+      check(funding.community === community && !("review" in funding) && !("payer" in funding) &&
+        (funding.phase === "review" || funding.phase === "preparing" || funding.phase === "expired"));
+      const view = sponsorReview(funding).view;
+      check(funding.phase === "preparing" ? view.purchaseHash && funding.transactions.length === 1
+        : funding.transactions.length === 0);
+      return { funding, view };
+    },
+    async review(handle: string, terms: MountedFunding, payer: string, signal?: AbortSignal) {
+      check(key.test(handle));
+      const order = await request<WalletOrder>("/api/live/payment-review/" + handle, { signal });
+      const { funding } = order;
+      check(order.chainId === 100 && order.handle === handle && terms.phase === "review" &&
+        funding.method === terms.method && funding.network === terms.network && funding.community === terms.community &&
+        funding.amountDisplay === terms.amountDisplay && funding.contractAddress === terms.contractAddress &&
+        funding.expiresAtMs === terms.expiresAtMs && funding.transactions.length === 0 &&
+        funding.phase === "review" && funding.review?.payer === payer && sponsorReview(funding).view.requests);
+      return order;
+    },
+    async confirm(handle: string, known?: string): Promise<Observation> {
+      check(key.test(handle));
+      const body = await request<Observation & { handle: string; chainId: number }>(
+        "/api/live/payment-confirmation/" + handle, { post: true });
+      check(body.handle === handle && body.chainId === 100);
+      const { phase, tx, validUntilMs } = body;
+      if (phase === "waiting" || phase === "expired") {
+        check(!known && Object.keys(body).length === 3);
+        return { phase };
+      }
+      const now = Date.now();
+      check((phase === "confirming" || phase === "preparing" || phase === "ready") &&
+        typeof tx === "string" && hash.test(tx) && (!known || known === tx) &&
+        typeof validUntilMs === "number" && Number.isSafeInteger(validUntilMs) &&
+        validUntilMs > now && Object.keys(body).length === 5);
+      // The browser may lag the server. Limit the local preview to one minute.
+      // Starting a broadcast still requires a fresh server-side check.
+      return { phase, tx, validUntilMs: Math.min(validUntilMs, now + 60_000) };
+    },
+  };
+}
+
+export type LiveCheckout = ReturnType<typeof liveCheckout>;
