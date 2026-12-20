@@ -159,9 +159,22 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   const [inline, setInline] = createSignal(false, { ownedWrite: true });
   const showBar = () => !outside() && !onForYou() && !inline();
 
+  // Reserve the bar until the destination has its saved scroll position.
+  // Otherwise a taller viewport can clamp Back near the end of a thread.
+  let entryTop: number | undefined;
+  const enter = (next?: Page, top = 0) => {
+    entryTop = top;
+    setInline(false);
+    setPage(next);
+  };
+
   // The fixed phone header masks part of the scroll area. Follow the actual
   // Play button, including when the feed switches between Feed and Songs.
   createEffect(() => [playback.active(), page()] as const, ([track, current]) => {
+    if (entryTop !== undefined) {
+      content.scrollTop = entryTop;
+      entryTop = undefined;
+    }
     if (!track || !current || current.kind === "outside") {
       setInline(false);
       return;
@@ -200,8 +213,7 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
     };
   });
 
-  const focusPage = (top?: number, opener?: Element | null, songId?: string) => requestAnimationFrame(() => {
-    if (top !== undefined) content.scrollTop = top;
+  const focusPage = (opener?: Element | null, songId?: string) => requestAnimationFrame(() => {
     const target = opener && content.contains(opener) ? opener
       : opener instanceof HTMLAnchorElement && songId && community()
         ? content.querySelector(`a[href="/#song-${songId}"]`) : null;
@@ -209,17 +221,16 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
       target.focus({ preventScroll: true });
       return;
     }
-    const main = content.querySelector("main");
-    if (main) {
-      main.tabIndex = -1;
-      main.classList.add("outline-none");
-      main.focus({ preventScroll: true });
-    }
+    const region = Array.from(content.querySelectorAll<HTMLElement>("main, aside"))
+      .find(element => element.getClientRects().length) ?? content;
+    region.tabIndex = -1;
+    region.classList.add("outline-none");
+    region.focus({ preventScroll: true });
   });
   const visit = (next: Page) => {
     history.push({ page: page(), top: content.scrollTop, opener: document.activeElement });
-    setPage(next);
-    focusPage(0);
+    enter(next);
+    focusPage();
   };
   const open = (id: string) => {
     const song = catalog.find(item => item.id === id);
@@ -232,8 +243,8 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   const back = () => {
     const songId = detail()?.id;
     const previous = history.pop();
-    setPage(previous?.page);
-    focusPage(previous?.top ?? 0, previous?.opener, songId);
+    enter(previous?.page, previous?.top);
+    focusPage(previous?.opener, songId);
   };
   const navigate = (next: FooterNavItemId) => {
     history.length = 0;
