@@ -232,6 +232,8 @@ function collectProvisionRoots(cfg: Web2HostProvisionConfig): string[] {
     cfg.bindingPolicyBody.ingress.dataDirectory,
   ];
   const stateRoots = cfg.bindingPolicyBody.graph.stateRoots as Record<string, string | undefined>;
+  const redirect = cfg.bindingPolicyBody.ingress.hnsRedirect;
+  if (redirect) roots.push(dirname(redirect.tlsCertFile), dirname(redirect.tlsKeyFile));
   if (stateRoots && typeof stateRoots === "object") {
     for (const rootPath of Object.values(stateRoots)) {
       if (typeof rootPath === "string" && rootPath.length > 0) roots.push(rootPath);

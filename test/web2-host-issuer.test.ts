@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { createHash, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -820,6 +821,40 @@ test("CLI rejects duplicate/incompatible flags and redacts top-level errors", as
   });
   assert.equal(res.ok, false);
   assert(!errLines.join("").includes("/nonexistent/secret-issuer"));
+});
+
+test("the offline issuer keeps both signature outputs out of separate redirect directories", async (t) => {
+  const f = await createIssuerAndHostFixture(t);
+  const h = await sharedLeaf(f.root);
+  const certDir = await mkdtemp(join(f.root, "cert-"));
+  const tlsCertFile = join(certDir, "leaf.pem");
+  await writeFile(tlsCertFile, await readFile(h.tlsCertFile), { mode: 0o600 });
+  f.config.tls.canonicalIngressPort = 443;
+  f.config.bindingPolicyBody.ingress = {
+    ...f.config.bindingPolicyBody.ingress, httpPort: 80, httpsPort: 443,
+    tls: { kind: "public-acme", directory: "https://acme.example/directory" },
+    hnsRedirect: { ...h, tlsCertFile },
+  };
+  await writeFile(f.configPath, canonical(f.config) + "\n");
+  const attemptId = "shared-issuer";
+  const prep = await runWeb2HostProvision(f.configPath, "prepare", { attemptId }) as { commitmentDigest: string };
+  const request = {
+    issuerDir: f.issuerDir, provisionConfigFile: f.configPath, attemptId,
+    expectedCommitmentDigest: prep.commitmentDigest,
+    bootstrapOutFile: join(f.outDir, "bootstrap.json"), bindingPolicyOutFile: join(f.outDir, "policy.json"),
+  };
+  for (const patch of [
+    { bootstrapOutFile: join(certDir, "bootstrap.json") },
+    { bindingPolicyOutFile: join(dirname(h.tlsKeyFile), "policy.json") },
+  ]) {
+    const paths = { ...request, ...patch };
+    await assert.rejects(signWeb2HostProvisionAttempt(paths), /web2_issuer_output_location_invalid/);
+    await assert.rejects(lstat(paths.bootstrapOutFile), { code: "ENOENT" });
+    await assert.rejects(lstat(paths.bindingPolicyOutFile), { code: "ENOENT" });
+  }
+  const signed = await signWeb2HostProvisionAttempt(request);
+  assert.equal(signed.files.bindingPolicy, "created");
+  assert.equal(signed.files.bootstrap, "created");
 });
 
 test("sign refuses output files colliding with enabled telegram.stateRoot", async (t) => {

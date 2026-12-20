@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
+import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
+import { web2TargetDigest } from "../deploy/linux/web2-runtime-binding.ts";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -516,6 +520,108 @@ for (const [slot, custody] of [
     assert.deepEqual(request.body[slot], selection);
   });
 }
+
+test("shared ingress is proved before signing and bound through the installed backend", async (t) => {
+  const f = await createProvisionFixture(t);
+  const p = f.config.bindingPolicyBody;
+  const h = await sharedLeaf(f.root);
+  const tlsDir = dirname(h.tlsKeyFile);
+  const ordinary = { ...p.ingress, httpPort: 80, httpsPort: 443,
+    tls: { kind: "public-acme" as const, directory: "https://acme.example/directory" } };
+  f.config.tls.canonicalIngressPort = 443;
+  p.ingress = { ...ordinary, hnsRedirect: { ...h, tlsCertSha256: "0".repeat(64) } };
+  await f.writeConfig();
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /hns_tls_cert_changed/);
+  p.ingress = { ...ordinary, hnsRedirect: h };
+  for (const field of ["controlDirectory", "serviceDirectory", "web2SigningDirectory",
+    "wizardDirectory", "pairingNonceDirectory", "provisionStateDirectory"] as const) {
+    const overlap = structuredClone(f.config);
+    overlap.directories[field] = join(tlsDir, field);
+    await f.writeConfig(overlap);
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+    await assert.rejects(lstat(overlap.directories[field]), { code: "ENOENT" });
+  }
+  for (const field of ["stateRoot", "maintenanceDirectory", "resourceDirectory",
+    "outputDirectory", "dockerConfig"] as const) {
+    const overlap = structuredClone(f.config);
+    overlap.bindingPolicyBody.target[field] = tlsDir;
+    await f.writeConfig(overlap);
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  }
+  const channel = join(f.root, "channel-alias");
+  await symlink(tlsDir, channel);
+  await f.writeConfig({ ...f.config, keyAgentSocket: join(channel, "nested", "socket") });
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  const override = structuredClone(f.config);
+  delete override.temporaryAgent;
+  await f.writeConfig(override);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare", {
+    temporaryAgent: { socket: join(channel, "override") },
+  }), /shared_ingress_tls_exposed/);
+  const nested = structuredClone(f.config);
+  nested.bindingPolicyBody.ingress.hnsRedirect = await sharedLeaf(p.nativeRuntimeDirectory);
+  await f.writeConfig(nested);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  const telegram = structuredClone(f.config);
+  telegram.bindingPolicyBody.telegram = {
+    schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed",
+    stateRoot: join(tlsDir, "telegram"),
+  };
+  telegram.bindingPolicyBody.target.allowedWritableRoots.push(telegram.bindingPolicyBody.telegram.stateRoot);
+  await f.writeConfig(telegram);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  const exposed = structuredClone(f.config);
+  exposed.bindingPolicyBody.graph.secretBindings.push({ name: "OTHER_KEY", path: h.tlsKeyFile });
+  await f.writeConfig(exposed);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  const mounted = structuredClone(f.config);
+  mounted.bindingPolicyBody.target.containers[0].mounts.push({
+    source: dirname(h.tlsKeyFile), target: "/redirect", readOnly: true,
+  });
+  await f.writeConfig(mounted);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /shared_ingress_tls_exposed/);
+  await assert.rejects(lstat(join(f.config.directories.provisionStateDirectory, "commitment.json")),
+    { code: "ENOENT" });
+  await f.writeConfig();
+  const attemptId = "shared-ingress";
+  await runWeb2HostProvision(f.configPath, "prepare", { attemptId });
+  await runWeb2HostProvision(f.configPath, "provision", {
+    attemptId,
+    collectSignature: async req => signRecord(req.body, f.issuer.trust, f.issuer.privateKey),
+  });
+  const backend = await readPrivateJSON<unknown>(
+    join(f.config.directories.serviceDirectory, "service-secrets", "backend.json"),
+  );
+  const { cfg, bindingPolicy } = await validateProductionWeb2BootstrapConfiguration(backend);
+  const ingress = publicIngressFrom(bindingPolicy.ingress);
+  assert.deepEqual(ingress, p.ingress);
+  const digest = web2TargetDigest(p.target, ingress, p.nativeRuntimeDirectory);
+  assert.notEqual(digest, web2TargetDigest(p.target, ordinary, p.nativeRuntimeDirectory));
+  const tampered = structuredClone(cfg);
+  delete tampered.bindingPolicy.body.ingress.hnsRedirect;
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration(tampered), /record_signature_invalid/);
+  const overlappingPolicy = signRecord({
+    ...bindingPolicy, nativeRuntimeDirectory: tlsDir,
+  }, f.issuer.trust, f.issuer.privateKey);
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration({
+    ...cfg, bindingPolicy: overlappingPolicy,
+  }), /shared_ingress_tls_exposed/);
+  for (const patch of [
+    { wizardDirectory: tlsDir }, { controlDirectory: f.root },
+    { keyAgent: { ...cfg.keyAgent, web2SigningDirectory: tlsDir } },
+    { keyAgent: { ...cfg.keyAgent, socket: join(tlsDir, "socket") } },
+    { managedInputsFile: join(tlsDir, "inputs.json") },
+  ]) {
+    await assert.rejects(validateProductionWeb2BootstrapConfiguration({ ...cfg, ...patch }),
+      /shared_ingress_tls_exposed/);
+  }
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration({
+    ...cfg, canonicalIngress: { ...cfg.canonicalIngress, port: 8443 },
+  }), /shared_ingress_binding_changed/);
+  await writeFile(h.tlsCertFile, await readFile((await sharedLeaf(f.privateRoot)).tlsCertFile));
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration(cfg), /hns_tls_cert_changed/);
+  t.diagnostic("Validated shared ingress target " + digest);
+});
 
 test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {
   const f = await createProvisionFixture(t);

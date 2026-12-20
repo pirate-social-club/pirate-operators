@@ -462,6 +462,19 @@ export async function resolveWeb2HostAgentConfig(
     }
   }
   const capturedList = [...capturedRoots];
+  if (ingress.hnsRedirect) {
+    const { tlsCertFile, tlsKeyFile } = ingress.hnsRedirect;
+    for (const dir of new Set([dirname(tlsCertFile), dirname(tlsKeyFile)])) {
+      await assertDisjointFromRoots(dir, [
+        ...capturedRoots, controlDirectory, agentDirectory, web2SigningDirectory,
+        dirname(configFile), dirname(bootstrapFile), dirname(bindingPolicyFile),
+        dirname(signingKeyFile), dirname(keyAuthenticationFile),
+        ...cfg.keys.map(entry => dirname(absPath(entry.path))),
+        ...(cfg.systemd ? [cfg.systemd.systemDirectory] : []),
+      ]);
+      capturedList.push(dir);
+    }
+  }
   for (const privatePath of [
     controlDirectory,
     agentDirectory,

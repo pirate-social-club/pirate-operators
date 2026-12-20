@@ -155,6 +155,35 @@ export function spkiSha256OfCertificate(cert: X509Certificate): string {
   return hash(spkiDer);
 }
 
+export type HnsRedirectTls = Pick<HnsRedirectEntrance,
+  "hnsHostname" | "tlsCertFile" | "tlsKeyFile" | "tlsCertSha256" | "allowedSpkiSha256"
+>;
+
+export function hnsRedirectTlsFrom(value: unknown, canonicalOrigin: string): HnsRedirectTls {
+  const row = object(value);
+  exact(row, ["hnsHostname", "tlsCertFile", "tlsKeyFile", "tlsCertSha256", "allowedSpkiSha256"]);
+  const hnsHostname = validateHnsHostname(row.hnsHostname);
+  assert(
+    hnsHostname !== new URL(canonicalOrigin).hostname.toLowerCase(),
+    "hns_redirect_loop_refused",
+  );
+  assert(
+    Array.isArray(row.allowedSpkiSha256) &&
+      row.allowedSpkiSha256.length >= 1 &&
+      row.allowedSpkiSha256.length <= 2,
+    "hns_allowed_spki_pins_required",
+  );
+  const allowedSpkiSha256 = row.allowedSpkiSha256.map(sha256Pin);
+  assert(
+    new Set(allowedSpkiSha256).size === allowedSpkiSha256.length,
+    "duplicate_hns_spki_pin",
+  );
+  const tlsCertFile = canonicalAbsolutePath(row.tlsCertFile);
+  const tlsKeyFile = canonicalAbsolutePath(row.tlsKeyFile);
+  assert(tlsCertFile !== tlsKeyFile, "distinct_hns_entrance_paths_required");
+  return { hnsHostname, tlsCertFile, tlsKeyFile, tlsCertSha256: sha256Pin(row.tlsCertSha256), allowedSpkiSha256 };
+}
+
 export function hnsRedirectEntranceFrom(value: unknown): HnsRedirectEntrance {
   const row = object(structuredClone(value));
   const hasBind = Object.hasOwn(row, "bindAddress");
@@ -188,22 +217,13 @@ export function hnsRedirectEntranceFrom(value: unknown): HnsRedirectEntrance {
   const installationId = row.installationId;
   const communityId = bytes32(row.communityId);
   const canonicalOrigin = httpsOrigin(row.canonicalOrigin);
-  const hnsHostname = validateHnsHostname(row.hnsHostname);
-  assert(
-    hnsHostname !== new URL(canonicalOrigin).hostname.toLowerCase(),
-    "hns_redirect_loop_refused",
-  );
-  assert(
-    Array.isArray(row.allowedSpkiSha256) &&
-      row.allowedSpkiSha256.length >= 1 &&
-      row.allowedSpkiSha256.length <= 2,
-    "hns_allowed_spki_pins_required",
-  );
-  const allowedSpkiSha256 = row.allowedSpkiSha256.map(sha256Pin);
-  assert(
-    new Set(allowedSpkiSha256).size === allowedSpkiSha256.length,
-    "duplicate_hns_spki_pin",
-  );
+  const tls = hnsRedirectTlsFrom({
+    hnsHostname: row.hnsHostname,
+    tlsCertFile: row.tlsCertFile,
+    tlsKeyFile: row.tlsKeyFile,
+    tlsCertSha256: row.tlsCertSha256,
+    allowedSpkiSha256: row.allowedSpkiSha256,
+  }, canonicalOrigin);
   assert(
     typeof row.httpsPort === "number" &&
       Number.isSafeInteger(row.httpsPort) &&
@@ -211,15 +231,12 @@ export function hnsRedirectEntranceFrom(value: unknown): HnsRedirectEntrance {
       row.httpsPort <= 65535,
     "invalid_hns_https_port",
   );
-  const tlsCertFile = canonicalAbsolutePath(row.tlsCertFile);
-  const tlsKeyFile = canonicalAbsolutePath(row.tlsKeyFile);
   const executable = canonicalAbsolutePath(row.executable);
   const configurationFile = canonicalAbsolutePath(row.configurationFile);
   const dataDirectory = canonicalAbsolutePath(row.dataDirectory);
   assert(
-    tlsCertFile !== tlsKeyFile &&
-      configurationFile !== tlsKeyFile &&
-      configurationFile !== tlsCertFile,
+    configurationFile !== tls.tlsKeyFile &&
+      configurationFile !== tls.tlsCertFile,
     "distinct_hns_entrance_paths_required",
   );
   let bindAddress: HnsRedirectEntrance["bindAddress"];
@@ -235,11 +252,7 @@ export function hnsRedirectEntranceFrom(value: unknown): HnsRedirectEntrance {
     installationId,
     communityId,
     canonicalOrigin,
-    hnsHostname,
-    tlsCertFile,
-    tlsKeyFile,
-    tlsCertSha256: sha256Pin(row.tlsCertSha256),
-    allowedSpkiSha256,
+    ...tls,
     executable,
     executableSha256: sha256Pin(row.executableSha256),
     configurationFile,
@@ -284,11 +297,11 @@ ${q(siteAddress(p))} {
 `;
 }
 
-async function readRegularNoSymlinkFile(
+export async function openRegularNoSymlinkFile(
   filePath: string,
   maxBytes: number,
   errorCode: string,
-): Promise<Buffer> {
+) {
   assert.equal(await realpath(filePath), filePath, errorCode);
   const before = await lstat(filePath);
   assert(before.isFile() && before.nlink === 1, errorCode);
@@ -307,9 +320,10 @@ async function readRegularNoSymlinkFile(
         actual.size <= maxBytes,
       errorCode,
     );
-    return await handle.readFile();
-  } finally {
+    return handle;
+  } catch (error) {
     await handle.close();
+    throw error;
   }
 }
 
@@ -323,11 +337,12 @@ export async function verifyHnsEntranceTlsFiles(value: unknown) {
   } finally {
     await keyHandle.close();
   }
-  const certBytes = await readRegularNoSymlinkFile(
+  const certFile = await openRegularNoSymlinkFile(
     p.tlsCertFile,
     MAX_TLS_FILE_BYTES,
     "hns_tls_cert_file_invalid",
   );
+  const certBytes = await certFile.readFile().finally(() => certFile.close());
   assert.equal(hash(certBytes), p.tlsCertSha256, "hns_tls_cert_changed");
   const cert = new X509Certificate(certBytes);
   assert(!cert.ca, "hns_tls_leaf_cert_required");
@@ -573,7 +588,7 @@ interface EntranceProbeResult {
   peerSans: string[];
 }
 
-async function probeEntranceHttps(input: {
+export async function probeEntranceHttps(input: {
   connectHost: string;
   connectPort: number;
   servername: string;
