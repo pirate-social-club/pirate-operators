@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare, type Request as MiniflareRequest } from "miniflare";
 import { toFunctionSelector } from "viem";
 import { batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
 import { livePaidReaders, type LiveIssuer, type LivePaidReaderOptions } from "../services/live-paid-readers.ts";
@@ -72,6 +74,83 @@ function answer({ method, params }: Call) {
   }
 }
 
+test("workerd reads Bee and both quote providers without following redirects or sending the bearer to RPCs", async () => {
+  const nodeUrl = "https://writer.invalid", token = "synthetic-node-credential";
+  const { outputFiles } = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import { livePaidReaders, paidLiveIssuer } from "./services/live-paid-readers.ts";
+        export default { async fetch(req) {
+          const issuer = paidLiveIssuer(${JSON.stringify({ nodeUrl, nodeAuthToken: token, paidOwner: order.owner })}, fetch);
+          const { quote } = livePaidReaders({ endpoints: ${JSON.stringify([left, right])},
+            getIssuer: issuer.getIssuer, now: () => ${start + 5000} });
+          try {
+            if (new URL(req.url).pathname === "/quote")
+              return Response.json(await quote(${JSON.stringify(scope)}));
+            return Response.json(await issuer.getIssuer("${batch.slice(2)}"));
+          } catch { return new Response(null, { status: 503 }); }
+        } };
+      `,
+    },
+    bundle: true, write: false, platform: "browser", format: "esm", target: "es2024", external: ["node:*"],
+  });
+  const bee: Record<string, unknown> = {
+    "/health": { status: "ok" }, "/readiness": { status: "ready", version: "2.8.5-e7eff185", apiVersion: "9.3.0" },
+    "/addresses": { ethereum: order.owner }, "/chainstate": { block: 30, chainTip: 31 },
+    "/peers": { peers: [{}, {}] }, ["/stamps/" + batch.slice(2)]: healthy().stamp,
+  };
+  let redirect = "";
+  const calls: string[] = [], unsafe: string[] = [];
+  const mf = new Miniflare({
+    modules: true, script: outputFiles[0]!.text,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    outboundService: async (req: MiniflareRequest) => {
+      const { origin, pathname } = new URL(req.url);
+      calls.push(req.url);
+      const auth = req.headers.get("authorization");
+      if (origin === nodeUrl && Object.hasOwn(bee, pathname)) {
+        if (auth !== "Bearer " + token || req.method !== "GET") unsafe.push("writer");
+      } else if (req.url === left || req.url === right) {
+        if (auth || req.method !== "POST") unsafe.push("rpc");
+      } else {
+        unsafe.push("unexpected destination");
+        return new Response(null, { status: 404 });
+      }
+      if (req.url === redirect) return Response.redirect("https://unexpected.invalid/", 307);
+      if (origin === nodeUrl) return Response.json(bee[pathname]);
+      const call = await req.json() as Call;
+      return Response.json({ jsonrpc: "2.0", id: call.id, result: answer(call) });
+    },
+  });
+  try {
+    const get = (path: string) => mf.dispatchFetch("https://local.invalid/" + path);
+    const [issuer, quote] = await Promise.all([get("issuer"), get("quote")]);
+    assert.deepEqual([issuer.status, quote.status], [200, 200]);
+    assert.deepEqual(await issuer.json(), healthy());
+    const quoted = await quote.json() as { pricePerBlock: string };
+    assert.equal(quoted.pricePerBlock, order.pricePerBlock);
+    assert.ok(calls.includes(left) && calls.includes(right));
+    for (redirect of [nodeUrl + "/addresses", left, right]) {
+      const before = calls.length;
+      assert.equal((await get(redirect.startsWith(nodeUrl) ? "issuer" : "quote")).status, 503);
+      assert.ok(calls.slice(before).includes(redirect));
+    }
+    redirect = "";
+    for (const status of ["starting", "unready", "broken"]) {
+      bee["/readiness"] = { status };
+      assert.equal((await get("issuer")).status, 503);
+    }
+    bee["/readiness"] = { status: "ok" };
+    assert.equal((await get("issuer")).status, 200);
+    bee["/health"] = { status: "ready" };
+    assert.equal((await get("issuer")).status, 503);
+    assert.deepEqual(unsafe, []);
+  } finally {
+    await mf.dispose();
+  }
+});
+
 function fixture() {
   const calls: (Call & { url: string })[] = [], batches: string[] = [];
   const state = {
@@ -89,7 +168,7 @@ function fixture() {
     async fetchImpl(url, init) {
       assert.ok(url === left || url === right);
       assert.equal(init.method, "POST");
-      assert.equal(init.redirect, "error");
+      assert.equal(init.redirect, "manual");
       assert.equal(init.credentials, "omit");
       assert.equal(init.cache, "no-store");
       assert.deepEqual(init.headers, { "content-type": "application/json" });

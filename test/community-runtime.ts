@@ -65,11 +65,11 @@ const STUDY_GRADER_MIGRATION = "0028_study_grader_v5.sql";
  * V4 is selected; a V3 community runs with none of its tables or columns.
  */
 export async function communityRuntime(
-  options: { v4?: boolean; profiles?: boolean } = {},
+  options: { v4?: boolean; profiles?: boolean; runtime?: Miniflare } = {},
 ) {
   // Semantic D1/R2 qualification with the pinned local engine, not live
   // acceptance of the deployed November compatibility date.
-  const runtime = new Miniflare({
+  const runtime = options.runtime ?? new Miniflare({
     modules: true,
     script: "export default {fetch(){return new Response('fixture')}}",
     compatibilityDate: "2026-08-06",

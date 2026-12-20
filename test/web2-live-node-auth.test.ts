@@ -5,6 +5,8 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare, type Request as MiniflareRequest } from "miniflare";
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
@@ -623,6 +625,89 @@ test("inspectLiveConfiguration and swarmConfiguration validate optional LIVE_SWA
     "LIVE_SWARM_FEED_PRIVATE_KEY",
   ]);
   assert.deepEqual(tokenOnly.invalid, []);
+});
+
+test("workerd publishes a signed feed and reads a referenced playlist and media without following redirects", async t => {
+  const servers = createSyntheticSwarmServers({ expectedToken: NODE_AUTH_TOKEN });
+  const { nodeUrl } = await servers.listen();
+  t.after(() => servers.close());
+  const writer = "https://writer.invalid", gatewayUrl = "https://playback.invalid";
+  const config = {
+    nodeUrl: writer, gatewayUrl, postageBatchId: POSTAGE_BATCH_ID,
+    feedPrivateKey: FEED_PRIVATE_KEY, nodeAuthToken: NODE_AUTH_TOKEN,
+  };
+  const { outputFiles } = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import { createSwarmLiveTransport } from "./services/community-live-swarm.ts";
+        const broadcast = ${JSON.stringify(makeBroadcast("worker-wire"))};
+        export default { async fetch(req, env) {
+          const transport = createSwarmLiveTransport(env.DB, env.MEDIA, ${JSON.stringify(config)}, { recoverOnStart: false });
+          try {
+            const path = new URL(req.url).pathname;
+            if (path === "/publish") {
+              for (const [path, data] of Object.entries(await req.json())) {
+                await transport.accept({
+                  broadcast, path, bytes: new TextEncoder().encode(data),
+                  contentType: path.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp4",
+                });
+              }
+              await transport.drain(broadcast);
+              return new Response(null, { status: 204 });
+            }
+            const data = path === "/playlist" ? await transport.readPlaylist(broadcast)
+              : await transport.readMedia(broadcast, "segment-1.m4s");
+            return new Response(data, { status: data ? 200 : 404 });
+          } catch (e) { return new Response(e.message, { status: 503 }); }
+          finally { transport.close(); }
+        } };
+      `,
+    },
+    bundle: true, write: false, platform: "browser", format: "esm", target: "es2024", external: ["node:*"],
+  });
+  const unexpected: string[] = [];
+  const runtime = new Miniflare({
+    modules: true, script: outputFiles[0]!.text,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    outboundService: async (req: MiniflareRequest) => {
+      const url = new URL(req.url);
+      if (url.origin !== writer) {
+        unexpected.push(url.origin);
+        return new Response(null, { status: 403 });
+      }
+      return fetch(nodeUrl + url.pathname + url.search, {
+        method: req.method, headers: Object.fromEntries(req.headers), redirect: "manual",
+        body: req.method === "POST" ? await req.arrayBuffer() : undefined,
+      });
+    },
+  });
+  const community = await communityRuntime({ runtime });
+  t.after(() => community.dispose());
+  const call = (path: string, data?: Record<string, string>) => runtime.dispatchFetch(
+    "https://local.invalid/" + path, data && { method: "POST", body: JSON.stringify(data) },
+  );
+  const published = await call("publish", {
+    "init.m4s": "initialization", "segment-1.m4s": "first segment", "live.m3u8": makeIndirectClosingPlaylist(),
+  });
+  assert.equal(published.status, 204, await published.text());
+  const [playlist, media] = await Promise.all([call("playlist"), call("media")]);
+  const text = await playlist.text(), segment = await media.text();
+  assert.deepEqual([playlist.status, media.status], [200, 200], text + " " + segment);
+  assert.ok(text.includes(gatewayUrl + "/bzz/") && text.includes("#EXT-X-ENDLIST"));
+  assert.ok(!text.includes(writer) && !text.includes(NODE_AUTH_TOKEN));
+  assert.equal(segment, "first segment");
+  assert.ok(servers.nodeRequests.some(r => r.method === "POST" && r.pathname.startsWith("/soc/")));
+  assert.ok(servers.nodeRequests.some(r => r.method === "GET" && r.pathname.startsWith("/feeds/")));
+  servers.setRedirectGetBzzTo("https://unexpected.invalid");
+  for (const path of ["playlist", "media"]) {
+    const response = await call(path);
+    assert.equal(response.status, 503);
+    assert.equal(await response.text(), "live_" + path + "_unavailable");
+  }
+  assert.ok(servers.nodeRequests.every(req => req.authorization === "Bearer " + NODE_AUTH_TOKEN));
+  assert.deepEqual(unexpected, []);
 });
 
 test("createSwarmLiveTransport sends Bearer auth to every node endpoint and never to gateway or rewritten playlists", async () => {
