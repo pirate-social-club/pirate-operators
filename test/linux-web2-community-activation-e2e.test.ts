@@ -1675,6 +1675,7 @@ test(
       ).find((line) => !line.text.trim().startsWith("["))!.text;
 
       const ipfsDocs = new Map<string, Uint8Array>();
+      let pinnedConfiguration: unknown;
       const issuedSpeechTokens = new Set<string>();
       let speechWsHits = 0;
       let speechProxyHits = 0;
@@ -1711,6 +1712,7 @@ test(
             { namespace: recognitionBody.namespace, sha256: hashJson(recognitionBody) },
             expectedCommunityId,
             operatorSignerAccount,
+            { configuration: () => pinnedConfiguration, call: (path, init) => callIngress(path, init) },
           ),
         } : undefined,
         peer: fixturePeer,
@@ -2860,6 +2862,7 @@ test(
           },
         },
         pinConfiguration: async (pin) => {
+          pinnedConfiguration = JSON.parse(new TextDecoder().decode(pin.bytes));
           const cid = pin.uri.slice("ipfs://".length);
           ipfsDocs.set(cid, new Uint8Array(pin.bytes));
         },

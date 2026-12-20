@@ -1,6 +1,6 @@
 import { sha256 } from "viem";
 import { hashJson, insist, object } from "../community/common.ts";
-import { identifyMp3, type AcrCredentials } from "../moderation/acrcloud.ts";
+import { identifyMp3, parseAcrResponse, type AcrCredentials } from "../moderation/acrcloud.ts";
 import { atStage, atStageSync } from "../moderation/failure-stage.ts";
 import { providerFetch, providerJson, type ProviderDeadlineTimer, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
 import type { RecognitionWindow } from "./canonical-intent.ts";
@@ -68,6 +68,12 @@ export async function originalDisposition(store:RecognitionStore,intent:Accepted
       insist(typeof row.acrid==='string'&&row.acrid.length>0,"recognition_candidates_invalid",503);
       candidates.push({kind,id:row.acrid});
     }
+  }
+  if(candidates.length===1 && candidates[0]!.kind==="music") {
+    // Apply the provider adapter's full validation to every row, including
+    // excluded candidates. Its video-only fallback cannot grant admission.
+    insist(candidates[0]!.id.trim() && parseAcrResponse(receipt).code===0,"recognition_candidates_invalid",503);
+    return "music_match" as const;
   }
   insist(candidates.length===1&&candidates[0]!.kind==='custom_files',"recognition_original_ambiguous",409);
   const r=await store.matched(candidates[0]!.id);

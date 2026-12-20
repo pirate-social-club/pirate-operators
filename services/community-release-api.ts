@@ -188,7 +188,9 @@ export async function communityReleaseApi(
       return reply({ resuming: true });
     }
     insist(read, "method_not_allowed", 405);
-    const obligation=JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
+    // Preserve the obligation for audit without advertising another wake for a terminal refusal.
+    const refused=owned.phase==="failed" && owned.error_code==="recognition_music_match";
+    const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,

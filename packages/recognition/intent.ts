@@ -75,6 +75,8 @@ export function acceptedIntent(value: unknown): AcceptedIntent {
 }
 export const reservationId = (p: AcceptedIntent) => hashJson({ purpose: "recognition-reservation/1", namespace: p.namespace,
   communityId: p.communityId, jobId: p.jobId, inputHash: p.inputHash });
+export const originalOperationId = (reservationId: string) =>
+  hashJson({ purpose: "original-identification/1", reservationId });
 export const sameIntent = (a: AcceptedIntent, b: AcceptedIntent) => canonical(a) === canonical(b);
 
 /** Extracted from the already durable prepared operation; never a replacement signing request. */

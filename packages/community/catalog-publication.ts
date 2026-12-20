@@ -24,12 +24,16 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
   const fence=async()=>{
     const live=await ports.db.withSession('first-primary').prepare(`SELECT e.request_hash,e.prepared_json FROM external_operations e
       JOIN publication_jobs j ON j.job_id=e.job_id WHERE e.operation_id=? AND e.job_id=? AND j.phase=? AND j.lease_token=? AND j.lease_until>?
-      AND e.status IN ('prepared','running','uncertain','confirmed')`)
-      .bind(operation.operation_id,p.jobId,operation.step,lease,Date.now()).first<{request_hash:string;prepared_json:string|null}>();
+      AND (e.status IN ('prepared','running','uncertain','confirmed') OR
+        (e.status='failed' AND e.step='catalog_reserve' AND e.result_json=? AND e.error_code='recognition_music_match'))`)
+      .bind(operation.operation_id,p.jobId,operation.step,lease,Date.now(),operation.status==='failed'?operation.result_json:null).first<{request_hash:string;prepared_json:string|null}>();
     insist(live?.request_hash===operation.request_hash&&live.prepared_json===operation.prepared_json,"publication_lease_lost",409);
   };
   const client=reservationClient({profile:config.policies.recognition,publisher:ports.publisher,now:ports.now,transport:async(request)=>{
-      if(new URL(request.url).pathname!=="/v1/reservations/status") await ports.beforeCatalogDispatch?.(operation,fence);
+      if(new URL(request.url).pathname!=="/v1/reservations/status") {
+        insist(operation.status!=="failed","invalid_failed_receipt",409);
+        await ports.beforeCatalogDispatch?.(operation,fence);
+      }
       return (ports.transport ?? fetch)(request);
     },
     current:async(_,purpose)=>{
@@ -56,8 +60,16 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
         const evidence=await client.statusEvidence(p);
         if(evidence.payload.purpose==='reservation_absent')return {kind:'absent',proof:canonical({request:evidence.request,receipt:evidence.receipt})};
         r=evidence.payload;
+        if(r.purpose==="accepted_intent" && r.state==="recognition_music_match" &&
+          r.recordingId===null && r.recordingState===null && r.postingSha256===null && r.publicationSha256===null) {
+          const value={reservationId:r.reservationId,intentSha256:r.intentSha256,state:r.state};
+          return {kind:"rejected",code:r.state,providerId:hashJson(value),value};
+        }
       }
       if(!['ready','committing','committed'].includes(r.state)||r.recordingState!=='ready') return {kind:'unknown'};
+      // Revalidating a saved rejection is read-only, even if a conflicting
+      // signed status would ordinarily advance this reservation.
+      insist(operation.status!=="failed","catalog_receipt_changed",503);
       await ports.db.prepare("UPDATE publication_catalog_obligations SET state='reserved' WHERE job_id=? AND intent_sha256=? AND state='pending'")
         .bind(p.jobId,hashJson(p)).run();
       // An original admission stays the same even after later commitment.
