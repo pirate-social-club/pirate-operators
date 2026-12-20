@@ -75,9 +75,9 @@ function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly Media
 }
 
 /** Production host live surface: camera preview with a title, then Go live,
- * live, and ended. Pirate pays for storage, so there is no payment step. A
- * phone uses the composer convention: the camera is the flat full-screen
- * surface and the controls float over it. Desktop uses the centered dialog. */
+ * live, and ended. LiveBroadcastMount handles any required storage checkout
+ * before opening the camera. Controls float over the full-screen camera on
+ * phones. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Both host mounts can supply a getter. One flow must keep one capture identity.
   const ports = props.ports;
@@ -462,8 +462,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLiveAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
-      // Waits for the camera preview: with no payment step, a host can type a
-      // title before the camera has opened.
+      // A host can enter the title while the camera preview is still opening.
       disabled={busy() || flipping() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
       loading={busy()}
       onClick={() => void goLive()}

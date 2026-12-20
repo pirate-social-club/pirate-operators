@@ -90,7 +90,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Renders the production LiveBroadcastFlow host component: camera preview with a title, Go live, live, and ended. Pirate pays for storage, so there is no payment step. Story ports return deterministic fixture data and a painted canvas instead of a camera; no device, clipboard, chain or storage operation runs.",
+          "The standard host flow goes from camera preview to broadcast without checkout. Paid hosts check storage before opening the camera. See Live → Flows → Storage payment. These examples use a simulated camera and local data.",
       },
     },
     viewport: {
@@ -111,6 +111,8 @@ export const MobilePreview: Story = {
     const canvas = within(canvasElement);
     const button = await canvas.findByRole("button", { name: "Go live" });
     await expect(button).toBeDisabled();
+    // This preview starts after any required storage reservation.
+    await expect(canvas.queryByRole("region", { name: "Storage payment" })).toBeNull();
     await expect(canvas.queryByText(/payment|xBZZ|storage/i)).toBeNull();
   },
 };

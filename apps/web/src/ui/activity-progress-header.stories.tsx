@@ -3,7 +3,8 @@ import { expect, fn, userEvent, within } from "storybook/test";
 import { ActivityProgressHeader } from "./activity-progress-header.tsx";
 
 const meta = {
-  title: "Components/Feedback/Activity progress header",
+  id: "components-feedback-activity-progress-header",
+  title: "Components/Feedback/ActivityProgressHeader",
   component: ActivityProgressHeader,
   tags: ["part"],
   args: { progressMax: 10, progressValue: 6, rewardLabel: "$0.25", exitIcon: "close", rewardPresentation: "badge", onExit: fn() },

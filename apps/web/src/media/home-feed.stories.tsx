@@ -61,7 +61,8 @@ function Home(props: {
 }
 
 const meta = {
-  title: "Community/Screens/Home",
+  id: "community-screens-home",
+  title: "Community/Screens/Video feed",
   tags: ["screen"],
   component: Home,
   args: { client: answering(videos) },

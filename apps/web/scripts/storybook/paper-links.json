@@ -1,5 +1,5 @@
 {
-  "ActivityProgressHeader": ["apps/web/src/ui/activity-progress-header.tsx", "Components/Feedback/Activity progress header"],
+  "ActivityProgressHeader": ["apps/web/src/ui/activity-progress-header.tsx", "Components/Feedback/ActivityProgressHeader"],
   "AlertDialogContent": ["@/components/overlays/alert-dialog/alert-dialog", "Components/Overlays/AlertDialog"],
   "AppHeader": ["apps/web/src/design-system.ts", "Shell/Parts/Navigation"],
   "AppSidebar": ["apps/web/src/shell/reference/app-sidebar.tsx", "Shell/Parts/Navigation"],

@@ -2,7 +2,8 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { CommunityPreview } from "./community-preview.tsx";
 
 const meta = {
-  title: "Wizard/Screens/Community preview/Setup",
+  id: "wizard-screens-community-preview-setup",
+  title: "Wizard/Screens/Community preview (prototype)/Setup",
   tags: ["screen"],
   component: CommunityPreview,
 } satisfies Meta<typeof CommunityPreview>;

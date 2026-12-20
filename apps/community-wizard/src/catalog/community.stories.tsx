@@ -3,7 +3,8 @@ import { expect, userEvent, within } from "storybook/test";
 import { CommunityPreview } from "./community-preview.tsx";
 
 const meta = {
-  title: "Wizard/Flows/Community preview",
+  id: "wizard-flows-community-preview",
+  title: "Wizard/Flows/Community preview (prototype)",
   tags: ["flow"],
 } satisfies Meta;
 export default meta;

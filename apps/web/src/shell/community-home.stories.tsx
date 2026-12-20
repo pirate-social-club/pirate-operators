@@ -1,11 +1,12 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
 
-// Reuses the origin/main Community/Screens/Home feed story structure and
+// Reuses the original community song feed story structure and
 // extends it with loading, error, and long-title first-listen states over the
 // real CommunityAppShell and CommunityPages components.
 const meta = {
-  title: "Community/Screens/Home feed",
+  id: "community-screens-home-feed",
+  title: "Community/Screens/Community song feed",
   tags: ["screen"],
   component: ShellCompositionPreview,
   args: { scenario: "community-song" },
