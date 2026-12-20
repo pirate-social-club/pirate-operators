@@ -626,7 +626,7 @@ test("the pending-sign-in retry is bounded and then shows the existing failure",
     timeout: 20000,
   });
   await expect(
-    page.getByRole("button", { name: "Try Again", exact: true }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeEnabled();
   await expect(
     page.getByRole("button", { name: "Go Home", exact: true }),

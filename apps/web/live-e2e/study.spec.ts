@@ -250,7 +250,7 @@ test("a Study link opens the wallet directly, wallet rejection starts nothing, a
   expect(state.counts.starts).toBe(0);
   expect(state.counts.signatures).toBe(1);
   expect(state.counts.enrollmentSubmissions).toBe(0);
-  await page.getByRole("button", { name: "Try Again", exact: true }).click();
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(studyHeading(page)).toHaveText("Hold me close");
   await expect(
     page.getByRole("button", { name: "Record", exact: true }),

@@ -52,7 +52,7 @@ export function KaraokeRouteLoadFailureState(props: KaraokeRouteLoadFailureState
         <ActivityFooter
           onPrimaryAction={() => props.onRetry?.()}
           onSecondaryAction={() => props.onGoHome?.()}
-          primaryLabel="Try Again"
+          primaryLabel="Try again"
           secondaryLabel="Go Home"
         />
       )}

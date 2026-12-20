@@ -5,7 +5,6 @@ import {
   FormNote,
   IconArrowsClockwise,
   IconMicrophone,
-  IconPlus,
   IconX,
   Input,
   Modal,
@@ -532,19 +531,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       />
     </label>
   );
-  const addCause = () => (
-    <Button
-      aria-label="Add a cause"
-      class="h-12 w-full rounded-xl border-border-soft disabled:opacity-100"
-      disabled
-      leadingIcon={<IconPlus class="size-4" />}
-      title="Cause support is not available in this local slice"
-      type="button"
-      variant="outline"
-    >
-      Add a cause
-    </Button>
-  );
   const goLiveAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
@@ -558,7 +544,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </Button>
   );
   const setupFields = (mobile: boolean) => (
-    <Show when={previous()} fallback={<>{titleField(mobile)}{addCause()}</>}>
+    <Show when={previous()} fallback={titleField(mobile)}>
       {(live) => (
         <div class="grid gap-2" role="status">
           <span class="break-words font-medium">{live().title}</span>

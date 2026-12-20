@@ -140,7 +140,7 @@ async function expectLoadFailureWarning(
     canvas.getByText("Connection lost while loading the lesson."),
   ).toBeInTheDocument();
   await expect(
-    canvas.getByRole("button", { name: "Try Again" }),
+    canvas.getByRole("button", { name: "Try again" }),
   ).toBeEnabled();
   await expect(
     canvas.getByRole("button", { name: "Go Home" }),
@@ -374,7 +374,7 @@ export const LoadFailure: Story = {
     const canvas = within(canvasElement);
     await expectLoadFailureWarning(canvas, canvasElement);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Try Again" }),
+      canvas.getByRole("button", { name: "Try again" }),
     );
     await expect(
       await canvas.findByRole("button", { name: "Record" }),
