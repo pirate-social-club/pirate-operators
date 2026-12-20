@@ -38,7 +38,7 @@ export function LiveOrder(props: {
   const [status, setStatus] = createSignal<Public>();
   const [result, setResult] = createSignal<Observation>();
   const [error, setError] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const [busy, setBusy] = createSignal(true);
   let stopped = false;
   let expires: ReturnType<typeof setTimeout> | undefined;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
@@ -53,10 +53,14 @@ export function LiveOrder(props: {
     if (remaining <= 0) setExpired(true);
     else quoteTimer = setTimeout(() => watchQuote(deadline), Math.min(remaining, 2_147_483_647));
   }
-  async function read() {
+  // The first read starts busy. Only a user retry writes loading state.
+  function retry() {
     if (busy()) return;
     setBusy(true);
     setError("");
+    void read();
+  }
+  async function read() {
     try {
       const value = await props.client.status(props.handle, props.community);
       if (stopped) return;
@@ -101,7 +105,7 @@ export function LiveOrder(props: {
   return <section aria-label="Storage payment" class="grid min-w-0 gap-3 rounded-2xl border border-border-soft bg-card p-4 text-foreground sm:gap-4 sm:p-5">
     <Show when={status()} keyed fallback={
       <Show when={!busy()} fallback={<p role="status">Checking the storage order…</p>}>
-        <Button onClick={() => void read()}>Try again</Button>
+        <Button onClick={retry}>Try again</Button>
       </Show>
     }>
       {value => <>

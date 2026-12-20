@@ -8,7 +8,7 @@ import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-
 
 export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: string}) {
   return <a class="grid min-w-0 gap-1 text-sm underline" target="_blank" rel="noopener noreferrer"
-    aria-label={props.label + " transaction"} href={"https://gnosisscan.io/tx/" + props.hash}>
+    href={"https://gnosisscan.io/tx/" + props.hash}>
     {props.label} transaction
     <code class="break-all text-xs sm:text-sm">{props.hash}</code>
   </a>;

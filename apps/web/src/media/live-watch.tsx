@@ -294,19 +294,19 @@ export function LiveWatchPage(props: {
             <div class="grid max-w-sm justify-items-center gap-4">
               <Show when={state() === "loading"}>
                 <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                <Type as="p" variant="body">Loading live post</Type>
+                <Type as="p" class="text-white" variant="body">Loading live post</Type>
               </Show>
               <Show when={state() === "preparing"}>
-                <Type as="h2" variant="h2">Live ended</Type>
-                <Type as="p" variant="body">The replay is not ready yet.</Type>
+                <Type as="h2" class="text-white" variant="h2">Live ended</Type>
+                <Type as="p" class="text-white" variant="body">The replay is not ready yet.</Type>
               </Show>
               <Show when={state() === "expired"}>
-                <Type as="h2" variant="h2">Replay unavailable</Type>
-                <Type as="p" variant="caption">This replay is no longer offered. Copies viewers already made are not controlled by the community.</Type>
+                <Type as="h2" class="text-white" variant="h2">Replay unavailable</Type>
+                <Type as="p" class="text-white/80" variant="caption">This replay has ended.</Type>
               </Show>
               <Show when={state() === "unavailable"}>
-                <Type as="h2" variant="h2">Live post unavailable</Type>
-                <Type as="p" variant="caption">This post could not be loaded here.</Type>
+                <Type as="h2" class="text-white" variant="h2">Live post unavailable</Type>
+                <Type as="p" class="text-white/80" variant="caption">This post could not be loaded here.</Type>
               </Show>
             </div>
           </section>
