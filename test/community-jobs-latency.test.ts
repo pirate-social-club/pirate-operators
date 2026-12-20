@@ -17,6 +17,7 @@ import type { FirstSongDriverPorts } from "../services/first-song-driver.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import type { Web2CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
 import {
+  originalOperationId,
   reservationId,
   type RecognitionProfile,
 } from "../packages/recognition/intent.ts";
@@ -438,6 +439,8 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
 
     // Eventual ready: once recognition returns a signed ready receipt, the next
     // wake reconciles once, advances into pin_audio, and hands off immediately (0s delay).
+    const { intent } = await readCanonicalIntent(f.canonicalPorts, sealed.jobId);
+    await f.canonicalPorts.authorizeRecognition(originalOperationId(reservationId(intent)), hashJson(intent));
     recognitionReady = true;
     readyJobId = sealed.jobId;
     const readyWake = pending.splice(0, 1)[0]!;
@@ -780,6 +783,8 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
     // Advance catalog_reserve -> pin_audio first, then hold one duplicate wake right before
     // leaseJob while a second wake advances pin_audio -> pin_lyrics. Releasing the stale
     // pin_audio wake must fail leaseJob's atomic revision fence without executing pin_lyrics.
+    const { intent } = await readCanonicalIntent(f.canonicalPorts, sealed.jobId);
+    await f.canonicalPorts.authorizeRecognition(originalOperationId(reservationId(intent)), hashJson(intent));
     recognitionReady = true;
     readyJobId = sealed.jobId;
     const readyWake = pending.shift()!;

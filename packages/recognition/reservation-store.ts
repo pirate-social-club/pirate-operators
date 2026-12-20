@@ -1,6 +1,7 @@
 import { canonical, hashJson, insist } from "../community/common.ts";
+import { originalMatches } from "./original-identification.ts";
 import { associationId, recordingId, verifiedPublication, type VerifiedPublication } from "./model.ts";
-import { acceptedIntent, reservationId, type AcceptedIntent, type PostingBinding } from "./intent.ts";
+import { acceptedIntent, originalOperationId, reservationId, type AcceptedIntent, type PostingBinding } from "./intent.ts";
 
 export interface Reservation {
   reservation_id: string; namespace: string; community_id: string; job_id: string;
@@ -11,6 +12,20 @@ export interface Reservation {
 }
 export interface ReservationSnapshot extends Reservation { recording_state: string | null; catalog_revision: number; }
 export interface OriginalCall { operation_id: string; request_sha256: string; catalog_revision: number; state: "unknown" | "received"; receipt_json: string | null; }
+
+/** Reconstruct the reason from this intent's retained identification, never
+ * from the presence of a generic hold alone. No provider data leaves the store. */
+function musicEvidence(p: AcceptedIntent, call: OriginalCall) {
+  const operation=originalOperationId(reservationId(p)), request=hashJson({intent:hashJson(p),operation});
+  insist(call.state==="received" && call.receipt_json && call.operation_id===operation &&
+    call.request_sha256===request,"recognition_original_unknown",409);
+  const receipt=JSON.parse(call.receipt_json), hits=originalMatches(receipt);
+  insist(hits,"recognition_original_receipt_conflict",409);
+  // Keep the internal reason distinct without revealing a private hit on the
+  // wire. The refusal remains verifiable after source withdrawal.
+  const reason=hits.privateIds.length ? "recognition_original_creator_conflict" : "recognition_music_match";
+  return {digest:hashJson({reason,request,receipt}),privateIds:hits.privateIds};
+}
 
 export class ReservationStore {
   readonly database: D1Database;
@@ -48,7 +63,7 @@ export class ReservationStore {
    * so a failure before it sends nothing and leaves the reservation queued:
    * the next run repeats begin() under the same operation, fence and charges. */
   async begin(p: AcceptedIntent, limits: {service: number; community: number}) {
-    const id=reservationId(p), operation=hashJson({purpose:"original-identification/1",reservationId:id}),
+    const id=reservationId(p), operation=originalOperationId(id),
       scopes=[`recognition:${p.namespace}:original`, `recognition:${p.namespace}:${p.communityId}:original`],
       request=hashJson({intent:hashJson(p),operation});
     await this.database.batch([
@@ -131,6 +146,49 @@ export class ReservationStore {
     await this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?
       WHERE reservation_id=? AND operation_id=? AND receipt_json IS NULL`).bind(json,id,operation).run();
     insist((await this.call(id))?.receipt_json===json,"recognition_original_receipt_conflict",409);
+  }
+  async receiptState(p: AcceptedIntent, row: ReservationSnapshot) {
+    if(row.state!=="held" || !row.disposition_sha256 || row.recording_id!==null ||
+      row.recording_state!==null || row.posting_json!==null || row.publication_json!==null) return row.state;
+    const id=reservationId(p), call=await this.call(id);
+    insist(row.reservation_id===id && row.intent_sha256===hashJson(p) && row.intent_json===canonical(p) &&
+      call && musicEvidence(p,call).digest===row.disposition_sha256,"recognition_original_receipt_conflict",409);
+    return "recognition_music_match";
+  }
+  /** Terminal refusal consumes the original lookup and retains its receipt.
+   * Release only the gate for this exact call at the observed catalog revision. */
+  async refuseMusic(p: AcceptedIntent, call: OriginalCall) {
+    insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
+    const id=reservationId(p), {digest:evidence,privateIds}=musicEvidence(p,call);
+    // Provider IDs are unique within a namespace. Every private hit must
+    // still refer to a live recording by another creator at the write.
+    // A missing, withdrawn or potentially reusable hit keeps the gate.
+    await this.database.batch([
+      this.database.prepare(`UPDATE shared_recognition_reservations SET state='held',disposition_sha256=?
+        WHERE reservation_id=? AND namespace=? AND community_id=? AND job_id=? AND intent_sha256=? AND intent_json=?
+        AND state='identification_unknown' AND disposition_sha256 IS NULL AND recording_id IS NULL
+        AND posting_json IS NULL AND publication_json IS NULL AND EXISTS(
+          SELECT 1 FROM shared_recognition_original_gate g
+          JOIN shared_recognition_catalog_revision c ON c.namespace=g.namespace
+          JOIN shared_recognition_original_calls a ON a.reservation_id=g.reservation_id AND a.catalog_revision=c.revision
+          WHERE g.namespace=? AND g.reservation_id=? AND c.revision=? AND a.state='received'
+          AND a.operation_id=? AND a.request_sha256=? AND a.receipt_json=?)
+        AND (SELECT count(*) FROM shared_recognition_recordings r
+          WHERE r.namespace=? AND r.state='ready' AND r.creator_key<>?
+          AND r.provider_match_id IN (SELECT value FROM json_each(?))
+          AND (EXISTS(SELECT 1 FROM shared_recognition_publications source
+                        WHERE source.recording_id=r.recording_id AND source.state='active')
+            OR EXISTS(SELECT 1 FROM shared_recognition_reservations source
+                        WHERE source.recording_id=r.recording_id AND source.state IN ('enrollment_pending','ready','committing'))))=?`)
+        .bind(evidence,id,this.namespace,p.communityId,p.jobId,hashJson(p),canonical(p),
+          this.namespace,id,call.catalog_revision,call.operation_id,call.request_sha256,call.receipt_json,
+          this.namespace,p.creatorKey,JSON.stringify(privateIds),privateIds.length),
+      this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL WHERE namespace=? AND reservation_id=?
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)`)
+        .bind(this.namespace,id,id,evidence),
+    ]);
+    const row=await this.snapshot(id,p.communityId);
+    insist(row?.state==="held" && row.disposition_sha256===evidence,"recognition_catalog_changed_or_creator_conflict",409);
   }
   async disposition(p: AcceptedIntent, call: OriginalCall, matched: {id:string; evidence:string}|null) {
     const id=reservationId(p), rid=matched?.id??recordingId(p), evidence=matched?.evidence??hashJson(JSON.parse(call.receipt_json!));

@@ -49,7 +49,8 @@ import type {
 } from "../packages/community/publication-store.ts";
 import { activeAdmissionOperation } from "../packages/community/publication-store.ts";
 import { preparedOperation } from "../packages/community/publication.ts";
-import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
+import { originalOperationId } from "../packages/recognition/intent.ts";
+import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-grant.ts";
 import type {
   PublicationDriver,
   OperationResult,
@@ -451,7 +452,21 @@ export function firstSongDriver(
         await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job),fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
-        insist(canonical(fresh)===canonical(result),"catalog_receipt_changed",503);return;
+        insist(canonical(fresh)===canonical(result),"catalog_receipt_changed",503);
+        if (operation.step === "catalog_reserve" && (fresh.kind === "confirmed" || fresh.kind === "rejected")) {
+          // Only a reverified original decision proves that the lookup ran.
+          // Reconcile its existing charge even after expiry. Never reserve here.
+          const grant = ports.release.ownerGrant;
+          insist(grant && typeof fresh.value.reservationId === "string", "recognition_grant_window_unavailable", 503);
+          const id = originalOperationId(fresh.value.reservationId);
+          const key = ownerBudgetKey(grant, "recognition_requests");
+          const charge = await ports.db.withSession("first-primary").prepare(
+            "SELECT request_hash,amount FROM spending_reservations WHERE reservation_id=? AND scope=? AND period=? AND asset=?",
+          ).bind(id, key.scope, key.period, key.asset).first<{request_hash: string; amount: string}>();
+          insist(charge?.request_hash === fresh.value.intentSha256 && charge?.amount === "1", "reservation_conflict", 409);
+          await settleOwnerBudget(ports.db, grant, "recognition_requests", id, "1");
+        }
+        return;
       }
       if (operation.step === "admission")
         return validateAdmissionResult(

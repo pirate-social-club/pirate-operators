@@ -316,3 +316,33 @@ test("optional Check and resume button invokes POST /resume once and returns to 
     await srv.close();
   }
 });
+
+test("a music match ends the wait without retrying or showing provider details", async ({ page }) => {
+  const state = {
+    jobPhase: "catalog_reserve",
+    jobErrorCode: null as string | null,
+    publishedInFeed: false,
+    resumePosts: 0,
+  };
+  const srv = await startSongStatusFixture(state);
+  const reason = "The audio matched an existing recording. Nothing was published.";
+  try {
+    await submitSong(page, srv.origin);
+    const posted = page.locator("[data-posted-song]");
+    await expect(posted).toBeVisible();
+    state.jobErrorCode = "recognition_music_match";
+    state.jobPhase = "failed";
+    await expect(posted).toContainText(reason, { timeout: 6000 });
+    await expect(posted).not.toContainText(/recognition_music_match|waiting for confirmation/i);
+    await expect(posted.getByRole("button", { name: /resume|retry|view song/i })).toHaveCount(0);
+    await page.locator("[data-posted-song-close]").click();
+    const card = page.locator("[data-pending-song]");
+    await expect(card).toContainText(reason);
+    await expect(card.getByRole("button", { name: "Dismiss" })).toBeVisible();
+    await page.locator("[data-pending-song-open-status]").click();
+    await expect(posted).toContainText(reason);
+    expect(state.resumePosts).toBe(0);
+  } finally {
+    await srv.close();
+  }
+});
