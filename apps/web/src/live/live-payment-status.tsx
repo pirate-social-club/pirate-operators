@@ -45,7 +45,10 @@ export function LiveOrder(props: {
   const [pinned, setPinned] = createSignal<string>();
   const [expired, setExpired] = createSignal(false);
   onCleanup(() => { stopped = true; clearTimeout(expires); clearTimeout(quoteTimer); });
-  const tx = () => result()?.tx ?? pinned();
+  // A pending transaction may be replaced. Remember it across checks for
+  // display and to suppress payment, but only validate against a final hash.
+  const [pending, setPending] = createSignal<string>();
+  const tx = () => pinned() ?? pending();
   const canPay = () => status()?.view.phase === "review" && !expired() && !tx();
   function watchQuote(deadline: number) {
     if (stopped) return;
@@ -82,7 +85,8 @@ export function LiveOrder(props: {
       const checked = await props.client.confirm(props.handle, pinned());
       if (stopped) return;
       props.current();
-      if (checked.tx && checked.phase !== "confirming") setPinned(checked.tx);
+      if (checked.phase === "confirming") setPending(checked.tx);
+      else if (checked.tx) setPinned(checked.tx);
       if (checked.phase === "expired") setExpired(true);
       setResult(checked);
       if (checked.validUntilMs) {
@@ -91,8 +95,14 @@ export function LiveOrder(props: {
           setError("Verify the purchase again to refresh the storage check.");
         }, Math.max(0, checked.validUntilMs - Date.now()));
       }
-    } catch {
-      if (!stopped) setError("Couldn’t verify this purchase. Only the host or payer can check it.");
+    } catch (failure) {
+      if (stopped) return;
+      const status = failure instanceof CheckoutUnavailable ? failure.status : 0;
+      setError(status === 401 || status === 403
+        ? "Sign in again to verify this purchase."
+        : status === 404
+          ? "Couldn’t find this purchase for your account. Check the link and account."
+          : "We couldn’t check the purchase. Verify it again before making another payment.");
     } finally { if (!stopped) setBusy(false); }
   }
   function open() {
@@ -123,6 +133,7 @@ export function LiveOrder(props: {
         </div>
         <Show when={tx()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
         <Show when={result()} keyed fallback={<>
+          <Show when={pending() && !pinned()}><p>Purchase seen. Verify again before paying.</p></Show>
           <Show when={value.view.phase === "preparing"}><p>Purchase recorded. Don’t pay again.</p></Show>
           <Show when={value.view.phase === "expired" || (expired() && !tx())}><p>{messages.expired}</p></Show>
         </>}>{verified => <p role="status">{messages[verified.phase]}</p>}</Show>

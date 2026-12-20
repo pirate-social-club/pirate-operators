@@ -355,3 +355,36 @@ for (const role of ["payer", "other"] as const) {
     expect(calls).toEqual([]);
   });
 }
+
+test("a pending purchase stays visible across expiry, verification errors and replacement", async ({page}) => {
+  const {visit} = checkout();
+  await visit(page, "payer", payment);
+  const check = button(page, "Verify purchase");
+  const pay = button(page, "Review wallet order");
+  const link = page.getByRole("link", {name: "Purchase transaction"});
+  const url = origin + "/api/live/payment-confirmation/" + handle;
+  const pending = "0x" + "8".repeat(64);
+  await expect(pay).toBeVisible();
+  await page.route(url, route => route.fulfill({json: {
+    handle, chainId: 100, phase: "confirming", tx: pending, validUntilMs: Date.now() + 1000,
+  }}), {times: 1});
+  await check.click();
+  await expect(page.getByText(/Confirming payment/)).toBeVisible();
+  await expect(page.getByText(/refresh the storage check/)).toBeVisible();
+  await expect(pay).toHaveCount(0);
+  for (const failure of [401, 403, 404, 503, "timeout", "malformed"]) {
+    await page.route(url, route => failure === "timeout" ? route.abort("timedout")
+      : failure === "malformed" ? route.fulfill({body: "invalid"})
+      : route.fulfill({status: Number(failure), json: {}}), {times: 1});
+    await check.click();
+    await expect(check).toBeEnabled();
+    await expect(page.getByRole("alert")).toHaveText(failure === 401 || failure === 403
+      ? /Sign in again/ : failure === 404 ? /Couldn’t find this purchase/ : /couldn’t check the purchase/);
+    await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + pending);
+    await expect(pay).toHaveCount(0);
+  }
+  await check.click();
+  await expect(page.getByText(/Preparing storage/)).toBeVisible();
+  await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  await expect(pay).toHaveCount(0);
+});
