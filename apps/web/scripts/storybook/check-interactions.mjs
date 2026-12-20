@@ -27,6 +27,7 @@ const checks = [
   ["patterns-overlays-actionmenu--open", 1440, "Song actions"],
   ["patterns-overlays-actionmenu--open-accessibility", 1440],
   ["patterns-navigation-sidebar--default", 390],
+  ["shell-parts-navigation--compact-header", 390],
   ["components-forms-select--interaction", 1440],
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],

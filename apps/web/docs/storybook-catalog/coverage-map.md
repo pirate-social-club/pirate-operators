@@ -11,13 +11,13 @@ Counts come from the built Storybook index. The first three columns count tier t
 | Studying | 14 | 0 | 14 | 20 |
 | Karaoke | 11 | 13 | 7 | 20 |
 | Wallet | 16 | 0 | 0 | 13 |
-| Shell | 31 | 15 | 10 | 26 |
+| Shell | 31 | 15 | 10 | 27 |
 | Community | 30 | 19 | 23 | 27 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
 | Live | 3 | 10 | 0 | 13 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 105 | 113 | 68 | 156 |
+| Total | 105 | 113 | 68 | 157 |
 
 Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -54,7 +54,7 @@ Review the design in Paper first, then the story, then the app. For the five-tab
 
 [The link map](../../scripts/storybook/paper-links.json) records the 39 linked exports in the Pirate file reviewed on 2026-12-20. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The other 25 definitions are design only.
 
-The optional third field records how the export is used at the reviewed revision. This classification is maintained by hand. The check verifies every link regardless of its classification.
+The optional third field records how the export is used at the reviewed revision. The Storybook sidebar reads it to label library samples, planned controls and controls on an inactive tab. Maintain the classification by hand. The check verifies every link regardless of its classification.
 
 | Map entry | Count | Meaning |
 | --- | ---: | --- |
@@ -64,7 +64,31 @@ The optional third field records how the export is used at the reviewed revision
 | `planned` | 3 | The three engagement pills point to kit examples for the proposed design. |
 | `kit-only` | 6 | Other shared controls with stories and no identified app use |
 
-Three frequent Paper layouts also stay design only. `SetupHeader` corresponds to the header inside the wizard’s `SetupShell`. Linking the whole shell would include navigation and content. Of 77 `SetupPanel` placements, 76 belong to `Flows/Community/Address` and one to `Parts/States/StatusState`. The wizard has no standalone equivalent. `PageToolbar` has three alignments and an optional divider. Keep it separate from the linked `MobilePageHeader`.
+### Phone headers
+
+Open `Patterns/Navigation/MobilePageHeader` in Paper and Compact Header under Shell → Parts → Navigation in Storybook. The story checks that tapping the community title and Back invokes separate actions.
+
+| Paper layout | Where to use it |
+| --- | --- |
+| `MobilePageHeader` default | A fixed page title with a 44px action target |
+| `MobilePageHeader` compact | Use the kit’s `density="compact"` for a fixed, filled header with a 56px row, a divider, a 16px title and a 40px back button. The 39 small, divided `PageToolbar` layouts share this geometry. Check the parent inset and fill before substituting a fixed header. Other toolbar layouts stay separate. |
+| `MobilePageHeader` task | The 30 inline headers in full-screen flows have an 18px title, a 44px target and a transparent surface. This layout has no kit equivalent. |
+
+The text post panel and Live watch each draw their own header. Upload video uses the taller default kit header with a divider. Align that screen with the borderless task header in `Flows/Posts/Video` when updating the app.
+
+The phone `AppHeader` is a separate issue. All 36 Paper placements blend into the page. Phone Header in Storybook and the app still show a bottom line and a translucent fill. Remove the line in the app follow-up. Keep an opaque page-coloured surface behind the fixed controls so scrolling content stays readable.
+
+### Buttons and library examples
+
+Paper and the kit use `shadow-sm` for primary, secondary and destructive buttons. All 830 direct Paper buttons inherit the component’s shadow rule. The 77 Community setup matches were checked against the wizard prototype. The installed wizard also has custom controls. The 123 Paper buttons with 14px labels retain that choice. Check caller styling before assuming the kit’s standard 16px label will fit.
+
+Keep the five `shadow={false}` settings on `SheetContent`. They control the sheets on CommunityPage, Management, AppShellChrome and both YourProfiles examples.
+
+`PillButton`, `PrefixInput`, `CopyField`, `AlertDialogContent` and `Chip` appear only on Paper library sheets. `OptionCard` appears eight times in community creation. The eight screen uses of `Select` belong to the planned Stage and Join Stage flows. Rewards and the wizard use native selects. The inactive label on `Switch` describes the kit control. Dance review has its own switches.
+
+`SetupHeader` corresponds to the header inside the wizard’s `SetupShell`. Linking the whole shell would include navigation and content. Of 77 `SetupPanel` placements, 76 belong to `Flows/Community/Address` and one to `Parts/States/StatusState`. The wizard has no standalone equivalent.
+
+### Checking links
 
 With dependencies installed in both apps, run these commands from `apps/web` after changes to the stories or kit.
 

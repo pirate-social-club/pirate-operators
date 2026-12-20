@@ -134,15 +134,27 @@ export const CommunityDrawer: Story = {
   },
 };
 
-export const CompactHeader: Story = {
-  render: () => (
-    <MobilePageHeader
-      density="compact"
-      title={community.displayName}
-      titleAvatarFallback={community.displayName}
-      onBackClick={fn()}
-    />
-  ),
+export const CompactHeader: StoryObj<typeof MobilePageHeader> = {
+  args: {
+    density: "compact",
+    title: community.displayName,
+    titleAvatarFallback: community.displayName,
+    titleAvatarSeed: community.displayName,
+    onBackClick: fn(),
+    onTitleClick: fn(),
+  },
+  render: (args) => <MobilePageHeader {...args} />,
+  play: async ({ args, canvasElement }) => {
+    const canvas = within(canvasElement);
+    const back = canvas.getByRole("button", { name: "Back" });
+    const title = canvas.getByRole("button", { name: "Open " + community.displayName });
+    await expect(title).toHaveTextContent(community.displayName);
+    await userEvent.click(title);
+    await expect(args.onTitleClick).toHaveBeenCalledOnce();
+    await expect(args.onBackClick).not.toHaveBeenCalled();
+    await userEvent.click(back);
+    await expect(args.onBackClick).toHaveBeenCalledOnce();
+  },
 };
 
 export const PhoneHeader: Story = {
