@@ -34,6 +34,7 @@ const checks = [
   ["shell-flows-nowplayingbar-planned--browsing", 390],
   ["shell-flows-nowplayingbar-planned--community-feed", 320],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
+  ["community-screens-home-feed--with-songs", 768],
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],
   ["community-parts-posts--playback-failure", 1440],
@@ -88,6 +89,22 @@ async function verifyOverlay(page, name) {
   await page.keyboard.press("Escape");
   await expect(surface, "Escape after trigger removal").toHaveCount(0);
   await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
+}
+
+// The sidebar stays open on tablets. About must leave the full card usable.
+async function verifyCommunityLayout(page) {
+  const first = page.getByRole("article").first();
+  const about = page.getByRole("button", { name: "About", exact: true });
+  const song = first.getByRole("link", { name: "Fixture song a" });
+  await expect(song).toBeVisible();
+  assert(await first.evaluate(card => card.scrollWidth <= card.clientWidth), "Song controls overflow the feed");
+  await about.click();
+  await expect(first).toBeHidden();
+  await expect(page.getByLabel("Community information").getByText("About", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(song).toBeVisible();
+  await expect(about).toBeHidden();
+  await expect(page.getByLabel("Community information").getByText("About", { exact: true })).toBeVisible();
 }
 
 // Starting a different track must leave the same keyboard control ready to pause it.
@@ -164,6 +181,7 @@ try {
         assert(ratios.length && Math.min(...ratios) >= 4.5, "Avatar contrast " + JSON.stringify(ratios));
       }
       if (trigger) await verifyOverlay(page, trigger);
+      if (id === "community-screens-home-feed--with-songs") await verifyCommunityLayout(page);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       console.log("Passed", label);
