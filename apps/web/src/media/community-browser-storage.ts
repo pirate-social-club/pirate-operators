@@ -25,6 +25,7 @@ export function browserStoragePlatform(): BrowserStoragePlatform {
     );
   return { indexedDB: globalThis.indexedDB, locks: globalThis.navigator.locks };
 }
+export class ReleaseChanged extends Error {}
 class UnsupportedFileWrite extends Error {}
 const DATABASE = "pirate-community-composer-v1";
 interface Cell<T> {
@@ -164,7 +165,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           const message = "Release could not be saved.";
           reject(
             conflict
-              ? new Error("Saved release changed in another context.")
+              ? new ReleaseChanged("Saved release changed in another context.")
               : fileWriteFailed
                 ? new UnsupportedFileWrite(message)
                 : new Error(message),

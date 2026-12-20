@@ -983,6 +983,24 @@ test("mobile community, library, post and composer use the accepted route chrome
   }
 });
 
+test("community retry explains connection and response failures without showing diagnostics", async ({ page }) => {
+  await serve(page, true, false, false, "strict-origin");
+  const endpoint = origin + "/api/public/community";
+  await page.route(endpoint, route => route.fulfill({
+    contentType: "application/json", body: "<internal response>",
+  }), {times: 1});
+  await page.route(endpoint, route => route.abort("internetdisconnected"), {times: 1});
+  await page.goto(origin);
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(page.getByText("Check your connection and try again.")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("Failed to fetch");
+  await retry.click();
+  await expect(page.getByText("Couldn’t read the community’s response. Try again.")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("internal response");
+  await retry.click();
+  await expect(page.getByText("No posts in this community yet.")).toBeVisible();
+});
+
 test("feed error is not an empty community and retains the source retry control", async ({
   page,
 }) => {

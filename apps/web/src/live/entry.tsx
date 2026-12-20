@@ -1101,9 +1101,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         }
         setError(true);
         setLoadError(
-          failure instanceof Error
+          failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
             ? failure.message
-            : "The community is temporarily unavailable. Please try again.",
+            : failure instanceof SyntaxError
+              ? "Couldn’t read the community’s response. Try again."
+              : failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError")
+                ? "Check your connection and try again."
+                : "The community is temporarily unavailable. Please try again.",
         );
       }
     } finally {
@@ -1120,7 +1124,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }).catch(() => null);
     if (current === offersRequest) setRewardOffers(offers);
   }
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, fallback = sessionRetryMessage) {
     if (busy()) return;
     setBusy(true);
     setStatusError(false);
@@ -1128,11 +1132,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       await action();
     } catch (failure) {
       setStatusError(true);
-      setStatus(
-        failure instanceof Error
-          ? failure.message
-          : "This step could not complete.",
-      );
+      setStatus(failure instanceof CommunityRequestError ? failure.message : fallback);
     } finally {
       setBusy(false);
     }
@@ -2273,7 +2273,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setSession(null);
                   actionOwner.clear();
                   toast.info("Signed out.");
-                })
+                }, "Couldn’t confirm sign-out. Check your connection and try again.")
               }
               onRefresh={() => void refresh({ clearStatusOnSuccess: true })}
               onDownload={
@@ -2285,7 +2285,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         await actions.download();
                         if (actionOwner.current() === actions)
                           setStatus("Private history downloaded.");
-                      })
+                      }, "Couldn’t download your history. Try again.")
                   : undefined
               }
               pendingSongs={() => (

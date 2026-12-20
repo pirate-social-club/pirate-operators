@@ -22,6 +22,7 @@ import {
 } from "./community-http.ts";
 import {
   createScopedBrowserStorage,
+  ReleaseChanged,
   type ScopedStorage,
   type BrowserStoragePlatform,
 } from "./community-browser-storage.ts";
@@ -32,6 +33,9 @@ import {
   validCover,
   type SavedCover,
 } from "./community-song-cover.ts";
+
+/** A validation message written for the song form. */
+export class SongFormError extends Error {}
 
 export interface SongReleaseInput {
   title: string;
@@ -86,7 +90,7 @@ export function createBrowserSongStorage(
   owner: CommunityOwner,
   platform?: BrowserStoragePlatform,
 ) {
-  return createScopedBrowserStorage<CommunitySongDraft>({
+  const store = createScopedBrowserStorage<CommunitySongDraft>({
     accountId: owner.accountId,
     communityId: owner.communityId,
     kind: "song",
@@ -106,6 +110,22 @@ export function createBrowserSongStorage(
         throw new Error("Saved release File/authority is unavailable.");
     },
   });
+  // Translate only storage failures. Errors from work inside the exclusive
+  // lock may be upload or validation failures and need their own handling.
+  function storageError(failure: unknown, message: string): never {
+    throw new SongFormError(failure instanceof ReleaseChanged
+      ? "This release changed in another tab. Reload to continue."
+      : message);
+  }
+  return {
+    ...store,
+    load: () => store.load().catch(failure =>
+      storageError(failure, "Couldn’t check your saved release. Check browser storage and try again.")),
+    save: (value: CommunitySongDraft) => store.save(value).catch(failure =>
+      storageError(failure, "Couldn’t save this release in your browser. Check available storage and try again.")),
+    remove: () => store.remove().catch(failure =>
+      storageError(failure, "Couldn’t remove the saved release. Try again.")),
+  };
 }
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9:_-]{1,128}$/.test(value);
@@ -222,10 +242,10 @@ export class CommunitySongController {
   }
   private async capture(input: SongReleaseInput, rating: "general" | "adult" = "general") {
     if (!songCapability(this.owner.current).allowed)
-      throw new Error(songCapability(this.owner.current).reason);
+      throw new SongFormError(songCapability(this.owner.current).reason);
     for (const file of [input.file, input.instrumental, input.vocals]) {
       const issue = mp3Issue(file);
-      if (issue) throw new Error(issue);
+      if (issue) throw new SongFormError(issue);
     }
     if (
       !input.title.trim() ||
@@ -235,12 +255,12 @@ export class CommunitySongController {
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
       input.lyrics.split(/\r?\n/).filter((line) => line.trim()).length > 2000
     )
-      throw new Error("Check the title, lyrics and language.");
+      throw new SongFormError("Check the title, lyrics and language.");
     const policy = this.owner.current.capabilities.policyVersion;
     let terms: { revision: 1; allowsDerivatives: boolean } | undefined;
     if (policy === CATALOG_RELEASE_POLICY) {
       if (typeof input.allowsDerivatives !== "boolean")
-        throw new Error(
+        throw new SongFormError(
           "Choose whether derivative use is allowed before reserving this release.",
         );
       terms = { revision: 1, allowsDerivatives: input.allowsDerivatives };
@@ -498,7 +518,7 @@ export class CommunitySongController {
         error instanceof CommunityPortError &&
         [400, 409, 413, 415].includes(error.status)
       )
-        throw new Error("That cover art wasn’t accepted. Replace or remove it.");
+        throw new SongFormError("That cover art wasn’t accepted. Replace or remove it.");
       throw error;
     } finally {
       this.uploadAbort = undefined;
@@ -510,7 +530,7 @@ export class CommunitySongController {
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
         if (!this.record) {
-          if (!input) throw new Error("Choose the recording and stems first.");
+          if (!input) throw new SongFormError("Choose the recording and stems first.");
           const captured = await this.capture(input);
           const cover = await savedCover(undefined, input.cover);
           this.assertActive();
@@ -533,7 +553,7 @@ export class CommunitySongController {
             next.hashes.instrumental !== this.record.hashes.instrumental ||
             next.hashes.vocals !== this.record.hashes.vocals
           )
-            throw new Error(
+            throw new SongFormError(
               "Finish the saved release before choosing another recording or policy.",
             );
           const cover = await savedCover(this.record.cover, input.cover);

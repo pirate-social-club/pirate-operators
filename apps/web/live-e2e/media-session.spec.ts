@@ -78,8 +78,14 @@ async function retained(page: Page, accountId: string) {
 }
 
 for (const width of [1440, 390])
-  for (const status of [401, 403]) {
-    test(`actual App global Retry masks a ${status} session before its body at ${width}px`, async ({
+  for (const status of [401, 403, "invalid reservation", "save refused"] as const) {
+    if (width === 1440 && typeof status === "string") continue;
+    const title = status === "save refused"
+      ? "a failed browser save stops a release before a reservation"
+      : status === "invalid reservation"
+        ? "an unreadable song reservation keeps the saved release without reporting internal errors"
+        : `actual App global Retry masks a ${status} session before its body at ${width}px`;
+    test(title, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
@@ -210,6 +216,7 @@ for (const width of [1440, 390])
               key: request.headers()["idempotency-key"],
               body: request.postDataJSON(),
             });
+            if (status === "invalid reservation") return json({submissionId: "invalid"});
             return json({ error: "release_processing_unavailable" }, 503);
           }
           return json({ uploads: [] });
@@ -261,8 +268,31 @@ for (const width of [1440, 390])
         // Song goes straight to Review: this one Next starts the upload.
         await expect(page.getByRole("checkbox")).toHaveCount(0);
         await expect(page.getByRole("radio", { name: /^(General|18\+)$/ })).toHaveCount(0);
+        if (status === "save refused") {
+          await page.evaluate(() => {
+            const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (value, key) {
+              if (this.name === "records" && this.transaction.db.name === "pirate-community-composer-v1")
+                throw new DOMException("Storage full", "QuotaExceededError");
+              return put.call(this, value, key);
+            };
+          });
+        }
         await page.getByRole("button", { name: "Next", exact: true }).click();
+        if (status === "save refused") {
+          await expect(page.getByText(/Couldn’t save this release in your browser/)).toBeVisible();
+          expect(reservations).toHaveLength(0);
+          expect(errors).toEqual([]);
+          return;
+        }
         await expect.poll(() => reservations.length).toBe(1);
+        if (status === "invalid reservation") {
+          await expect(page.getByText("Couldn’t confirm this step. Continue with the same saved release.")).toBeVisible();
+          await expect(page.locator("body")).not.toContainText("Reservation reply identity");
+          expect((await retained(page, accountId)).accountId).toBe(accountId);
+          expect(errors).toEqual([]);
+          return;
+        }
         await expect(
           page.getByText(
             "The release service is temporarily unavailable. Your recording is saved. Try this step again.",

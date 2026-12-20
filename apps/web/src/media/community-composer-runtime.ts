@@ -24,10 +24,12 @@ import {
 import {
   createBrowserSongStorage,
   CommunitySongController,
+  SongFormError,
   type CommunitySongDraft,
   type SongReleaseInput,
 } from "./community-song-controller.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
+import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
 
@@ -268,9 +270,11 @@ export function createCommunityComposerRuntime(
             failure instanceof CommunityPortError &&
               failure.code === "release_processing_unavailable"
               ? "The release service is temporarily unavailable. Your recording is saved. Try this step again."
-              : failure instanceof Error
+              : failure instanceof SongFormError || failure instanceof CoverError
                 ? failure.message
-                : "The saved release could not be confirmed.",
+                : fault() ?? (record()
+                    ? "Couldn’t confirm this step. Continue with the same saved release."
+                    : "Couldn’t check the release. Try again."),
           );
         throw failure;
       } finally {
