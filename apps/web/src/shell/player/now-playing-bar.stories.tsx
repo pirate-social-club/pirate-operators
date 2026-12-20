@@ -3,8 +3,9 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import clip from "../../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4?url";
 import { MEDIA_VERSION } from "../../../../../packages/community-media/contracts.ts";
+import { songEarnActivities, songPostComment } from "../../../test/shell-composition-inputs.tsx";
 import {
-  IconArrowLeft, IconButton, IconPause, IconPlay, IconX, MediaControlButton,
+  cn, IconArrowLeft, IconButton, IconPause, IconPlay, IconX, MediaControlButton,
 } from "../../design-system.ts";
 import { MediaFeed } from "../../media/MediaFeed.tsx";
 import { NotificationsPage } from "../notifications-page.tsx";
@@ -12,7 +13,7 @@ import { publicPlaybackAccess } from "../playback-access.ts";
 import { AppSidebar } from "../reference/app-sidebar.tsx";
 import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-footer-nav.tsx";
 import { primaryNavigation } from "../reference/navigation-model.ts";
-import { SongPlayer } from "../reference/song-player.tsx";
+import { SongDetailScreen, type PostComment } from "../song-detail-screen.tsx";
 import { YourSongsPage, type LibrarySong } from "../reference/your-songs-page.tsx";
 import { timeLabel } from "./media-state.ts";
 import {
@@ -25,13 +26,14 @@ const meta = {
   parameters: {
     layout: "fullscreen",
     docs: { description: { component:
-      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Open a song, switch to For You and come back to resume. The bar, artist credit and tab handoff are a design preview.",
+      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Open a song, switch to For You and come back to resume. The bar, artist credit, voting and comments are planned. Votes reset on leaving the post. New comments stay in this preview until reload.",
     } },
   },
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+const member = "harbor.8s28";
 const artwork = "/storybook/karaoke-artwork.svg";
 const first = { id: "dawn", title: "Signal at Dawn", artist: "The Tidewater", artwork };
 const songs: LibrarySong[] = [
@@ -99,6 +101,17 @@ function ListeningSession() {
   const [tab, setTab] = createSignal<FooterNavItemId>("songs");
   const [pages, setPages] = createSignal<LibrarySong[]>([]);
   const detail = () => pages().at(-1);
+  const [threads, setThreads] = createSignal<Record<string, readonly PostComment[]>>(
+    Object.fromEntries(songs.map(song => [song.id, [songPostComment(song.title)]])),
+  );
+  const comment = (id: string, body: string) => setThreads(prev => ({
+    ...prev,
+    [id]: [{
+      id: `comment-${id}-${prev[id].length}`, authorHandle: member, authorPersonaId: member,
+      ageLabel: "now", body, voteCount: 0,
+    }, ...prev[id]],
+  }));
+  const [outside, setOutside] = createSignal<string>();
   const onForYou = () => tab() === "home" && !detail();
   let content!: HTMLDivElement;
   const focusPage = () => requestAnimationFrame(() => {
@@ -110,20 +123,27 @@ function ListeningSession() {
     }
   });
   const currentSong = () => songs.find(song => song.id === playback.active()?.postId);
-  const showBar = () => !onForYou() && detail()?.id !== playback.active()?.postId;
+  const showBar = () => !outside() && !onForYou() && detail()?.id !== playback.active()?.postId;
   const open = (id: string) => {
     const song = songs.find(item => item.id === id);
     if (!song) return;
+    content.scrollTop = 0;
     setPages(prev => [...prev, song]);
     focusPage();
   };
   const back = () => {
-    setPages(prev => prev.slice(0, -1));
+    if (outside()) setOutside(undefined);
+    else setPages(prev => prev.slice(0, -1));
     focusPage();
   };
   const navigate = (next: FooterNavItemId) => {
+    setOutside(undefined);
     setPages([]);
     setTab(next);
+  };
+  const previewOutside = (label: string) => {
+    setOutside(label);
+    focusPage();
   };
   const close = () => {
     playback.stop();
@@ -146,7 +166,7 @@ function ListeningSession() {
   }
   // A song opened from a video still belongs to the Home tab. Pause on
   // entering the feed itself, including Back and a pending media start.
-  createEffect(() => onForYou() && playback.active(), track => {
+  createEffect(() => (onForYou() || outside()) && playback.active(), track => {
     if (!track) return;
     track.pause();
     if (track.audio.readyState !== HTMLMediaElement.HAVE_NOTHING) return;
@@ -167,19 +187,47 @@ function ListeningSession() {
     <div class="flex h-dvh overflow-hidden bg-background text-foreground">
       <AppSidebar class="hidden md:flex" primaryItems={tabs} activeItemId={tab()}
         onNavigate={id => navigate(id as FooterNavItemId)} />
-      <div class="flex min-w-0 flex-1 flex-col">
+      {/* The fixed phone composer replaces the tabs. Reserve its field, padding and divider below the player. */}
+      <div class={cn(
+        "flex min-w-0 flex-1 flex-col",
+        detail() && !outside() && "pb-[calc(4.5rem+1px+env(safe-area-inset-bottom))] md:pb-0",
+      )}>
         <div ref={el => { content = el; }} class="min-h-0 flex-1 overflow-y-auto">
           <Switch>
+            <Match when={outside()}>
+              <main class="mx-auto w-full max-w-[640px] p-4">
+                <IconButton variant="ghost" aria-label="Back" onClick={back}><IconArrowLeft class="size-5" /></IconButton>
+                <h1 class="mt-4 text-2xl font-semibold">{outside()}</h1>
+                <p class="mt-2 text-muted-foreground">This page is outside the playback preview.</p>
+              </main>
+            </Match>
             <Match when={detail()} keyed>
-              {song => (
-                <main class="mx-auto flex w-full max-w-[560px] flex-col gap-5 px-4 pt-2 md:pt-12">
-                  <IconButton variant="ghost" aria-label="Back" onClick={back}>
-                    <IconArrowLeft class="size-5" />
-                  </IconButton>
-                  <SongPlayer postId={song.id} title={song.title} artist={song.artist} artworkSrc={song.artwork}
-                    readAccess={readAudio} variant="tile" cacheAccess={false} />
-                </main>
-              )}
+              {song => {
+                const community = song.community ?? "Harbor Collective";
+                const activities = songEarnActivities(song.id).map(activity => ({
+                  ...activity, onClick: () => previewOutside(activity.label),
+                }));
+                return (
+                  <SongDetailScreen
+                    mainClass="pb-5"
+                    communityName={community}
+                    onOpenCommunity={() => previewOutside(community)}
+                    onBack={back}
+                    post={{
+                      id: song.id, kind: "song", title: song.title, mediaTitle: song.title,
+                      mediaArtist: song.artist, mediaSrc: song.artwork, readPlayback: readAudio,
+                      authorHandle: "wavemaker", authorPersonaId: "wavemaker",
+                      body: song.id === first.id ? "Recorded at first light." : song.id === "harbor" ? "Late-night loop, take two." : "",
+                    }}
+                    ageLabel="2h" voteCount={18} giftCount={activities.length} earnActivities={activities}
+                    comments={threads()[song.id]} commentCount={threads()[song.id].length}
+                    commentComposer={{
+                      mode: "member", avatarFallback: "H", onSubmit: text => comment(song.id, text),
+                      onSwitchProfile: () => previewOutside("Switch profile"),
+                    }}
+                  />
+                );
+              }}
             </Match>
             <Match when={tab() === "songs"}>
               <YourSongsPage songs={songs} navigate={open} />
@@ -210,10 +258,12 @@ function ListeningSession() {
           {song => <PlayerBar song={song} track={playback.active()!}
             open={() => open(song.id)} close={close} />}
         </Show>
-        <MobileFooterNav class={onForYou() ? "" : "relative shrink-0"}
-          signedIn activeItem={tab()} onHomeClick={() => navigate("home")}
-          onSongsClick={() => navigate("songs")} onNotificationsClick={() => navigate("notifications")}
-          onWalletClick={() => navigate("wallet")} onProfileClick={() => navigate("profile")} />
+        <Show when={!detail()}>
+          <MobileFooterNav class={onForYou() ? "" : "relative shrink-0"}
+            signedIn activeItem={tab()} onHomeClick={() => navigate("home")}
+            onSongsClick={() => navigate("songs")} onNotificationsClick={() => navigate("notifications")}
+            onWalletClick={() => navigate("wallet")} onProfileClick={() => navigate("profile")} />
+        </Show>
       </div>
     </div>
   );
@@ -251,12 +301,23 @@ export const ReturnFromVideo: Story = {
     await userEvent.click(await page.findByRole("button", { name: "Open Midnight Waves" }));
     const player = within(await page.findByRole("region", { name: "Song player" }));
     await expect(await player.findByRole("button", { name: "Play Signal at Dawn" })).toBeVisible();
-    await userEvent.click(page.getByRole("button", { name: "Notifications" }));
+    const votes = within(await page.findByRole("group", { name: "Votes on Midnight Waves" }));
+    await userEvent.click(votes.getByRole("button", { name: "Upvote" }));
+    await expect(votes.getByRole("button", { name: "Upvote" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(votes.getByRole("button", { name: "Downvote" }));
+    await expect(votes.getByRole("button", { name: "Downvote" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.type(page.getByRole("textbox", { name: "Add a comment" }), "Love the intro.");
+    await userEvent.click(page.getByRole("button", { name: "Send comment" }));
+    await expect(within(page.getByRole("region", { name: "Comments" })).getByText("Love the intro.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    await userEvent.click(await page.findByRole("button", { name: "Notifications" }));
     await expect(await page.findByRole("button", { name: "Play Signal at Dawn" })).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: /^Open Signal at Dawn/ }));
     await waitFor(() => expect(page.getByRole("main")).toHaveFocus());
     await expect(page.queryByRole("region", { name: "Song player" })).toBeNull();
     await expect(await page.findByRole("button", { name: "Play Signal at Dawn" })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Votes on Signal at Dawn" })).toBeVisible();
+    await expect(page.queryByText("Love the intro.")).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Back" }));
     await expect(await page.findByRole("button", { name: "Close player" })).toBeVisible();
   },

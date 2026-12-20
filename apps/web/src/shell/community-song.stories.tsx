@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
-import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
+import { ShellCompositionPreview, songEarnActivities, songPostComment } from "../../test/shell-composition-inputs.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
@@ -10,42 +10,11 @@ import {
   type PostComment,
   type PostCommentComposer,
   type SongDetailScreenProps,
-  type SongEarnActivity,
 } from "./song-detail-screen.tsx";
 
 const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
-// Paper Parts/Rewards/SongEarnSheet (node DG9-0) fixtures.
-const EARN_ACTIVITIES: readonly SongEarnActivity[] = [
-  {
-    kind: "study",
-    label: "Study",
-    href: "/study/harbor-lights",
-    rewards: [
-      { label: "$1M lottery", kind: "lottery" },
-      { label: "10 $COOL", kind: "token" },
-    ],
-    onClick: fn(),
-  },
-  {
-    kind: "karaoke",
-    label: "Karaoke",
-    href: "/karaoke/harbor-lights",
-    rewards: [
-      { label: "$1M lottery", kind: "lottery" },
-      { label: "5 USDC", kind: "usdc" },
-      { label: "10 $COOL", kind: "token" },
-    ],
-    onClick: fn(),
-  },
-  {
-    kind: "dance",
-    label: "Dance",
-    href: "/dance/harbor/songs/harbor-lights",
-    rewards: [{ label: "10 $COOL", kind: "token" }],
-    onClick: fn(),
-  },
-];
+const EARN_ACTIVITIES = songEarnActivities("harbor-lights").map(activity => ({ ...activity, onClick: fn() }));
 
 // Paper Screens/Posts/Post (node BWD-0) song post fixture.
 const SONG_POST: CommunityPost = {
@@ -71,16 +40,7 @@ const LONG_TITLE_ANONYMOUS_SONG_POST: CommunityPost = {
   readPlayback: readStoryPlayback,
 };
 
-const MEMBER_COMMENTS: readonly PostComment[] = [
-  {
-    id: "comment-wavemaker",
-    authorHandle: "wavemaker",
-    authorPersonaId: "wavemaker",
-    ageLabel: "1h",
-    body: "Harbor Lights, every morning this week.",
-    voteCount: 6,
-  },
-];
+const MEMBER_COMMENTS = [songPostComment("Harbor Lights")];
 
 const THREAD_COMMENTS: readonly PostComment[] = [
   {

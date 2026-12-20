@@ -51,9 +51,9 @@ Keep `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedAction
 
 ## Listening while browsing
 
-In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open another song, play it, then go back. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar.
+In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open Harbor Lights to vote, comment and view activity rewards while Signal at Dawn continues playing. On phones the player sits above the comment box in place of the tabs. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar.
 
-The examples use the app’s playback provider, song player, library, video feed and navigation controls. The bar and navigation between examples live in Storybook. The artist credit comes from the fixture. Wallet and Profile are placeholders. The stories do not exercise scrolling a playing card out of view, real route changes, recording or activity handoffs.
+The library, For You and the player title all open the planned member view of `SongDetailScreen`. The same audio session follows the song. Votes reset when the post closes. Comments stay with their song until the story reloads. Reply has no handler. The bar, artist credit and page transitions are examples. Wallet, Profile, community and activity destinations are placeholders. Scrolling past the active card, real route changes, recording and activity handoffs still need app coverage.
 
 ## Paper links
 
