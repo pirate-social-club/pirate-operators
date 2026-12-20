@@ -11,7 +11,7 @@ import {
 } from "../../design-system.ts";
 import { timeLabel } from "./media-state.ts";
 const controlClass =
-  "relative border-transparent bg-transparent shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90";
+  "relative border-transparent bg-transparent shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90 aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:before:bg-primary";
 
 interface PlayPauseButtonProps {
   title: string;
@@ -23,13 +23,19 @@ interface PlayPauseButtonProps {
 }
 
 export function PlayPauseButton(props: PlayPauseButtonProps) {
+  // Native disabled would blur the tile as soon as the track starts loading.
+  const toggle = () => {
+    if (props.disabled) return;
+    if (props.playing) props.onPause();
+    else props.onPlay();
+  };
   return (
     <MediaControlButton
       aria-label={`${props.playing ? "Pause" : "Play"} ${props.title}`}
       aria-busy={props.buffering ? "true" : "false"}
       class={controlClass}
-      disabled={props.disabled}
-      onClick={() => (props.playing ? props.onPause() : props.onPlay())}
+      aria-disabled={props.disabled ? "true" : undefined}
+      onClick={toggle}
       size="lg"
     >
       <Show when={!props.buffering} fallback={<Spinner class="relative z-10 size-5" />}>

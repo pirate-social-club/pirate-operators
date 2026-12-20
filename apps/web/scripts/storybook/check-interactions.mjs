@@ -31,6 +31,7 @@ const checks = [
   ["components-forms-select--interaction", 1440],
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],
+  ["shell-flows-nowplayingbar-planned--browsing", 390],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],
@@ -86,6 +87,17 @@ async function verifyOverlay(page, name) {
   await page.keyboard.press("Escape");
   await expect(surface, "Escape after trigger removal").toHaveCount(0);
   await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
+}
+
+// Starting a different track must leave the same keyboard control ready to pause it.
+async function verifySongFocus(page) {
+  await page.getByRole("button", { name: /Harbor Lights/ }).click();
+  const play = page.getByRole("button", { name: "Play Harbor Lights" });
+  const pause = page.getByRole("button", { name: "Pause Harbor Lights" });
+  await play.press("Enter");
+  await expect(pause).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(play).toBeFocused();
 }
 
 async function verifySeeking(page) {
@@ -152,6 +164,7 @@ try {
       }
       if (trigger) await verifyOverlay(page, trigger);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
+      if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       console.log("Passed", label);
     } catch (error) {
       failures.push(label + ": " + error.message);
