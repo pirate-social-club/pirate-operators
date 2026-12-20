@@ -5,7 +5,7 @@ import clip from "../../../node_modules/@pirate/web-solid-ui/src/patterns/engage
 import { MEDIA_VERSION } from "../../../../../packages/community-media/contracts.ts";
 import { songEarnActivities, songPostComment } from "../../../test/shell-composition-inputs.tsx";
 import {
-  cn, IconArrowLeft, IconButton, IconX,
+  cn, createMediaQuery, IconArrowLeft, IconButton, IconX,
 } from "../../design-system.ts";
 import { MediaFeed } from "../../media/MediaFeed.tsx";
 import { NotificationsPage } from "../notifications-page.tsx";
@@ -17,10 +17,9 @@ import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-foote
 import { primaryNavigation } from "../reference/navigation-model.ts";
 import { createDiscussion, PlannedSong, PostActions, type PostComment } from "../../../test/song-engagement.tsx";
 import { YourSongsPage, type LibrarySong } from "../reference/your-songs-page.tsx";
-import { PlayPauseButton } from "./playback-controls.tsx";
-import { timeLabel } from "./media-state.ts";
+import { PlayPauseButton, TrackTimeline } from "./playback-controls.tsx";
 import {
-  SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
+  playbackMessages, SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
 } from "./playback-context.tsx";
 
 const meta = {
@@ -29,7 +28,7 @@ const meta = {
   parameters: {
     layout: "fullscreen",
     docs: { description: { component:
-      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Scroll past the current song in a community or its comments. Select the player title to find it again. For You pauses playback. The bar, artist credit, voting and comments are planned. Votes, comments and replies follow the song until reload.",
+      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Scroll past the current song in a community or its comments. Select the player title to find it again. Drag the desktop timeline to seek. Pause also cancels a pending start. For You pauses playback. The bar, artist credit, voting and comments are planned. Votes, comments and replies follow the song until reload.",
     } },
   },
 } satisfies Meta;
@@ -57,10 +56,10 @@ const catalog: LibrarySong[] = [
 const readAudio = async () => publicPlaybackAccess("/storybook/player-silence.flac");
 const tabs = primaryNavigation.map(({ id, label }) => ({ id, label, iconKind: id }));
 
-function songPost(song: LibrarySong): CommunityPost {
+function songPost(song: LibrarySong, readPlayback: typeof readAudio): CommunityPost {
   return {
     id: song.id, kind: "song", title: song.title, mediaTitle: song.title,
-    mediaArtist: song.artist, mediaSrc: song.artwork, readPlayback: readAudio,
+    mediaArtist: song.artist, mediaSrc: song.artwork, readPlayback,
     authorHandle: "wavemaker", authorPersonaId: "wavemaker",
     body: song.id === first.id ? "Recorded at first light." : song.id === "harbor" ? "Late-night loop, take two." : "",
   };
@@ -86,8 +85,15 @@ function PlayerBar(props: {
   open: () => void;
   close: () => void;
 }) {
+  const desktop = createMediaQuery("(min-width: 48rem)");
+  const retry = () => !!props.track.issue() && props.track.issue() !== "blocked";
+  const status = () => {
+    if (props.track.stalled()) return "Still loading";
+    const issue = props.track.issue();
+    return issue && playbackMessages[issue].short;
+  };
   return (
-    <section aria-label="Song player" class="flex h-17 shrink-0 items-center gap-3 border-t border-border bg-card ps-4 pe-1 text-card-foreground md:h-19 md:gap-6 md:ps-6 md:pe-4">
+    <section aria-label="Song player" class="flex h-17 shrink-0 items-center gap-3 border-t border-border bg-card ps-4 pe-1 text-card-foreground md:h-19 lg:gap-6 md:ps-6 md:pe-4">
       <button type="button" class="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:min-w-48 md:flex-none md:basis-[28%]"
         onClick={props.open}>
         <span class="sr-only">Open </span>
@@ -96,23 +102,23 @@ function PlayerBar(props: {
         </Show>
         <span class="min-w-0">
           <span class="block truncate text-base font-semibold leading-snug">{props.song.title}</span>
-          <Show when={props.song.artist}>
-            <span class="block truncate text-sm text-muted-foreground">{props.song.artist}</span>
+          <Show when={status() || props.song.artist}>
+            <span aria-hidden={status() ? "true" : undefined} class="block truncate text-sm text-muted-foreground">{status() || props.song.artist}</span>
           </Show>
         </span>
       </button>
-      <div class="hidden min-w-0 flex-1 items-center gap-3 text-sm text-muted-foreground tabular-nums md:flex">
-        <span>{timeLabel(props.track.position())}</span>
-        <div class="h-1 flex-1 overflow-hidden rounded-full bg-secondary">
-          <div class="h-full bg-primary" style={{ width: `${100 * (props.track.position() ?? 0) / (props.track.duration() || 1)}%` }} />
-        </div>
-        <span>{timeLabel(props.track.duration())}</span>
-      </div>
+      <span role="status" class="sr-only">{status()}</span>
+      <Show when={desktop()}>
+        <TrackTimeline variant="bar" title={props.song.title}
+          position={props.track.position()} duration={props.track.duration()}
+          canSeek={props.track.canSeek()} onSeek={ms => props.track.seek(ms)} />
+      </Show>
       <div class="flex shrink-0 items-center gap-1">
         <PlayPauseButton
           title={props.song.title}
           playing={props.track.playing()}
-          buffering={props.track.busy() || props.track.waiting()}
+          buffering={props.track.waiting()}
+          retry={retry()}
           onPlay={() => props.track.play()}
           onPause={() => props.track.pause()}
         />
@@ -129,7 +135,15 @@ type Page =
   | { kind: "community"; name: string }
   | { kind: "outside"; label: string };
 
-function ListeningSession(props: { startInCommunity?: boolean }) {
+function ListeningSession(props: { startInCommunity?: boolean; failFirst?: boolean }) {
+  let failed = false;
+  const reader = async () => {
+    if (props.failFirst && !failed) {
+      failed = true;
+      throw new Error("Fixture playback unavailable");
+    }
+    return readAudio();
+  };
   const playback = useSongPlayback()!;
   const [tab, setTab] = createSignal<FooterNavItemId>("songs");
   const [page, setPage] = createSignal<Page | undefined>(
@@ -257,32 +271,22 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   // Enter the story mid-song. All subsequent actions use the same app session.
   onSettled(() => {
     const track = playback.activateAndPlay({
-      postId: first.id, title: first.title, reader: readAudio, cacheAccess: false,
+      postId: first.id, title: first.title, reader, cacheAccess: false,
     });
     track.audio.muted = true;
     track.audio.addEventListener("playing", () => track.seek(42_000), { once: true });
   });
-  // A stable handler keeps repeated visits during one load from queuing
-  // multiple cancellations on the same element.
-  function cancelPendingPlay(this: HTMLAudioElement, event: Event) {
-    event.stopImmediatePropagation();
-    this.pause();
-  }
-  // A song opened from a video still belongs to the Home tab. Pause on
-  // entering the feed itself, including Back and a pending media start.
+  // Entering the video feed or an activity cancels even a pending start.
   createEffect(() => (onForYou() || outside()) && playback.active(), track => {
-    if (!track) return;
-    track.pause();
-    if (track.audio.readyState !== HTMLMediaElement.HAVE_NOTHING) return;
-
-    // The provider starts a pending song on loadedmetadata. Cancel that
-    // one play before its media handler can pause the video, even if the
-    // listener has already left For You. The next explicit Play can resume.
-    track.audio.addEventListener("play", cancelPendingPlay, { capture: true, once: true });
+    if (track) track.pause();
   });
   createEffect(playback.active, track => {
     if (!track) return;
-    const ended = () => playback.stop();
+    const ended = () => {
+      const focused = document.activeElement?.closest('[aria-label="Song player"]');
+      playback.stop();
+      if (focused) focusPage();
+    };
     track.audio.addEventListener("ended", ended);
     return () => track.audio.removeEventListener("ended", ended);
   });
@@ -316,7 +320,7 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
                     communityName={name}
                     onOpenCommunity={() => visit({ kind: "community", name })}
                     onBack={back}
-                    post={songPost(song)}
+                    post={songPost(song, reader)}
                     ageLabel="2h" thread={threads.get(song.id)!} earnActivities={activitiesFor(song.id)}
                     onSwitchProfile={() => previewOutside("Switch profile")}
                   />
@@ -341,7 +345,7 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
                     )}
                     community={{
                       id: name, name, description: "New recordings and songs from the community.",
-                      posts: catalog.filter(song => communityOf(song) === name).map(songPost),
+                      posts: catalog.filter(song => communityOf(song) === name).map(song => songPost(song, reader)),
                     }}
                     onBack={back}
                   />
@@ -390,9 +394,9 @@ function ListeningSession(props: { startInCommunity?: boolean }) {
   );
 }
 
-const renderSession = (startInCommunity = false) => (
+const renderSession = (startInCommunity = false, failFirst = false) => (
   <SongPlaybackProvider scopeKey="story:listen">
-    <ListeningSession startInCommunity={startInCommunity} />
+    <ListeningSession startInCommunity={startInCommunity} failFirst={failFirst} />
   </SongPlaybackProvider>
 );
 
@@ -407,6 +411,16 @@ export const Browsing: Story = {
     await expect(await player.findByRole("button", { name: "Play Signal at Dawn" })).toHaveFocus();
     await userEvent.click(button);
     await expect(await player.findByRole("button", { name: "Pause Signal at Dawn" })).toBeVisible();
+  },
+};
+
+export const PlaybackFailure: Story = {
+  name: "Retry playback",
+  render: () => renderSession(false, true),
+  play: async ({ canvasElement }) => {
+    const player = within(await within(canvasElement).findByRole("region", { name: "Song player" }));
+    await expect(await player.findByRole("button", { name: "Retry playback for Signal at Dawn" })).toBeEnabled();
+    await expect(player.getByRole("status")).toHaveTextContent("Couldn’t play");
   },
 };
 

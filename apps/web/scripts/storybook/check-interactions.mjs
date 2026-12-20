@@ -32,6 +32,8 @@ const checks = [
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],
   ["shell-flows-nowplayingbar-planned--browsing", 390],
+  ["shell-flows-nowplayingbar-planned--playback-failure", 1280],
+  ["shell-parts-playback-controls--buffering", 390],
   ["shell-flows-nowplayingbar-planned--community-feed", 320],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
   ["community-screens-home-feed--with-songs", 768],
@@ -111,13 +113,57 @@ async function verifyCommunityLayout(page) {
 
 // Starting a different track must leave the same keyboard control ready to pause it.
 async function verifySongFocus(page) {
+  const bar = page.getByRole("region", { name: "Song player" });
+  await expect(bar.getByRole("slider")).toHaveCount(0);
   await page.getByRole("button", { name: /Harbor Lights/ }).click();
   const play = page.getByRole("button", { name: "Play Harbor Lights" });
   const pause = page.getByRole("button", { name: "Pause Harbor Lights" });
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const media = "**/player-silence.flac";
+  await page.route(media, async route => {
+    await held;
+    await route.continue();
+  });
+  try {
+    const requested = page.waitForRequest(media);
+    await play.press("Enter");
+    await requested;
+    await expect(pause).toBeFocused();
+    await expect(pause).toHaveAttribute("aria-busy", "true");
+    await page.keyboard.press("Space");
+    await expect(play).toBeFocused();
+    await expect(play).toHaveAttribute("aria-busy", "false");
+  } finally {
+    release();
+  }
+  const audio = page.locator("audio");
+  await expect.poll(() => audio.evaluate(el => el.readyState)).toBeGreaterThan(0);
+  await expect(audio).toHaveJSProperty("paused", true);
   await play.press("Enter");
+  await expect(audio).toHaveJSProperty("paused", false);
   await expect(pause).toBeFocused();
-  await page.keyboard.press("Space");
-  await expect(play).toBeFocused();
+}
+
+async function verifyPlayerRecovery(page) {
+  const bar = page.getByRole("region", { name: "Song player" });
+  await bar.getByRole("button", { name: /Retry playback/ }).press("Enter");
+  const pause = bar.getByRole("button", { name: "Pause Signal at Dawn" });
+  await expect(pause).toBeFocused();
+  const audio = page.locator("audio");
+  await expect.poll(() => audio.evaluate(el => el.currentTime)).toBeGreaterThan(41);
+  await pause.press("Space");
+  const slider = bar.getByRole("slider");
+  const rail = await slider.evaluate(el => el.parentElement.firstElementChild.clientHeight);
+  assert(rail > 0, "The visible track must have height inside the hit area");
+  await slider.press("Home");
+  await slider.press("ArrowRight");
+  await expect(audio).toHaveJSProperty("currentTime", 1);
+  await expect(audio).toHaveJSProperty("paused", true);
+  await bar.getByRole("button", { name: "Play Signal at Dawn" }).click();
+  await slider.press("End");
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("main")).toBeFocused();
 }
 
 async function verifyVisitorVote(page) {
@@ -224,6 +270,7 @@ try {
       if (id === "community-screens-song-detail--palm-join") await verifyJoinToReply(page);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
+      if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
       console.log("Passed", label);
     } catch (error) {
       failures.push(label + ": " + error.message);
