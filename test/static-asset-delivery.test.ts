@@ -284,7 +284,7 @@ test("renderPublicIngress enables compression while excluding audio and Range re
   assert.match(rendered, /encode @compressible zstd gzip/);
 });
 
-test("communityFetch wired to assets.worker.mjs serves immutable hashed assets and no-store HTML/fallbacks/404s with CSP", async () => {
+function assetDelivery() {
   const assetEnv = makeAssetEnv({
     "index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
     "app/assets/index-E28Rs3-f.js": { body: "console.log(1);", contentType: "text/javascript; charset=utf-8" },
@@ -313,6 +313,60 @@ test("communityFetch wired to assets.worker.mjs serves immutable hashed assets a
     creatorHealth: async () => false,
   };
 
+  return { env, ports };
+}
+
+test("Live documents allow only the public playback origin for paid and fixed storage", async () => {
+  const { env, ports } = assetDelivery();
+  const gateway = "https://playback.example:8443";
+  const writer = {
+    LIVE_HOST_WALLET: "0x" + "1".repeat(40),
+    LIVE_SWARM_NODE_URL: "https://writer.example",
+    LIVE_SWARM_NODE_AUTH_TOKEN: "fixture-token",
+    LIVE_SWARM_FEED_PRIVATE_KEY: "2".repeat(64),
+    LIVE_SWARM_GATEWAY_URL: gateway + "/media/",
+  };
+  const paid = {
+    ...writer,
+    LIVE_PAID_OWNER: "0x" + "3".repeat(40),
+    LIVE_PAID_RPC_A: "https://rpc-a.example",
+    LIVE_PAID_RPC_B: "https://rpc-b.example",
+  };
+  const fixed = { ...writer, LIVE_SWARM_POSTAGE_BATCH_ID: "4".repeat(64) };
+  async function policy(live: Partial<CommunityEnv>) {
+    const page = await communityFetch(
+      new Request(firstSong.origin + "/", { headers: { accept: "text/html" } }),
+      { ...env, ...live },
+      ports,
+    );
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type") ?? "", /^text\/html/);
+    const csp = page.headers.get("content-security-policy");
+    assert.ok(csp);
+    return csp.split(";").map((directive) => directive.trim().split(/\s+/));
+  }
+  const off = await policy({});
+  assert.ok(off.every((directive) => !directive.includes(gateway)));
+  for (const live of [paid, fixed]) {
+    const enabled = await policy(live);
+    assert.deepEqual(
+      enabled.filter((d) => d.includes(gateway)).map(([name]) => name).sort(),
+      ["connect-src", "media-src"],
+    );
+    assert.deepEqual(enabled.map((d) => d.filter((value) => value !== gateway)), off);
+  }
+  for (const invalid of [
+    { ...fixed, ...paid },
+    { ...paid, LIVE_PAID_OWNER: writer.LIVE_HOST_WALLET },
+    { ...paid, LIVE_SWARM_GATEWAY_URL: "https://token@playback.example:8443" },
+    { ...paid, LIVE_SWARM_NODE_AUTH_TOKEN: "invalid token" },
+  ]) {
+    assert.deepEqual(await policy(invalid), off);
+  }
+});
+
+test("communityFetch wired to assets.worker.mjs serves immutable hashed assets and no-store HTML/fallbacks/404s with CSP", async () => {
+  const { env, ports } = assetDelivery();
   const hashed = await communityFetch(
     new Request(firstSong.origin + "/app/assets/index-E28Rs3-f.js"),
     env,
