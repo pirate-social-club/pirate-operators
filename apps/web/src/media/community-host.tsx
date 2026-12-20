@@ -4,7 +4,6 @@ import {
   type SongComposerPort,
 } from "./community-post-composer.tsx";
 import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
-import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
 import { Button } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
@@ -143,25 +142,6 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
         )}
       </Show>
     </Show>
-  );
-}
-
-/** Original card composition; no fake pending counter or public feed receipt.
- * Each action remains owned by the application scope, never by this view. */
-export function CommunityPendingSongs(props: {
-  scope: CommunityComposerScope;
-  onOpenStatus(submissionId: string): void;
-}) {
-  return (
-    <PendingSongs
-      items={props.scope.items()}
-      onCheck={props.scope.check}
-      onRetry={props.scope.retry}
-      onDismiss={props.scope.dismiss}
-      onOpenStatus={(id) => {
-        if (props.scope.openStatus(id)) props.onOpenStatus(id);
-      }}
-    />
   );
 }
 

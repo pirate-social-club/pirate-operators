@@ -572,6 +572,8 @@ test("real 200 capabilities with upload=false and publication=false hides Post o
     ).toBeVisible();
     await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
 
+    expect(srv.requests.filter(path => /\/(?:output|community-host)-.*\.js$/.test(path))).toEqual([]);
+
     // Partial permissions (upload=true/publication=false and upload=false/publication=true) also fail closed
     for (const [upload, publication] of [
       [true, false],
@@ -1262,6 +1264,30 @@ test("anonymous first listen loads WOFF2 font and defers non-essential feature c
   }
 });
 
+test("publisher can listen and check pending songs before downloading recording tools", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: true });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    const pending = page.waitForResponse(response => response.url().includes("/composer-feature-"));
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await pending;
+    const post = page.locator("[data-community-post-slot]");
+    await expect(post).toBeEnabled();
+    await page.getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true }).click();
+    await expect(page.getByLabel(`Audio for ${LONG_TITLE}`, { exact: true })).toHaveJSProperty("paused", false);
+    const recording = () => srv.requests.filter(path => /\/(?:output|community-host|live-broadcast-mount)-.*\.js$/.test(path));
+    expect(recording()).toEqual([]);
+    await post.click();
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
+    expect(recording().some(path => path.includes("/output-"))).toBe(true);
+    expect(errors).toEqual([]);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("direct entry to deferred lazy routes loads and mounts each feature cleanly", async ({
   page,
 }) => {
@@ -1289,6 +1315,7 @@ test("direct entry to deferred lazy routes loads and mounts each feature cleanly
     await page.goto(`${srv.origin}/#/publish`, { waitUntil: "domcontentloaded" });
     await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
     expect(srv.requests.some((p) => p.includes("composer-feature"))).toBe(true);
+    expect(srv.requests.filter((p) => p.includes("/community-host-"))).toHaveLength(1);
 
     // 2. Direct /#/telegram loads guest-trial-route and renders preview
     await page.goto(`${srv.origin}/#/telegram`, { waitUntil: "domcontentloaded" });

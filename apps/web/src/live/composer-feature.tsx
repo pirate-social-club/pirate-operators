@@ -1,7 +1,5 @@
-export {
-  CommunityComposerHost,
-  CommunityPendingSongs,
-} from "../media/community-host.tsx";
+// A publisher can check, retry or dismiss pending songs without the editor.
+export { CommunityPendingSongs } from "../media/community-pending-songs.tsx";
 export {
   createCommunityComposerScope,
   type CommunityComposerScope,

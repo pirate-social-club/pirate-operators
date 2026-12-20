@@ -3,10 +3,8 @@
 // explicit protocol simulation. No remote provider, wallet or public chain.
 import { render } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
-import {
-  CommunityComposerHost,
-  CommunityPendingSongs,
-} from "../src/media/community-host.tsx";
+import { CommunityComposerHost } from "../src/media/community-host.tsx";
+import { CommunityPendingSongs } from "../src/media/community-pending-songs.tsx";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,

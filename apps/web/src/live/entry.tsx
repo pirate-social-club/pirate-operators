@@ -104,6 +104,9 @@ const LazyLiveWatchPage = lazy(() => import("../media/live-watch.tsx"), {
 const LazyLivePaymentPage = lazy(() => import("./live-payment-status.tsx"), {
   export: "LivePaymentPage",
 });
+const LazyComposerHost = lazy(() => import("../media/community-host.tsx"), {
+  export: "CommunityComposerHost",
+});
 const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), {
   export: "LiveBroadcastMount",
 });
@@ -1601,14 +1604,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     count: () => composerScopeInstance()?.count() ?? 0,
   };
   createEffect(
-    () =>
-      view() === "publish" ||
-      Boolean(session()?.publisher) ||
-      videoPublishing(),
+    () => Boolean(session() && (session()?.publisher || videoPublishing())),
     (needed) => {
       if (needed) ensureComposerLoaded();
     },
   );
+  // Start the editor alongside pending-song recovery on direct Publish visits.
+  // The route boundary owns retries for a failed import.
+  createEffect(
+    () => view() === "publish" && canOpenComposer(),
+    (open) => {
+      if (open) void LazyComposerHost.preload().catch(() => {});
+    },
+  );
+  const closeComposer = () => {
+    setComposerInitialVideo(undefined);
+    navigateInApp("/#/community");
+  };
   const [memberState, setMemberState] = createSignal<MembershipState>({
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
@@ -2308,7 +2320,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   keyed
                   fallback={
                     <Show
-                      when={composerReady()}
+                      when={canOpenComposer() && composerReady()}
                       fallback={
                         <Show
                           when={composerUnavailable()}
@@ -2354,10 +2366,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         </Show>
                       }
                     >
-                      {(ready) => {
-                        const Host = ready().mod.CommunityComposerHost;
-                        return (
-                          <Host
+                      {(ready) => (
+                        <DeferredFeatureBoundary
+                          feature="Song composer"
+                          loadingLabel="Loading composer…"
+                          class="px-5 py-8"
+                          exitLabel="Back to community"
+                          onExit={closeComposer}
+                        >
+                          <LazyComposerHost
                             open={view() === "publish"}
                             scope={ready().scope}
                             unavailable={composerUnavailable}
@@ -2368,14 +2385,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                               setVideoFeedVersion((value) => value + 1);
                             }}
                             onOpenChange={(open) => {
-                              if (!open) {
-                                setComposerInitialVideo(undefined);
-                                navigateInApp("/#/community");
-                              }
+                              if (!open) closeComposer();
                             }}
                           />
-                        );
-                      }}
+                        </DeferredFeatureBoundary>
+                      )}
                     </Show>
                   }
                 >
