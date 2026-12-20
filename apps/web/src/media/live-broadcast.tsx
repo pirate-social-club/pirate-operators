@@ -50,6 +50,8 @@ export interface LiveBroadcastFlowProps {
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
+  /** An interrupted paid host can only resume the original post. */
+  readonly resumeHost?: ActiveLiveHost;
 }
 
 function requestId() {
@@ -96,7 +98,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [micOn, setMicOn] = createSignal(true);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
-  const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(null);
+  const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(props.resumeHost ?? null);
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshVersion = 0;
   const stopRefreshing = () => {
@@ -114,6 +116,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       // Even the first lookup can fail. Keep the last known host and retry.
     }
     if (version !== refreshVersion) return;
+    if (props.resumeHost && current !== undefined && current?.id !== props.resumeHost.id) {
+      setPrevious({ ...props.resumeHost, interrupted: false });
+      setError("This stream can no longer be resumed. Close the camera and check again.");
+      return;
+    }
     if (current !== undefined) setPrevious(current);
     if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
@@ -429,6 +436,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <span>Title <span class="text-destructive">*</span></span>
       <Input
         aria-label="Live title"
+        readonly={!!props.initialSetup}
         aria-required="true"
         class="h-12 rounded-xl border-border-soft bg-black/60 text-base"
         maxlength={300}

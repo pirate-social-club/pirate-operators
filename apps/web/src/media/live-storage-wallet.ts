@@ -1,0 +1,252 @@
+import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
+
+// Only the selected direct provider. No discovery, transport or session access.
+export interface EIP1193Provider {
+  request(args: { method: string; params?: readonly unknown[] }): Promise<unknown>;
+}
+
+export interface WalletOrder {
+  handle: string;
+  chainId: number;
+  funding: MountedFunding;
+}
+
+export interface WalletOptions {
+  provider: EIP1193Provider;
+  payer: string;
+  // Both inputs come from the authenticated payer review. Never pass public status.
+  reviewed: WalletOrder;
+  readCurrent(signal: AbortSignal): Promise<WalletOrder>;
+  current(): boolean;
+  visible(): boolean;
+  signal: AbortSignal;
+}
+
+type Action = "approve" | "buy";
+type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilMs: number };
+type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
+type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
+  "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
+  "unavailable" | "rejected" | "approval_failed";
+
+export type WalletResult = Estimate | Submission |
+  { state: "pending"; action?: undefined; hash?: undefined } |
+  { state: Block | "connected" | "busy" };
+
+class Stop {
+  readonly state: Block;
+  constructor(state: Block) { this.state = state; }
+}
+
+// Project only terms the payer reviewed. sponsorReview owns payment identity and ABI validation.
+function project({ handle, chainId, funding }: WalletOrder, payer: string) {
+  if (typeof handle !== "string" || !/^[0-9a-f]{64}$/.test(handle) || chainId !== 100 ||
+      funding.phase !== "review" || funding.review?.payer !== payer ||
+      !Array.isArray(funding.transactions) || funding.transactions.length !== 0 ||
+      "batchId" in funding || "fundedUntilMs" in funding || "approvalHash" in funding ||
+      !Number.isFinite(new Date(funding.expiresAtMs).getTime()))
+    throw new Stop("changed");
+  const { requests, phase } = sponsorReview(funding).view;
+  if (phase === "expired") throw new Stop("expired");
+  if (!requests || typeof requests.perChunk !== "string" || BigInt(requests.total) >= (1n << 256n))
+    throw new Stop("changed");
+  const { community, amountDisplay, expiresAtMs } = funding;
+  return { requests, expiresAtMs, key: JSON.stringify([handle, community, amountDisplay, expiresAtMs, requests]) };
+}
+
+function quantity(value: unknown) {
+  if (typeof value !== "string" || !/^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/i.test(value))
+    throw new Stop("unavailable");
+  return BigInt(value);
+}
+
+function tokenAmount(value: unknown) {
+  if (typeof value !== "string" || !/^0x[0-9a-f]{64}$/i.test(value)) throw new Stop("unavailable");
+  return BigInt(value);
+}
+
+function addressWord(address: string) { return address.slice(2).padStart(64, "0"); }
+function sameAddress(value: unknown, expected: string) {
+  return typeof value === "string" && value.toLowerCase() === expected;
+}
+
+// Translate only provider errors. A failed order read or guard cannot release a send lock.
+class ProviderFailure {
+  readonly code: unknown;
+  constructor(error: unknown) {
+    if (error && typeof error === "object" && "code" in error) this.code = error.code;
+  }
+}
+
+export function createLiveStorageWallet(options: WalletOptions) {
+  const { provider, current, visible, readCurrent } = options;
+  const payer = options.payer.toLowerCase();
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([lifetime.signal, options.signal]);
+  let pin: ReturnType<typeof project> | undefined;
+  let invalid: Block = "changed";
+  try { pin = project(options.reviewed, payer); }
+  catch (error) { if (error instanceof Stop) invalid = error.state; }
+
+  let busy = false;
+  let estimate: Estimate | undefined;
+  let approvalHash: string | undefined;
+  let locked: Submission | undefined;
+
+  async function run(intent: Action | "check" | "connect"): Promise<WalletResult> {
+    if (busy) return { state: "busy" };
+    if (locked) return { ...locked };
+    if (!pin) return { state: invalid };
+    const { requests, expiresAtMs, key } = pin;
+    const previous = estimate;
+    estimate = undefined;
+    const action = intent === "check" || intent === "connect" ? undefined : intent;
+    if (action && previous?.action !== action) return { state: "check_required" };
+    busy = true;
+    const deadline = Math.min(expiresAtMs, action && previous ? previous.validUntilMs : Date.now() + 60000);
+    const timer = new AbortController();
+    const active = AbortSignal.any([signal, timer.signal]);
+    let timeout = setTimeout(() => timer.abort(), Math.max(0, deadline - Date.now()));
+
+    let dispatched = false;
+
+    function guard() {
+      if (signal.aborted) throw new Stop("cancelled");
+      if (current() !== true) throw new Stop("stale");
+      if (visible() !== true) throw new Stop("hidden");
+      if (Date.now() >= expiresAtMs) throw new Stop("expired");
+      if (timer.signal.aborted || (!dispatched && Date.now() >= deadline))
+        throw new Stop(action ? "check_required" : "unavailable");
+    }
+
+    // A provider cannot be aborted. Stop awaiting it and discard any late settlement.
+    async function wait<T>(start: () => Promise<T>): Promise<T> {
+      guard();
+      let abort: (() => void) | undefined;
+      try {
+        const result = start();
+        const stopped = new Promise<never>((_, reject) => {
+          abort = () => reject(new Stop("cancelled"));
+          if (active.aborted) abort();
+          else active.addEventListener("abort", abort, { once: true });
+        });
+        return await Promise.race([stopped, result]);
+      } finally {
+        if (abort) active.removeEventListener("abort", abort);
+        guard();
+      }
+    }
+
+    async function refresh() {
+      const fresh = await wait(() => readCurrent(active));
+      try {
+        if (project(fresh, payer).key !== key) throw new Stop("changed");
+      } catch { throw new Stop("changed"); }
+    }
+
+    function rpc(method: string, params: readonly unknown[] = []) {
+      return wait(async () => {
+        if (method === "eth_sendTransaction") {
+          // The estimate authorizes opening the wallet. Once it is open, keep
+          // listening for the decision until the quote or the session ends.
+          clearTimeout(timeout);
+          timeout = setTimeout(() => timer.abort(), Math.max(0, expiresAtMs - Date.now()));
+          dispatched = true;
+        }
+        try { return await provider.request({ method, params }); }
+        catch (error) { throw new ProviderFailure(error); }
+      });
+    }
+
+    async function identity() {
+      if (await rpc("eth_chainId") !== "0x64") throw new Stop("chain");
+      const accounts = await rpc("eth_accounts");
+      if (!Array.isArray(accounts) || !sameAddress(accounts[0], payer)) throw new Stop("account");
+      if (await rpc("eth_getCode", [payer, "latest"]) !== "0x") throw new Stop("not_eoa");
+    }
+
+    async function funds(): Promise<Action> {
+      const { token, postage, total } = requests;
+      const read = async (data: string) =>
+        tokenAmount(await rpc("eth_call", [{ to: token, data }, "latest"]));
+      const balance = await read("0x70a08231" + addressWord(payer));
+      if (balance < BigInt(total)) throw new Stop("token_balance");
+      const allowance = await read("0xdd62ed3e" + addressWord(payer) + addressWord(postage));
+      if (allowance === 0n && !approvalHash) return "approve";
+      if (allowance === BigInt(total)) return "buy";
+      throw new Stop("allowance");
+    }
+
+    try {
+      await refresh();
+      if (intent === "connect") {
+        const accounts = await rpc("eth_requestAccounts");
+        if (!Array.isArray(accounts) || !sameAddress(accounts[0], payer)) throw new Stop("account");
+      }
+      await identity();
+      if (intent === "connect") return { state: "connected" };
+
+      if (approvalHash) {
+        const receipt = await rpc("eth_getTransactionReceipt", [approvalHash]);
+        if (receipt === null) return { state: "pending", action: "approve", hash: approvalHash };
+        const r = receipt as Record<string, unknown> | undefined;
+        if (!r || r.transactionHash !== approvalHash || !sameAddress(r.from, payer) ||
+            !sameAddress(r.to, requests.token)) throw new Stop("unavailable");
+        if (r.status !== "0x1") throw new Stop("approval_failed");
+      }
+
+      const next = await funds();
+      if (action && next !== action) throw new Stop("allowance");
+      // Use a new object for each request. Never pass through provider or order extras.
+      const tx = () => ({
+        chainId: "0x64", from: payer, value: "0x0",
+        to: next === "approve" ? requests.token : requests.postage,
+        data: next === "approve" ? requests.approval : requests.purchase,
+      });
+      const gas = quantity(await rpc("eth_estimateGas", [tx()]));
+      const price = quantity(await rpc("eth_gasPrice"));
+      if (!gas || !price) throw new Stop("unavailable");
+      const feeWei = gas * price;
+      const available = quantity(await rpc("eth_getBalance", [payer, "latest"]));
+      if (available < feeWei) throw new Stop("gas_balance");
+      guard();
+      if (!action) {
+        estimate = { state: "estimate", action: next, feeWei, validUntilMs: deadline };
+        return { ...estimate };
+      }
+      if (!previous || feeWei > previous.feeWei) throw new Stop("check_required");
+      await refresh();
+      await identity();
+      if (await funds() !== action) throw new Stop("allowance");
+
+      const hash = await rpc("eth_sendTransaction", [tx()]);
+      guard();
+      if (typeof hash !== "string" || !/^0x(?!0{64}$)[a-f0-9]{64}$/i.test(hash) ||
+          hash.toLowerCase() === approvalHash) throw new Stop("unavailable");
+      const pending = { state: "pending", action, hash: hash.toLowerCase() } as const;
+      if (action === "approve") approvalHash = pending.hash;
+      else locked = pending;
+      return { ...pending };
+    } catch (error) {
+      const code = error instanceof ProviderFailure ? error.code : undefined;
+      if (code === 4001) return { state: "rejected" };
+      if (dispatched && action) {
+        locked = { state: code === -32002 ? "pending" : "unknown", action };
+        return { ...locked };
+      }
+      if (code === -32002) return { state: "pending" };
+      return { state: error instanceof Stop ? error.state : "unavailable" };
+    } finally {
+      clearTimeout(timeout);
+      busy = false;
+    }
+  }
+
+  return {
+    connect: () => run("connect"),
+    check: () => run("check"),
+    approve: () => run("approve"),
+    buy: () => run("buy"),
+    cancel: () => lifetime.abort(),
+  };
+}

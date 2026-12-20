@@ -15,8 +15,7 @@ import {
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
 import { mediaClient } from "./client.ts";
-import { LiveBroadcastFlow } from "./live-broadcast.tsx";
-import { browserLivePorts } from "./live-host-ports.ts";
+import { LiveBroadcastMount } from "../live/live-broadcast-mount.tsx";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
 import { createCommunityVideoPorts } from "./community-video-ports.ts";
@@ -365,11 +364,10 @@ function CommunityHostView(
     ),
   };
   const [liveOpen, setLiveOpen] = createSignal(false);
-  const livePorts = () =>
-    browserLivePorts(() => {
-      owner.assert();
-      return owner.current.session.csrf;
-    });
+  const liveCsrf = () => {
+    owner.assert();
+    return owner.current.session.csrf;
+  };
   // Only the community's designated host sees Live; the service enforces it.
   const liveHost = () => r.active() && owner.current.session.liveHost === true;
   const close = (open: boolean) => {
@@ -460,9 +458,10 @@ function CommunityHostView(
           </>
         }
       >
-        <LiveBroadcastFlow
+        <LiveBroadcastMount
+          host={owner.current.session}
           onClose={() => setLiveOpen(false)}
-          ports={livePorts()}
+          csrf={liveCsrf}
         />
       </Show>
       <Show when={!liveOpen() && (showFallbackResume() || showStartAnother())}>

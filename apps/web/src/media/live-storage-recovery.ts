@@ -1,0 +1,194 @@
+import { createLiveStorageWallet, type WalletOptions, type WalletResult } from "./live-storage-wallet.ts";
+
+type Action = "approve" | "buy";
+type Intent = Action | "check" | "connect";
+type Checked = { action: Action; before: string | null; validUntilMs: number };
+
+// Origins share a browser lock. Only submission attempts are persisted, never authority.
+export interface RecoveryBrowser {
+  locks: {
+    request(name: string, options: { mode: "exclusive"; ifAvailable: true },
+      work: (lock: object | null) => Promise<WalletResult>): Promise<WalletResult>;
+  };
+  localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+}
+
+function replace(store: RecoveryBrowser["localStorage"], key: string,
+                 expected: string | null, value: string | null) {
+  if (store.getItem(key) !== expected) throw Error("record_changed");
+  if (value === null) store.removeItem(key);
+  else store.setItem(key, value);
+  if (store.getItem(key) !== value) throw Error("record_unverified");
+}
+
+async function storageSlot(identity: string) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
+  return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Display only. Always check the slot again under the lock before dispatch.
+export async function pendingStoragePurchase(order: string, payer: string) {
+  const value = localStorage.getItem(await storageSlot(order + ":" + payer));
+  return value !== null && (value.startsWith("buy:") || value.endsWith(":?"));
+}
+
+export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
+  const { provider, reviewed } = options;
+  const payer = options.payer.toLowerCase();
+  const { order, token, payer: reviewedPayer } = reviewed.funding.review ?? {};
+  const identity = reviewed.chainId === 100 && reviewedPayer === payer &&
+    /^0x(?!0{40}$)[a-f0-9]{40}$/.test(payer) &&
+    typeof order === "string" && /^0x(?!0{64}$)[a-f0-9]{64}$/.test(order)
+    ? order + ":" + payer : undefined;
+
+  let busy = false;
+  let checked: Checked | undefined;
+  let localApproval: string | undefined;
+  let reserve: (() => void) | undefined;
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([options.signal, lifetime.signal]);
+  const wallet = createLiveStorageWallet({
+    ...options, signal,
+    provider: {
+      request(call) {
+        if (call.method === "eth_sendTransaction") {
+          if (!reserve) throw Error("no_reservation");
+          reserve();
+        }
+        return provider.request(call);
+      },
+    },
+  });
+
+  // The controller checks its own approval. After reload, repeat that read for
+  // the stored hash before showing a buy estimate and again on the buy click.
+  async function receiptBlock(hash: string, deadline: number): Promise<WalletResult | undefined> {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
+    function guard() {
+      active.throwIfAborted();
+      if (options.current() !== true || options.visible() !== true || Date.now() >= deadline)
+        throw Error("stale");
+    }
+    async function read(method: string, params: string[] = []) {
+      guard();
+      let stop!: () => void;
+      const stopped = new Promise<never>((_, reject) => { stop = () => reject(Error("stopped")); });
+      active.addEventListener("abort", stop, { once: true });
+      try {
+        return await Promise.race([stopped, provider.request({ method, params })]);
+      } finally {
+        active.removeEventListener("abort", stop);
+        guard();
+      }
+    }
+    if (await read("eth_chainId") !== "0x64") return { state: "chain" };
+    const result = await read("eth_getTransactionReceipt", [hash]);
+    if (result === null) return { state: "pending", action: "approve", hash };
+    const r = result as Record<string, unknown>;
+    if (!r || r.transactionHash !== hash || typeof r.from !== "string" || r.from.toLowerCase() !== payer ||
+        typeof r.to !== "string" || r.to.toLowerCase() !== token) return { state: "unavailable" };
+    if (r.status !== "0x1") return { state: "approval_failed" };
+  }
+
+  async function run(intent: Intent): Promise<WalletResult> {
+    if (busy) return { state: "busy" };
+    if (!identity) return { state: "changed" };
+    busy = true;
+    const previous = checked;
+    checked = undefined;
+    let sent: Action | undefined;
+    try {
+      if (intent === "connect") return await wallet.connect();
+      const key = await storageSlot(identity);
+      const locks: RecoveryBrowser["locks"] = browser ? browser.locks : navigator.locks;
+      return await locks.request(key, { mode: "exclusive", ifAvailable: true }, async (lock): Promise<WalletResult> => {
+        if (!lock) return { state: "busy" };
+        const store = browser ? browser.localStorage : window.localStorage;
+        const before = store.getItem(key);
+        let approval: string | undefined;
+        if (before !== null) {
+          const match = /^(approve|buy):([?]|0x(?!0{64}$)[a-f0-9]{64})$/.exec(before);
+          if (!match) return { state: "unavailable" };
+          const action = match[1] as Action;
+          const hash = match[2]!;
+          if (hash === "?") return { state: "unknown", action };
+          if (action === "buy") return { state: "pending", action, hash };
+          approval = hash;
+        }
+        if (localApproval && approval !== localApproval) return { state: "unavailable" };
+
+        if (intent === "check") {
+          const result = await wallet.check();
+          if (result.state !== "estimate") return result;
+          if (approval && !localApproval) {
+            const block = await receiptBlock(approval, result.validUntilMs);
+            if (block) return block;
+          }
+          if (approval && result.action !== "buy") return { state: "allowance" };
+          if (store.getItem(key) !== before) return { state: "unavailable" };
+          checked = { action: result.action, before, validUntilMs: result.validUntilMs };
+          return result;
+        }
+
+        if (!previous || previous.action !== intent || previous.before !== before ||
+            (approval && intent !== "buy")) return { state: "check_required" };
+        if (approval && !localApproval) {
+          const block = await receiptBlock(approval, previous.validUntilMs);
+          if (block) return block;
+        }
+
+        // Write only at the actual send boundary, after the controller's final
+        // preflight. There is no await between verified reservation and request.
+        const marker = intent + ":?";
+        let failed = false;
+        reserve = () => {
+          reserve = undefined;
+          try {
+            const stale = () => signal.aborted || Date.now() >= previous.validUntilMs ||
+              options.current() !== true || options.visible() !== true;
+            if (stale()) throw Error("stale");
+            replace(store, key, before, marker);
+            if (stale()) {
+              // Nothing reached the provider. Restore only our own marker.
+              replace(store, key, marker, before);
+              throw Error("stale");
+            }
+            sent = intent;
+          } catch {
+            failed = true;
+            throw Error("reservation_failed");
+          }
+        };
+        const result = await wallet[intent]();
+        if (failed) return { state: "unavailable" };
+        if (!sent) return result;
+        // Only the controller's settled result may change the marker. A late
+        // provider promise has no reference to this settlement path.
+        if (result.state === "rejected") {
+          replace(store, key, marker, before);
+          return result;
+        }
+        if (result.state === "pending" && result.action === intent && result.hash) {
+          if (result.hash === approval) return { state: "unknown", action: intent };
+          replace(store, key, marker, intent + ":" + result.hash);
+          if (intent === "approve") localApproval = result.hash;
+          return result;
+        }
+        return { state: result.state === "pending" ? "pending" : "unknown", action: intent };
+      });
+    } catch {
+      return sent ? { state: "unknown", action: sent } : { state: "unavailable" };
+    } finally {
+      reserve = undefined;
+      busy = false;
+    }
+  }
+
+  return {
+    connect: () => run("connect"),
+    check: () => run("check"),
+    approve: () => run("approve"),
+    buy: () => run("buy"),
+    cancel: () => lifetime.abort(),
+  };
+}

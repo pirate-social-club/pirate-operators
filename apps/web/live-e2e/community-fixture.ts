@@ -154,6 +154,7 @@ export async function serveCommunity(
     liveStore?: LiveFixtureStore;
     /** Designated live host; defaults to the publisher. */
     liveHost?: boolean;
+    liveInvitation?: string;
     /** Controller on a community with private-v2 Dance configured (display only). */
     danceBootstrap?: boolean;
     /** Dynamic Dance capability returned on GET /api/capabilities (null/undefined = pre-bootstrap). */
@@ -405,6 +406,7 @@ export async function serveCommunity(
             pendingConnection: null,
             publisher: releasing,
             liveHost: options.liveHost ?? releasing,
+            ...(options.liveInvitation && options.liveHost ? {livePaid: true} : {}),
             danceBootstrap: options.danceBootstrap ?? false,
             publicResults: "unavailable",
           })
@@ -775,7 +777,9 @@ export async function serveCommunity(
         createdAtMs: Date.now() - 9_000,
       };
       liveStore.setups.set(id, setup);
-      return json({ setup: liveSetupView(setup) }, 201);
+      return json({ setup: liveSetupView(setup),
+        ...(options.liveInvitation ? { reservationPath: "/api/live/setup/reserve/" + options.liveInvitation } : {}),
+      }, 201);
     }
     const liveSetup = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(path);
     if (liveSetup) {

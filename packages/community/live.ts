@@ -1,7 +1,7 @@
 /** Community live broadcast setup contract. Times are integer Unix milliseconds. */
 export const LIVE_VERSION = "pirate.community-live/1" as const;
-/** A host's live setup. Pirate pays for storage, so a setup is ready to go
- * live as soon as it exists; hosts never see a payment or storage step. */
+/** A host's setup identifies a stream. Payment and start authorization
+ * are checked separately on installations with paid storage. */
 export interface LiveSetupView {
   readonly schema: typeof LIVE_VERSION;
   readonly id: string;
