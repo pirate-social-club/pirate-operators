@@ -452,3 +452,28 @@ test("after a takeover the old camera closes without ending the new host’s str
   await expect(button(page, "Post")).toBeVisible();
   expect(calls.filter(call => call.endsWith("/end"))).toEqual([]);
 });
+
+test("a failed recorder download keeps the paid setup available after reload", async ({page}) => {
+  const {visit, state, store} = checkout();
+  await visit(page, "host", origin);
+  await page.route(/\/live-capture-[^/]+\.js$/, route => route.abort(), {times: 1});
+  await button(page, "Post").click();
+  await page.getByLabel("Live title").fill("Evening session");
+  await button(page, "Create invitation").click();
+  await button(page, "Reserve for myself").click();
+  await button(page, "Show payment link").click();
+  state.ready = true;
+  await button(page, "Verify purchase").click();
+  await button(page, "Open camera").click();
+  await button(page, "Go live").click();
+  await expect(page.getByRole("alert")).toContainText("reload this page");
+  await expect(button(page, "Go live")).toHaveCount(0);
+  expect(store.broadcasts.size).toBe(0);
+  await page.reload();
+  await expect(page.getByLabel("Payment link")).toHaveValue(payment);
+  await button(page, "Verify purchase").click();
+  await button(page, "Open camera").click();
+  await button(page, "Go live").click();
+  await expect.poll(() => store.broadcasts.size).toBe(1);
+  expect(store.setups.size).toBe(1);
+});

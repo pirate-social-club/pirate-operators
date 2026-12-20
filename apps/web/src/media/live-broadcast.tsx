@@ -28,7 +28,7 @@ export class LiveStorageCheckFailed extends Error {}
 
 type HostPhase =
   | { phase: "preview" | "starting" }
-  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession }
+  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
   | { phase: "ended"; broadcast: LiveBroadcastView }
   | { phase: "blocked"; message: string };
 
@@ -185,7 +185,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const reportFailure = () => {
       if (stopped || disposed || phase() === "ending") return;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted" } : state);
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
       setError("The live upload stopped. End the live and try again.");
       void heartbeat?.(id, true).catch(failure => {
         if (capture() === session && lossOfControl(failure)) lostCamera();
@@ -362,6 +362,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       } catch (failure) {
         if (disposed) return;
         const reason = failure instanceof Error ? failure.message : "";
+        if (reason === "live_recorder_load_failed") {
+          leaveCamera("Couldn’t load the recorder. Check your connection, reload this page and reopen Live."
+            + (props.initialSetup ? " Don’t pay again." : ""));
+          return;
+        }
         if (reason === "live_capture_capability_unavailable") {
           leaveCamera(props.initialSetup
             ? "This browser can’t stream video. Open Live on another device with the same account. Don’t pay again."
@@ -423,7 +428,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await session.cancel();
         return;
       }
-      setHost({ phase: "broadcasting", broadcast: started, session });
+      setHost({ phase: "broadcasting", broadcast: started, session, incomplete: false });
       monitor(started.id, session, currentStream);
       props.onGoLive?.(started);
     } catch (failure) {
@@ -447,7 +452,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const { session, broadcast: current } = state;
     setHost({ ...state, phase: "ending" });
     setError("");
-    let incomplete = state.phase === "interrupted";
+    let incomplete = state.incomplete;
     try {
       await session.stop().catch(() => { incomplete = true; });
       if (disposed || phase() !== "ending") return;
@@ -463,7 +468,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     } catch (failure) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera();
-      setHost({ ...state, phase: "interrupted" });
+      setHost({ ...state, phase: "interrupted", incomplete });
       setError("Couldn’t confirm that the stream ended. Try End live again.");
     }
   };

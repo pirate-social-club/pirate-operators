@@ -16,7 +16,10 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
       }),
     ...liveClient(csrf),
     checkCapture: async (stream) => {
-      const { checkLiveCapture } = await import("./live-capture.ts");
+      // Browsers may cache a rejected module import for this document.
+      const { checkLiveCapture } = await import("./live-capture.ts").catch(() => {
+        throw new Error("live_recorder_load_failed");
+      });
       await checkLiveCapture(stream);
     },
     startCapture: async (input) => {

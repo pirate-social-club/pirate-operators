@@ -508,6 +508,20 @@ test("a stopped camera removes the live indicator but retains the end action", a
   ui.endButton().click();
   await advance();
   expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+  expect(ui.host.textContent).toContain("may be incomplete");
+});
+
+test("a lost End reply does not turn a completed upload into an incomplete recording", async () => {
+  const ui = await mountMobileLive();
+  ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
+  ui.endButton().click();
+  await advance();
+  expect(ui.host.textContent).toContain("Try End live again");
+  expect(ui.host.textContent).not.toContain("You are live");
+  ui.endButton().click();
+  await advance();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(ui.host.textContent).not.toContain("incomplete");
 });
 
 test("heartbeat authority loss after a camera flip stops the new camera track", async () => {
