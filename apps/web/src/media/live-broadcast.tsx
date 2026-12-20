@@ -187,7 +187,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
       setError("The live upload stopped. End the live and try again.");
       void heartbeat?.(id, true).catch(failure => {
-        if (capture() === session && lossOfControl(failure)) lostCamera();
+        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera();
       });
     };
     const syncTracks = (media: MediaStream) => {
@@ -216,7 +216,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stopPulses = stop;
     updateMonitoredTracks = syncTracks;
     syncTracks(initialMedia);
-    session.error.catch(reportFailure);
+    session.error.catch(failure => {
+      if (disposed || phase() === "ending" || capture() !== session) return;
+      if (lossOfControl(failure)) lostCamera();
+      else reportFailure();
+    });
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };

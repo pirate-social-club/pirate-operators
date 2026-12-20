@@ -221,8 +221,9 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   const replaceVideoTrack = vi.fn(async (_track: MediaStreamTrack) => {});
   const stopCapture = vi.fn(async () => {});
   const cancelCapture = vi.fn(async () => {});
+  let failUpload!: (error: Error) => void;
   const session: LiveCaptureSession = {
-    error: new Promise<void>(() => {}),
+    error: new Promise<void>((_, reject) => { failUpload = reject; }),
     uploadedPaths: () => [],
     bytesUploaded: () => 0,
     encoderStoppedAtMs: () => undefined,
@@ -262,6 +263,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
 
   return {
     host,
+    failUpload,
     goLiveButton,
     frontVideo,
     mic,
@@ -495,6 +497,35 @@ test("in-flight camera flip cleans up opened tracks if broadcast ends or flow un
 
   expect(lateRear2.stopped).toBe(true);
   expect(ui2.replaceVideoTrack).not.toHaveBeenCalled();
+});
+
+test("an upload reporting takeover shuts the camera even if the next heartbeat is offline", async () => {
+  const ui = await mountMobileLive({ heartbeat: unavailable });
+  ui.failUpload(new Error("live_capture_changed"));
+  await advance();
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(ui.mic.stopped).toBe(true);
+  expect(ui.host.textContent).toContain("This camera is no longer broadcasting");
+  expect(ui.endBroadcast).not.toHaveBeenCalled();
+});
+
+test("a late interrupted heartbeat cannot replace an acknowledged End", async () => {
+  let rejectHeartbeat!: (failure: Error) => void;
+  let finishEnd!: (view: LiveBroadcastView) => void;
+  const ui = await mountMobileLive({
+    endBroadcast: () => new Promise(resolve => { finishEnd = resolve; }),
+  });
+  ui.heartbeat.mockReturnValueOnce(new Promise((_, reject) => { rejectHeartbeat = reject; }));
+  ui.frontVideo.endExternally();
+  await advance();
+  ui.endButton().click();
+  await advance();
+  rejectHeartbeat(new Error("live_broadcast_ended"));
+  await advance();
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
 });
 
 test("a stopped camera removes the live indicator but retains the end action", async () => {

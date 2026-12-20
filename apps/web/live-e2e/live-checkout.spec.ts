@@ -346,6 +346,53 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   expect(sends()).toHaveLength(2);
 });
 
+test("a failed verification during wallet preflight prevents dispatch until a fresh check", async ({page}) => {
+  const {visit} = checkout();
+  let finishBuy!: (hash: string) => void;
+  const walletPrompt = new Promise<string>(resolve => { finishBuy = resolve; });
+  const {sends} = await wallet(page, () => walletPrompt);
+  await visit(page, "payer", payment);
+  await button(page, "Review wallet order").click();
+  await button(page, "Connect wallet").click();
+  const reviewUrl = origin + "/api/live/payment-review/" + handle;
+  const confirmUrl = origin + "/api/live/payment-confirmation/" + handle;
+  const failCheck = async () => {
+    await page.route(confirmUrl, route => route.fulfill({status: 503, json: {}}), {times: 1});
+    await button(page, "Verify purchase").click();
+    await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
+  };
+
+  for (const action of ["Approve xBZZ", "Buy storage"]) {
+    await button(page, "Check wallet").click();
+    await expect(button(page, action)).toBeVisible();
+    const before = sends();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(reviewUrl, async route => { await held; await route.fallback(); }, {times: 1});
+    const started = page.waitForRequest(reviewUrl);
+    await button(page, action).click();
+    await started;
+    try { await failCheck(); } finally { release(); }
+    await expect(page.getByText(/Check the wallet again for an updated estimate|Approval sent/)).toBeVisible();
+    expect(sends()).toEqual(before);
+    await expect(button(page, action)).toHaveCount(0);
+
+    await page.route(confirmUrl, route => route.fulfill({
+      json: {handle, chainId: 100, phase: "waiting"},
+    }), {times: 1});
+    await button(page, "Verify purchase").click();
+    await button(page, "Check wallet").click();
+    await button(page, action).click();
+    await expect.poll(() => sends().length).toBe(before.length + 1);
+  }
+
+  // Verification cannot cancel a request the provider has already received.
+  try { await failCheck(); } finally { finishBuy(purchase); }
+  await expect(page.getByRole("link", {name:"Purchase transaction"}))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  expect(sends()).toHaveLength(2);
+});
+
 test("closing a review during a wallet purchase keeps the warning without inventing a receipt", async ({page}) => {
   const {visit} = checkout();
   let finish!: (value: string) => void;

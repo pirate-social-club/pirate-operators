@@ -39,7 +39,7 @@ export function LivePayerReview(props: PayerProps) {
       if (lifetime.signal.aborted) return;
       if (pending?.action === "buy") props.submitted(pending.hash);
       else if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
-      else setReviewed(order);
+      else if (!props.paused) setReviewed(order);
     } catch {
       if (!lifetime.signal.aborted)
         setNotice("Couldn’t verify this order. Sign in as the payer and check the payment.");
@@ -140,7 +140,7 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
         for (const [name, fn] of events) provider.on?.(name, fn);
         wallet = createRecoveryWallet({
           provider, payer: calls.payer, reviewed: props.order, readCurrent: props.refresh,
-          current, visible, signal: lifetime.signal,
+          current, visible, canSubmit: () => !props.paused, signal: lifetime.signal,
         });
       }
       const result = await wallet[action]();
