@@ -16,6 +16,13 @@ export default defineConfig({
     modulePreload: false,
     target: "es2022",
     rolldownOptions: {
+      // The mirror needs Button, Card and Type. Unused kit components do no
+      // setup on import. Keep stylesheet imports and app initialization intact.
+      treeshake: {
+        moduleSideEffects: [
+          { test: /\/@pirate\/web-solid-ui\/src\/(components|patterns)\/.*\.tsx?$/, sideEffects: false },
+        ],
+      },
       input: {
         entry: "src/client/entry.tsx",
         "document-v1": "src/styles/document-v1.css",

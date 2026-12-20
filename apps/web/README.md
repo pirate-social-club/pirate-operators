@@ -43,6 +43,24 @@ npm run check:reproducible  # two clean builds of the committed tree
 `npm run build` fails when the initial JavaScript exceeds 100,000 bytes gzip
 or when the frozen document stylesheet changes.
 
+## Static startup and interface language
+
+The static client uses Button, Card and Type through the shared adapter.
+Its Vite build can discard unused kit components and patterns. Keep setup
+code out of those modules and check this assumption on kit updates.
+`dist/budget.json` counts the boot loader and all initial JavaScript imports.
+Check the request count too. Each additional module needs a gateway read
+on a cold visit.
+
+`src/locale.ts` picks the interface language and direction before mount.
+The English and Arabic interface strings ship with the client. Resolving
+the language requires no extra fetch, cookie or gateway configuration.
+Published content keeps its own language and direction. If catalogs grow,
+keep first paint independent of a translation request. Load additional
+feature strings with the selected feature from the same release, with
+a local fallback. Check explicit and saved language choices, browser
+preferences, blocked storage and mixed directions on the mirror.
+
 ## What the build produces
 
 `dist/site` is the CAR's content. The release owns `/app`: the unhashed
