@@ -1,6 +1,8 @@
+import { createSignal } from "solid-js";
+import { expect, userEvent, within } from "storybook/test";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { ApprovalSummary, RecordRow } from "./setup-pages.tsx";
-import { CopyButton, SetupAlert, SetupKeyForm, SetupRail, SetupShell } from "./setup-shell.tsx";
+import { CopyButton, SetupAlert, SetupField, SetupKeyForm, SetupRail, SetupShell } from "./setup-shell.tsx";
 import { installRows, records } from "./setup-story-fixtures.ts";
 
 const meta = {
@@ -41,4 +43,28 @@ export const CredentialForm: Story = {
       />
     </div>
   ),
+};
+
+export const CommunityName: Story = {
+  render: () => {
+    const [name, setName] = createSignal("");
+    return (
+      <div class="max-w-[560px]">
+        <SetupField
+          label="Community name"
+          value={name()}
+          error={name().trim() ? undefined : "Enter a name."}
+          onInput={setName}
+        />
+      </div>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const field = canvas.getByRole("textbox", { name: "Community name" });
+    await expect(canvas.getByText("Enter a name.")).toBeVisible();
+    await userEvent.type(field, "Harbor Collective");
+    await expect(field).toHaveValue("Harbor Collective");
+    await expect(canvas.queryByText("Enter a name.")).not.toBeInTheDocument();
+  },
 };
