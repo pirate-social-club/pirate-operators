@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, within } from "storybook/test";
+import { TransactionLink } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
 import type { LiveBroadcastView, LiveSetupView } from "../../../../packages/community/live.ts";
 
@@ -64,11 +65,24 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-function LiveBroadcastFixture() {
+function LiveBroadcastFixture(props: { failure?: "encoder" | "takeover" }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
-      <LiveBroadcastFlow onClose={() => undefined} ports={ports()} />
+      <LiveBroadcastFlow onClose={() => undefined}
+        initialSetup={props.failure ? setup : undefined}
+        purchaseLink={props.failure
+          ? () => <TransactionLink label="Purchase" hash={"0x" + "6".repeat(64)} />
+          : undefined}
+        ports={{
+          ...ports(),
+          checkCapture: async () => {
+            if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
+          },
+          heartbeat: async () => {
+            if (props.failure === "takeover") throw new Error("live_capture_changed");
+          },
+        }} />
     </main>
   );
 }
@@ -156,5 +170,34 @@ export const DesktopEnded: Story = {
     const canvas = await goLive(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "End live" }));
     await canvas.findByText("Live ended");
+  },
+};
+
+export const CaptureUnavailable: Story = {
+  name: "Unsupported browser after checkout",
+  args: { failure: "encoder" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "Go live" });
+    await expect(start).toBeEnabled();
+    await userEvent.click(start);
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Don’t pay again.");
+    await expect(canvas.queryByRole("button", { name: "Go live" })).toBeNull();
+    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
+      "href", "https://gnosisscan.io/tx/0x" + "6".repeat(64),
+    );
+    await expect(canvas.getByRole("button", { name: "Close" })).toBeEnabled();
+  },
+};
+
+export const CameraReplaced: Story = {
+  name: "Stream moved to another camera",
+  args: { failure: "takeover" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Go live" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("This camera is no longer broadcasting.");
+    await expect(canvas.queryByRole("button", { name: "End live" })).toBeNull();
+    await expect(canvas.getByRole("button", { name: "Close" })).toBeEnabled();
   },
 };

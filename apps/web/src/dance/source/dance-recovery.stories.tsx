@@ -1,4 +1,3 @@
-// Additional UNRUN assertions; original c7 stories/assertions remain intact.
 import { within } from "storybook/test";
 import {
   DanceRepairStory,
@@ -9,7 +8,7 @@ export default {
   title: "Dance/Flows/Regressions/Recovery",
   // The tier lives in metadata so the sidebar can group feature-first.
   tags: ["flow"],
-  parameters: { layout: "fullscreen", docs: { description: { component: "Engineering recovery/denial extensions have no exact Paper frame. Hidden fixture diagnostics are programmatic regression ports, not product controls. Real native video fixture, explicit A endpoint, denial and Blob URL assertions remain. Phone390x844 and exact desktop1280x800 captures require separate review." } } },
+  parameters: { layout: "fullscreen", docs: { description: { component: "Check how a recording survives a lost reply, a retry or a change of account. Simulated responses let you review recovery without uploading a recording." } } },
 };
 const render = (mode: RepairStoryMode) => () => (
   <DanceRepairStory mode={mode} />

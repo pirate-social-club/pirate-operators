@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 525 stories. The app owns 286 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 527 stories. The app owns 288 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -15,9 +15,9 @@ Counts come from the built Storybook index. The first three columns count tier t
 | Community | 30 | 19 | 23 | 27 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
-| Live | 3 | 10 | 0 | 13 |
+| Live | 3 | 12 | 0 | 15 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 105 | 113 | 68 | 157 |
+| Total | 105 | 115 | 68 | 159 |
 
 Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -113,8 +113,8 @@ The focused gate is distinct from the supervised catalog audit. The full review 
 
 ## Remaining coverage
 
-The signed-out payment example shows a sample quote with a real contract address. Never send funds to it. The host examples render `LiveOrder` in a sample setup screen. They cover verification of a recorded purchase, a failed check and retrying a failed order lookup. The examples never open a wallet or submit a payment. Initial recovery in `PaidLiveHost` needs a separate integration check.
+The signed-out payment example shows a sample quote with a real contract address. Never send funds to it. The host examples render `LiveOrder` in a sample setup screen. They cover verification of a recorded purchase, a failed check and retrying a failed order lookup. The examples never open a wallet or submit a payment. The checkout browser tests cover recovery in `PaidLiveHost` and a forced encoder refusal. The broadcast examples show how to leave after a refusal or device takeover. The host mount supplies the purchase link. The examples use a sample transaction. A confirmed End before any media arrives still needs a server recovery path.
 
-Paper shows viewer counts on the host and watch screens. Neither screen displays a count in the app. The watch stories use local post metadata. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. Owner videos, video moderation and study publication status still need stories.
+The viewer count and Add a cause action in Paper are planned. The host and watch screens have no viewer count in the app. The watch stories use local post metadata. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. Owner videos, video moderation and study publication status still need stories.
 
 The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. Expand wallet send and claim recovery scenarios separately. Real devices, live providers, production accounts and transactions need their own acceptance checks.

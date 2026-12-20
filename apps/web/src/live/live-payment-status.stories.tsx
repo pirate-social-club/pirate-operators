@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { sponsorReview, type MountedFunding } from "../media/live-storage-review.ts";
-import type { LiveCheckout } from "./live-checkout.ts";
+import { CheckoutUnavailable, type LiveCheckout } from "./live-checkout.ts";
 import { Button } from "../design-system.ts";
 import { LiveOrder, LivePaymentPage, ShareLink } from "./live-payment-status.tsx";
 
@@ -32,6 +32,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
     throw new Error("This example only reads and verifies a recorded purchase.");
   };
   let attempts = 0;
+  let checks = 0;
   const client: LiveCheckout = {
     create: unexpected,
     reserve: unexpected,
@@ -44,7 +45,7 @@ function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: b
     },
     confirm: async (order, hash) => {
       if (order !== handle || hash !== purchase) return unexpected();
-      if (props.failVerification) throw new Error("Verification unavailable");
+      if (props.failVerification && checks++ === 0) throw new CheckoutUnavailable(503);
       return { phase: "ready", tx: purchase, validUntilMs: Date.now() + 60_000 };
     },
   };
@@ -150,7 +151,7 @@ export const VerificationFailed: StoryObj<typeof meta> = {
     const verify = await canvas.findByRole("button", { name: "Verify purchase" });
     await userEvent.click(verify);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Couldn’t verify this purchase. Only the host or payer can check it.",
+      "We couldn’t check the purchase. Verify it again before making another payment.",
     );
     await expect(verify).toBeEnabled();
     await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
