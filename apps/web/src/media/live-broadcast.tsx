@@ -1,3 +1,4 @@
+import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   Button,
@@ -23,6 +24,8 @@ import type {
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 
+export class LiveStorageCheckFailed extends Error {}
+
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
   readonly audio?: boolean;
@@ -37,6 +40,8 @@ export interface LiveBroadcastPorts {
   readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
+  /** No camera access for an invitation check. Use the actual tracks at start. */
+  readonly checkCapture?: (stream?: MediaStream) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
     upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
@@ -50,6 +55,7 @@ export interface LiveBroadcastFlowProps {
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
+  readonly purchaseLink?: () => JSX.Element;
   /** An interrupted paid host can only resume the original post. */
   readonly resumeHost?: ActiveLiveHost;
 }
@@ -93,6 +99,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
   const [busy, setBusy] = createSignal(false);
+  const [startFailure, setStartFailure] = createSignal("");
+  function blockStart(message: string) {
+    stream()?.getTracks().forEach(track => track.stop());
+    setStream(null);
+    setStartFailure(message);
+  }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
@@ -320,7 +332,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
-    if (busy() || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
+    if (startFailure() || busy() || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
       setError("Camera or microphone access is off.");
       return;
@@ -329,15 +341,41 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setBusy(true);
     setError("");
     try {
+      try {
+        if (ports.checkCapture) await ports.checkCapture(currentStream);
+      } catch (failure) {
+        if (disposed) return;
+        const reason = failure instanceof Error ? failure.message : "";
+        if (reason === "live_capture_capability_unavailable") {
+          blockStart(props.initialSetup
+            ? "This browser can’t stream video. Open Live on another device with the same account. Don’t pay again."
+            : "This browser can’t stream video. Try another browser.");
+          return;
+        }
+        setError(reason === "live_capture_requires_camera_and_microphone"
+          ? "The camera or microphone stopped. Close Live and open it again."
+          : "Couldn’t load the recorder. Check your connection and try again.");
+        void refreshActive();
+        return;
+      }
+      if (disposed) return;
       let started: LiveBroadcastView;
       if (prior && ports.resume) {
         started = await ports.resume(prior);
       } else {
         const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+        if (disposed) return;
         setSetup(current);
         const response = await ports.goLive(current.id);
         setSetup(response.setup);
         started = response.broadcast;
+      }
+      // A duplicate start can return the original broadcast even after End.
+      if (started.state !== "live") {
+        blockStart(props.initialSetup
+          ? "This stream has ended. Don’t pay again."
+          : "This stream has ended. Close Live to start a new stream.");
+        return;
       }
       let session: LiveCaptureSession;
       try {
@@ -346,9 +384,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           upload: (path, body, metadata) => ports.uploadFile(started.id, path, body, metadata),
         });
       } catch (captureError) {
-        if (prior) await ports.heartbeat?.(started.id, true).catch(() => undefined);
-        else await ports.endBroadcast(started.id).catch(() => undefined);
-        throw captureError;
+        if (prior) {
+          await ports.heartbeat?.(started.id, true).catch(() => undefined);
+          throw captureError;
+        }
+        const ended = await ports.endBroadcast(started.id).catch(() => undefined);
+        if (disposed) return;
+        // If End was not confirmed, keep this page’s capture ID for retry.
+        if (ended?.state !== "ended") {
+          setError("Recording couldn’t start. Try again here.");
+          return;
+        }
+        blockStart(props.initialSetup
+          ? "Recording couldn’t start. Don’t pay again."
+          : "Recording couldn’t start. Close Live and try again.");
+        return;
       }
       if (disposed) {
         session.error.catch(() => undefined);
@@ -359,8 +409,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setCapture(session);
       setBroadcast(started);
       props.onGoLive?.(started);
-    } catch {
-      setError(prior ? "Couldn’t resume. Check the other page and try again." : "The live could not be started safely.");
+    } catch (failure) {
+      if (disposed) return;
+      if (!prior && failure instanceof Error && ["live_capture_changed", "live_capture_expired"].includes(failure.message)) {
+        blockStart(props.initialSetup
+          ? "This camera can no longer start the stream. Don’t pay again."
+          : "This camera can no longer start the stream. Close Live and try again.");
+        return;
+      }
+      setError(failure instanceof LiveStorageCheckFailed
+        ? "Couldn’t check the purchase. Nothing started. Try again."
+        : prior ? "Couldn’t resume. Check the other page and try again." : "Couldn’t start the stream. Try again.");
       if (!broadcast()) void refreshActive();
     } finally {
       setBusy(false);
@@ -396,6 +455,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     video = element;
     element.srcObject = stream();
   };
+  const warning = (message: string) => (
+    <div role="alert" class="grid gap-2">
+      <FormNote tone="warning">{message}</FormNote>
+    </div>
+  );
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"
@@ -557,8 +621,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </header>
       <Show when={error()}>
         {(message) => (
-          <div class="absolute inset-x-4 top-20 z-20">
-            <FormNote tone="warning">{message()}</FormNote>
+          <div class="absolute inset-x-4 top-32 z-20 rounded-xl bg-background px-4 py-3">
+            {warning(message())}
           </div>
         )}
       </Show>
@@ -588,7 +652,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         {closeButton()}
         <Type as="h2" variant="h2">Live</Type>
       </header>
-      <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
+      <Show when={error()}>{(message) => warning(message())}</Show>
       <Show
         when={!broadcast()}
         fallback={
@@ -609,8 +673,19 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
 
   return (
     <>
-      <Show when={phone()} fallback={desktopSurface()}>
-        {mobileSurface()}
+      <Show when={startFailure()} fallback={
+        <Show when={phone()} fallback={desktopSurface()}>{mobileSurface()}</Show>
+      }>
+        {message => (
+          <section aria-label="Live" class="mx-auto grid w-full max-w-lg gap-4 rounded-2xl bg-card p-5 text-foreground">
+            <Type as="h2" variant="h2">Live</Type>
+            {warning(message())}
+            {props.purchaseLink?.()}
+            <Button ref={(button: HTMLElement) => queueMicrotask(() => {
+              if (button.isConnected) button.focus();
+            })} onClick={props.onClose} type="button">Close</Button>
+          </section>
+        )}
       </Show>
       <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
         <ModalContent

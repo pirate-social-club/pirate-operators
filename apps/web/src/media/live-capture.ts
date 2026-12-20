@@ -51,16 +51,16 @@ function segmentTiming(text: string, path: string) {
   return duration + "," + date;
 }
 
-/** Starts browser-owned live HLS/CMAF capture from the already-previewed
- * camera stream. File writes are uploaded in completion order; playlist updates
- * therefore cannot overtake the init or media segment they name. */
-export async function startLiveCapture(
-  options: LiveCaptureOptions,
-): Promise<LiveCaptureSession> {
-  const video = options.stream.getVideoTracks()[0];
-  const audio = options.stream.getAudioTracks()[0];
-  if (!video || !audio) throw new Error("live_capture_requires_camera_and_microphone");
-  const settings = video.getSettings();
+// Before a host shares an invitation there are no media tracks. Use the
+// requested preview settings, then check the actual tracks before admission.
+async function encodingPlan(
+  options: Partial<Omit<LiveCaptureOptions, "upload">>,
+) {
+  const video = options.stream?.getVideoTracks()[0];
+  const audio = options.stream?.getAudioTracks()[0];
+  if (options.stream && (!video || !audio || video.readyState === "ended" || audio.readyState === "ended"))
+    throw new Error("live_capture_requires_camera_and_microphone");
+  const settings = video?.getSettings() ?? {};
   const width = settings.width ?? 1280;
   const height = settings.height ?? 720;
   const pixels = width * height;
@@ -74,7 +74,7 @@ export async function startLiveCapture(
   const audioBitrate = options.audioBitrate ?? 96_000;
   const videoQuality = new Quality({ bitrate: videoBitrate, bitrateMode: "constant" });
   const audioQuality = new Quality({ bitrate: audioBitrate });
-  const audioSettings = audio.getSettings();
+  const audioSettings = audio?.getSettings() ?? {};
   if (
     !globalThis.isSecureContext ||
     !(await canEncodeVideo("avc", {
@@ -91,6 +91,23 @@ export async function startLiveCapture(
     }))
   )
     throw new Error("live_capture_capability_unavailable");
+  return { videoQuality, audioQuality, profile };
+}
+
+export async function checkLiveCapture(stream?: MediaStream): Promise<void> {
+  await encodingPlan({ stream });
+}
+
+/** Starts browser-owned live HLS/CMAF capture from the already-previewed
+ * camera stream. File writes are uploaded in completion order; playlist updates
+ * therefore cannot overtake the init or media segment they name. */
+export async function startLiveCapture(
+  options: LiveCaptureOptions,
+): Promise<LiveCaptureSession> {
+  const video = options.stream.getVideoTracks()[0];
+  const audio = options.stream.getAudioTracks()[0];
+  if (!video || !audio) throw new Error("live_capture_requires_camera_and_microphone");
+  const { videoQuality, audioQuality, profile } = await encodingPlan(options);
 
   const uploaded: string[] = [];
   let bytes = 0;

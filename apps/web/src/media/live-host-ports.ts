@@ -15,6 +15,10 @@ export function browserLivePorts(csrf: () => string): LiveBroadcastPorts {
         audio: options?.audio ?? true,
       }),
     ...liveClient(csrf),
+    checkCapture: async (stream) => {
+      const { checkLiveCapture } = await import("./live-capture.ts");
+      await checkLiveCapture(stream);
+    },
     startCapture: async (input) => {
       const { startLiveCapture } = await import("./live-capture.ts");
       return startLiveCapture(input);

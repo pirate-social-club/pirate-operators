@@ -1,7 +1,8 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button, Input } from "../design-system.ts";
-import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
+import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
+import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { CheckoutUnavailable, liveCheckout } from "./live-checkout.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
@@ -30,7 +31,7 @@ function PaidLiveHost(props: HostProps) {
   const client = liveCheckout(currentToken, lifetime.signal);
   const ports = browserLivePorts(currentToken);
   const [title, setTitle] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
@@ -43,6 +44,9 @@ function PaidLiveHost(props: HostProps) {
     if (busy()) return;
     setBusy(true);
     setProblem("");
+    await run(action);
+  }
+  async function run(action: () => Promise<void>) {
     try { await action(); }
     catch {
       if (!lifetime.signal.aborted) setProblem("Couldn’t check live storage. Try again before starting.");
@@ -73,8 +77,17 @@ function PaidLiveHost(props: HostProps) {
     }
     setLoaded(true);
   }
-  void perform(() => recover(true));
+  void run(() => recover(true));
 
+  // A host may reserve on one device and broadcast on another. This check
+  // never asks for camera access and must not block an existing reservation.
+  const [notice, setNotice] = createSignal("");
+  void ports.checkCapture?.().catch(failure => {
+    if (lifetime.signal.aborted) return;
+    setNotice(failure instanceof Error && failure.message === "live_capture_capability_unavailable"
+      ? "This browser may not stream video. Check the device you’ll stream from before paying."
+      : "Couldn’t check this browser. Check your streaming device before paying.");
+  });
   async function create() {
     const text = title().trim();
     if (!text) return;
@@ -93,15 +106,20 @@ function PaidLiveHost(props: HostProps) {
     // for this setup even if the preview has been open for several minutes.
     const setup = "setup" in allowed ? allowed.setup : undefined;
     return <LiveBroadcastFlow onClose={props.onClose} initialSetup={setup}
+      purchaseLink={"setup" in allowed ? () => <TransactionLink label="Purchase" hash={allowed.tx} /> : undefined}
       resumeHost={"active" in allowed ? allowed.active : undefined}
       ports={{
         ...ports,
         createSetup: async () => { throw new CheckoutUnavailable(); },
         async goLive(id) {
           if (!("setup" in allowed) || allowed.setup.id !== id) throw new CheckoutUnavailable();
-          const result = await client.confirm(allowed.handle, allowed.tx);
-          if (result.phase !== "ready") throw new CheckoutUnavailable();
-          currentToken();
+          try {
+            const result = await client.confirm(allowed.handle, allowed.tx);
+            if (result.phase !== "ready") throw new CheckoutUnavailable();
+            currentToken();
+          } catch {
+            throw new LiveStorageCheckFailed();
+          }
           return ports.goLive(id);
         },
       }} />;
@@ -118,6 +136,7 @@ function PaidLiveHost(props: HostProps) {
           <p role="status">Checking for an existing stream…</p>
         </Show>
       }>
+        <Show when={notice()}><p role="status">{notice()}</p></Show>
         <Show when={reservation()} keyed fallback={
           <Show when={invitation()} keyed fallback={
             <>

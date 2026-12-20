@@ -141,6 +141,11 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(page.getByLabel("Live title")).toHaveValue("Evening session");
   await expect(button(page, "Go live")).toBeEnabled();
   expect(state.camera).toBe(1);
+  await page.route(origin + "/api/live/payment-confirmation/" + handle,
+    route => route.fulfill({status: 503, json: {}}), {times: 1});
+  await button(page, "Go live").click();
+  await expect(page.getByRole("alert")).toContainText("Couldn’t check the purchase. Nothing started.");
+  expect(store.broadcasts.size).toBe(0);
   await button(page, "Go live").click();
   await expect.poll(() => store.broadcasts.size).toBe(1);
   expect(store.setups.size).toBe(1);
@@ -387,4 +392,40 @@ test("a pending purchase stays visible across expiry, verification errors and re
   await expect(page.getByText(/Preparing storage/)).toBeVisible();
   await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(pay).toHaveCount(0);
+});
+
+test("an unsupported host can share a reservation but cannot start or spend it", async ({page}) => {
+  const {visit, calls, state, store} = checkout();
+  await page.addInitScript(() => {
+    VideoEncoder.isConfigSupported = async config => ({supported: false, config});
+  });
+  await visit(page, "host", origin);
+  await button(page, "Post").click();
+  await expect(page.getByText(/This browser may not stream/)).toBeVisible();
+  await page.getByLabel("Live title").fill("Evening session");
+  await button(page, "Create invitation").click();
+  await button(page, "Reserve for myself").click();
+  await button(page, "Show payment link").click();
+  await expect(page.getByLabel("Payment link")).toHaveValue(payment);
+  await page.reload();
+  await expect(page.getByText(/This browser may not stream/)).toBeVisible();
+  expect(state.camera).toBe(0);
+  state.ready = true;
+  await button(page, "Verify purchase").click();
+  await button(page, "Open camera").click();
+  const start = button(page, "Go live");
+  await expect(start).toBeEnabled();
+  const before = calls.length;
+  await start.click();
+  await expect(page.getByRole("alert")).toContainText("This browser can’t stream video");
+  await expect(page.getByRole("link", {name: "Purchase transaction"}))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  await expect(start).toHaveCount(0);
+  expect(calls.slice(before).filter(call => call.includes(" POST "))).toEqual([]);
+  expect(store.broadcasts.size).toBe(0);
+  expect(store.setups.size).toBe(1);
+  await expect(button(page, "Close")).toBeFocused();
+  await button(page, "Close").click();
+  await button(page, "Post").click();
+  await expect(page.getByLabel("Payment link")).toHaveValue(payment);
 });
