@@ -32,6 +32,7 @@ const checks = [
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],
   ["shell-flows-nowplayingbar-planned--browsing", 390],
+  ["shell-flows-nowplayingbar-planned--community-feed", 320],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],

@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 529 stories. The app owns 290 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 530 stories. The app owns 291 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -11,13 +11,13 @@ Counts come from the built Storybook index. The first three columns count tier t
 | Studying | 14 | 0 | 14 | 20 |
 | Karaoke | 11 | 13 | 7 | 20 |
 | Wallet | 16 | 0 | 0 | 13 |
-| Shell | 31 | 17 | 10 | 29 |
+| Shell | 31 | 18 | 10 | 30 |
 | Community | 30 | 19 | 23 | 27 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
 | Live | 3 | 12 | 0 | 15 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 105 | 117 | 68 | 161 |
+| Total | 105 | 118 | 68 | 162 |
 
 Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -55,7 +55,9 @@ Play uses the filled `IconPlay` from the shared kit. Review the sizes and colour
 
 In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open Harbor Lights to vote, comment and view activity rewards while Signal at Dawn continues playing. On phones the player sits above the comment box in place of the tabs. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar.
 
-The library, For You and the player title all open the planned member view of `SongDetailScreen`. The same audio session follows the song. Votes reset when the post closes. Comments stay with their song until the story reloads. Reply has no handler. The bar, artist credit and page transitions are examples. Wallet, Profile, community and activity destinations are placeholders. Scrolling past the active card, real route changes, recording and activity handoffs still need app coverage.
+In Scroll through a community, scroll past Signal at Dawn. The bar takes over when the song’s Play or Pause button leaves the viewport. Scroll back to use the card again. The same handoff works in a long comment thread. Tapping the bar title there returns to the song controls. Back restores your reading position. The bar closes when the song ends. No other track starts.
+
+The library, community feed, For You and the player title open the planned member view of `SongDetailScreen`. Select the community name to visit its feed. The same audio session follows the song. Votes reset when the post closes. Comments stay with their song until the story reloads. Reply has no handler. The bar, artist credit and page transitions are examples. Wallet, Profile and activity destinations are placeholders. The app still needs coverage for real route changes, window scrolling, recording and activity handoffs.
 
 ## Paper links
 

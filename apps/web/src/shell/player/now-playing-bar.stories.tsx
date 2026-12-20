@@ -10,6 +10,8 @@ import {
 import { MediaFeed } from "../../media/MediaFeed.tsx";
 import { NotificationsPage } from "../notifications-page.tsx";
 import { publicPlaybackAccess } from "../playback-access.ts";
+import type { CommunityPost } from "../reference/community-model.ts";
+import { CommunityPageShell } from "../reference/community-page-shell.tsx";
 import { AppSidebar } from "../reference/app-sidebar.tsx";
 import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-footer-nav.tsx";
 import { primaryNavigation } from "../reference/navigation-model.ts";
@@ -27,7 +29,7 @@ const meta = {
   parameters: {
     layout: "fullscreen",
     docs: { description: { component:
-      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Open a song, switch to For You and come back to resume. The bar, artist credit, voting and comments are planned. Votes reset on leaving the post. New comments stay in this preview until reload.",
+      "Paper Parts/Songs/NowPlayingBar. The app player runs a silent local recording. Scroll past the current song in a community or its comments. Select the player title to find it again. For You pauses playback. The bar, artist credit, voting and comments are planned. Votes reset on leaving the post. New comments stay in this preview until reload.",
     } },
   },
 } satisfies Meta;
@@ -46,8 +48,38 @@ const songs: LibrarySong[] = [
   first,
   { ...first, id: "sessions", title: "Signal at Dawn (Live from the Harbor Sessions)" },
 ].map(song => ({ ...song, songPath: song.id }));
+const communityOf = (song: LibrarySong) => song.community ?? "Harbor Collective";
+const catalog: LibrarySong[] = [
+  ...songs,
+  ...["Breakwater", "In the Shallows", "The Crossing", "Beacon", "Homeward", "Last Ferry"].map(
+    (title, i) => ({ id: "coast-" + i, title, artist: first.artist }),
+  ),
+];
 const readAudio = async () => publicPlaybackAccess("/storybook/player-silence.flac");
 const tabs = primaryNavigation.map(({ id, label }) => ({ id, label, iconKind: id }));
+
+function songPost(song: LibrarySong): CommunityPost {
+  return {
+    id: song.id, kind: "song", title: song.title, mediaTitle: song.title,
+    mediaArtist: song.artist, mediaSrc: song.artwork, readPlayback: readAudio,
+    authorHandle: "wavemaker", authorPersonaId: "wavemaker",
+    body: song.id === first.id ? "Recorded at first light." : song.id === "harbor" ? "Late-night loop, take two." : "",
+  };
+}
+
+function commentsFor(song: LibrarySong): PostComment[] {
+  const comments = [songPostComment(song.title)];
+  if (song.id !== first.id) return comments;
+  return comments.concat([
+    ["lowtide", "Is there a longer version of the intro?"],
+    ["harbor.8s28", "I heard this on the first ferry out this morning."],
+    ["daybreak", "That bass line at the end of the second verse!"],
+    ["southwind", "The harmonies sound so good on headphones."],
+    ["seaglass", "I keep coming back to the last chorus."],
+  ].map(([authorHandle, body], i) => ({
+    id: "dawn-" + i, authorHandle, authorPersonaId: authorHandle, body, ageLabel: "2h", voteCount: 0,
+  })));
+}
 
 function PlayerBar(props: {
   song: LibrarySong;
@@ -93,13 +125,23 @@ function PlayerBar(props: {
   );
 }
 
-function ListeningSession() {
+type Page =
+  | { kind: "song"; song: LibrarySong }
+  | { kind: "community"; name: string }
+  | { kind: "outside"; label: string };
+
+function ListeningSession(props: { startInCommunity?: boolean }) {
   const playback = useSongPlayback()!;
   const [tab, setTab] = createSignal<FooterNavItemId>("songs");
-  const [pages, setPages] = createSignal<LibrarySong[]>([]);
-  const detail = () => pages().at(-1);
+  const [page, setPage] = createSignal<Page | undefined>(
+    props.startInCommunity ? { kind: "community", name: communityOf(first) } : undefined,
+  );
+  const detail = () => { const p = page(); return p?.kind === "song" ? p.song : undefined; };
+  const community = () => { const p = page(); return p?.kind === "community" ? p.name : undefined; };
+  const outside = () => { const p = page(); return p?.kind === "outside" ? p.label : undefined; };
+  const history: { page?: Page; top: number; opener: Element | null }[] = [];
   const [threads, setThreads] = createSignal<Record<string, readonly PostComment[]>>(
-    Object.fromEntries(songs.map(song => [song.id, [songPostComment(song.title)]])),
+    Object.fromEntries(catalog.map(song => [song.id, commentsFor(song)])),
   );
   const comment = (id: string, body: string) => setThreads(prev => ({
     ...prev,
@@ -108,10 +150,65 @@ function ListeningSession() {
       ageLabel: "now", body, voteCount: 0,
     }, ...prev[id]],
   }));
-  const [outside, setOutside] = createSignal<string>();
-  const onForYou = () => tab() === "home" && !detail();
+  const onForYou = () => tab() === "home" && !page();
+  const activeTab = () => community() ? "none" : tab();
   let content!: HTMLDivElement;
-  const focusPage = () => requestAnimationFrame(() => {
+  const currentSong = () => catalog.find(song => song.id === playback.active()?.postId);
+  const control = (id: string) =>
+    content.querySelector<HTMLButtonElement>(`[data-song-player="${id}"] button[aria-busy]`);
+  const [inline, setInline] = createSignal(false, { ownedWrite: true });
+  const showBar = () => !outside() && !onForYou() && !inline();
+
+  // The fixed phone header masks part of the scroll area. Follow the actual
+  // Play button, including when the feed switches between Feed and Songs.
+  createEffect(() => [playback.active(), page()] as const, ([track, current]) => {
+    if (!track || !current || current.kind === "outside") {
+      setInline(false);
+      return;
+    }
+    let wasVisible = false;
+    const measure = () => {
+      const button = control(track.postId);
+      const bounds = button?.getBoundingClientRect();
+      const header = content.querySelector("main header")?.getBoundingClientRect();
+      const viewport = content.getBoundingClientRect();
+      const center = bounds && bounds.top + bounds.height / 2;
+      const visible = center !== undefined && center > Math.max(viewport.top, header?.bottom ?? 0)
+        && center < viewport.bottom;
+      if (visible && document.activeElement?.closest('[aria-label="Song player"]')) {
+        button?.focus({ preventScroll: true });
+      }
+      // Keep the last reply in view when End or a fast scroll reveals the bar.
+      const top = content.scrollTop;
+      if (wasVisible && !visible && top > 0 && top + content.clientHeight >= content.scrollHeight - 1) {
+        requestAnimationFrame(() => {
+          if (content.scrollTop === top) content.scrollTop = content.scrollHeight;
+        });
+      }
+      wasVisible = visible;
+      setInline(visible);
+    };
+    const resize = new ResizeObserver(measure);
+    resize.observe(content);
+    const main = content.querySelector("main");
+    if (main) resize.observe(main);
+    content.addEventListener("scroll", measure);
+    measure();
+    return () => {
+      resize.disconnect();
+      content.removeEventListener("scroll", measure);
+    };
+  });
+
+  const focusPage = (top?: number, opener?: Element | null, songId?: string) => requestAnimationFrame(() => {
+    if (top !== undefined) content.scrollTop = top;
+    const target = opener && content.contains(opener) ? opener
+      : opener instanceof HTMLAnchorElement && songId && community()
+        ? content.querySelector(`a[href="/#song-${songId}"]`) : null;
+    if (target instanceof HTMLElement && target.getClientRects().length) {
+      target.focus({ preventScroll: true });
+      return;
+    }
     const main = content.querySelector("main");
     if (main) {
       main.tabIndex = -1;
@@ -119,29 +216,32 @@ function ListeningSession() {
       main.focus({ preventScroll: true });
     }
   });
-  const currentSong = () => songs.find(song => song.id === playback.active()?.postId);
-  const showBar = () => !outside() && !onForYou() && detail()?.id !== playback.active()?.postId;
+  const visit = (next: Page) => {
+    history.push({ page: page(), top: content.scrollTop, opener: document.activeElement });
+    setPage(next);
+    focusPage(0);
+  };
   const open = (id: string) => {
-    const song = songs.find(item => item.id === id);
+    const song = catalog.find(item => item.id === id);
     if (!song) return;
-    content.scrollTop = 0;
-    setPages(prev => [...prev, song]);
-    focusPage();
+    if (detail()?.id === id) {
+      content.scrollTop = 0;
+      control(id)?.focus({ preventScroll: true });
+    } else visit({ kind: "song", song });
   };
   const back = () => {
-    if (outside()) setOutside(undefined);
-    else setPages(prev => prev.slice(0, -1));
-    focusPage();
+    const songId = detail()?.id;
+    const previous = history.pop();
+    setPage(previous?.page);
+    focusPage(previous?.top ?? 0, previous?.opener, songId);
   };
   const navigate = (next: FooterNavItemId) => {
-    setOutside(undefined);
-    setPages([]);
+    history.length = 0;
+    setPage(undefined);
     setTab(next);
+    content.scrollTop = 0;
   };
-  const previewOutside = (label: string) => {
-    setOutside(label);
-    focusPage();
-  };
+  const previewOutside = (label: string) => visit({ kind: "outside", label });
   const close = () => {
     playback.stop();
     focusPage();
@@ -182,12 +282,12 @@ function ListeningSession() {
 
   return (
     <div class="flex h-dvh overflow-hidden bg-background text-foreground">
-      <AppSidebar class="hidden md:flex" primaryItems={tabs} activeItemId={tab()}
+      <AppSidebar class="hidden md:flex" primaryItems={tabs} activeItemId={activeTab()}
         onNavigate={id => navigate(id as FooterNavItemId)} />
       {/* The fixed phone composer replaces the tabs. Reserve its field, padding and divider below the player. */}
       <div class={cn(
         "flex min-w-0 flex-1 flex-col",
-        detail() && !outside() && "pb-[calc(4.5rem+1px+env(safe-area-inset-bottom))] md:pb-0",
+        detail() && "pb-[calc(4.5rem+1px+env(safe-area-inset-bottom))] md:pb-0",
       )}>
         <div ref={el => { content = el; }} class="min-h-0 flex-1 overflow-y-auto">
           <Switch>
@@ -200,22 +300,17 @@ function ListeningSession() {
             </Match>
             <Match when={detail()} keyed>
               {song => {
-                const community = song.community ?? "Harbor Collective";
+                const name = communityOf(song);
                 const activities = songEarnActivities(song.id).map(activity => ({
                   ...activity, onClick: () => previewOutside(activity.label),
                 }));
                 return (
                   <SongDetailScreen
                     mainClass="pb-5"
-                    communityName={community}
-                    onOpenCommunity={() => previewOutside(community)}
+                    communityName={name}
+                    onOpenCommunity={() => visit({ kind: "community", name })}
                     onBack={back}
-                    post={{
-                      id: song.id, kind: "song", title: song.title, mediaTitle: song.title,
-                      mediaArtist: song.artist, mediaSrc: song.artwork, readPlayback: readAudio,
-                      authorHandle: "wavemaker", authorPersonaId: "wavemaker",
-                      body: song.id === first.id ? "Recorded at first light." : song.id === "harbor" ? "Late-night loop, take two." : "",
-                    }}
+                    post={songPost(song)}
                     ageLabel="2h" voteCount={18} giftCount={activities.length} earnActivities={activities}
                     comments={threads()[song.id]} commentCount={threads()[song.id].length}
                     commentComposer={{
@@ -226,8 +321,23 @@ function ListeningSession() {
                 );
               }}
             </Match>
-            <Match when={tab() === "songs"}>
-              <YourSongsPage songs={songs} navigate={open} />
+            <Match when={community()} keyed>
+              {name => (
+                <div onClick={event => {
+                  const link = (event.target as Element).closest<HTMLAnchorElement>('a[href^="/#song-"]');
+                  if (!link) return;
+                  event.preventDefault();
+                  open(link.hash.slice("#song-".length));
+                }}>
+                  <CommunityPageShell
+                    community={{
+                      id: name, name, description: "New recordings and songs from the community.",
+                      posts: catalog.filter(song => communityOf(song) === name).map(songPost),
+                    }}
+                    onBack={back}
+                  />
+                </div>
+              )}
             </Match>
             <Match when={tab() === "notifications"}><NotificationsPage /></Match>
             <Match when={tab() === "home"}>
@@ -250,6 +360,11 @@ function ListeningSession() {
               </main>
             </Match>
           </Switch>
+          <Show when={tab() === "songs"}>
+            <div hidden={!!page()}>
+              <YourSongsPage songs={songs} navigate={open} />
+            </div>
+          </Show>
         </div>
         <Show when={showBar() && currentSong()} keyed>
           {song => <PlayerBar song={song} track={playback.active()!}
@@ -257,7 +372,7 @@ function ListeningSession() {
         </Show>
         <Show when={!detail()}>
           <MobileFooterNav class={onForYou() ? "" : "relative shrink-0"}
-            signedIn activeItem={tab()} onHomeClick={() => navigate("home")}
+            signedIn activeItem={activeTab()} onHomeClick={() => navigate("home")}
             onSongsClick={() => navigate("songs")} onNotificationsClick={() => navigate("notifications")}
             onWalletClick={() => navigate("wallet")} onProfileClick={() => navigate("profile")} />
         </Show>
@@ -266,15 +381,15 @@ function ListeningSession() {
   );
 }
 
-const render = () => (
+const renderSession = (startInCommunity = false) => (
   <SongPlaybackProvider scopeKey="story:listen">
-    <ListeningSession />
+    <ListeningSession startInCommunity={startInCommunity} />
   </SongPlaybackProvider>
 );
 
 export const Browsing: Story = {
   name: "Keep listening",
-  render,
+  render: () => renderSession(),
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     const player = within(await page.findByRole("region", { name: "Song player" }));
@@ -288,7 +403,7 @@ export const Browsing: Story = {
 
 export const ReturnFromVideo: Story = {
   name: "Return from For You",
-  render,
+  render: () => renderSession(),
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     await page.findByRole("button", { name: "Pause Signal at Dawn" });
@@ -317,5 +432,26 @@ export const ReturnFromVideo: Story = {
     await expect(page.queryByText("Love the intro.")).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Back" }));
     await expect(await page.findByRole("button", { name: "Close player" })).toBeVisible();
+  },
+};
+
+export const CommunityFeed: Story = {
+  name: "Scroll through a community",
+  render: () => renderSession(true),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const feed = within(await page.findByRole("main", { name: "Community feed" }));
+    const pause = await feed.findByRole("button", { name: "Pause Signal at Dawn" });
+    pause.scrollIntoView({ block: "center" });
+    const bar = () => page.queryByRole("region", { name: "Song player" });
+    await waitFor(() => expect(bar()).toBeNull());
+    feed.getByRole("link", { name: "Last Ferry" }).scrollIntoView({ block: "center" });
+    const player = within(await page.findByRole("region", { name: "Song player" }));
+    await userEvent.click(await player.findByRole("button", { name: "Pause Signal at Dawn" }));
+    const play = await feed.findByRole("button", { name: "Play Signal at Dawn" });
+    play.scrollIntoView({ block: "center" });
+    await waitFor(() => expect(bar()).toBeNull());
+    await userEvent.click(play);
+    await expect(await feed.findByRole("button", { name: "Pause Signal at Dawn" })).toBeVisible();
   },
 };
