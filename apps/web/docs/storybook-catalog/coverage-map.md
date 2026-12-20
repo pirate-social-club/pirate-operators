@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 527 stories. The app owns 288 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 529 stories. The app owns 290 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -11,13 +11,13 @@ Counts come from the built Storybook index. The first three columns count tier t
 | Studying | 14 | 0 | 14 | 20 |
 | Karaoke | 11 | 13 | 7 | 20 |
 | Wallet | 16 | 0 | 0 | 13 |
-| Shell | 31 | 15 | 10 | 27 |
+| Shell | 31 | 17 | 10 | 29 |
 | Community | 30 | 19 | 23 | 27 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
 | Live | 3 | 12 | 0 | 15 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 105 | 115 | 68 | 159 |
+| Total | 105 | 117 | 68 | 161 |
 
 Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -29,6 +29,7 @@ Paper groups sheets by tier. App stories group examples by feature, then tier. A
 | --- | --- |
 | Community feeds | `Community/Screens/Video feed` and `Community/Screens/Community song feed` |
 | Parts for the shell | `Shell/Parts/Navigation` |
+| `Parts/Songs/NowPlayingBar` | `Shell/Flows/NowPlayingBar (planned)` |
 | Shared controls | Look up the component name in the link map. For example, `ActivityProgressHeader` lives under `Components/Feedback`. |
 | `Flows/Live/Broadcast` | `Live/Flows/Broadcast` for the camera, broadcast and ending. `Live/Flows/Storage payment` for checkout and verification. |
 | `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry and an unavailable post |
@@ -48,11 +49,17 @@ Before wiring engagement into the app, preserve the activity links. Passing `gif
 
 Keep `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedActions` as Paper compositions until there is an equivalent reusable export. The shared card accepts a post and optional action slots. Its source link does not establish that every Paper field is available.
 
+## Listening while browsing
+
+In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open another song, play it, then go back. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar.
+
+The examples use the app’s playback provider, song player, library, video feed and navigation controls. The bar and navigation between examples live in Storybook. The artist credit comes from the fixture. Wallet and Profile are placeholders. The stories do not exercise scrolling a playing card out of view, real route changes, recording or activity handoffs.
+
 ## Paper links
 
 Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Paper’s default sidebar also offers Create community. Whether that action belongs inside an installed community is open. The four-tab footer and the VerticalFeed demo belong to the kit.
 
-[The link map](../../scripts/storybook/paper-links.json) records the 39 linked exports in the Pirate file reviewed on 2026-12-20. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The other 25 definitions are design only.
+[The link map](../../scripts/storybook/paper-links.json) records the 39 linked exports in the Pirate file reviewed on 2026-12-20. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 26 definitions have no production link, including the proposed player.
 
 The optional third field records how the export is used at the reviewed revision. The Storybook sidebar reads it to label library samples, planned controls and controls on an inactive tab. Maintain the classification by hand. The check verifies every link regardless of its classification.
 
