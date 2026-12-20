@@ -12,15 +12,39 @@ import {
 import { timeLabel } from "./media-state.ts";
 const controlClass =
   "relative border-transparent bg-transparent shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90";
-export function SongPlaybackControls(props: {
+
+interface PlayPauseButtonProps {
   title: string;
   playing: boolean;
   buffering: boolean;
+  disabled?: boolean;
+  onPlay: () => void;
+  onPause: () => void;
+}
+
+export function PlayPauseButton(props: PlayPauseButtonProps) {
+  return (
+    <MediaControlButton
+      aria-label={`${props.playing ? "Pause" : "Play"} ${props.title}`}
+      aria-busy={props.buffering ? "true" : "false"}
+      class={controlClass}
+      disabled={props.disabled}
+      onClick={() => (props.playing ? props.onPause() : props.onPlay())}
+      size="lg"
+    >
+      <Show when={!props.buffering} fallback={<Spinner class="relative z-10 size-5" />}>
+        <Show when={props.playing} fallback={<IconPlay class="relative z-10 size-5" />}>
+          <IconPause class="relative z-10 size-5" />
+        </Show>
+      </Show>
+    </MediaControlButton>
+  );
+}
+
+export function SongPlaybackControls(props: Omit<PlayPauseButtonProps, "disabled"> & {
   position?: number;
   duration?: number;
   canSeek: boolean;
-  onPlay: () => void;
-  onPause: () => void;
   onSeek: (ms: number) => void;
 }) {
   const durationMs = () =>
@@ -37,25 +61,13 @@ export function SongPlaybackControls(props: {
   return (
     <div dir="ltr" data-song-time class="col-span-full row-start-2 flex w-full min-w-0 items-center gap-3 sm:col-span-1 sm:col-start-2 sm:self-start">
       <div class="shrink-0">
-        <MediaControlButton
-          aria-label={`${props.playing ? "Pause" : "Play"} ${props.title}`}
-          aria-busy={props.buffering ? "true" : "false"}
-          class={controlClass}
-          onClick={() => (props.playing ? props.onPause() : props.onPlay())}
-          size="lg"
-        >
-          <Show
-            when={!props.buffering}
-            fallback={<Spinner class="relative z-10 size-5" />}
-          >
-            <Show
-              when={props.playing}
-              fallback={<IconPlay class="relative z-10 size-5" filled />}
-            >
-              <IconPause class="relative z-10 size-5" filled />
-            </Show>
-          </Show>
-        </MediaControlButton>
+        <PlayPauseButton
+          title={props.title}
+          playing={props.playing}
+          buffering={props.buffering}
+          onPlay={props.onPlay}
+          onPause={props.onPause}
+        />
       </div>
       <span class="shrink-0 tabular-nums text-muted-foreground text-base leading-tight">
         {timeLabel(props.position)}

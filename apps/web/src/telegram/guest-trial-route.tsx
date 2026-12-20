@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { Button, IconMicrophone } from "../design-system.ts";
+import { Button, IconMicrophone, IconPlay } from "../design-system.ts";
 import { TelegramConnectionResult } from "./account-settings.tsx";
 import {
   TELEGRAM_TRIAL_COMMUNITY_NAME,
@@ -468,7 +468,7 @@ export function TelegramGuestTrialRoute(props: {
       >
         <div class="flex items-center gap-3">
           <span class="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
-            ▶
+            <IconPlay class="size-5" />
           </span>
           <div class="min-w-0 flex-1">
                             <h3 class="truncate text-base font-semibold text-foreground">{song().title}</h3>

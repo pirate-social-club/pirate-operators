@@ -12,14 +12,10 @@ import {
 import {
   Button,
   IconMusicNote,
-  IconPause,
-  IconPlay,
-  MediaControlButton,
   Scrubber,
-  Spinner,
   Type,
 } from "../../design-system.ts";
-import { SongPlaybackControls } from "../player/playback-controls.tsx";
+import { PlayPauseButton, SongPlaybackControls } from "../player/playback-controls.tsx";
 import { mediaFacts, seekMedia, timeLabel } from "../player/media-state.ts";
 import { createPlaybackAccessCache } from "../player/access-cache.ts";
 import {
@@ -136,28 +132,14 @@ function SongTileControls(props: {
             )}
           </Show>
         </div>
-        <MediaControlButton
-          aria-label={`${props.playing ? "Pause" : "Play"} ${props.title}`}
-          aria-busy={props.buffering ? "true" : "false"}
-          class="relative size-11 shrink-0 border-transparent bg-transparent text-primary-foreground shadow-none before:absolute before:inset-0 before:rounded-full before:bg-primary before:shadow-sm hover:bg-transparent hover:before:bg-primary/90"
+        <PlayPauseButton
+          title={props.title}
+          playing={props.playing}
+          buffering={props.buffering}
+          onPlay={props.onPlay}
+          onPause={props.onPause}
           disabled={props.buffering}
-          onClick={() => (props.playing ? props.onPause() : props.onPlay())}
-          size="md"
-        >
-          <Show
-            when={!props.buffering}
-            fallback={
-              <Spinner class="relative z-10 size-5 text-primary-foreground" />
-            }
-          >
-            <Show
-              when={props.playing}
-              fallback={<IconPlay class="relative z-10 size-5" />}
-            >
-              <IconPause class="relative z-10 size-5" />
-            </Show>
-          </Show>
-        </MediaControlButton>
+        />
       </div>
       <Show when={showScrubber()}>
         <div

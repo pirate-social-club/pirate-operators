@@ -5,7 +5,7 @@ import clip from "../../../node_modules/@pirate/web-solid-ui/src/patterns/engage
 import { MEDIA_VERSION } from "../../../../../packages/community-media/contracts.ts";
 import { songEarnActivities, songPostComment } from "../../../test/shell-composition-inputs.tsx";
 import {
-  cn, IconArrowLeft, IconButton, IconPause, IconPlay, IconX, MediaControlButton,
+  cn, IconArrowLeft, IconButton, IconX,
 } from "../../design-system.ts";
 import { MediaFeed } from "../../media/MediaFeed.tsx";
 import { NotificationsPage } from "../notifications-page.tsx";
@@ -15,6 +15,7 @@ import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-foote
 import { primaryNavigation } from "../reference/navigation-model.ts";
 import { SongDetailScreen, type PostComment } from "../song-detail-screen.tsx";
 import { YourSongsPage, type LibrarySong } from "../reference/your-songs-page.tsx";
+import { PlayPauseButton } from "./playback-controls.tsx";
 import { timeLabel } from "./media-state.ts";
 import {
   SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
@@ -54,12 +55,6 @@ function PlayerBar(props: {
   open: () => void;
   close: () => void;
 }) {
-  const playing = () => props.track.playing();
-  const action = () => playing() ? "Pause" : "Play";
-  const toggle = () => {
-    if (playing()) props.track.pause();
-    else props.track.play();
-  };
   return (
     <section aria-label="Song player" class="flex h-17 shrink-0 items-center gap-3 border-t border-border bg-card ps-4 pe-1 text-card-foreground md:h-19 md:gap-6 md:ps-6 md:pe-4">
       <button type="button" class="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:min-w-48 md:flex-none md:basis-[28%]"
@@ -83,11 +78,13 @@ function PlayerBar(props: {
         <span>{timeLabel(props.track.duration())}</span>
       </div>
       <div class="flex shrink-0 items-center gap-1">
-        <MediaControlButton size="lg" aria-label={`${action()} ${props.song.title}`} onClick={toggle}>
-          <Show when={playing()} fallback={<IconPlay aria-hidden="true" filled class="size-5" />}>
-            <IconPause aria-hidden="true" class="size-5" />
-          </Show>
-        </MediaControlButton>
+        <PlayPauseButton
+          title={props.song.title}
+          playing={props.track.playing()}
+          buffering={props.track.busy() || props.track.waiting()}
+          onPlay={() => props.track.play()}
+          onPause={() => props.track.pause()}
+        />
         <IconButton aria-label="Close player" variant="ghost" class="size-11 text-muted-foreground" onClick={props.close}>
           <IconX aria-hidden="true" class="size-5" />
         </IconButton>

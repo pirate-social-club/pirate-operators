@@ -18,6 +18,7 @@
   "FormFieldLabel": ["apps/web/src/design-system.ts", "Patterns/Forms/FormLayout"],
   "FormNote": ["apps/web/src/design-system.ts", "Patterns/Forms/FormLayout"],
   "IconButton": ["apps/web/src/design-system.ts", "Components/Actions/IconButton"],
+  "IconPlay": ["apps/web/src/design-system.ts", "Components/Media/MediaControlButton"],
   "Input": ["apps/web/src/design-system.ts", "Components/Forms/Input"],
   "MediaControlButton": ["apps/web/src/design-system.ts", "Components/Media/MediaControlButton"],
   "MediaMore": ["apps/web/src/design-system.ts", "Community/Parts/Posts"],

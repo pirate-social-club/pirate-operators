@@ -139,7 +139,7 @@ function VideoAttachmentPreview(props: {
         <span class="grid size-14 place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur">
           <Show
             when={isPlaying()}
-            fallback={<IconPlay class="ms-1 size-7" filled />}
+            fallback={<IconPlay class="ms-1 size-7" />}
           >
             <IconPause class="size-7" />
           </Show>

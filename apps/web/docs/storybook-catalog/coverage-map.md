@@ -51,6 +51,8 @@ Keep `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedAction
 
 ## Listening while browsing
 
+Play uses the filled `IconPlay` from the shared kit. Review the sizes and colours in `Components/Media/MediaControlButton`. In Paper, `SongTile` and `NowPlayingBar` use the same media button. Video overlays use the same icon on their own backgrounds. In code, the song tile, playback controls and planned bar use `PlayPauseButton` for the icon, loading state and accessible label. Pause retains its outline.
+
 In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open Harbor Lights to vote, comment and view activity rewards while Signal at Dawn continues playing. On phones the player sits above the comment box in place of the tabs. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar.
 
 The library, For You and the player title all open the planned member view of `SongDetailScreen`. The same audio session follows the song. Votes reset when the post closes. Comments stay with their song until the story reloads. Reply has no handler. The bar, artist credit and page transitions are examples. Wallet, Profile, community and activity destinations are placeholders. Scrolling past the active card, real route changes, recording and activity handoffs still need app coverage.
@@ -59,13 +61,13 @@ The library, For You and the player title all open the planned member view of `S
 
 Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Paper’s default sidebar also offers Create community. Whether that action belongs inside an installed community is open. The four-tab footer and the VerticalFeed demo belong to the kit.
 
-[The link map](../../scripts/storybook/paper-links.json) records the 39 linked exports in the Pirate file reviewed on 2026-12-20. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 26 definitions have no production link, including the proposed player.
+[The link map](../../scripts/storybook/paper-links.json) records the 40 linked exports in the Pirate file reviewed on 2026-12-21. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 26 definitions have no production link, including the proposed player.
 
 The optional third field records how the export is used at the reviewed revision. The Storybook sidebar reads it to label library samples, planned controls and controls on an inactive tab. Maintain the classification by hand. The check verifies every link regardless of its classification.
 
 | Map entry | Count | Meaning |
 | --- | ---: | --- |
-| No qualifier | 27 | Direct app call site found in web or wizard source |
+| No qualifier | 28 | Direct app call site found in web or wizard source |
 | `via ModalContent` | 1 | The kit renders `DialogContent` inside `ModalContent`. |
 | `inactive` | 2 | The composer imports `Chip` and `Switch` for its live tab. Both app mounts enable only the song tab. |
 | `planned` | 3 | The three engagement pills point to kit examples for the proposed design. |
