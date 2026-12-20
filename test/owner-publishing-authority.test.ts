@@ -1420,7 +1420,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
   const names = (await chain(COMMUNITY)).map((path) => path.split("/").at(-1)!);
   assert.deepEqual(
     names.map((name) => Number(name.slice(0, 4))),
-    Array.from({ length: 30 }, (_, index) => index + 1),
+    Array.from({ length: 31 }, (_, index) => index + 1),
   );
   const profiles = [
     { rewards: false, ownerPublishing: false, v4: false },
@@ -1452,6 +1452,16 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       studyGraderV5: true,
       quicknet: true,
     },
+    ...[false, true].map((quicknet) => ({
+      rewards: true,
+      ownerPublishing: true,
+      v4: true,
+      rewardClosure: true,
+      studyGraderV5: true,
+      liveSwarm: true,
+      livePaid: true,
+      quicknet,
+    })),
   ];
   for (const selected of profiles) {
     const runtime = new Miniflare({
@@ -1506,6 +1516,10 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
         );
       const quicknet = "quicknet" in selected && selected.quicknet === true;
       assert.equal(present.has("reward_anchor_slots"), quicknet);
+      assert.equal(
+        present.has("live_paid_orders"),
+        "livePaid" in selected && selected.livePaid === true,
+      );
       const inventory = await db
         .prepare("PRAGMA table_info(reward_inventory)")
         .all<{ name: string }>();
