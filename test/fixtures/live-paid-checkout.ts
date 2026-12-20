@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { encodeAbiParameters, parseAbiParameters } from "viem";
+import { encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector, toHex } from "viem";
+import type { FirstSongDriverPorts } from "../../services/first-song-driver.ts";
+import { withInstalledPaidLive } from "../../services/live-paid-runtime.ts";
 import {
   communityFetch,
   type CommunityDependencies,
@@ -67,6 +69,193 @@ function snapshot(q: Order, now: number, finalized: number, syncedBlock: number,
   };
 }
 
+// Model external HTTP responses only. The application, session store, SQL
+// reservation, two chain clients, issuer reader and transport are the real ones.
+function remoteCheckout(
+  env: CommunityEnv, ports: CommunityDependencies, at: () => number,
+  id: string, payer: string, community: string, review: string, confirm: string,
+) {
+  const site = "https://writer.invalid", a = "https://rpc-a.invalid", b = "https://rpc-b.invalid";
+  const owner = env.LIVE_PAID_OWNER!;
+  const token = "fixture-writer-token";
+  const remote = { ...env, LIVE_PAID_RPC_A: a, LIVE_PAID_RPC_B: b, LIVE_SWARM_NODE_URL: site,
+    LIVE_SWARM_GATEWAY_URL: "https://gateway.invalid", LIVE_SWARM_NODE_AUTH_TOKEN: token };
+  const order: Order = {
+    community, setup: keccak256(toHex(JSON.stringify([community, id]))),
+    order: hash("5"), owner, payer, pricePerBlock, perChunk, first: 10, last: 30,
+    depth: 21, bucketDepth: 16, total: String(BigInt(perChunk) * 2n ** 21n),
+  };
+  const { batch, buy } = request(order);
+  const v = snapshot(order, at(), 21, 30);
+  const where = { blockNumber: "0x14", blockHash: block, transactionIndex: "0x0" };
+  const event = { ...v.receipt.logs[0], ...where, transactionHash: tx, logIndex: "0x2" };
+  const inputs = new Map([
+    ["bzzToken()", "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da"], ["decimals()", "16"],
+    ["postageStamp()", buy.to], ["paused()", "0"], ["isPaused()", "0"], ["expiredBatchesExist()", "0"],
+    ["lastPrice()", pricePerBlock], ["currentPrice()", pricePerBlock], ["minimumValidityBlocks()", "17280"],
+    ["minimumInitialBalancePerChunk()", String(17280 * Number(pricePerBlock))], ["minimumBucketDepth()", "16"],
+  ].map(([sig, val]) => [toFunctionSelector(sig!), val!] as const));
+  const faults = new Map<string, unknown>();
+  let mined = false, priceMoved = false;
+  const requests: string[] = [], unsafe: string[] = [];
+  let stamps = 0;
+  function chain(method: string, params: unknown[]) {
+    switch (method) {
+      case "eth_chainId": return "0x64";
+      case "eth_call": {
+        const data = (params[0] as { data: `0x${string}` }).data;
+        const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999" : inputs.get(data);
+        return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
+      }
+      case "eth_blockNumber": return "0x1e";
+      case "eth_getLogs": return mined ? [event] : [];
+      case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
+      case "eth_getTransactionReceipt":
+        return { ...where, transactionHash: tx, from: payer, to: buy.to, status: "0x1", logs: [event] };
+      case "eth_getBlockByNumber":
+        if (params[0] === "finalized") return { number: "0x15", hash: hash("8"), transactions: [] };
+        if (params[0] === where.blockNumber) return { number: "0x14", hash: block, transactions: [tx] };
+        return { number: "0x1d", timestamp: "0x" + Math.floor(at()/1000).toString(16), hash: hash("9") };
+      default: throw new Error("unknown_method");
+    }
+  }
+  const stampPath = "/stamps/" + batch.slice(2);
+  const good: Record<string, unknown> = {
+    "/health": { status: "ok", version: "2.8.5" }, "/readiness": { status: "ok" },
+    "/addresses": { ethereum: owner }, "/peers": { peers: [{}] },
+    "/chainstate": { block: 30, chainTip: 30 },
+    [stampPath]: { ...v.bee.stamp, blockNumber: 20 },
+  };
+  async function wire(url: string, init: RequestInit) {
+    requests.push(url);
+    const { origin, pathname } = new URL(url);
+    const auth = new Headers(init.headers).get("authorization");
+    if (init.redirect !== "error" || init.credentials !== "omit" || init.cache !== "no-store" || !init.signal)
+      unsafe.push("request_policy");
+    if (origin === site) {
+      if (init.method !== "GET" || init.body || auth !== "Bearer " + token || !Object.hasOwn(good, pathname))
+        unsafe.push("writer_scope");
+      if (pathname === stampPath) stamps++;
+      const body = faults.has(pathname) ? faults.get(pathname) : good[pathname];
+      if (typeof body === "function") return body() as Response;
+      return Response.json(body);
+    }
+    if ((origin !== a && origin !== b) || auth || init.method !== "POST") unsafe.push("rpc_scope");
+    const rpc = JSON.parse(String(init.body));
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(rpc.method, rpc.params) });
+  }
+  async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
+    const service = withInstalledPaidLive(path, input, { ...ports, now: at }, () => ({} as FirstSongDriverPorts), wire);
+    const request = new Request(who.origin + path, { method,
+      headers: { origin: who.origin, cookie: who.cookie, "x-csrf-token": who["x-csrf-token"] } });
+    return communityFetch(request, input, service);
+  }
+  return {
+    async superseded(path: string, sponsor: Login) {
+      const count = requests.length;
+      faults.set("/health", { status: "error" });
+      const ignored = await call(path, sponsor);
+      assert.equal(ignored.status, 404, "superseded links stay hidden even during an outage");
+      assert.equal(requests.length, count, "superseded links never contact payment providers");
+    },
+    async playback(origin: string, postId: string, replay: boolean) {
+      const viewer = "/api/public/live/" + postId + "/";
+      const input = { ...remote, LIVE_SWARM_GATEWAY_URL: env.LIVE_SWARM_GATEWAY_URL! };
+      const get = (file: string, method = "GET") => {
+        const request = new Request(origin + viewer + file, { method });
+        const service = withInstalledPaidLive(new URL(request.url).pathname, input, { ...ports, now: at },
+          () => ({} as FirstSongDriverPorts), wire);
+        return communityFetch(request, input, service);
+      };
+      // Route only the selected HTTPS node to the test Bee that received the media.
+      const original = globalThis.fetch;
+      const before = requests.length;
+      try {
+        globalThis.fetch = async (resource, init) => {
+          const outgoing = new Request(resource, init);
+          const url = new URL(outgoing.url);
+          if (url.origin !== site) return original(outgoing);
+          assert.equal(outgoing.method, "GET");
+          assert.match(url.pathname, /^\/(?:feeds|bzz)\//);
+          assert.equal(outgoing.headers.get("authorization"), "Bearer " + token);
+          return original(env.LIVE_SWARM_NODE_URL! + url.pathname + url.search, { signal: outgoing.signal });
+        };
+        const index = await get("live.m3u8");
+        const manifest = await index.text();
+        assert.equal(index.status, 200, manifest);
+        assert.equal(manifest.includes("#EXT-X-ENDLIST"), replay);
+        assert.match(manifest, /#EXTINF:/);
+        const head = await get("segment-1.m4s", "HEAD");
+        assert.equal(head.status, 200);
+        assert.equal(await head.text(), "");
+        for (const [file, content] of [["init.m4s", "paid-init"], ["segment-1.m4s", "paid-segment"]] as const) {
+          const media = await get(file);
+          assert.equal(media.status, 200);
+          assert.equal(await media.text(), content);
+        }
+        assert.equal(requests.length, before, "anonymous viewers do not initiate checkout");
+      } finally {
+        globalThis.fetch = original;
+      }
+    },
+    async review(host: Login, sponsor: Login) {
+      const session = async (input: CommunityEnv) => (await (await call("/api/session", host, "GET", input))
+        .json() as { livePaid?: boolean; liveHost?: boolean });
+      for (const changed of [{ LIVE_PAID_RPC_B: a }, { LIVE_PAID_RPC_A: site },
+        { LIVE_PAID_RPC_A: a + "/api-key" }, { LIVE_PAID_RPC_B: undefined },
+        { LIVE_SWARM_POSTAGE_BATCH_ID: "22".repeat(32) }, { LIVE_SWARM_NODE_URL: "http://127.0.0.1" }]) {
+        const view = await session({ ...remote, ...changed });
+        assert.equal(view.liveHost, false);
+        assert.equal(view.livePaid, undefined);
+      }
+      assert.equal((await session(remote)).livePaid, true);
+      assert.equal((await call(review, host)).status, 404);
+      assert.equal(requests.length, 0);
+      const valid = await call(review, sponsor);
+      assert.equal(valid.status, 200);
+      assert.equal((await valid.json() as { funding: { review: { purchase: string } } }).funding.review.purchase, buy.data);
+      for (const url of [a + "/", b + "/", site + "/addresses", site + "/chainstate"]) assert.ok(requests.includes(url));
+      for (const [path, body] of [
+        ["/health", { status: "error" }], ["/readiness", () => new Response("private reply", { status: 503 })],
+        ["/addresses", { ethereum: payer }], ["/peers", { peers: [] }],
+        ["/chainstate", { block: 2, chainTip: 30 }], ["/chainstate", { block: 1, chainTip: 1 }],
+        ["/addresses", () => Response.redirect("https://unexpected.invalid/")],
+        ["/addresses", () => new Response(" ".repeat(1048577) + JSON.stringify({ ethereum: owner }))],
+      ] as const) {
+        faults.set(path, body);
+        const held = await call(review, sponsor);
+        assert.equal(held.status, 503);
+        assert.deepEqual(await held.json(), { error: "live_payment_unavailable" });
+        faults.clear();
+      }
+      priceMoved = true;
+      assert.equal((await call(review, sponsor)).status, 503);
+      priceMoved = false;
+      mined = true;
+      assert.equal((await call(review, sponsor)).status, 404);
+      assert.deepEqual(unsafe, []);
+    },
+    async paid(host: Login) {
+      const state = async () => {
+        const response = await call(confirm, host, "POST");
+        assert.equal(response.status, 200);
+        return (await response.json() as { phase: string }).phase;
+      };
+      const before = stamps;
+      assert.equal(await state(), "ready");
+      assert.equal(stamps, before + 2);
+      for (const bad of [{ batchID: hash("a") }, { usable: false }, { exists: false }, { utilization: 31 },
+        { batchTTL: 604799 }, { immutableFlag: false }, { utilizationRatio: 0.1 }]) {
+        faults.set(stampPath, { ...v.bee.stamp, ...bad });
+        assert.equal(await state(), "preparing");
+      }
+      faults.clear();
+      assert.equal(await state(), "ready");
+      assert.deepEqual(unsafe, []);
+    },
+  };
+}
+
 // Use the actual community sessions, D1, R2 and writer. Only provider responses and time are local.
 export async function checkPaidOrders(
   env: CommunityEnv,
@@ -76,6 +265,7 @@ export async function checkPaidOrders(
   unrelated: Login,
   payer: string,
   community: string,
+  waitFor: (condition: () => Promise<boolean>, message: string) => Promise<void>,
 ) {
   const db = env.DB;
   const owner = env.LIVE_PAID_OWNER!;
@@ -128,13 +318,16 @@ export async function checkPaidOrders(
   };
   function call(path: string, session?: Login, method = "GET", body?: BodyInit, terms = quote) {
     const headers = new Headers();
-    if (path.endsWith("/go-live")) headers.set("x-live-capture", capture);
+    if (path.endsWith("/go-live") || path.startsWith("/api/live/broadcast/")) headers.set("x-live-capture", capture);
     if (session) {
       headers.set("cookie", session.cookie);
       headers.set("origin", session.origin);
       headers.set("x-csrf-token", session["x-csrf-token"]);
     }
-    if (body) headers.set("content-type", "application/json");
+    if (method === "PUT" && typeof body === "string") {
+      headers.set("content-type", "application/octet-stream");
+      headers.set("content-length", String(new TextEncoder().encode(body).length));
+    } else if (body) headers.set("content-type", "application/json");
     const dependencies: CommunityDependencies = {
       ...ports,
       now: () => now,
@@ -256,6 +449,10 @@ export async function checkPaidOrders(
       expiresAtMs: expires,
     };
     assert.deepEqual(await payment.json(), { funding: { ...terms, phase: "review", transactions: [] } });
+    const hostView = await (await call("/api/session", host)).json() as Record<string, unknown>;
+    assert.equal(hostView.liveHost, true);
+    assert.equal(hostView.livePaid, true);
+    assert.equal("livePaid" in (await (await call("/api/session", sponsor)).json() as object), false);
     assert.equal((await call(review, host)).status, 404);
     const privateView = (await privateReply(await call(review, sponsor))) as {
       funding: { review: { payer: string; order: string; approval: string; purchase: string } };
@@ -267,6 +464,9 @@ export async function checkPaidOrders(
     assert.equal((await post(confirm, unrelated)).status, 404);
     assert.equal((await post(confirm, sponsor, JSON.stringify({ tx }))).status, 400);
     assert.deepEqual(observed, []);
+    const installed = remoteCheckout(env, ports, () => now, id, payer, community, review, confirm);
+    await installed.review(host, sponsor);
+    assert.equal((await rows())[0]!.tx, null);
     const go = setup + "/" + id + "/go-live";
     const check = async (who: Login, phase: string) => {
       const reply = await privateReply(await post(confirm, who));
@@ -291,6 +491,7 @@ export async function checkPaidOrders(
     reader = mount().admission;
     syncedBlock = 30;
     now = expires + 1;
+    await installed.paid(host);
     await check(sponsor, "ready");
     await check(host, "ready");
     assert.equal(observed.at(-1), tx);
@@ -320,7 +521,7 @@ export async function checkPaidOrders(
     assert.equal(started.status, 201);
     assert.equal((await call(issue, host)).status, 404);
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
-    const result = (await started.json()) as { broadcast: { id: string } };
+    const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
     for (const value of [tx, hash("5"), payer, owner, "paidAdmission"]) {
@@ -342,6 +543,24 @@ export async function checkPaidOrders(
         "paid session host",
       );
     }
+
+    const { broadcast } = result;
+    const path = "/api/live/broadcast/" + broadcast.id;
+    const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
+    for (const [file, content] of [
+      ["init.m4s", "paid-init"], ["segment-1.m4s", "paid-segment"], ["live.m3u8", playlist],
+    ] as const) {
+      const response = await call(path + "/file/" + file, host, "PUT", content);
+      assert.equal(response.status, 201, await response.text());
+    }
+    await waitFor(async () => (await call("/api/public/live/" + broadcast.postId)).status === 200,
+      "paid stream was not admitted");
+    await installed.playback(host.origin, broadcast.postId, false);
+    const closing = await call(path + "/file/live.m3u8", host, "PUT", playlist + "#EXT-X-ENDLIST\n");
+    assert.equal(closing.status, 201, await closing.text());
+    const end = await post(path + "/end", host, "{}");
+    assert.equal(end.status, 200, await end.text());
+    await installed.playback(host.origin, broadcast.postId, true);
 
     // A transfer included in the first window may finalize only after another
     // sponsor has reserved a newer setup. Recover the paid one without rotation.
@@ -380,6 +599,7 @@ export async function checkPaidOrders(
     writer = createSwarmLiveTransport(db, env.MEDIA, config, { recoverOnStart: false });
     assert.equal((await call(freshReview, host)).status, 200);
     assert.equal((await post(confirmLate, sponsor)).status, 200);
+    await installed.superseded(freshReview, host);
     const superseded = await call(freshReview, host);
     assert.deepEqual([closed.status, superseded.status], [503, 404]);
     assert.deepEqual(await closed.json(), { error: "live_payment_unavailable" });

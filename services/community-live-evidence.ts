@@ -1,7 +1,7 @@
 import { keccak256, toHex } from "viem";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
-import { request, validate, type Order, type Observation } from "./community-live-receipt.ts";
+import { conservativeFundingEnd, request, validate, type Order, type Observation } from "./community-live-receipt.ts";
 
 type Binding = Parameters<LiveStartAdmission["read"]>[0];
 type Row = {
@@ -199,7 +199,10 @@ export async function publicLivePayment(db: D1Database, link: PaymentLink, now: 
 
 // Only the authenticated payer can inspect calldata. The account in the
 // setup binding belongs to the broadcaster and need not be the payer.
-export async function payerLiveReview(db: D1Database, link: PaymentLink, payer: string, now: () => number) {
+export async function payerLiveReview(
+  db: D1Database, link: PaymentLink, payer: string, now: () => number,
+  canOffer?: LiveStartAdmission["canOffer"],
+) {
   const stored = await orderStore(db, link.owner).load(link, true);
   if (
     !stored ||
@@ -210,6 +213,7 @@ export async function payerLiveReview(db: D1Database, link: PaymentLink, payer: 
   )
     return null;
   const { quote, expires } = stored;
+  if (canOffer && !(await canOffer(link, quote))) return null;
   const plan = request(quote),
     { approve, buy } = plan;
   const { community, owner, order, perChunk, total, depth, bucketDepth } = quote;
@@ -373,7 +377,7 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
     );
     if (result.state === "paid_hold") return { phase: "preparing", tx: c.tx, claim: c, validUntilMs } as const;
     requireEvidence(snapshot.bee && fresh(now(), snapshot.observedAt));
-    const fundedUntilMs = snapshot.observedAt + snapshot.bee.stamp.batchTTL * 1000;
+    const fundedUntilMs = conservativeFundingEnd(snapshot.observedAt, snapshot.bee.stamp.batchTTL);
     requireEvidence((await source.checkLocal({ ...c }, structuredClone(snapshot))) === true);
     const at = now();
     requireEvidence(

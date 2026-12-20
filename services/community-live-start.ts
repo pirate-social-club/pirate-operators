@@ -1,5 +1,6 @@
 /** Server-only input. The caller must independently verify the canonical
  * purchase, reservation and local issuer on every read. No HTTP evidence. */
+import type { Order } from "./community-live-receipt.ts";
 import { paidWriterRecord } from "./community-live-writer.ts";
 import { keccak256, toHex } from "viem";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
@@ -32,6 +33,7 @@ export type LiveConfirmation =
   | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number };
 
 export interface LiveStartAdmission {
+  canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;
   confirm?(binding: Readonly<Binding>, order: string, actor: string, accountId: string): Promise<LiveConfirmation | null>;
   readonly owner: string;
   read(binding: Readonly<Binding>): Promise<Purchase | null>;

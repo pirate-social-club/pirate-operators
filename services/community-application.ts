@@ -166,8 +166,9 @@ import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
+import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
-import { createSwarmLiveTransport, inspectLiveConfiguration, livePaidWriterMatches, publicationConfiguration } from "./community-live-swarm.ts";
+import { createSwarmLiveTransport, inspectLiveConfiguration, livePaidWriterMatches, paidLiveSelected, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -274,6 +275,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   /** The community's designated live host wallet; unset disables Live. */
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
+  LIVE_PAID_RPC_A?: string;
+  LIVE_PAID_RPC_B?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -1152,12 +1155,17 @@ export async function communityFetch(
       businessEnv = await web2PublishingActivationEnvironment(env, original);
     }
     // Bind the verified activation before constructing the HTTP media factory.
-    const actual = provided ?? dependencies(businessEnv, timing);
+    const base = provided ?? dependencies(businessEnv, timing);
+    let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
       const path=new URL(request.url).pathname;
       insist(!web2ExcludedPath(path) || privatePracticeAllows(communityPrivatePractice(env,deployment),path) ||
         danceProductionAllows(env,path), "feature_unavailable", 404);
+      if (!provided && env.NATIVE_APPLICATION_ORIGINAL_JSON && paidLiveSelected(businessEnv)) {
+        actual = withInstalledPaidLive(path, businessEnv, base, config =>
+          firstSongRuntime(businessEnv, config, freshAuthority(base, deployment), deployment));
+      }
     }
     return await nativeBusinessResponse({request,env:businessEnv,
       configuration:freshAuthority(actual, deployment),
@@ -1190,7 +1198,7 @@ function privateKaraokePath(path: string) {
     );
 }
 function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
-  return "LIVE_PAID_OWNER" in env || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
+  return paidLiveSelected(env) || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
 }
 
 async function communityFetchBusiness(
@@ -1980,6 +1988,7 @@ async function communityFetchBusiness(
           return false;
         }
       };
+      const liveHost = hostAvailable();
       const view: CommunitySessionView = {
         authenticated: true,
         authorId: session.author_id,
@@ -2008,7 +2017,8 @@ async function communityFetchBusiness(
           session.wallet,
           sessionConfig,
         ),
-        liveHost: hostAvailable(),
+        liveHost,
+        ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
         danceBootstrap: await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
@@ -2124,6 +2134,7 @@ async function communityFetchBusiness(
       paidStart = {
         owner,
         ...(reader.confirm ? { confirm: reader.confirm.bind(reader) } : {}),
+        ...(reader.canOffer ? { canOffer: reader.canOffer.bind(reader) } : {}),
         async read(binding) {
           const purchase = await reader.read(binding);
           // Check after each asynchronous observation, including the final

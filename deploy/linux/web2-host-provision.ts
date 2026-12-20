@@ -41,7 +41,7 @@ import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-chan
 import { publicIngressFrom } from "./public-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
-import { requireQuicknetPublisher, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { requireQuicknetPublisher, verifyPaidLiveRelease, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
 import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
 
@@ -898,6 +898,7 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
   screenProvisionConfig(cfg);
   validateBeeSelection(cfg.bindingPolicyBody);
+  await verifyPaidLiveRelease(cfg.bindingPolicyBody, cfg.bootstrapBody);
   if (cfg.bindingPolicyBody.liveClient?.shipmentSha256)
     await verifyBeeShipment(cfg.bootstrapBody, cfg.bindingPolicyBody.liveClient.shipmentSha256);
 

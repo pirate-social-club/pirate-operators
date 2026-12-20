@@ -1,0 +1,236 @@
+import type { liveOrders, LiveOrderQuote } from "./community-live-evidence.ts";
+import { conservativeFundingEnd, quotedBlocks, validate, type Observation, type Order } from "./community-live-receipt.ts";
+import type { ReadRpc } from "./live-chain-read.ts";
+import { liveOrderQuote, type QuoteRpc } from "./live-order-quote.ts";
+import { readLiveReceiptPair } from "./live-receipt-pair.ts";
+
+type EvidenceSource = Parameters<typeof liveOrders>[2];
+type Rpc = (method: Parameters<ReadRpc | QuoteRpc>[0], params: readonly unknown[]) => Promise<unknown>;
+export type LiveIssuer = NonNullable<Observation["bee"]>;
+
+export interface LivePaidReaderOptions {
+  // Trusted server configuration only. Use two independent providers.
+  endpoints: readonly [string, string];
+  // Uncached local observation for the 64 lowercase hex digits, without 0x.
+  getIssuer(batchId: string): Promise<LiveIssuer | null>;
+  now: () => number;
+  fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
+}
+
+const methods = new Set([
+  "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call",
+  "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
+]);
+const unavailable = "live_order_unavailable";
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new Error(unavailable);
+}
+
+function targets(input: LivePaidReaderOptions["endpoints"]) {
+  try {
+    check(Array.isArray(input) && input.length === 2);
+    const parse = (s: string) => {
+      check(typeof s === "string" && s.length <= 2048 && /^https:\/\/[^/]/i.test(s));
+      check(!/[\s\\@?#\x00-\x1f\x7f]/.test(s));
+      const url = new URL(s);
+      check(url.protocol === "https:" && url.hostname && !url.hostname.endsWith("."));
+      check(!url.username && !url.password && !url.search && !url.hash);
+      return url;
+    };
+    const a = parse(input[0]), b = parse(input[1]);
+    check(a.hostname !== b.hostname);
+    return [a.href, b.href] as const;
+  } catch {
+    throw new Error("invalid_live_rpc_config");
+  }
+}
+
+// One budget for a whole pair or quote, including streaming and both providers.
+// Also bound the wait for a local callback that cannot take an AbortSignal.
+async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unavailable): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(code)), 12_000);
+  });
+  try {
+    return await Promise.race([read(controller.signal), timeout]);
+  } catch {
+    throw new Error(code);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function jsonRecord(response: Response, signal: AbortSignal) {
+  const limit = 1_048_576;
+  check(response.status === 200 && !response.redirected && response.body);
+  check(Number(response.headers.get("content-length")) <= limit);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0, text = "";
+  try {
+    for (;;) {
+      check(!signal.aborted);
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      check(size <= limit);
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  const reply: unknown = JSON.parse(text + decoder.decode());
+  check(reply && typeof reply === "object" && !Array.isArray(reply));
+  return reply as Record<string, unknown>;
+}
+
+async function result(response: Response, id: number, signal: AbortSignal) {
+  const reply = await jsonRecord(response, signal);
+  check("jsonrpc" in reply && reply.jsonrpc === "2.0" && "id" in reply && reply.id === id);
+  check("result" in reply && !("error" in reply));
+  return reply.result;
+}
+
+type WriterTarget = {
+  paidOwner: string;
+  nodeUrl: string;
+  nodeAuthToken?: string;
+};
+
+// Only the selected node receives the bearer. A gateway or a payer cannot
+// choose the origin, paths, issuer, batch, or observation time.
+export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<LivePaidReaderOptions["fetchImpl"]>) {
+  const { paidOwner, nodeAuthToken } = target;
+  const endpoint = new URL(target.nodeUrl);
+  check(endpoint.protocol === "https:" && !endpoint.username && !endpoint.password &&
+    !endpoint.search && !endpoint.hash && !endpoint.hostname.endsWith("."));
+  const root = endpoint.href.replace(/\/+$/, "");
+  function read(signal: AbortSignal, path: string) {
+    return fetchImpl(root + path, {
+      method: "GET", redirect: "error", credentials: "omit", cache: "no-store",
+      referrerPolicy: "no-referrer", signal,
+      headers: nodeAuthToken ? { authorization: "Bearer " + nodeAuthToken } : {},
+    }).then(r => jsonRecord(r, signal));
+  }
+  async function status(signal: AbortSignal) {
+    const [health, ready, addresses, state, peers] = await Promise.all(
+      ["/health", "/readiness", "/addresses", "/chainstate", "/peers"].map(path => read(signal, path)),
+    );
+    const ok = (v: unknown) => typeof v === "string" && v.toLowerCase() === "ok";
+    check(ok(health.status) && ok(ready.status));
+    check(typeof addresses.ethereum === "string" && addresses.ethereum.toLowerCase() === paidOwner);
+    const { block, chainTip } = state;
+    check(typeof block === "number" && Number.isSafeInteger(block) && block > 0 &&
+      typeof chainTip === "number" && Number.isSafeInteger(chainTip) &&
+      block <= chainTip && chainTip - block <= 12);
+    check(Array.isArray(peers.peers) && peers.peers.length > 0);
+    return { owner: paidOwner, healthy: true, peers: peers.peers.length, syncedBlock: block };
+  }
+  return {
+    status: () => bounded(status),
+    getIssuer(batch: string) {
+      return bounded(async (signal): Promise<LiveIssuer> => {
+        check(/^[0-9a-f]{64}$/.test(batch));
+        const [node, raw] = await Promise.all([status(signal), read(signal, "/stamps/" + batch)]);
+        // validate() checks all issuer invariants and the exact batch against
+        // the chain event. Never copy the remaining node response into storage.
+        const { batchID, usable, exists, immutableFlag, depth, bucketDepth, batchTTL,
+          utilization, bucketUpperBound, utilizationRatio } = raw;
+        check(batchID === batch && typeof usable === "boolean" && typeof exists === "boolean" &&
+          typeof immutableFlag === "boolean" && typeof depth === "number" && typeof bucketDepth === "number" &&
+          typeof batchTTL === "number" && typeof utilization === "number" &&
+          (bucketUpperBound === undefined || typeof bucketUpperBound === "number") &&
+          typeof utilizationRatio === "number");
+        return { ...node, stamp: { batchID, usable, exists, immutableFlag, depth, bucketDepth,
+          batchTTL, utilization, bucketUpperBound, utilizationRatio } };
+      });
+    },
+  };
+}
+
+function fresh(start: number, end: number) {
+  return Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) &&
+    start <= end && end - start <= 60_000;
+}
+
+export function livePaidReaders({
+  endpoints, getIssuer, now, fetchImpl = fetch,
+}: LivePaidReaderOptions): { quote: LiveOrderQuote; source: EvidenceSource } {
+  const [left, right] = targets(endpoints);
+  let nextId = 0;
+  function pair(signal: AbortSignal) {
+    const rpc = (url: string): Rpc => async (method, params) => {
+      check(methods.has(method) && !signal.aborted);
+      const id = ++nextId;
+      const response = await fetchImpl(url, {
+        method: "POST", redirect: "error", credentials: "omit", cache: "no-store",
+        referrerPolicy: "no-referrer", signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+      return result(response, id, signal);
+    };
+    return [rpc(left), rpc(right)] as const;
+  }
+
+  const quote: LiveOrderQuote = (scope) =>
+    bounded((signal) => liveOrderQuote(pair(signal), now)(scope), "invalid_live_quote");
+
+  function issuer(batch: string) {
+    return bounded(async () => structuredClone(await getIssuer(batch.slice(2)))).catch(() => null);
+  }
+
+  const source: EvidenceSource = {
+    async observe(order, pinnedTx) {
+      try {
+        const q = { ...order };
+        // Start each clock before I/O. A slow reply cannot renew its own freshness.
+        const verifiedAt = now();
+        const chain = await bounded((signal) => readLiveReceiptPair(pair(signal), q, pinnedTx));
+        const at = now();
+        check(fresh(verifiedAt, at));
+        if (!chain) return null;
+        const payment = validate(q, chain);
+        const held = { ...chain, verifiedAt, observedAt: 0 };
+        if (payment.state === "pending") return held;
+        const bee = await issuer(payment.claim.batch);
+        const end = now();
+        check(fresh(verifiedAt, end) && end >= at);
+        return bee ? { ...held, bee, observedAt: at } : held;
+      } catch {
+        throw new Error(unavailable);
+      }
+    },
+
+    async checkLocal(claim, snapshot) {
+      try {
+        const c = { ...claim };
+        const s = structuredClone(snapshot);
+        const at = now();
+        if (!s.bee || !fresh(s.verifiedAt, s.observedAt) || !fresh(s.verifiedAt, at) || s.observedAt > at)
+          return false;
+        // liveOrders passes the claim after pinning. Rebuild the v1 terms so
+        // validate checks the full binding and issuer policy on both samples.
+        const q: Order = {
+          ...c, depth: 21, bucketDepth: 16, perChunk: String(BigInt(c.pricePerBlock) * quotedBlocks),
+        };
+        if (validate(q, s, c).state !== "resume") return false;
+        const bee = await issuer(c.batch);
+        const end = now();
+        if (!bee || end < at || !fresh(s.verifiedAt, end)) return false;
+        // The ledger will calculate funding from the first observation.
+        const until = conservativeFundingEnd(s.observedAt, s.bee.stamp.batchTTL);
+        const confirmed = at + bee.stamp.batchTTL * 1000;
+        return bee.syncedBlock >= s.bee.syncedBlock && validate(q, { ...s, bee }, c).state === "resume" &&
+          Number.isSafeInteger(until) && Number.isSafeInteger(confirmed) && confirmed >= until;
+      } catch {
+        return false;
+      }
+    },
+  };
+  return { quote, source };
+}

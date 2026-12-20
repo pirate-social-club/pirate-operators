@@ -12,6 +12,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 /** One-time host binding AFTER the Wizard retains its genuine enrollment.
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
+import { requireFreshLivePaidLedger } from "./web2-live-paid-ledger.ts";
 import { policyMaintenance, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -244,6 +245,19 @@ export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
     throw error;
   }
 }
+/** Paid mode never substitutes an ordinary ledger or a fixed stamp. */
+export async function verifyPaidLiveRelease(
+  policy: Parameters<typeof validateLiveTarget>[0],
+  bootstrap: Web2BootstrapRelease,
+  archivePlan?: Buffer,
+) {
+  if (!policy.live?.enabled || !Object.hasOwn(policy.live, "paidOwner")) return;
+  validateLiveTarget(policy);
+  const bytes = archivePlan ?? await readFile(join(bootstrap.root, "migration-plan.json"));
+  requireFreshLivePaidLedger(policy.generation, bootstrap.files, bytes);
+  await requireLiveLedger(bootstrap, bytes);
+}
+
 /** The inventory may include SQL files that this release does not apply. */
 export async function requireLiveLedger(bootstrap: Web2BootstrapRelease, archivePlan?: Buffer) {
   const refusal = "web2_live_migration_plan_invalid";
@@ -327,7 +341,10 @@ export async function validateWeb2PolicyFeatures(
   assertNoDirectLiveGraphBindings(policy.graph);
   if (policy.live) {
     validateWeb2LivePolicy(policy.live);
-    if (policy.live.enabled) await requireLiveLedger(bootstrap, archivePlan);
+    if (policy.live.enabled) {
+      if (policy.live.paidOwner !== undefined) await verifyPaidLiveRelease(policy, bootstrap, archivePlan);
+      else await requireLiveLedger(bootstrap, archivePlan);
+    }
   }
   assertNoDirectPirateNamesGraphBindings(policy.graph);
   if (policy.pirateNames) {

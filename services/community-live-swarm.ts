@@ -238,6 +238,12 @@ export interface SwarmConfigEnvironment {
 export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
+  LIVE_PAID_RPC_A?: string;
+  LIVE_PAID_RPC_B?: string;
+}
+// Even one partial payment setting disallows the fixed-batch path.
+export function paidLiveSelected(env: LiveConfigEnvironment): boolean {
+  return "LIVE_PAID_OWNER" in env || "LIVE_PAID_RPC_A" in env || "LIVE_PAID_RPC_B" in env;
 }
 export type LiveConfigKey =
   | "LIVE_HOST_WALLET"
@@ -394,7 +400,7 @@ export function swarmConfiguration(
   options?: { allowLoopbackHttp?: boolean },
 ): SwarmLiveConfig | null {
   // Automatic configuration is fixed-batch only. Never mix selections.
-  if ("LIVE_PAID_OWNER" in env) return null;
+  if (paidLiveSelected(env)) return null;
   const state = inspectLiveConfiguration(env, options);
   if (state.status === "off") return null;
   if (state.status === "incomplete") {
@@ -406,7 +412,7 @@ export function swarmConfiguration(
 
 /** Writer configuration alone does not establish a purchase or advertise a host. */
 export function publicationConfiguration(env: LiveConfigEnvironment): PublicationConfig | null {
-  if (!("LIVE_PAID_OWNER" in env)) return swarmConfiguration(env);
+  if (!paidLiveSelected(env)) return swarmConfiguration(env);
   const paidOwner = env.LIVE_PAID_OWNER;
   const hostWallet = env.LIVE_HOST_WALLET?.trim().toLowerCase();
   if (typeof paidOwner !== "string" || !/^0x(?!0{40}$)[0-9a-f]{40}$/.test(paidOwner) ||
