@@ -25,6 +25,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
@@ -602,6 +603,13 @@ export async function openWeb2ServiceInputs(
         canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
         "web2_service_policy_changed",
       );
+    const redirect = inputs.binding.policy?.body?.ingress?.hnsRedirect;
+    if (redirect) {
+      await assertSharedDirectories(redirect, [
+        dirname(configurationFile), dirname(config.runtimeProfileFile),
+        runtime.wizardDirectory, runtime.pairingNonceDirectory,
+      ]);
+    }
     assert.deepEqual(
       await readPrivateJSON(config.runtimeProfileFile),
       selected,

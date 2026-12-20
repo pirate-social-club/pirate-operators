@@ -16,6 +16,11 @@ import {
   type Web2InstallationReadbackBinding,
 } from "../../packages/community/web2-installation-readback.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
+import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import {
+  assertSharedDirectories, authorityGuard, confirmSharedRedirect, openSharedIngressFiles,
+  redirectSites, requireSharedPortAccess, sharedRedirectFrom, verifySharedInputs, verifySharedListeners,
+} from "./shared-ingress.ts";
 import {
   hash,
   privateDirectory,
@@ -61,6 +66,7 @@ export interface PublicIngress {
   dataDirectory: string;
   httpPort: number;
   httpsPort: number;
+  hnsRedirect?: HnsRedirectTls;
   tls:
     | { kind: "public-acme"; directory: string; email?: string }
     | { kind: "local-fixture-ca" };
@@ -78,6 +84,7 @@ const absolute = (value: unknown) => {
 };
 export function publicIngressFrom(value: unknown): PublicIngress {
   const row = object(structuredClone(value));
+  const shared = Object.hasOwn(row, "hnsRedirect");
   exact(row, [
     "schema",
     "origin",
@@ -92,6 +99,7 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     "httpPort",
     "httpsPort",
     "tls",
+    ...(shared ? ["hnsRedirect"] : []),
   ]);
   assert(row.schema === "pirate.linux-public-ingress/1");
   const origin = httpsOrigin(row.origin),
@@ -163,7 +171,7 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     assert(t.kind === "local-fixture-ca", "explicit_tls_mode_required");
     tls = { kind: t.kind };
   }
-  return {
+  const ingress: PublicIngress = {
     schema: row.schema,
     origin,
     upstream,
@@ -178,20 +186,41 @@ export function publicIngressFrom(value: unknown): PublicIngress {
     httpsPort,
     tls,
   };
+  if (shared) ingress.hnsRedirect = sharedRedirectFrom(row.hnsRedirect, ingress);
+  return ingress;
 }
 
 export function renderPublicIngress(value: unknown): string {
   const p = publicIngressFrom(value),
     q = JSON.stringify;
-  let issuer = "";
+  const shared = p.hnsRedirect;
+  let issuer = "", siteTls = "";
   if (p.tls.kind === "public-acme") {
-    issuer = `\n  acme_ca ${q(p.tls.directory)}`;
-    if (p.tls.email) issuer += `\n  email ${q(p.tls.email)}`;
+    if (shared) {
+      // Scope the selected issuer to Web2. Caddy skips automation for the
+      // exact name covered by the separately loaded manual certificate.
+      siteTls = `  tls {
+    issuer acme {
+      dir ${q(p.tls.directory)}${p.tls.email ? "\n      email " + q(p.tls.email) : ""}
+    }
   }
+`;
+    } else {
+      issuer = `\n  acme_ca ${q(p.tls.directory)}`;
+      if (p.tls.email) issuer += `\n  email ${q(p.tls.email)}`;
+    }
+  } else {
+    siteTls = "  tls internal\n";
+  }
+  const options = shared ? `  # signed ingress ${hash(canonical(p))}
+  auto_https disable_redirects
+` : "";
+  const guard = shared ? authorityGuard(new URL(p.origin).hostname, p.httpsPort) +
+    "  handle @wrongAuthority {\n    respond 421\n  }\n" : "";
   return `{
   admin off
   persist_config off
-${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : ""}  skip_install_trust
+${options}${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : ""}  skip_install_trust
   grace_period 5s
   http_port ${p.httpPort}
   https_port ${p.httpsPort}
@@ -202,7 +231,7 @@ ${p.tls.kind === "local-fixture-ca" ? "  default_bind 127.0.0.1\n" : ""}  skip_i
 ${issuer}
 }
 ${q(p.origin)} {
-${p.tls.kind === "local-fixture-ca" ? "  tls internal\n" : ""}  @private path /_operator /_operator/*
+${siteTls}${guard}  @private path /_operator /_operator/*
   handle @private {
     respond 404
   }
@@ -221,13 +250,13 @@ ${p.tls.kind === "local-fixture-ca" ? "  tls internal\n" : ""}  @private path /_
       header_up -X-Pirate-Readback-Key
       header_up -X-Pirate-Private-Forwarder
       transport http {
-        tls_trust_pool file ${q(p.upstreamCaFile)}
+        tls_trust_pool file ${q(shared ? "/proc/self/fd/5" : p.upstreamCaFile)}
         tls_server_name ${q(p.upstreamServerName)}
       }
     }
   }
 }
-`;
+${shared ? redirectSites(p, shared) : ""}`;
 }
 
 /** Exact retained configuration; an existing file is re-synced, never replaced. */
@@ -240,11 +269,16 @@ export async function retainPublicIngress(
   await lease.assertHeld();
   await privateDirectory(p.dataDirectory);
   await privateDirectory(dirname(p.configurationFile));
-  assert(
-    (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
-      hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
-    "ingress_upstream_trust_changed",
-  );
+  if (p.hnsRedirect) {
+    await assertSharedDirectories(p.hnsRedirect, [lease.directory, dirname(p.configurationFile)]);
+    await verifySharedInputs(p);
+  } else {
+    assert(
+      (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
+        hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
+      "ingress_upstream_trust_changed",
+    );
+  }
   let file;
   try {
     file = await open(
@@ -300,12 +334,17 @@ export async function startPublicIngress(
   assertCurrent: () => Promise<void>,
 ) {
   const p = publicIngressFrom(value);
+  if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
   await retainPublicIngress(p, lease);
-  assert(
-    (await realpath(p.executable)) === p.executable &&
-      hash(await readFile(p.executable)) === p.executableSha256,
-    "ingress_binary_changed",
-  );
+  // Shared starts verify the executable on the descriptor used for exec
+  // after the last awaited authority check.
+  if (!p.hnsRedirect) {
+    assert(
+      (await realpath(p.executable)) === p.executable &&
+        hash(await readFile(p.executable)) === p.executableSha256,
+      "ingress_binary_changed",
+    );
+  }
   await assertCurrent();
   await lease.assertHeld();
   await lease.record("public-ingress-start-intent", {
@@ -315,9 +354,13 @@ export async function startPublicIngress(
     tlsMode: p.tls.kind,
   });
   await assertCurrent();
-  const child = spawn(
-    p.executable,
-    ["run", "--config", p.configurationFile, "--adapter", "caddyfile"],
+  if (p.hnsRedirect) await lease.assertHeld();
+  const shared = p.hnsRedirect ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
+  const files = shared?.files ?? [];
+  const closeFiles = () => Promise.all(files.map(file => file.close()));
+  const launch = () => spawn(
+    shared ? "/proc/self/fd/7" : p.executable,
+    ["run", "--config", shared ? "/proc/self/fd/6" : p.configurationFile, "--adapter", "caddyfile"],
     {
       cwd: p.dataDirectory,
       env: {
@@ -327,9 +370,16 @@ export async function startPublicIngress(
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
       },
-      stdio: ["ignore", "inherit", "inherit"],
+      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
     },
   );
+  let child: ReturnType<typeof launch>;
+  try {
+    child = launch();
+  } catch (error) {
+    await closeFiles();
+    throw error;
+  }
   // Capture errors without an unhandled rejection while startup is journalling.
   const terminal = new Promise<IngressTerminal>((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -377,11 +427,15 @@ export async function startPublicIngress(
     return killed;
   }
   try {
-    await once(child, "spawn");
-    // Capture kernel parent/start-time synchronously before the first awaited
-    // namespace observation; failure of that richer read cannot lose custody.
-    birth = childLifetime();
-    assert.equal(birth.parent, process.pid);
+    try {
+      await once(child, "spawn");
+      // Capture kernel parent/start-time synchronously before the first awaited
+      // namespace observation; failure of that richer read cannot lose custody.
+      birth = childLifetime();
+      assert.equal(birth.parent, process.pid);
+    } finally {
+      if (files.length) await closeFiles();
+    }
     identity = await processIdentity(child.pid!);
     assert(identity, "ingress_child_identity_unavailable_custody_retained");
     assert.equal(identity.hostStartTicks, birth.start);
@@ -390,6 +444,14 @@ export async function startPublicIngress(
       identity,
       configurationSha256: hash(renderPublicIngress(p)),
     });
+    if (shared) {
+      const exit = new AbortController();
+      void terminal.then(() => exit.abort(new Error("ingress_start_failed")));
+      await confirmSharedRedirect(p, shared.peerCertSha256, exit.signal);
+      assertOwnedChild();
+      await verifySharedListeners(p, birth.pid);
+      assertOwnedChild();
+    }
     await assertCurrent();
     await lease.assertHeld();
     assert(

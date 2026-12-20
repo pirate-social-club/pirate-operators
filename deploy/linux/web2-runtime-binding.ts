@@ -57,6 +57,7 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
+import { verifySharedBinding } from "./shared-ingress.ts";
 import {
   readVerifiedCompletedWeb2Upgrade,
   type VerifiedCompletedWeb2Upgrade,
@@ -326,6 +327,9 @@ export async function validateWeb2PolicyFeatures(
   bootstrap: Web2BootstrapRelease,
   archivePlan?: Buffer,
 ) {
+  if (policy.ingress && Object.hasOwn(policy.ingress, "hnsRedirect")) {
+    await verifySharedBinding(publicIngressFrom(policy.ingress), policy);
+  }
   policyMaintenance(policy);
   validateLiveTarget(policy);
   if (policy.generation === 1 &&

@@ -39,6 +39,7 @@ import {
 import { requireBootParentPath } from "./local-installation.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
+import { verifySharedBinding } from "./shared-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import { requireQuicknetPublisher, verifyPaidLiveRelease, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -893,7 +894,10 @@ function requireNativeRuntimeMount(cfg: Web2HostProvisionConfig) {
     mount.target === runtime && mount.readOnly === false, code);
 }
 
-async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now: () => number) {
+async function preflight(
+  cfg: Web2HostProvisionConfig, createDirs: boolean, now: () => number,
+  configurationFile: string, options: Web2HostProvisionOptions,
+) {
   assert(cfg && cfg.schema === "pirate.linux-web2-host-provision/1", "web2_provision_schema_invalid");
   assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
   screenProvisionConfig(cfg);
@@ -1036,6 +1040,23 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
     }
   }
   requireNativeRuntimeMount(cfg);
+  // Reject overlap before creating even an empty service or state directory.
+  const sharedIngress = Object.hasOwn(cfg.bindingPolicyBody.ingress, "hnsRedirect")
+    ? publicIngressFrom(cfg.bindingPolicyBody.ingress) : undefined;
+  if (sharedIngress) {
+    const channel = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
+    await verifySharedBinding(sharedIngress, cfg.bindingPolicyBody, {
+      port: cfg.tls.canonicalIngressPort, caFile: absPath(cfg.tls.canonicalIngressCaFile),
+    }, [
+      ...Object.values(checkedDirs), keyAgentDir, dirname(cfg.keyAuthenticationFile),
+      dirname(configurationFile), dirname(cfg.managedInputsFile),
+      ...(channel ? [dirname(channel.socket)] : []),
+      ...(options.bootstrapSignatureFile ? [options.bootstrapSignatureFile] : []),
+      ...(options.bindingPolicySignatureFile ? [options.bindingPolicySignatureFile] : []),
+      ...(cfg.ensMirrorAdmissionFile ? [cfg.ensMirrorAdmissionFile] : []),
+      ...(cfg.systemd ? [cfg.systemd.systemDirectory] : []),
+    ]);
+  }
   const dirStatuses: Record<string, string> = {};
   for (const [name, dirPath] of Object.entries(checkedDirs)) {
     dirStatuses[name] = await ensurePrivateDir(dirPath, createDirs);
@@ -1051,7 +1072,7 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   }
 
   // 4. Bind TLS and runtime material
-  const ingress = publicIngressFrom(cfg.bindingPolicyBody.ingress);
+  const ingress = sharedIngress ?? publicIngressFrom(cfg.bindingPolicyBody.ingress);
   assert.equal(ingress.origin, cfg.bindingPolicyBody.origin, "web2_provision_tls_origin_mismatch");
   assert.equal(cfg.tls.canonicalIngressPort, ingress.httpsPort, "web2_provision_tls_port_mismatch");
   assert.equal(absPath(cfg.tls.upstreamCaFile), ingress.upstreamCaFile, "web2_provision_tls_digest_mismatch");
@@ -1179,6 +1200,7 @@ async function preflight(cfg: Web2HostProvisionConfig, createDirs: boolean, now:
   const bindingPolicyCandidateDigest = canonicalDigest(resolvedBindingPolicyBody);
   const tlsBindingDigest = canonicalDigest({
     origin: ingress.origin,
+    ...(ingress.hnsRedirect ? { hnsRedirect: ingress.hnsRedirect } : {}),
     upstreamCaSha256: upstreamCaActual,
     canonicalIngressCaSha256: canonicalCaActual,
     canonicalIngressPort: cfg.tls.canonicalIngressPort,
@@ -1306,7 +1328,7 @@ export async function runWeb2HostProvision(
     return confirmTemporaryAgentShutdown({ ...target, now });
   }
 
-  const state = await preflight(cfg, action !== "status", now);
+  const state = await preflight(cfg, action !== "status", now, configurationFile, options);
   const candidateByKind: Record<Web2ProvisionSignatureKind, { digest: string; body: unknown }> = {
     bootstrap: { digest: state.bootstrapCandidateDigest, body: cfg.bootstrapBody },
     "binding-policy": { digest: state.bindingPolicyCandidateDigest, body: state.resolvedBindingPolicyBody },

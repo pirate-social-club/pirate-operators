@@ -41,6 +41,7 @@ import { openProductionWeb2EnsMirror } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
+import { verifySharedBinding } from "./shared-ingress.ts";
 import { verifyPaidLiveRelease, web2TargetDigest } from "./web2-runtime-binding.ts";
 import {
   validateWeb2TelegramPolicy,
@@ -207,6 +208,14 @@ export async function validateProductionWeb2BootstrapConfiguration(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph?.installationId === cfg.installationId,
     "production_install_binding_changed");
+  if (bindingPolicy.ingress && Object.hasOwn(bindingPolicy.ingress, "hnsRedirect")) {
+    assert(cfg.canonicalIngress, "shared_ingress_binding_changed");
+    await verifySharedBinding(publicIngressFrom(bindingPolicy.ingress), bindingPolicy, cfg.canonicalIngress, [
+      cfg.controlDirectory, cfg.wizardDirectory, cfg.keyAgent.web2SigningDirectory,
+      dirname(cfg.keyAgent.socket), dirname(cfg.keyAuthenticationFile), dirname(cfg.managedInputsFile),
+      ...(cfg.ensMirrorAdmissionFile ? [cfg.ensMirrorAdmissionFile] : []),
+    ]);
+  }
   policyMaintenance(bindingPolicy);
   validateLiveTarget(bindingPolicy);
   await verifyPaidLiveRelease(bindingPolicy, bootstrapBody);

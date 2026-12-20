@@ -41,6 +41,7 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { applyWeb2LiveToGraph } from "../deploy/linux/web2-live-release.ts";
 import { deriveMaintenanceTransition } from "../deploy/linux/web2-maintenance-transition.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
@@ -383,6 +384,20 @@ async function createAgentFixture(t: test.TestContext) {
     writeCfg,
   };
 }
+
+test("the host agent refuses signed redirect directories inside its channel or key custody", async (t) => {
+  const f = await createAgentFixture(t);
+  const ingress = f.policyBody.ingress;
+  ingress.tls = { kind: "public-acme", directory: "https://acme.example/directory" };
+  ingress.httpsPort = 443;
+  ingress.httpPort = 80;
+  for (const parent of [f.agentDir, f.agentControlDir, f.secretsDir, f.config.web2SigningDirectory]) {
+    ingress.hnsRedirect = await sharedLeaf(parent);
+    const record = signRecord(f.policyBody, f.issuer.trust, f.issuer.pkcs8);
+    await writeFile(f.config.bindingPolicyFile, canonical(record) + "\n");
+    await assert.rejects(resolveWeb2HostAgentConfig(f.configFile), /web2_agent_directory_overlap_refused/);
+  }
+});
 
 test("real managed key channel serve + authenticated secret read + profile signing denied + clean stop", async (t) => {
   const f = await createAgentFixture(t);
