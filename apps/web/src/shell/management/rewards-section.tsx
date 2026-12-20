@@ -3,6 +3,7 @@ import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
 import { Avatar, Button, IconCaretRight } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { PageActions } from "./page-actions.tsx";
 import {
   taskCopy,
   type RewardRow,
@@ -143,11 +144,9 @@ export function RewardWinners(props: {
           </p>
         )}
       </Show>
-      <div class="sticky bottom-0 -mx-5 -mb-5 mt-auto border-t border-border-soft bg-background px-5 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:static md:m-0 md:flex md:justify-end md:border-0 md:p-0">
-        <Button class="w-full md:w-auto" onClick={() => props.onNext()}>
-          Next
-        </Button>
-      </div>
+      <PageActions>
+        <Button onClick={() => props.onNext()}>Next</Button>
+      </PageActions>
     </div>
   );
 }

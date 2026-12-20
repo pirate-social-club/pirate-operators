@@ -2,6 +2,7 @@ import { createSignal } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { CommunityManagement } from "./community-management.tsx";
+import type { CommunitySettings } from "./community-settings.ts";
 import type { ManagementSection } from "./management-shell.tsx";
 import type { RewardOutcome, RewardSong, RewardTask } from "./reward-tasks.ts";
 
@@ -78,6 +79,17 @@ const SONGS: readonly RewardSong[] = [
   { id: "low-tide", title: "Low Tide", summary: "Ended", facts: [] },
 ];
 
+const SETTINGS: CommunitySettings = {
+  profile: { name: "Harbor Collective", description: "Sea songs, sung badly and together." },
+  links: [
+    { id: "songbook", name: "Songbook", url: "https://harbor.example/songbook" },
+    { id: "instagram", name: "Instagram", url: "https://instagram.com/harborsongs" },
+  ],
+  address: { main: "harbor.club" },
+  connections: { elevenlabs: true, storage: true, telegram: "@harborbot" },
+  hiddenPosts: [{ id: "thread", title: "Weekly listening thread", detail: "Hidden 20 December" }],
+};
+
 interface FixtureProps {
   section: ManagementSection | null;
   outcome?: RewardOutcome;
@@ -90,10 +102,36 @@ function ManagementFixture(props: FixtureProps) {
   const [section, setSection] = createSignal<ManagementSection | null>(props.section);
   const [tasks, setTasks] = createSignal(TASKS);
   const [dances, setDances] = createSignal(DANCES);
+  const [settings, setSettings] = createSignal(SETTINGS);
+  const change = async (next: (current: CommunitySettings) => Partial<CommunitySettings>) => {
+    setSettings((current) => ({ ...current, ...next(current) }));
+    return null;
+  };
   return (
     <CommunityManagement
       communityId="harbor-collective"
-      communityName="Harbor Collective"
+      settings={settings()}
+      actions={{
+        saveProfile: ({ name, description }) =>
+          change((now) => ({ profile: { ...now.profile, name, description } })),
+        saveLink: (link) =>
+          change(({ links }) => ({
+            links: link.id
+              ? links.map((item) => (item.id === link.id ? { ...item, ...link } : item))
+              : [...links, { ...link, id: link.url }],
+          })),
+        removeLink: (id) => change(({ links }) => ({ links: links.filter((item) => item.id !== id) })),
+        checkConnection: async () => null,
+        replaceKey: async (_id, key) =>
+          key === "sk_without_alignment"
+            ? "That key needs Forced Alignment. Turn it on in ElevenLabs."
+            : null,
+        disconnectTelegram: () =>
+          change(({ connections }) => ({ connections: { ...connections, telegram: undefined } })),
+        restorePost: (id) =>
+          change(({ hiddenPosts }) => ({ hiddenPosts: hiddenPosts.filter((item) => item.id !== id) })),
+        openAddress: fn(),
+      }}
       section={section()}
       dances={dances()}
       tasks={tasks()}
@@ -126,7 +164,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Where the community owner reviews dances and runs rewards. Lists and wallet outcomes are simulated.",
+          "Where the community owner moderates, runs rewards and changes what setup chose. Lists, saves and wallet outcomes are simulated.",
       },
     },
   },
@@ -171,5 +209,48 @@ export const PaymentUncertain: Story = {
     await userEvent.click(page.getByRole("button", { name: "Done" }));
     await expect(await page.findByRole("button", { name: /Checking payment/ })).toBeDisabled();
     await expect(args.onPay).toHaveBeenCalledOnce();
+  },
+};
+
+export const Profile: Story = {
+  args: { section: "profile" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const name = canvas.getByRole("textbox", { name: "Name" });
+    await userEvent.clear(name);
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Enter a name.");
+    await userEvent.type(name, "Harbor Singers");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByText("Saved")).toBeVisible();
+  },
+};
+
+export const Links: Story = {
+  args: { section: "links" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Add a link" }));
+    await userEvent.type(await canvas.findByRole("textbox", { name: "Name" }), "Shop");
+    const address = canvas.getByRole("textbox", { name: "Address" });
+    await userEvent.type(address, "javascript:alert(1)");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Enter a web address");
+    await userEvent.clear(address);
+    await userEvent.type(address, "shop.harbor.example");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("button", { name: /Shop/ })).toBeVisible();
+  },
+};
+
+export const ReplaceKey: Story = {
+  args: { section: "elevenlabs" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Replace key" }));
+    await userEvent.type(await canvas.findByLabelText("ElevenLabs key"), "sk_without_alignment");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("needs Forced Alignment");
+    await expect(canvas.getByLabelText("ElevenLabs key")).toHaveValue("");
   },
 };

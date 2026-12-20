@@ -6,6 +6,7 @@ import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
 import {
   CommunityAvatar,
+  IconArrowLeft,
   IconButton,
   IconCaretRight,
   IconX,
@@ -14,20 +15,36 @@ import {
   cn,
 } from "../../design-system.ts";
 
-export type ManagementSection = "queue" | "rewards";
+export type ManagementSection =
+  | "queue"
+  | "hidden"
+  | "profile"
+  | "address"
+  | "links"
+  | "rewards"
+  | "elevenlabs"
+  | "storage"
+  | "telegram";
 
 export interface ManagementSectionItem {
   readonly id: ManagementSection;
   readonly label: string;
   /** Things waiting for the owner. Zero is left out. */
   readonly count?: number;
+  /** How the setting stands, shown only in the phone's list. */
+  readonly value?: string;
+}
+
+export interface ManagementGroup {
+  readonly label: string;
+  readonly items: readonly ManagementSectionItem[];
 }
 
 export interface ManagementShellProps {
   readonly communityId: string;
   readonly communityName: string;
   readonly communityAvatarSrc?: string | null;
-  readonly sections: readonly ManagementSectionItem[];
+  readonly groups: readonly ManagementGroup[];
   /** `null` is the phone's list of sections. */
   readonly active: ManagementSection | null;
   /** Names a page inside a section, such as one song. */
@@ -41,11 +58,14 @@ export interface ManagementShellProps {
 }
 
 /** The sections as a grouped list: how a phone reaches one. */
-function SectionList(props: Pick<ManagementShellProps, "sections" | "onSection">) {
+function SectionList(props: Pick<ManagementShellProps, "groups" | "onSection">) {
   return (
-    <nav aria-label="Management sections">
+    <nav aria-label="Management sections" class="flex flex-col gap-6">
+      <For each={props.groups}>{(group) => (
+      <section class="flex flex-col gap-2">
+      <h2 class="text-sm font-medium text-muted-foreground">{group.label}</h2>
       <ul class="flex flex-col divide-y divide-border-soft overflow-hidden rounded-xl bg-card">
-        <For each={props.sections}>
+        <For each={group.items}>
           {(item) => (
             <li>
               <button
@@ -54,8 +74,8 @@ function SectionList(props: Pick<ManagementShellProps, "sections" | "onSection">
                 onClick={() => props.onSection(item.id)}
               >
                 <span class="min-w-0 flex-1 truncate font-medium">{item.label}</span>
-                <Show when={item.count}>
-                  <span class="text-muted-foreground">{item.count}</span>
+                <Show when={item.count || item.value}>
+                  <span class="truncate text-muted-foreground">{item.count || item.value}</span>
                 </Show>
                 <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
               </button>
@@ -63,6 +83,8 @@ function SectionList(props: Pick<ManagementShellProps, "sections" | "onSection">
           )}
         </For>
       </ul>
+      </section>
+      )}</For>
     </nav>
   );
 }
@@ -74,7 +96,7 @@ function SectionList(props: Pick<ManagementShellProps, "sections" | "onSection">
 export function ManagementShell(props: ManagementShellProps) {
   const heading = () =>
     props.title ??
-    props.sections.find((item) => item.id === props.active)?.label ??
+    props.groups.flatMap((group) => group.items).find((item) => item.id === props.active)?.label ??
     props.communityName;
   return (
     <div class="flex min-h-dvh bg-background text-foreground" data-management-shell>
@@ -91,9 +113,12 @@ export function ManagementShell(props: ManagementShellProps) {
           />
           <span class="min-w-0 truncate font-semibold">{props.communityName}</span>
         </div>
-        <nav aria-label="Management">
+        <nav aria-label="Management" class="flex flex-col gap-5">
+          <For each={props.groups}>{(group) => (
+          <section>
+          <h2 class="px-3 pb-1 text-sm font-medium text-muted-foreground">{group.label}</h2>
           <ul class="flex flex-col gap-0.5">
-            <For each={props.sections}>
+            <For each={group.items}>
               {(item) => (
                 <li>
                   <button
@@ -114,6 +139,8 @@ export function ManagementShell(props: ManagementShellProps) {
               )}
             </For>
           </ul>
+          </section>
+          )}</For>
         </nav>
       </aside>
 
@@ -132,12 +159,22 @@ export function ManagementShell(props: ManagementShellProps) {
         <main class="flex min-w-0 flex-1 flex-col p-5 md:p-8">
           <div class="flex w-full max-w-[640px] flex-1 flex-col gap-6">
             {/* The phone header shows this name; only one h1 exists. */}
-            <Type as="h1" variant="h2" class="max-md:sr-only">
-              {heading()}
-            </Type>
+            <div class="flex items-center gap-2 max-md:sr-only">
+              <Show when={props.title}>
+                <IconButton
+                  aria-label="Back"
+                  class="-ms-2 max-md:hidden"
+                  variant="ghost"
+                  onClick={() => props.onBack()}
+                >
+                  <IconArrowLeft class="size-5" />
+                </IconButton>
+              </Show>
+              <Type as="h1" variant="h2">{heading()}</Type>
+            </div>
             <Show
               when={props.active !== null}
-              fallback={<SectionList sections={props.sections} onSection={props.onSection} />}
+              fallback={<SectionList groups={props.groups} onSection={props.onSection} />}
             >
               {props.children}
             </Show>

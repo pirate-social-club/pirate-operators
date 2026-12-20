@@ -1,16 +1,28 @@
-// The owner's Management pages at launch: Queue and Rewards.
+// The owner's Management pages: moderation, rewards, and the setup
+// wizard's choices kept editable.
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, Match, Show, Switch } from "solid-js";
 import { DanceQueue, DanceVerdict, type QueuedDance } from "./dance-queue.tsx";
-import { ManagementShell, type ManagementSection } from "./management-shell.tsx";
+import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
+import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
 import { RewardPayment } from "./reward-payment.tsx";
 import type { RewardOutcome, RewardSong, RewardTask } from "./reward-tasks.ts";
 import { RewardRows, RewardsHome, RewardWinners } from "./rewards-section.tsx";
+import {
+  AddressPage,
+  ConnectionPage,
+  HiddenPostsPage,
+  KeyPage,
+  keyPageTitle,
+  LinkPage,
+  LinksPage,
+  ProfilePage,
+} from "./settings-pages.tsx";
 
 export interface CommunityManagementProps {
   readonly communityId: string;
-  readonly communityName: string;
-  readonly communityAvatarSrc?: string | null;
+  readonly settings: CommunitySettings;
+  readonly actions: CommunitySettingsActions;
   readonly section: ManagementSection | null;
   readonly dances: readonly QueuedDance[];
   readonly tasks: readonly RewardTask[];
@@ -28,6 +40,9 @@ export function CommunityManagement(props: CommunityManagementProps) {
   const [danceId, setDanceId] = createSignal<string | null>(null);
   const [songId, setSongId] = createSignal<string | null>(null);
   const [winners, setWinners] = createSignal<Extract<RewardTask, { kind: "winners" }> | null>(null);
+  /** A link being edited ("new" for an added one), or a key being replaced. */
+  const [linkId, setLinkId] = createSignal<string | null>(null);
+  const [replacing, setReplacing] = createSignal(false);
   // Held apart from the list: a finished task leaves the list while its
   // result is still on screen.
   const [paying, setPaying] = createSignal<RewardTask | null>(null);
@@ -41,10 +56,55 @@ export function CommunityManagement(props: CommunityManagementProps) {
   const dance = () => props.dances.find((item) => item.id === danceId()) ?? null;
   const song = () => props.songs.find((item) => item.id === songId()) ?? null;
 
+  const link = () => props.settings.links.find((item) => item.id === linkId());
+  const connection = (): ConnectionId | null =>
+    props.section === "elevenlabs" || props.section === "storage" || props.section === "telegram"
+      ? props.section
+      : null;
+  const groups = (): ManagementGroup[] => {
+    const { address, connections, hiddenPosts, links } = props.settings;
+    const state = (connected: boolean) => (connected ? "Connected" : "Not connected");
+    return [
+      {
+        label: "Moderation",
+        items: [
+          { id: "queue", label: "Queue", count: props.dances.length },
+          { id: "hidden", label: "Hidden posts", value: hiddenPosts.length ? String(hiddenPosts.length) : undefined },
+        ],
+      },
+      {
+        label: "Community",
+        items: [
+          { id: "profile", label: "Profile" },
+          { id: "address", label: "Address", value: address.main },
+          { id: "links", label: "Links", value: links.length ? String(links.length) : undefined },
+          { id: "rewards", label: "Rewards", count: props.tasks.length },
+        ],
+      },
+      {
+        label: "Connections",
+        items: [
+          { id: "elevenlabs", label: "ElevenLabs", value: state(connections.elevenlabs) },
+          { id: "storage", label: "Storage", value: state(connections.storage) },
+          { id: "telegram", label: "Telegram", value: connections.telegram ?? state(false) },
+        ],
+      },
+    ];
+  };
+  /** Names the page inside a section; undefined on the section itself. */
+  const pageTitle = () => {
+    if (props.section === "rewards") return winners() ? "Pay winners" : song()?.title;
+    if (props.section === "links" && linkId()) return linkId() === "new" ? "Add a link" : "Link";
+    const id = connection();
+    return id && replacing() ? keyPageTitle(id) : undefined;
+  };
+
   function leavePages() {
     setDanceId(null);
     setSongId(null);
     setWinners(null);
+    setLinkId(null);
+    setReplacing(false);
   }
   async function pay(task: RewardTask): Promise<RewardOutcome> {
     setLocked((ids) => new Set(ids).add(task.id));
@@ -72,26 +132,17 @@ export function CommunityManagement(props: CommunityManagementProps) {
           <div class={paying() ? "contents max-md:hidden" : "contents"}>
           <ManagementShell
             communityId={props.communityId}
-            communityName={props.communityName}
-            communityAvatarSrc={props.communityAvatarSrc}
-            sections={[
-              { id: "queue", label: "Queue", count: props.dances.length },
-              { id: "rewards", label: "Rewards", count: props.tasks.length },
-            ]}
+            communityName={props.settings.profile.name}
+            communityAvatarSrc={props.settings.profile.avatarSrc}
+            groups={groups()}
             active={props.section}
-            title={
-              props.section === "rewards"
-                ? winners()
-                  ? "Pay winners"
-                  : song()?.title
-                : undefined
-            }
+            title={pageTitle()}
             onSection={(section) => {
               leavePages();
               props.onSection(section);
             }}
             onBack={() => {
-              if (winners() || song()) leavePages();
+              if (pageTitle()) leavePages();
               else props.onSection(null);
             }}
             onExit={props.onExit}
@@ -99,6 +150,51 @@ export function CommunityManagement(props: CommunityManagementProps) {
             <Switch>
               <Match when={props.section === "queue"}>
                 <DanceQueue dances={props.dances} onOpen={setDanceId} />
+              </Match>
+              <Match when={props.section === "hidden"}>
+                <HiddenPostsPage
+                  posts={props.settings.hiddenPosts}
+                  onRestore={props.actions.restorePost}
+                />
+              </Match>
+              <Match when={props.section === "profile"}>
+                <ProfilePage
+                  communityId={props.communityId}
+                  profile={props.settings.profile}
+                  onSave={props.actions.saveProfile}
+                />
+              </Match>
+              <Match when={props.section === "address"}>
+                <AddressPage address={props.settings.address} onOpen={props.actions.openAddress} />
+              </Match>
+              <Match when={props.section === "links" && linkId()}>
+                <LinkPage
+                  link={link()}
+                  onSave={props.actions.saveLink}
+                  onRemove={props.actions.removeLink}
+                  onDone={leavePages}
+                />
+              </Match>
+              <Match when={props.section === "links"}>
+                <LinksPage
+                  links={props.settings.links}
+                  onOpen={(item) => setLinkId(item.id)}
+                  onAdd={() => setLinkId("new")}
+                />
+              </Match>
+              <Match when={replacing() && connection()} keyed>
+                {(id) => <KeyPage id={id} onSave={props.actions.replaceKey} onDone={leavePages} />}
+              </Match>
+              <Match when={connection()} keyed>
+                {(id) => (
+                  <ConnectionPage
+                    id={id}
+                    connections={props.settings.connections}
+                    onCheck={props.actions.checkConnection}
+                    onReplace={() => setReplacing(true)}
+                    onDisconnectTelegram={props.actions.disconnectTelegram}
+                  />
+                )}
               </Match>
               <Match when={winners()}>
                 {(task) => <RewardWinners task={task()} onNext={() => setPaying(task())} />}
