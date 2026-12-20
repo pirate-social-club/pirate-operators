@@ -27,7 +27,12 @@ interface Purchase {
   observedAt: number;
   fundedUntilMs: number;
 }
+export type LiveConfirmation =
+  | { phase: "waiting" | "expired" }
+  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number };
+
 export interface LiveStartAdmission {
+  confirm?(binding: Readonly<Binding>, order: string, actor: string, accountId: string): Promise<LiveConfirmation | null>;
   readonly owner: string;
   read(binding: Readonly<Binding>): Promise<Purchase | null>;
 }

@@ -206,6 +206,11 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   if(Object.hasOwn(rawSelection,"liveSwarm")){
    keys.push("liveSwarm");
   }
+  if(Object.hasOwn(rawSelection,"livePaid")){
+   assert(rawSelection.livePaid===true && o.profile==="web2-first-song/1" && o.live===true &&
+    rawSelection.liveSwarm===true,"explicit_live_paid_schema_required");
+   keys.push("livePaid");
+  }
   if(Object.hasOwn(rawSelection,"studyGraderV5")){
    // Web2 always carries it, so a selection can only restate that.
    assert(o.profile==="web2-first-song/1" && rawSelection.studyGraderV5===true,"explicit_study_grader_schema_required");
@@ -217,6 +222,7 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
    rewardClosure:flag("rewardClosure"),media:flag("media"),dance:flag("dance"),
    ...(rawSelection.quicknet===true?{quicknet:true}:{}),
    ...(rawSelection.privateDance===true?{privateDance:true}:{}),
+   ...(rawSelection.livePaid===true?{livePaid:true}:{}),
    ...(o.profile==="web2-first-song/1"?{studyGraderV5:true}:{}),
    ...(Object.hasOwn(rawSelection,"liveSwarm")?{liveSwarm:flag("liveSwarm")}:{})};
   const migrationRoot=join(root,"apps/community-wizard/infra/migrations"),names=communityMigrations(await readdir(migrationRoot),migrations);

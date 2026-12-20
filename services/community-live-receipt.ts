@@ -72,7 +72,7 @@ import { encodeAbiParameters, keccak256, parseAbiParameters } from "viem";
 // A nominal extra day allows time for finality and node sync. Price changes
 // can still reduce the actual lifetime, so require a fresh issuer observation.
 const minRemainingSeconds = 7 * 86400;
-const quotedBlocks = 8n * 17280n;
+export const quotedBlocks = 8n * 17280n;
 const postage = "0x45a1502382541cd610cc9068e88727426b696293";
 const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
 export const batchCreatedTopic =

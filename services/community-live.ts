@@ -1,3 +1,4 @@
+import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
 import { readPaidLiveBatch } from "./community-live-writer.ts";
 import { checkedPurchase, type LiveStartAdmission, type PurchaseBinding } from "./community-live-start.ts";
@@ -65,27 +66,6 @@ type StoredLiveBroadcast = LiveBroadcastView & {
 const REPLAY_HOURS = 72;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-// An empty POST can reach a Worker as a stream with no bytes.
-async function requireEmptyPost(request: Request) {
-  if (!request.body) return;
-  const reader = request.body.getReader();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      if (value.byteLength) {
-        void reader.cancel().catch(() => undefined);
-        break;
-      }
-    }
-  } catch {
-    // An interrupted body cannot prove an empty request.
-  } finally {
-    reader.releaseLock();
-  }
-  throw new CommunityError("invalid_request", 400);
-}
-
 function key(communityId: string, id: string) {
   return `live/${communityId}/setup/${id}.json`;
 }
@@ -108,6 +88,84 @@ async function writeJson(bucket: R2Bucket, objectKey: string, value: unknown) {
     httpMetadata: { contentType: "application/json" },
   });
 }
+// An empty POST can reach a Worker as a stream with no bytes.
+async function requireEmptyPost(request: Request) {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (value.byteLength) {
+        void reader.cancel().catch(() => undefined);
+        throw new CommunityError("invalid_request", 400);
+      }
+    }
+  } catch {
+    throw new CommunityError("invalid_request", 400);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// This private index holds only a setup pointer. Always reconstruct the
+// binding from the community setup and reservation before sharing status.
+function invitationHandle(setup: StoredLiveSetup, host: string, owner: string) {
+  return hashJson(["pirate.live-reservation/1", setup.communityId, setup.accountId, setup.id, host, owner]).slice(2);
+}
+function invitationKey(communityId: string, handle: string) {
+  return `live/${communityId}/reservation/${hashJson(handle).slice(2)}.json`;
+}
+function paymentPointer(communityId: string, handle: string) {
+  return `live/${communityId}/payment-link/${hashJson(handle).slice(2)}.json`;
+}
+async function storedPaymentLink(
+  env: LiveEnv, communityId: string, hostWallet: string, owner: string, handle: string,
+) {
+  const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, paymentPointer(communityId, handle));
+  const setupId = pointer?.setupId;
+  if (typeof setupId !== "string" || !/^[a-f0-9-]{36}$/.test(setupId)) return null;
+  const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
+  if (!setup || setup.paidOwner !== owner || setup.id !== setupId || setup.communityId !== communityId) return null;
+  const current = await reservedPaymentLink(env.DB, owner, {
+    communityId, setupId, accountId: setup.accountId, hostWallet,
+  });
+  return current?.handle === handle ? current.link : null;
+}
+
+// The authenticated binding is the only selector. A pinned purchase survives
+// quote expiry, but a setup already used for a broadcast cannot be selected.
+async function currentReservedSetup(
+  env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
+) {
+  // Finality can arrive after a reservation has expired. Recover the oldest
+  // unspent purchase first, with the active unpaid reservation last.
+  async function next() {
+    return env.DB.prepare(`SELECT o.setup_id, o.nonce, o.tx FROM live_paid_orders o
+      WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=?
+        AND (o.tx IS NOT NULL OR o.expires_ms>?)
+        AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)
+      ORDER BY (o.tx IS NULL), o.height, o.log_index, o.setup_id
+      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now())
+      .first<{setup_id: string; nonce: string; tx: string | null}>();
+  }
+  const row = await next();
+  if (!row || typeof row.setup_id !== "string" || !/^[a-f0-9-]{36}$/.test(row.setup_id)) return null;
+  const setupId = row.setup_id;
+  const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(communityId, setupId)));
+  if (!setup || setup.paidOwner !== owner || setup.id !== setupId || setup.communityId !== communityId || setup.accountId !== accountId)
+    return null;
+  // Reuse the read-only quote and receipt checks without generating a share link.
+  const status = await publicLivePayment(env.DB, {
+    communityId, accountId, hostWallet, setupId, owner, order: row.nonce,
+  }, now());
+  if (!status || status.phase === "expired") return null;
+  const current = await next();
+  return current?.setup_id === setupId && current.nonce === row.nonce
+    ? { setupId, order: row.nonce, unpurchased: current.tx === null } : null;
+}
+
 function setupView(stored: StoredLiveSetup, nowMs: number): LiveSetupView {
   // Built field by field: setups stored before 2026-12-03 also carry the old
   // payment fields, which hosts no longer see.
@@ -500,9 +558,150 @@ export async function communityLiveApi(
   authority: LiveAuthority,
   now: () => number = Date.now,
   paidStart?: LiveStartAdmission,
+  orderQuote?: LiveOrderQuote,
 ) {
   const url = new URL(request.url);
-  const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live)?$/.exec(url.pathname);
+  // All checkout routes use the same persisted order and server dependencies.
+  // A client-provided selector cannot enable a read or reveal wallet calls.
+  const checkout = typeof orderQuote === "function" && typeof paidStart?.confirm === "function" &&
+    paidStart.owner === env.LIVE_PAID_OWNER &&
+    !("LIVE_PAYMENT_STATUS" in env) && !("LIVE_SWARM_POSTAGE_BATCH_ID" in env);
+  if (url.pathname.startsWith("/api/live/payment-confirmation/")) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search && !request.headers.has("x-live-capture"), "invalid_request", 400);
+    const session = await authenticatedWrite(request, env.DB, context);
+    await requireEmptyPost(request);
+    const handle = /^\/api\/live\/payment-confirmation\/([0-9a-f]{64})$/.exec(url.pathname)?.[1];
+    const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
+    insist(handle, "live_payment_not_found", 404);
+    insist(host && owner && paidStart?.owner === owner && paidStart.confirm && checkout,
+      "live_payment_unavailable", 503);
+    const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
+    insist(link, "live_payment_not_found", 404);
+    const { ports } = await authority();
+    const current = () => livePaidWriterMatches(ports.liveTransport, env, owner);
+    insist(current(), "live_payment_unavailable", 503);
+    const result = await paidStart.confirm(link, link.order, session.wallet.toLowerCase(), session.account_id)
+      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    insist(result, "live_payment_not_found", 404);
+    insist(current(), "live_payment_unavailable", 503);
+    const { phase } = result;
+    const body = "tx" in result
+      ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs }
+      : { handle, chainId: 100, phase };
+    const response = reply(body);
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  }
+  if (url.pathname.startsWith("/api/live/payment-review/")) {
+    insist(request.method === "GET", "method_not_allowed", 405);
+    insist(!url.search && request.body === null && !request.headers.has("x-live-capture"), "invalid_request", 400);
+    const session = await accountSession(request, env.DB, context);
+    const handle = /^\/api\/live\/payment-review\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
+    const host = liveHostWallet(env), owner = env.LIVE_PAID_OWNER;
+    const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
+    insist(handle && checkout &&
+      host && address.test(host) && owner && address.test(owner) && host !== owner, "live_payment_not_found", 404);
+    const link = await storedPaymentLink(env, context.communityId, host, owner, handle).catch(() => null);
+    insist(link, "live_payment_not_found", 404);
+    const funding = await payerLiveReview(env.DB, link, session.wallet.toLowerCase(), now).catch(() => null);
+    insist(funding, "live_payment_not_found", 404);
+    const { ports } = await authority();
+    // A previously issued handle can outlive the writer or lose priority
+    // when an older purchase settles. Recheck both before returning calldata.
+    const current = await currentReservedSetup(env, context.communityId, link.accountId, host, owner, now)
+      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    insist(current?.setupId === link.setupId && current.order === link.order && current.unpurchased &&
+      now() < funding.expiresAtMs, "live_payment_not_found", 404);
+    insist(livePaidWriterMatches(ports.liveTransport, env, owner), "live_payment_unavailable", 503);
+    const response = reply({ handle, chainId: 100, funding });
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  }
+  const reservation = /^\/api\/live\/setup\/reserve\/([a-f0-9]{64})$/.exec(url.pathname);
+  if (reservation) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    insist(!url.search, "invalid_request", 400);
+    const session = await authenticatedWrite(request, env.DB, context);
+    await requireEmptyPost(request);
+    const owner = env.LIVE_PAID_OWNER, hostWallet = liveHostWallet(env);
+    insist(orderQuote && checkout &&
+      hostWallet && owner && paidStart?.owner === owner, "live_order_unavailable", 503);
+    const { ports } = await authority();
+    const eligible = () => livePaidWriterMatches(ports.liveTransport, env, owner);
+    insist(eligible(), "live_purchase_required", 409);
+    const handle = reservation[1]!;
+    const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, invitationKey(context.communityId, handle));
+    const setupId = pointer?.setupId;
+    insist(typeof setupId === "string" && /^[a-f0-9-]{36}$/.test(setupId), "live_invitation_not_found", 404);
+    const setup = validSetup(await readJson<StoredLiveSetup>(env.MEDIA, key(context.communityId, setupId)));
+    insist(setup && setup.paidOwner === owner && setup.id === setupId && setup.communityId === context.communityId &&
+      invitationHandle(setup, hostWallet, owner) === handle, "live_invitation_not_found", 404);
+    const payer = session.wallet.toLowerCase();
+    insist(payer !== owner, "live_reservation_unavailable", 409);
+    await reserveLiveOrder(env.DB, owner, {
+      communityId: context.communityId, setupId, accountId: setup.accountId, hostWallet,
+    }, payer, orderQuote, eligible, now).catch(error => {
+      if (error instanceof CommunityError) throw error;
+      throw new CommunityError("live_order_unavailable", 503);
+    });
+    const response = reply({ reserved: true });
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  }
+  const shareRead = request.method === "GET"
+    ? /^\/api\/live\/setup\/([a-f0-9-]{36})\/payment-link$/.exec(url.pathname) : null;
+  if (url.pathname === "/api/live/reserved-setup" || shareRead) {
+    const owner = env.LIVE_PAID_OWNER, host = liveHostWallet(env);
+    const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
+    insist(checkout && owner && address.test(owner) && host && address.test(host) &&
+      owner !== host && !("LIVE_SWARM_POSTAGE_BATCH_ID" in env), "live_payment_not_found", 404);
+    insist(request.method === "GET", "method_not_allowed", 405);
+    insist(!url.search && request.body === null, "invalid_request", 400);
+    const session = await accountSession(request, env.DB, context);
+    insist(session.wallet.toLowerCase() === host, "live_payment_not_found", 404);
+    const current = await currentReservedSetup(env, context.communityId, session.account_id, host, owner, now)
+      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    const setupId = current?.setupId ?? null;
+    let payload: { setupId: string | null } | { sponsorUrl: string } = { setupId };
+    if (shareRead) {
+      insist(setupId && setupId === shareRead[1], "live_payment_not_found", 404);
+      // Only recover a previously issued handle. Never mint a pointer on GET.
+      const issued = await reservedPaymentLink(env.DB, owner, {
+        communityId: context.communityId, setupId, hostWallet: host, accountId: session.account_id,
+      }).catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+      insist(issued && current && issued.link.order === current.order, "live_payment_not_found", 404);
+      const pointer = await readJson<{setupId?: unknown}>(env.MEDIA, paymentPointer(context.communityId, issued.handle))
+        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+      insist(pointer?.setupId === setupId, "live_payment_not_found", 404);
+      payload = { sponsorUrl: "/api/public/live-payment/" + issued.handle };
+    }
+    const response = reply(payload);
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  }
+  if (url.pathname.startsWith("/api/public/live-payment/")) {
+    insist(request.method === "GET", "method_not_allowed", 405);
+    insist(!url.search, "invalid_request", 400);
+    const handle = /^\/api\/public\/live-payment\/([a-f0-9]{64})$/.exec(url.pathname)?.[1];
+    const owner = env.LIVE_PAID_OWNER, host = liveHostWallet(env);
+    const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
+    insist(handle && checkout && owner && address.test(owner) && host && address.test(host) &&
+      owner !== host && !("LIVE_SWARM_POSTAGE_BATCH_ID" in env), "live_payment_not_found", 404);
+    let funding;
+    try {
+      const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
+      if (link && link.communityId === context.communityId && link.hostWallet === host && link.owner === owner)
+        funding = await publicLivePayment(env.DB, link, now());
+    } catch {
+      throw new CommunityError("live_payment_unavailable", 503);
+    }
+    insist(funding, "live_payment_not_found", 404);
+    const response = reply({ funding });
+    response.headers.set("cache-control", "no-store");
+    return response;
+  }
+  const setupItem = /^\/api\/live\/setup\/([a-f0-9-]{36})(\/go-live|\/payment-link)?$/.exec(url.pathname);
   const broadcastItem = /^\/api\/live\/broadcast\/([a-f0-9-]{36})(\/end|\/journal|\/heartbeat|\/resume)?$/.exec(url.pathname);
   const broadcastFile = /^\/api\/live\/broadcast\/([a-f0-9-]{36})\/file\/([^/]+)$/.exec(url.pathname);
   const publicLive = /^\/api\/public\/live\/(0x[0-9a-f]{64})(?:\/([^/]+))?$/.exec(url.pathname);
@@ -596,6 +795,27 @@ export async function communityLiveApi(
     const title = text(body.title, 300).trim();
     insist(title, "invalid_request", 400);
     const idemKey = requestKey(context.communityId, session.account_id, requestId);
+    // The invitation precedes a payer. It is separate from the public status link.
+    const invitationOwner = orderQuote && paidStart?.owner;
+    const host = session.wallet.toLowerCase();
+    if (invitationOwner) insist(checkout &&
+      livePaidWriterMatches(configuredTransport, env, invitationOwner), "live_purchase_required", 409);
+    async function respond(setup: StoredLiveSetup, status: number) {
+      const view = setupView(setup, nowMs);
+      if (!invitationOwner) return reply({ setup: view }, status);
+      insist(setup.communityId === context.communityId && setup.accountId === session.account_id &&
+        setup.title === title, "live_setup_conflict", 409);
+      const handle = invitationHandle(setup, host, invitationOwner);
+      const pointer = invitationKey(context.communityId, handle);
+      await env.MEDIA.put(pointer, JSON.stringify({ setupId: setup.id }), {
+        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+      });
+      const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
+      insist(saved?.setupId === setup.id, "live_order_unavailable", 503);
+      const response = reply({ setup: view, reservationPath: "/api/live/setup/reserve/" + handle }, status);
+      response.headers.set("cache-control", "private, no-store");
+      return response;
+    }
     // Claim the paid setup ID before writing the setup.
     // A retry can complete an interrupted write using the winning request.
     let id: string = crypto.randomUUID(), created = nowMs, status = 201;
@@ -642,7 +862,7 @@ export async function communityLiveApi(
       insist(saved && saved.id === id && saved.communityId === context.communityId &&
         saved.accountId === session.account_id && saved.title === title &&
         saved.paidOwner === paidStart.owner && saved.createdAtMs === created, "live_setup_conflict", 409);
-      return reply({ setup: setupView(saved, nowMs) }, status);
+      return respond(saved,status);
     }
     await writeJson(env.MEDIA, key(context.communityId, id), stored);
     await writeJson(env.MEDIA, idemKey, { id });
@@ -665,17 +885,40 @@ export async function communityLiveApi(
     if (setupItem[2]) insist(request.method === "POST", "method_not_allowed", 405);
     if (setupItem[2] || paidStart || "LIVE_PAID_OWNER" in env)
       requireSetupHost(env, session, livePorts, paidStart);
+    if (setupItem[2] === "/payment-link")
+      insist(paidStart && stored.paidOwner === paidStart.owner, "live_payment_not_found", 404);
     insist(stored.paidOwner === paidStart?.owner, "live_purchase_required", 409);
     if (!setupItem[2]) {
       insist(read, "method_not_allowed", 405);
       return reply({ setup: setupView(stored, nowMs) });
     }
-    if (paidStart) {
-      await requireEmptyPost(request);
-      insist(captureId, "live_capture_changed", 409);
-    }
     const binding = { communityId: context.communityId, setupId: id,
       accountId: session.account_id, hostWallet: session.wallet.toLowerCase() };
+    if (paidStart) await requireEmptyPost(request);
+    if (setupItem[2] === "/payment-link") {
+      // The authenticated paid host can issue before a purchase exists.
+      insist(checkout && paidStart, "live_payment_not_found", 404);
+      const issued = await reservedPaymentLink(env.DB, paidStart.owner, binding)
+        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+      insist(issued, "live_payment_not_found", 404);
+      const current = await currentReservedSetup(env, context.communityId, session.account_id,
+        binding.hostWallet, paidStart.owner, now)
+        .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+      insist(current?.setupId === id && current.order === issued.link.order, "live_payment_not_found", 404);
+      // Eligibility can change while the reservation and setup are being read.
+      insist(livePaidWriterMatches(livePorts.liveTransport, env, paidStart.owner), "live_purchase_required", 409);
+      const pointer = paymentPointer(context.communityId, issued.handle);
+      await env.MEDIA.put(pointer, JSON.stringify({ setupId: id }), {
+        onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+      });
+      // A concurrent request may have created the pointer. Refuse a conflict.
+      const saved = await readJson<{setupId?: unknown}>(env.MEDIA, pointer);
+      insist(saved?.setupId === id, "live_payment_unavailable", 503);
+      const response = reply({ sponsorUrl: "/api/public/live-payment/" + issued.handle });
+      response.headers.set("cache-control", "private, no-store");
+      return response;
+    }
+    if (paidStart) insist(captureId, "live_capture_changed", 409);
     // Keep observation deadlines in memory only. Legacy adoption, a queued
     // INSERT or a delayed retry lookup can outlive the last verified read.
     let validThrough = 0;

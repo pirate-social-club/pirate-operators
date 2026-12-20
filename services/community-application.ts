@@ -163,9 +163,11 @@ import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
-import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveFeedPosts } from "./community-live.ts";
+import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
-import { createSwarmLiveTransport, inspectLiveConfiguration, swarmConfiguration } from "./community-live-swarm.ts";
+import type { LiveOrderQuote } from "./community-live-evidence.ts";
+import type { LiveStartAdmission } from "./community-live-start.ts";
+import { createSwarmLiveTransport, inspectLiveConfiguration, livePaidWriterMatches, publicationConfiguration } from "./community-live-swarm.ts";
 import { adoptCuratedPublication } from "../packages/community/adopt-curated.ts";
 import {
   firstSongRuntime,
@@ -271,6 +273,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   MEDIA: R2Bucket;
   /** The community's designated live host wallet; unset disables Live. */
   LIVE_HOST_WALLET?: string;
+  LIVE_PAID_OWNER?: string;
   JOBS: Queue<CommunityQueueJob>;
   ASSETS: Fetcher;
   COMMUNITY_NAME: string;
@@ -356,6 +359,9 @@ export interface CommunityDependencies {
   verifyLogin: VerifyLogin;
   creatorHealth(): Promise<boolean>;
   creatorTransport?: CreatorConnectionService["transport"];
+  /** Trusted server dependency. Never populated from a request. */
+  liveStartAdmission?: LiveStartAdmission;
+  liveOrderQuote?: LiveOrderQuote;
   releaseRuntime?(config: CommunityConfig): FirstSongDriverPorts;
   publicReads?: PublicReadPorts;
   /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
@@ -1126,7 +1132,9 @@ export async function web2PublishingActivationEnvironment(
     ...(activation.managedProfileHash ? { MANAGED_PROFILE_HASH: activation.managedProfileHash } : {}),
   };
 }
-export async function communityFetch(request:Request,env:CommunityEnv,provided?:CommunityDependencies):Promise<Response>{
+export async function communityFetch(
+  request: Request, env: CommunityEnv, provided?: CommunityDependencies,
+): Promise<Response> {
   try {
     const timing = new RequestTiming();
     const deployment = provided?.deployment ?? deploymentProfile(env);
@@ -1181,6 +1189,10 @@ function privateKaraokePath(path: string) {
       (prefix) => path === prefix || path.startsWith(prefix + "/"),
     );
 }
+function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
+  return "LIVE_PAID_OWNER" in env || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
+}
+
 async function communityFetchBusiness(
   request: Request,
   env: CommunityEnv,
@@ -1952,6 +1964,22 @@ async function communityFetchBusiness(
           .bind(session.account_id)
           .first<{ evm_address: string; verified_at: number }>();
       const sessionConfig = await configuration(true).catch(() => null);
+      const hostAvailable = () => {
+        if (!livePaymentSelected(env, ports)) return isLiveHost(env, session.wallet);
+        const owner = env.LIVE_PAID_OWNER;
+        const reader = ports.liveStartAdmission;
+        if (!sessionConfig || !owner || liveHostWallet(env) !== session.wallet.toLowerCase() ||
+            reader?.owner !== owner || typeof reader.read !== "function" || typeof reader.confirm !== "function" ||
+            typeof ports.liveOrderQuote !== "function" ||
+            "LIVE_PAYMENT_STATUS" in env) return false;
+        // Session discovery can offer checkout only with a matching writer.
+        // Every host action still verifies the setup and purchase independently.
+        try {
+          return livePaidWriterMatches(ports.releaseRuntime?.(sessionConfig)?.liveTransport, env, owner);
+        } catch {
+          return false;
+        }
+      };
       const view: CommunitySessionView = {
         authenticated: true,
         authorId: session.author_id,
@@ -1980,7 +2008,7 @@ async function communityFetchBusiness(
           session.wallet,
           sessionConfig,
         ),
-        liveHost: isLiveHost(env, session.wallet),
+        liveHost: hostAvailable(),
         danceBootstrap: await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
@@ -2074,13 +2102,45 @@ async function communityFetchBusiness(
       }
     }
     const liveStarted = performance.now();
+    let writer: FirstSongDriverPorts["liveTransport"];
+    let paidStart: LiveStartAdmission | undefined;
+    if (((request.method === "POST" && (url.pathname.startsWith("/api/live/setup") ||
+        url.pathname.startsWith("/api/live/payment-confirmation/"))) ||
+         (request.method === "GET" && (
+           /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(url.pathname) ||
+           url.pathname === "/api/live/reserved-setup" ||
+           url.pathname.startsWith("/api/live/payment-review/") ||
+           url.pathname.startsWith("/api/public/live-payment/")))) &&
+        livePaymentSelected(env, ports)) {
+      // Select before resolving authority. Runtime fallback cannot grant a free start.
+      const owner = env.LIVE_PAID_OWNER;
+      const host = env.LIVE_HOST_WALLET?.trim().toLowerCase();
+      const reader = ports.liveStartAdmission;
+      const address = /^0x(?!0{40}$)[0-9a-f]{40}$/;
+      insist(typeof owner === "string" && address.test(owner) && host && address.test(host) &&
+        owner !== host && !("LIVE_SWARM_POSTAGE_BATCH_ID" in env) &&
+        reader && reader.owner === owner && typeof reader.read === "function",
+        "live_paid_reader_unavailable", 503);
+      paidStart = {
+        owner,
+        ...(reader.confirm ? { confirm: reader.confirm.bind(reader) } : {}),
+        async read(binding) {
+          const purchase = await reader.read(binding);
+          // Check after each asynchronous observation, including the final
+          // pre-insert read. A closed writer can no longer admit this order.
+          if (!purchase || purchase.owner !== owner || purchase.hostWallet !== host) return null;
+          return livePaidWriterMatches(writer, env, purchase.owner) ? purchase : null;
+        },
+      };
+    }
     const live = await communityLiveApi(request, env, context, reply, async () => {
       const config = await timing.measure("live_configuration", () => configuration(true));
       const runtime =
         ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, freshAuthority(ports,deployment),deployment);
+      writer = runtime.liveTransport;
       return { config, ports: runtime };
-    }, ports.now);
+    }, ports.now, paidStart, ports.liveOrderQuote);
     if (live) {
       // Include the time to read the playlist or segment. Binary responses
       // bypass reply(), and JSON replies were created before this measurement.
@@ -2784,7 +2844,7 @@ async function communityFetchBusiness(
   }
 }
 async function recoverLivePublications(env: CommunityEnv) {
-  const config = swarmConfiguration(env);
+  const config = publicationConfiguration(env);
   if (!config) return;
   const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config, { recoverOnStart: false, releaseRecoveredLease: true });
   try {

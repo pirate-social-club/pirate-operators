@@ -13,6 +13,7 @@ export const LIVE_INGEST_IDENTITY_MIGRATION = "0027_live_ingest_identity.sql";
  * Web2 lesson starts under grader v5 unless the host chose otherwise. */
 export const STUDY_GRADER_V5_MIGRATION = "0028_study_grader_v5.sql";
 export const LIVE_AFTER_STUDY_MIGRATION = "0029_live.sql";
+export const LIVE_PAID_ORDERS_MIGRATION = "0031_live_paid_orders.sql";
 export const DANCE_MIGRATION = "0016_dance.sql";
 export const DANCE_CANONICAL_MIGRATION = "0017_dance_canonical_controls.sql";
 export const DANCE_PRIVATE_MIGRATION = "0022_dance_private_practice.sql";
@@ -44,6 +45,8 @@ export function communityMigrations(
     privateDance?: boolean;
     /** Live broadcast admission and service-side Swarm publication state; only live profiles need it. */
     liveSwarm?: boolean;
+    /** Explicit fresh Web2 Live selection only. */
+    livePaid?: boolean;
     /** Study attempts graded by v5; Web2 releases select it. */
     studyGraderV5?: boolean;
     quicknet?: boolean;
@@ -78,11 +81,21 @@ export function communityMigrations(
   // for non-Study packages and append once after Study everywhere else.
   insist(!selected.quicknet || (selected.rewards && selected.rewardClosure && selected.studyGraderV5 &&
     names.includes("0030_quicknet.sql")), "quicknet_schema_required", 409);
+  if (selected.livePaid === true) {
+    insist(
+      selected.liveSwarm === true && selected.studyGraderV5 === true &&
+        [STUDY_GRADER_V5_MIGRATION, LIVE_AFTER_STUDY_MIGRATION, LIVE_PAID_ORDERS_MIGRATION]
+          .every((name) => names.filter((p) => p === name).length === 1),
+      "live_paid_schema_required",
+      409,
+    );
+  }
   const legacyLive = selected.liveSwarm && !selected.studyGraderV5;
   return names
     .filter((p) => /^\d{4}_.+\.sql$/.test(p))
     .filter((p) => p !== "0030_quicknet.sql" || selected.quicknet)
     .filter((p) => p !== LIVE_AFTER_STUDY_MIGRATION || (selected.liveSwarm && selected.studyGraderV5))
+    .filter((p) => p !== LIVE_PAID_ORDERS_MIGRATION || selected.livePaid === true)
     .filter((p) => p !== "0011_manual_rewards.sql" || selected.rewards)
     .filter((p) => p !== OWNER_PUBLISHING_MIGRATION || selected.ownerPublishing)
     .filter((p) => p !== LEARNING_AUTHORIZATION_MIGRATION || selected.v4)
