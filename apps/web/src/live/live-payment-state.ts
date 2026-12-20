@@ -1,0 +1,97 @@
+import type { Observation } from "./live-checkout.ts";
+
+// An observed transaction can disappear or be replaced before confirmation.
+// Only a recorded transaction is authoritative on the next server check.
+type Purchase =
+  | { kind: "none" }
+  | { kind: "seen" | "missing" | "recorded"; tx: string };
+
+type Check =
+  | { kind: "idle" | "checking" | "stale" }
+  | { kind: "verified"; result: Observation }
+  | { kind: "failed"; message: string };
+
+export interface PaymentState {
+  purchase: Purchase;
+  check: Check;
+  quote: "open" | "expired";
+}
+
+type Event =
+  | { type: "verify" }
+  | { type: "verified"; result: Observation }
+  | { type: "failed"; message: string }
+  | { type: "quoteExpired" }
+  | { type: "stale"; result: Observation };
+
+export function initialPayment(view: { phase: string; purchaseHash?: string }): PaymentState {
+  return {
+    purchase: view.purchaseHash ? { kind: "recorded", tx: view.purchaseHash } : { kind: "none" },
+    check: { kind: "idle" },
+    quote: view.phase === "expired" ? "expired" : "open",
+  };
+}
+
+export function paymentTransition(state: PaymentState, event: Event): PaymentState {
+  switch (event.type) {
+    case "verify":
+      return { ...state, check: { kind: "checking" } };
+    case "failed":
+      return { ...state, check: { kind: "failed", message: event.message } };
+    case "quoteExpired":
+      return { ...state, quote: "expired" };
+    case "stale":
+      // A queued timer from an earlier check cannot invalidate a newer result.
+      return state.check.kind === "verified" && state.check.result === event.result
+        ? { ...state, check: { kind: "stale" } }
+        : state;
+    case "verified": {
+      const { result } = event;
+      let purchase = state.purchase;
+      if (purchase.kind !== "recorded") {
+        if (result.tx) {
+          purchase = { kind: result.phase === "confirming" ? "seen" : "recorded", tx: result.tx };
+        } else if (purchase.kind !== "none") {
+          purchase = { kind: "missing", tx: purchase.tx };
+        }
+      }
+      return {
+        purchase,
+        check: { kind: "verified", result },
+        quote: result.phase === "expired" ? "expired" : state.quote,
+      };
+    }
+  }
+}
+
+const messages = {
+  waiting: "No purchase found yet. Already paid? Wait and check again.",
+  expired: "The quote has expired. Check any pending payment.",
+  confirming: "Confirming payment. Don’t pay again.",
+  preparing: "Preparing storage. Payment confirmed.",
+  ready: "Storage is ready.",
+};
+
+export function paymentView({ purchase, check, quote }: PaymentState) {
+  const result = check.kind === "verified" ? check.result : undefined;
+  const open = quote === "open" && purchase.kind === "none";
+  const error = check.kind === "failed" ? check.message
+    : check.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
+  const message = () => {
+    if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
+    if (purchase.kind === "none" && quote === "expired") return messages.expired;
+    if (result) return messages[result.phase];
+    if (purchase.kind === "seen") return "Purchase seen. Don’t pay again.";
+    if (purchase.kind === "recorded") return "Purchase recorded. Don’t pay again.";
+    return "";
+  };
+  return {
+    error, message: message(),
+    tx: purchase.kind === "none" ? undefined : purchase.tx,
+    recorded: purchase.kind === "recorded" ? purchase.tx : undefined,
+    ready: result?.phase === "ready" ? result : undefined,
+    checking: check.kind === "checking",
+    canPay: open && check.kind !== "checking" && !error,
+    open,
+  };
+}

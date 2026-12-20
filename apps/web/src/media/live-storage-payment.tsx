@@ -15,6 +15,7 @@ export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: st
 }
 
 interface PayerProps {
+  paused: boolean;
   handle: string; terms: MountedFunding; client: LiveCheckout; payer: string;
   current: () => string;
 }
@@ -27,7 +28,7 @@ export function LivePayerReview(props: PayerProps) {
   onCleanup(() => lifetime.abort());
   const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal);
   async function review() {
-    if (busy()) return;
+    if (busy() || props.paused) return;
     setBusy(true);
     setNotice("");
     try {
@@ -44,9 +45,11 @@ export function LivePayerReview(props: PayerProps) {
   }
   return <div class="grid min-w-0 gap-3">
     <Show when={reviewed()} keyed fallback={
-      <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
+      <Show when={!props.paused}>
+        <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
+      </Show>
     }>
-      {order => <WalletSteps order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
+      {order => <WalletSteps paused={props.paused} order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
     </Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
   </div>;
@@ -78,6 +81,7 @@ const problems = {
 };
 
 function WalletSteps(props: {
+  paused: boolean;
   order: WalletOrder; current: () => string; refresh(signal: AbortSignal): Promise<WalletOrder>; close(): void;
 }) {
   const calls = sponsorReview(props.order.funding).view.requests!;
@@ -120,7 +124,7 @@ function WalletSteps(props: {
   });
 
   async function act(action: "connect" | "check" | "approve" | "buy") {
-    if (busy() || lifetime.signal.aborted) return;
+    if (busy() || props.paused || lifetime.signal.aborted) return;
     setBusy(true);
     setNotice("");
     setLast(undefined);
@@ -190,7 +194,7 @@ function WalletSteps(props: {
     <Show when={approval()} keyed>{hash => <TransactionLink label="Approval" hash={hash} />}</Show>
     <Show when={purchase()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
-    <Show when={!stopped()}>
+    <Show when={!stopped() && !props.paused}>
       <Show when={estimate()} keyed fallback={
         <Button disabled={busy()} onClick={() => void act(connected() ? "check" : "connect")}>
           {connected() ? "Check wallet" : "Connect wallet"}

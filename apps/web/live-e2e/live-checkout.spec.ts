@@ -298,6 +298,14 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   expect(sends()).toEqual([{...common, to: token, data: review.approval}, {...common, to: postage, data: review.purchase}]);
+  await page.route(origin + "/api/live/payment-confirmation/" + handle,
+    route => route.fulfill({status: 503, json: {}}), {times: 1});
+  await button(page, "Verify purchase").click();
+  await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
+  await expect(page.getByRole("link", {name:"Purchase transaction"})).toBeVisible();
+  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  for (const action of ["Review wallet order", "Approve xBZZ", "Buy storage"])
+    await expect(button(page, action)).toHaveCount(0);
   await page.reload();
   await button(page, "Review wallet order").click();
   await expect(page.getByText(/already submitted|Check your wallet/)).toBeVisible();
@@ -370,12 +378,23 @@ test("a pending purchase stays visible across expiry, verification errors and re
   const url = origin + "/api/live/payment-confirmation/" + handle;
   const pending = "0x" + "8".repeat(64);
   await expect(pay).toBeVisible();
+  await page.route(url, route => route.fulfill({status: 503, json: {}}), {times: 1});
+  await check.click();
+  await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
+  await expect(pay).toHaveCount(0);
   await page.route(url, route => route.fulfill({json: {
     handle, chainId: 100, phase: "confirming", tx: pending, validUntilMs: Date.now() + 1000,
   }}), {times: 1});
   await check.click();
   await expect(page.getByText(/Confirming payment/)).toBeVisible();
   await expect(page.getByText(/refresh the storage check/)).toBeVisible();
+  await expect(pay).toHaveCount(0);
+  await page.route(url, route => route.fulfill({
+    json: {handle, chainId: 100, phase: "waiting"},
+  }), {times: 1});
+  await check.click();
+  await expect(page.getByText(/no longer visible/)).toBeVisible();
+  await expect(page.getByText(/No purchase found/)).toHaveCount(0);
   await expect(pay).toHaveCount(0);
   for (const failure of [401, 403, 404, 503, "timeout", "malformed"]) {
     await page.route(url, route => failure === "timeout" ? route.abort("timedout")

@@ -1,8 +1,9 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input } from "../design-system.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
-import { CheckoutUnavailable, liveCheckout, type LiveCheckout, type Observation } from "./live-checkout.ts";
+import { CheckoutUnavailable, liveCheckout, type LiveCheckout } from "./live-checkout.ts";
+import { initialPayment, paymentTransition, paymentView, type PaymentState } from "./live-payment-state.ts";
 
 export function ShareLink(props: {label: string; route: "live-payment" | "live-invite"; handle: string}) {
   const [action, setAction] = createSignal("Copy link");
@@ -21,100 +22,90 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
   </label>;
 }
 
-const messages = {
-  waiting: "No purchase found yet. Already paid? Wait and check again.",
-  expired: "The quote has expired. Check any pending payment.",
-  confirming: "Confirming payment. Don’t pay again.",
-  preparing: "Preparing storage. Payment confirmed.",
-  ready: "Storage is ready.",
-};
-
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
   ready?: (tx: string) => void;
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
-  const [status, setStatus] = createSignal<Public>();
-  const [result, setResult] = createSignal<Observation>();
-  const [error, setError] = createSignal("");
-  const [busy, setBusy] = createSignal(true);
+  type Order = { value: Public; payment: PaymentState };
+  const [order, setOrder] = createSignal<Order | "loading" | "failed">("loading");
+  const loaded = () => {
+    const current = order();
+    return typeof current === "string" ? undefined : current;
+  };
+  const view = createMemo(() => {
+    const current = loaded();
+    return current && paymentView(current.payment);
+  });
+  function send(event: Parameters<typeof paymentTransition>[1]) {
+    setOrder(current => typeof current === "string" ? current
+      : { ...current, payment: paymentTransition(current.payment, event) });
+  }
   let stopped = false;
   let expires: ReturnType<typeof setTimeout> | undefined;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
-  const [pinned, setPinned] = createSignal<string>();
-  const [expired, setExpired] = createSignal(false);
   onCleanup(() => { stopped = true; clearTimeout(expires); clearTimeout(quoteTimer); });
-  // A pending transaction may be replaced. Remember it across checks for
-  // display and to suppress payment, but only validate against a final hash.
-  const [pending, setPending] = createSignal<string>();
-  const tx = () => pinned() ?? pending();
-  const canPay = () => status()?.view.phase === "review" && !expired() && !tx();
+
   function watchQuote(deadline: number) {
     if (stopped) return;
     const remaining = deadline - Date.now();
-    if (remaining <= 0) setExpired(true);
+    if (remaining <= 0) send({ type: "quoteExpired" });
     else quoteTimer = setTimeout(() => watchQuote(deadline), Math.min(remaining, 2_147_483_647));
-  }
-  // The first read starts busy. Only a user retry writes loading state.
-  function retry() {
-    if (busy()) return;
-    setBusy(true);
-    setError("");
-    void read();
   }
   async function read() {
     try {
       const value = await props.client.status(props.handle, props.community);
       if (stopped) return;
-      setStatus(value);
-      setPinned(value.view.purchaseHash);
+      setOrder({ value, payment: initialPayment(value.view) });
       if (value.view.phase === "review") watchQuote(value.funding.expiresAtMs);
     } catch {
-      if (!stopped) setError("Payment details are unavailable. Check the link and try again.");
-    } finally { if (!stopped) setBusy(false); }
+      if (!stopped) setOrder("failed");
+    }
   }
   void read();
+  function retry() {
+    if (order() !== "failed") return;
+    setOrder("loading");
+    void read();
+  }
+
   async function verify() {
-    if (busy()) return;
+    const previous = view();
+    if (!previous || previous.checking) return;
     clearTimeout(expires);
-    setBusy(true);
-    setResult(undefined);
-    setError("");
+    send({ type: "verify" });
     try {
-      const checked = await props.client.confirm(props.handle, pinned());
+      const result = await props.client.confirm(props.handle, previous.recorded);
       if (stopped) return;
       props.current();
-      if (checked.phase === "confirming") setPending(checked.tx);
-      else if (checked.tx) setPinned(checked.tx);
-      if (checked.phase === "expired") setExpired(true);
-      setResult(checked);
-      if (checked.validUntilMs) {
-        expires = setTimeout(() => {
-          setResult(undefined);
-          setError("Verify the purchase again to refresh the storage check.");
-        }, Math.max(0, checked.validUntilMs - Date.now()));
+      send({ type: "verified", result });
+      if (result.validUntilMs) {
+        expires = setTimeout(() => send({ type: "stale", result }),
+          Math.max(0, result.validUntilMs - Date.now()));
       }
     } catch (failure) {
       if (stopped) return;
       const status = failure instanceof CheckoutUnavailable ? failure.status : 0;
-      setError(status === 401 || status === 403
+      const message = status === 401 || status === 403
         ? "Sign in again to verify this purchase."
         : status === 404
           ? "Couldn’t find this purchase for your account. Check the link and account."
-          : "We couldn’t check the purchase. Verify it again before making another payment.");
-    } finally { if (!stopped) setBusy(false); }
+          : "We couldn’t check the purchase. Verify it again before making another payment.";
+      send({ type: "failed", message });
+    }
   }
   function open() {
-    const checked = result();
-    if (checked?.phase === "ready" && checked.tx && checked.validUntilMs && checked.validUntilMs > Date.now()) {
+    const checked = view()?.ready;
+    if (checked?.tx && checked.validUntilMs && checked.validUntilMs > Date.now()) {
       props.current();
       props.ready?.(checked.tx);
-    } else setError("Verify storage again before opening the camera.");
+    } else if (checked) send({ type: "stale", result: checked });
   }
   return <section aria-label="Storage payment" class="grid min-w-0 gap-3 rounded-2xl border border-border-soft bg-card p-4 text-foreground sm:gap-4 sm:p-5">
-    <Show when={status()} keyed fallback={
-      <Show when={!busy()} fallback={<p role="status">Checking the storage order…</p>}>
+    <Show when={loaded()?.value} keyed fallback={
+      <Show when={order() === "failed"} fallback={<p role="status">Checking the storage order…</p>}>
+        <p role="alert">Payment details are unavailable. Check the link and try again.</p>
         <Button onClick={retry}>Try again</Button>
       </Show>
     }>
@@ -122,7 +113,7 @@ export function LiveOrder(props: {
         <div class="grid gap-1">
           <h2 class="text-sm font-medium">Live storage · Gnosis (100)</h2>
           <p class="text-lg font-semibold tabular-nums [overflow-wrap:anywhere] sm:text-2xl">{value.funding.amountDisplay}</p>
-          <Show when={canPay()}>
+          <Show when={view()?.open}>
             <p class="text-sm">Fees in xDAI · Expires {value.view.deadline}</p>
           </Show>
         </div>
@@ -131,22 +122,18 @@ export function LiveOrder(props: {
           <code class="select-all break-all text-xs sm:text-sm">{value.funding.contractAddress}</code>
           <p>Never send tokens directly to this address.</p>
         </div>
-        <Show when={tx()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
-        <Show when={result()} keyed fallback={<>
-          <Show when={pending() && !pinned()}><p>Purchase seen. Verify again before paying.</p></Show>
-          <Show when={value.view.phase === "preparing"}><p>Purchase recorded. Don’t pay again.</p></Show>
-          <Show when={value.view.phase === "expired" || (expired() && !tx())}><p>{messages.expired}</p></Show>
-        </>}>{verified => <p role="status">{messages[verified.phase]}</p>}</Show>
+        <Show when={view()?.tx} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
+        <Show when={view()?.message}>{text => <p role="status">{text()}</p>}</Show>
         <Show when={props.payer} keyed fallback={
-          <Show when={props.signIn && canPay()}><Button onClick={props.signIn}>Sign in to pay</Button></Show>
+          <Show when={props.signIn && view()?.canPay}><Button onClick={props.signIn}>Sign in to pay</Button></Show>
         }>
           {payer => <>
-            <Show when={canPay()}>
+            <Show when={view()?.open}>
               <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
-                client={props.client} current={props.current} />
+                paused={!view()?.canPay} client={props.client} current={props.current} />
             </Show>
-            <Show when={result()?.phase === "ready"} fallback={
-              <Button variant="outline" disabled={busy()} onClick={() => void verify()}>Verify purchase</Button>
+            <Show when={view()?.ready} fallback={
+              <Button variant="outline" disabled={view()?.checking} onClick={() => void verify()}>Verify purchase</Button>
             }>
               <Show when={props.ready}><Button onClick={open}>Open camera</Button></Show>
             </Show>
@@ -154,7 +141,7 @@ export function LiveOrder(props: {
         </Show>
       </>}
     </Show>
-    <Show when={error()}><p role="alert">{error()}</p></Show>
+    <Show when={view()?.error}>{message => <p role="alert">{message()}</p>}</Show>
   </section>;
 }
 
