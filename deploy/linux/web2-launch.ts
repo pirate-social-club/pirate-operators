@@ -57,6 +57,7 @@ import {
   web2TelegramUsesSpeechService,
 } from "./web2-telegram-release.ts";
 import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
+import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import { CommunityError } from "../../packages/community/common.ts";
@@ -130,6 +131,8 @@ const launchErrors = new Set([
   "install_directory_unavailable",
   "install_authority_expired_during_read",
   "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
+  "web2_drawing_key_conflict", "web2_drawing_key_location_refused",
+  "web2_drawing_key_private_file_required", "web2_drawing_key_mismatch",
   "web2_telegram_bot_token_invalid", "web2_telegram_webhook_secret_invalid",
   "community_telegram_socket_required",
   "community_dance_renderer_socket_required", "unconfigured_native_fixture_origin",
@@ -604,6 +607,8 @@ async function launch(
   }
   progress.step = "live-custody";
   await verifyWeb2LiveSecretCustody(graph);
+  progress.step = "drawing-custody";
+  await verifyWeb2DrawingKeyCustody(graph);
   progress.step = "names-custody";
   await verifyWeb2PirateNamesSecretCustody(
     graph,

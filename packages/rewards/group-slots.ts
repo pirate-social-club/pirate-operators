@@ -1,13 +1,13 @@
 import { bytes32, hashJson, insist } from "../community/common.ts";
 import type { RewardOfferInput } from "./contracts.ts";
-import { openingCommitment } from "./group-anchors.ts";
+import { anchorWallet, openingCommitment, type ManagedAnchorReader } from "./group-anchors.ts";
 import { reserveChange } from "./group-reserve.ts";
-import { groupTerms, type GroupSource } from "./quicknet.ts";
+import { groupTerms, sealCommitment, type GroupSource } from "./quicknet.ts";
 import type { OfferRow, RewardStore } from "./store.ts";
-import { rewardAddress, rewardAmount } from "./validation.ts";
+import { rewardAmount } from "./validation.ts";
 
 type Terms = Omit<RewardOfferInput, "purchaseHash">;
-interface Slot {
+export interface Slot {
   program_id: string;
   offer_id: string;
   commitment: string;
@@ -17,8 +17,8 @@ interface Slot {
   seal_hash: string | null;
   disposed: number;
 }
-const sender = (store: RewardStore) => rewardAddress(store.profile.operatorWallet);
-const current = (store: RewardStore) => store.statement(
+const sender = (store: RewardStore) => anchorWallet(store.profile);
+export const current = (store: RewardStore) => store.statement(
   `SELECT s.*, EXISTS(
      SELECT 1 FROM reward_offers o WHERE o.program_id=s.program_id AND o.offer_id=s.offer_id
        AND o.state='no_prize' AND json_extract(o.settlement_evidence,'$.schema')='pirate.group-missed/1'
@@ -32,6 +32,8 @@ const current = (store: RewardStore) => store.statement(
 // reads the same plan. Losing a callback or missing a deadline never frees it.
 export async function reservePair(
   store: RewardStore, terms: Terms, next: () => Promise<string>, now: () => number,
+  /** Managed sender only: the signed opening, stored in the same batch as the pair. */
+  signed?: (commitment: string, nonce: string) => Promise<D1PreparedStatement>,
 ) {
   const commitment = openingCommitment(hashJson(store.profile), terms);
   return store.atomic(async () => {
@@ -39,6 +41,11 @@ export async function reservePair(
     if (prior && !prior.seal_hash && !prior.disposed) {
       insist(prior.program_id === store.program && prior.offer_id === terms.offerId &&
         prior.commitment === commitment, "reward_anchor_busy", 409);
+      // The signed opening is already durable. A retry resends it, never signs again.
+      if (signed) return {
+        value: { commitment, openingNonce: prior.opening_nonce, sealNonce: prior.seal_nonce },
+        statements: [],
+      };
       // After inclusion recover with attach(receipt), never reissue the opening.
       insist(!prior.opening_hash && await next() === prior.opening_nonce &&
         now() < terms.opensAt, "reward_anchor_nonce", 409);
@@ -67,7 +74,7 @@ export async function reservePair(
           opening_nonce=excluded.opening_nonce, seal_nonce=excluded.seal_nonce,
           opening_hash=NULL, seal_hash=NULL`,
         sender(store), store.program, terms.offerId, commitment, openingNonce, sealNonce,
-      )],
+      ), ...(signed ? [await signed(commitment, openingNonce)] : [])],
     };
   });
 }
@@ -83,6 +90,10 @@ export async function bindOpening(store: RewardStore, input: RewardOfferInput, n
   // A funding audit or a guarded retry may have taken place since admission.
   insist(await next() === slot.seal_nonce, "reward_anchor_nonce", 409);
   insist(now() < input.opensAt, "reward_attachment_late", 409);
+  // Nothing may attach once the seal nonce carries a stored transaction.
+  if (store.profile.drawingWallet !== undefined) insist(!await store.statement(
+    "SELECT 1 FROM reward_drawing_intents WHERE sender=? AND nonce=?", sender(store), slot.seal_nonce,
+  ).first(), "reward_anchor_slot", 409);
   return store.statement("UPDATE reward_anchor_slots SET opening_hash=? WHERE sender=?",
     bytes32(input.purchaseHash), sender(store));
 }
@@ -97,6 +108,20 @@ export async function bindSeal(store: RewardStore, id: string, openingHash: stri
     bytes32(seal.transactionHash), sender(store));
 }
 
+// A closed roster has exactly one valid seal. Nothing attaches or closes after
+// the deadline, so any other offer can never have one from then on.
+async function onlySeal(
+  store: RewardStore, input: RewardOfferInput, row: OfferRow | null, beforeMs: number, at: number,
+) {
+  if (row?.state !== "closed") return at >= beforeMs ? null : undefined;
+  const snapshot = await store.statement(
+    "SELECT snapshot_hash FROM reward_closure_snapshots WHERE program_id=? AND offer_id=?",
+    store.program, input.offerId,
+  ).first<string>("snapshot_hash");
+  insist(row.entries_json && snapshot, "reward_disposition_conflict", 409);
+  return sealCommitment(store.profile, input, row.entries_json, snapshot);
+}
+
 // The terminal offer is the durable disposition, including for an opening
 // never attached. Preserve the nonce floor and never label a spend as a seal.
 export async function resolveMissed(
@@ -108,6 +133,7 @@ export async function resolveMissed(
   const inputHash = hashJson(input);
   const id = input.offerId;
   const schema = "pirate.group-missed/1";
+  const managed = store.profile.drawingWallet !== undefined;
   return store.atomic(async () => {
     const row = await store.statement(
       "SELECT * FROM reward_offers WHERE program_id=? AND offer_id=?", store.program, id,
@@ -121,8 +147,8 @@ export async function resolveMissed(
     }
     const slot = await current(store);
     insist(slot && slot.program_id === store.program && slot.offer_id === id &&
-      slot.commitment === commitment && !slot.seal_hash && !slot.disposed && now() >= beforeMs,
-      "reward_anchor_slot", 409);
+      slot.commitment === commitment && !slot.seal_hash && !slot.disposed &&
+      ((managed && row) || now() >= beforeMs), "reward_anchor_slot", 409);
     if (row) {
       const purchase = JSON.parse(row.purchase_evidence);
       insist((row.state === "open" || row.state === "closed") && !row.settlement_evidence &&
@@ -133,12 +159,16 @@ export async function resolveMissed(
           "SELECT 1 FROM reward_credits WHERE program_id=? AND offer_id=?", store.program, id,
         ).first(), "reward_disposition_conflict", 409);
     } else insist(!slot.opening_hash, "reward_anchor_slot", 409);
-    insist(source.verifyMissed, "reward_sources_not_qualified", 503);
-    const proof = await source.verifyMissed(input.purchaseHash, nextHash, beforeMs);
+    const { verifyReleased } = source as GroupSource & Partial<ManagedAnchorReader>;
+    insist(managed ? verifyReleased : source.verifyMissed, "reward_sources_not_qualified", 503);
+    const proof = managed
+      ? await verifyReleased!(input.purchaseHash, nextHash, {
+        cutoffAt: input.cutoffAt, beforeMs, seal: await onlySeal(store, input, row, beforeMs, now()) })
+      : await source.verifyMissed!(input.purchaseHash, nextHash, beforeMs);
     insist(proof.first.transactionHash === input.purchaseHash && proof.second.transactionHash === nextHash &&
       proof.first.nonce === slot.opening_nonce && proof.second.nonce === slot.seal_nonce &&
       (!row || (proof.first.status === "0x1" && proof.first.timestampMs < input.opensAt)) &&
-      proof.second.timestampMs >= beforeMs && BigInt(proof.nextNonce) > BigInt(slot.seal_nonce),
+      (managed || proof.second.timestampMs >= beforeMs) && BigInt(proof.nextNonce) > BigInt(slot.seal_nonce),
       "reward_anchor_disposition", 409);
     const reason = !row ? "missed_opening" : row.state === "open" ? "missed_close" : "missed_seal";
     const value = {

@@ -217,6 +217,11 @@ test("hosted navigation excludes an overlapping opening but never automatically 
     finish = resolve;
   });
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sender, network: "testnet" }),
     open: async () => {},
@@ -251,6 +256,11 @@ test("a completed hosted visit allows another explicit visit without claiming ca
   for (const status of ["approved", "cancelled", "error"]) {
     let visits = 0;
     const moss: RewardMoss = {
+      status: async () => ({
+        status: "connected",
+        address: sender,
+        network: "testnet",
+      }),
       initialise: async () => {},
       connect: async () => ({ address: sender, network: "testnet" }),
       open: async () => {},
@@ -275,6 +285,11 @@ test("a completed hosted visit allows another explicit visit without claiming ca
 test("hosted navigation still refuses another account or network and preserves contradictory hashes as uncertainty", async () => {
   let calls = 0;
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sender, network: "mainnet" }),
     open: async () => {},
@@ -289,12 +304,12 @@ test("hosted navigation still refuses another account or network and preserves c
   };
   await assert.rejects(
     sendHostedReward(view, locking(), async () => moss),
-    /Open the account/,
+    /Wrong wallet network/,
   );
   moss.connect = async () => ({ address: recipient, network: "testnet" });
   await assert.rejects(
     sendHostedReward(view, locking(), async () => moss),
-    /Open the account/,
+    new RegExp(`From account ${sender}`),
   );
   assert.equal(calls, 0);
   assert.throws(() =>
@@ -318,6 +333,11 @@ test("closing hosted Send during connection prevents a later wallet Send request
     finish = resolve;
   });
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => {
       await gate;

@@ -21,16 +21,57 @@ export function openingCommitment(profileHash: string, offer: Omit<RewardOfferIn
     { offerId, drawingId, songKey, opensAt, cutoffAt, resultSources }]);
 }
 
-// Lab protocol. The named operator's zero-value opening and immediately
+/** The one account whose consecutive nonces anchor this installation's draws. */
+export function anchorWallet(profile: RewardsProfile): string {
+  return rewardAddress(profile.drawingWallet ?? profile.operatorWallet);
+}
+
+/** Data for a seal nonce when no seal exists. Its own domain, so it can never
+ * equal a seal commitment for any roster. */
+export function missedMarker(profileHash: string, offerId: string, commitment: string) {
+  return hashJson(["pirate.group-missed-marker/1", profileHash, offerId, commitment]);
+}
+
+export interface AnchorSight {
+  /** foreign: the nonce is consumed on the safe chain, but not by this hash. */
+  state: "absent" | "unsafe" | "safe" | "foreign";
+  safeMs: number;
+  proof?: Consumption;
+  /** The data of a zero-value self-call, the only call that can be an anchor. */
+  anchor?: string;
+}
+
+export interface SealWindow {
+  cutoffAt: number;
+  beforeMs: number;
+  /** The one valid seal. Null when the caller proved none can ever exist;
+   * undefined while a roster could still be frozen. */
+  seal?: string | null;
+}
+
+/** Reads used only by the managed sender. groupAnchors supplies them. */
+export interface ManagedAnchorReader {
+  /** Without a hash this only reports whether the nonce is consumed. */
+  sight(nonce: string, hash?: string): Promise<AnchorSight>;
+  /** The safe transaction that spent this nonce, whoever sent it. Needs an RPC
+   * that keeps recent account history. Null while the nonce is unspent. */
+  spender(nonce: string): Promise<string | null>;
+  /** Proves the transaction at the seal nonce can never verify as this draw's
+   * seal, by the same rules verifySeal applies. Otherwise it refuses. */
+  verifyReleased(first: string, second: string, window: SealWindow):
+    ReturnType<NonNullable<GroupSource["verifyMissed"]>>;
+}
+
+// Lab protocol. The named sender's zero-value opening and immediately
 // following nonce identify the only possible seal. No signing or sending.
 export function groupAnchors(
   profile: RewardsProfile, fetchFn?: typeof fetch,
-): Pick<GroupSource, "admit" | "verifySeal" | "nextNonce" | "verifyMissed"> {
+): Pick<GroupSource, "admit" | "verifySeal" | "nextNonce" | "verifyMissed"> & ManagedAnchorReader {
   const url = new URL(profile.rpcUrl);
   insist(profile.mode === "quicknet-6343" && profile.chainId === 6343 &&
     url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash,
     "reward_anchor_profile", 503);
-  const operator = rewardAddress(profile.operatorWallet);
+  const operator = anchorWallet(profile);
   const profileHash = hashJson(profile);
   const client = createPublicClient({
     cacheTime: 0,
@@ -65,7 +106,8 @@ export function groupAnchors(
       (number !== safe.number || safe.hash === block.hash) &&
       numberToHex(BigInt(tx.nonce)) === tx.nonce,
       "reward_anchor_inclusion", 409);
-    return { tx, index, proof: {
+    const anchor = tx.to?.toLowerCase() === operator && tx.value === "0x0" ? tx.input : undefined;
+    return { tx, index, anchor, proof: {
       transactionHash: hash, blockNumber: String(number), blockHash: block.hash,
       timestampMs, nonce: String(BigInt(tx.nonce)), status: receipt.status,
     } };
@@ -95,28 +137,78 @@ export function groupAnchors(
     return String(BigInt(numbered));
   }
   const nextNonce = async () => countAt(await safeHead());
+  // Both mined transactions consume a nonce even on revert. Never void a
+  // possibly timely seal, including one whose confirmation was lost.
+  async function consumedPair(firstHash: string, secondHash: string, released: (second: Consumption, anchor?: string) => boolean) {
+    const safe = await safeHead();
+    const a = await included(bytes32(firstHash), safe);
+    const b = await included(bytes32(secondHash), safe);
+    const first = a.proof, second = b.proof;
+    insist(released(second, b.anchor) && first.timestampMs <= second.timestampMs &&
+      (BigInt(first.blockNumber) < BigInt(second.blockNumber) ||
+        (first.blockHash === second.blockHash && a.index < b.index)) &&
+      BigInt(second.nonce) === BigInt(first.nonce) + 1n, "reward_anchor_disposition", 409);
+    for (const proof of [first, second]) {
+      const block = await client.getBlock({ blockNumber: BigInt(proof.blockNumber) });
+      insist(block.hash === proof.blockHash && String(block.number) === proof.blockNumber &&
+        block.timestamp * 1000n === BigInt(proof.timestampMs), "reward_anchor_inclusion", 409);
+    }
+    const count = await countAt(safe);
+    insist(BigInt(count) > BigInt(second.nonce), "reward_anchor_nonce", 409);
+    return { first, second, safeNumber: String(safe.number), safeHash: bytes32(safe.hash),
+      nextNonce: count };
+  }
   return {
     nextNonce,
-    async verifyMissed(firstHash, secondHash, beforeMs) {
-      // Both mined transactions consume a nonce even on revert. Never void a
-      // possibly timely seal, including one whose confirmation was lost.
-      const safe = await safeHead();
-      const a = await included(bytes32(firstHash), safe);
-      const b = await included(bytes32(secondHash), safe);
-      const first = a.proof, second = b.proof;
-      insist(second.timestampMs >= beforeMs && first.timestampMs <= second.timestampMs &&
-        (BigInt(first.blockNumber) < BigInt(second.blockNumber) ||
-          (first.blockHash === second.blockHash && a.index < b.index)) &&
-        BigInt(second.nonce) === BigInt(first.nonce) + 1n, "reward_anchor_disposition", 409);
-      for (const proof of [first, second]) {
-        const block = await client.getBlock({ blockNumber: BigInt(proof.blockNumber) });
-        insist(block.hash === proof.blockHash && String(block.number) === proof.blockNumber &&
-          block.timestamp * 1000n === BigInt(proof.timestampMs), "reward_anchor_inclusion", 409);
+    verifyMissed: (first, second, beforeMs) =>
+      consumedPair(first, second, (b) => b.timestampMs >= beforeMs),
+    verifyReleased: (first, second, { cutoffAt, beforeMs, seal }) =>
+      consumedPair(first, second, (b, anchor) => b.status === "0x0" ||
+        b.timestampMs >= beforeMs || b.timestampMs < cutoffAt ||
+        seal === null || (seal !== undefined && anchor !== bytes32(seal))),
+    async spender(nonce) {
+      const n = BigInt(nonce), safe = await safeHead();
+      const spentBy = async (block: bigint) => BigInt(await client.request({
+        method: "eth_getTransactionCount", params: [operator as Hex, numberToHex(block)],
+      })) > n;
+      if (!await spentBy(safe.number)) return null;
+      // Look back in doubling steps, then halve down to the spending block.
+      let high = safe.number, low = high, step = 1n;
+      while (low > 0n) {
+        low = low > step ? low - step : 0n;
+        if (!await spentBy(low)) break;
+        high = low;
+        step *= 2n;
       }
-      const count = await countAt(safe);
-      insist(BigInt(count) > BigInt(second.nonce), "reward_anchor_nonce", 409);
-      return { first, second, safeNumber: String(safe.number), safeHash: bytes32(safe.hash),
-        nextNonce: count };
+      while (high - low > 1n) {
+        const middle = (high + low) / 2n;
+        if (await spentBy(middle)) high = middle;
+        else low = middle;
+      }
+      const block = await client.getBlock({ blockNumber: high, includeTransactions: true });
+      const tx = block.transactions.find((x) =>
+        x.from.toLowerCase() === operator && BigInt(x.nonce) === n);
+      insist(tx, "reward_anchor_history", 503);
+      const { proof } = await included(tx.hash, safe);
+      insist(proof.nonce === nonce, "reward_anchor_nonce", 409);
+      return tx.hash;
+    },
+    async sight(nonce, hash) {
+      const safe = await safeHead();
+      const safeMs = rewardTime(Number(safe.timestamp * 1000n));
+      // Read the count first. A transaction mined between the two reads must
+      // look like ours, never like a foreign use of the nonce.
+      const count = await client.request({
+        method: "eth_getTransactionCount", params: [operator as Hex, numberToHex(safe.number)],
+      });
+      const consumed = BigInt(count) > BigInt(nonce);
+      if (hash === undefined) return { state: consumed ? "foreign" : "absent", safeMs };
+      const tx = await client.request({ method: "eth_getTransactionByHash", params: [bytes32(hash)] });
+      if (!tx?.blockNumber) return { state: consumed ? "foreign" : "absent", safeMs };
+      if (BigInt(tx.blockNumber) > safe.number) return { state: "unsafe", safeMs };
+      const { proof, anchor } = await included(bytes32(hash), safe);
+      insist(proof.nonce === nonce, "reward_anchor_nonce", 409);
+      return { state: "safe", safeMs, proof, anchor };
     },
     async admit(offer, expectedProfile) {
       insist(expectedProfile === profileHash, "reward_anchor_profile", 503);

@@ -278,7 +278,79 @@ test("terminal headers stop the capture even when the response body stalls", asy
   assert.equal(f.sent.length, 2);
 });
 
-test("late 409 after a sibling exhausted its retries still closes the End recovery gate", async () => {
+// PUT times of one file through an outage: 250 ms doubling to 2 s, for 20 s.
+const outageTimes = [0, 250, 750, 1_750, 3_750, 5_750, 7_750, 9_750, 11_750, 13_750, 15_750, 17_750, 19_750];
+
+test("a fourth attempt succeeds and the live upload continues", async () => {
+  const f = await httpCapture((path, n) => path === segment && n <= 3
+    ? new Response("pending", { status: 503 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(1_749);
+  assert.equal(f.sent.filter(x => x.path === segment).length, 3);
+  await vi.advanceTimersByTimeAsync(1);
+  const tries = f.sent.filter(x => x.path === segment);
+  assert.deepEqual(tries.map(x => x.at - tries[0]!.at), outageTimes.slice(0, 4));
+  assert.ok(tries.every(x => x.body === tries[0]!.body));
+  assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "live.m3u8"]);
+  await f.emit("segment-2.m4s", "second");
+  await f.emit("live.m3u8", playlist + "#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.000Z\nsegment-2.m4s\n");
+  await vi.advanceTimersByTimeAsync(0);
+  assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "live.m3u8", "segment-2.m4s", "live.m3u8"]);
+  assert.equal(f.failed.mock.calls.length, 0);
+  await f.session.stop();
+  assert.equal(vi.getTimerCount(), 0);
+});
+
+test("the 20 s budget ends the retries and fails the capture once", async () => {
+  const f = await httpCapture(path => path === segment
+    ? new Response("pending", { status: 503 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(19_999);
+  assert.equal(f.failed.mock.calls.length, 0);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.equal(f.failed.mock.calls.length, 1);
+  assert.equal((f.failed.mock.calls[0]![0] as Error).message, "live_upload_timeout");
+  // The expiry also releases the wait that was due to end at 21.75 s.
+  assert.equal(vi.getTimerCount(), 0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  const tries = f.sent.filter(x => x.path === segment);
+  assert.deepEqual(tries.map(x => x.at - tries[0]!.at), outageTimes);
+  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", ...outageTimes.map(() => segment)]);
+  assert.equal(f.failed.mock.calls.length, 1);
+});
+
+test("End during backoff aborts the wait and drains at once", async () => {
+  const f = await httpCapture((path, n) => path === segment && n <= 4
+    ? new Response("pending", { status: 503 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(1_850);
+  assert.equal(f.sent.filter(x => x.path === segment).length, 4);
+  const at = Date.now();
+  // No timer is advanced: 1.9 s of the fourth wait is still outstanding.
+  await f.session.stop();
+  assert.equal(Date.now(), at);
+  const tries = f.sent.filter(x => x.path === segment);
+  assert.deepEqual(tries.map(x => x.at - tries[0]!.at), [0, 250, 750, 1_750, 1_850]);
+  assert.deepEqual(f.session.uploadedPaths(), ["init.m4s", segment, "live.m3u8"]);
+  assert.equal(f.failed.mock.calls.length, 0);
+  assert.equal(vi.getTimerCount(), 0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  assert.equal(f.sent.length, 7);
+});
+
+test("cancel during backoff aborts the wait without another PUT", async () => {
+  const f = await httpCapture(path => path === segment
+    ? new Response("pending", { status: 503 }) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(1_850);
+  await f.session.cancel();
+  assert.equal(vi.getTimerCount(), 0);
+  await vi.advanceTimersByTimeAsync(30_000);
+  assert.equal(f.sent.filter(x => x.path === segment).length, 4);
+  assert.equal(f.failed.mock.calls.length, 0);
+});
+
+test("late 409 after a sibling exhausted its budget still closes the End recovery gate", async () => {
   const f = await httpCapture(async path => {
     if (path === segment) return new Response("pending", { status: 503 });
     if (path === "segment-2.m4s") {
@@ -288,25 +360,29 @@ test("late 409 after a sibling exhausted its retries still closes the End recove
     return Response.json({ received: true });
   });
   await f.publish();
+  await vi.advanceTimersByTimeAsync(19_500);
   await f.emit("segment-2.m4s", "second");
   await f.emit("live.m3u8", playlist + "#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.000Z\nsegment-2.m4s\n");
-  await vi.advanceTimersByTimeAsync(800);
+  await vi.advanceTimersByTimeAsync(500);
+  assert.equal(f.failed.mock.calls.length, 1);
   const rejected = assert.rejects(f.session.stop());
   await vi.advanceTimersByTimeAsync(2_000);
   await rejected;
-  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", segment, "segment-2.m4s", segment, segment]);
+  assert.deepEqual(f.sent.map(x => x.path),
+    ["init.m4s", ...outageTimes.slice(0, -1).map(() => segment), "segment-2.m4s", segment]);
 });
 
 test("a fully transient outage still allows End to drain the same retained segment", async () => {
-  const f = await httpCapture((path, n) => path === segment && n <= 3
+  const f = await httpCapture((path, n) => path === segment && n <= outageTimes.length
     ? new Response("pending", { status: 503 }) : Response.json({ received: true }));
   await f.publish();
-  await vi.advanceTimersByTimeAsync(751);
+  await vi.advanceTimersByTimeAsync(20_000);
   assert.equal(f.failed.mock.calls.length, 1);
   await f.session.stop();
-  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", segment, segment, segment, segment, "live.m3u8"]);
-  assert.equal(f.sent[4]!.body, f.sent[1]!.body);
-  assert.equal(f.sent[4]!.headers.get("x-live-capture"), f.sent[1]!.headers.get("x-live-capture"));
+  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", ...outageTimes.map(() => segment), segment, "live.m3u8"]);
+  const recovered = f.sent.at(-2)!;
+  assert.equal(recovered.body, f.sent[1]!.body);
+  assert.equal(recovered.headers.get("x-live-capture"), f.sent[1]!.headers.get("x-live-capture"));
 });
 
 test("14s predecessor with a 2s successor offset and two pending responses fits one client budget", async () => {
@@ -430,19 +506,19 @@ test("cancel waits for a started PUT and drops the playlist queued behind it", a
 test("failed segment PUT blocks publication until stop drains the original bytes in order", async () => {
   vi.useFakeTimers();
   const { emit, upload, session, failed } = await primedCamera();
-  const failure = new Error("offline");
-  upload.mockRejectedValue(failure);
+  const failure = new Error("live_upload_timeout");
+  upload.mockRejectedValue(new Error("offline"));
   const at = Date.now();
   await emit(segment, "media");
   await vi.advanceTimersByTimeAsync(15);
   // File completion means admission. The session reports async delivery failure.
-  const writing = expect(session.error).rejects.toBe(failure);
+  const writing = expect(session.error).rejects.toEqual(failure);
   await emit("live.m3u8", playlist);
   await vi.runAllTimersAsync();
   await writing;
   expect(failed).toHaveBeenCalledWith(failure);
   expect(session.uploadedPaths()).toEqual(["init.m4s"]);
-  expect(upload).toHaveBeenCalledTimes(3);
+  expect(upload).toHaveBeenCalledTimes(outageTimes.length);
   expect(upload.mock.calls.every(([path]) => path === segment)).toBe(true);
   upload.mockResolvedValue(undefined);
   await session.stop();
@@ -547,25 +623,25 @@ test("later End retries only the unacknowledged closing playlist after an outage
   await vi.advanceTimersByTimeAsync(1);
   const tail = playlist + "#EXT-X-ENDLIST\n";
   finalize = vi.fn(() => emit("live.m3u8", tail));
-  const offline = new Error("offline");
-  upload.mockRejectedValue(offline);
+  const n = outageTimes.length;
+  upload.mockRejectedValue(new Error("offline"));
   const stopped = session.stop();
   expect(session.stop()).toBe(stopped);
-  const rejected = expect(stopped).rejects.toBe(offline);
-  await vi.advanceTimersByTimeAsync(1_500);
+  const rejected = expect(stopped).rejects.toThrow("live_upload_timeout");
+  await vi.advanceTimersByTimeAsync(20_000);
   await rejected;
-  expect(upload.mock.calls.slice(2)).toHaveLength(3);
+  expect(upload.mock.calls.slice(2)).toHaveLength(n);
   expect(failed).not.toHaveBeenCalled();
-  const second = expect(session.stop()).rejects.toBe(offline);
-  await vi.advanceTimersByTimeAsync(6_000);
+  const second = expect(session.stop()).rejects.toThrow("live_upload_timeout");
+  await vi.advanceTimersByTimeAsync(20_000);
   await second;
-  expect(upload.mock.calls.slice(5)).toHaveLength(3);
+  expect(upload.mock.calls.slice(2 + n)).toHaveLength(n);
   expect(failed).not.toHaveBeenCalled();
   upload.mockResolvedValue(undefined);
   await session.stop();
   await session.stop();
   expect(finalize).toHaveBeenCalledOnce();
-  expect(upload).toHaveBeenCalledTimes(9);
+  expect(upload).toHaveBeenCalledTimes(2 + n + n + 1);
   expect(upload.mock.calls[2]?.[1]).toEqual(encode(tail));
   for (const [path, bytes, meta] of upload.mock.calls.slice(2)) {
     expect(path).toBe("live.m3u8");
@@ -1038,13 +1114,16 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         const tail = playlist + "#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.000Z\nsegment-2.m4s\n";
         finalize = vi.fn(() => emit("live.m3u8", tail + "#EXT-X-ENDLIST\n"));
         click("End live");
-        await advance(1_600);
-        expect(files).toEqual(["init.m4s", "init.m4s", "init.m4s"]);
+        await advance(20_001);
+        const outage = files.length;
+        expect(outage).toBeGreaterThan(3);
+        expect(files.every(file => file === "init.m4s")).toBe(true);
+        expect(host.textContent).toContain("The live could not be ended safely.");
         expect(ends).toBe(0);
         recovered = true;
         click("End live");
         await advance(1_600);
-        expect(files.slice(3)).toEqual(["init.m4s", segment, "segment-2.m4s", segment, segment]);
+        expect(files.slice(outage)).toEqual(["init.m4s", segment, "segment-2.m4s", segment, segment]);
         // Both transports settle before either rejection can abort its sibling.
         drop();
         conflict();
@@ -1069,7 +1148,9 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         return;
       }
       click("End live");
-      await advance(mode === "timeout" ? 20_001 : 1_600);
+      // A transient outage holds End for its whole 20 s budget.
+      await advance(racingEnd || expiry || mode === "permanent" ? 1_600 : 20_001);
+      const refused = closings.length;
       if (racingEnd) {
         expect(ends).toBe(1);
         await advance(1_500);
@@ -1108,11 +1189,13 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       }
       if (first || reserved || resumed) {
         expect(ends).toBe(0);
-        expect(closings).toHaveLength(3);
+        expect(refused).toBeGreaterThan(3);
         expect(host.textContent).toContain("The live could not be ended safely.");
         expect(host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.disabled).toBe(true);
+        const before = pulses.length;
         await advance(3_000);
-        expect(pulses).toEqual([false, false]);
+        expect(pulses).toHaveLength(before + 1);
+        expect(pulses).not.toContain(true);
         for (const track of tracks) expect(track.stop).not.toHaveBeenCalled();
         recovered = true;
         click("End live");
@@ -1120,9 +1203,9 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         expect([starts, acknowledged, ends]).toEqual([1, 1, 1]);
         expect(captures.size).toBe(1);
         expect(captures.has(null)).toBe(false);
-        expect(closings).toHaveLength(4);
-        expect(closings[3]!.body).toBe(closings[0]!.body);
-        expect(closings[3]!.at).toBe(closings[0]!.at);
+        expect(closings).toHaveLength(refused + 1);
+        expect(closings[refused]!.body).toBe(closings[0]!.body);
+        expect(closings[refused]!.at).toBe(closings[0]!.at);
         expect(files.filter(path => path === segment)).toHaveLength(1);
         expect(finalize).toHaveBeenCalledOnce();
         expect(host.querySelector("[data-live-ended] a")?.getAttribute("href")).toBe(broadcast.postPath);
@@ -1130,7 +1213,8 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         return;
       }
       expect(ends).toBe(1);
-      expect(closings).toHaveLength(mode === "timeout" ? 1 : 3);
+      if (mode === "timeout") expect(refused).toBe(1);
+      else expect(refused).toBeGreaterThan(3);
       const before = pulses.length;
       await advance(6_000);
       expect(pulses).not.toContain(true);
@@ -1156,7 +1240,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       expect([starts, ends, acknowledged]).toEqual([1, 2, 1]);
       expect(captures.size).toBe(1);
       expect(captures.has(null)).toBe(false);
-      expect(closings).toHaveLength(mode === "timeout" ? 2 : 4);
+      expect(closings).toHaveLength(refused + 1);
       expect(closings[0]!.at).toBeTruthy();
       for (const entry of closings) {
         expect(entry.body).toBe(closings[0]!.body);

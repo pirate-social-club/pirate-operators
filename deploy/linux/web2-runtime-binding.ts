@@ -12,7 +12,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
 /** One-time host binding AFTER the Wizard retains its genuine enrollment.
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
-import { requireFreshLivePaidLedger } from "./web2-live-paid-ledger.ts";
+import { requireFreshLivePaidLedger, requirePaidLivePlan } from "./web2-live-paid-ledger.ts";
 import { policyMaintenance, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -261,7 +261,9 @@ export async function verifyPaidLiveRelease(
   if (!policy.live?.enabled || !Object.hasOwn(policy.live, "paidOwner")) return;
   validateLiveTarget(policy);
   const bytes = archivePlan ?? await readFile(join(bootstrap.root, "migration-plan.json"));
-  requireFreshLivePaidLedger(policy.generation, bootstrap.files, bytes);
+  // validateLiveTarget admits a later generation only with its commitment.
+  if (policy.generation === 1) requireFreshLivePaidLedger(policy.generation, bootstrap.files, bytes);
+  else requirePaidLivePlan(bootstrap.files, bytes);
   await requireLiveLedger(bootstrap, bytes);
 }
 
@@ -286,12 +288,11 @@ export async function requireLiveLedger(bootstrap: Web2BootstrapRelease, archive
 
 // A generation-one template can be dormant until Approval 4. Check its schema
 // against the verified release before binding even the first-song graph.
-async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
-  const name = "0030_quicknet.sql";
-  const pin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
-  const refusal = "web2_quicknet_migration_required";
+async function requireFreshRewardMigration(
+  bootstrap: Web2BootstrapRelease, name: string, pin: string, refusal: string, archivePlan?: Buffer,
+) {
   assert(bootstrap.files["sql/" + name] === pin, refusal);
-  const bytes = await readFile(join(bootstrap.root, "migration-plan.json"));
+  const bytes = archivePlan ?? await readFile(join(bootstrap.root, "migration-plan.json"));
   assert(createHash("sha256").update(bytes).digest("hex") === bootstrap.files["migration-plan.json"], refusal);
   const plan = JSON.parse(bytes.toString("utf8"));
   assert(plan?.schema === "pirate.linux-migration-plan/1" && Array.isArray(plan.migrations), refusal);
@@ -341,7 +342,14 @@ export async function validateWeb2PolicyFeatures(
   if (policy.generation === 1 &&
       (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
-    await requireFreshQuicknetMigration(bootstrap);
+    await requireFreshRewardMigration(bootstrap, "0030_quicknet.sql",
+      "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627", "web2_quicknet_migration_required", archivePlan);
+  }
+  // Every generation: a successor cannot name a sender its ledger never created.
+  if ([policy.privatePracticeTemplate, policy.privatePractice]
+    .some(selection => selection?.rewards?.profile?.drawingWallet !== undefined)) {
+    await requireFreshRewardMigration(bootstrap, "0032_drawing_sender.sql",
+      "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07", "web2_drawing_migration_required", archivePlan);
   }
   requireQuicknetPublisher(policy);
   assertNoDirectQuicknetAuthority(policy.graph);

@@ -3,6 +3,7 @@ import { profileDigest } from "./profile-canonical.ts";
 import type { NativeGraph } from "./full-native-config.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2MaintenanceConfiguration } from "./web2-live-upgrade-plan.ts";
+import type { RewardsProfile } from "../../packages/rewards/contracts.ts";
 
 type Policy = Web2RuntimeBindingPolicy;
 type Clock = Web2MaintenanceConfiguration;
@@ -42,9 +43,29 @@ function checkBindings(graph: ClockGraph) {
     ...graph.actors.flatMap(actor => actor.bindings)].some(b => !b || b.name === binding), refusal);
 }
 
+/** A managed drawing closes and seals on this clock alone. The time between its
+ * cutoff and seal deadline must outlast a run that hangs until its lease ends,
+ * one retry delay and two more ticks. */
+function requireDrawingClock(value: unknown, profile?: Pick<RewardsProfile, "drawingWallet" | "quicknet"> | null) {
+  if (!profile || profile.drawingWallet === undefined) return;
+  const clock = value as Clock | undefined, policy = profile.quicknet;
+  assert(clock?.intervalSeconds === 60, "web2_drawing_requires_60s");
+  assert(policy?.sealMarginMs !== undefined && policy.delayMs - policy.sealMarginMs >=
+    clock.leaseMs + (clock.retryDelaySeconds + 120) * 1000, "web2_drawing_window_too_short");
+}
+
+/** The application refuses a profile it cannot parse, so only a readable one matters. */
+function boundRewards(graph: ClockGraph): RewardsProfile[] {
+  return graph.applicationBindings.flatMap(b => {
+    if (b.name !== "REWARDS_PROFILE_JSON" || typeof b.text !== "string") return [];
+    try { return [JSON.parse(b.text) as RewardsProfile]; } catch { return []; }
+  });
+}
+
 /** Validate prior and current values even for a cold start from a signed release. */
 export function validateMaintenanceGraph(graph: ClockGraph) {
   checkBindings(graph);
+  for (const profile of boundRewards(graph)) requireDrawingClock(graph.maintenanceConfiguration, profile);
   if (!Object.hasOwn(graph, "maintenancePredecessorConfiguration")) return;
   const prior = source(graph.maintenancePredecessorConfiguration, graph.durableScope);
   assert(graph.maintenanceConfiguration && profileDigest(graph.maintenanceConfiguration) ===
@@ -74,6 +95,9 @@ export function policyMaintenance(policy: Policy): Web2MaintenanceTransition | u
   assert(target && typeof target === "object" && !Array.isArray(target), refusal);
   checkBindings(graph);
   assert(!Object.hasOwn(graph, "maintenancePredecessorConfiguration"), refusal);
+  // Refuse before signing. Every rendered graph is checked again above.
+  for (const selection of [policy.privatePracticeTemplate, policy.privatePractice])
+    requireDrawingClock(graph.maintenanceConfiguration, selection?.rewards?.profile);
   if (!Object.hasOwn(target, "maintenanceTransition")) return;
   const change = target.maintenanceTransition;
   assert(change, refusal);

@@ -204,7 +204,9 @@ export class RewardOffers {
       503,
     );
   }
-  async reserveOpening(raw: Omit<RewardOfferInput, "purchaseHash">) {
+  async reserveOpening(raw: Omit<RewardOfferInput, "purchaseHash">,
+    signed?: (terms: Omit<RewardOfferInput, "purchaseHash">, commitment: string, nonce: string) =>
+      Promise<D1PreparedStatement>) {
     const anchor = this.source.quicknet;
     insist(this.store.profile.mode === "quicknet-6343" && anchor && this.source.closure,
       "reward_group_closure_required", 503);
@@ -216,7 +218,8 @@ export class RewardOffers {
     };
     insist(terms.opensAt < terms.cutoffAt, "reward_window_invalid");
     groupTerms(this.store.profile, terms);
-    return reservePair(this.store, terms, () => anchor.nextNonce(), this.now);
+    return reservePair(this.store, terms, () => anchor.nextNonce(), this.now,
+      signed && ((commitment, nonce) => signed(terms, commitment, nonce)));
   }
 
   async resolveMissed(raw: RewardOfferInput, nextHash: string) {

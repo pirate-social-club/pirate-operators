@@ -131,21 +131,21 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // leaves this reservation queued for the next run under the same
         // operation. After it, only a failure to arm the deadline (before the
         // transport call) releases the journal; anything else stays unknown.
-        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt),async()=>{
+        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt,now()),async()=>{
           await verifyIntentAndAuthority();
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
         },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
         insist(call?.operation_id===start.operation_id,"recognition_original_journal_changed",409);
       }
-      const at=now(),again=lookupRepeat(call,at);
+      const at=now(),again=lookupRepeat(call,at,r.catalog_revision);
       if(again.kind==='waiting') return "catalog_pending";
       insist(again.kind!=='exhausted',"recognition_original_unavailable",409);
       if(again.kind==='due') {
         stage='identification';
         // The same operation, authorization and charges as the first send.
         const operation=call.operation_id,before=canonical(call),repeat=s.repeat(id,call,again.attempts,at);
-        await (attempt?.original??ports.original).identify(p,call.operation_id,receipt=>s.received(id,operation,receipt),async()=>{
+        await (attempt?.original??ports.original).identify(p,call.operation_id,receipt=>s.received(id,operation,receipt,now()),async()=>{
           await verifyIntentAndAuthority();
           insist(canonical(await s.call(id))===before,"recognition_original_journal_changed",409);
         },{dispatching:repeat.dispatching,release:repeat.release});
@@ -155,10 +155,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       stage='journal_recovery';
       if(call.state==='unknown') {
         const recovered=await (attempt?.original??ports.original).recover(call.operation_id);
-        if(recovered) await s.received(id,call.operation_id,recovered);
+        if(recovered) await s.received(id,call.operation_id,recovered,now());
       }
       call=await s.call(id);
-      if(call?.state!=='received'||!call.receipt_json) return "catalog_pending";
+      if(call?.state!=='received'||!call.receipt_json)
+        return (await s.snapshot(id,community))?.state==='held'?"held":"catalog_pending";
       stage='disposition';
       const matched=await originalDisposition(new RecognitionStore(ports.db,profile.namespace,now),p,JSON.parse(call.receipt_json));
       await verifyIntentAndAuthority();
