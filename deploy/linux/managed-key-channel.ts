@@ -6,9 +6,9 @@ import {createHmac, randomBytes, timingSafeEqual} from "node:crypto";
 import {connect, createServer, type Socket} from "node:net";
 import {lstat, chmod, open, link, unlink} from "node:fs/promises";
 import {constants} from "node:fs";
-import {join} from "node:path";
+import {dirname, join} from "node:path";
 import {privateFile, privateDirectory, createJSON, hash, syncDirectory, type OperationLease} from "./backend-state.ts";
-import {canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord, type TrustAnchor} from "./installed-records.ts";
+import {canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, signRecord, verifyRecord, type SignedRecord, type TrustAnchor} from "./installed-records.ts";
 import {canonicalProfile} from "./profile-canonical.ts";
 import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
 import {web2PublishingActivationBody} from "../../packages/community/web2-publishing-activation.ts";
@@ -125,15 +125,59 @@ async function readCanonical(directory:string,kind:"intent"|"signed",digest:stri
 function exactKeys(value:Record<string,unknown>,keys:string[]) {
   assert.deepEqual(Object.keys(value).sort(),[...keys].sort(),"web2_record_signing_denied");
 }
-export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease;web2SigningDirectory?:string;clock?:ManagedKeyChannelClock}) {
+const ATTACHMENT_SCHEMA="pirate.managed-key-attachment/1";
+/** Custody of one socket instance. ctime separates a new socket that happens
+ * to reuse the inode number of the one it replaced. */
+async function socketIdentity(path:string) {
+  const s=await lstat(path,{bigint:true});
+  assert(s.isSocket() && s.uid===BigInt(process.getuid!()) && !(s.mode&0o077n),"key_agent_changed");
+  return `${s.dev}:${s.ino}:${s.ctimeNs}`;
+}
+async function socketParentIdentity(path:string) {
+  const parent=dirname(path);await privateDirectory(parent);
+  const s=await lstat(parent,{bigint:true});return `${s.dev}:${s.ino}`;
+}
+export async function createManagedKeyClient(input:{socket:string; installationId:string; authenticationKey:Uint8Array; lease:OperationLease;web2SigningDirectory?:string;clock?:ManagedKeyChannelClock;
+  /** Follow a restarted agent onto its new socket. The new socket must pass the
+   * same custody checks in the same private directory, and its agent must prove
+   * the authentication key, installation and this issuer before any request is
+   * sent to it. Absent keeps the client on its first socket only. */
+  reattach?:{trust:TrustAnchor}}) {
   assert(input.authenticationKey.byteLength===32);
   const now=input.clock?.now??Date.now;
   const key=Buffer.from(input.authenticationKey);const expected=await lstat(input.socket);
   assert(expected.isSocket() && expected.uid===process.getuid!() && !(expected.mode&0o077));
+  const reattach=input.reattach && {issuerDigest:canonicalPublicKeyIdentity(input.reattach.trust),
+    parent:await socketParentIdentity(input.socket)};
+  let attached=reattach && await socketIdentity(input.socket);
+  let attaching:Promise<void>|undefined;
   let disposed=false;
+  /** Adopt the current socket only after its agent authenticates. A failure
+   * leaves the previous identity, so the next call has to prove it again. */
+  async function attach(pin:NonNullable<typeof reattach>) {
+    const candidate=await socketIdentity(input.socket);
+    if(candidate===attached)return;
+    assert(await socketParentIdentity(input.socket)===pin.parent,"key_agent_changed");
+    const value=await send("attach","agent",1);
+    assert(canonicalDigest(value)===canonicalDigest({schema:ATTACHMENT_SCHEMA,
+      installationId:input.installationId,issuerDigest:pin.issuerDigest}),"key_agent_changed");
+    await input.lease.assertHeld();
+    assert(await socketIdentity(input.socket)===candidate &&
+      await socketParentIdentity(input.socket)===pin.parent,"key_agent_changed");
+    attached=candidate;
+  }
   async function call(action:"key"|"attest-import"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     assert(!disposed);await input.lease.assertHeld();
-    const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
+    if(reattach) {
+      // Concurrent callers share one proof.
+      await (attaching??=attach(reattach).finally(()=>{attaching=undefined;}));
+      assert(!disposed);
+    } else {
+      const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
+    }
+    return send(action,ref,generation,body);
+  }
+  async function send(action:"attach"|"key"|"attest-import"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
       nonce:randomBytes(24).toString("hex"),expiresAt:now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS};
     const socket=connect(input.socket);
@@ -236,7 +280,11 @@ export async function startManagedKeyAgent(input:{
     assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
     let value:unknown;
-    if(r.action==="key"||r.action==="attest-import") {
+    if(r.action==="attach") {
+      // Identity only. This reads no key file and signs nothing.
+      assert(r.ref==="agent" && r.generation===1 && r.body===null,"key_agent_request_denied");
+      value={schema:ATTACHMENT_SCHEMA,installationId:input.installationId,issuerDigest:canonicalPublicKeyIdentity(input.trust)};
+    } else if(r.action==="key"||r.action==="attest-import") {
       const selected=input.keys.find(x=>x.ref===r.ref && x.generation===r.generation);assert(selected,"key_ref_denied");
       assert(Number.isSafeInteger(selected.bytes) && selected.bytes>0 && selected.bytes<=8192);
       if(r.action==="attest-import") {

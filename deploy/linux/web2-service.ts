@@ -97,6 +97,11 @@ export interface Web2LocalInstallationConfiguration {
   trust: TrustAnchor;
   runtimeProfileFile: string;
 }
+/** Only a service start may take over the control lock of a dead service. An
+ * offline tool that opens the same inputs refuses any existing lock. */
+export interface Web2BootstrapStart {
+  serviceStart: boolean;
+}
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
@@ -571,22 +576,23 @@ export async function openWeb2ServiceInputs(
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
   const backendFile = join(dirname(configurationFile), "service-secrets/backend.json");
   const loaded: {
-    createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs>;
-    createHostedWeb2BootstrapInputs?(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs>;
+    createWeb2BootstrapInputs(backendFile: string, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
+    createHostedWeb2BootstrapInputs?(backendFile: string, select: SelectWeb2HostedOrigin, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
   } = await import(pathToFileURL(execution.backend).href);
   assert(
     typeof loaded.createWeb2BootstrapInputs === "function",
     "genuine_web2_installed_backend_required",
   );
+  const start = { serviceStart: guardedPolicyDigest !== undefined };
   let inputs: Web2BootstrapInputs;
   if (selectHostedOrigin === undefined) {
-    inputs = await loaded.createWeb2BootstrapInputs(backendFile);
+    inputs = await loaded.createWeb2BootstrapInputs(backendFile, start);
   } else {
     assert(typeof loaded.createHostedWeb2BootstrapInputs === "function", "web2_hosted_backend_required");
     inputs = await loaded.createHostedWeb2BootstrapInputs(backendFile, (installationId) => {
       assert.equal(installationId, runtime.installationId, "installed_web2_backend_changed");
       return selectHostedOrigin(installationId);
-    });
+    }, start);
   }
   try {
     assert(
@@ -872,7 +878,12 @@ export async function runWeb2Service(
     );
   };
   let detachTerminal: (() => void) | undefined;
+  const ignoreLostTerminal = () => {};
   const stop = () => {
+    // The terminal may be gone. A failed status write must not abort cleanup.
+    for (const stream of [process.stdout, process.stderr])
+      if (!stream.listeners("error").includes(ignoreLostTerminal))
+        stream.on("error", ignoreLostTerminal);
     detachTerminal?.();
     detachTerminal = undefined;
     cancellation.abort(Error("installed_service_shutdown"));
@@ -891,6 +902,7 @@ export async function runWeb2Service(
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
   try {
     const config = await readPrivateJSON<Web2LocalInstallationConfiguration>(
       configurationFile,
@@ -943,6 +955,7 @@ export async function runWeb2Service(
     detachTerminal = undefined;
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGHUP", stop);
   }
 }
 export async function runWeb2ServiceCli(

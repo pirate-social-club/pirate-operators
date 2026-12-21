@@ -87,6 +87,7 @@ export async function openInstalledCommunitySpeech(
         ...(speech.upstreamOrigin ? { upstreamOrigin: speech.upstreamOrigin } : {}),
         ...(speech.send ? { send: speech.send } : {}),
       }),
+      () => binding.lease.assertHeld(),
     );
     return {
       vault,

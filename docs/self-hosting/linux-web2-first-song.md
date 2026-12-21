@@ -60,11 +60,15 @@ The installed backend acquires `acquireWeb2ServiceControl` and supplies its
 gets a separate retained operation journal. Only after ingress and paired setup
 have stopped does service shutdown close this control lock. App containers and
 data remain running, and backup/whole-writer barriers are never cleared by this
-API. A crashed service retains its lock and refuses automatic takeover. That
-case needs explicit reconciliation; ordinary clean restart needs neither backup
-clearance nor a new enrollment. The process-level integration check proves two
-clean boots, refusal of a concurrent owner and refusal after a killed owner;
-it does not qualify the full installed application's restart.
+API. A crashed service retains its lock. The next service start takes it over only
+when the lock belongs to a service of the same installation, user and PID
+namespace, and that service's process is gone or the host has rebooted. It
+refuses while `maintenance-guard.json` exists. An untagged lock from an older
+release also needs its own boot journal. A live owner, an upgrade, an offline
+tool and any unproved case still need explicit reconciliation. SIGHUP stops the
+service as SIGTERM does. Ordinary clean restart needs neither backup clearance
+nor a new enrollment. The process-level integration checks do not qualify the
+full installed application's restart.
 
 Hosted status is a hint identifying the original transaction, not a signed chain
 proof. The installer authenticates its exact transaction, accepted Directory V3

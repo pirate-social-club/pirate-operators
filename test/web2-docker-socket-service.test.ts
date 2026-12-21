@@ -64,18 +64,23 @@ function anchor(keyId: string): { trust: TrustAnchor; privateKey: Uint8Array } {
   };
 }
 
-/** The unit written out by hand. Without a group these are the exact bytes
- * that the previous release emitted. */
-const unitText = (execStart: string, group?: number) => [
+/** The unit written out by hand. Without a runtime directory these are the
+ * exact bytes that earlier releases emitted, with or without a group. */
+const unitText = (execStart: string, group?: number, runtime?: string) => [
   "[Unit]",
   `Description=Pirate Web2 Host Service (${INSTALLATION})`,
-  "After=network-online.target pirate-managed-key-agent.service",
-  "Wants=network-online.target pirate-managed-key-agent.service",
+  ...["After", "Wants"].map((key) =>
+    `${key}=network-online.target ${runtime ? "docker.socket docker.service " : ""}pirate-managed-key-agent.service`),
   "",
   "[Service]",
   "Type=simple",
   `User=${userInfo().username}`,
   ...(group === undefined ? [] : [`SupplementaryGroups=${group}`]),
+  ...(runtime === undefined ? [] : [
+    `RuntimeDirectory=${runtime.slice("/run/".length)}`,
+    "RuntimeDirectoryMode=0700",
+    "RuntimeDirectoryPreserve=yes",
+  ]),
   `ExecStart=${execStart}`,
   "StandardOutput=null",
   "StandardError=journal",
@@ -339,7 +344,8 @@ async function provisionFixture(t: TestContext) {
 test("a fresh host's unit grants only the socket's group and reads back while Docker is stopped", async (t) => {
   const f = await provisionFixture(t);
   const { gid } = await lstat(f.socket);
-  const expected = unitText(f.execStart, gid);
+  const runtimeDirectory = f.config.directories.nativeRuntimeDirectory;
+  const expected = unitText(f.execStart, gid, runtimeDirectory);
   const prepared = await f.run("prepare");
   assert.equal(prepared.dockerSocketGid, gid, "the signer can see the chosen group");
 
@@ -349,6 +355,7 @@ test("a fresh host's unit grants only the socket's group and reads back while Do
     config: f.config.systemd!,
     execStart: f.execStart,
     dockerSocketGid: gid,
+    runtimeDirectory,
     writePrivateUnit: true,
   });
   assert.equal(await readFile(emitted.emittedUnitPath, "utf8"), expected);
@@ -362,6 +369,44 @@ test("a fresh host's unit grants only the socket's group and reads back while Do
   // A write action must see the live socket again.
   await assert.rejects(f.run("prepare"), /web2_provision_docker_socket_unavailable/);
   assert.deepEqual(f.traffic(), { connections: 0, bytes: 0 }, "provisioning never connects");
+});
+
+test("the unit recreates its private runtime directory after a reboot and never stops with Docker or the agent", () => {
+  const input = {
+    installationId: INSTALLATION, unitName: UNIT, serviceUser: userInfo().username,
+    keyAgentUnit: "pirateagent-a.service", execStart: "/release/node /release/boot.ts",
+  };
+  const unit = renderSystemdSystemUnit({ ...input, runtimeDirectory: "/run/pirateweb/a.1_b-2" });
+  const lines = unit.split("\n"), values = (key: string) =>
+    lines.filter((line) => line.startsWith(key + "=")).map((line) => line.slice(key.length + 1));
+  assert.deepEqual(values("RuntimeDirectory"), ["pirateweb/a.1_b-2"]);
+  assert.deepEqual(values("RuntimeDirectoryMode"), ["0700"]);
+  // Containers keep the directory mounted while the service is stopped.
+  assert.deepEqual(values("RuntimeDirectoryPreserve"), ["yes"]);
+  assert.deepEqual(values("User"), [userInfo().username]);
+  for (const key of ["After", "Wants"])
+    assert.deepEqual(values(key), ["network-online.target docker.socket docker.service pirateagent-a.service"]);
+  assert.doesNotMatch(unit, /^(?:Requires|Requisite|BindsTo|PartOf|PropagatesStopTo|Upholds)=/m);
+
+  for (const runtimeDirectory of [
+    "/run", "/run/", "/var/run/a", "/runtime/a", "run/a", "/run/a/", "/run//a", "/run/../etc", "/run/a/../b",
+    "/run/.a", "/run/a/.b", "/run/-a", "/run/a b", "/run/a:b", "/run/%i", "/run/a\\x20", "/run/a\"b",
+    "/run/a\nUser=root", "/run/private", "/run/private/a", "/run/user", "/run/user/1000",
+  ]) assert.throws(
+    () => renderSystemdSystemUnit({ ...input, runtimeDirectory }),
+    /web2_provision_systemd_runtime_directory_invalid/, JSON.stringify(runtimeDirectory),
+  );
+});
+
+test("the key agent reports readiness and depends on neither Docker nor the web service", () => {
+  const unit = renderWeb2HostAgentSystemdUnit({
+    installationId: INSTALLATION, unitName: "pirateagent-a.service",
+    serviceUser: userInfo().username, execStart: "/release/node /release/agent.ts",
+  });
+  // Type=notify makes the web unit's After= wait for a listening socket.
+  assert.match(unit, /^Type=notify$/m);
+  assert.match(unit, /^After=local-fs\.target$/m);
+  assert.doesNotMatch(unit, /docker\.(?:service|socket)|RuntimeDirectory|^(?:Wants|Requires|Before|BindsTo|PartOf)=/m);
 });
 
 test("the key agent unit has no supplementary group", () => {
@@ -390,10 +435,11 @@ test("a host provisioned by the previous release keeps its unit, commitment and 
 });
 
 test("a lost commitment record is rebuilt with the group of the unit already emitted", async (t) => {
-  for (const withGroup of [false, true]) {
+  for (const [withGroup, withRuntime] of [[false, false], [true, false], [true, true]]) {
     const f = await provisionFixture(t);
     const gid = withGroup ? (await lstat(f.socket)).gid : undefined;
-    const emitted = unitText(f.execStart, gid);
+    const runtime = withRuntime ? f.config.directories.nativeRuntimeDirectory : undefined;
+    const emitted = unitText(f.execStart, gid, runtime);
     const recorded = await f.writeCommitment(SHA(emitted));
     await writeFile(join(f.config.directories.provisionStateDirectory, UNIT), emitted, { mode: 0o600 });
     await rm(f.commitmentFile);
@@ -405,6 +451,7 @@ test("a lost commitment record is rebuilt with the group of the unit already emi
     const rebuilt = await readPrivateJSON<Record<string, unknown>>(f.commitmentFile);
     assert.equal(rebuilt.commitmentDigest, recorded);
     assert.equal(rebuilt.dockerSocketGid, gid);
+    assert.equal(rebuilt.unitRuntimeDirectory, runtime);
   }
 });
 
@@ -418,6 +465,19 @@ test("a changed group and an edited commitment record are refused", async (t) =>
   const record = await readPrivateJSON<Record<string, unknown>>(f.commitmentFile);
   delete record.dockerSocketGid;
   await writeFile(f.commitmentFile, canonical(record) + "\n", { mode: 0o600 });
+  await assert.rejects(f.run("status"), /web2_provision_prior_commitment_mismatch/);
+});
+
+test("a committed runtime directory cannot be dropped or redirected", async (t) => {
+  const f = await provisionFixture(t);
+  await f.run("prepare");
+  const record = await readPrivateJSON<Record<string, unknown>>(f.commitmentFile);
+  assert.equal(record.unitRuntimeDirectory, f.config.directories.nativeRuntimeDirectory);
+  const save = (value: object) => writeFile(f.commitmentFile, canonical(value) + "\n", { mode: 0o600 });
+  await save({ ...record, unitRuntimeDirectory: "/run/other" });
+  await assert.rejects(f.run("status"), /web2_provision_native_runtime_dir_mismatch/);
+  const { unitRuntimeDirectory: _, ...dropped } = record;
+  await save(dropped);
   await assert.rejects(f.run("status"), /web2_provision_prior_commitment_mismatch/);
 });
 

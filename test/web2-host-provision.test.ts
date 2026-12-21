@@ -736,7 +736,7 @@ test("end-to-end CLI flow: prepare, 10y ms window, external signing, systemd han
   const emittedText = await readFile(parsed1.diagnostics.systemdUnit.emittedUnitPath, "utf8");
   assert(emittedText.includes("StandardOutput=null"));
   assert(emittedText.includes("StandardError=journal"));
-  assert(emittedText.includes("After=network-online.target pirate-managed-key-agent.service"));
+  assert(emittedText.includes("After=network-online.target docker.socket docker.service pirate-managed-key-agent.service"));
   assert(emittedText.includes("WantedBy=multi-user.target"));
   assert(emittedText.includes("web2-service-boot.ts"));
 

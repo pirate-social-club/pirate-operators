@@ -110,7 +110,7 @@ export async function resolveWeb2ServiceBootCommand(
 }
 
 /** Run the verified packaged web2-service.ts selected by configurationFile,
- * forwarding SIGINT/SIGTERM and returning the child exit code or signal. */
+ * forwarding SIGINT/SIGTERM/SIGHUP and returning the child exit code or signal. */
 export async function runInstalledWeb2Service(
   configurationFile: string,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
@@ -126,8 +126,10 @@ export async function runInstalledWeb2Service(
   };
   const onSigint = () => forward("SIGINT");
   const onSigterm = () => forward("SIGTERM");
+  const onSighup = () => forward("SIGHUP");
   process.on("SIGINT", onSigint);
   process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
   try {
     return await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolve, reject) => {
@@ -138,6 +140,7 @@ export async function runInstalledWeb2Service(
   } finally {
     process.removeListener("SIGINT", onSigint);
     process.removeListener("SIGTERM", onSigterm);
+    process.removeListener("SIGHUP", onSighup);
   }
 }
 

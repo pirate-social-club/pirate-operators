@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Address, Hex } from "viem";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { startManagedKeyAgent } from "../deploy/linux/managed-key-channel.ts";
+import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
 import { canonical, hashText } from "../packages/community/common.ts";
 import type { LegacyCommunityConfig } from "../packages/community/config-manifest.ts";
@@ -469,10 +471,13 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
   const configPath = join(work, "backend.json");
 
   const socketServer = createNetServer();
+  let replacement: Awaited<ReturnType<typeof startManagedKeyAgent>> | undefined;
   let inputs: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
 
   try {
     await mkdir(controlDirectory, { recursive: true, mode: 0o700 });
+    const maintenanceDirectory = join(work, "maintenance");
+    await mkdir(maintenanceDirectory, { mode: 0o700 });
     await mkdir(wizardDirectory, { recursive: true, mode: 0o700 });
     await mkdir(signingDirectory, { recursive: true, mode: 0o700 });
     await writeFile(authKeyFile, randomBytes(32), { mode: 0o600 });
@@ -521,7 +526,7 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
           generation: 1,
           publisher: "0x00000000000000000000000000000000000000c2",
         },
-        target: { installationId },
+        target: { installationId, maintenanceDirectory },
         graph: {
           installationId,
           applicationBindings: [], secretBindings: [], actors: [],
@@ -569,7 +574,7 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
       { mode: 0o600 },
     );
 
-    inputs = await createProductionWeb2BootstrapInputs(configPath);
+    inputs = await createProductionWeb2BootstrapInputs(configPath, {}, undefined, { serviceStart: true });
     const client = inputs.binding.chain.client;
 
     const block = await client.request({
@@ -590,8 +595,26 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
       client.sendRawTransaction({ serializedTransaction: "0x01" }),
     );
     assert.equal(counts.get("eth_sendRawTransaction"), 1);
+
+    // The installed service's own channel follows a replaced key agent.
+    await new Promise<void>((resolve) => socketServer.close(() => resolve()));
+    const mediaKey = randomBytes(32);
+    await writeFile(join(work, "media.key"), mediaKey, { mode: 0o600 });
+    await writeFile(join(work, "issuer.der"), pkcs8, { mode: 0o600 });
+    replacement = await startManagedKeyAgent({
+      socket: agentSock, directory: work, installationId, authenticationKey: await readFile(authKeyFile),
+      lease: { assertHeld: async () => {} } as OperationLease,
+      keys: [{ ref: "community-media", generation: 1, path: join(work, "media.key"), bytes: 32 }],
+      signingKeyFile: join(work, "issuer.der"), trust, permittedProfileDigests: new Set(), capturedRoots: [],
+    });
+    const channel = inputs.communityStorage!.channel;
+    assert.equal(
+      await channel.withKey("community-media", 1, async (bytes) => Buffer.from(bytes).toString("hex")),
+      mediaKey.toString("hex"),
+    );
   } finally {
     if (inputs) await inputs.closeControl();
+    await replacement?.close();
     await new Promise<void>((resolve) => socketServer.close(() => resolve()));
     await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
     await rm(work, { recursive: true, force: true });
