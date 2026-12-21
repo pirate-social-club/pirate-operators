@@ -1,0 +1,359 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { keccak256, numberToHex, parseTransaction, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { hashJson, hashText, object } from "../packages/community/common.ts";
+import {
+  CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import type { RewardChain, RewardsProfile } from "../packages/rewards/contracts.ts";
+import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import { policyMaintenance } from "../deploy/linux/web2-maintenance-transition.ts";
+import {
+  applyWeb2PrivatePracticeToGraph, buildWeb2PrivatePracticeFromPolicy,
+} from "../deploy/linux/web2-private-practice-release.ts";
+import {
+  communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
+} from "../services/community-application.ts";
+import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
+import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
+import { communityRuntime } from "./community-runtime.ts";
+import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
+import { installedEvidence } from "./quicknet-installed-evidence.ts";
+
+// The mounted operator route and scheduled handler with the installed signer
+// binding, over an in-memory chain. The key is a public throwaway constant.
+const key = hashText("pirate scheduled drawing fixture, never funded");
+const wallet = privateKeyToAccount(key).address.toLowerCase() as Hex;
+const MINUTE = 60000;
+const songKey = hashText("scheduled song");
+
+/** Zero-value self-calls only, one block per mine(). */
+function anchorChain(now: () => number) {
+  type Tx = { hash: Hex; nonce: number; data: Hex; block?: number };
+  const blocks = [{ ms: now(), txs: [] as Tx[] }];
+  const sent: Tx[] = [];
+  const state = { calls: 0, down: false, drop: false, broadcast: new Set<string>() };
+  const pool = () => sent.filter((tx) => tx.block === undefined);
+  const mine = () => {
+    const txs = pool();
+    for (const tx of txs) tx.block = blocks.length;
+    blocks.push({ ms: now(), txs });
+  };
+  const request: typeof fetch = async (_url, init) => {
+    state.calls++;
+    const { id, method, params } = JSON.parse(String(init?.body));
+    if (state.down) throw Error("provider quoted " + String(init?.body));
+    const last = blocks.length - 1;
+    const tx = sent.find((t) => t.hash === params?.[0]);
+    const place = tx && { from: wallet, to: wallet,
+      blockNumber: tx.block === undefined ? null : numberToHex(tx.block),
+      blockHash: tx.block === undefined ? null : hashText("anchor" + tx.block),
+      transactionIndex: tx.block === undefined ? null : "0x0" };
+    let result: unknown = null;
+    switch (method) {
+      case "eth_chainId": result = "0x18c7"; break;
+      case "eth_getCode": result = "0x"; break;
+      case "eth_call": result = "0x" + "1".padStart(64, "0"); break;
+      case "eth_getBalance": result = "0xde0b6b3a7640000"; break;
+      case "eth_estimateGas": result = "0x10000"; break;
+      case "eth_getBlockByNumber": {
+        const n = params[0] === "safe" || params[0] === "latest" ? last : Number(params[0]);
+        result = { number: numberToHex(n), hash: hashText("anchor" + n), baseFeePerGas: "0xf4240",
+          timestamp: numberToHex(Math.floor(blocks[n].ms / 1000)), transactions: blocks[n].txs.map((t) => t.hash) };
+        break;
+      }
+      case "eth_getTransactionCount": {
+        assert.equal(params[0], wallet);
+        const through = params[1] === "latest" || params[1] === "pending" ? last : Number(params[1]);
+        result = numberToHex(7 + sent.filter((t) => t.block === undefined
+          ? params[1] === "pending" : t.block <= through).length);
+        break;
+      }
+      case "eth_getTransactionByHash":
+        if (tx) result = { ...place, hash: tx.hash, chainId: "0x18c7", value: "0x0",
+          nonce: numberToHex(tx.nonce), input: tx.data };
+        break;
+      case "eth_getTransactionReceipt":
+        if (tx?.block !== undefined) result = { ...place, transactionHash: tx.hash, status: "0x1" };
+        break;
+      case "eth_sendRawTransaction": {
+        const parsed = parseTransaction(params[0] as Hex), hash = keccak256(params[0] as Hex);
+        assert.ok(parsed.nonce !== undefined && parsed.data);
+        state.broadcast.add(hash);
+        if (state.drop) throw Error("connection lost with " + params[0]);
+        if (!tx && !sent.some((t) => t.hash === hash))
+          sent.push({ hash, nonce: parsed.nonce, data: parsed.data });
+        result = hash;
+        break;
+      }
+      default: assert.fail("unexpected method " + method);
+    }
+    return Response.json({ jsonrpc: "2.0", id, result });
+  };
+  return { state, sent, mine, request };
+}
+
+async function installation(managed = true) {
+  const f = installedAuthorityFixture(), { deployment, learning } = f;
+  const runtime = await communityRuntime(), { db } = runtime;
+  try {
+    for (const file of ["0011_manual_rewards.sql", "0014_reward_closure_snapshots.sql",
+      "0024_reward_claim_expiry.sql", "0030_quicknet.sql", "0032_drawing_sender.sql"]) {
+      const sql = await readFile(new URL("../apps/community-wizard/infra/migrations/" + file, import.meta.url), "utf8");
+      await db.batch(sql.replace(/--[^\n]*/g, "").split(";").map((s) => s.trim()).filter(Boolean)
+        .map((s) => db.prepare(s)));
+    }
+    const op = learning.karaokeOperator, directory = deployment.directoryProfile;
+    const recognition = { schema: "pirate.recognition-profile/1" as const, namespace: hashText("namespace"),
+      origin: "https://recognition.example", signer: ("0x" + "3a".repeat(20)) as Hex, providerBindingSha256: hashText("provider") };
+    const config = parseWeb2Configuration({
+      schema: "pirate.community-config/4", chainId: 6343, directory: directory.directory,
+      communityKey: directory.communityKey, communityId: directory.communityId,
+      installationId: directory.installationId, configurationRevision: 2, postsContract: deployment.posts.address,
+      controller: op.communityAddress, publisher: op.issuerAddress,
+      operatorPayments: ("0x" + "00".repeat(20)) as Hex, learningRecords: learning.contract,
+      app: { origin: deployment.origin, label: "Scheduled drawing" },
+      feed: { endpoint: deployment.origin + "/api/feed", signingKeyId: "fixture" },
+      policies: {
+        admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+        moderationSigner: ("0x" + "3b".repeat(20)) as Hex, recognition: { ...recognition, sha256: hashJson(recognition) },
+      },
+      publisherRevocations: [],
+    });
+    const profile: RewardsProfile = { ...f.profile, ...(managed ? { drawingWallet: wallet } : {}),
+      resultSourceHash: quicknetOffchainSource({ operator: op.address, issuer: config.publisher,
+        contract: learning.contract, token: op.paymentToken }) };
+    const release = buildWeb2PrivatePracticeFromPolicy(deployment, f.baseGraph.durableScope, {
+      schema: "pirate.web2-private-practice-policy/1", learning,
+      rewards: { profile, ...(managed ? { drawingKeyFile: "/run/pirate/drawing.key" } : {}) },
+    });
+    // workerd embeds each secret file as the binding of the same name.
+    assert.deepEqual(release.secretBindings.filter((b) => b.path.endsWith("drawing.key")).map((b) => b.name),
+      managed ? ["DRAWING_SIGNER_PRIVATE_KEY"] : []);
+    const remote = Object.fromEntries(release.actors.find((a) => a.service === op.service)!
+      .bindings.map((b) => [b.name, b.text]));
+    const app = Object.fromEntries(release.applicationBindings.map((b) => [b.name, b.text]));
+    const practice = object(JSON.parse(app.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON!));
+    const policyHash = hashText("dance policy");
+    object(practice.activities).dance = { kind: "private-v2", policyHash };
+
+    let probes = 0;
+    const env = {
+      ...app, DB: db, MEDIA: runtime.media, JOBS: { async send() {} },
+      ASSETS: { async fetch() { return new Response(null, { status: 404 }); } },
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify(practice),
+      KARAOKE_SIGNER_PRIVATE_KEY: hashText("inert"), SPEECH_BUDGET: {},
+      ...(managed ? { DRAWING_SIGNER_PRIVATE_KEY: key } : {}),
+      KARAOKE_OPERATOR: { async fetch() { probes++; return quicknetOperatorAuthority(remote); } },
+    } as unknown as CommunityEnv;
+
+    // Whole seconds, ahead of the database clock that guards closing.
+    const cutoffAt = Math.floor(Date.now() / 1000) * 1000 + 180 * MINUTE;
+    let time = cutoffAt - 60 * MINUTE;
+    const now = () => time, anchors = anchorChain(now);
+    let audits = 0;
+    const payments = { fail: false };
+    const { client, pool, opensAt, deposit } = await installedEvidence(profile, {
+      outgoing: async () => [], guard: async () => null,
+    } as unknown as RewardChain, cutoffAt);
+    const chain: RewardChain = { ...pool, async confirmedPosition(p) {
+      audits++;
+      if (payments.fail) throw Error("payment rpc down");
+      return pool.confirmedPosition(p);
+    } };
+    const media: { tick: () => Promise<void> } = { tick: async () => {} };
+    const ports: CommunityDependencies = {
+      deployment, configuration: async () => config, freshConfiguration: async () => config,
+      verifyLogin: async () => true, creatorHealth: async () => false, now,
+      publicReads: { profile: publicPostsProfile(deployment), client } as CommunityDependencies["publicReads"],
+      rewards: { chain, quicknetFetch: anchors.request,
+        songs: async () => [{ songKey, title: "Scheduled song" }] },
+      privateDance: async () => ({ communityId: config.communityId, privateV2: { policyHash },
+        tick: () => media.tick() }) as unknown as CommunityPrivateDance,
+    };
+    const headers: Record<string, string> = { origin: deployment.origin, "content-type": "application/json" };
+    const post = async (path: string, body: object) => {
+      const response = await communityFetch(new Request(deployment.origin + path,
+        { method: "POST", headers, body: JSON.stringify(body) }), env, ports);
+      const text = await response.text();
+      assert.equal(response.status, 200, path + " " + text);
+      return { response, body: object(JSON.parse(text)) };
+    };
+    const { body: { id } } = await post("/api/auth/challenge", { address: profile.operatorWallet });
+    const login = await post("/api/auth/verify", { id, signature: "0xab" });
+    headers.cookie = login.response.headers.get("set-cookie")!.split(";")[0];
+    headers["x-csrf-token"] = String(login.body.csrf);
+    const one = (sql: string) => db.prepare(sql).first<string | number>("v");
+    return {
+      env, ports, anchors, media, payments, one, post, deposit,
+      beforeMs: cutoffAt + 9 * MINUTE, cutoffAt, opensAt,
+      schedule: (change: Partial<CommunityEnv> = {}) => communityScheduled({ ...env, ...change }, ports),
+      at(ms: number) { time = ms; anchors.mine(); },
+      counts: () => ({ probes, audits, rpc: anchors.state.calls }),
+      kinds: async () => (await db.prepare("SELECT kind FROM reward_drawing_intents ORDER BY CAST(nonce AS INTEGER)")
+        .all<{ kind: string }>()).results.map((r) => r.kind),
+      fund: () => post("/api/operator/rewards/funding", { id: "funding_1", hash: deposit, logIndex: 2,
+        kind: "prefunding", sourceUsdcAtomic: "0", sourceTransactionHash: null, feeUsdcAtomic: "0" }),
+      open: () => post("/api/operator/rewards/drawings",
+        { action: "open", offerId: "drawing_01", songKey, opensAt, cutoffAt }),
+      dispose: runtime.dispose,
+    };
+  } catch (error) {
+    await runtime.dispose();
+    throw error;
+  }
+}
+
+test("scheduled runs attach, close and seal an opened drawing past stalled media and failing payments",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  // Nothing opened: no program is claimed, no key is used and no chain is read.
+  await f.schedule();
+  assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_programs"), 0);
+  assert.equal(f.counts().rpc, 0);
+
+  await f.fund();
+  await f.schedule();
+  assert.deepEqual(await f.kinds(), []);
+  await f.open();
+  f.at(f.opensAt - 30 * MINUTE);
+  await f.schedule();
+  assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "open");
+
+  // At the cutoff, media never returns and the payment reader is down.
+  f.at(f.cutoffAt);
+  let release = () => {};
+  f.media.tick = () => new Promise<void>((resolve) => { release = resolve; });
+  f.payments.fail = true;
+  const run = f.schedule();
+  const failed = assert.rejects(run, (error: unknown) =>
+    error instanceof Error && !/drawing/.test(error.message));
+  for (let i = 0; f.anchors.sent.length < 2 && i < 400; i++) await new Promise((r) => setTimeout(r, 25));
+  // One tick froze the roster and dispatched the seal, before media finished.
+  assert.equal(f.anchors.sent.length, 2);
+  assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "closed");
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+  release();
+  await failed;
+
+  // An overlapping run after an expired lease reuses the stored bytes.
+  f.media.tick = async () => {};
+  f.payments.fail = false;
+  await Promise.all([f.schedule(), f.schedule()]);
+  assert.equal(f.anchors.sent.length, 2);
+  f.at(f.cutoffAt + MINUTE);
+  await f.schedule();
+  assert.equal(await f.one("SELECT seal_hash AS v FROM reward_anchor_slots"), f.anchors.sent[1].hash);
+  assert.ok(f.anchors.sent.every((tx) => tx.nonce === 7 || tx.nonce === 8));
+  assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_payments"), 0);
+});
+
+test("overlapping runs resend one stored seal after its deadline and release the prize once",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  await f.fund();
+  await f.open();
+  f.at(f.opensAt - 30 * MINUTE);
+  await f.schedule();
+  const held = () => f.one("SELECT reserved_atomic AS v FROM reward_inventory");
+  assert.equal(await held(), "500");
+
+  // An expired lease starts a second run at the cutoff. No broadcast arrives.
+  f.at(f.cutoffAt);
+  f.anchors.state.drop = true;
+  await Promise.all([f.schedule(), f.schedule()]);
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+  assert.equal(f.anchors.sent.length, 1);
+
+  // Past the deadline the stored seal still spends the nonce. No marker is signed.
+  f.at(f.beforeMs);
+  f.anchors.state.drop = false;
+  await Promise.all([f.schedule(), f.schedule()]);
+  f.at(f.beforeMs + MINUTE);
+  await Promise.all([f.schedule(), f.schedule()]);
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+  assert.equal(f.anchors.state.broadcast.size, 2);
+  assert.equal(await f.one("SELECT state AS v FROM reward_offers"), "no_prize");
+  assert.equal(await held(), "0");
+  await f.schedule();
+  assert.equal(await held(), "0");
+});
+
+test("a drawing that cannot progress is reported by code and holds nothing else",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  await f.fund();
+  await f.open();
+  f.at(f.opensAt - 30 * MINUTE);
+  await f.schedule();
+  f.at(f.cutoffAt);
+  let ticks = 0;
+  f.media.tick = async () => { ticks++; };
+  const before = f.counts().audits;
+
+  await assert.rejects(f.schedule({ DRAWING_SIGNER_PRIVATE_KEY: undefined }), { message: "drawing_key_unavailable" });
+  assert.deepEqual(await f.kinds(), ["open"]);
+  f.anchors.state.down = true;
+  await assert.rejects(f.schedule(), (error: unknown) => {
+    assert.ok(error instanceof Error && /^[a-z_]+$/.test(error.message), String(error));
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+  assert.equal(ticks, 2);
+  assert.equal(f.counts().audits, before + 2);
+
+  // The next good run takes the same step.
+  f.anchors.state.down = false;
+  await f.schedule();
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+});
+
+test("a Quicknet profile without a drawing wallet gains no scheduled drawing work",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation(false);
+  t.after(f.dispose);
+  await f.fund();
+  const before = f.counts();
+  await f.schedule();
+  const after = f.counts();
+  // The one authority probe and one audit of the existing payment recovery.
+  assert.deepEqual([after.probes - before.probes, after.audits - before.audits, after.rpc - before.rpc], [1, 1, 0]);
+  await assert.rejects(f.schedule({ REWARDS_PROFILE_JSON: "{}" }), (error: unknown) =>
+    error instanceof Error && !(error instanceof AggregateError));
+});
+
+test("a managed drawing is installed only with a 60 second clock that fits its seal window", () => {
+  const f = installedAuthorityFixture(), clock = object(f.baseGraph.maintenanceConfiguration);
+  const attempt = (managed: boolean, change: object, delayMs = 600000) => {
+    const profile = { ...f.profile, quicknet: { ...f.profile.quicknet!, delayMs },
+      ...(managed ? { drawingWallet: wallet } : {}) };
+    const privatePractice = { schema: "pirate.web2-private-practice-policy/1" as const, learning: f.learning,
+      rewards: { profile, ...(managed ? { drawingKeyFile: "/run/pirate/drawing.key" } : {}) } };
+    const graph = { ...f.baseGraph, maintenanceConfiguration: { ...clock, ...change } };
+    return [
+      // What the controller signs, and what every launch renders.
+      () => policyMaintenance({ generation: 1, target: {}, graph, privatePractice } as unknown as Web2RuntimeBindingPolicy),
+      () => policyMaintenance({ generation: 1, target: {}, graph,
+        privatePracticeTemplate: privatePractice } as unknown as Web2RuntimeBindingPolicy),
+      () => applyWeb2PrivatePracticeToGraph(graph,
+        buildWeb2PrivatePracticeFromPolicy(f.deployment, graph.durableScope, privatePractice)),
+    ];
+  };
+  for (const check of [...attempt(true, {}), ...attempt(false, { intervalSeconds: 300 }), ...attempt(false, {}, 61000),
+    // 120s lease, 30s retry and two 60s ticks fit exactly.
+    ...attempt(true, {}, 330000)]) check();
+  for (const intervalSeconds of [300, 61, 59, undefined])
+    for (const check of attempt(true, { intervalSeconds })) assert.throws(check, /web2_drawing_requires_60s/);
+  for (const check of [...attempt(true, {}, 329999), ...attempt(true, { leaseMs: 3_600_000 }),
+    ...attempt(true, { retryDelaySeconds: 86400 }), ...attempt(true, { leaseMs: undefined })])
+    assert.throws(check, /web2_drawing_window_too_short/);
+});

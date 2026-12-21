@@ -280,10 +280,9 @@ export async function requireLiveLedger(bootstrap: Web2BootstrapRelease, archive
 
 // A generation-one template can be dormant until Approval 4. Check its schema
 // against the verified release before binding even the first-song graph.
-async function requireFreshQuicknetMigration(bootstrap: Web2BootstrapRelease) {
-  const name = "0030_quicknet.sql";
-  const pin = "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627";
-  const refusal = "web2_quicknet_migration_required";
+async function requireFreshRewardMigration(
+  bootstrap: Web2BootstrapRelease, name: string, pin: string, refusal: string,
+) {
   assert(bootstrap.files["sql/" + name] === pin, refusal);
   const bytes = await readFile(join(bootstrap.root, "migration-plan.json"));
   assert(createHash("sha256").update(bytes).digest("hex") === bootstrap.files["migration-plan.json"], refusal);
@@ -335,7 +334,13 @@ export async function validateWeb2PolicyFeatures(
   if (policy.generation === 1 &&
       (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
-    await requireFreshQuicknetMigration(bootstrap);
+    await requireFreshRewardMigration(bootstrap, "0030_quicknet.sql",
+      "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627", "web2_quicknet_migration_required");
+    if (policy.privatePracticeTemplate?.rewards?.profile?.drawingWallet ||
+        policy.privatePractice?.rewards?.profile?.drawingWallet) {
+      await requireFreshRewardMigration(bootstrap, "0032_drawing_sender.sql",
+        "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07", "web2_drawing_migration_required");
+    }
   }
   requireQuicknetPublisher(policy);
   assertNoDirectQuicknetAuthority(policy.graph);

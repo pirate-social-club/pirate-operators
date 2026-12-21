@@ -6,7 +6,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { RewardChain, RewardsProfile } from "../packages/rewards/contracts.ts";
-import { drawingMissMarker, type DrawingIntent } from "../packages/rewards/drawing-sender.ts";
+import { drawingMissMarker, drawingSigner, type DrawingIntent } from "../packages/rewards/drawing-sender.ts";
 import { openingCommitment } from "../packages/rewards/group-anchors.ts";
 import { sealCommitment } from "../packages/rewards/quicknet.ts";
 import { rewardProfile, web2RewardProfile } from "../packages/rewards/validation.ts";
@@ -37,7 +37,7 @@ const refusal = (code: string) => (error: unknown) => {
 function chainStub() {
   const state = {
     chainId: "0x18c7", safe: seconds(opensAt - 60000), latest: seconds(opensAt - 60000),
-    nonce: 7, pending: 7, code: "0x", baseFee: 1_000_000, balance: 10n ** 15n, estimate: 70_000,
+    latestNumber: 101, nonce: 7, pending: 7, code: "0x", baseFee: 1_000_000, balance: 10n ** 15n, estimate: 70_000,
     reply: "accept" as "accept" | "lose" | "reject", down: false,
     sent: [] as Hex[], mined: new Set<Hex>(),
   };
@@ -53,10 +53,13 @@ function chainStub() {
       switch (method) {
         case "eth_chainId": return state.chainId;
         case "eth_getBlockByNumber":
-          return params[0] === "latest" ? block(101, state.latest) : block(100, state.safe);
+          return params[0] === "latest" ? block(state.latestNumber, state.latest) : block(100, state.safe);
         case "eth_getTransactionCount": return hex(params[1] === "pending" ? state.pending : state.nonce);
         case "eth_getCode": return state.code;
         case "eth_getBalance": return hex(state.balance);
+        case "eth_call":
+          assert.equal(params[0].to.toLowerCase(), "0x420000000000000000000000000000000000000f");
+          return "0x" + "1".padStart(64, "0");
         case "eth_estimateGas": return hex(state.estimate);
         case "eth_getTransactionByHash":
           return state.mined.has(params[0]) ? { hash: params[0] } : null;
@@ -79,7 +82,7 @@ async function fixture(change: Partial<RewardsProfile> = { drawingWallet: wallet
   const profile = web2RewardProfile(JSON.stringify({ ...installedAuthorityFixture().profile, ...change }));
   const memory = new MemorySqliteD1();
   for (const file of ["0001_setup.sql", "0002_first_song.sql", "0011_manual_rewards.sql",
-    "0014_reward_closure_snapshots.sql", "0024_reward_claim_expiry.sql", "0030_quicknet.sql"])
+    "0014_reward_closure_snapshots.sql", "0024_reward_claim_expiry.sql", "0030_quicknet.sql", "0032_drawing_sender.sql"])
     memory.sqlite.exec(await readFile(new URL(
       "../apps/community-wizard/infra/migrations/" + file, import.meta.url), "utf8"));
   const db = memory.asD1();
@@ -176,6 +179,9 @@ test("a release binds the key file to one wallet and gives it to the application
   const secret = { name: "DRAWING_SIGNER_PRIVATE_KEY", path };
   const produced = build(wallet, path);
   assert.deepEqual(produced.secretBindings.filter(b => b.path === path), [secret]);
+  assert.throws(() => applyWeb2PrivatePracticeToGraph(f.baseGraph, {
+    ...produced, migrations: { ...produced.migrations, drawingSender: undefined },
+  }), /web2_drawing_migration_selection_changed/);
   const { graph } = applyWeb2PrivatePracticeToGraph(f.baseGraph, produced);
   assert.ok(graph.secretBindings.some(b => b.path === path));
   assert.ok(!JSON.stringify(graph.actors).includes(path));
@@ -268,7 +274,7 @@ test("a missed marker cannot spend a nonce while a timely seal is possible or af
   await assert.rejects(f.sender.prepare(miss), refusal("drawing_slot"));
 });
 
-test("an unattached pair is released only after its original opening time", async () => {
+test("an unattached pair cannot spend the second nonce before the seal deadline", async () => {
   const f = await fixture();
   await f.reserve();
   const miss = f.intent({ kind: "miss", nonce: "8", commitment: f.marker });
@@ -280,6 +286,10 @@ test("an unattached pair is released only after its original opening time", asyn
   f.at(opensAt + 1000, 8);
   await assert.rejects(f.sender.prepare({ ...miss, terms: { ...f.terms, opensAt: opensAt - 60000 } }),
     refusal("drawing_commitment"));
+  await assert.rejects(f.sender.prepare(miss), refusal("drawing_miss_early"));
+  f.at(deadline - 1000, 8);
+  await assert.rejects(f.sender.prepare(miss), refusal("drawing_miss_early"));
+  f.at(deadline, 8);
   assert.equal(parseTransaction((await f.sender.prepare(miss)).raw as Hex).data, f.marker);
 });
 
@@ -299,13 +309,20 @@ test("submit sends stored bytes unchanged, refuses any other transaction and nev
   const f = await fixture();
   const signed = await f.sender.prepare(f.intent());
   const good = { type: "eip1559" as const, chainId: 6343, nonce: 7, to: wallet, value: 0n, data: f.opening as Hex,
-    gas: 150_000n, maxFeePerGas: 30_000_000n, maxPriorityFeePerGas: 0n };
+    gas: 150_000n, maxFeePerGas: 30_000_000n, maxPriorityFeePerGas: 0n } as const;
   assert.equal(await signer.signTransaction(good), signed.raw);
-  const forged = await Promise.all([
+  const changes = [
     { value: 1n }, { to: f.profile.payoutWallet as Address }, { chainId: 1 }, { data: "0x" as Hex },
     { data: (f.opening + "00") as Hex }, { gas: 150_001n }, { maxFeePerGas: 30_000_001n },
     { maxPriorityFeePerGas: 1n }, { accessList: [{ address: wallet, storageKeys: [] }] },
-  ].map(change => signer.signTransaction({ ...good, ...change })));
+  ];
+  let keyReads = 0;
+  const guarded = drawingSigner(wallet, () => { keyReads++; return testKey; });
+  for (const change of [...changes, { nonce: -1 }, { type: "legacy" }])
+    await assert.rejects(guarded({ ...good, ...change } as typeof good), refusal("drawing_transaction_refused"));
+  assert.equal(keyReads, 0);
+  assert.equal(await guarded(good), signed.raw);
+  const forged = await Promise.all(changes.map(change => signer.signTransaction({ ...good, ...change })));
   forged.push(await privateKeyToAccount(otherKey).signTransaction(good));
   forged.push(await signer.signTransaction({ type: "legacy", chainId: 6343, nonce: 7, to: wallet, value: 0n,
     data: f.opening as Hex, gas: 150_000n, gasPrice: 30_000_000n }));
@@ -355,5 +372,44 @@ test("the signer refuses a missing, wrong or published key and an unsuitable cha
     await assert.rejects(f.sender.prepare(f.intent()), refusal(code), code);
     Object.assign(f.chain.state, before);
   }
+  assert.ok((await f.sender.prepare(f.intent())).hash);
+});
+
+test("a durable unmined seal prevents a different signature even if the reader forgot the send", async () => {
+  const f = await fixture();
+  const input = await f.attach();
+  await f.close(input);
+  f.at(deadline + 1000, 8);
+  await f.run(`INSERT INTO reward_drawing_intents(sender, nonce, program_id, offer_id, kind,
+    commitment, terms_json, hash, raw, prepared_at) VALUES(?, '8', ?, ?, 'seal', ?, NULL, ?, ?, ?)`,
+    wallet, f.profile.programId, f.terms.offerId, hashText("seal"), hashText("stored"), "stored", deadline - 1000);
+  f.setKey(undefined);
+  await assert.rejects(f.sender.prepare(f.intent({ kind: "miss", nonce: "8", commitment: f.marker })),
+    refusal("drawing_intent_stored"));
+  assert.deepEqual(f.chain.state.sent, []);
+});
+
+test("the authority refuses malformed song and time fields even with a matching commitment", async () => {
+  const f = await fixture();
+  for (const [change, code] of [
+    [{ songKey: "not-a-song" }, "invalid_bytes32"], [{ opensAt: opensAt + 0.5 }, "invalid_reward_time"],
+  ] as const) {
+    const terms = { ...f.terms, ...change };
+    const commitment = openingCommitment(hashJson(f.profile), terms);
+    await assert.rejects(f.sender.prepare(f.intent({ terms, commitment })), refusal(code));
+  }
+});
+
+test("preparation requires a current head and three full fees including data and operator costs", async () => {
+  const f = await fixture();
+  f.chain.state.latestNumber = 99;
+  await assert.rejects(f.sender.prepare(f.intent()), refusal("drawing_chain_lag"));
+  f.chain.state.latestNumber = 101;
+  f.chain.state.latest -= 1;
+  await assert.rejects(f.sender.prepare(f.intent()), refusal("drawing_chain_lag"));
+  f.chain.state.latest += 1;
+  f.chain.state.balance = 3n * (150_000n * 30_000_000n + 2n) - 1n;
+  await assert.rejects(f.sender.prepare(f.intent()), refusal("drawing_balance_low"));
+  f.chain.state.balance++;
   assert.ok((await f.sender.prepare(f.intent())).hash);
 });

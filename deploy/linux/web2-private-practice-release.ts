@@ -1015,8 +1015,11 @@ export function applyWeb2PrivatePracticeToGraph(
       conflict);
     operatorAuthorityDigest(op);
   }
-  assertDrawingKeyFile(graph, produced, rewardsProfileBinding?.text
-    ? web2RewardProfile(rewardsProfileBinding.text).drawingWallet : undefined);
+  const drawingWallet = rewardsProfileBinding?.text
+    ? web2RewardProfile(rewardsProfileBinding.text).drawingWallet : undefined;
+  assertDrawingKeyFile(graph, produced, drawingWallet);
+  assert((produced.migrations.drawingSender === true) === (drawingWallet !== undefined),
+    "web2_drawing_migration_selection_changed");
   if (rewardsProfileBinding?.text) {
     const validatedRewards = web2RewardProfile(rewardsProfileBinding.text);
     if (validatedRewards.mode === "live-testnet" || validatedRewards.mode === "quicknet-6343") {

@@ -231,6 +231,8 @@ import { quicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
 import { repairKaraokeRewardResults } from "./karaoke-reward-repair.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
+import { ManagedDrawings } from "../packages/rewards/drawings.ts";
+import { RewardStore } from "../packages/rewards/store.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import {
   liveRewardSources,
@@ -3089,6 +3091,44 @@ function validateWeb2RewardsPolicy(
   }
   return undefined;
 }
+/** A background tick must never claim the installation's single program. */
+async function quicknetProgramStarted(env: CommunityEnv, profile: RewardsProfile) {
+  const stored = await env.DB.prepare("SELECT program_id,profile_hash FROM reward_programs LIMIT 1")
+    .first<{ program_id: string; profile_hash: string }>();
+  if (!stored) return false;
+  insist(stored.program_id === profile.programId && stored.profile_hash === hashJson(profile),
+    "reward_program_configuration_changed", 503);
+  return true;
+}
+/** One step of the drawing an operator already opened, for a profile that names
+ * a drawing wallet. It uses the same authority check and signer as the operator
+ * route. It never opens a drawing or sends a payout. */
+async function maintainWeb2Drawing(
+  env: CommunityEnv,
+  config: CommunityConfig,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+) {
+  let privatePractice, profile;
+  try {
+    privatePractice = communityPrivatePractice(env, deployment);
+    if (!privatePractice?.activities.rewards) return;
+    profile = requirePrivateRewards(env, privatePractice);
+  } catch {
+    return; // maintainWeb2Rewards reports an invalid selection.
+  }
+  if (profile.drawingWallet === undefined) return;
+  try {
+    validateWeb2RewardsPolicy(env, profile);
+    if (!await quicknetProgramStarted(env, profile)) return;
+    const sources = await installedQuicknet(env, config, privatePractice, profile, ports);
+    await new ManagedDrawings(new RewardStore(env.DB, profile), sources, ports.now).tick();
+  } catch (error) {
+    // Provider errors can quote signed bytes. The scheduler gets a code only.
+    throw new CommunityError(
+      error instanceof CommunityError ? error.code : "reward_drawing_tick_failed", 503);
+  }
+}
 /** Read-only reward claim expiry, payment reconciliation, and treasury audit
  * for an eligible Web2 community with Rewards enabled by policy. Never
  * submits or retries a payment. */
@@ -3103,12 +3143,7 @@ async function maintainWeb2Rewards(
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
   if (profile.mode === "quicknet-6343") {
-    // A background tick must never claim the installation's single program.
-    const stored = await env.DB.prepare("SELECT program_id,profile_hash FROM reward_programs LIMIT 1")
-      .first<{ program_id: string; profile_hash: string }>();
-    if (!stored) return;
-    insist(stored.program_id === profile.programId && stored.profile_hash === hashJson(profile),
-      "reward_program_configuration_changed", 503);
+    if (!await quicknetProgramStarted(env, profile)) return;
     try {
       await installedQuicknet(env, config, privatePractice, profile, ports);
     } catch {
@@ -3134,6 +3169,10 @@ export async function communityScheduled(
     const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
     insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
       config.app.origin === deployment.origin, "community_configuration_changed", 503);
+    // A seal has a deadline, so the drawing step starts now and waits for none
+    // of the work below. None of that work waits for the drawing either.
+    const drawing = maintainWeb2Drawing(env, config, deployment, ports)
+      .then(() => [], (error: unknown) => [error]);
     // A stalled publication or Study repair must not starve withdrawals.
     // Start media only after checking fresh community authority. Await both
     // sides before reporting failures to the persistent scheduler.
@@ -3171,6 +3210,7 @@ export async function communityScheduled(
     } catch (error) {
       errors.push(error);
     }
+    errors.push(...await drawing);
     if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
     if (errors.length) throw errors[0];
     return;
