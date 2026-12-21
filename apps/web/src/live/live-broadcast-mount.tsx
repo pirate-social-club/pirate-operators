@@ -1,9 +1,9 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, liveCheckout } from "./live-checkout.ts";
+import { CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
 
 interface HostProps {
@@ -32,6 +32,7 @@ function PaidLiveHost(props: HostProps) {
   const [title, setTitle] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [problem, setProblem] = createSignal("");
+  const [waiting, setWaiting] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
@@ -44,8 +45,9 @@ function PaidLiveHost(props: HostProps) {
     setBusy(true);
     setProblem("");
     try { await action(); }
-    catch {
-      if (!lifetime.signal.aborted) setProblem("Couldn’t check live storage. Try again before starting.");
+    catch (error) {
+      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
+        : "Couldn’t check live storage. Try again before starting.");
     } finally {
       if (!lifetime.signal.aborted) setBusy(false);
     }
@@ -73,7 +75,7 @@ function PaidLiveHost(props: HostProps) {
     }
     setLoaded(true);
   }
-  void perform(() => recover(true));
+  onSettled(() => { void perform(() => recover(true)); });
 
   async function create() {
     const text = title().trim();
@@ -135,7 +137,7 @@ function PaidLiveHost(props: HostProps) {
               <p>Share with one sponsor. Once they reserve, send the payment link.</p>
               <Button disabled={busy()} onClick={() => void perform(() => recover())}>Check reservation</Button>
               <Button disabled={busy()} variant="outline" onClick={() => void perform(async () => {
-                await client.reserve(invite);
+                await whileSettling(() => client.reserve(invite), lifetime.signal, setWaiting);
                 await recover();
               })}>Reserve for myself</Button>
             </>}
@@ -156,6 +158,7 @@ function PaidLiveHost(props: HostProps) {
           </>}
         </Show>
       </Show>
+      <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>{camera}</Show>;

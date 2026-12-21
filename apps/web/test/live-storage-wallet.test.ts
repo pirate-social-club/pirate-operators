@@ -178,13 +178,71 @@ test("exact existing allowance skips approval and never changes the requested ac
   assert.deepEqual(params("eth_requestAccounts"), []);
 });
 
-test("partial and excess allowance, low token balance and a changed allowance fail closed", async () => {
+test("a different allowance is replaced only by an explicit exact approval of the amount shown", async () => {
   for (const amount of [1n, total - 1n, total + 1n, (1n << 256n) - 1n]) {
-    const { wallet, state, sends } = fixture();
+    const { wallet, state, sends, tx } = fixture();
     state.allowance = amount;
-    assert.equal((await wallet.check()).state, "allowance");
+    const shown = await wallet.check();
+    assert.ok(shown.state === "estimate" && shown.action === "approve");
+    assert.equal(shown.replaces, amount);
+    assert.equal((await wallet.buy()).state, "check_required", "it can never pay for the purchase");
     assert.deepEqual(sends(), []);
+
+    // The amount changed after it was shown, before or during the final check.
+    for (const late of [false, true]) {
+      state.allowance = amount;
+      await wallet.check();
+      const change = () => { state.allowance = 3n; };
+      if (late) state.onCall = c => { if (c.method === "eth_estimateGas") change(); };
+      else change();
+      assert.equal((await wallet.approve()).state, "check_required");
+      state.onCall = () => {};
+      assert.deepEqual(sends(), []);
+    }
+
+    state.allowance = amount;
+    await wallet.check();
+    assert.equal((await wallet.approve()).state, "pending");
+    assert.deepEqual(sends(), [[tx(false)]]);
+    // Neither an unmined approval nor a wrong resulting amount permits another send.
+    assert.equal((await wallet.check()).state, "pending");
+    state.receipt = { transactionHash: approvalHash, from: payer, to: token, status: "0x1" };
+    assert.equal((await wallet.check()).state, "allowance");
+    await wallet.approve();
+    await wallet.buy();
+    assert.equal(sends().length, 1);
+    state.allowance = total;
+    const next = await wallet.check();
+    assert.ok(next.state === "estimate" && next.action === "buy" && next.replaces === undefined);
+    assert.equal((await wallet.buy()).state, "pending");
+    assert.deepEqual(sends(), [[tx(false)], [tx(true)]]);
   }
+});
+
+test("a settling or changed price stops before the wallet opens and needs another check", async () => {
+  for (const [code, expected] of [["live_quote_settling", "settling"], ["live_quote_changed", "price_changed"]] as const) {
+    for (const buy of [false, true]) {
+      const { wallet, state, sends } = fixture();
+      state.allowance = buy ? total : 0n;
+      const act = () => buy ? wallet.buy() : wallet.approve();
+      const refuse = () => { throw Object.assign(Error("synthetic"), { code }); };
+      for (const late of [false, true]) {
+        await wallet.check();
+        if (late) state.onCall = c => { if (c.method === "eth_estimateGas") state.onRead = refuse; };
+        else state.onRead = refuse;
+        assert.deepEqual(await act(), { state: expected });
+        state.onCall = () => {};
+        assert.deepEqual(await wallet.check(), { state: expected });
+        state.onRead = () => {};
+        // Recovery alone sends nothing. The earlier estimate is gone.
+        assert.equal((await act()).state, "check_required");
+        assert.deepEqual(sends(), []);
+      }
+    }
+  }
+});
+
+test("low token balance and a changed allowance fail closed", async () => {
   for (const buy of [false, true]) {
     const { wallet, state, sends } = fixture();
     state.allowance = buy ? total : 0n;
@@ -290,21 +348,26 @@ test("expiry applies both to the local estimate and the underlying quote", async
   assert.deepEqual(sends(), []);
 });
 
-test("late wallet drift or a higher estimated fee invalidates the action", async () => {
-  for (const method of ["eth_chainId", "eth_accounts", "eth_gasPrice"]) {
+test("late wallet drift prevents dispatch", async () => {
+  for (const method of ["eth_chainId", "eth_accounts"]) {
     const { wallet, state, sends } = fixture();
     await wallet.check();
     state.onCall = c => {
-      if (c.method === "eth_estimateGas") {
-        state.override.set(method, method === "eth_chainId" ? "0x1" :
-          method === "eth_accounts" ? [owner] : quantity(price + 1n));
-        state.override.set("eth_getBalance", quantity(gas * (price + 1n)));
-      }
+      if (c.method === "eth_estimateGas") state.override.set(method, method === "eth_chainId" ? "0x1" : [owner]);
     };
-    const result = await wallet.approve();
-    assert.equal(result.state, method === "eth_chainId" ? "chain" :
-      method === "eth_accounts" ? "account" : "check_required");
+    assert.equal((await wallet.approve()).state, method === "eth_chainId" ? "chain" : "account");
     assert.deepEqual(sends(), []);
+  }
+});
+
+test("the click re-estimates fees and checks the new cost against available funds", async () => {
+  for (const funded of [true, false]) {
+    const { wallet, state, sends } = fixture();
+    await wallet.check();
+    state.override.set("eth_gasPrice", quantity(price + 1n));
+    if (funded) state.override.set("eth_getBalance", quantity(gas * (price + 1n)));
+    assert.equal((await wallet.approve()).state, funded ? "pending" : "gas_balance");
+    assert.equal(sends().length, funded ? 1 : 0);
   }
 });
 
@@ -346,15 +409,16 @@ test("only an explicit rejection permits a new check after a send error", async 
   }
 });
 
-test("a late hash after loss of visibility cannot unlock the next action", async () => {
+test("an external wallet may hide the page after dispatch without losing its hash", async () => {
   const { wallet, state, sends } = fixture();
   await wallet.check();
   state.onCall = c => { if (c.method === "eth_sendTransaction") state.visible = false; };
-  assert.deepEqual(await wallet.approve(), { state: "unknown", action: "approve" });
+  assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: approvalHash });
+  assert.equal((await wallet.check()).state, "hidden");
   state.visible = true;
   state.allowance = total;
-  assert.equal((await wallet.check()).state, "unknown");
-  assert.equal((await wallet.buy()).state, "unknown");
+  assert.equal((await wallet.check()).state, "pending");
+  assert.equal((await wallet.buy()).state, "check_required");
   assert.equal(sends().length, 1);
 });
 

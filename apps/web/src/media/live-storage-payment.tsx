@@ -1,7 +1,7 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import { Button } from "../design-system.ts";
-import type { LiveCheckout } from "../live/live-checkout.ts";
+import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
@@ -19,6 +19,9 @@ interface PayerProps {
   current: () => string;
 }
 
+const priceChanged = "The storage price changed after this order was reserved, so it can’t be paid. " +
+  "When this quote expires, start again with a new invitation.";
+
 export function LivePayerReview(props: PayerProps) {
   const [reviewed, setReviewed] = createSignal<WalletOrder>();
   const [busy, setBusy] = createSignal(false);
@@ -31,15 +34,18 @@ export function LivePayerReview(props: PayerProps) {
     setBusy(true);
     setNotice("");
     try {
-      const order = await load(lifetime.signal);
+      const order = await whileSettling(() => load(lifetime.signal), lifetime.signal,
+        message => setNotice(message && message + " Your order hasn’t changed."));
       const pending = await pendingStoragePurchase(order.funding.review!.order, props.payer);
       props.current();
       if (lifetime.signal.aborted) return;
       if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
       else setReviewed(order);
-    } catch {
+    } catch (error) {
       if (!lifetime.signal.aborted)
-        setNotice("Couldn’t verify this order. Sign in as the payer and check the payment.");
+        setNotice(stillSettling(error) ? "Swarm prices are still updating. Your order hasn’t changed. Review it again shortly."
+          : error instanceof CheckoutUnavailable && error.code === "live_quote_changed" ? priceChanged
+          : "Couldn’t verify this order. Sign in as the payer and check the payment.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <div class="grid min-w-0 gap-3">
@@ -75,6 +81,8 @@ const problems = {
   stale: "The session changed. Reopen the order to review it.",
   expired: "This quote has expired. Check any pending payment before reserving again.",
   changed: "Order details changed. Close this review and verify the purchase.",
+  settling: "Swarm prices are updating. Nothing was sent to your wallet. Check again in a few seconds.",
+  price_changed: priceChanged,
 };
 
 function WalletSteps(props: {
@@ -103,7 +111,8 @@ function WalletSteps(props: {
     setLast(undefined);
     setNotice(problems.cancelled);
   };
-  const visibility = () => { if (!visible()) stop(); };
+  // A mobile wallet may hide the browser until it answers the signing request.
+  const visibility = () => { if (!visible() && !wallet?.sending()) stop(); };
   const accounts = (values?: unknown) => {
     if (!Array.isArray(values) || String(values[0]).toLowerCase() !== calls.payer) stop();
   };
@@ -147,10 +156,17 @@ function WalletSteps(props: {
           setLast(undefined);
           setNotice(problems.check_required);
         }, Math.max(0, result.validUntilMs - Date.now()));
+      } else if (result.state === "purchase_mined" || result.state === "purchase_failed") {
+        setNotice(result.state === "purchase_mined"
+          ? "Purchase mined. Check the payment page for storage confirmation."
+          : "The purchase reverted. Check the transaction and payment status before starting a new order.");
+        setStopped(true);
       } else if (result.state === "pending" || result.state === "unknown") {
         if (result.action === "approve" && result.hash) {
           setApproval(result.hash);
           setNotice("Approval sent. Check again after it confirms.");
+        } else if (result.action === "buy" && result.hash) {
+          setNotice("Purchase sent. Check again after it confirms.");
         } else if (result.action) {
           setNotice("Check your wallet. Don’t pay again.");
           setStopped(true);
@@ -166,6 +182,7 @@ function WalletSteps(props: {
   };
   const purchase = () => {
     const view = last();
+    if (view?.state === "purchase_mined" || view?.state === "purchase_failed") return view.hash;
     return view?.state === "pending" && view.action === "buy" ? view.hash : undefined;
   };
 
@@ -197,9 +214,13 @@ function WalletSteps(props: {
         </Button>
       }>
         {fee => <>
+          <Show when={fee.replaces}>
+            {current => <p class="[overflow-wrap:anywhere]">This wallet currently allows {formatUnits(current(), 16)} xBZZ for storage
+              purchases. Approving changes it to exactly {props.order.funding.amountDisplay}.</p>}
+          </Show>
           <p>Estimated fee {formatUnits(fee.feeWei, 18)} xDAI. Confirm the fee in your wallet.</p>
           <Button disabled={busy()} onClick={() => void act(fee.action)}>
-            {fee.action === "approve" ? "Approve xBZZ" : "Buy storage"}
+            {fee.action === "buy" ? "Buy storage" : fee.replaces ? "Change approval" : "Approve xBZZ"}
           </Button>
         </>}
       </Show>
