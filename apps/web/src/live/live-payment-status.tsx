@@ -32,7 +32,7 @@ const messages = {
   ready: "Storage is ready.",
 };
 
-const checkEveryMs = 4_000, confirmationWindowMs = 4 * 60_000;
+const checkEveryMs = 4_000, confirmationWindowMs = 5 * 60_000;
 const waitingAttempts = 6;
 
 export function LiveOrder(props: {
