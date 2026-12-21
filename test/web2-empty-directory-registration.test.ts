@@ -320,6 +320,7 @@ test(
     hosted.state.heldSafe = "0x0";
     assert.equal((await chainReadback("0x" + "9".repeat(64))).status, 200);
     hosted.state.heldSafe = undefined;
+    const clockBeforeFuture = hosted.state.clock;
     const beforeFuture = await hosted.rpc("evm_snapshot");
     await hosted.rpc("anvil_setNextBlockTimestamp", [
       Math.floor(Date.now() / 1000) + 900,
@@ -332,6 +333,8 @@ test(
     );
     assert.equal((await chainReadback("0x" + "8".repeat(64))).status, 503);
     assert.equal(await hosted.rpc("evm_revert", [beforeFuture]), true);
+    // Reading the future head advances the fixture clock independently of Anvil.
+    hosted.state.clock = clockBeforeFuture;
 
     const realInstallation = hosted.state.readInstallation;
     hosted.state.readInstallation = async (url) => {
