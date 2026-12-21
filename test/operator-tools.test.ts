@@ -23,6 +23,8 @@ test("the operator tools hold every guide command, its imports and the files it 
   const files = new Map(rows.map(row => [row.output, row.source]));
   assert.equal(files.size, rows.length);
   for (const path of [...operatorCommands, ...inlineModules, "harness/managed-worker-prebundle.ts",
+    "harness/launch-evidence-capture.ts", "harness/launch-journal-values.ts", "harness/enrollment-bootstrap-review.ts",
+    "docs/self-hosting/shared-contracts-6343.v1.json",
     "harness/managed-install-dependencies.ts", "apps/managed-moderation/alchemy.run.ts", "apps/managed-moderation/encrypted-state.ts",
     "apps/managed-moderation/package-lock.json", "apps/community-wizard/package-lock.json", "package-lock.json",
     "contracts/LearningResultsV5.sol", "contracts/dance/DanceVerdictsV2.sol", "packages/community/schema/hosted-enrollment.sql",

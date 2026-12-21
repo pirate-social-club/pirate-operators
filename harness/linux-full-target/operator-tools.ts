@@ -15,6 +15,7 @@ import {importedInputs,isShippedSource,packageClosure} from "./build-local-insta
 const run=promisify(execFile),maxBuffer=64*1024**2;
 /** Every operator command in the self-hosting guide that is not in the server release. */
 export const operatorCommands=["launch-contracts","megaeth/deploy-community-activation","create-install-roles",
+ "launch-evidence-capture","launch-journal-values",
  "launch-key-custody","launch-digest","launch-terms","launch-safe-block","launch-registration-export",
  "launch-recognition-check","launch-approval4","launch-deploy","launch-managed-login","managed-machine",
  "managed-install-cli","managed-registration-cli","managed-recognition-signer-cli","recognition-recovery-cli",
