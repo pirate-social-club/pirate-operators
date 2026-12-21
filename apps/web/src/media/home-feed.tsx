@@ -1,6 +1,6 @@
 import { createMemo, createSignal, onCleanup } from "solid-js";
 import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
-import type { PublicSongView } from "../api-contract.ts";
+import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -14,6 +14,8 @@ import {
 export function HomeFeed(props: {
   communityId: string;
   songs: readonly PublicSongView[];
+  /** As the community feed lists them. Home shows only one that is on now. */
+  livePosts?: readonly PublicLivePostView[];
   activities: (postId: string) => readonly FeedActivity[];
   navigate: (href: string) => void;
   startAt?: string;
@@ -65,6 +67,7 @@ export function HomeFeed(props: {
     <>
       <MediaFeed
         client={client}
+        live={props.livePosts?.find((post) => post.state === "live")}
         startAt={props.startAt}
         onVideo={props.onVideo}
         activities={(item) => {
