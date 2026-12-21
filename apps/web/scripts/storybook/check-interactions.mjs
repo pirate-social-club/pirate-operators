@@ -247,6 +247,22 @@ async function verifySeeking(page) {
   await expect(thumb).toHaveAttribute("aria-valuenow", "0");
 }
 
+async function verifyPaymentContractBorder(page) {
+  const border = await page.getByText("Payment contract", { exact: true }).evaluate((el) => {
+    const style = getComputedStyle(el.parentElement);
+    return {
+      topWidth: style.borderTopWidth,
+      topStyle: style.borderTopStyle,
+      bottomWidth: style.borderBottomWidth,
+      bottomStyle: style.borderBottomStyle,
+    };
+  });
+  assert.equal(border.topWidth, "1px", "Payment contract top border: " + JSON.stringify(border));
+  assert.equal(border.topStyle, "solid", "Payment contract top border style: " + JSON.stringify(border));
+  assert.equal(border.bottomWidth, "1px", "Payment contract bottom border: " + JSON.stringify(border));
+  assert.equal(border.bottomStyle, "solid", "Payment contract bottom border style: " + JSON.stringify(border));
+}
+
 const server = await preview({
   configFile: false,
   build: { outDir: root },
@@ -298,6 +314,7 @@ try {
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
+      if (id === "live-flows-storage-payment--submitted-after-reload") await verifyPaymentContractBorder(page);
       if (id.endsWith("-arabic")) {
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
