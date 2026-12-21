@@ -1,7 +1,9 @@
 import { keccak256, toHex } from "viem";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
-import type { LiveStartAdmission } from "./community-live-start.ts";
-import { conservativeFundingEnd, request, validate, type Order, type Observation } from "./community-live-receipt.ts";
+import type { LiveOrderShortfall, LiveStartAdmission } from "./community-live-start.ts";
+import {
+  conservativeFundingEnd, minRemainingSeconds, request, validate, type Order, type Observation,
+} from "./community-live-receipt.ts";
 
 type Binding = Parameters<LiveStartAdmission["read"]>[0];
 type Row = {
@@ -73,7 +75,8 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
 
   // Authenticated reservation only. The caller generates all quote fields
   // server-side and derives the payer from the authenticated sponsor session.
-  async function reserve(b: Binding, payer: string, q: Order, expires: number) {
+  // released names paid orders already recorded as too short to start.
+  async function reserve(b: Binding, payer: string, q: Order, expires: number, released: readonly string[] = []) {
     request(q);
     requireEvidence(
       q.community === b.communityId &&
@@ -96,6 +99,7 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
         SELECT 1 FROM live_paid_orders o
         WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=?
           AND (o.tx IS NOT NULL OR o.expires_ms>?)
+          AND NOT (o.tx IS NOT NULL AND o.nonce IN (SELECT value FROM json_each(?)))
           AND NOT EXISTS (SELECT 1 FROM live_broadcasts started
             WHERE started.community_id=o.community_id AND started.setup_id=o.setup_id)
       )`,
@@ -114,10 +118,11 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
         b.hostWallet,
         owner,
         now(),
+        JSON.stringify(released),
       )
       .run();
     // Only the actual winner may disclose a transaction, including on an
-    // idempotent retry. No rotation on expiry or after a held purchase.
+    // idempotent retry. This setup never rotates, even when its order expires.
     const stored = await load(b);
     if (
       !(
@@ -168,7 +173,9 @@ function paymentTerms(quote: Order, expires: number, plan: ReturnType<typeof req
 
 // GET must not call refresh. Only private reconciliation can pin a purchase.
 // There is no durable issuer observation, so a pin never proves readiness.
-export async function publicLivePayment(db: D1Database, link: PaymentLink, now: number) {
+export async function publicLivePayment(
+  db: D1Database, link: PaymentLink, now: number, released?: (tx: string) => Promise<boolean>,
+) {
   const stored = await orderStore(db, link.owner).load(link);
   if (!stored || stored.quote.order !== link.order) return null;
   const { quote, row, expires } = stored;
@@ -192,7 +199,7 @@ export async function publicLivePayment(db: D1Database, link: PaymentLink, now: 
   }
   return {
     ...paymentTerms(quote, expires, plan),
-    phase: tx !== null ? "preparing" : now >= expires ? "expired" : "review",
+    phase: tx !== null ? (await released?.(tx) ? "released" : "preparing") : now >= expires ? "expired" : "review",
     transactions: tx === null ? [] : [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + tx }],
   };
 }
@@ -260,6 +267,7 @@ export async function reserveLiveOrder(
   quote: LiveOrderQuote,
   eligible: () => boolean,
   now: () => number,
+  released: () => Promise<readonly string[]>,
 ) {
   const store = orderStore(db, owner, now);
   async function alreadyReserved() {
@@ -271,6 +279,8 @@ export async function reserveLiveOrder(
     return true;
   }
   if (await alreadyReserved()) return;
+  // Check older orders first. A slow reading must not age the new quote.
+  const names = await released();
   const terms = await quote({ ...binding, owner, payer });
   const at = now();
   requireEvidence(
@@ -301,6 +311,7 @@ export async function reserveLiveOrder(
         total: String(BigInt(terms.perChunk) * 2n ** 21n),
       },
       terms.expiresAtMs,
+      names,
     )
     .catch(async (error) => {
       // A simultaneous request may have won while this quote was in flight.
@@ -376,6 +387,14 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
         pinned.log_index === c.logIndex,
     );
     if (result.state === "paid_hold") return { phase: "preparing", tx: c.tx, claim: c, validUntilMs } as const;
+    if (result.state === "paid_short") {
+      const observedAtMs = snapshot.expired === true ? snapshot.verifiedAt : snapshot.observedAt;
+      requireEvidence(fresh(now(), observedAtMs));
+      const short: LiveOrderShortfall = {
+        batch: c.batch, minimumSeconds: minRemainingSeconds, remainingSeconds: result.remaining, observedAtMs,
+      };
+      return { phase: "preparing", tx: c.tx, claim: c, validUntilMs, short } as const;
+    }
     requireEvidence(snapshot.bee && fresh(now(), snapshot.observedAt));
     const fundedUntilMs = conservativeFundingEnd(snapshot.observedAt, snapshot.bee.stamp.batchTTL);
     requireEvidence((await source.checkLocal({ ...c }, structuredClone(snapshot))) === true);
@@ -433,7 +452,7 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
           now() < validUntilMs &&
           latest.row.tx === (phase === "confirming" ? null : tx),
       );
-      return { phase, tx, validUntilMs };
+      return { phase, tx, validUntilMs, ...("short" in observed ? { short: observed.short } : {}) };
     },
     async read(binding) {
       const result = await refresh(binding);
