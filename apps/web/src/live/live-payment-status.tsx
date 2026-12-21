@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input } from "../design-system.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
@@ -32,6 +32,10 @@ const messages = {
   ready: "Storage is ready.",
 };
 
+const checkAttempts = 6, checkEveryMs = 4_000;
+const unfinished = (phase: Observation["phase"]) =>
+  phase === "waiting" || phase === "confirming" || phase === "preparing";
+
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
@@ -48,7 +52,11 @@ export function LiveOrder(props: {
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
   const [pinned, setPinned] = createSignal<string>();
   const [expired, setExpired] = createSignal(false);
-  onCleanup(() => { stopped = true; clearTimeout(expires); clearTimeout(quoteTimer); });
+  let nextCheck: ReturnType<typeof setTimeout> | undefined;
+  let checking: AbortController | undefined;
+  const stopChecking = () => { clearTimeout(nextCheck); checking?.abort(); };
+  createEffect(() => [props.handle, props.payer, props.community] as const, stopChecking);
+  onCleanup(() => { stopped = true; stopChecking(); clearTimeout(expires); clearTimeout(quoteTimer); });
   const tx = () => result()?.tx ?? pinned();
   const canPay = () => status()?.view.phase === "review" && !expired() && !tx();
   function watchQuote(deadline: number) {
@@ -72,15 +80,19 @@ export function LiveOrder(props: {
     } finally { if (!stopped) setBusy(false); }
   }
   onSettled(() => { void read(); });
-  async function verify() {
-    if (busy()) return;
+  async function verify(attempt = 1) {
+    if (stopped || busy()) return;
+    clearTimeout(nextCheck);
     clearTimeout(expires);
+    checking = new AbortController();
+    const { signal } = checking;
     setBusy(true);
-    setResult(undefined);
+    // Keep the last answer visible while checking the same purchase again.
+    if (!tx()) setResult(undefined);
     setError("");
     try {
-      const checked = await props.client.confirm(props.handle, pinned());
-      if (stopped) return;
+      const checked = await props.client.confirm(props.handle, pinned(), signal);
+      if (signal.aborted) return;
       props.current();
       if (checked.tx && checked.phase !== "confirming") setPinned(checked.tx);
       if (checked.phase === "expired") setExpired(true);
@@ -92,8 +104,10 @@ export function LiveOrder(props: {
           setError("Verify the purchase again to refresh the storage check.");
         }, Math.max(0, checked.validUntilMs - Date.now()));
       }
+      if (!signal.aborted && unfinished(checked.phase) && attempt < checkAttempts)
+        nextCheck = setTimeout(() => void verify(attempt + 1), checkEveryMs);
     } catch {
-      if (!stopped) setError("Couldn’t verify this purchase. Only the host or payer can check it.");
+      if (!signal.aborted) setError("Couldn’t verify this purchase. Only the host or payer can check it.");
     } finally { if (!stopped) setBusy(false); }
   }
   function open() {
@@ -123,11 +137,11 @@ export function LiveOrder(props: {
           <p>Never send tokens directly to this address.</p>
         </div>
         <Show when={tx()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
-        <Show when={result()} keyed fallback={<>
+        <Show when={result()?.phase} keyed fallback={<>
           <Show when={value.view.phase === "preparing"}><p>Purchase recorded. Don’t pay again.</p></Show>
           <Show when={value.view.phase === "released"}><p>{messages.released}</p></Show>
           <Show when={value.view.phase === "expired" || (expired() && !tx())}><p>{messages.expired}</p></Show>
-        </>}>{verified => <p role="status">{messages[verified.phase]}</p>}</Show>
+        </>}>{phase => <p role="status">{messages[phase]}</p>}</Show>
         <Show when={props.payer} keyed fallback={
           <Show when={props.signIn && canPay()}><Button onClick={props.signIn}>Sign in to pay</Button></Show>
         }>

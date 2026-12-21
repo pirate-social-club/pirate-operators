@@ -152,10 +152,10 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
         funding.phase === "review" && funding.review?.payer === payer && sponsorReview(funding).view.requests);
       return order;
     },
-    async confirm(handle: string, known?: string): Promise<Observation> {
+    async confirm(handle: string, known?: string, signal?: AbortSignal): Promise<Observation> {
       check(key.test(handle));
       const body = await request<Observation & { handle: string; chainId: number }>(
-        "/api/live/payment-confirmation/" + handle, { post: true });
+        "/api/live/payment-confirmation/" + handle, { post: true, signal });
       check(body.handle === handle && body.chainId === 100);
       const { phase, tx, validUntilMs } = body;
       if (phase === "waiting" || phase === "expired") {
