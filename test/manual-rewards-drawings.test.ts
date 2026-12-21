@@ -116,6 +116,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
     quicknet: {
       chain: { ...f.chain, balanceAt: async () => "500" }, ...groupAnchors(profile, rpc),
       ...(signer.use ? { drawingSender: {
+        ...(real?.remainingDrawings ? { remainingDrawings: real.remainingDrawings } : {}),
         prepare: (input) => { signer.prepared.push(input); return signer.use!.prepare(input); },
         submit: (input) => signer.use!.submit(input),
       } satisfies DrawingSender } : {}),
@@ -201,7 +202,11 @@ suite("a managed drawing opens once from two tabs, seals, settles and frees the 
   await call("GET", "/drawings", undefined, 401, -1);
   await call("GET", "/drawings", undefined, 403, 0);
   await call("POST", "/drawings", { action: "open", ...terms }, 403, 0);
-  assert.deepEqual(await call("GET", "/drawings"), { phase: "idle", next: "open" });
+  const current = await call("GET", "/drawings");
+  assert.equal(current.phase, "idle");
+  assert.equal(current.next, "open");
+  assert.deepEqual(current.gas, { address: wallet, remaining: 74074 });
+  assert.equal(f.signer.prepared.length, 0);
   assert.equal((await call("GET", "")).managedDrawings, true);
   await open({ round: "1" }, 400);
   await open({ songKey: rewardHash(999) }, 409);
@@ -501,7 +506,9 @@ suite("bytes for another nonce, call or sender never become durable", async (f) 
   f.signer.use = { prepare: async () => { throw Error("0x02 raw bytes"); }, submit: async () => {} };
   assert.deepEqual(await f.open({}, 503), { error: "reward_drawing_prepare_failed" });
   assert.deepEqual(await f.intents(), []);
-  assert.deepEqual(await f.call("GET", "/drawings"), { phase: "idle", next: "open" });
+  assert.deepEqual(await f.call("GET", "/drawings"), {
+    phase: "idle", next: "open", gas: { address: wallet, remaining: 74074 },
+  });
   f.signer.use = f.real;
   assert.equal((await f.open()).phase, "opening");
 });

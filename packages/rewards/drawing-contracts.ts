@@ -17,6 +17,8 @@ export interface DrawingIntent {
  * log. After any failed or lost submit, send the stored bytes again.
  */
 export type DrawingSender = {
+  /** Operator estimate only. Never reserves a nonce or opens the key file. */
+  remainingDrawings?(): Promise<number>;
   prepare(input: DrawingIntent): Promise<{ hash: string; raw: string }>;
   submit(input: { hash: string; raw: string }): Promise<void>;
 };

@@ -159,6 +159,7 @@ const drawingPhases = ["idle", "opening", "open", "sealing", "sealed",
 const drawingSteps = ["open", "close", "recover", "settle", "wait"] as const;
 /** The current service-held drawing. Every time is in Unix milliseconds. */
 export interface DrawingStatus {
+  gas?: { address: string; remaining: number | null };
   phase: (typeof drawingPhases)[number];
   offerId?: string;
   songKey?: string;
@@ -186,9 +187,14 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
     x === undefined || (Number.isSafeInteger(x) && (x as number) >= 0);
   const { phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs } =
     value ?? {};
+  const gas = value?.gas;
   const active = ["opening", "open", "sealing"].includes(phase);
   if (
     !drawingPhases.includes(phase) ||
+    (gas !== undefined &&
+      (!gas || typeof gas.address !== "string" || !/^0x[0-9a-f]{40}$/.test(gas.address) ||
+        /^0x0{40}$/.test(gas.address) || gas.remaining === undefined ||
+        (gas.remaining !== null && !count(gas.remaining)))) ||
     !drawingSteps.includes(next) ||
     ![offerId, songKey].every(text) ||
     ![opensAt, cutoffAt, sealBeforeMs, retryAfterMs].every(count) ||
@@ -198,7 +204,10 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
         sealBeforeMs === undefined || opensAt >= cutoffAt || cutoffAt >= sealBeforeMs))
   )
     throw Error("The drawing could not be read.");
-  return { phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs };
+  return {
+    phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs,
+    ...(gas && { gas: { address: gas.address, remaining: gas.remaining } }),
+  };
 }
 export function drawingsData(csrf: string) {
   const path = "/api/operator/rewards/drawings";

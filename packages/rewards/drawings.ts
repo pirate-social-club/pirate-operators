@@ -32,6 +32,7 @@ interface Stored {
   prepared_at: number;
 }
 export interface DrawingStatus {
+  gas?: { address: string; remaining: number | null };
   phase: "idle" | "opening" | "open" | "sealing" | "sealed" | "settled" | "missed" | "blocked";
   offerId?: string;
   songKey?: string;
@@ -171,7 +172,7 @@ export class ManagedDrawings {
         this.now() >= groupTerms(this.store.profile, offerInput(offerView(row))).reveal)
         await this.offers.settle(slot.offer_id);
     }
-    return this.status();
+    return this.state();
   }
 
   /** Takes every step the clock and chain already allow. Never settles. */
@@ -218,7 +219,7 @@ export class ManagedDrawings {
     if (seen.state !== "foreign") return { ...seen, ours: !!stored };
     const hash = await this.source.spender(nonce);
     insist(hash, "reward_anchor_history", 503);
-    return { ...await this.source.sight(nonce, hash), ours: false };
+    return { ...await this.source.sight(nonce, hash), ours: hash === stored?.hash };
   }
 
   /** The seal, or the missed marker once no timely seal can exist. Called only
@@ -285,6 +286,14 @@ export class ManagedDrawings {
    * step is two ticks overdue, or the pair is blocked. tick() ignores next.
    */
   async status(offerId?: string): Promise<DrawingStatus> {
+    const read = this.signer.remainingDrawings;
+    if (!read) return this.state(offerId);
+    // Fee availability must never change the result of an opening or seal.
+    const [status, remaining] = await Promise.all([this.state(offerId), read().catch(() => null)]);
+    return { ...status, gas: { address: this.wallet, remaining } };
+  }
+
+  private async state(offerId?: string): Promise<DrawingStatus> {
     const slot = await current(this.store);
     const id = offerId ?? slot?.offer_id;
     if (!id) return { phase: "idle", next: "open" };

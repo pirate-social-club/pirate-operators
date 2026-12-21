@@ -223,7 +223,31 @@ export function drawingSender(
   const requireChain = async () =>
     insist(await client.request({ method: "eth_chainId" }) === "0x18c7", "drawing_chain", 503);
 
+  async function budget(tx: DrawingTransaction, blockNumber: bigint) {
+    const unsigned = serializeTransaction(tx);
+    const quote = { address: feeOracle, abi: feeAbi, blockNumber } as const;
+    const [data, upper, operator, balance] = await Promise.all([
+      client.readContract({ ...quote, functionName: "getL1Fee", args: [unsigned] }),
+      // The size bound covers any nonce and any 32-byte commitment in this policy.
+      client.readContract({ ...quote, functionName: "getL1FeeUpperBound", args: [256n] }),
+      client.readContract({ ...quote, functionName: "getOperatorFee", args: [tx.gas] }),
+      client.getBalance({ address: wallet, blockNumber }),
+    ]);
+    const cost = tx.gas * tx.maxFeePerGas + (data > upper ? data : upper) + operator;
+    return { balance, cost };
+  }
+
   return {
+    async remainingDrawings() {
+      return chain(async () => {
+        await requireChain();
+        const latest = await client.getBlock({ blockTag: "latest" });
+        const sample = drawingTransaction(wallet, Number.MAX_SAFE_INTEGER - 1, `0x${"ff".repeat(32)}`);
+        const { balance, cost } = await budget(sample, latest.number);
+        const remaining = balance / (3n * cost);
+        return Number(remaining > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : remaining);
+      });
+    },
     async prepare(input) {
       const nonce = amount(input.nonce);
       insist(nonce < BigInt(Number.MAX_SAFE_INTEGER), "drawing_nonce", 409);
@@ -246,16 +270,7 @@ export function drawingSender(
         insist(code === "0x", "drawing_wallet_has_code", 503);
         insist(typeof latest.baseFeePerGas === "bigint" && latest.baseFeePerGas <= DRAWING_MAX_FEE_PER_GAS,
           "drawing_fee_ceiling", 503);
-        const unsigned = serializeTransaction(tx);
-        const quote = { address: feeOracle, abi: feeAbi, blockNumber: latest.number } as const;
-        const [data, upper, operator, balance] = await Promise.all([
-          client.readContract({ ...quote, functionName: "getL1Fee", args: [unsigned] }),
-          // The size bound covers any nonce and any 32-byte commitment in this policy.
-          client.readContract({ ...quote, functionName: "getL1FeeUpperBound", args: [256n] }),
-          client.readContract({ ...quote, functionName: "getOperatorFee", args: [tx.gas] }),
-          client.getBalance({ address: wallet, blockNumber: latest.number }),
-        ]);
-        const cost = tx.gas * tx.maxFeePerGas + (data > upper ? data : upper) + operator;
+        const { balance, cost } = await budget(tx, latest.number);
         insist(balance >= (input.kind === "open" ? 3n : 1n) * cost,
           "drawing_balance_low", 503);
         const estimate = BigInt(await client.request({ method: "eth_estimateGas",

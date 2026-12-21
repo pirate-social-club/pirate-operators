@@ -413,3 +413,16 @@ test("preparation requires a current head and three full fees including data and
   f.chain.state.balance++;
   assert.ok((await f.sender.prepare(f.intent())).hash);
 });
+
+test("the operator estimate prices three sends and never reads a signing key or submits", async () => {
+  const f = await fixture();
+  f.setKey(undefined);
+  f.chain.state.balance = 10n ** 16n;
+  assert.equal(await f.sender.remainingDrawings!(), 740);
+  const unit = 3n * (150_000n * 30_000_000n + 2n);
+  f.chain.state.balance = 51n * unit - 1n;
+  assert.equal(await f.sender.remainingDrawings!(), 50);
+  f.chain.state.balance = unit - 1n;
+  assert.equal(await f.sender.remainingDrawings!(), 0);
+  assert.deepEqual(f.chain.state.sent, []);
+});

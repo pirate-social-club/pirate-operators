@@ -10,6 +10,8 @@
 //     the same drawing is blocked because that lead has since run down.
 //  8. The wrong account sees a drawing or an action.
 //  9. An overview refresh changes the selected song on screen.
+// 10. A low gas warning goes to the payout account, persists after a refill,
+//     blocks recovery, or mistakes a failed estimate for an empty account.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveRewardOperator } from "../src/live/reward-operator.tsx";
@@ -115,6 +117,56 @@ test("a community without managed drawings keeps the existing panel and requests
   expect(host.querySelector("[data-reward-drawing]")).toBeNull();
   await settle(120000);
   expect(s.paths.filter((p) => p.endsWith("/drawings"))).toEqual([]);
+});
+
+const sender = `0x${"77".repeat(20)}`;
+const idleWithGas = (remaining: number | null) => ({
+  phase: "idle", next: "open", gas: { address: sender, remaining },
+});
+
+test("the operator sees remaining drawings, the drawing address at 50 and a refresh after funding", async () => {
+  const s = server(idleWithGas(740));
+  const p = await page();
+  expect(p.text()).toContain("740 drawings");
+  expect(p.text()).not.toContain(sender);
+  s.state = idleWithGas(50);
+  await settle(15100);
+  expect(p.text()).toContain("50 drawings");
+  expect(p.text()).toContain("0.01 test ETH");
+  expect(p.text()).toContain(sender);
+  expect(p.text()).not.toContain(overview.payoutWallet);
+  expect(p.buttons()).toEqual(["Open drawing"]);
+  s.state = idleWithGas(0);
+  await settle(15100);
+  expect(p.buttons()).toEqual([]);
+  p.click("Open drawing");
+  expect(s.writes).toEqual([]);
+  s.state = idleWithGas(741);
+  await settle(15100);
+  expect(p.text()).toContain("741 drawings");
+  expect(p.text()).not.toContain(sender);
+  expect(p.buttons()).toEqual(["Open drawing"]);
+});
+
+test("an unavailable estimate never suggests a transfer and low gas leaves recovery available", async () => {
+  const s = server(idleWithGas(null));
+  const p = await page();
+  expect(p.text()).toContain("Gas estimate unavailable");
+  expect(p.text()).not.toContain("Add 0.01");
+  s.state = { ...idleWithGas(0), phase: "blocked", next: "wait" };
+  await settle(15100);
+  expect(p.text()).toContain(sender);
+  s.state = { ...s.state, next: "recover", offerId: drawing.offerId };
+  await settle(15100);
+  expect(p.buttons()).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("invalid funding details never appear in a refill prompt", async () => {
+  server({ ...idleWithGas(0), gas: { remaining: 0, address: "invalid" } });
+  const p = await page();
+  expect(p.text()).not.toContain("Add 0.01");
+  expect(p.buttons()).toEqual(["Check again"]);
 });
 
 test("the operator opens, closes and settles with one step at a time", async () => {
@@ -416,5 +468,16 @@ test("routine service progress needs no clicks after opening", async () => {
     expect(p.buttons()).toEqual(phase === "settled" ? ["Open drawing"] : []);
   }
   expect(p.text()).toContain("settled");
+  expect(s.writes).toHaveLength(1);
+});
+
+test("the gas refusal identifies the drawing account and preserves the next step", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  s.write = () => ({ status: 503, body: { error: "drawing_balance_low" } });
+  p.click("Open drawing");
+  await settle();
+  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("gas funds to the drawing account");
+  expect(p.buttons()).toEqual(["Open drawing"]);
   expect(s.writes).toHaveLength(1);
 });

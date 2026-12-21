@@ -31,6 +31,9 @@ const FRESH_MS = 90000;
 type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
 const refusals: Record<string, string> = {
+  drawing_balance_low: "Add gas funds to the drawing account, then try again.",
+  drawing_fee_ceiling: "Network fees are high. Try again later.",
+  reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
   reward_window_invalid:
     "Entries must open at least 30 minutes from now and close after they open.",
@@ -281,7 +284,7 @@ export function RewardGroupPanel(props: {
   };
 
   function open(terms: Omit<Terms, "offerId">) {
-    if (locked || !canOpen()) return;
+    if (locked || !canOpen() || latest?.value.gas?.remaining === 0) return;
     if (!latest || !current(latest, Date.now())) {
       tick();
       return;
@@ -317,6 +320,23 @@ export function RewardGroupPanel(props: {
           <Type as="p" role="status">
             {text()}
           </Type>
+          <Show when={status()?.gas}>
+            {(gas) => {
+              const count = () => gas().remaining;
+              const refill = () => (count() ?? Infinity) <= 50;
+              return (
+                <Type as="p" class="break-words">
+                  {count() === null
+                    ? "Gas estimate unavailable."
+                    : `Gas for about ${count()} ${count() === 1 ? "drawing" : "drawings"}.`}
+                  <Show when={refill()}>
+                    {" "}Add 0.01 test ETH on chain 6343 to{" "}
+                    <code class="break-all">{gas().address}</code>
+                  </Show>
+                </Type>
+              );
+            }}
+          </Show>
           <Show when={error()}>
             <Type as="p" role="alert">
               {error()}
@@ -343,7 +363,11 @@ export function RewardGroupPanel(props: {
             )}
           </Show>
           <Show when={canOpen()}>
-            <OpenForm songs={props.songs} ready={ready()} onOpen={open} />
+            <OpenForm
+              songs={props.songs}
+              ready={ready() && status()?.gas?.remaining !== 0}
+              onOpen={open}
+            />
           </Show>
         </CardContent>
       </Card>
