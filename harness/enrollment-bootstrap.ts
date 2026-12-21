@@ -15,6 +15,7 @@ import type { OriginPorts } from "./enrollment-origin.ts";
 import { nativeTransport, requireCreatePlan, type OutputGuards } from "./enrollment-bootstrap-alchemy.ts";
 import { stagingEnrollment } from "./staging-enrollment.ts";
 import { inventory, permission, readback } from "./enrollment-bootstrap-readback.ts";
+import { reviewedNames, reviewedValues } from "./enrollment-bootstrap-review.ts";
 
 export interface Scope {
   directory: string;
@@ -39,7 +40,8 @@ export interface BootstrapTransport {
 function parse(input: unknown) {
   const v = object(input);
   const staging = v.profile === "fresh-staging";
-  exact(v, [...(staging ? ["profile"] : []), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway"]);
+  exact(v, [...(staging ? ["profile"] : []), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway",
+    ...(staging ? [] : reviewedNames(v))]);
   const directory = text(v.directory), prefix = text(v.prefix);
   const accountId = text(v.accountId), projectId = text(v.projectId), registrarReference = text(v.registrarReference);
   const rpcUrl = text(v.rpcUrl), configurationGateway = text(v.configurationGateway);
@@ -52,9 +54,9 @@ function parse(input: unknown) {
       registrarReference.startsWith("STAGING_") &&
       Object.entries(stagingEnrollment).every(([name, value]) => policy[name as keyof typeof stagingEnrollment] === value),
       "bootstrap_staging_policy_invalid");
-  } else {
-    insist(policy.registrarRevision === "9", "bootstrap_policy_invalid");
   }
+  // Fresh staging pins revision 1, so it does not admit the field.
+  const reviewed = staging ? {} : reviewedValues(v, policy);
   insist(policy.deployment.chainId === 6343 &&
     policy.maxBroadcastAttempts === 1 && policy.controllerInitialWei === "0" && policy.publisherInitialWei === "0" &&
     same(policyDocument(policy), v.policy) && !prefix.endsWith("-") &&
@@ -69,7 +71,7 @@ function parse(input: unknown) {
   const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl };
   const identity = managedFreshStackIdentity({ prefix, packageProfile: "hosted-enrollment",
     planId: hashJson({ request: v, stage: "managed" }), state: { stack: prefix, store: "pirate-encrypted-local" } });
-  return { scope, policy, identity, configurationGateway, staging };
+  return { scope, policy, identity, configurationGateway, staging, reviewed };
 }
 
 // Hold both the operation directory and #247's deployment lock. No stale
@@ -92,7 +94,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
   insist(request?.startsWith("/") && (action === "plan" && args.length === 2 ||
     action === "create" && args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(reviewed!)),
     "bootstrap_arguments_invalid");
-  const { scope, policy, identity, configurationGateway, staging } = parse(await readPrivateJSON(request!));
+  const { scope, policy, identity, configurationGateway, staging, reviewed: values } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
   const deployment = join(directory, "deployment");
   const planId = identity.planId;
@@ -117,11 +119,14 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
       await verifyStockPackage(deployment, built.profileHash, true);
       await createJSON(directory, "plan", { planId, packageDigest: built.profileHash, grant,
         policyHash: policyHash(policy), bundle: built.profile.bundleSha256,
-        dependencies: built.profile.dependencies.verifier, stage: "managed", prefix });
+        dependencies: built.profile.dependencies.verifier, stage: "managed", prefix,
+        // Omitted for a default request, so its plan keeps the original fields.
+        ...(Object.keys(values).length ? { reviewed: values } : {}) });
     }
     const preview = object(await read("plan"));
     const review = hashJson(preview);
     insist(preview.planId === planId && preview.policyHash === policyHash(policy) &&
+      same(preview.reviewed ?? {}, values) &&
       (action === "plan" || review === reviewed), "bootstrap_review_changed");
     const packageDigest = bytes32(preview.packageDigest);
     return locked(deployment, async () => {

@@ -23,7 +23,7 @@ Any change to this file after Learning is claimed blocks Dance.
 | `sender` | Public address of the contract deployer |
 | `signerKey` | Where the deployer key is stored: `projectId`, `environment`, `secretPath` and `secretName`. Never the key. The reviewer checks that the environment is the intended one |
 | `stateDirectory` | An existing private directory, mode `0700`, for this launch only |
-| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash` |
+| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash`. See the [shared contract record](shared-contracts.md) |
 | `feeOracle` | `address`, `proxyRuntimeHash`, `implementation` and `implementationRuntimeHash` |
 
 The file holds the community ID, not the community key. First confirm separately that the ID comes from the launch key.

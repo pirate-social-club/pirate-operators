@@ -56,6 +56,7 @@ cannot be established.
 
 Prepare an operator-owned JSON file at mode 0600. Set `REQUEST` to its
 absolute canonical path. Supply these fields. Only fresh staging adds a profile.
+An ordinary request can add a [reviewed registrar revision](#reviewed-registrar-revision-and-publisher-gas).
 
 | Field | Required value |
 | --- | --- |
@@ -76,6 +77,18 @@ revision and prior capacity report are historical observations. The command
 checks the Directory code, permission, remaining capacity, expiry, balance,
 fee bound and nonce at fresh safe and latest blocks. A changed permission
 requires a new review. Never copy or edit an earlier package to match it.
+
+## Reviewed registrar revision and publisher gas
+
+Without the optional field `registrarRevision`, a request must use registrar revision 9. To use another value, put it in `policy.registrarRevision` and repeat it beside the policy in the request. It is a decimal string from 1 to 2^64 - 1 without a leading zero.
+
+`plan` saves the supplied value as `reviewed` in `plan.json`, so the `review` digest covers it. The reviewer compares it before approving. `create` refuses with `bootstrap_review_changed` if the request, the policy or the saved value differ. A default request saves no `reviewed` field.
+
+A reviewed revision does not replace the chain check. Read the Directory's registrar permission first. `plan` and `create` still require the live revision to equal the policy at the safe and the latest block.
+
+Fresh staging does not accept the field. It keeps revision 1.
+
+In v1 `policy.publisherInitialWei` must be `0`, and so must `policy.controllerInitialWei`. The bootstrap refuses any other amount with `bootstrap_policy_invalid`, and the paired launch tools refuse it with `funding_required`. The operator funds the publisher by hand, with a separate transfer to its public address, before the first song.
 
 ## Fresh staging
 

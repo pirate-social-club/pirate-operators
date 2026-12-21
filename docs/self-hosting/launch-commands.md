@@ -1,16 +1,18 @@
 # Launch check commands
 
-Five operator commands for a managed Web2 launch on MegaETH testnet, chain 6343.
+Seven operator commands for a managed Web2 launch on MegaETH testnet, chain 6343.
 
 | Command | Purpose |
 | --- | --- |
 | `harness/launch-safe-block.ts` | Check the current block before an owner invitation or inspect the safe head |
 | `harness/launch-digest.ts` | Calculate canonical digests and `draftDigest` |
+| `harness/launch-journal-values.ts` | Make the journal values, and prove [journal values and evidence digests](journal-values.md) from the files behind them |
+| `harness/launch-evidence-capture.ts` | Fetch the [provider replies](journal-values.md#capture-the-replies) that prove them |
 | `harness/launch-terms.ts` | Compare the accepted launch terms with the files to be signed |
 | `harness/launch-registration-export.ts` | Export the original registration transaction |
 | `harness/launch-approval4.ts` | Compare the saved activation batch with the launch contracts |
 
-None of them signs, sends or takes a key. The age command and the export read the public chain. The export also reads the public configuration from the deployment's gateways, and it is the only command that writes a file.
+None of them signs, sends a transaction or takes a signing key. The age command and the export read the public chain. The export also reads the public configuration from the deployment's gateways. The capture command reads Cloudflare and ACRCloud with a token from the environment. Only the export, the capture and `init-epoch` write files.
 
 ## Rules for every command
 

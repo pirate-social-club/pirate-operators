@@ -15,6 +15,8 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Linux runtime foundation candidate](self-hosting/linux-foundation-v1.md) — foundation Compose/runtime boundary.
 - [First-song acceptance status](self-hosting/checkpoint-1-pilot-delivery-20261114.md#first-song-acceptance-status) — single volatile VM-versus-live-staging status entry.
 - [Managed first-song services](self-hosting/managed-first-song-services.md) — managed publishing, recognition, and admission service composition.
+- [Shared contracts on chain 6343](self-hosting/shared-contracts.md) — versioned record of the Directory, Posts, capture policy and fee oracle, with the live checks still required.
+- [Journal values and evidence digests](self-hosting/journal-values.md) — how to make `epoch` and `restoreAnchorSha256`, prove them against the empty databases and make the two evidence digests.
 - [Recognition recovery](self-hosting/recognition-recovery.md) — what a stalled song check repairs by itself, how it raises an alert, what an operator may resolve or adopt, and what stays closed.
 - [Pirate-hosted enrollment](self-hosting/pirate-hosted-enrollment.md) — invited enrollment and capped initial-gas service.
 - [Paired Web2 operator signing](self-hosting/web2-operator-signing.md) — controller/owner signing and publishing review boundary.

@@ -1,0 +1,147 @@
+// The capture command against a provider that lives in this process. Nothing here
+// opens a connection. The captured files then go through launch-journal-values.ts.
+//
+// Ways the command could fail, written before the tests:
+// 1. It stops at the first page of a list, or accepts a page that was cut.
+// 2. It saves or prints a token, the project secret or a Worker's plain variable.
+// 3. It leaves a file behind after a reply that proves nothing.
+// 4. It records a time later than the read, or sends a token to another host.
+import assert from "node:assert/strict";
+import { mkdir, readFile, stat } from "node:fs/promises";
+import test from "node:test";
+import { captureCatalog, captureDatabases, captureInventory, type CapturePorts } from "../harness/launch-evidence-capture.ts";
+import { associationEvidence, custodyEvidence, journalValues } from "../harness/launch-journal-values.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
+import { refused, runLaunch } from "./fixtures/launch-cli.ts";
+import { accessKey, accountId, base, catalogReads, installation, installationId, listed, ok, type Read } from "./fixtures/launch-installation.ts";
+import { privateFiles, syntheticCommunity } from "./fixtures/synthetic-launch-signing.ts";
+
+const tokens = { CLOUDFLARE_API_TOKEN: "synthetic-cloudflare-token", ACRCLOUD_CATALOG_TOKEN: "synthetic-catalog-token" };
+const absent = (path: string) => assert.rejects(stat(path), { code: "ENOENT" }, path);
+
+function provider(replies: (url: string, sql?: string) => Read | undefined) {
+  const requests: { url: string; at: number }[] = [];
+  const ports: CapturePorts = { now: Date.now, token: (name) => tokens[name], async fetch(url, init) {
+    const at = Date.now(), cloudflare = url.startsWith("https://api.cloudflare.com/");
+    assert.equal((init.headers as Record<string, string>).authorization,
+      "Bearer " + tokens[cloudflare ? "CLOUDFLARE_API_TOKEN" : "ACRCLOUD_CATALOG_TOKEN"]);
+    assert.equal(init.redirect, "error");
+    const sql = init.method === "POST" ? JSON.parse(init.body as string).sql as string : undefined, reply = replies(url, sql);
+    requests.push({ url, at });
+    return reply ? Response.json(reply.response) : new Response("no such reply", { status: 404 });
+  } };
+  return { ports, requests };
+}
+const saved = async (path: string, requests: { at: number }[]) => {
+  const text = await readFile(path, "utf8"), { reads } = JSON.parse(text);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  for (const token of Object.values(tokens)) assert(!text.includes(token));
+  assert.equal(reads.length, requests.length);
+  for (const [i, read] of reads.entries()) assert(Number.isSafeInteger(read.capturedAtMs) && read.capturedAtMs <= requests[i]!.at);
+  return { text, reads };
+};
+
+test("a capture of both databases proves the journal values", async (t) => {
+  const f = await installation(t), all = () => [...f.reads("publishing"), ...f.reads("recognition")];
+  const from = (reads: Read[]) => (url: string, sql?: string) => reads.find((read) => read.url === url && read.sql === sql);
+  const outputs = (name: string) => ({ config: f.paths.config, publishing: f.files.path(name + "-publishing.json"),
+    recognition: f.files.path(name + "-recognition.json") });
+
+  const good = outputs("good"), { ports, requests } = provider(from(all()));
+  await captureDatabases(good, ports);
+  const half = f.reads("publishing").length;
+  await saved(good.publishing, requests.slice(0, half));
+  await saved(good.recognition, requests.slice(half));
+  assert.equal((await journalValues(good)).publishing.epoch, f.epochs.publishing);
+  await assert.rejects(captureDatabases(good, ports), { message: "launch_output_exists" });
+
+  // The clock of the capture is recorded, so an old read cannot prove this deployment.
+  const old = outputs("old");
+  await captureDatabases(old, { ...ports, now: () => 1 });
+  await assert.rejects(journalValues(old), { message: "journal_values_readback_stale" });
+
+  const replica = all(), last = replica.at(-1)!;
+  last.response.result[0].meta.served_by_primary = false;
+  const bad = outputs("replica");
+  await assert.rejects(captureDatabases(bad, provider(from(replica)).ports), { message: "journal_values_readback_unconfirmed" });
+  await absent(bad.publishing);
+  await absent(bad.recognition);
+});
+
+test("a capture of the catalog and the account follows every page and keeps no secret", async (t) => {
+  const files = await privateFiles(t), writer = "pirate-synthetic-recognition", stateDir = files.path("state");
+  await mkdir(stateDir, { mode: 0o700 });
+  const { associationEvidenceSha256: _, ...stock } = (await syntheticCommunity()).recognitionBody({}).binding;
+  const draft = { ...stock, accessKeySha256: hashJson({ accessKey }) }, binding = await files.save("binding.json", draft);
+
+  const catalog = (change: (reads: Read[]) => unknown = () => {}) => {
+    const reads = catalogReads();
+    reads[0]!.response.data.access_secret = "synthetic-project-secret";
+    change(reads);
+    return provider((url) => reads.find((read) => read.url === url));
+  };
+  const readback = files.path("readback.json"), acr = catalog();
+  await captureCatalog({ binding, output: readback }, acr.ports);
+  assert(!(await saved(readback, acr.requests)).text.includes("synthetic-project-secret"));
+  const { associationEvidenceSha256 } = await associationEvidence(draft, readback);
+
+  const lists = { httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [] }, profileHash = hashText("profile");
+  const paths = { config: await files.save("config.json", { profileHash, stateDir }), others: await files.save("others.json", { otherCatalogs: [] }),
+    custody: await files.save("custody.json", { schema: "pirate.managed-catalog-custody/1", accountId, installationId, profileHash,
+      binding: { ...draft, associationEvidenceSha256 }, writer, ...lists }) };
+  // 205 other Workers and 101 other queues, so both lists have more than one page.
+  const other = (i: number) => "unrelated-" + i;
+  type Account = { workers: string[]; queues: string[]; holders: string[]; edit?: (read: Read) => void };
+  const account = ({ workers, queues, holders, edit }: Account) => provider((url) => {
+    const { pathname, searchParams } = new URL(url), page = Number(searchParams.get("page")), path = pathname.split("/accounts/" + accountId)[1]!;
+    let read: Read;
+    if (path === "/workers/workers") read = listed(base + path, workers.map((name) => ({ id: "0".repeat(32), name })), page);
+    else if (path === "/queues") read = listed(base + path, queues.map((queue_name) => ({ queue_name,
+      producers: [{ type: "worker", script: writer }], consumers: [{ type: "worker", script_name: writer }] })), page);
+    else {
+      const name = path.split("/")[3]!;
+      read = { url, response: ok({ bindings: [{ type: "plain_text", name: "NOTE", text: "synthetic-plain-variable" },
+        ...holders.includes(name) ? [{ type: "secret_text", name: "ACRCLOUD_CATALOG_TOKEN" }] : []] }) };
+    }
+    edit?.(read);
+    return read;
+  });
+  const full: Account = { workers: [...Array.from({ length: 205 }, (_, i) => other(i)), writer],
+    queues: [...Array.from({ length: 101 }, (_, i) => other(i)), writer + "-jobs"], holders: [writer] };
+
+  const inventory = files.path("inventory.json"), cloud = account(full);
+  assert.equal((await captureInventory({ ...paths, output: inventory }, cloud.ports)).phase, "deployed");
+  const pages = (path: string) => cloud.requests.filter((r) => r.url.startsWith(base + path)).map((r) => r.url.split("&page=")[1]);
+  assert.deepEqual([pages("/workers/workers?"), pages("/queues?")], [["1", "2", "3"], ["1", "2"]]);
+  assert(!(await saved(inventory, cloud.requests)).text.includes("synthetic-plain-variable"));
+  assert.equal((await custodyEvidence({ ...paths, readback, inventory })).phase, "deployed");
+
+  const fresh = files.path("fresh.json"), empty = { workers: [other(1)], queues: [], holders: [] };
+  assert.equal((await captureInventory({ ...paths, output: fresh }, account(empty).ports)).phase, "before_deploy");
+  assert.equal((await custodyEvidence({ ...paths, readback, inventory: fresh })).phase, "before_deploy");
+
+  // A refused capture leaves no file.
+  const refusedFile = files.path("refused.json");
+  const refuses = async (code: string, value: Account) => {
+    await assert.rejects(captureInventory({ ...paths, output: refusedFile }, account(value).ports), { message: code }, code);
+    await absent(refusedFile);
+  };
+  await refuses("journal_values_other_writer", { ...full, holders: [writer, other(204)] }); // Only on the third page.
+  await refuses("journal_values_writer_worker_present_without_queue", { ...full, queues: [other(1)] });
+  await refuses("journal_values_writer_queue_present_without_worker", { ...full, workers: [other(1)], holders: [] });
+  for (const edit of [(read: Read) => { delete read.response.result_info; },
+    (read: Read) => { if (read.url.endsWith("&page=2")) read.response.result.pop(); }])
+    await refuses("journal_values_readback_incomplete", { ...full, edit });
+  await refuses("evidence_capture_has_secret", { ...empty, workers: [tokens.CLOUDFLARE_API_TOKEN] });
+
+  for (const [code, { ports }] of [
+    ["journal_values_access_key_missing", catalog((reads) => { delete reads[0]!.response.data.access_key; })],
+    ["evidence_capture_provider_refused", catalog((reads) => { reads.pop(); })],
+    ["evidence_capture_token_required", { ports: { ...acr.ports, token: () => undefined } }],
+    ["evidence_capture_provider_refused", { ports: { ...acr.ports, fetch: () => Promise.reject(new Error(tokens.ACRCLOUD_CATALOG_TOKEN)) } }],
+  ] as const) {
+    await assert.rejects(captureCatalog({ binding, output: refusedFile }, ports), { message: code }, code);
+    await absent(refusedFile);
+  }
+  assert.deepEqual(await runLaunch("launch-evidence-capture.ts", ["other"]), refused("launch_arguments_invalid"));
+});
