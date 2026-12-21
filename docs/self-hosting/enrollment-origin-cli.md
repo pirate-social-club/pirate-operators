@@ -12,8 +12,13 @@ Coordinate that window with every operator using the stack.
 Use one Linux operator process at a time, a reviewed product checkout with
 the locked dependencies, the existing disarmed output of
 `writeHostedCommunityPackage` and its encrypted Alchemy state at stage
-`managed`. Use the retained managed dependencies verified by
-`verifyManagedDependencies`. The package must contain the stock Worker
+`managed`. Run from the checkout that planned the package. Its recorded
+dependency selection decides the check: `owned-committed-lock` requires that
+checkout's unchanged Wizard install, and `historical-retained` requires the
+preserved installation verified by `verifyManagedDependencies`. Keep either
+one unchanged until `observe` reports `closed`. Every action makes the same
+check, including `disarm` and the `observe-inclusion` and `observe` that can
+follow it. The package must contain the stock Worker
 from this checkout, a single broadcast attempt per operation, the current
 registrar revision and no funder binding. A previous custom staging wrapper,
 a missing stack or an exhausted registrar needs separate provisioning.

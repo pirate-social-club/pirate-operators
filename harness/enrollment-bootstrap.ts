@@ -8,8 +8,8 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
-import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunityPackage,
-  type ManagedPackageDependencyInput } from "./managed-package.ts";
+import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
+import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunityPackage } from "./managed-package.ts";
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 import { nativeTransport, requireCreatePlan, type OutputGuards } from "./enrollment-bootstrap-alchemy.ts";
@@ -85,7 +85,7 @@ async function locked<T>(path: string, run: () => Promise<T>) {
   } finally { await handle.close(); }
 }
 
-interface Simulation { dependencies: ManagedPackageDependencyInput; transport: BootstrapTransport }
+interface Simulation { transport: BootstrapTransport }
 
 export async function bootstrapCommand(args: string[], simulation?: Simulation) {
   const [action, request, reviewed] = args;
@@ -95,7 +95,6 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
   const { scope, policy, identity, configurationGateway, staging } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
   const deployment = join(directory, "deployment");
-  const dependencies = simulation?.dependencies;
   const planId = identity.planId;
   return locked(directory, async () => {
     const files = await readdir(directory);
@@ -105,12 +104,17 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
     const read = (name: string) => readPrivateJSON(join(directory, name + ".json"));
     let connection = simulation?.transport;
     if (action === "plan" && !files.length) {
+      // New packages use the Wizard's committed-lock install, as managed-install-stack
+      // does. Find a missing install before opening custody or a provider.
+      const dependencies = await ownedManagedPackageDependencies().catch(error => {
+        throw error instanceof CommunityError ? error : new CommunityError("bootstrap_dependencies_unavailable");
+      });
       const io = connection ??= await nativeTransport(scope);
       const grant = await permission(io, policy, staging);
       await inventory(io, scope, policy);
       const built = await hostedCommunityPackage({ identity, policy, rpcUrl, configurationGateway }, dependencies);
       await writeHostedCommunityPackage(directory, built);
-      await verifyStockPackage(deployment, built.profileHash, true, dependencies);
+      await verifyStockPackage(deployment, built.profileHash, true);
       await createJSON(directory, "plan", { planId, packageDigest: built.profileHash, grant,
         policyHash: policyHash(policy), bundle: built.profile.bundleSha256,
         dependencies: built.profile.dependencies.verifier, stage: "managed", prefix });
@@ -122,11 +126,11 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
     const packageDigest = bytes32(preview.packageDigest);
     return locked(deployment, async () => {
       const verify = async (rebuild: boolean) => {
-        const pkg = await verifyStockPackage(deployment, packageDigest, rebuild, dependencies);
+        const pkg = await verifyStockPackage(deployment, packageDigest, rebuild);
         insist(same(pkg.identity, identity) && same(pkg.configuration.policy, policyDocument(policy)) &&
           pkg.configuration.rpcUrl === rpcUrl && pkg.configuration.configurationGateway === configurationGateway &&
-          pkg.bundleSha256 === preview.bundle && pkg.dependencies.verifier === preview.dependencies &&
-          (simulation || pkg.dependencies.verifier === "historical-retained"), "bootstrap_package_changed");
+          pkg.bundleSha256 === preview.bundle && pkg.dependencies.verifier === preview.dependencies,
+          "bootstrap_package_changed");
         return pkg;
       };
       const pkg = await verify(true);

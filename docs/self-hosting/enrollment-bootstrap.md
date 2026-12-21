@@ -11,15 +11,33 @@ changes are creation of `HostedDatabase` and `HostedService` at stage
 `managed`. The service has four bindings, namely D1, the hosted profile,
 the configuration and its SHA-256. It receives no registrar or funder key.
 The bootstrap never signs, registers, arms, funds or calls a community
-endpoint. A disarmed Worker is still public and can receive requests.
+endpoint. Funding the publisher is a separate reviewed step. A disarmed
+Worker is still public and can receive requests.
 
 ## Before a separately authorized run
 
-Use a reviewed Linux checkout with Node 24, `flock`, the locked root
-dependencies and the historical managed installation accepted by
-`verifyManagedDependencies`. Preserve that installation and the original
-stack directories. The old wrappers, previous D1 journals and a fresh
-installation of the same dependency versions cannot supply this provenance.
+Use a reviewed Linux checkout with Node 24 and `flock`. Install the locked
+dependencies with `npm ci` at the product root and again in
+`apps/community-wizard`. The Wizard install must be a real directory in this
+checkout, including npm's own `node_modules/.package-lock.json`. A new plan
+records that install as `owned-committed-lock`, with its path, its lock and
+manifest digests and a digest over every selected package file. Any
+difference is refused.
+
+The digests describe the files present at `plan`. They detect later changes,
+not a package altered before planning, so run `npm ci` from the reviewed lock
+immediately before the first plan.
+
+Keep this checkout in place, with the same path and the same install, until
+`observe` reports `closed` for every registration using the package. That can
+be some time after disarm. Every action of the registration command checks the
+same pins, so a changed install also refuses `disarm` and the later
+observations. Do not upgrade, reinstall, move or prune it before then.
+
+A package already recorded as `historical-retained` keeps its original check
+by `verifyManagedDependencies` and still needs that preserved installation.
+Its files and digest are not rewritten. A fresh install cannot replace it, and
+new plans no longer select it. Preserve the original stack directories.
 
 Use the existing default `cf` login for the selected account and staging
 Infisical access for the existing state password under `/runner`. Disable
@@ -73,7 +91,7 @@ Keep the provider registration and signing steps separate. An unused chain nonce
    Check the returned `review` against the canonical SHA-256 of `plan.json`
    and inspect `deployment/managed-web2-package.json`. Confirm both names
    are free, the stage is `managed`, the dependency selection is
-   `historical-retained`, and the policy, permission, package and Worker
+   `owned-committed-lock`, and the policy, permission, package and Worker
    digests match the review. The plan ID binds the entire request and stage.
    The plan installs local files only.
 2. Set `REVIEW` to the approved 0x-prefixed review digest. In a new process
@@ -114,9 +132,11 @@ With the public test dependencies, Anvil and an existing private
 `node --test --test-concurrency=1 test/enrollment-bootstrap.test.ts`.
 The test writes `bootstrap-*/evidence.json` alongside the operation and
 registration journals. It uses a local Directory, the stock writer and
-verifier with the explicitly labeled owned-lock fixture, real stack
+verifier with this checkout's locked Wizard install, real stack
 collection and Alchemy migrations on disposable D1. Simulated inventory,
 native plan metadata, encrypted fixture records and provider responses
 exercise refusal and lost-reply recovery through the registration plan.
-The test does not qualify the retained installation, native apply, real
+`test/enrollment-bootstrap-dependencies.test.ts` covers dependency selection
+and refusal with an empty HOME and a small synthetic install.
+Neither test qualifies the retained installation, native apply, real
 provider, real custody or the installed Wizard journey.
