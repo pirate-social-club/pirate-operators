@@ -304,7 +304,9 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
   // across navigation. A one-shot page.route is not a substitute: it stops
   // interception as the page sends its next request, which can then hang.
   const mounted: { path: string; status: number; text: string }[] = [];
+  const received: string[] = [];
   server.prependListener("request", (request, response) => {
+    if (request.method === "POST") received.push(request.url ?? "");
     const end = response.end.bind(response) as (...args: unknown[]) => typeof response;
     response.end = ((...args: unknown[]) => {
       if (request.method === "POST")
@@ -363,8 +365,16 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     ).toBeVisible();
 
     const clickAndRead = async (action: "ens-publish" | "ens-refresh", button: typeof publishButton) => {
-      const path = "/api/web2/" + action, before = mounted.length;
-      const [reply] = await Promise.all([page.waitForResponse(origin + path), button.click()]);
+      const path = "/api/web2/" + action, before = mounted.length, receivedBefore = received.length;
+      const [reply] = await Promise.all([
+        page.waitForResponse(origin + path, { timeout: 30_000 }).catch((cause: unknown) => {
+          // Say which side stalled: the browser, the server or the reply.
+          throw new Error(`No ${action} reply reached the page. Server received ${
+            JSON.stringify(received.slice(receivedBefore))} and answered ${
+            JSON.stringify(mounted.slice(before).map((entry) => [entry.path, entry.status]))}.`, { cause });
+        }),
+        button.click(),
+      ]);
       expect(reply.request().method()).toBe("POST");
       // One click sends one request, and the page gets the server's own status.
       const sent = mounted.slice(before);
@@ -431,7 +441,13 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     // 5. Only a fresh confirmation can start publication.
     await confirmCheckbox.check();
     expect(providerCalls).toBe(0);
-    await publishButton.click();
+    // Publication saves its journal twice and may take longer than the default
+    // page wait. Wait for the server's own reply before checking the page.
+    const publishReply = await clickAndRead("ens-publish", publishButton);
+    expect(publishReply.status).toBe(200);
+    expect(JSON.parse(publishReply.text).view.outcome).toMatchObject({
+      action: "ens-publish", state: "published", ipns: ipnsKey, rootCid,
+    });
 
     const contentCard = page.getByRole("region", { name: "Content record" });
     await expect(contentCard).toBeVisible();
