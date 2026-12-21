@@ -1,8 +1,6 @@
-import { link, lstat, open, unlink } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
 import type { Hex } from "viem";
-import { privateDirectory, privateFile, syncDirectory } from "../deploy/linux/backend-state.ts";
+import { join } from "node:path";
+import { preflightDestination, readBytes, recordBytes, remember, retain } from "../deploy/linux/web2-managed-record.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs, provisionWeb2ManagedServiceInputs,
   type InstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
@@ -13,52 +11,11 @@ import { managedDigest, selectionFor, type ManagedPublishingRegistration } from 
 import { requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
 import type { InstallConfig } from "./managed-install.ts";
 
+export { remember };
+
 export async function optional<T>(path: string) {
   try { return await readPrivateJSON<T>(path); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
-}
-
-async function readBytes(path: string, max: number) {
-  const fd = await privateFile(path, max);
-  try { return await fd.readFile(); } finally { await fd.close(); }
-}
-
-async function checkBytes(path: string, bytes: Buffer) {
-  const current = await readBytes(path, bytes.length);
-  try { insist(bytes.equals(current), "install_destination_conflict", 409); }
-  finally { current.fill(0); }
-}
-
-async function preflightDestination(path: string, bytes: Buffer) {
-  await privateDirectory(dirname(path));
-  // Only a missing directory entry is vacant. Never follow a dangling alias
-  // or treat an existing JSON value as equivalent to the retained bytes.
-  let entry;
-  try { entry = await lstat(path); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return; throw e; }
-  insist(entry.size === bytes.length, "install_destination_conflict", 409);
-  await checkBytes(path, bytes);
-}
-
-// Publish only complete files. A conflict never replaces a retained original.
-async function retain(path: string, bytes: Buffer) {
-  const dir = dirname(path);
-  await privateDirectory(dir);
-  const tmp = join(dir, "." + randomUUID());
-  const fd = await open(tmp, "wx", 0o600);
-  try {
-    try { await fd.writeFile(bytes); await fd.sync(); } finally { await fd.close(); }
-    try { await link(tmp, path); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-  } finally { await unlink(tmp); }
-  await syncDirectory(dir);
-  await checkBytes(path, bytes);
-}
-
-const recordBytes = (value: unknown) => Buffer.from(canonical(value) + "\n");
-
-export async function remember(path: string, value: unknown) {
-  await retain(path, recordBytes(value));
 }
 
 interface Packet {

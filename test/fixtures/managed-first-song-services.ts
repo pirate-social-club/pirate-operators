@@ -809,7 +809,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         r.grant.limits = limits; r.grant.sha256 = ownerGrantDigest(r.grant);
         return provisionManagedPublishingInputs(db, { ...publishing, registrations: [sign(r)] }, trust);
       },
-      async linuxInputs(activation?: { directory: string; installPlanFile: string }) {
+      async linuxInputs(activation?: { directory: string; installPlanFile: string; attended?: boolean }) {
         if (!key || !lease) {
           root = await mkdtemp(join(tmpdir(), "pirate-managed-services-")); await privateDirectory(root);
           const leases = join(root, "lease"), keys = join(root, "keys");
@@ -822,7 +822,10 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
           const authenticationKey = randomBytes(32), socket = join(keys, "agent.sock");
           await writeFile(join(keys, "channel-auth"), authenticationKey, { mode: 0o600 });
           agent = await startManagedKeyAgent({ socket, directory: keys, installationId, authenticationKey, lease,
-            keys: material.map(item => ({ ref: item.ref, generation: 1, path: join(keys, item.ref), bytes: item.bytes.length })),
+            keys: material.map(item => ({ ref: item.ref, generation: 1, path: join(keys, item.ref), bytes: item.bytes.length,
+              ...(activation?.attended && item.ref === "service-auth" ? {
+                attended: { managedInputsFile: join(root!, "installed-inputs.json"), inputsTrust: trust },
+              } : {}) })),
             ...(activation ? { web2Signing: { directory: activation.directory, admissions: [
               { purpose: "publishing-activation" as const, generation: 1, installPlanFile: activation.installPlanFile },
             ] } } : {}),

@@ -509,7 +509,7 @@ async function deliverToStoppedHost(root: string, provisioned: Provisioned, deli
 }
 
 async function exerciseSocket(root: string, agent: Web2HostAgentConfig, file: string, backendPath: string,
-  delivery: Delivery, phase: "before" | "after") {
+  delivery: Delivery, phase: "before" | "after" | "awaiting") {
   const { cfg, bindingPolicy, bootstrapBody } = await validateProductionWeb2BootstrapConfiguration(
     await readPrivateJSON(backendPath),
   );
@@ -539,7 +539,9 @@ async function exerciseSocket(root: string, agent: Web2HostAgentConfig, file: st
       }).finally(() => auth.fill(0));
       try {
         const { scope, credential, custody } = delivery.record.body.registration.body;
-        if (phase === "after") {
+        if (phase === "awaiting") {
+          await assert.rejects(client.withSecret(credential.keyReference, 1, async () => true), /key_channel_incomplete/);
+        } else if (phase === "after") {
           const currentInstalled = () => readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(cfg.managedInputsFile);
           const { publisher } = await createWeb2ManagedServiceInputs({ record: await currentInstalled(),
             trust: cfg.managedInputsTrust, key: client, lease: control.lease, now: Date.now, currentInstalled,
@@ -684,6 +686,13 @@ test("fresh host CLIs share issuer trust, provisioned records and a supervised s
   assert.equal(rechecked.enablementScope, "staged");
   assert.equal(rechecked.systemdExecuted, false);
   await exerciseSocket(root, config, agentFile, backend, delivery, "after");
+  // Opting in cannot authorize an old stopped-host delivery with no attended evidence.
+  const guarded = { ...config, keys: [...config.keys.slice(0, -1), {
+    ...role, attended: { managedInputsFile: cfg.managedInputsFile, inputsTrust: cfg.managedInputsTrust },
+  }] };
+  await writeFile(agentFile, JSON.stringify(guarded));
+  await exerciseSocket(root, guarded, agentFile, backend, delivery, "awaiting");
+  await writeFile(agentFile, JSON.stringify(config));
   t.diagnostic(JSON.stringify({ shipmentSha256: shipmentInputs.shipmentSha256, daemonChecked: false,
     bootstrapRecordDigest: second.receipt.bootstrapRecordDigest, sealDigest: receipt.sealDigest,
     recordDigest: receipt.recordDigest, syntheticRegistration: true, systemdExecuted: rechecked.systemdExecuted, serviceStarted: false }));
