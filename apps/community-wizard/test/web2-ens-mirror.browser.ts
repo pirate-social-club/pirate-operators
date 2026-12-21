@@ -300,6 +300,21 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     },
   );
 
+  // Keep each mounted reply as the server sends it. Chromium can discard bodies
+  // across navigation. A one-shot page.route is not a substitute: it stops
+  // interception as the page sends its next request, which can then hang.
+  const mounted: { path: string; status: number; text: string }[] = [];
+  const received: string[] = [];
+  server.prependListener("request", (request, response) => {
+    if (request.method === "POST") received.push(request.url ?? "");
+    const end = response.end.bind(response) as (...args: unknown[]) => typeof response;
+    response.end = ((...args: unknown[]) => {
+      if (request.method === "POST")
+        mounted.push({ path: request.url ?? "", status: response.statusCode, text: String(args[0] ?? "") });
+      return end(...args);
+    }) as typeof response.end;
+  });
+
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("server address unavailable");
@@ -349,25 +364,24 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       page.getByText("Save your ENS name change before confirming publish."),
     ).toBeVisible();
 
-    // Chromium can discard response bodies across navigation. Read the mounted
-    // reply before forwarding it unchanged to the page, without replaying the POST.
     const clickAndRead = async (action: "ens-publish" | "ens-refresh", button: typeof publishButton) => {
-      const url = origin + "/api/web2/" + action;
-      const capture: { text?: string } = {};
-      await page.route(url, async (route) => {
-        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
-        try {
-          capture.text = await response.text();
-          await route.fulfill({ response });
-        } finally {
-          await response.dispose();
-        }
-      }, { times: 1 });
-      const [reply] = await Promise.all([page.waitForResponse(url), button.click()]);
+      const path = "/api/web2/" + action, before = mounted.length, receivedBefore = received.length;
+      const [reply] = await Promise.all([
+        page.waitForResponse(origin + path, { timeout: 30_000 }).catch((cause: unknown) => {
+          // Say which side stalled: the browser, the server or the reply.
+          throw new Error(`No ${action} reply reached the page. Server received ${
+            JSON.stringify(received.slice(receivedBefore))} and answered ${
+            JSON.stringify(mounted.slice(before).map((entry) => [entry.path, entry.status]))}.`, { cause });
+        }),
+        button.click(),
+      ]);
       expect(reply.request().method()).toBe("POST");
-      if (capture.text === undefined) throw new Error("Missing mounted ENS response");
-      expect(capture.text.includes(projected)).toBe(false);
-      return { status: reply.status(), text: capture.text };
+      // One click sends one request, and the page gets the server's own status.
+      const sent = mounted.slice(before);
+      expect(sent.map((entry) => entry.path)).toEqual([path]);
+      expect(reply.status()).toBe(sent[0]!.status);
+      expect(sent[0]!.text.includes(projected)).toBe(false);
+      return sent[0]!;
     };
 
     // Metadata alone cannot establish a usable credential. Confirm the
@@ -384,7 +398,7 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       const body = JSON.parse(reply.text);
       expect(body.code).toBe("ens_mirror_credential_unavailable");
       expect(JSON.stringify(body).includes(projected)).toBe(false);
-      await refresh;
+      expect((await refresh).status()).toBe(200);
       await expect(page.getByText(
         "Ask the host operator to check the dedicated Filebase IPNS storage key.",
         { exact: true },
@@ -427,7 +441,13 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     // 5. Only a fresh confirmation can start publication.
     await confirmCheckbox.check();
     expect(providerCalls).toBe(0);
-    await publishButton.click();
+    // Publication saves its journal twice and may take longer than the default
+    // page wait. Wait for the server's own reply before checking the page.
+    const publishReply = await clickAndRead("ens-publish", publishButton);
+    expect(publishReply.status).toBe(200);
+    expect(JSON.parse(publishReply.text).view.outcome).toMatchObject({
+      action: "ens-publish", state: "published", ipns: ipnsKey, rootCid,
+    });
 
     const contentCard = page.getByRole("region", { name: "Content record" });
     await expect(contentCard).toBeVisible();
