@@ -347,7 +347,9 @@ export function readWeb2InstallationDirectory(
   );
 }
 
-async function registrationBlockReplaced(client: PublicClient, witness: Record<string, unknown>) {
+/** Whether the chain now has another block at the recorded height. An unknown
+ * height or an unreadable record proves nothing. */
+export async function registrationBlockReplaced(client: PublicClient, witness: Record<string, unknown>) {
   if (typeof witness.blockNumber !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(witness.blockNumber) ||
       typeof witness.blockHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(witness.blockHash)) return false;
   const block = await client.getBlock({ blockNumber: BigInt(witness.blockNumber) }).catch(() => null);

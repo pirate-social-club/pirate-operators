@@ -127,6 +127,9 @@ import {
 } from "../../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityDeploymentProfile } from "../../../services/community-deployment-profile.ts";
 
+/** How often the Wizard offers a lost activation again on its own. */
+const MAX_ACTIVATION_RESENDS = 6;
+
 /** Actions that lead to, or accept, the owner's enrollment and installation approvals. */
 const OWNER_APPROVAL_ACTIONS = [
   "prepare",
@@ -482,10 +485,16 @@ export async function createWeb2Setup(
     },
   });
   // An accepted activation stays under observation until safe covers it. If
-  // its block is replaced, the page returns to waiting for that transaction.
+  // its block is replaced, the page returns to waiting for that transaction,
+  // and the Wizard offers the same signed bytes again without the page.
+  let resends = 0;
   const activationWatch = createBackgroundRead(async () => {
     const state = await activation.confirmation(enrollmentDraft());
-    if (state === "settled") return;
+    if (state === "confirming") {
+      resends = 0;
+      activationWatch.schedule();
+      return;
+    }
     if (state === "lost") {
       insist(!busy && !reopenRequired, "web2_revision_changed", 409);
       busy = true;
@@ -496,11 +505,21 @@ export async function createWeb2Setup(
       } finally {
         busy = false;
       }
+    }
+    const outcome = await activation.resend();
+    if (!outcome) {
+      resends = 0;
       return;
     }
-    activationWatch.schedule();
+    if (outcome === "sent") resends++;
+    if (resends < MAX_ACTIVATION_RESENDS) activationWatch.backOff(resends);
   }, input.settlementReadMs);
-  if (activation.snapshot()?.live) activationWatch.schedule();
+  function startActivationWatch() {
+    const current = activation.snapshot();
+    resends = 0;
+    if (current?.live || current?.pending) activationWatch.schedule();
+  }
+  startActivationWatch();
   const serverPublisher = input.publisherProof
     ? await input.publisherProof.selected()
     : null;
@@ -1295,7 +1314,7 @@ export async function createWeb2Setup(
         if (action !== "activation-reconcile") await requireVerifiedSpeech();
         const draft = enrollmentDraft();
         await activation.act(action, body, draft);
-        if (activation.snapshot()?.live) activationWatch.schedule();
+        startActivationWatch();
       } else if (
         action === "installation-prepare" ||
         action === "install" ||

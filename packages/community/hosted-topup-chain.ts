@@ -255,19 +255,23 @@ export async function reconcileHostedOperation(
   );
   const block = await r.client.getBlock({ blockNumber: receipt.blockNumber });
   insist(block.hash === receipt.blockHash, "hosted_chain_reorganized", 503);
-  if (receipt.blockNumber > head.number) {
-    insist(op.state === "dispatched" && (!setup || op.receipt === null),
-      "hosted_chain_reorganized", 503);
-    return op;
-  }
+  // Endpoints can answer from different heads. A registration already seen in
+  // a block that this head has not reached is waiting, not replaced. The saved
+  // inclusion stays unless its own block is gone.
+  const notReached = async () => {
+    insist(op.state === "dispatched", "hosted_chain_reorganized", 503);
+    if (!setup || op.receipt === null) return op;
+    if ((JSON.parse(op.receipt) as { blockHash: Hex }).blockHash !== receipt.blockHash) {
+      insist(await inclusionReplaced(r.client, op.receipt), "hosted_chain_reorganized", 503);
+      await reviseRegistration(r.db, op, null);
+    }
+    return { ...op, receipt: null } satisfies HostedOperation;
+  };
+  if (receipt.blockNumber > head.number) return notReached();
   if (op.kind === "registration") {
     const bound = await bindWeb2RegistrationTransaction(e.plan, op.raw!, tx);
     const observed = await observeWeb2Registration(r.client, bound, setup ? "latest" : "safe");
-    if (observed.status === "pending") {
-      insist(op.state === "dispatched" && (!setup || op.receipt === null),
-        "hosted_chain_reorganized", 503);
-      return op;
-    }
+    if (observed.status === "pending") return notReached();
     insist(
       observed.receipt.blockHash === receipt.blockHash &&
         observed.receipt.blockNumber === receipt.blockNumber &&

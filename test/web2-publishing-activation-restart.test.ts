@@ -25,6 +25,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createNetServer } from "node:net";
@@ -1494,9 +1495,11 @@ export async function createInstallationHarness(
       communityId: auth.draft.enrollment.communityId, ...options.practice.learning.speechAdmission,
     });
     if (speech) t.after(() => speech.close());
+    // As in web2-launch.ts, practice is bound only once Approval 4 is signed.
+    const approved = () => existsSync(join(dirname(admissionFile), "web2-private-practice-activation.json"));
     applicationFetch = async (request) => linuxApplication.fetch(request, {
       SPEECH_BUDGET: speech?.env.SPEECH_BUDGET,
-      ...Object.fromEntries((practice?.applicationBindings ?? []).flatMap(
+      ...Object.fromEntries((approved() ? practice?.applicationBindings ?? [] : []).flatMap(
         b => b.text !== undefined ? [[b.name, b.text]] : [])),
       DB: runtime.db, MEDIA: runtime.media, JOBS: { send: async () => {} },
       ASSETS: { fetch: async () => new Response("fixture") },
@@ -1772,6 +1775,8 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
     if (scenario === "recovery" || launch) {
       checkpoint = await app.chain.rpc("evm_snapshot");
       const { rawTransaction, transactionHash } = app.chain.original;
+      // The deployment above raised the base fee past this signed fee cap.
+      if (launch) await app.chain.rpc("anvil_setNextBlockBaseFeePerGas", ["0xf4240"]);
       assert.equal(await app.chain.rpc("eth_sendRawTransaction", [rawTransaction]), transactionHash);
       await app.chain.rpc("evm_mine");
       assert.equal((await rpc.getTransactionReceipt({ hash: transactionHash })).status, "success");
@@ -1842,7 +1847,9 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
         chain: app.chain.client.chain, account: web2Controller, transport: http(app.chain.deployment.rpcUrl),
       });
       for (const call of sidecar.batch.calls) {
-        const hash = await wallet.sendTransaction({ to: call.address, data: call.data, value: 0n });
+        const hash = await wallet.sendTransaction({ to: call.address, data: call.data, value: 0n,
+          // The lowered base fee is below the tip that the client would add.
+          ...(launch ? { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n } : {}) });
         assert.equal((await rpc.waitForTransactionReceipt({ hash })).status, "success");
       }
       const read = await readWeb2InstallationDirectory(

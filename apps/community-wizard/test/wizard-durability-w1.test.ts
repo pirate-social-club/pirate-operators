@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import {
   keccak256,
   stringToHex,
   TransactionReceiptNotFoundError,
+  TransactionNotFoundError,
   zeroAddress,
   type Address,
   type Hex,
@@ -41,6 +42,7 @@ import { digest } from "../../../packages/protocol/index.ts";
 import type { Web2PrivatePracticePolicySelection } from "../../../deploy/linux/web2-private-practice-release.ts";
 import { createWizardServer } from "../server/http.ts";
 import { createWeb2ActivationSetup } from "../server/web2-activation-setup.ts";
+import { resendActivationTransaction } from "../server/web2-activation-transaction.ts";
 import type { Web2Setup } from "../server/web2-setup.ts";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -55,6 +57,38 @@ import {
   stoppedStatusPresentation,
 } from "../src/setup/setup-failure.ts";
 import { createWeb2WizardClient } from "../src/web2-api.ts";
+
+test("activation waits through pending reads and only retries a missing transaction", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "activation-pending-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const raw = "0x021234" as const;
+  const hash = keccak256(raw);
+  const file = join(dir, "web2-activation-transaction.json");
+  const attempts: string[] = [];
+  let state = "pending";
+  const client = {
+    async getTransaction() {
+      if (state === "missing") throw new TransactionNotFoundError({ hash });
+      if (state === "unavailable") throw new Error("reader unavailable");
+      return { blockHash: state === "pending" ? null : hash };
+    },
+    async sendRawTransaction({ serializedTransaction }: { serializedTransaction: string }) {
+      attempts.push(serializedTransaction);
+      throw new Error("reply lost");
+    },
+  } as unknown as PublicClient;
+  const retry = () => resendActivationTransaction(dir, client, hash);
+  assert.equal(await retry(), false);
+  await writeFile(file, JSON.stringify({ schema: "pirate.web2-activation-transaction/1", raw }), { mode: 0o600 });
+  for (let i = 0; i < 7; i++) assert.equal(await retry(), "waiting");
+  state = "unavailable";
+  assert.equal(await retry(), "waiting");
+  state = "missing";
+  assert.equal(await retry(), "sent");
+  state = "included";
+  assert.equal(await retry(), false);
+  assert.deepEqual(attempts, [raw]);
+});
 
 test("stopped-screen failure helpers preserve safe error codes and withhold unsafe internals", () => {
   const codedRunnerError = Object.assign(
@@ -1681,8 +1715,9 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } =
     directoryProfile;
 
-  const openSetup = () =>
-    createWeb2ActivationSetup(dir, {
+  let registrationMayMove = false;
+  const openSetup = (directory = dir) =>
+    createWeb2ActivationSetup(directory, {
       activation: {
         template,
         chain: {
@@ -1702,6 +1737,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
           registrar,
           registrarRevision: 1n,
         },
+        registrationMayMove: async () => registrationMayMove,
         activate: async (input) => {
           hostActivateCalls++;
           activatedTxHash = input.activationTransactionHash;
@@ -1788,6 +1824,34 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(runtimeActivateCalls, 0);
 
   safeHead = latestHead;
+  // Setup recorded the registration in another block than the chain has now.
+  const recorded = (blockNumber: string, blockHash: Hex) => ({ ...draft, enrollment: { ...draft.enrollment,
+    operations: draft.enrollment.operations.map((op) =>
+      ({ ...op, receipt: { transactionHash: regTxHash, blockNumber, blockHash } })) } });
+  const replaced = recorded("10", hashText("replaced-block-10"));
+  // Evidence recorded at safe is final.
+  await assert.rejects(restarted.act("activation-reconcile", {}, replaced), {
+    code: "web2_activation_configuration_mismatch", status: 409,
+  });
+  registrationMayMove = true;
+  // A recorded block that is still there, or a height the endpoint cannot
+  // answer, does not show that the block was replaced.
+  for (const unproven of [recorded("12", safe12Hash), recorded("11", hashText("unknown-block-11"))])
+    await assert.rejects(restarted.act("activation-reconcile", {}, unproven), {
+      code: "install_chain_reorganized", status: 503,
+    });
+  assert.equal(restarted.snapshot()?.live, false);
+  assert.equal(hostActivateCalls, 0);
+  const movedDir = await mkdtemp(join(tmpdir(), "web2-moved-registration-"));
+  t.after(() => rm(movedDir, { recursive: true, force: true }));
+  await cp(join(dir, "web2-activation-sidecar.json"), join(movedDir, "web2-activation-sidecar.json"));
+  const moved = await openSetup(movedDir);
+  await moved.act("activation-reconcile", {}, replaced);
+  assert.equal(moved.snapshot()?.live, true);
+  assert.equal(moved.snapshot()?.transactionHash, actTxHash);
+  registrationMayMove = false;
+  admissionChecks = hostActivateCalls = runtimeActivateCalls = 0;
+
   await restarted.act("activation-reconcile", {}, draft);
 
   const liveSnap = restarted.snapshot()!;

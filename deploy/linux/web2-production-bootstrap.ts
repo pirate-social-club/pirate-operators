@@ -54,7 +54,7 @@ import {
   validateWeb2PirateNamesPolicy,
 } from "./web2-pirate-names-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
-import { authenticateWeb2InstallEnrollment, pendingWeb2Activation, pendingWeb2Setup, type Web2InstallPlan } from "./web2-profile-authority.ts";
+import { authenticateWeb2InstallEnrollment, pendingWeb2Activation, pendingWeb2Setup, registrationRecordedOnInclusion, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import type { Web2BootstrapInputs, SelectWeb2HostedOrigin } from "./web2-service.ts";
@@ -642,6 +642,7 @@ export async function createProductionWeb2BootstrapInputs(
           ...(options && plan && firstGeneration && !attachmentCallScope.getStore() &&
               await firstActivation(options.activationTransaction)
             ? { activationTransaction: options.activationTransaction } : {}),
+          registrationMayMove: registrationRecordedOnInclusion(plan),
           initialSetup: firstGeneration && selectedChain.initialSetup && (!plan || "includedBlock" in plan.enrollment) },
         draft,
       );
@@ -748,7 +749,8 @@ export async function createProductionWeb2BootstrapInputs(
       } finally { await rm(temporary, { force: true }); }
       return canonicalDigest(body);
     }
-    const publishing = { chain, grants, activate, initialSetupPending, resolvePrivatePracticeRevision };
+    const registrationMayMove = async () => registrationRecordedOnInclusion(await readOriginalPlan());
+    const publishing = { chain, grants, activate, initialSetupPending, registrationMayMove, resolvePrivatePracticeRevision };
     const settledGrants: ManagedOwnerGrantPort = {
       prepare: (target, draft) => attachmentCallScope.run({}, () => grants.prepare(target, draft)),
       attach: (digest, draft) => attachmentCallScope.run({}, () => grants.attach(digest, draft)),
@@ -837,7 +839,8 @@ export async function createProductionWeb2BootstrapInputs(
         return scope.consumed;
       const activePpRev = await resolvePrivatePracticeRevision();
       return authenticateWeb2InstallEnrollment(
-        { ...liveChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}) },
+        { ...liveChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
+          registrationMayMove: await registrationMayMove() },
         draft,
       );
     };
@@ -1027,6 +1030,7 @@ export async function createProductionWeb2BootstrapInputs(
                   template: bindingPolicy.privatePracticeTemplate,
                   chain,
                   firstActivation,
+                  registrationMayMove,
                   activate: activatePrivatePractice,
                 },
               }

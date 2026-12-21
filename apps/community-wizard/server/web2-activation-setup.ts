@@ -50,6 +50,7 @@ import { learningResultsV5Abi } from "../../../packages/protocol/generated/learn
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
   ownWeb2ChainAuthority,
+  registrationBlockReplaced,
   type Web2ChainAuthority,
 } from "../../../deploy/linux/web2-profile-authority.ts";
 import {
@@ -99,6 +100,8 @@ export interface Web2ActivationHostPort {
   chain: Web2ChainAuthority;
   /** Only the original setup or the same still-confirming transaction. */
   firstActivation?(transactionHash?: Hex): Promise<boolean>;
+  /** Whether setup recorded the registration before its block was safe. */
+  registrationMayMove?(): Promise<boolean>;
   /** Signs and atomically persists web2-private-practice-activation.json and
    * returns its canonical digest. */
   activate(
@@ -957,9 +960,7 @@ export async function createWeb2ActivationSetup(
       const regBlockHash = regReceiptMeta.blockHash.toLowerCase();
       insist(
         regReceiptMeta.transactionHash.toLowerCase() === regTxHash &&
-          normalizedTxHash !== regTxHash &&
-          receipt.blockNumber >= regBlockNumber &&
-          read.blockNumber >= regBlockNumber,
+          normalizedTxHash !== regTxHash,
         "web2_activation_configuration_mismatch",
         409,
       );
@@ -977,11 +978,28 @@ export async function createWeb2ActivationSetup(
       insist(
         regReceipt.status === "success" &&
           regReceipt.transactionHash.toLowerCase() === regTxHash &&
-          regReceipt.blockNumber === regBlockNumber &&
-          regReceipt.blockHash.toLowerCase() === regBlockHash,
+          receipt.blockNumber >= regReceipt.blockNumber &&
+          read.blockNumber >= regReceipt.blockNumber,
         "web2_activation_configuration_mismatch",
         409,
       );
+      // A registration recorded before safe can be included again elsewhere.
+      // Only its block may differ, and only once the recorded block is gone.
+      if (
+        regReceipt.blockNumber !== regBlockNumber ||
+        regReceipt.blockHash.toLowerCase() !== regBlockHash
+      ) {
+        insist(
+          (await host?.registrationMayMove?.()) === true,
+          "web2_activation_configuration_mismatch",
+          409,
+        );
+        insist(
+          await registrationBlockReplaced(chain.client, regReceiptMeta),
+          "install_chain_reorganized",
+          503,
+        );
+      }
       try {
         await canonicalReceiptTransaction(chain.client, {
           hash: regTxHash,
@@ -1475,10 +1493,20 @@ export async function createWeb2ActivationSetup(
     if (saved?.live) await journal.save({ ...saved, confirmedOnChain: false, activationPending: true, live: false });
   }
 
+  /** Offer the owner's same signed transaction again while it is missing.
+   * Returns false once there is nothing left to offer. */
+  async function resend() {
+    const saved = journal.value;
+    if (!host?.firstActivation || !chain || !saved || saved.live || !saved.activationPending || !saved.transactionHash)
+      return false;
+    return resendActivationTransaction(directory, chain.client, saved.transactionHash);
+  }
+
   return {
     snapshot,
     act,
     confirmation,
     reopen,
+    resend,
   };
 }

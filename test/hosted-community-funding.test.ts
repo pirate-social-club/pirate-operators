@@ -101,8 +101,33 @@ test("before safe the same registration may move to another block, then settles 
     { code: "settled_receipt_unavailable" });
   assert.deepEqual(await stored(), first);
 
+  // An endpoint whose head is older than the block it already showed is only
+  // behind. The registration waits, and its saved inclusion stays.
+  const behind = (receipt: string | null) => {
+    const height = BigInt(JSON.parse(receipt!).blockNumber) - 1n;
+    const client = { ...f.runtime.client, getBlock: (args: { blockTag?: string }) =>
+      f.runtime.client.getBlock((args?.blockTag === "latest" ? { blockNumber: height } : args) as never),
+    } as unknown as typeof f.runtime.client;
+    return { ...f.runtime, client };
+  };
+  const waiting = await reconcileHostedOperation(behind(first.receipt), p.e, first, "setup");
+  assert.deepEqual(waiting, { ...first, state: "dispatched", receipt: null });
+  assert.deepEqual(await stored(), first);
+  assert.equal(shown(await status()).state, "consumed");
+  // A recorded block that is still on the chain contradicts the receipt.
+  const other = await f.local.getBlock({ blockNumber: BigInt(block(first).blockNumber) - 1n });
+  await assert.rejects(reconcileHostedOperation(behind(first.receipt), p.e, { ...first, receipt: JSON.stringify({
+    ...JSON.parse(first.receipt!), blockNumber: String(other.number), blockHash: other.hash }) }, "setup"),
+    { code: "hosted_chain_reorganized" });
+  assert.deepEqual(await stored(), first);
+
   // Moved: only the block changes. No signature, send or budget follows.
   parent = await f.fork(parent, 4, [raw]);
+  // While the head is still behind the new block, only the replaced inclusion goes.
+  const { blockNumber } = await f.local.getTransactionReceipt({ hash: first.tx_hash! });
+  assert.deepEqual(await reconcileHostedOperation(
+    behind(JSON.stringify({ blockNumber: String(blockNumber) })), p.e, first, "setup"), { ...first, receipt: null });
+  assert.deepEqual(await stored(), { ...first, receipt: null });
   assert.equal(shown(await status()).state, "consumed");
   const moved = await stored();
   assert.notEqual(block(moved).blockHash, block(first).blockHash);
@@ -136,6 +161,11 @@ test("before safe the same registration may move to another block, then settles 
   assert.deepEqual(await budget(), { reserved: "0", spent: first.reservation });
   assert.equal(f.state.sendCount, 1);
   assert.equal(f.state.registrarSignatures, 1);
+
+  // A lagging head cannot take a settled registration back either.
+  await assert.rejects(reconcileHostedOperation(behind(settled.receipt), p.e, settled, "setup"),
+    { code: "hosted_chain_reorganized" });
+  assert.deepEqual(await stored(), settled);
 
   // A stale reader cannot replace settled evidence, and neither can a fork.
   assert.equal(recorded.state, "dispatched");

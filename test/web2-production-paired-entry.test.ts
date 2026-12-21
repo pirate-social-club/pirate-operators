@@ -987,6 +987,43 @@ test("production paired wizard drives consumed registration through managed atta
   assert.deepEqual(await readPrivateJSON(activationFile), updated);
   assert.equal(f.broadcasts(), 1);
 
+  // A first plan signed on inclusion keeps the block it saw. If the network
+  // then included the same registration elsewhere, attachment still recovers.
+  // Evidence recorded at safe is final.
+  const keptJournal = await readFile(f.journal, "utf8"), keptPlan = await readFile(installPlanFile, "utf8");
+  const activationFor = (draft: typeof registeredDraft) => installed.provisionSigner({ ...verifyRecord(updated, installed.trust), draftDigest: hashJson(draft) });
+  let recordedActivation = updated;
+  async function useRecordedBlock(initialSetup: boolean) {
+    const blockHash = hashText("a block the network replaced");
+    const recorded = linuxWeb2DraftFrom({ ...registeredDraft, enrollment: { ...registeredDraft.enrollment,
+      operations: registeredDraft.enrollment.operations.map(op => op.kind === "registration"
+        ? { ...op, receipt: { ...(op.receipt as object), blockHash } } : op) } });
+    const body = { ...finalPlan, draft: recorded, enrollment: {
+      ...await authenticateWeb2InstallEnrollment({ ...authority, initialSetup }, registeredDraft),
+      registrationBlockHash: blockHash } } as Web2InstallPlan;
+    // Model a separate register-first install. Its signed activation must
+    // commit to the exact same original draft as its signed install plan.
+    recordedActivation = activationFor(recorded);
+    await writeFile(activationFile, canonical(recordedActivation), { mode: 0o600 });
+    const planDigest = canonicalDigest(body), journal = JSON.parse(keptJournal) as Journal;
+    await writeFile(installPlanFile, canonical(installed.provisionSigner(body)), { mode: 0o600 });
+    await writeFile(f.journal, canonical({ ...journal, installDraft: recorded, enrollment: recorded.enrollment,
+      installPlan: { ...journal.installPlan!, planDigest,
+        summary: { ...journal.installPlan!.summary, registrationTransaction: expectedHash } },
+      observation: { ...journal.observation, planDigest } }));
+  }
+  await f.restart(() => useRecordedBlock(true));
+  assert.equal((await factory.communityStorage!.registeredAttachment!()).digest, original.attachmentDigest);
+  assert.equal((await f.send("publishing-reconcile", {})).publishing?.attached, true);
+  assert.deepEqual(await readPrivateJSON(activationFile), recordedActivation);
+  await f.restart(() => useRecordedBlock(false));
+  await assert.rejects(factory.communityStorage!.registeredAttachment!(), /install_chain_reorganized/);
+  await assert.rejects(f.send("publishing-reconcile", {}), /install_chain_reorganized/);
+  assert.equal(f.broadcasts(), 1);
+  await writeFile(activationFile, canonical(updated), { mode: 0o600 });
+  await writeFile(installPlanFile, keptPlan, { mode: 0o600 });
+  await writeFile(f.journal, keptJournal);
+
   // Replace the authorization block in the local chain. Even after a
   // successful settled restart the old approval may never be replayed.
   const retainedHeight = BigInt(approval.includedBlock);

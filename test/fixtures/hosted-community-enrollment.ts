@@ -290,6 +290,12 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       upstream.result.hash = "0x" + "d".repeat(64);
       text = JSON.stringify(upstream);
     }
+    // Anvil keeps real time between mines, but this clock only moves in mine().
+    // On a slow machine an auto-mined block could otherwise look like the future.
+    if (parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "latest") {
+      const head = JSON.parse(text).result;
+      if (head) state.clock = Math.max(state.clock, Number(head.timestamp));
+    }
     if (parsed.method === "eth_sendRawTransaction") {
       state.sendCount++;
       if (state.dropSend > 0) {

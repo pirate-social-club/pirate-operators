@@ -59,15 +59,18 @@ async function retained(directory: string, hash: Hex): Promise<Hex | null> {
 }
 
 /** Offer the network the same signed transaction again, only if it no longer
- * knows it. The signature and nonce make a second effect impossible. */
-export async function resendActivationTransaction(directory: string, client: PublicClient, hash: Hex) {
+ * knows it. Waiting for a pending transaction costs no send attempts. */
+export async function resendActivationTransaction(
+  directory: string, client: PublicClient, hash: Hex,
+): Promise<"sent" | "waiting" | false> {
   const raw = await retained(directory, hash);
-  if (!raw) return;
+  if (!raw) return false;
   try {
-    await client.getTransaction({ hash });
+    return (await client.getTransaction({ hash })).blockHash === null ? "waiting" : false;
   } catch (error) {
-    if (!(error instanceof TransactionNotFoundError)) return;
     // The next read decides. A refusal here is not evidence of failure.
+    if (!(error instanceof TransactionNotFoundError)) return "waiting";
     await client.sendRawTransaction({ serializedTransaction: raw }).catch(() => {});
+    return "sent";
   }
 }

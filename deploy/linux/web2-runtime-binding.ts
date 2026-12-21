@@ -614,6 +614,7 @@ export async function createWeb2RuntimeBinder(
       publishing: {
         chain: authority,
         grants: authority.initialSetup ? publishing.grants : publishing.settledGrants ?? publishing.grants,
+        registrationMayMove: async () => registrationRecordedOnInclusion(await originalPlan()),
         resolvePrivatePracticeRevision: () => resolvePrivatePracticeRevision(undefined, false, authority),
       },
       now: () => Math.floor(now() / 1000),
@@ -1153,7 +1154,8 @@ export async function createWeb2RuntimeBinder(
       const effectiveChain = activePpRev
         ? ownWeb2ChainAuthority({ ...settledChain, privatePracticeRevision: activePpRev })
         : settledChain;
-      await authenticateReselection(effectiveChain, draft, commitment);
+      await authenticateReselection({ ...effectiveChain,
+        registrationMayMove: registrationRecordedOnInclusion(await originalPlan()) }, draft, commitment);
       await checkCutover(prior);
       return successorFor(draft);
     },

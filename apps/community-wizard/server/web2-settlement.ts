@@ -24,6 +24,8 @@ export function createBackgroundRead(run: () => Promise<void>, everyMs = READ_MS
   }
   return {
     schedule,
+    /** Wait twice as long after each attempt that changed nothing. */
+    backOff: (attempts: number) => schedule(Math.min(everyMs * 2 ** attempts, SLOWEST_READ_MS)),
     stop() {
       stopped = true;
       clearTimeout(timer);

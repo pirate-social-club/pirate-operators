@@ -63,6 +63,8 @@ export interface Web2PublishingInputs {
   renewal?: Web2PublishingRenewal;
   /** A long-lived first-install session must stop using inclusion after settlement. */
   initialSetupPending?(): Promise<boolean>;
+  /** Whether setup recorded the registration before its block was safe. */
+  registrationMayMove?(): Promise<boolean>;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
   authenticateEnrollment?(draft: LinuxWeb2Draft, initialSetup: boolean): Promise<unknown>;
   /** Optional dynamic rev >= 2 private-practice revision binding once
@@ -196,7 +198,8 @@ export async function createWeb2PublishingSetup(
       : chain;
     await (input.publishing.authenticateEnrollment
       ? input.publishing.authenticateEnrollment(draft, initialSetup)
-      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup }, draft));
+      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup,
+          registrationMayMove: (await input.publishing.registrationMayMove?.()) === true }, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&

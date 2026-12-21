@@ -82,6 +82,7 @@ import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-produc
 import {
   authenticateWeb2Enrollment,
   type Web2ChainAuthority,
+  type Web2EnrollmentEvidence,
   type Web2HostAdmission,
   type Web2InstallPlan,
 } from "../deploy/linux/web2-profile-authority.ts";
@@ -313,6 +314,8 @@ async function startAnvil(chainId = CHAIN_ID) {
   let safeTag = "latest";
   // A provider that has forgotten one receipt.
   const forgotten = { hash: undefined as Hex | undefined, reads: 0 };
+  // A network that accepts nothing. It keeps what it was offered.
+  const offline = { on: false, offered: [] as Hex[] };
   const proxy = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
@@ -324,6 +327,13 @@ async function startAnvil(chainId = CHAIN_ID) {
         forgotten.reads++;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: null }));
+        return;
+      }
+      if (offline.on && body.includes("eth_sendRawTransaction")) {
+        const { id, params } = JSON.parse(body) as { id: number; params: [Hex] };
+        offline.offered.push(params[0]);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "offline" } }));
         return;
       }
       void fetch(rawRpcUrl, {
@@ -352,6 +362,7 @@ async function startAnvil(chainId = CHAIN_ID) {
     rpcUrl,
     rpc,
     forgotten,
+    offline,
     freezeSafe(freeze: boolean | bigint) {
       safeTag = freeze === false ? "latest" : `0x${(freeze === true ? 0n : freeze).toString(16)}`;
     },
@@ -1822,7 +1833,9 @@ for (const [quicknet, live, paid, drawing, emptySlot] of [
     await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actPrep.snapshot()!;
     assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
-    const beforeActivation = await ctx.client.getBlockNumber();
+    // A cached height can still be the one before the registration's block.
+    const beforeActivation = await ctx.client.getBlockNumber({ cacheTime: 0 });
+    assert(beforeActivation >= ctx.regReceipt.blockNumber);
     const fork = await anvil.rpc("evm_snapshot", []);
 
     const publishTxHash = await ctx.controllerWallet.sendTransaction({
@@ -2244,19 +2257,41 @@ for (const [quicknet, live, paid, drawing, emptySlot] of [
         return false;
       };
       const danceRaw = await anvil.rpc("eth_getRawTransactionByHash", [danceTxHash]);
-      const w = await openWizardHttp(installFirstPlan);
+      const publishRaw = await anvil.rpc("eth_getRawTransactionByHash", [publishTxHash]) as Hex;
+      const included = async () => (await anvil.rpc("eth_getTransactionReceipt", [publishTxHash])) !== null;
+      let w = await openWizardHttp(installFirstPlan);
       try {
         // The network replaces the activation's block and loses the transaction.
+        anvil.offline.on = true;
         assert.equal(await anvil.rpc("evm_revert", [fork]), true);
+        const lost = await anvil.rpc("evm_snapshot", []);
         await anvil.mineSync(4);
         assert(await until(async () => !(await sidecar()).live));
         assert.deepEqual(await sidecar(), { ...JSON.parse(accepted),
           live: false, activationPending: true, confirmedOnChain: false });
         assert.equal(await readFile(record, "utf8"), signed);
         assert.equal(runtimeActivateCalls, 1);
-        // The next status read offers the owner's same signed transaction again.
+        // Without any request, the Wizard offers the owner's same signed bytes
+        // a limited number of times.
+        assert(await until(async () => anvil.offline.offered.length === 6));
+        await new Promise(r => setTimeout(r, 3_000));
+        assert.deepEqual(anvil.offline.offered, Array(6).fill(publishRaw));
+        assert.equal((await sidecar()).live, false);
+        // A restart offers them again, and stops once the network has them.
+        await w.rt.close();
+        anvil.offline.on = false;
+        w = await openWizardHttp(installFirstPlan);
+        assert(await until(included));
+        assert.equal(runtimeActivateCalls, 1);
+        // If it is lost once more, the next status read also offers it.
+        await new Promise(r => setTimeout(r, 400));
+        assert.equal(await anvil.rpc("evm_revert", [lost]), true);
+        await anvil.mineSync(4);
+        await new Promise(r => setTimeout(r, 400));
+        assert.equal(await included(), false);
         assert.equal((await w.post("activation-reconcile")).status, 200);
-        assert.equal((await ctx.client.waitForTransactionReceipt({ hash: publishTxHash })).status, "success");
+        assert(await until(included));
+        assert.equal(anvil.offline.offered.length, 6);
         assert.equal(await anvil.rpc("eth_sendRawTransaction", [danceRaw]), danceTxHash);
         await anvil.mineSync(2);
         assert.equal((await w.post("activation-reconcile")).status, 200);
@@ -2438,6 +2473,46 @@ for (const [quicknet, live, paid, drawing, emptySlot] of [
       assert.equal(verifiedRegFirst.configurationRevision, 2);
     } finally {
       await wRegFirst.rt.close();
+    }
+
+    // --- 1C. The plan recorded the registration before safe, and the network
+    // then included the same transaction in another block. ---
+    const { transactionHash: _hash, registrationBlock: _block, registrationBlockHash: _blockHash,
+      safeBlock: _safe, safeBlockHash: _safeHash, ...evidence } = registerFirstPlan.enrollment as Web2EnrollmentEvidence & {
+        safeBlock: string; safeBlockHash: Hex };
+    const activateRecorded = async (blockNumber: bigint, blockHash: Hex, provisional: boolean) => {
+      const enrollment = { ...ctx.draftRegistered.enrollment, operations: ctx.draftRegistered.enrollment.operations.map(op =>
+        ({ ...op, receipt: { transactionHash: ctx.regTxHash, blockNumber: String(blockNumber), blockHash } })) };
+      const plan: Web2InstallPlan = { ...registerFirstPlan, draft: { ...ctx.draftRegistered, enrollment },
+        enrollment: { ...evidence, transactionHash: ctx.regTxHash,
+          registrationBlock: String(blockNumber), registrationBlockHash: blockHash,
+          ...(provisional ? { includedBlock: String(blockNumber), includedBlockHash: blockHash }
+            : { safeBlock: String(blockNumber), safeBlockHash: blockHash }) } as Web2EnrollmentEvidence };
+      await rm(ppActFile, { force: true });
+      await writeFile(planFile, canonical(signRecord(plan, trust, pkcs8)) + "\n", { mode: 0o600 });
+      await writeFile(wizardJournalPath, JSON.stringify(makeWizardJournal(plan, enrollment)), { mode: 0o600 });
+      await writeFile(join(wizardDir, "web2-activation-sidecar.json"), canonical({ ...savedSidecar, live: false,
+        confirmedOnChain: false, activationPending: true }) + "\n", { mode: 0o600 });
+      const w = await openWizardHttp(plan);
+      try {
+        const response = await w.post("activation-reconcile", {});
+        const signed = await readFile(ppActFile, "utf8").catch(() => null);
+        return { ...response, signed: signed !== null };
+      } finally {
+        await w.rt.close();
+      }
+    };
+    const registered = ctx.regReceipt.blockNumber;
+    const gone = hashText("a block the network replaced") as Hex;
+    const present = await ctx.client.getBlock({ blockNumber: registered - 1n });
+    const moved = await activateRecorded(registered, gone, true);
+    assert.equal(moved.status, 200, JSON.stringify(moved.json));
+    assert.equal(moved.signed, true);
+    // Evidence recorded at safe is final, and a recorded block that is still
+    // on the chain contradicts the receipt.
+    for (const [number, hash, provisional] of [[registered, gone, false], [present.number, present.hash, true]] as const) {
+      const refused = await activateRecorded(number, hash, provisional);
+      assert.deepEqual([refused.status, refused.json.code, refused.signed], [503, "install_chain_reorganized", false]);
     }
 
     // Direct unit check on authenticateWeb2Enrollment coded 503.
