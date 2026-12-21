@@ -31,6 +31,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
+import { privateDirectories } from "./private-directories.ts";
 import { applyWeb2LiveToGraph, type Web2LivePolicySelection } from "../../deploy/linux/web2-live-release.ts";
 import {
   acquireOperation,
@@ -1852,6 +1853,8 @@ export async function createDisposableInstallationFixture(
     studyBaseline?: boolean;
     /** Both generations carry the same paid Live selection and ledger. */
     paidLive?: boolean;
+    /** Media objects stored with the seeded post, before generation one restarts. */
+    seedObjects?: Record<string, string>;
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -2595,9 +2598,11 @@ export async function createDisposableInstallationFixture(
           transactionHash: publishTxHash,
           now: hosted.state.clock,
         });
+        for (const [key, body] of Object.entries(options.seedObjects ?? {})) await media.put(key, body);
       } finally {
         await seedMf.dispose();
       }
+      for (const root of [dirs.database, dirs.objects]) await privateDirectories(root);
     } finally {
       if (seedHold.listening) {
         await new Promise<void>((resolve) => seedHold.close(() => resolve()));

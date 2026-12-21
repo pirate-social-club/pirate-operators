@@ -3,6 +3,7 @@
  * - work that begins while the writer is stopping is backed up and retired;
  * - a refusal after the stop leaves the host without a way back;
  * - order pins or consumed batches do not survive the upgrade;
+ * - a purchase the server released still holds the installed upgrade;
  * - a backup from before the upgrade rewinds purchases already spent on chain. */
 import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
@@ -14,16 +15,26 @@ import { canonicalDigest, readPrivateJSON } from "../deploy/linux/installed-reco
 import { optionalWeb2Record } from "../deploy/linux/web2-runtime-binding.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import type { Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { hashJson } from "../packages/community/common.ts";
 import { createDisposableInstallationFixture, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
-
-// web2-launch.ts starts the writer under this mask, so its directories are private.
-process.umask(0o077);
 
 const community = "0x" + "aa".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${"11".repeat(32)}`).address.slice(2).toLowerCase();
 
+// Paid, then recorded by the server as too short for a replay before it started.
+const released = {
+  schema: "pirate.live-paid-release/1", communityId: community, setupId: "short", order: "nonce-short",
+  tx: "0x" + "04".repeat(32), batch: "0x" + "09".repeat(32),
+  minimumSeconds: 345_600, remainingSeconds: 3_600, observedAtMs: 1_700_000_000_000,
+};
+
 async function installation(t: TestContext) {
-  const f = await createDisposableInstallationFixture(t, { paidLive: true });
+  const f = await createDisposableInstallationFixture(t, {
+    paidLive: true,
+    seedObjects: {
+      [`live/${community}/paid-release/${hashJson(released.order).slice(2)}.json`]: JSON.stringify(released),
+    },
+  });
   const live = f.paidLive!;
   const names = (await readdir(f.dirs.database, { recursive: true })).filter(name => name.endsWith(".sqlite"));
   const sql = <T>(run: (db: DatabaseSync) => T) => {
@@ -42,6 +53,8 @@ async function installation(t: TestContext) {
     const payer = "0x" + "66".repeat(20);
     order.run(community, "sung", live.hostWallet, live.paidOwner, payer, "nonce-sung",
       "0x" + "01".repeat(32), 5, "0x" + "02".repeat(32), 0);
+    order.run(community, released.setupId, live.hostWallet, live.paidOwner, payer, released.order,
+      released.tx, 6, "0x" + "05".repeat(32), 0);
     order.run(community, "abandoned", live.hostWallet, live.paidOwner, payer, "nonce-abandoned", null, null, null, null);
     db.prepare(`INSERT INTO live_broadcasts VALUES (?,'b','sung','account',NULL,'p','s','live',?,0,NULL,1,1)`)
       .run(community, JSON.stringify({ paidAdmission: { writer: { batchId: "0x" + "03".repeat(32) } } }));

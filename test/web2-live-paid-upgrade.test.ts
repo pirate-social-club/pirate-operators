@@ -8,15 +8,18 @@
  * - an ended broadcast or an abandoned quote blocks every later upgrade;
  * - a purchase the server released as too short to start blocks them too;
  * - a damaged, foreign or inconclusive release record frees a paid order;
+ * - a record sets its own, easier, storage minimum;
+ * - one unrelated media write during the check hides a valid release;
  * - checking the state opens or changes the running writer's own database. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
@@ -24,9 +27,7 @@ import { profileDigest } from "../deploy/linux/profile-canonical.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
-
-// web2-launch.ts starts the writer under this mask, so its directories are private.
-process.umask(0o077);
+import { privateDirectories } from "./fixtures/private-directories.ts";
 
 const feedKey = "33".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${feedKey}`).address.slice(2).toLowerCase();
@@ -292,6 +293,7 @@ async function store(f: Awaited<ReturnType<typeof database>>, objects: Record<st
   } finally {
     await mf.dispose();
   }
+  await privateDirectories(f.objects);
 }
 
 test("a purchase released by its own verified record stops blocking an upgrade", async t => {
@@ -313,6 +315,8 @@ test("an unverified release never frees a paid order", async t => {
     ["another community", { [releaseKey]: JSON.stringify({ ...release, communityId: "0x" + "bb".repeat(32) }) }],
     ["unknown version", { [releaseKey]: JSON.stringify({ ...release, schema: "pirate.live-paid-release/2" }) }],
     ["enough storage left", { [releaseKey]: JSON.stringify({ ...release, remainingSeconds: 345_600 }) }],
+    ["a lower bar", { [releaseKey]: JSON.stringify({ ...release, minimumSeconds: 7_200 }) }],
+    ["a higher bar", { [releaseKey]: JSON.stringify({ ...release, minimumSeconds: 604_800, remainingSeconds: 400_000 }) }],
     ["no reading", { [releaseKey]: JSON.stringify({ ...release, remainingSeconds: undefined }) }],
     ["reading from the future", { [releaseKey]: JSON.stringify({ ...release, observedAtMs: now + 1 }) }],
     ["no batch", { [releaseKey]: JSON.stringify({ ...release, batch: "0x" + "00".repeat(32) }) }],
@@ -337,6 +341,29 @@ test("an unverified release never frees a paid order", async t => {
   const [blob] = await readdir(blobs);
   await writeFile(join(blobs, blob!), JSON.stringify(release));
   await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+});
+
+test("a release survives a brief media write but not a source that never settles", async t => {
+  const f = await database(t);
+  f.order("short", { tx });
+  await store(f, { [releaseKey]: JSON.stringify(release) });
+  const indexes = (await readdir(f.objects, { recursive: true })).filter(name => name.endsWith(".sqlite"));
+  assert(indexes.length > 0);
+  /** Keep changing the index, as other uploads do, until told to stop. */
+  const during = async (stop: Promise<unknown>, check: () => Promise<void>) => {
+    let writing = true;
+    let tick = 0;
+    void stop.then(() => { writing = false; });
+    const writes = (async () => {
+      while (writing) {
+        tick++;
+        for (const name of indexes) await utimes(join(f.objects, name), tick, tick);
+      }
+    })();
+    try { await check(); } finally { writing = false; await writes; }
+  };
+  await during(new Promise(() => {}), () => assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/));
+  await during(delay(300), () => f.check());
 });
 
 test("a release record cannot stand in for an unconfirmed payment or an open quote", async t => {

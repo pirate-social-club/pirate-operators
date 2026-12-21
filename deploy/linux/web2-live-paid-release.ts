@@ -6,31 +6,49 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../../packages/community/common.ts";
-import { listSqliteFiles, withPrivateSqliteSnapshot } from "./web2-host-inspect.ts";
+import { listSqliteFiles, Web2HostInspectError, withPrivateSqliteSnapshot } from "./web2-host-inspect.ts";
 
 export interface PaidOrder { communityId: string; setupId: string; order: string; tx: string }
 
 const SCHEMA = "pirate.live-paid-release/1";
 const KEYS = ["batch", "communityId", "minimumSeconds", "observedAtMs", "order", "remainingSeconds", "schema", "setupId", "tx"];
 const MAX_RECORD_BYTES = 4096;
+// A 72 hour replay and a 24 hour margin. The record cannot choose its own bar.
+const MINIMUM_SECONDS = 345_600;
+const SNAPSHOT_ATTEMPTS = 5;
+
+/** A busy writer can change the source during a copy. Try again briefly. */
+export async function paidLiveSnapshot<T>(path: string, field: string, read: (db: DatabaseSync) => T): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withPrivateSqliteSnapshot(path, "paid_live", field, read);
+    } catch (error) {
+      if (attempt === SNAPSHOT_ATTEMPTS || !(error instanceof Web2HostInspectError) ||
+          error.code !== "unstable_sqlite_snapshot") throw error;
+      await delay(200);
+    }
+  }
+}
 
 function conclusive(value: unknown, paid: PaidOrder, now: number) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  const { minimumSeconds: minimum, remainingSeconds: remaining, observedAtMs: observed } = r;
+  const { remainingSeconds: remaining, observedAtMs: observed } = r;
   return Object.keys(r).sort().join(",") === KEYS.join(",") && r.schema === SCHEMA &&
     r.communityId === paid.communityId && r.setupId === paid.setupId && r.order === paid.order && r.tx === paid.tx &&
     typeof r.batch === "string" && /^0x(?!0{64}$)[0-9a-f]{64}$/.test(r.batch) &&
-    typeof minimum === "number" && Number.isSafeInteger(minimum) &&
-    typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining < minimum &&
+    r.minimumSeconds === MINIMUM_SECONDS &&
+    typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining < MINIMUM_SECONDS &&
     typeof observed === "number" && Number.isSafeInteger(observed) && observed > 0 && observed <= now;
 }
 
 async function released(objectsRoot: string, scope: string, files: string[], paid: PaidOrder, now: number) {
   const key = `live/${paid.communityId}/paid-release/${hashJson(paid.order).slice(2)}.json`;
   const rows: Record<string, unknown>[] = [];
-  for (const file of files) rows.push(...await withPrivateSqliteSnapshot(file, "paid_release", "objects", db =>
+  for (const file of files) rows.push(...await paidLiveSnapshot(file, "objects", db =>
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_mf_objects'").get()
       ? db.prepare("SELECT blob_id, size, etag FROM _mf_objects WHERE key=?").all(key).map(row => ({ ...row })) : []));
   const [row] = rows;
@@ -51,7 +69,7 @@ export async function allPaidOrdersReleased(
 ): Promise<boolean> {
   if (!orders.length) return true;
   try {
-    const files = await listSqliteFiles(objectsRoot, "paid_release", "objects");
+    const files = await listSqliteFiles(objectsRoot, "paid_live", "objects");
     for (const paid of orders) if (!await released(objectsRoot, scope, files, paid, now)) return false;
     return true;
   } catch {

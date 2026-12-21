@@ -4,17 +4,15 @@
  * quote is not detected here; its row stays in place for the successor. */
 import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
-import { setTimeout as delay } from "node:timers/promises";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { listSqliteFiles, Web2HostInspectError, withPrivateSqliteSnapshot } from "./web2-host-inspect.ts";
-import { allPaidOrdersReleased, type PaidOrder } from "./web2-live-paid-release.ts";
+import { listSqliteFiles } from "./web2-host-inspect.ts";
+import { allPaidOrdersReleased, paidLiveSnapshot, type PaidOrder } from "./web2-live-paid-release.ts";
 import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_live_paid_state_unavailable";
 const APPLICATION_TABLES = ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"];
-const SNAPSHOT_ATTEMPTS = 5;
 
 function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: number) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
@@ -47,19 +45,6 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
   return { refusal: undefined, purchases, quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, now) };
 }
 
-/** A busy writer can change the source during a copy. Try again briefly. */
-async function snapshot<T>(path: string, read: (db: DatabaseSync) => T): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await withPrivateSqliteSnapshot(path, "paid_live", "database", read);
-    } catch (error) {
-      if (attempt === SNAPSHOT_ATTEMPTS || !(error instanceof Web2HostInspectError) ||
-          error.code !== "unstable_sqlite_snapshot") throw error;
-      await delay(200);
-    }
-  }
-}
-
 export async function requireSettledPaidLive(
   policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph">, now: number,
 ): Promise<void> {
@@ -78,7 +63,7 @@ export async function requireSettledPaidLive(
     assert(Number.isSafeInteger(now) && now > 0 && database, UNAVAILABLE);
     const found = [];
     for (const path of await listSqliteFiles(database, "paid_live", "database")) {
-      const result = await snapshot(path, db => inspect(db, live, feedOwner, now));
+      const result = await paidLiveSnapshot(path, "database", db => inspect(db, live, feedOwner, now));
       if (result) found.push(result);
     }
     assert(found.length === 1, UNAVAILABLE);
