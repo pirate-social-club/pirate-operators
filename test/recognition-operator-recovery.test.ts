@@ -1,0 +1,208 @@
+// How an operator resolution could go wrong:
+//  1. a readable non-answer (2004) or a lost lookup blocks every community for good
+//  2. the refused song stays pending in its community, or its creator is locked out
+//  3. an uncertain upload, or altered evidence, is treated as harmless
+//  4. a worker or second operator moves between the review and the write
+//  5. a late reply changes a song that was already refused
+//  6. resolution contacts the provider or loses an answer, a charge or an event
+import assert from "node:assert/strict";
+import test from "node:test";
+import { hashText } from "../packages/community/common.ts";
+import { loadJob } from "../packages/community/publication-store.ts";
+import { inspectRecognition, resolveRecognition } from "../packages/recognition/operator-recovery.ts";
+import { lookupRepeat } from "../packages/recognition/original-identification.ts";
+import { ReservationStore, type OriginalCall } from "../packages/recognition/reservation-store.ts";
+import { database } from "../harness/managed-install-cloud.ts";
+import { recognitionRecovery } from "../harness/recognition-recovery-cli.ts";
+import { drive } from "./recognition-reservation-helpers.ts";
+import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
+
+const wrong = `0x${"1".repeat(64)}`;
+/** The operator command over the remote D1 adapter, backed by the local database. */
+async function operator(s: StallFixture) {
+  const db = database(async wire => {
+    const entries = "batch" in wire ? wire.batch : [wire];
+    const results = await s.f.db.batch(entries.map(x => s.f.db.prepare(x.sql).bind(...x.params)));
+    return results.map(r => ({ ...r, meta: { ...r.meta, served_by_primary: true } }));
+  });
+  const row = (await s.read("installation"))[0]!;
+  const journal = { epoch: String(row.journal_epoch), restoreAnchorSha256: String(row.restore_anchor_sha256) } as Parameters<typeof recognitionRecovery>[2]["journal"];
+  const run = (action: string, reviewed: { reservation?: string; evidence?: string } = {}, profile: { namespace: string; sha256: string } = s.f.profile) =>
+    recognitionRecovery(action, db, { profile, journal }, reviewed, s.now()) as Promise<Record<string, unknown>>;
+  return { run, inspect: () => run("recognition-inspect") };
+}
+const inspect = async (s: StallFixture) => await inspectRecognition(s.f.db, s.f.profile.namespace, s.now()) as Record<string, string>;
+const resolve = (s: StallFixture, seen: Record<string, unknown>, db = s.f.db) =>
+  resolveRecognition(db, s.f.profile.namespace, { reservationId: String(seen.reservationId), evidenceSha256: String(seen.evidenceSha256) }, s.now());
+const unchangedAfter = async (s: StallFixture, work: () => Promise<unknown>, code: string) => {
+  const before = await s.saved();
+  await assert.rejects(work, { code });
+  assert.deepEqual(await s.saved(), before);
+};
+
+test("a reviewed code 2004 is refused, reopens the service for every community and leaves its creator free to submit again", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.identify.push(Response.json({ status: { code: 2004 } }));
+    const song = await s.song(0), other = await s.song(1, "distinct"), op = await operator(s);
+    await s.f.runShared(song.id);
+    // A repeat would be due by now, inside the owner's one-hour window.
+    s.clock.offset += minutes(2);
+    await s.f.runShared(song.id);
+    await s.f.runShared(other.id);
+    assert.equal(s.sent.identifies, 1);
+    assert.equal(await s.gate(), song.id);
+    const seen = await op.inspect(), before = await s.saved(), sent = { ...s.sent };
+    assert.deepEqual([seen.status, seen.reason, seen.reservationId, seen.answerStatus], ["resolvable", "identification_inconclusive", song.id, 200]);
+    const reviewed = { reservation: song.id, evidence: String(seen.evidenceSha256) };
+    await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, evidence: wrong }), "recognition_recovery_evidence_changed");
+    await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, reservation: other.id }), "recognition_recovery_evidence_changed");
+    await unchangedAfter(s, () => op.run("recognition-resolve", reviewed, { ...s.f.profile, sha256: wrong }), "recognition_recovery_installation_changed");
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    assert.deepEqual(s.sent, sent, "resolution sends nothing to the provider");
+    const after = await s.saved();
+    for (const table of ["original_calls", "quota_charges", "recordings", "events", "publications"]) assert.deepEqual(after[table], before[table], table);
+    assert.equal((await inspect(s)).status, "clear");
+    const status = await s.status(song);
+    assert.deepEqual([status.state, status.recordingId, status.postingSha256], ["recognition_original_unresolved", null, null]);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    const job = await drive(s.f, song.jobId, 0, 5);
+    assert.equal(job.phase, "failed");
+    const view = await (await song.app.call("/api/jobs/" + encodeURIComponent(song.jobId), { headers: { cookie: song.session.cookie } })).json() as Record<string, unknown>;
+    assert.deepEqual([view.phase, view.errorCode, view.resumable, view.catalog], ["failed", "recognition_original_unresolved", false, undefined]);
+    const again = await s.song(0);
+    assert.notEqual(again.id, song.id);
+    assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
+    assert.equal((await s.reservation(song.id)).state, "held");
+  } finally { await s.f.dispose(); }
+});
+
+test("a lost lookup can be refused only after nothing is in flight, and a late reply cannot change it", { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    let reply!: (response: Response) => void, arrived!: () => void;
+    const inFlight = new Promise<void>(done => { arrived = done; });
+    s.identify.push(() => new Promise<Response>(done => { reply = done; arrived(); }));
+    const song = await s.song(), worker = s.f.runShared(song.id);
+    await Promise.race([inFlight, worker]);
+    const early = await inspect(s);
+    assert.deepEqual([early.status, early.reason], ["automatic", "identification_in_flight"]);
+    await unchangedAfter(s, () => resolve(s, early), "recognition_recovery_not_resolvable");
+    s.clock.offset += minutes(10);
+    const seen = await inspect(s);
+    assert.deepEqual([seen.status, seen.reason], ["resolvable", "identification_unanswered"]);
+    await resolve(s, seen);
+    const refused = await s.saved();
+    reply(Response.json({ status: { code: 1001 } }));
+    await worker;
+    await s.f.runShared(song.id);
+    assert.deepEqual(await s.saved(), refused);
+    assert.equal(await s.gate(), null);
+    assert.equal(s.sent.uploads, 0);
+  } finally { await s.f.dispose(); }
+});
+
+test("a worker or another operator that moves first wins", { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(html(503));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    assert.equal((await inspect(s)).reason, "identification_repeating");
+    s.clock.offset += minutes(60);
+    const seen = await inspect(s);
+    assert.equal(seen.reason, "identification_unavailable");
+    // A worker journals its repeat after the resolution has read, before it writes.
+    const store = new ReservationStore(s.f.db, s.f.profile.namespace), call = await s.call(song.id) as unknown as OriginalCall, due = lookupRepeat(call, s.now());
+    assert.ok(due.kind === "due");
+    const repeat = store.repeat(song.id, call, due.attempts, s.now());
+    const raced = new Proxy(s.f.db, { get(target, key) {
+      if (key === "batch") return async (list: D1PreparedStatement[]) => { await repeat.dispatching(); return target.batch(list); };
+      const value = Reflect.get(target, key) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await assert.rejects(resolve(s, seen, raced), { code: "recognition_recovery_evidence_changed" });
+    assert.equal(await s.gate(), song.id);
+    assert.equal((await s.reservation(song.id)).state, "identification_unknown");
+    await repeat.release();
+    assert.deepEqual(await s.call(song.id), call);
+    const results = await Promise.all([resolve(s, seen), resolve(s, seen)]);
+    assert.equal(results[0]!.dispositionSha256, results[1]!.dispositionSha256);
+    assert.equal(await s.gate(), null);
+  } finally { await s.f.dispose(); }
+});
+
+test("an upload the provider definitely refused is resolved without deleting anything, and the same audio can be enrolled later", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.upload.push(html(422));
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    const recording = (await s.read("recordings"))[0]!, events = await s.read("events"), op = await operator(s);
+    assert.equal(recording.state, "failed");
+    const seen = await op.inspect();
+    assert.deepEqual([seen.status, seen.reason], ["resolvable", "upload_rejected"]);
+    const reviewed = { reservation: song.id, evidence: String(seen.evidenceSha256) };
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    const after = await s.read("events");
+    assert.deepEqual(after.slice(0, events.length), events);
+    assert.deepEqual(after.slice(events.length).map(e => e.kind), ["recovery:upload_rejected", "deleted"]);
+    assert.equal((await s.read("recordings"))[0]!.state, "deleted");
+    assert.equal((await s.status(song)).state, "recognition_original_unresolved");
+    const job = await drive(s.f, song.jobId, 0, 5);
+    assert.equal(job.phase, "failed");
+    assert.equal((await drive(s.f, (await s.song()).jobId)).phase, "published");
+    assert.deepEqual([s.sent.uploads, s.sent.deletes], [2, 0]);
+    assert.equal((await loadJob(song.app.f.community.db, song.jobId)).phase, "failed");
+  } finally { await s.f.dispose(); }
+});
+
+for (const [name, answer, alter] of [
+  ["an upload with no answer", () => new Error("simulated lost upload"), null],
+  ["an upload answered with a server error", () => html(502), null],
+  ["an upload answered with a conflict", () => html(409), null],
+  ["a refused upload whose saved answer was altered", () => html(422),
+    "UPDATE shared_recognition_events SET evidence_json=json_set(evidence_json,'$.receipt.body','changed') WHERE kind='receipt:upload'"],
+  ["a refused upload with an earlier unanswered one", () => html(422),
+    `UPDATE shared_recognition_events SET kind='upload_unknown',evidence_json='{"attempt":0}' WHERE kind='receipt:lookup'`],
+] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.upload.push(answer());
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    if (alter) await s.f.db.prepare(alter).run();
+    s.clock.offset += minutes(120);
+    const seen = await inspect(s);
+    assert.deepEqual([seen.status, seen.reason, seen.reservationId], ["blocked", "catalog_effect_uncertain", song.id]);
+    await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
+    assert.equal(s.sent.uploads, 1);
+  } finally { await s.f.dispose(); }
+});
+
+for (const [name, answer, alter, reason] of [
+  ["an ambiguous match", { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
+  ["an altered answer", { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
+  ["an answer from another request", { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
+  ["an answer older than the catalog", { status: { code: 1001 } }, "UPDATE shared_recognition_catalog_revision SET revision=revision+1", "catalog_changed"],
+] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(Response.json(answer));
+    const song = await s.song();
+    if (reason === "catalog_changed") {
+      // The answer was saved, then the worker died before acting on it.
+      const store = new ReservationStore(s.f.db, s.f.profile.namespace), start = await store.begin(song.intent, { service: 100, community: 60 });
+      await store.dispatch(song.id, start.operation_id, start.request_sha256, s.now());
+      const body = JSON.stringify(answer);
+      await store.received(song.id, start.operation_id, { status: 200, contentType: "application/json", requestId: null, body, bodySha256: hashText(body) });
+    } else await s.f.runShared(song.id);
+    if (alter) await s.f.db.prepare(alter).run();
+    s.clock.offset += minutes(120);
+    const seen = await inspect(s);
+    assert.deepEqual([seen.status, seen.reason], ["blocked", reason]);
+    await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
+  } finally { await s.f.dispose(); }
+});

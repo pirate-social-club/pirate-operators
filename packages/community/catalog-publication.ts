@@ -2,6 +2,7 @@ import { canonical, hashJson, insist, object } from "./common.ts";
 import { catalogObligation, retainCatalogChainReceipt, retainCatalogPosting } from "./catalog-outbox.ts";
 import { canonicalPosting, readCanonicalIntent, sharedIntentAuthority, type CanonicalIntentPorts } from "../recognition/canonical-intent.ts";
 import { reservationClient } from "../recognition/reservation-client.ts";
+import { originalRefusals } from "../recognition/reservation-receipt.ts";
 import { preparedOperation, type OperationResult, type Reconciliation } from "./publication.ts";
 import { parseTransaction } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
@@ -25,8 +26,8 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
     const live=await ports.db.withSession('first-primary').prepare(`SELECT e.request_hash,e.prepared_json FROM external_operations e
       JOIN publication_jobs j ON j.job_id=e.job_id WHERE e.operation_id=? AND e.job_id=? AND j.phase=? AND j.lease_token=? AND j.lease_until>?
       AND (e.status IN ('prepared','running','uncertain','confirmed') OR
-        (e.status='failed' AND e.step='catalog_reserve' AND e.result_json=? AND e.error_code='recognition_music_match'))`)
-      .bind(operation.operation_id,p.jobId,operation.step,lease,Date.now(),operation.status==='failed'?operation.result_json:null).first<{request_hash:string;prepared_json:string|null}>();
+        (e.status='failed' AND e.step='catalog_reserve' AND e.result_json=? AND e.error_code IN (${originalRefusals.map(()=>'?').join(',')})))`)
+      .bind(operation.operation_id,p.jobId,operation.step,lease,Date.now(),operation.status==='failed'?operation.result_json:null,...originalRefusals).first<{request_hash:string;prepared_json:string|null}>();
     insist(live?.request_hash===operation.request_hash&&live.prepared_json===operation.prepared_json,"publication_lease_lost",409);
   };
   const client=reservationClient({profile:config.policies.recognition,publisher:ports.publisher,now:ports.now,transport:async(request)=>{
@@ -60,7 +61,7 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
         const evidence=await client.statusEvidence(p);
         if(evidence.payload.purpose==='reservation_absent')return {kind:'absent',proof:canonical({request:evidence.request,receipt:evidence.receipt})};
         r=evidence.payload;
-        if(r.purpose==="accepted_intent" && r.state==="recognition_music_match" &&
+        if(r.purpose==="accepted_intent" && originalRefusals.includes(r.state) &&
           r.recordingId===null && r.recordingState===null && r.postingSha256===null && r.publicationSha256===null) {
           const value={reservationId:r.reservationId,intentSha256:r.intentSha256,state:r.state};
           return {kind:"rejected",code:r.state,providerId:hashJson(value),value};

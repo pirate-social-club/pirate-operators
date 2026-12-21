@@ -4,6 +4,9 @@ import { bytes32, exact, hashJson, insist, integer, object, text } from "../comm
 import { type RecognitionProfile, recognitionProfile } from "./intent.ts";
 const domain={name:"Pirate Accepted Intent Reservation",version:"1"} as const;
 const types={Reservation:[{name:"payloadSha256",type:"bytes32"}]} as const;
+/** Terminal refusals of the original identification, as signed in `state`. */
+export const ORIGINAL_UNRESOLVED="recognition_original_unresolved";
+export const originalRefusals:readonly string[]=["recognition_music_match",ORIGINAL_UNRESOLVED];
 export interface ReservationReceipt {
   schema:"pirate.recognition-reservation-receipt/1";
   purpose:"accepted_intent" | "posting_bound" | "publication_promoted" | "reservation_absent";

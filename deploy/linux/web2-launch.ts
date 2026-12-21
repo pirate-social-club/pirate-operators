@@ -6,7 +6,7 @@ import { constants, existsSync, readFileSync } from "node:fs";
 import { open, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { request } from "node:http";
+import { initializeWeb2Socket } from "./web2-initialize.ts";
 import { randomBytes } from "node:crypto";
 import { createPublicClient, http } from "viem";
 import {
@@ -105,54 +105,6 @@ async function writeExclusive(path: string, value: string) {
     await file.sync();
   } finally {
     await file.close();
-  }
-}
-async function privateReady(socketPath: string) {
-  const deadline = Date.now() + 20000;
-  for (;;) {
-    try {
-      return await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const req = request(
-          {
-            socketPath,
-            path: "/initialize",
-            method: "POST",
-            agent: false,
-            timeout: Math.max(2000, Math.min(15000, deadline - Date.now())),
-          },
-          (res) => {
-            let body = "";
-            res.on("data", (chunk) => {
-              body += String(chunk);
-              if (body.length > 65536)
-                req.destroy(Error("web2_initialize_response_limit"));
-            });
-            res.once("error", reject);
-            res.once("end", () => {
-              try {
-                assert(res.statusCode === 200, "web2_initialize_http_non_200");
-                resolve(JSON.parse(body));
-              } catch (e) {
-                reject(e);
-              }
-            });
-          },
-        );
-        req.once("error", reject);
-        req.once("timeout", () =>
-          req.destroy(Error("web2_initialize_request_timeout")),
-        );
-        req.end();
-      });
-    } catch (error) {
-      // Retry only absence before listener creation; failed initialization is terminal.
-      if (
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        Date.now() >= deadline
-      )
-        throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
   }
 }
 
@@ -864,7 +816,7 @@ async function launch(
         JSON.stringify(identity) + "\n",
       );
       progress.step = "initialize-request";
-      const reply = await privateReady(socket);
+      const reply = await initializeWeb2Socket(socket);
       progress.step = "initialize-reply";
       assert(
         reply.initialized === true &&
