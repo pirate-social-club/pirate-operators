@@ -137,7 +137,7 @@ test(
 );
 
 test(
-  "Web2 installation authenticates the original safe enrollment and refuses changed source, configuration or stale evidence",
+  "Web2 installation authenticates the original enrollment and refuses changed source, configuration or stale evidence",
   { timeout: 120000 },
   async (t) => {
     const f = await installationAuthorityFixture();
@@ -145,24 +145,45 @@ test(
     const original = await authenticateWeb2Enrollment(f.authority, f.draft);
     assert.equal(original.transactionHash, f.chain.original.transactionHash);
     assert.equal(original.configurationRevision, 1);
-    assert.equal(
-      (
-        await f.chain.client.getTransactionReceipt({
-          hash: original.transactionHash,
-        })
-      ).status,
-      "success",
-    );
     assert.ok("includedBlock" in original);
-    const safe = await f.chain.client.getBlock({
+    const observed = await f.chain.client.getTransactionReceipt({
+      hash: original.transactionHash,
+    });
+    assert.equal(observed.status, "success");
+    const evidence = {
+      transactionHash: original.transactionHash,
+      transactionIndex: observed.transactionIndex,
+      blockHash: observed.blockHash,
+      blockNumber: String(observed.blockNumber),
+    };
+    const pinned = structuredClone(f.draft);
+    pinned.enrollment.operations[0]!.receipt = evidence;
+    assert.equal(
+      (await authenticateWeb2Enrollment(f.authority, pinned)).transactionHash,
+      original.transactionHash,
+    );
+    for (const mutation of [
+      { transactionHash: "0x" + "ff".repeat(32) },
+      { transactionIndex: observed.transactionIndex + 1 },
+      { blockHash: "0x" + "ff".repeat(32) },
+      { blockNumber: String(observed.blockNumber + 1n) },
+    ]) {
+      const changed = structuredClone(f.draft);
+      changed.enrollment.operations[0]!.receipt = { ...evidence, ...mutation };
+      await assert.rejects(
+        authenticateWeb2Enrollment(f.authority, changed),
+        /install_chain_reorganized/,
+      );
+    }
+    const head = await f.chain.client.getBlock({
       blockNumber: BigInt(original.includedBlock),
     });
-    f.setNow(safe.timestamp + 600n);
+    f.setNow(head.timestamp + 600n);
     assert.equal(
       (await authenticateWeb2Enrollment(f.authority, f.draft)).transactionHash,
       original.transactionHash,
     );
-    f.setNow(safe.timestamp + 601n);
+    f.setNow(head.timestamp + 601n);
     await assert.rejects(
       authenticateWeb2Enrollment(f.authority, f.draft),
       /install_directory_unavailable/,

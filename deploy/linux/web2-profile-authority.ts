@@ -356,12 +356,15 @@ export async function authenticateWeb2Enrollment(
   // A consumed hosted receipt names a specific inclusion. A reorg must not
   // silently move it to a new block. Recovery only has a transaction locator.
   const witness = object(original.receipt);
-  if (Object.hasOwn(witness, "blockHash") || Object.hasOwn(witness, "blockNumber"))
-    insist(
-      witness.blockHash === receipt.blockHash && witness.blockNumber === String(receipt.blockNumber),
-      "install_chain_reorganized",
-      503,
-    );
+  const pinned = Object.hasOwn(witness, "blockHash") || Object.hasOwn(witness, "blockNumber");
+  insist(
+    (!Object.hasOwn(witness, "transactionHash") || witness.transactionHash === expectedHash) &&
+      (!Object.hasOwn(witness, "transactionIndex") || witness.transactionIndex === receipt.transactionIndex) &&
+      (!pinned || (witness.blockHash === receipt.blockHash &&
+        witness.blockNumber === String(receipt.blockNumber))),
+    "install_chain_reorganized",
+    503,
+  );
   let tx: Awaited<
     ReturnType<typeof canonicalReceiptTransaction>
   >["transaction"];
