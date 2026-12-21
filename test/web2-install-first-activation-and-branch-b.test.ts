@@ -1548,8 +1548,15 @@ for (const [quicknet, live, paid] of [
         controller: ctx.configRev1.controller,
         enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
         expiresAt: String(ctx.enrollmentRecord.expiresAt),
-        safeBlock: String(ctx.regReceipt.blockNumber),
-        safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        // The stalled-head case signs the initial inclusion record. The
+        // three Quicknet variants retain their original settled records.
+        ...(quicknet ? {
+          safeBlock: String(ctx.regReceipt.blockNumber),
+          safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        } : {
+          includedBlock: String(ctx.regReceipt.blockNumber),
+          includedBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        }),
         observedAt: String(Math.floor(Date.now() / 1000)),
         configurationRevision: 1,
         configurationSha256: canonicalDigest(ctx.configRev1),
@@ -1749,6 +1756,7 @@ for (const [quicknet, live, paid] of [
     });
     try {
 
+    assert.equal(prod.binding.chain.initialSetup, !quicknet);
     // Prepare real Approval 4 batch and execute both calls on Anvil.
     const actPrep = await createWeb2ActivationSetup(wizardDir, {
       activation: {
