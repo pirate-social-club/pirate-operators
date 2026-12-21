@@ -168,7 +168,8 @@ export async function verifySharedBinding(
     ...graph.secretBindings.map(b => b.path),
     ...selections.flatMap(selection => {
       const operator = selection?.learning?.karaokeOperator;
-      return [operator?.signerKeyFile, operator?.operatorKeyFile, selection?.dance?.publisherKeyFile];
+      return [operator?.signerKeyFile, operator?.operatorKeyFile, selection?.dance?.publisherKeyFile,
+        selection?.rewards?.drawingKeyFile];
     }),
     ...(telegram?.enabled ? [
       telegram.speech?.mode === "direct-endpoint" ? telegram.speech.apiKeyFile : undefined,

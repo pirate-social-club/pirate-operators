@@ -36,6 +36,7 @@ import {
   applyWeb2PrivatePracticeToGraph,
   assertQuicknetTokenAlias,
   buildWeb2PrivatePracticeFromPolicy,
+  DRAWING_KEY_BINDING,
   WEB2_DANCE_RENDERER_ACTOR_MODULE,
   WEB2_OPERATOR_ACTOR_MODULE,
   web2PrivatePracticeRevisionBinding,
@@ -88,6 +89,7 @@ const PRIVATE_PRACTICE_APPLICATION_BINDING_NAMES = new Set([
 const PRIVATE_PRACTICE_SECRET_BINDING_NAMES = new Set([
   "KARAOKE_SIGNER_PRIVATE_KEY",
   "DANCE_PUBLISHER_PRIVATE_KEY",
+  DRAWING_KEY_BINDING,
 ]);
 
 const PRIVATE_PRACTICE_ACTOR_MODULES = new Set<string>([

@@ -9,6 +9,9 @@ export interface RewardsProfile {
   decimals: number;
   operatorWallet: string;
   payoutWallet: string;
+  /** Opt-in for a new Quicknet program: the service-held sender of its draw
+   * anchors. Never the sign-in or payout wallet. Absent, the operator sends. */
+  drawingWallet?: string;
   ticketWallet: string;
   veryAppId: string;
   rpcUrl: string;

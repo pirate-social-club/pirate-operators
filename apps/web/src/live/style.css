@@ -24,6 +24,10 @@
 @source "./rewards.tsx";
 @source "./wallet-page.tsx";
 @source "./reward-operator.tsx";
+@source "./reward-group-panel.tsx";
+@source "./reward-payment-panel.tsx";
+@source "./live-broadcast-mount.tsx";
+@source "./live-payment-status.tsx";
 @source "../study/";
 @source "../ui/";
 @source "../dance/";

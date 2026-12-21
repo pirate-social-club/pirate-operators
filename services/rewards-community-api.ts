@@ -25,6 +25,7 @@ import {
   type PaymentRow,
 } from "../packages/rewards/store.ts";
 import { RewardOffers, offerView } from "../packages/rewards/offers.ts";
+import { ManagedDrawings } from "../packages/rewards/drawings.ts";
 import { requiresRewardClosure } from "../packages/rewards/closure.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
@@ -203,6 +204,30 @@ export async function rewardsCommunityApi(
   }
   if (path.startsWith("/api/operator/rewards")) {
     insist(isOperator, "reward_operator_required", 403);
+    // The profile opts in, never the request. Only then does the service sign.
+    const managed = ports.profile.drawingWallet !== undefined;
+    if (path === "/api/operator/rewards/drawings") {
+      insist(managed, "reward_route_not_found", 404);
+      insist(request.method === "GET" || request.method === "POST", "method_not_allowed", 405);
+      insist(ports.sources, "reward_sources_not_qualified", 503);
+      const drawings = new ManagedDrawings(store, ports.sources, ports.now);
+      if (request.method === "GET") return reply(await drawings.status());
+      const body = await jsonBody(request);
+      if (body.action === "open") {
+        exact(body, ["action", "offerId", "songKey", "opensAt", "cutoffAt"]);
+        const songKey = bytes32(body.songKey);
+        return reply(await drawings.open({
+          offerId: text(body.offerId, 128), songKey,
+          opensAt: integer(body.opensAt, 0, Number.MAX_SAFE_INTEGER),
+          cutoffAt: integer(body.cutoffAt, 0, Number.MAX_SAFE_INTEGER),
+        }, async () => (await (ports.songs?.() ?? Promise.resolve([])))
+          .some((song) => song.songKey === songKey)));
+      }
+      exact(body, ["action", "offerId"]);
+      insist(body.action === "close" || body.action === "recover" || body.action === "settle",
+        "invalid_reward_drawing_action");
+      return reply(await drawings.act(body.action, text(body.offerId, 128)));
+    }
     if (path === "/api/operator/rewards") {
       get();
       const [offers, paymentRows, ready, inventory, funding] =
@@ -362,6 +387,7 @@ export async function rewardsCommunityApi(
           );
       return reply({
         closeReadiness,
+        ...(managed ? { managedDrawings: true } : {}),
         offers: viewedOffers,
         // What a new offer accepts when the operator names no sources.
         resultSources: ports.sources?.resultSources ?? null,
@@ -476,6 +502,8 @@ export async function rewardsCommunityApi(
       if (action === "reconcile") return reply(await payments.reconcile(id));
       return reply(await payments.cancelPrepared(id));
     }
+    // A managed pair has one writer. The attended offer routes are not a second one.
+    insist(!managed, "reward_drawing_managed", 409);
     insist(ports.sources, "reward_sources_not_qualified", 503);
     const offers = new RewardOffers(store, ports.sources, ports.now);
     const group = ports.profile.mode === "quicknet-6343";

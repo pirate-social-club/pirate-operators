@@ -1,6 +1,7 @@
 import type { Address } from "viem";
 import { CommunityError, insist } from "../packages/community/common.ts";
 import type { RewardChain, RewardSources } from "../packages/rewards/contracts.ts";
+import { drawingAuthority, drawingSender, drawingSigner } from "../packages/rewards/drawing-sender.ts";
 import { groupAnchors } from "../packages/rewards/group-anchors.ts";
 import { quicknetReader } from "../packages/rewards/quicknet.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -15,7 +16,12 @@ type Input = Pick<Web2SongRewardSourcesBaseInput, "config" | "db" | "profile"> &
 export type QuicknetKaraokeReader = (input: Input) => Parameters<typeof quicknetKaraokeClosure>[1];
 
 export function quicknetRewards(
-  input: Input & { recheckAuthority(): Promise<void> },
+  input: Input & {
+    recheckAuthority(): Promise<void>;
+    /** Read once per signature. Only a profile with a drawing wallet uses it. */
+    drawingKey?(): string | undefined;
+    now?: () => number;
+  },
   chain: RewardChain, reader?: QuicknetKaraokeReader, request?: typeof fetch,
 ): RewardSources {
   insist(reader, "reward_karaoke_cutoff_unavailable", 503);
@@ -24,6 +30,12 @@ export function quicknetRewards(
     typeof cutoff.publishedAt === "function", "reward_karaoke_cutoff_unavailable", 503);
   const profile = input.profile;
   const closure = quicknetKaraokeClosure(input, cutoff);
+  // Without a key every read, claim and settlement still works. Only prepare refuses.
+  const sender = profile.drawingWallet === undefined ? undefined : drawingSender(profile, {
+    authorize: drawingAuthority(input.db, profile),
+    sign: drawingSigner(profile.drawingWallet, () => input.drawingKey?.()),
+    now: input.now,
+  }, request);
   const refused = async (): Promise<never> => {
     throw new CommunityError("reward_quicknet_provider_refused", 503);
   };
@@ -40,6 +52,7 @@ export function quicknetRewards(
     },
     quicknet: {
       chain, ...groupAnchors(profile, request),
+      ...(sender ? { drawingSender: sender } : {}),
       verifyRound: quicknetReader(profile, relaySignature(request), request),
     },
     purchase: refused, winnings: refused, qualifiers: refused,
