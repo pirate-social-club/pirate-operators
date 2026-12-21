@@ -41,11 +41,13 @@ async function until(condition: () => boolean | Promise<boolean>) {
 function beeFixture() {
   const files = new Map<string, Uint8Array>(), chunks = new Map<string, Uint8Array>();
   const feeds: Uint8Array[] = [], started: string[] = [], ack: string[] = [];
-  const history: string[] = [];
+  // Everything a feed POST puts on the wire: signer, slot, signature and body.
+  const history: string[] = [], wire: string[] = [];
   const control = {
     beforeFile: async (_digest: string) => {},
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
+    beforeChunk: async (): Promise<Response|void> => {},
     unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, hideChunks:false,
   };
   const missing = () => Response.json({ message:"not found", code:404 }, {status:404});
@@ -75,6 +77,7 @@ function beeFixture() {
         const signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
         if (!signer || !id || !/^[a-f0-9]{130}$/i.test(signature)) return refuse();
         const address = keccak256(("0x" + id + signer) as Hex).slice(2);
+        wire.push([signer,id,signature,sha(body)].join("/"));
         // Keep the caller's signal alive through a delayed reply. The
         // temporary Request can be collected after its body has been read.
         return control.soc(init?.signal ?? request.signal,async()=>{
@@ -105,12 +108,14 @@ function beeFixture() {
     if ((kind !== "bzz" && kind !== "chunks") || !key) return refuse();
     if (kind === "chunks") {
       control.exactReads++;
+      const fault = await control.beforeChunk();
+      if (fault) return fault;
       if (control.hideChunks) return missing();
     }
     const value = (kind === "bzz" ? files : chunks).get(key);
     return value ? new Response(value.slice(), {headers:{"content-type":"application/octet-stream"}}) : missing();
   };
-  return { files, feeds, history, control, send, started, ack };
+  return { files, feeds, history, wire, control, send, started, ack };
 }
 
 // Install the fixture before loading Bee. Even a module that caches fetch
@@ -1212,4 +1217,201 @@ test("paid ingest: changing the master retains each version once and refuses unk
   const objects=await f.media.list({prefix:"live/"+f.view.communityId+"/broadcast/"+f.view.id+"/"});
   assert.equal(objects.objects.filter(o=>o.key.endsWith("/master.m3u8")).length,2);
   assert.equal((await f.journal()).filter(e=>e.kind==="master").length,2);
+});
+
+// Failure modes covered below: the POST never lands, lands late, is refused on
+// a later try, meets different or unreadable bytes, loses its lease before the
+// resend, or End is interrupted. Only an absent slot permits a resend.
+const marker = "swarm_paid_soc_outstanding";
+const closingPlaylist = (n:number, indirect:boolean) => indirect
+  ? manifest(n,true).replace("#EXT-X-ENDLIST","#"+"r".repeat(3900)+"\n#EXT-X-ENDLIST") : manifest(n,true);
+async function lostHandoff(t:TestContext, source=closingPlaylist(2,false)) {
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.put(segment(2));
+  await f.drain();
+  assert.equal(f.bee.wire.length,1);
+  f.bee.control.soc=async()=>{throw new TypeError("fixture dropped before acceptance");};
+  await f.put("live.m3u8",source);
+  await f.drain();
+  const latest=async()=>(await snapshots(f)).at(-1)!;
+  const intent=await latest();
+  assert.equal(intent.status,"uploading");
+  assert.ok(intent.error?.startsWith(marker));
+  assert.equal(intent.feedIndex,index(1));
+  assert.equal(f.bee.wire.length,2);
+  const commits=()=>{f.bee.control.soc=async(_signal,commit)=>commit();};
+  const same=async()=>{
+    const row=await latest();
+    assert.deepEqual([row.sequence,row.feedIndex,row.payloadSha256],[intent.sequence,intent.feedIndex,intent.payloadSha256]);
+    assert.ok(f.bee.wire.slice(1).every(request=>request===f.bee.wire[1]),"a resend changed the original request");
+    return row;
+  };
+  // The host page keeps pulsing while time passes, so the capture stays open.
+  const forward=async(ms=31_000)=>{clock.elapsed+=ms;await f.interrupt(0);};
+  const end=()=>f.route("/end","{}",f.installed().writer,f.capture);
+  return {f,forward,source,intent,latest,commits,same,end};
+}
+
+for (const shape of ["direct","pointer","deployed marker"] as const) {
+  test("paid SOC recovery: a dropped "+shape+" handoff is resent once with the same bytes and slot",async t=>{
+    const {f,forward,source,intent,commits,same}=await lostHandoff(t,closingPlaylist(2,shape==="pointer"));
+    const files=f.bee.started.length;
+    commits();
+    if(shape==="deployed marker") {
+      // Rows written by the deployed release do not say when they were sent.
+      await f.db.prepare("UPDATE live_swarm_publication_events SET error=? WHERE community_id=? AND broadcast_id=? AND sequence=?")
+        .bind(marker,...f.scope,intent.sequence).run();
+      await forward();
+    }
+    await f.recoverScheduled();
+    assert.equal(f.bee.wire.length,2,"resent while the original request could still be running");
+    assert.equal((await same()).status,"uploading");
+    await forward();
+    await f.recoverScheduled();
+    assert.equal(f.bee.wire.length,3);
+    assert.equal((await same()).status,"confirmed");
+    assert.equal(f.bee.started.length,files,"an accepted file was uploaded again");
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+    await replay(f,render(source));
+    assert.equal(f.bee.wire.length,3);
+  });
+}
+
+test("paid SOC recovery: one End waits out the original request, then finishes",async t=>{
+  const {f,forward,source,commits,same,end}=await lostHandoff(t);
+  commits();
+  const ended=end();
+  void ended.catch(()=>{});
+  await pause(1_000);
+  assert.equal(f.bee.wire.length,2);
+  await forward();
+  assert.equal((await ended).broadcast?.state,"ended");
+  assert.equal(f.bee.wire.length,3);
+  assert.equal((await same()).status,"confirmed");
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(source)));
+});
+
+test("paid SOC recovery: a refused resend keeps the first handoff unknown until its bytes appear",async t=>{
+  const {f,forward,source,intent,same}=await lostHandoff(t);
+  let commit!:()=>Promise<Response>;
+  f.bee.control.soc=async(_signal,accept)=>{commit=accept;return Response.json({message:"refused"},{status:503});};
+  await forward();
+  await f.recoverScheduled();
+  assert.equal(f.bee.wire.length,3);
+  const row=await same();
+  assert.equal(row.status,"uploading");
+  assert.ok(row.error?.startsWith(marker),"a refusal of the resend erased the first handoff");
+  assert.notEqual(row.error,intent.error,"the next resend is not delayed");
+  await f.recoverScheduled();
+  assert.equal(f.bee.wire.length,3);
+  await commit(); // The first request lands after all.
+  await f.recoverScheduled();
+  assert.equal((await same()).status,"confirmed");
+  assert.equal(f.bee.wire.length,3);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+});
+
+for (const slot of ["different","unreadable"] as const) {
+  test("paid SOC recovery: a slot with "+slot+" bytes is never rewritten or skipped",async t=>{
+    const {f,forward,source,commits,same,end}=await lostHandoff(t);
+    commits();
+    if(slot==="different") {
+      const {Bee,FeedIndex,PrivateKey,Topic}=await import("@ethersphere/bee-js");
+      const row=await f.db.prepare("SELECT feed_topic AS topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+        .bind(...f.scope).first<{topic:string}>();
+      await new Bee(origin).feed.makeWriter(new Topic(row!.topic),new PrivateKey(sha(bytes("public test fixture only"))))
+        .uploadPayload(batch.slice(2),"#EXTM3U\n# different\n",{index:FeedIndex.fromBigInt(1n)});
+      f.bee.wire.pop();
+    } else f.bee.control.beforeChunk=async()=>Response.json({message:"unavailable"},{status:503});
+    await forward();
+    const reads=f.bee.control.exactReads;
+    const refused=assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+    await until(()=>f.bee.control.exactReads>reads+2);
+    await pause(250);
+    await forward(61_000);
+    await refused;
+    const row=await same();
+    assert.equal(row.status,"uploading");
+    assert.ok(row.error?.startsWith(marker));
+    assert.equal(f.bee.wire.length,2);
+    if(slot==="different") return;
+    f.bee.control.beforeChunk=async()=>{};
+    await replay(f,render(source));
+    assert.equal(f.bee.wire.length,3);
+  });
+}
+
+test("paid SOC recovery: a worker that lost its lease during the last read cannot resend",async t=>{
+  const {f,forward,commits,same}=await lostHandoff(t);
+  commits();
+  await forward();
+  const successor=crypto.randomUUID();
+  let reads=0;
+  f.bee.control.beforeChunk=async()=>{
+    if(++reads===3) await f.db.prepare("UPDATE live_swarm_publications SET lease_owner = ?, lease_expires_at_ms = ? "+
+      "WHERE community_id=? AND broadcast_id=?").bind(successor,Date.now()+8_000,...f.scope).run();
+  };
+  await f.recoverScheduled();
+  assert.equal(reads,3);
+  assert.equal(f.bee.wire.length,2);
+  assert.equal((await same()).status,"uploading");
+  assert.equal((await leaseState(f)).owner,successor);
+});
+
+test("paid SOC recovery: an End interrupted by a second lost reply resumes the same write",async t=>{
+  const {f,forward,source,commits,same,end}=await lostHandoff(t);
+  await forward();
+  const refused=assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+  await until(()=>f.bee.wire.length===3);
+  await pause(250);
+  await forward(61_000);
+  await refused;
+  assert.equal((await same()).status,"uploading");
+  assert.equal((await f.state()).admission,"live");
+  commits();
+  await replay(f,render(source));
+  assert.equal((await same()).status,"confirmed");
+  assert.equal(f.bee.wire.length,4);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+});
+
+test("paid media recovery: an acknowledged segment returns after an outage without another PUT",async t=>{
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  let offline=true;
+  f.bee.control.beforeFile=async key=>{if(offline && key===digest(2)) throw new TypeError("fixture node offline");};
+  const media=async()=>(await f.journal()).find(row=>row.path===segment(2))!;
+  const tries=()=>f.bee.started.filter(key=>key===digest(2)).length;
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.put(segment(2));
+  await f.play(2,true);
+  await until(async()=>(await media()).status==="failed");
+  await until(async()=>(await leaseState(f)).owner===null);
+  assert.equal(tries(),3);
+  const {sequence}=await media();
+  await f.recoverScheduled();
+  assert.equal(tries(),3,"retried without a delay");
+  // A long outage uses a fixed number of attempts, however often it is woken.
+  const counts:number[]=[];
+  for(let i=0;i<10;i++) {
+    clock.elapsed+=31_000;
+    await f.interrupt(0);
+    await f.recoverScheduled();
+    counts.push(tries());
+  }
+  assert.ok(counts[0]!>3,"a failed segment was never reopened");
+  assert.equal(counts.at(-1),counts.at(-2),"retries are unbounded");
+  offline=false;
+  await replay(f,render(manifest(2,true)));
+  assert.equal((await media()).sequence,sequence);
+  assert.equal((await f.journal()).filter(row=>row.path===segment(2)).length,1);
+  assert.equal(tries(),counts.at(-1)!+1);
 });
