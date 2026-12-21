@@ -1164,23 +1164,32 @@ export async function communityLiveApi(
     insist(Number.isSafeInteger(length) && length > 0 && length <= 16 * 1024 * 1024, "invalid_live_media", 400);
     const body = await request.arrayBuffer();
     insist(body.byteLength === length, "invalid_live_media", 400);
-    await env.MEDIA.put(broadcastFileKey(context.communityId, id, path), body, {
-      httpMetadata: { contentType: contentType(path) },
-    });
     const uploadTransport = broadcastTransport(stored, configuredTransport);
     const captureHeader = Number(request.headers.get("x-live-capture-completed-at-ms"));
     const captureCompletedAtMs = Number.isSafeInteger(captureHeader) && captureHeader > 0 ? captureHeader : undefined;
-    if (uploadTransport)
+    if (uploadTransport) {
+      // Swarm stores immutable versions in accept(). A delayed or rejected
+      // request must never overwrite a previously accepted object.
       await uploadTransport.accept({
         broadcast: stored,
         ...(capture ? { captureId: capture.id, continuation: capture.continuation } : {}),
+        orderedCapture: request.headers.get("x-live-upload-order") === "contiguous",
         ...(timing ? { segmentTiming: timing } : {}),
         path,
         bytes: new Uint8Array(body),
         contentType: contentType(path),
         ...(captureCompletedAtMs ? { captureCompletedAtMs } : {}),
       });
-    await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+    } else {
+      await env.MEDIA.put(broadcastFileKey(context.communityId, id, path), body, {
+        httpMetadata: { contentType: contentType(path) },
+      });
+    }
+    // For a D1-backed capture, Swarm accept has already fenced and journaled
+    // this PUT. The publisher checks admission after playlist confirmation.
+    // Keep synchronous admission for local storage and legacy uploads.
+    if (!uploadTransport || !broadcastOwnerAuthority || !capture)
+      await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
     return reply({ stored: true }, 201);
   }
   if (!broadcastItem![2]) {

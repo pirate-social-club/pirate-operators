@@ -893,16 +893,36 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     const host = await browser.newContext({ ignoreHTTPSErrors: true });
     await host.grantPermissions(["camera", "microphone", "clipboard-read", "clipboard-write"], { origin });
     const page = await host.newPage();
-    let droppedStatus = 0;
+    let droppedStatus = 0, nextMediaWhileWaiting = false, prematurePlaylist = false;
+    let waitingForRetry = false;
+    let nextSegment!: () => void;
+    const thirdRequest = new Promise<void>(resolve => { nextSegment = resolve; });
     const mediaRequests: string[] = [], uiErrors: string[] = [];
     page.on("pageerror", error => uiErrors.push(error.message));
     await page.route("**/api/live/broadcast/*/file/*", async route => {
       const name = new URL(route.request().url()).pathname.split("/").at(-1)!;
       mediaRequests.push(name);
+      if (name === "segment-3.m4s") {
+        nextMediaWhileWaiting = waitingForRetry;
+        nextSegment();
+      }
+      if (waitingForRetry && name === "live.m3u8" && route.request().postData()?.includes("segment-2.m4s"))
+        prematurePlaylist = true;
       if (name === "segment-2.m4s" && !droppedStatus) {
+        waitingForRetry = true;
         const response = await route.fetch();
         droppedStatus = response.status();
+        // Keep the response open across a segment boundary. The encoder must
+        // keep producing media while the next playlist waits for the retry.
+        await Promise.race([thirdRequest, new Promise(resolve => setTimeout(resolve, 8_000))]);
         await route.abort("connectionreset");
+        return;
+      }
+      if (name === "segment-2.m4s") {
+        const retry = await route.fetch();
+        expect(retry.status()).toBe(201);
+        waitingForRetry = false;
+        await route.fulfill({ response: retry });
         return;
       }
       await route.continue();
@@ -929,6 +949,7 @@ test("host retries a lost service acknowledgement and still finishes replay", as
       return response.ok() ? await response.json() as { events: Array<Record<string, unknown>> } : null;
     };
     await expect.poll(() => droppedStatus, { timeout: 15_000 }).toBe(201);
+    await expect.poll(() => waitingForRetry, { timeout: 15_000 }).toBe(false);
     await expect.poll(async () => {
       const current = await journal();
       return current?.events.filter(row => row.path === "segment-3.m4s" && row.status === "confirmed").length ?? 0;
@@ -946,6 +967,7 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     const afterEnd = await journal();
     Object.assign(artifact, {
       schema: "pirate.live-host-lost-response/1",
+      nextMediaWhileWaiting, prematurePlaylist,
       droppedStatus,
       browserRequests: mediaRequests,
       segmentTwoJournalRows: segmentTwoRows.length,
@@ -960,6 +982,10 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     });
     await writeFile(test.info().outputPath("live-host-lost-response.json"), JSON.stringify(artifact, null, 2));
     artifactWritten = true;
+    expect(nextMediaWhileWaiting).toBe(true);
+    expect(prematurePlaylist).toBe(false);
+    // The Swarm post plays a single live.m3u8 rendition directly.
+    expect(mediaRequests).not.toContain("master.m3u8");
     expect(endResponse.status()).toBe(200);
     expect(endBody.broadcast?.state).toBe("ended");
     expect(endBody.broadcast?.publication?.failedFiles).toBe(0);

@@ -22,6 +22,7 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
+import { LiveUploadRejected } from "./live-client.ts";
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
@@ -39,6 +40,7 @@ export interface LiveBroadcastPorts {
   readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
+    singleRendition?: boolean;
     upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
   readonly copyAddress?: (address: string) => Promise<boolean>;
@@ -127,6 +129,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   void refreshActive();
   let stopPulses: (() => void) | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
+  const [authorityLost, setAuthorityLost] = createSignal(false);
+  const lostAuthority = (reason: unknown) => reason instanceof Error &&
+    ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(reason.message);
+  const loseAuthority = () => {
+    if (disposed || authorityLost()) return;
+    setAuthorityLost(true);
+    stopPulses?.();
+    stopTracks(stream()?.getTracks() ?? []);
+    setStream(null);
+    void capture()?.cancel().catch(() => undefined);
+    setConfirmEnd(false);
+    setBusy(false);
+    setError("This camera is no longer broadcasting.");
+  };
   const monitor = (id: string, session: LiveCaptureSession, initialMedia: MediaStream) => {
     let stopped = false, pending = false;
     const heartbeat = ports.heartbeat;
@@ -138,14 +154,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         await heartbeat(id, false);
       } catch (error) {
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && error instanceof Error &&
-            ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(error.message)) {
-          stop();
-          const currentTracks = stream()?.getTracks() ?? [];
-          stopTracks(currentTracks.length ? currentTracks : initialMedia.getTracks());
-          void session.cancel().catch(() => undefined);
-          setError("This camera is no longer broadcasting.");
-        }
+        if (!stopped && lostAuthority(error)) loseAuthority();
       } finally {
         pending = false;
       }
@@ -228,7 +237,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
-    if (broadcast()?.state === "live") {
+    if (broadcast()?.state === "live" && !authorityLost()) {
       closeTrigger = trigger;
       setConfirmEnd(true);
       return;
@@ -236,7 +245,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     props.onClose();
   };
   const flipCamera = async () => {
-    if (flipping() || busy() || !stream()) return;
+    if (flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined) return;
     const startedPhase = phase();
     if (startedPhase === "ended") return;
     const startedCapture = capture();
@@ -249,6 +258,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const flipStillValid = () =>
       !disposed &&
       !busy() &&
+      encoderStoppedAtMs() === undefined &&
       phase() === startedPhase &&
       capture() === startedCapture &&
       (!startedCapture || Boolean(updateMonitoredTracks));
@@ -317,6 +327,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setFlipping(false);
     }
   };
+  // Capture serializes PUTs to each path. A rejected or outstanding PUT
+  // stays here until this same session acknowledges it on a later End.
+  const unacknowledged = new Set<string>();
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
@@ -343,7 +356,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       try {
         session = await ports.startCapture({
           stream: currentStream,
-          upload: (path, body, metadata) => ports.uploadFile(started.id, path, body, metadata),
+          singleRendition: started.mediaTransport === "swarm",
+          upload: async (path, body, metadata) => {
+            if (authorityLost()) throw new Error("live_capture_changed");
+            unacknowledged.add(path);
+            await ports.uploadFile(started.id, path, body, metadata);
+            unacknowledged.delete(path);
+          },
         });
       } catch (captureError) {
         if (prior) await ports.heartbeat?.(started.id, true).catch(() => undefined);
@@ -368,24 +387,44 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const endLive = async () => {
     const current = broadcast();
-    if (!current || current.state !== "live" || busy()) return;
+    if (!current || current.state !== "live" || busy() || authorityLost()) return;
     setBusy(true);
     setError("");
     let incomplete = false;
     try {
       const activeCapture = capture();
-      await activeCapture?.stop().catch(() => {
+      try {
+        await activeCapture?.stop();
+      } catch (reason) {
+        // Preserve deliberate End for an ordinary host with an acknowledged
+        // prefix and only the closing playlist outstanding. A reserved setup
+        // or resume must retain the same post even after a playlist PUT.
+        const deliberate = !props.initialSetup && !props.resumeHost &&
+          unacknowledged.size === 1 && unacknowledged.has("live.m3u8") &&
+          activeCapture?.uploadedPaths().includes("live.m3u8");
+        const interrupted = unacknowledged.size > 0 ||
+          (reason instanceof Error && reason.message === "live_upload_timeout");
+        if (lostAuthority(reason) ||
+            (interrupted && !deliberate && !(reason instanceof LiveUploadRejected))) throw reason;
         incomplete = true;
-      });
-      setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
-      stopPulses?.();
+      } finally {
+        if (!disposed) setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
+      }
+      if (disposed || authorityLost()) return;
+      // Keep this capture's heartbeat through a retryable End rejection.
+      // The monitor still handles source loss and server expiry.
       const ended = await ports.endBroadcast(current.id);
+      if (disposed || authorityLost()) return;
+      if (ended.endReason === "grace_expired") return loseAuthority();
+      stopPulses?.();
       stream()?.getTracks().forEach(track => track.stop());
       setStream(null);
       setBroadcast(ended);
       setCapture(null);
       if (incomplete) setError("The end of the recording may be incomplete.");
-    } catch {
+    } catch (reason) {
+      if (disposed || authorityLost()) return;
+      if (lostAuthority(reason)) return loseAuthority();
       setError("The live could not be ended safely.");
     } finally {
       setBusy(false);
@@ -423,7 +462,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Flip camera"
       class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-      disabled={flipping() || busy() || !stream() || phase() === "ended"}
+      disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
@@ -507,7 +546,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </Button>
       <Button
         class="h-12 w-full rounded-xl"
-        disabled={busy()}
+        disabled={busy() || authorityLost()}
         loading={busy()}
         onClick={() => void endLive()}
         type="button"
