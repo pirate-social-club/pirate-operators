@@ -270,7 +270,8 @@ function remoteCheckout(
       assert.equal(requests.length, 0);
       const valid = await call(review, sponsor);
       assert.equal(valid.status, 200);
-      assert.equal((await valid.json() as { funding: { review: { purchase: string } } }).funding.review.purchase, buy.data);
+      const original = await valid.json() as { funding: { review: { purchase: string } } };
+      assert.equal(original.funding.review.purchase, buy.data);
       for (const url of [a + "/", b + "/", site + "/addresses", site + "/chainstate"]) assert.ok(requests.includes(url));
       for (const [path, body] of [
         ["/health", { status: "error" }], ["/readiness", { status: "starting" }],
@@ -300,16 +301,29 @@ function remoteCheckout(
       assert.deepEqual(await reply(), [503, { error: "live_quote_settling", waitingFor: "price_update" }]);
       settle(step, b);
       assert.deepEqual(await reply(), unavailable);
-      // The reserved price is final. A settled new price refuses this order.
-      settle(moved);
-      assert.deepEqual(await reply(), [409, { error: "live_quote_changed" }]);
+      // Each wallet click fetches the review again. After approval even the
+      // smallest change to the purchase bytes would strand the payer.
+      const atPrice = (price: number) => ({
+        "lastPrice()": String(price), "currentPrice()": String(price),
+        "minimumInitialBalancePerChunk()": String(17280 * price),
+      });
+      const highest = Number(BigInt(perChunk) / 129600n);
+      for (const price of [209570, 210000, 209486, highest]) {
+        settle(atPrice(price));
+        assert.deepEqual(await reply(), [200, original], `fixed order at ${price}`);
+      }
+      const tooHigh = atPrice(230481);
+      for (const values of [atPrice(highest + 1), tooHigh]) {
+        settle(values);
+        assert.deepEqual(await reply(), [409, { error: "live_quote_changed" }]);
+      }
       settle();
       assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
       mined = true;
       assert.equal((await call(review, sponsor)).status, 404);
       // A mined payment outranks a wait or a new price. Never suggest that the
       // payer should come back and pay for the same order.
-      for (const values of [backlog, step, moved]) {
+      for (const values of [backlog, step, moved, tooHigh]) {
         settle(values);
         assert.equal((await call(review, sponsor)).status, 404);
       }
