@@ -50,7 +50,8 @@ export interface LiveMediaTransport {
   readonly playback: "direct-gateway";
   resume?(broadcast: LiveBroadcastView, revision: number, captureId: string): Promise<void>;
   accept(input: LiveTransportUpload): Promise<void>;
-  readPlaylist(broadcast: LiveBroadcastView): Promise<Uint8Array | null>;
+  /** `withinMs` can shorten the transport's own limit for a viewer's read. */
+  readPlaylist(broadcast: LiveBroadcastView, withinMs?: number): Promise<Uint8Array | null>;
   readMedia(broadcast: LiveBroadcastView, path: string): Promise<Uint8Array | null>;
   status(broadcast: LiveBroadcastView): Promise<LivePublicationView>;
   journal?(broadcast: LiveBroadcastView): Promise<LivePublicationJournal>;

@@ -457,6 +457,34 @@ export function isPaidLiveWriter(writer?: LiveMediaTransport) {
   return !!writer && paidWriters.has(writer);
 }
 
+async function topicFor(broadcast: LiveBroadcastView) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`pirate-live/${broadcast.communityId}/${broadcast.id}`));
+  return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+async function readPublication(db: D1Database, broadcast: LiveBroadcastView): Promise<PublicationRow> {
+  const row = await db.prepare(
+    `SELECT * FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
+  ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+  if (!row) throw new Error("swarm_publication_missing");
+  return publicationRow(row);
+}
+/** Names the publication these settings would read for a viewer now, or null if
+ * they would not read it. Sealing changes the name, so viewers who share a read
+ * by it never get a copy from before End as the replay. */
+export async function publicPlaylistVersion(
+  env: LiveConfigEnvironment & { DB: D1Database }, broadcast: LiveBroadcastView,
+): Promise<string | null> {
+  const config = publicationConfiguration(env);
+  const key = config && parseFeedPrivateKey(config.feedPrivateKey);
+  if (!config || !key) return null;
+  const state = await readPublication(env.DB, broadcast).catch(() => null);
+  if (!state || state.feedOwner !== key.publicKey().address().toHex() ||
+      state.feedTopic !== await topicFor(broadcast) ||
+      state.gatewayUrl !== config.gatewayUrl.replace(/\/+$/, "")) return null;
+  return JSON.stringify([config.nodeUrl, state.feedOwner, state.feedTopic, state.gatewayUrl,
+    state.finalSequence, state.finalFeedIndex, state.finalPayloadSha256]);
+}
+
 export function createSwarmLiveTransport(
   db: D1Database,
   bucket: R2Bucket,
@@ -525,17 +553,7 @@ export function createSwarmLiveTransport(
     if (closed) throw new Error(LEASE_LOST);
     return batch;
   }
-  async function topicFor(broadcast: LiveBroadcastView) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`pirate-live/${broadcast.communityId}/${broadcast.id}`));
-    return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
-  }
-  async function publication(broadcast: LiveBroadcastView): Promise<PublicationRow> {
-    const row = await db.prepare(
-      `SELECT * FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?`,
-    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
-    if (!row) throw new Error("swarm_publication_missing");
-    return publicationRow(row);
-  }
+  const publication = (broadcast: LiveBroadcastView) => readPublication(db, broadcast);
   async function ensurePublication(broadcast: LiveBroadcastView, readOnly = false): Promise<PublicationRow> {
     const now = Date.now(), topic = await topicFor(broadcast), gatewayUrl = config.gatewayUrl.replace(/\/+$/, "");
     if (!readOnly) await db.prepare(
@@ -2096,13 +2114,14 @@ export function createSwarmLiveTransport(
       runtime.ingestSha256.set(sequence, ingestSha256);
       wake(input.broadcast, runtime);
     },
-    async readPlaylist(broadcast) {
-      const deadline = performance.now() + PLAYLIST_READ_BUDGET_MS;
+    async readPlaylist(broadcast, withinMs = PLAYLIST_READ_BUDGET_MS) {
+      const budgetMs = Math.min(withinMs, PLAYLIST_READ_BUDGET_MS);
+      const deadline = performance.now() + budgetMs;
       const controller = new AbortController();
       const viewer = { deadline, signal: controller.signal };
       let timer!: ReturnType<typeof setTimeout>;
       const expired = new Promise<null>(resolve => {
-        timer = setTimeout(() => resolve(null), PLAYLIST_READ_BUDGET_MS);
+        timer = setTimeout(() => resolve(null), budgetMs);
       });
       let onSlowFeed!: () => void;
       const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
