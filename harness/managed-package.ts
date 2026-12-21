@@ -1,3 +1,5 @@
+import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
+import { hashWorkerSources, loadWorkerBuild, workerSources, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
@@ -356,10 +358,14 @@ export async function managedWeb2ServicesPackage(input: {
   prefix: string; planId: Hex; operatorSigning?: OperatorSigningBuildInputs; publishing: ManagedPublishingConfiguration;
   recognition: SignedRecord<SharedRecognitionConfiguration>; trust: TrustAnchor;
   admissionMigrationName: string; admissionWindowRotationMigrationName: string; recognitionMigrationName: string;
-}, dependencies?: ManagedPackageDependencyInput) {
+}, dependencies?: ManagedPackageDependencyInput | "owned", workerBuild?: WorkerBuildPin) {
   const selected = structuredClone(input), identity = managedFreshStackIdentity({ prefix: input.prefix, planId: input.planId,
     packageProfile: "managed-web2", state: { store: "pirate-encrypted-local", stack: input.prefix } });
-  const dependencyInput = await freshPackageDependencies(dependencies); await dependencyInput.verify();
+  // A newly selected owned graph is already verified. External inputs still
+  // require a current check. Writers and the final link recheck either path.
+  const dependencyInput = dependencies === "owned" ? await ownedManagedPackageDependencies()
+    : await freshPackageDependencies(dependencies);
+  if (dependencies !== "owned") await dependencyInput.verify();
   const publishing = managedPublishingConfiguration(selected.publishing, selected.trust),
     recognition = trustedRecognitionConfiguration(selected.recognition, selected.trust);
 
@@ -386,15 +392,16 @@ export async function managedWeb2ServicesPackage(input: {
   );
   insist(recognition.communities.every(r => publishing.registrations.some(p => hashJson(p) === hashJson(r))),
     "managed_recognition_admission_changed");
-  const { bundles, deliveryModules } = await buildManagedWeb2DeliveryModules(
-    publishing,
-    selected.recognition,
-  );
+  const prepared = workerBuild && await loadWorkerBuild(workerBuild);
+  const fresh = prepared ? undefined : await buildManagedWeb2DeliveryModules(publishing, selected.recognition);
+  const deliveryModules = prepared
+    ? MANAGED_WEB2_WORKER_ENTRIES.map(({kind}) => preparedDeliveryModule(
+        prepared[kind], kind, publishing, selected.recognition))
+    : fresh!.deliveryModules;
   const deliveredBytes = deliveryModules.map(item=>new TextEncoder().encode(item.text));
   const helper = selected.operatorSigning ? await pinnedOperatorSigningAssets(selected.operatorSigning) : null;
   const sources = [...new Set([
-    ...(await ownedModuleGraph("harness/managed-package.ts")),
-    ...bundles.flatMap(b => Object.keys(b.metafile!.inputs).filter(p => !p.includes("node_modules/"))),
+    ...(prepared ? Object.keys(prepared.sources) : await workerSources(fresh!.bundles)),
     "packages/release/schema/managed-publishing-admission.sql",
     "packages/release/schema/managed-publishing-admission-window-rotation.sql",
     "packages/recognition/schema.sql",
@@ -403,7 +410,11 @@ export async function managedWeb2ServicesPackage(input: {
     ...migrations.map(name => "apps/managed-moderation/migrations/" + name),
     "docs/self-hosting/managed-first-song-services.md",
   ])].sort();
-  const sourceHashes = Object.fromEntries(await Promise.all(sources.map(async p => [p, hashText(await readFile(p, "utf8"))])));
+  const sourceHashes = hashWorkerSources(sources);
+  if (prepared) {
+    for (const [name, expected] of Object.entries(prepared.sources))
+      insist(sourceHashes[name] === expected, "install_prebundle_source_changed");
+  }
   const profile = { schema: "pirate.managed-web2-services-package/1", packageProfile: "managed-web2" as const, prefix: selected.prefix, identity,
     operatorSigning: helper?.closure ?? null, operatorSigningSources: helper?.sourceHashes ?? {},
     publishing, recognition: selected.recognition, trust: selected.trust,
