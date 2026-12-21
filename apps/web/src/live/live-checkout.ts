@@ -8,11 +8,59 @@ const key = /^[a-f0-9]{64}$/;
 const setupPath = "/api/live/setup/";
 const publicPath = "/api/public/live-payment/";
 
+const settling = {
+  price_update: "Swarm is updating its storage price.",
+};
+type Settling = keyof typeof settling;
+
 export class CheckoutUnavailable extends Error {
-  constructor(readonly status = 0) {
+  constructor(readonly status = 0, readonly code?: "live_quote_settling" | "live_quote_changed",
+    readonly waitingFor?: Settling) {
     super("live_checkout_unavailable");
   }
 }
+
+// Only these exact replies prove that the server quoted and saved nothing.
+async function refusal(response: Response) {
+  const body: unknown = await response.json().catch(() => null);
+  const { error, waitingFor } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  if (response.status === 409 && error === "live_quote_changed") return new CheckoutUnavailable(409, error);
+  if (response.status === 503 && error === "live_quote_settling" &&
+      typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
+    return new CheckoutUnavailable(503, error, waitingFor as Settling);
+  return new CheckoutUnavailable(response.status);
+}
+
+const WAIT_MS = 90_000, RETRY_MS = 5_000;
+
+// Repeat a request only after a confirmed settling reply. A lost reply, timeout
+// or any other refusal ends the wait, because the server may have acted on it.
+export async function whileSettling<T>(
+  request: () => Promise<T>, signal: AbortSignal, progress: (message: string) => void,
+): Promise<T> {
+  const deadline = Date.now() + WAIT_MS;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      try { return await request(); }
+      catch (error) {
+        if (!(error instanceof CheckoutUnavailable) || !error.waitingFor ||
+            Date.now() + RETRY_MS > deadline) throw error;
+        signal.throwIfAborted();
+        progress(settling[error.waitingFor] + " Checking again for up to 90 seconds…");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, RETRY_MS);
+        signal.addEventListener("abort", stop, { once: true });
+      });
+    }
+  } finally { if (!signal.aborted) progress(""); }
+}
+
+export const stillSettling = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "live_quote_settling";
+export const reserveWaitEnded = "Swarm prices are still updating. Nothing was reserved. Try again in a few minutes.";
 
 function check(value: unknown): asserts value {
   if (!value) throw new CheckoutUnavailable();
@@ -26,7 +74,7 @@ function parseLink(prefix: string, value: unknown) {
 }
 
 export type Observation = {
-  phase: "waiting" | "expired" | "confirming" | "preparing" | "ready";
+  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready";
   tx?: string;
   validUntilMs?: number;
 };
@@ -51,7 +99,7 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
       cache: "no-store", credentials: options.public ? "omit" : "same-origin",
       referrerPolicy: "no-referrer", redirect: "error",
     });
-    if (!response.ok) throw new CheckoutUnavailable(response.status);
+    if (!response.ok) throw await refusal(response);
     const body = await response.json();
     signal.throwIfAborted();
     return body;
@@ -86,9 +134,10 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
       check(key.test(handle));
       const { funding } = await request<{ funding: MountedFunding }>(publicPath + handle, { public: true });
       check(funding.community === community && !("review" in funding) && !("payer" in funding) &&
-        (funding.phase === "review" || funding.phase === "preparing" || funding.phase === "expired"));
+        (funding.phase === "review" || funding.phase === "preparing" || funding.phase === "released" ||
+          funding.phase === "expired"));
       const view = sponsorReview(funding).view;
-      check(funding.phase === "preparing" ? view.purchaseHash && funding.transactions.length === 1
+      check(funding.phase === "preparing" || funding.phase === "released" ? view.purchaseHash && funding.transactions.length === 1
         : funding.transactions.length === 0);
       return { funding, view };
     },
@@ -114,7 +163,7 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
         return { phase };
       }
       const now = Date.now();
-      check((phase === "confirming" || phase === "preparing" || phase === "ready") &&
+      check((phase === "confirming" || phase === "preparing" || phase === "released" || phase === "ready") &&
         typeof tx === "string" && hash.test(tx) && (!known || known === tx) &&
         typeof validUntilMs === "number" && Number.isSafeInteger(validUntilMs) &&
         validUntilMs > now && Object.keys(body).length === 5);

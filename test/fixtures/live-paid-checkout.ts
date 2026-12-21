@@ -19,7 +19,10 @@ const perChunk = String(BigInt(pricePerBlock) * 138240n);
 const tx = hash("6");
 const block = hash("7");
 
-function snapshot(q: Order, now: number, finalized: number, syncedBlock: number, tx = hash("6")) {
+// 72 hours of replay plus one day: the shortest order that can still start.
+const minimum = 345_600;
+
+function snapshot(q: Order, now: number, finalized: number, syncedBlock: number, tx = hash("6"), batchTTL = minimum) {
   const { buy, batch } = request(q);
   return {
     verifiedAt: now,
@@ -61,7 +64,7 @@ function snapshot(q: Order, now: number, finalized: number, syncedBlock: number,
         immutableFlag: true,
         depth: 21,
         bucketDepth: 16,
-        batchTTL: 604800,
+        batchTTL,
         utilization: 16,
         utilizationRatio: 0.5,
       },
@@ -97,14 +100,28 @@ function remoteCheckout(
   ].map(([sig, val]) => [toFunctionSelector(sig!), val!] as const));
   const faults = new Map<string, unknown>();
   let mined = false, priceMoved = false;
+  // Contract values that differ from the settled defaults. A test can limit
+  // them to one provider to model a disagreement at the same block.
+  const terms = new Map<string, string>();
+  let only: string | undefined;
+  const settle = (values: Record<string, string> = {}, origin?: string) => {
+    terms.clear();
+    for (const [sig, value] of Object.entries(values)) terms.set(toFunctionSelector(sig), value);
+    only = origin;
+  };
+  const backlog = { "expiredBatchesExist()": "1" };
+  const step = { "currentPrice()": "210000" };
+  const moved = { "lastPrice()": "210000", "currentPrice()": "210000",
+    "minimumInitialBalancePerChunk()": String(17280 * 210000) };
   const requests: string[] = [], unsafe: string[] = [];
   let stamps = 0;
-  function chain(method: string, params: unknown[]) {
+  function chain(origin: string, method: string, params: unknown[]) {
     switch (method) {
       case "eth_chainId": return "0x64";
       case "eth_call": {
         const data = (params[0] as { data: `0x${string}` }).data;
-        const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999" : inputs.get(data);
+        const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999"
+          : (!only || only === origin) && terms.has(data) ? terms.get(data) : inputs.get(data);
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
       case "eth_blockNumber": return "0x1e";
@@ -142,7 +159,7 @@ function remoteCheckout(
     }
     if ((origin !== a && origin !== b) || auth || init.method !== "POST") unsafe.push("rpc_scope");
     const rpc = JSON.parse(String(init.body));
-    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(rpc.method, rpc.params) });
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(origin, rpc.method, rpc.params) });
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
     const service = withInstalledPaidLive(path, input, { ...ports, now: at }, () => ({} as FirstSongDriverPorts), wire);
@@ -151,6 +168,46 @@ function remoteCheckout(
     return communityFetch(request, input, service);
   }
   return {
+    // The reservation has not been made yet. A wait must leave no trace, and
+    // the terms saved afterwards must be the ones the contracts settled on.
+    async reserve(invite: string, sponsor: Login, rows: () => Promise<Record<string, unknown>[]>) {
+      const refusal = async () => {
+        const response = await call(invite, sponsor, "POST");
+        assert.deepEqual(await rows(), [], "a refused quote never saves an order");
+        return [response.status, await response.json()];
+      };
+      const waiting = (waitingFor: string) => [503, { error: "live_quote_settling", waitingFor }];
+      settle(step);
+      assert.deepEqual(await refusal(), waiting("price_update"));
+      // None of these clears by waiting, even while a backlog is also present.
+      const unavailable = [503, { error: "live_order_unavailable" }];
+      for (const [values, origin] of [
+        [backlog, b], [step, b], [moved, b],
+        [{ ...backlog, "paused()": "1" }], [{ ...step, "isPaused()": "1" }],
+        [{ ...backlog, "minimumInitialBalancePerChunk()": "1" }], [{ "expiredBatchesExist()": "2" }],
+      ] as [Record<string, string>, string?][]) {
+        settle(values, origin);
+        assert.deepEqual(await refusal(), unavailable, JSON.stringify([values, origin]));
+      }
+      settle(backlog);
+      faults.set("/health", { status: "error" });
+      assert.deepEqual(await refusal(), unavailable, "a wait never hides an unhealthy writer");
+      faults.clear();
+      settle({ ...moved, ...backlog });
+      const reserved = await call(invite, sponsor, "POST");
+      assert.deepEqual([reserved.status, await reserved.json()], [200, { reserved: true }]);
+      const saved = await rows();
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0]!.price_per_block, "210000");
+      assert.equal(saved[0]!.per_chunk, String(210000n * 138240n));
+      // A repeated request finds the same order without asking for a new quote.
+      settle(backlog);
+      const count = requests.length;
+      assert.equal((await call(invite, sponsor, "POST")).status, 200);
+      assert.equal(requests.length, count);
+      assert.deepEqual(await rows(), saved);
+      assert.deepEqual(unsafe, []);
+    },
     async superseded(path: string, sponsor: Login) {
       const count = requests.length;
       faults.set("/health", { status: "error" });
@@ -213,7 +270,8 @@ function remoteCheckout(
       assert.equal(requests.length, 0);
       const valid = await call(review, sponsor);
       assert.equal(valid.status, 200);
-      assert.equal((await valid.json() as { funding: { review: { purchase: string } } }).funding.review.purchase, buy.data);
+      const original = await valid.json() as { funding: { review: { purchase: string } } };
+      assert.equal(original.funding.review.purchase, buy.data);
       for (const url of [a + "/", b + "/", site + "/addresses", site + "/chainstate"]) assert.ok(requests.includes(url));
       for (const [path, body] of [
         ["/health", { status: "error" }], ["/readiness", { status: "starting" }],
@@ -232,8 +290,44 @@ function remoteCheckout(
       priceMoved = true;
       assert.equal((await call(review, sponsor)).status, 503);
       priceMoved = false;
+      const reply = async () => {
+        const response = await call(review, sponsor);
+        return [response.status, await response.json()];
+      };
+      const unavailable = [503, { error: "live_payment_unavailable" }];
+      settle(backlog);
+      assert.equal((await call(review, sponsor)).status, 200, "createBatch clears expired batches");
+      settle(step);
+      assert.deepEqual(await reply(), [503, { error: "live_quote_settling", waitingFor: "price_update" }]);
+      settle(step, b);
+      assert.deepEqual(await reply(), unavailable);
+      // Each wallet click fetches the review again. After approval even the
+      // smallest change to the purchase bytes would strand the payer.
+      const atPrice = (price: number) => ({
+        "lastPrice()": String(price), "currentPrice()": String(price),
+        "minimumInitialBalancePerChunk()": String(17280 * price),
+      });
+      const highest = Number(BigInt(perChunk) / 129600n);
+      for (const price of [209570, 210000, 209486, highest]) {
+        settle(atPrice(price));
+        assert.deepEqual(await reply(), [200, original], `fixed order at ${price}`);
+      }
+      const tooHigh = atPrice(230481);
+      for (const values of [atPrice(highest + 1), tooHigh]) {
+        settle(values);
+        assert.deepEqual(await reply(), [409, { error: "live_quote_changed" }]);
+      }
+      settle();
+      assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
       mined = true;
       assert.equal((await call(review, sponsor)).status, 404);
+      // A mined payment outranks a wait or a new price. Never suggest that the
+      // payer should come back and pay for the same order.
+      for (const values of [backlog, step, moved, tooHigh]) {
+        settle(values);
+        assert.equal((await call(review, sponsor)).status, 404);
+      }
+      settle();
       assert.deepEqual(unsafe, []);
     },
     async paid(host: Login) {
@@ -246,7 +340,7 @@ function remoteCheckout(
       assert.equal(await state(), "ready");
       assert.equal(stamps, before + 2);
       for (const bad of [{ batchID: hash("a") }, { usable: false }, { exists: false }, { utilization: 31 },
-        { batchTTL: 604799 }, { immutableFlag: false }, { utilizationRatio: 0.1 }]) {
+        { batchTTL: -1 }, { immutableFlag: false }, { utilizationRatio: 0.1 }]) {
         faults.set(stampPath, { ...v.bee.stamp, ...bad });
         assert.equal(await state(), "preparing");
       }
@@ -286,6 +380,8 @@ export async function checkPaidOrders(
   let finalized = 0,
     syncedBlock = 0,
     local = true,
+    ttl = minimum,
+    issuer: "up" | "missing" | "unhealthy" | "down" = "up",
     quotes = 0;
   const mount = () =>
     liveOrders(
@@ -294,8 +390,12 @@ export async function checkPaidOrders(
       {
         async observe(q, pinned) {
           observed.push(pinned);
-          const paidTx = q.order === hash("d") ? hash("a") : tx;
-          return finalized === 0 ? null : snapshot(q, now, finalized, syncedBlock, paidTx);
+          const paidTx = q.order === hash("d") ? hash("a") : q.order === hash("f") ? hash("b") : tx;
+          if (issuer === "down") throw new Error("live_order_unavailable");
+          if (finalized === 0) return null;
+          const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttl);
+          if (issuer === "missing") return { ...chain, observedAt: 0 };
+          return { ...chain, bee: { ...bee, healthy: issuer === "up" } };
         },
         async checkLocal() {
           return local;
@@ -347,6 +447,7 @@ export async function checkPaidOrders(
     return res.json();
   };
   const rows = async () => (await db.prepare("SELECT * FROM live_paid_orders").all()).results;
+  const releases = async () => (await env.MEDIA.list({ prefix: `live/${community}/paid-release/` })).objects;
   const setup = "/api/live/setup";
   const input = JSON.stringify({ requestId: "order-retry-setup-01", title: "Evening broadcast" });
   try {
@@ -373,6 +474,9 @@ export async function checkPaidOrders(
       assert.equal(result.status, 503);
     }
     assert.deepEqual(await rows(), []);
+    await remoteCheckout(env, ports, () => now, id, payer, community, "", "").reserve(invite, sponsor, rows);
+    // Continue with the fixed order below. The reservation above has done its job.
+    await db.prepare("DELETE FROM live_paid_orders").run();
 
     // Interleave two same-payer retries and a different sponsor before any quote returns.
     const loser = await post(invite, host, undefined, async (a) => {
@@ -545,6 +649,12 @@ export async function checkPaidOrders(
       );
     }
 
+    // The lifetime of a running stream is not a reason to release its order.
+    ttl = 1;
+    await check(host, "preparing");
+    assert.deepEqual(await releases(), []);
+    ttl = minimum;
+
     const { broadcast } = result;
     const path = "/api/live/broadcast/" + broadcast.id;
     const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
@@ -608,6 +718,126 @@ export async function checkPaidOrders(
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: late.setup.id });
     assert.deepEqual(await privateReply(await call(lateLink, host)), { sponsorUrl: lateUrl });
     assert.equal((await rows()).length, 3);
+
+    // An unused paid order blocks the next one only while it can still start.
+    now += 30_001;
+    const next = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-04", title: "Next broadcast" })),
+      201,
+    )) as typeof created;
+    const reserveNext = () => post(next.reservationPath, sponsor, undefined, quoteFor("f"));
+    const lateGo = setup + "/" + late.setup.id + "/go-live";
+    const ledger = await rows();
+    const held = async () => {
+      const refused = await reserveNext();
+      assert.equal(refused.status, 409);
+      assert.deepEqual(await refused.json(), { error: "live_reservation_unavailable" });
+      assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: late.setup.id });
+      assert.deepEqual(await releases(), []);
+      assert.deepEqual(await rows(), ledger);
+    };
+    const lateState = async () => {
+      const body = (await privateReply(await post(confirmLate, host))) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(body).sort(), ["chainId", "handle", "phase", "tx", "validUntilMs"]);
+      assert.equal(body.tx, hash("a"));
+      return body.phase;
+    };
+    assert.equal(await lateState(), "ready");
+    await held();
+    // None of these readings establishes the remaining lifetime.
+    ttl = minimum - 1;
+    for (issuer of ["missing", "unhealthy"] as const) {
+      assert.equal(await lateState(), "preparing");
+      await held();
+    }
+    issuer = "down";
+    assert.equal((await post(confirmLate, host)).status, 503);
+    await held();
+    issuer = "up";
+    syncedBlock = 29;
+    assert.equal(await lateState(), "preparing");
+    await held();
+    syncedBlock = 30;
+    ttl = minimum;
+    assert.equal(await lateState(), "ready");
+    await held();
+
+    // A sponsor with an invitation can reserve although nobody pressed Verify.
+    ttl = minimum - 1;
+    assert.deepEqual(await privateReply(await reserveNext()), { reserved: true });
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: next.setup.id });
+    const [record, ...others] = await releases();
+    assert.ok(record);
+    assert.deepEqual(others, []);
+    const evidence = await (await env.MEDIA.get(record.key))!.text();
+    assert.deepEqual(JSON.parse(evidence), {
+      schema: "pirate.live-paid-release/1",
+      communityId: community,
+      setupId: late.setup.id,
+      order: hash("d"),
+      tx: hash("a"),
+      batch: keccak256(("0x" + payer.slice(2).padStart(64, "0") + hash("d").slice(2)) as `0x${string}`),
+      minimumSeconds: minimum,
+      remainingSeconds: minimum - 1,
+      observedAtMs: now,
+    });
+    // The payment stays on the ledger, and the old order cannot start or be paid again.
+    const keptLedger = async () =>
+      assert.deepEqual((await rows()).filter(row => row.nonce !== hash("f") && row.nonce !== hash("c")), ledger);
+    await keptLedger();
+    assert.equal((await post(lateGo, host)).status, 409);
+    assert.equal((await post(late.reservationPath, sponsor)).status, 409);
+    const oldLink = (await (await call(lateUrl)).json()) as { funding: { phase: string; transactions: unknown[] } };
+    assert.equal(oldLink.funding.phase, "released");
+    assert.deepEqual(oldLink.funding.transactions, [
+      { kind: "purchase", href: "https://gnosisscan.io/tx/" + hash("a") },
+    ]);
+    // Later readings and a restart during an outage keep the first evidence.
+    now += 1;
+    ttl = 0;
+    assert.equal(await lateState(), "released");
+    issuer = "missing";
+    assert.equal(await lateState(), "released");
+    // A lower price can lengthen the same storage again. The release is final.
+    issuer = "up";
+    ttl = minimum;
+    assert.equal(await lateState(), "released");
+    const restarted = await post(lateGo, host);
+    assert.equal(restarted.status, 409);
+    assert.deepEqual(await restarted.json(), { error: "live_purchase_required" });
+    issuer = "down";
+    reader = mount().admission;
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: next.setup.id });
+    assert.equal((await releases()).length, 1);
+    assert.equal(await (await env.MEDIA.get(record.key))!.text(), evidence);
+    // Releasing one order never opens a second reservation beside the new one.
+    const extra = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-05", title: "Extra broadcast" })),
+      201,
+    )) as typeof created;
+    const reserveExtra = () => post(extra.reservationPath, sponsor, undefined, quoteFor("c"));
+    assert.equal((await reserveExtra()).status, 409);
+
+    // Verify releases an order as well, so the host page can offer a new setup.
+    issuer = "up";
+    ttl = minimum;
+    const nextUrl = ((await (await post(setup + "/" + next.setup.id + "/payment-link", host)).json()) as
+      { sponsorUrl: string }).sponsorUrl;
+    const verifyNext = async () => {
+      const path = "/api/live/payment-confirmation/" + nextUrl.split("/").at(-1);
+      const body = (await privateReply(await post(path, sponsor))) as { phase: string; tx: string };
+      assert.equal(body.tx, hash("b"));
+      return body.phase;
+    };
+    assert.equal(await verifyNext(), "ready");
+    assert.equal((await reserveExtra()).status, 409);
+    ttl = minimum - 1;
+    assert.equal(await verifyNext(), "released");
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.equal((await releases()).length, 2);
+    assert.deepEqual(await privateReply(await reserveExtra()), { reserved: true });
+    await keptLedger();
+    assert.equal((await rows()).length, 5);
   } finally {
     writer.close();
   }

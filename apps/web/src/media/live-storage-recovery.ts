@@ -28,8 +28,9 @@ async function storageSlot(identity: string) {
 
 // Display only. Always check the slot again under the lock before dispatch.
 export async function pendingStoragePurchase(order: string, payer: string) {
-  const value = localStorage.getItem(await storageSlot(order + ":" + payer));
-  return value !== null && (value.startsWith("buy:") || value.endsWith(":?"));
+  const value = localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase()));
+  if (value === null || /^approve:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return;
+  return /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value) ? "submitted" : "unknown";
 }
 
 export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
@@ -42,6 +43,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     ? order + ":" + payer : undefined;
 
   let busy = false;
+  let dispatched = false;
   let checked: Checked | undefined;
   let localApproval: string | undefined;
   let reserve: (() => void) | undefined;
@@ -62,7 +64,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
 
   // The controller checks its own approval. After reload, repeat that read for
   // the stored hash before showing a buy estimate and again on the buy click.
-  async function receiptBlock(hash: string, deadline: number): Promise<WalletResult | undefined> {
+  async function receiptBlock(hash: string, deadline: number, action: Action = "approve"): Promise<WalletResult | undefined> {
     const active = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
     function guard() {
       active.throwIfAborted();
@@ -83,10 +85,13 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     }
     if (await read("eth_chainId") !== "0x64") return { state: "chain" };
     const result = await read("eth_getTransactionReceipt", [hash]);
-    if (result === null) return { state: "pending", action: "approve", hash };
+    if (result === null) return { state: "pending", action, hash };
     const r = result as Record<string, unknown>;
     if (!r || r.transactionHash !== hash || typeof r.from !== "string" || r.from.toLowerCase() !== payer ||
-        typeof r.to !== "string" || r.to.toLowerCase() !== token) return { state: "unavailable" };
+        typeof r.to !== "string" ||
+        r.to.toLowerCase() !== (action === "approve" ? token : reviewed.funding.contractAddress) ||
+        (r.status !== "0x1" && r.status !== "0x0")) return { state: "unavailable" };
+    if (action === "buy") return { state: r.status === "0x1" ? "purchase_mined" : "purchase_failed", hash };
     if (r.status !== "0x1") return { state: "approval_failed" };
   }
 
@@ -112,7 +117,14 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
           const action = match[1] as Action;
           const hash = match[2]!;
           if (hash === "?") return { state: "unknown", action };
-          if (action === "buy") return { state: "pending", action, hash };
+          if (action === "buy") {
+            // The receipt is for display. Only the service may accept payment.
+            // Never remove this marker, even for a reverted or missing receipt.
+            if (intent !== "check") return { state: "check_required" };
+            const result = await receiptBlock(hash, Date.now() + 15_000, action);
+            if (!result || store.getItem(key) !== before) return { state: "unavailable" };
+            return result;
+          }
           approval = hash;
         }
         if (localApproval && approval !== localApproval) return { state: "unavailable" };
@@ -154,6 +166,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
               throw Error("stale");
             }
             sent = intent;
+            dispatched = true;
           } catch {
             failed = true;
             throw Error("reservation_failed");
@@ -180,6 +193,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
       return sent ? { state: "unknown", action: sent } : { state: "unavailable" };
     } finally {
       reserve = undefined;
+      dispatched = false;
       busy = false;
     }
   }
@@ -189,6 +203,7 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     check: () => run("check"),
     approve: () => run("approve"),
     buy: () => run("buy"),
+    sending: () => dispatched,
     cancel: () => lifetime.abort(),
   };
 }

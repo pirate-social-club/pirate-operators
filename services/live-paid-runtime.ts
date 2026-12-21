@@ -1,8 +1,15 @@
 import type { CommunityDependencies, CommunityEnv } from "./community-application.ts";
 
+import { CommunityError } from "../packages/community/common.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "./community-live-swarm.ts";
 import { liveOrders, type LiveOrderQuote } from "./community-live-evidence.ts";
 import { livePaidReaders, paidLiveIssuer } from "./live-paid-readers.ts";
+import { minimumCheckoutBlocks } from "./live-order-quote.ts";
+
+function settled<T>(result: PromiseSettledResult<T>) {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
 
 /** Called only after the Linux Web2 deployment and its original have been checked. */
 export function withInstalledPaidLive(
@@ -33,7 +40,9 @@ export function withInstalledPaidLive(
     });
     const { admission } = liveOrders(env.DB, paidOwner, source, now);
     const liveOrderQuote: LiveOrderQuote = async scope => {
-      const [node, terms] = await Promise.all([issuer.status(), quote(scope)]);
+      // Report the writer first. Waiting for a quote cannot repair it.
+      const [status, quoted] = await Promise.allSettled([issuer.status(), quote(scope)]);
+      const node = settled(status), terms = settled(quoted);
       if (node.owner !== scope.owner || Math.abs(node.syncedBlock - (terms.first - 1)) > 12)
         throw new Error("live_order_unavailable");
       return terms;
@@ -47,12 +56,19 @@ export function withInstalledPaidLive(
         async canOffer(binding, order) {
           // A previously issued link can outlive the writer, a price change,
           // or a mined payment which the host has not yet observed.
-          const [fresh, observed] = await Promise.all([
+          const [quoted, payment] = await Promise.allSettled([
             liveOrderQuote({ ...binding, owner: paidOwner, payer: order.payer }),
             source.observe(order, null),
           ]);
-          if (observed) return false;
-          if (fresh.perChunk !== order.perChunk || fresh.first < order.first || fresh.first > order.last)
+          // Settle the payment question first. Never ask a payer to wait or
+          // come back for an order which may already have been paid.
+          if (settled(payment)) return false;
+          const fresh = settled(quoted);
+          // Only recheck the lifetime. The sponsor approved the original
+          // amount, and the receipt must still match the exact order bytes.
+          if (BigInt(order.perChunk) < BigInt(fresh.pricePerBlock) * minimumCheckoutBlocks)
+            throw new CommunityError("live_quote_changed", 409);
+          if (fresh.first < order.first || fresh.first > order.last)
             throw new Error("live_order_unavailable");
           return true;
         },

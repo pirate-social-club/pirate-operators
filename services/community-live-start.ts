@@ -28,9 +28,16 @@ interface Purchase {
   observedAt: number;
   fundedUntilMs: number;
 }
+/** A fresh reading that a finalized order can no longer carry a replay. */
+export interface LiveOrderShortfall {
+  batch: string;
+  minimumSeconds: number;
+  remainingSeconds: number;
+  observedAtMs: number;
+}
 export type LiveConfirmation =
   | { phase: "waiting" | "expired" }
-  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number };
+  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; short?: LiveOrderShortfall };
 
 export interface LiveStartAdmission {
   canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;

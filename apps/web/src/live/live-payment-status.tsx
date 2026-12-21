@@ -1,8 +1,10 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input } from "../design-system.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
-import { CheckoutUnavailable, liveCheckout, type LiveCheckout, type Observation } from "./live-checkout.ts";
+import {
+  CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling, type LiveCheckout, type Observation,
+} from "./live-checkout.ts";
 
 export function ShareLink(props: {label: string; route: "live-payment" | "live-invite"; handle: string}) {
   const [action, setAction] = createSignal("Copy link");
@@ -26,6 +28,7 @@ const messages = {
   expired: "The quote has expired. Check any pending payment.",
   confirming: "Confirming payment. Don’t pay again.",
   preparing: "Preparing storage. Payment confirmed.",
+  released: "This storage no longer covers a full replay. The host can set up a new stream.",
   ready: "Storage is ready.",
 };
 
@@ -33,6 +36,7 @@ export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
   ready?: (tx: string) => void;
+  released?: () => void;
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   const [status, setStatus] = createSignal<Public>();
@@ -67,7 +71,7 @@ export function LiveOrder(props: {
       if (!stopped) setError("Payment details are unavailable. Check the link and try again.");
     } finally { if (!stopped) setBusy(false); }
   }
-  void read();
+  onSettled(() => { void read(); });
   async function verify() {
     if (busy()) return;
     clearTimeout(expires);
@@ -81,7 +85,8 @@ export function LiveOrder(props: {
       if (checked.tx && checked.phase !== "confirming") setPinned(checked.tx);
       if (checked.phase === "expired") setExpired(true);
       setResult(checked);
-      if (checked.validUntilMs) {
+      if (checked.phase === "released") props.released?.();
+      else if (checked.validUntilMs) {
         expires = setTimeout(() => {
           setResult(undefined);
           setError("Verify the purchase again to refresh the storage check.");
@@ -120,6 +125,7 @@ export function LiveOrder(props: {
         <Show when={tx()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
         <Show when={result()} keyed fallback={<>
           <Show when={value.view.phase === "preparing"}><p>Purchase recorded. Don’t pay again.</p></Show>
+          <Show when={value.view.phase === "released"}><p>{messages.released}</p></Show>
           <Show when={value.view.phase === "expired" || (expired() && !tx())}><p>{messages.expired}</p></Show>
         </>}>{verified => <p role="status">{messages[verified.phase]}</p>}</Show>
         <Show when={props.payer} keyed fallback={
@@ -161,15 +167,18 @@ export function LivePaymentPage(props: {
   const [busy, setBusy] = createSignal(false);
   const [reserved, setReserved] = createSignal(false);
   const [problem, setProblem] = createSignal("");
+  const [waiting, setWaiting] = createSignal("");
   async function reserve() {
     if (busy()) return;
     setBusy(true);
+    setProblem("");
     try {
-      await client.reserve(handle);
+      await whileSettling(() => client.reserve(handle), lifetime.signal, setWaiting);
       current();
       setReserved(true);
-    } catch {
-      if (!lifetime.signal.aborted) setProblem("Couldn’t reserve this invitation. Check with the host before trying again.");
+    } catch (error) {
+      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
+        : "Couldn’t reserve this invitation. Check with the host before trying again.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <section class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
@@ -186,6 +195,7 @@ export function LivePaymentPage(props: {
         <Show when={session} fallback={<Button onClick={props.signIn}>Sign in to reserve</Button>}>
           <Button disabled={busy()} onClick={() => void reserve()}>Reserve storage</Button>
         </Show>
+        <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
         <Show when={problem()}><p role="alert">{problem()}</p></Show>
       </Show>
     </Show>

@@ -335,7 +335,7 @@ test("matches the quoted price, contract call and ledger independently, then res
       immutableFlag: true,
       depth: 21,
       bucketDepth: 16,
-      batchTTL: 604800,
+      batchTTL: 345600,
       utilization: 14,
       utilizationRatio: 14 / 32,
     },
@@ -359,7 +359,7 @@ test("matches the quoted price, contract call and ledger independently, then res
     { batchID: hex("6") },
     { usable: false },
     { immutableFlag: false },
-    { batchTTL: 604799 },
+    { batchTTL: -1 },
     { utilization: 29, utilizationRatio: 29 / 32 },
     { bucketUpperBound: 64 },
   ]) {
@@ -371,6 +371,25 @@ test("matches the quoted price, contract call and ledger independently, then res
     assert.equal(result.state, "paid_hold");
     assert.deepEqual(result.claim, paid.claim);
   }
+  // Less than 72 hours of replay plus one day cannot start a broadcast. Only a
+  // complete reading of this exact stamp proves it. Anything else stays held.
+  const lifetime = (stamp: object, node: object = {}) => validate(
+    order,
+    { ...observation, bee: { ...bee, ...node, stamp: { ...bee.stamp, ...stamp } } },
+    paid.claim,
+  );
+  for (const batchTTL of [345599, 86400, 0]) {
+    const result = lifetime({ batchTTL });
+    assert.equal(result.state, "paid_short");
+    assert.deepEqual("claim" in result && result.claim, paid.claim);
+  }
+  for (const stamp of [
+    { batchTTL: -1 }, { batchTTL: 0.5 }, { batchTTL: NaN }, { exists: false },
+    { batchID: hex("6") }, { depth: 20 }, { bucketDepth: 17 }, { immutableFlag: false },
+  ]) assert.equal(lifetime({ batchTTL: 345599, ...stamp }).state, "paid_hold");
+  for (const node of [
+    { owner: order.payer }, { healthy: false }, { peers: 0 }, { syncedBlock: 29 },
+  ]) assert.equal(lifetime({ batchTTL: 345599 }, node).state, "paid_hold");
   assert.throws(
     () =>
       validate(

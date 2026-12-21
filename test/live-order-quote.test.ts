@@ -189,8 +189,8 @@ test("reject invalid headers, unsafe windows or expiry, bad units and overflowin
     { "postageStamp()": word(token) },
     { "paused()": word(1) },
     { "isPaused()": word(1) },
-    { "expiredBatchesExist()": word(1) },
-    { "currentPrice()": word(209529) },
+    { "expiredBatchesExist()": word(2) },
+    { "currentPrice()": word(0) },
     { "paused()": "0x0" },
     { "minimumValidityBlocks()": word(0) },
     { "minimumValidityBlocks()": word(138241) },
@@ -203,6 +203,42 @@ test("reject invalid headers, unsafe windows or expiry, bad units and overflowin
   const seconds = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
   const nearLimit = { header: { timestamp: "0x" + seconds.toString(16) } };
   await rejects(nearLimit, nearLimit, () => seconds * 1000);
+});
+
+test("expired batches allow a quote but both providers must agree on price and contract state", async () => {
+  const backlog = { "expiredBatchesExist()": word(1) };
+  const step = { "currentPrice()": word(209529) };
+  const ask = (left: Changes, right: Changes, now = clock) =>
+    liveOrderQuote([provider(left).rpc, provider(right).rpc], now)(scope);
+  const duringCleanup = await ask(backlog, backlog);
+  assert.equal(duringCleanup.pricePerBlock, "209528");
+  assert.equal(duringCleanup.perChunk, String(209528n * 138240n));
+  for (const change of [step, { ...backlog, ...step }])
+    await assert.rejects(ask(change, change), {
+      code: "live_quote_settling", status: 503, details: { waitingFor: "price_update" },
+    });
+  for (const change of [backlog, step]) {
+    await rejects({}, change);
+    await rejects(change, {});
+    await rejects(change, { ...change, after: { hash: word(3) } });
+    await rejects(change, { ...change, chain: "0x1" });
+    await rejects(change, change, () => at + 60_001);
+    for (const fault of [{ "paused()": word(1) }, { "isPaused()": word(1) }, { "minimumBucketDepth()": word(17) }])
+      await rejects({ ...change, ...fault }, { ...change, ...fault });
+  }
+  await rejects(step, { "currentPrice()": word(209530) });
+});
+
+test("the validity floor for an outstanding order must cover the contract minimum", async () => {
+  const minimum = (blocks: bigint) => ({
+    "minimumValidityBlocks()": word(blocks),
+    "minimumInitialBalancePerChunk()": word(blocks * 209528n),
+  });
+  const boundary = minimum(129600n);
+  const q = await liveOrderQuote([provider(boundary).rpc, provider(boundary).rpc], clock)(scope);
+  assert.equal(q.perChunk, expected.perChunk);
+  const raised = minimum(129601n);
+  await rejects(raised, raised);
 });
 
 test("prices above the safe integer range retain exact PLUR units", async (t) => {

@@ -16,6 +16,19 @@ const receipt = { transactionHash: approval, from: payer, to: token, status: "0x
 const word = (value: bigint) => value.toString(16).padStart(64, "0");
 const total = 1n << 21n;
 
+// A later invitation for the same payer, reserved at a new price.
+function successor(): WalletOrder {
+  const next = review(), terms = next.funding.review!;
+  terms.order = "0x" + "9".repeat(64);
+  terms.perChunk = "2";
+  terms.total = String(2n * total);
+  terms.approval = "0x095ea7b3" + word(BigInt(postage)) + word(2n * total);
+  terms.purchase = "0x5239af71" + word(BigInt(owner)) + word(2n) + word(21n) +
+    word(16n) + terms.order.slice(2) + word(1n);
+  next.funding.amountDisplay = "0.0000000004194304 xBZZ";
+  return next;
+}
+
 function review(): WalletOrder {
   return {
     handle: "7".repeat(64), chainId: 100,
@@ -38,6 +51,7 @@ function fixture() {
   const records = new Map<string, string>();
   const locks = new Set<string>();
   const sends: string[] = [];
+  const data: string[] = [];
   const receipts: unknown[] = [];
   const state = {
     allowance: 0n, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
@@ -82,7 +96,7 @@ function fixture() {
             case "eth_getCode": return "0x";
             case "eth_call": {
               const { data } = params![0] as { data: string };
-              return "0x" + word(data.startsWith("0xdd62ed3e") ? state.allowance : total);
+              return "0x" + word(data.startsWith("0xdd62ed3e") ? state.allowance : 2n * total);
             }
             case "eth_estimateGas":
             case "eth_gasPrice":
@@ -91,8 +105,9 @@ function fixture() {
               receipts.push(params![0]);
               return state.receipt;
             case "eth_sendTransaction": {
-              const { to } = params![0] as { to: string };
+              const { to, data: input } = params![0] as { to: string; data: string };
               sends.push(to);
+              data.push(input);
               return state.reply(to);
             }
             default: throw Error("unexpected_method");
@@ -101,7 +116,7 @@ function fixture() {
       },
     }, browser);
   }
-  return { tab, browser, state, sends, receipts, locks, records };
+  return { tab, browser, state, sends, data, receipts, locks, records };
 }
 
 function estimate(result: WalletResult, action: string) {
@@ -174,6 +189,54 @@ test("a wallet rejection after estimate expiry releases only this approval attem
   assert.deepEqual(sends, [token]);
 });
 
+test("an approval left by an expired order is replaced once for the next order", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { tab, state, data, records } = fixture();
+  const original = review(), first = tab(original);
+  await first.check();
+  await first.approve();
+  state.receipt = receipt;
+  state.allowance = total;
+  estimate(await first.check(), "buy");
+  t.mock.timers.tick(121_000);
+  assert.equal((await first.buy()).state, "expired");
+  assert.deepEqual(data, [original.funding.review!.approval]);
+
+  const next = successor(), terms = next.funding.review!;
+  const wallet = tab(next);
+  const shown = await wallet.check();
+  assert.ok(shown.state === "estimate" && shown.action === "approve");
+  assert.equal(shown.replaces, total);
+  assert.equal(data.length, 1, "showing the change never approves it");
+  const replacement = "0x" + "7".repeat(64);
+  state.reply = to => to === token ? replacement : purchase;
+  state.receipt = null;
+  assert.deepEqual(await wallet.approve(), { state: "pending", action: "approve", hash: replacement });
+  // The old allowance is still visible until the replacement is mined. No
+  // tab, including one opened after a reload, can send the approval again.
+  for (const view of [wallet, tab(next)]) {
+    assert.equal((await view.check()).state, "pending");
+    await view.approve();
+    await view.buy();
+  }
+  state.receipt = { ...receipt, transactionHash: replacement };
+  for (const view of [wallet, tab(next)]) {
+    assert.equal((await view.check()).state, "allowance");
+    await view.approve();
+    await view.buy();
+  }
+  assert.deepEqual(data, [original.funding.review!.approval, terms.approval]);
+  state.allowance = 2n * total;
+  estimate(await wallet.check(), "buy");
+  assert.equal((await wallet.buy()).state, "pending");
+  assert.deepEqual(data, [original.funding.review!.approval, terms.approval, terms.purchase]);
+  // The first order keeps its own record and its own exact terms.
+  assert.equal(records.get(slot), "approve:" + approval);
+  assert.equal(records.size, 2);
+  assert.deepEqual({ ...original, funding: { ...original.funding, expiresAtMs: 0 } },
+    { ...review(), funding: { ...review().funding, expiresAtMs: 0 } });
+});
+
 test("a new tab checks the pinned receipt, exact allowance and a separate buy click", async () => {
   const { tab, state, sends, receipts, records } = fixture();
   const first = tab();
@@ -197,6 +260,7 @@ test("a new tab checks the pinned receipt, exact allowance and a separate buy cl
   estimate(await next.check(), "buy");
   assert.deepEqual(await next.buy(), { state: "pending", action: "buy", hash: purchase });
   state.allowance = 0n;
+  state.receipt = null;
   assert.deepEqual(await tab().check(), { state: "pending", action: "buy", hash: purchase });
   assert.deepEqual(sends, [token, postage]);
 });
@@ -351,4 +415,24 @@ test("a purchase returning the restored approval hash leaves the purchase blocke
   assert.deepEqual([...records.values()], ["buy:?"]);
   assert.equal((await tab().check()).state, "unknown");
   assert.deepEqual(sends, [token, postage]);
+});
+
+test("a stored purchase receipt is checked and never authorizes another purchase", async () => {
+  const { tab, state, records, sends, receipts } = fixture();
+  records.set(slot, "buy:" + purchase);
+  const paid = { ...receipt, transactionHash: purchase, to: postage };
+  for (const [result, expected] of [
+    [null, "pending"], [paid, "purchase_mined"], [{ ...paid, status: "0x0" }, "purchase_failed"],
+    [{ ...paid, status: "0x2" }, "unavailable"], [receipt, "unavailable"],
+    [{ ...paid, to: token }, "unavailable"], [{ ...paid, from: owner }, "unavailable"],
+  ] as const) {
+    state.receipt = result;
+    const wallet = tab();
+    assert.equal((await wallet.check()).state, expected);
+    assert.equal(receipts.at(-1), purchase);
+    await wallet.buy();
+    await wallet.approve();
+    assert.equal(records.get(slot), "buy:" + purchase);
+    assert.deepEqual(sends, []);
+  }
 });

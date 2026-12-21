@@ -1,7 +1,10 @@
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
+import { replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
 import { readPaidLiveBatch } from "./community-live-writer.ts";
-import { checkedPurchase, type LiveStartAdmission, type PurchaseBinding } from "./community-live-start.ts";
+import {
+  checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
+} from "./community-live-start.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import { captureExpired, interruptionAt, segmentTiming, LIVE_GRACE_MS, LIVE_SILENCE_MS, type HostCapture } from "./community-live-health.ts";
 import {
@@ -64,7 +67,6 @@ type StoredLiveBroadcast = LiveBroadcastView & {
   replayCleanupAttempts?: number;
 };
 
-const REPLAY_HOURS = 72;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function key(communityId: string, id: string) {
@@ -134,21 +136,82 @@ async function storedPaymentLink(
   return current?.handle === handle ? current.link : null;
 }
 
+// A paid order which can no longer carry a replay stops blocking the next one.
+// Keep its ledger row and transaction, and record the reading that released it.
+// Only this server writes these records, once, after a conclusive fresh reading.
+const RELEASE_VERSION = "pirate.live-paid-release/1";
+interface OrderRelease extends LiveOrderShortfall {
+  schema: typeof RELEASE_VERSION;
+  communityId: string;
+  setupId: string;
+  order: string;
+  tx: string;
+}
+function releaseKey(communityId: string, order: string) {
+  return `live/${communityId}/paid-release/${hashJson(order).slice(2)}.json`;
+}
+async function releasedOrder(bucket: R2Bucket, communityId: string, setupId: string, order: string, tx: string) {
+  const saved = await readJson<OrderRelease>(bucket, releaseKey(communityId, order));
+  return saved?.schema === RELEASE_VERSION && saved.communityId === communityId &&
+    saved.setupId === setupId && saved.order === order && saved.tx === tx;
+}
+async function releaseOrder(
+  env: LiveEnv, link: { communityId: string; setupId: string; order: string }, tx: string, short: LiveOrderShortfall,
+) {
+  const { communityId, setupId, order } = link;
+  // A started broadcast already consumed its order.
+  if (await broadcastAuthorityBySetup(env.DB, communityId, setupId)) return false;
+  const record: OrderRelease = { schema: RELEASE_VERSION, communityId, setupId, order, tx, ...short };
+  await env.MEDIA.put(releaseKey(communityId, order), JSON.stringify(record), {
+    onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
+  });
+  insist(await releasedOrder(env.MEDIA, communityId, setupId, order, tx), "live_payment_unavailable", 503);
+  return true;
+}
+// Selection only reads the records. A new reservation also rechecks an order
+// that blocks it, since its sponsor cannot verify another sponsor's purchase.
+async function releasedOrders(
+  env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string,
+  recheck?: LiveStartAdmission,
+) {
+  const { results } = await env.DB.prepare(`SELECT o.setup_id, o.nonce, o.tx FROM live_paid_orders o
+    WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=? AND o.tx IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`)
+    .bind(communityId, accountId, hostWallet, owner)
+    .all<{ setup_id: string; nonce: string; tx: string }>();
+  async function released(row: typeof results[number]) {
+    const { setup_id: setupId, nonce: order, tx } = row;
+    if (await releasedOrder(env.MEDIA, communityId, setupId, order, tx)) return true;
+    const result = await recheck?.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
+      .catch(() => null);
+    // An outage or an incomplete reading leaves the paid order in place.
+    return !!result && "tx" in result && result.tx === tx && !!result.short &&
+      await releaseOrder(env, { communityId, setupId, order }, tx, result.short);
+  }
+  const names: string[] = [];
+  for (const row of results) if (await released(row)) names.push(row.nonce);
+  return names;
+}
+
 // The authenticated binding is the only selector. A pinned purchase survives
-// quote expiry, but a setup already used for a broadcast cannot be selected.
+// quote expiry, but a released order or a setup already used for a broadcast
+// cannot be selected.
 async function currentReservedSetup(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
 ) {
+  const released = JSON.stringify(await releasedOrders(env, communityId, accountId, hostWallet, owner));
   // Finality can arrive after a reservation has expired. Recover the oldest
   // unspent purchase first, with the active unpaid reservation last.
   async function next() {
     return env.DB.prepare(`SELECT o.setup_id, o.nonce, o.tx FROM live_paid_orders o
       WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=?
         AND (o.tx IS NOT NULL OR o.expires_ms>?)
+        AND NOT (o.tx IS NOT NULL AND o.nonce IN (SELECT value FROM json_each(?)))
         AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
           WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)
       ORDER BY (o.tx IS NULL), o.height, o.log_index, o.setup_id
-      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now())
+      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released)
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
@@ -586,7 +649,13 @@ export async function communityLiveApi(
       .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
     insist(result, "live_payment_not_found", 404);
     insist(current(), "live_payment_unavailable", 503);
-    const { phase } = result;
+    // A release is final. The next order may already be reserved, so a later
+    // reading cannot restore this one, even if a lower price lengthens it.
+    const released = "tx" in result && await (result.short
+      ? releaseOrder(env, link, result.tx, result.short)
+      : releasedOrder(env.MEDIA, link.communityId, link.setupId, link.order, result.tx))
+      .catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    const phase = released ? "released" : result.phase;
     const body = "tx" in result
       ? { handle, chainId: 100, phase, tx: result.tx, validUntilMs: result.validUntilMs }
       : { handle, chainId: 100, phase };
@@ -620,7 +689,12 @@ export async function communityLiveApi(
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
       return true;
-    }).catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    }).catch(error => {
+      // These two describe public contract prices. Keep every other cause private.
+      if (error instanceof CommunityError &&
+          (error.code === "live_quote_settling" || error.code === "live_quote_changed")) throw error;
+      throw new CommunityError("live_payment_unavailable", 503);
+    });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
     const response = reply({ handle, chainId: 100, funding });
     response.headers.set("cache-control", "private, no-store");
@@ -649,7 +723,8 @@ export async function communityLiveApi(
     insist(payer !== owner, "live_reservation_unavailable", 409);
     await reserveLiveOrder(env.DB, owner, {
       communityId: context.communityId, setupId, accountId: setup.accountId, hostWallet,
-    }, payer, orderQuote, eligible, now).catch(error => {
+    }, payer, orderQuote, eligible, now,
+    () => releasedOrders(env, context.communityId, setup.accountId, hostWallet, owner, paidStart)).catch(error => {
       if (error instanceof CommunityError) throw error;
       throw new CommunityError("live_order_unavailable", 503);
     });
@@ -700,7 +775,8 @@ export async function communityLiveApi(
     try {
       const link = await storedPaymentLink(env, context.communityId, host, owner, handle);
       if (link && link.communityId === context.communityId && link.hostWallet === host && link.owner === owner)
-        funding = await publicLivePayment(env.DB, link, now());
+        funding = await publicLivePayment(env.DB, link, now(),
+          tx => releasedOrder(env.MEDIA, link.communityId, link.setupId, link.order, tx));
     } catch {
       throw new CommunityError("live_payment_unavailable", 503);
     }
@@ -934,6 +1010,10 @@ export async function communityLiveApi(
       owner: reader.owner,
       async read(scope) {
         const p = await reader.read(scope);
+        // A released order cannot start. A broadcast that already started with
+        // it keeps its own retries.
+        if (p && await releasedOrder(env.MEDIA, context.communityId, id, p.order, p.tx) &&
+          !await broadcastAuthorityBySetup(env.DB, context.communityId, id)) return null;
         if (p) validThrough = Math.min(p.verifiedAt + 60_000, p.observedAt + 60_000, p.fundedUntilMs - 1);
         return p;
       },

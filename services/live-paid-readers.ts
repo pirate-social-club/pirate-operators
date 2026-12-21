@@ -1,7 +1,10 @@
 import type { liveOrders, LiveOrderQuote } from "./community-live-evidence.ts";
-import { conservativeFundingEnd, quotedBlocks, validate, type Observation, type Order } from "./community-live-receipt.ts";
+import { decodeAbiParameters, parseAbiParameters, toFunctionSelector } from "viem";
+import {
+  conservativeFundingEnd, quotedBlocks, request, validate, verifyCreated, type Observation, type Order,
+} from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
-import { liveOrderQuote, type QuoteRpc } from "./live-order-quote.ts";
+import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
 import { readLiveReceiptPair } from "./live-receipt-pair.ts";
 
 type EvidenceSource = Parameters<typeof liveOrders>[2];
@@ -56,7 +59,8 @@ async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unav
   });
   try {
     return await Promise.race([read(controller.signal), timeout]);
-  } catch {
+  } catch (error) {
+    if (error instanceof LiveQuoteSettling) throw error;
     throw new Error(code);
   } finally {
     clearTimeout(timer);
@@ -158,6 +162,31 @@ function fresh(start: number, end: number) {
     start <= end && end - start <= 60_000;
 }
 
+// Bee forgets a stamp once it expires, which looks the same as an outage. The
+// contract still answers: a removed or spent batch has no balance above the
+// total paid out so far. Read both providers at the agreed finalized block.
+async function balanceSpent(rpcs: readonly [Rpc, Rpc], q: Order, chain: Observation) {
+  const { batch, normalized } = verifyCreated(q, chain.receipt.logs);
+  const { buy } = request(q);
+  const tag = "0x" + chain.chain.finalized.toString(16);
+  const [a, b] = await Promise.all(rpcs.map(async (rpc) => {
+    const call = (data: string) => rpc("eth_call", [{ to: buy.to, data }, tag]);
+    const [stored, out] = await Promise.all([
+      call(toFunctionSelector("batches(bytes32)") + batch.slice(2)),
+      call(toFunctionSelector("currentTotalOutPayment()")),
+    ]);
+    check(typeof stored === "string" && /^0x[0-9a-f]{384}$/.test(stored));
+    check(typeof out === "string" && /^0x[0-9a-f]{64}$/.test(out));
+    return { stored: stored as `0x${string}`, out: BigInt(out) };
+  }));
+  check(a && b && a.stored === b.stored && a.out === b.out);
+  if (BigInt(a.stored) === 0n) return normalized <= a.out;
+  const [owner, depth, bucketDepth, immutable, balance] = decodeAbiParameters(
+    parseAbiParameters("address,uint8,uint8,bool,uint256,uint256"), a.stored);
+  check(owner.toLowerCase() === q.owner && depth === q.depth && bucketDepth === q.bucketDepth && immutable);
+  return balance <= a.out;
+}
+
 export function livePaidReaders({
   endpoints, getIssuer, now, fetchImpl = fetch,
 }: LivePaidReaderOptions): { quote: LiveOrderQuote; source: EvidenceSource } {
@@ -199,9 +228,12 @@ export function livePaidReaders({
         const held = { ...chain, verifiedAt, observedAt: 0 };
         if (payment.state === "pending") return held;
         const bee = await issuer(payment.claim.batch);
+        // A failed or conflicting read proves nothing and leaves the order held.
+        const expired = !bee &&
+          await bounded((signal) => balanceSpent(pair(signal), q, chain)).catch(() => false);
         const end = now();
         check(fresh(verifiedAt, end) && end >= at);
-        return bee ? { ...held, bee, observedAt: at } : held;
+        return bee ? { ...held, bee, observedAt: at } : expired ? { ...held, expired } : held;
       } catch {
         throw new Error(unavailable);
       }

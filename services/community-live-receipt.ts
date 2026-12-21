@@ -65,13 +65,17 @@ export interface Observation {
     canonicalHash: string;
   };
   bee?: Issuer;
+  // Both providers agree that the paid balance is spent at a finalized block.
+  expired?: boolean;
 }
 
 import { encodeAbiParameters, keccak256, parseAbiParameters } from "viem";
 
-// A nominal extra day allows time for finality and node sync. Price changes
-// can still reduce the actual lifetime, so require a fresh issuer observation.
-const minRemainingSeconds = 7 * 86400;
+// The replay stays public for 72 hours from the start of a broadcast. The extra
+// day keeps the storage alive for that long even if its price then averages one
+// third higher. Prices also move before the start, so require a fresh reading.
+export const replayHours = 72;
+export const minRemainingSeconds = (replayHours + 24) * 3600;
 export const quotedBlocks = 8n * 17280n;
 
 // Bee reports remaining seconds in whole blocks. Reserve one five-second
@@ -158,7 +162,9 @@ export function request(q: Order) {
   };
 }
 
-function available(
+// Seconds left on this exact stamp, or null when the reading is incomplete.
+// A negative lifetime is not a measurement. Never treat it as a short one.
+function lifetime(
   q: Order,
   batch: string,
   block: number,
@@ -175,17 +181,22 @@ function available(
     !Number.isSafeInteger(bee.syncedBlock) ||
     bee.syncedBlock - block < 10
   )
-    return false;
-  const bound = 2 ** (q.depth - q.bucketDepth);
-  return (
-    (s.batchID === batch.slice(2) || s.batchID === batch) &&
-    s.usable === true &&
+    return null;
+  return (s.batchID === batch.slice(2) || s.batchID === batch) &&
     s.exists === true &&
     s.immutableFlag === true &&
     s.depth === q.depth &&
     s.bucketDepth === q.bucketDepth &&
     Number.isSafeInteger(s.batchTTL) &&
-    s.batchTTL >= minRemainingSeconds &&
+    s.batchTTL >= 0
+    ? s.batchTTL
+    : null;
+}
+
+function writable(q: Order, s: Issuer["stamp"] | undefined) {
+  const bound = 2 ** (q.depth - q.bucketDepth);
+  return (
+    s?.usable === true &&
     Number.isSafeInteger(s.utilization) &&
     s.utilization >= 0 &&
     (s.bucketUpperBound === undefined || s.bucketUpperBound === bound) &&
@@ -198,7 +209,7 @@ function available(
 // previous must come from a transaction locking every overlapping claim.
 export function validate(
   q: Order,
-  { tx, receipt: r, chain: c, bee }: Observation,
+  { tx, receipt: r, chain: c, bee, expired }: Observation,
   previous: Record<string, unknown> | null = null,
 ) {
   const { batch, buy } = request(q);
@@ -253,12 +264,16 @@ export function validate(
       "claim_conflict",
     );
   }
-  if (!available(q, batch, r.blockNumber, bee))
+  const remaining = expired === true ? 0 : lifetime(q, batch, r.blockNumber, bee);
+  // Conclusively too short to carry a replay. This is not a transient hold.
+  if (remaining !== null && remaining < minRemainingSeconds)
+    return { state: "paid_short", claim, remaining } as const;
+  if (remaining === null || !writable(q, bee?.stamp))
     return { state: "paid_hold", claim } as const;
   return { state: previous === null ? "claimable" : "resume", claim } as const;
 }
 
-function verifyCreated(q: Order, rows: EventRow[]) {
+export function verifyCreated(q: Order, rows: EventRow[]) {
   const { batch } = request(q);
   check(Array.isArray(rows));
   const logs = rows.filter((l) => {
@@ -290,5 +305,5 @@ function verifyCreated(q: Order, rows: EventRow[]) {
         ]),
     "terms",
   );
-  return { batch, logIndex: l.logIndex };
+  return { batch, logIndex: l.logIndex, normalized };
 }
