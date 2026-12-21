@@ -495,7 +495,8 @@ export async function createProductionWeb2BootstrapInputs(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
         throw error;
       }
-      if (!raw) return false;
+      // Plan signing permits a private, zero-byte slot for a dormant template.
+      if (raw.length === 0) return true;
       if (!plan || !hash) return false;
       const retained = verifiedPracticeActivation(raw, plan);
       return retained.configurationRevision === 2 && retained.activationTransactionHash === hash &&

@@ -1256,9 +1256,11 @@ async function checkFreshLiveQuicknetLedger(release: Web2BootstrapRelease, paid:
   }
 }
 
-for (const [quicknet, live, paid] of [
-  [false, false, false], [true, false, false], [true, true, false], [true, true, true],
+for (const [quicknet, live, paid, emptySlot] of [
+  [false, false, false, false], [false, false, false, true],
+  [true, false, false, false], [true, true, false, false], [true, true, true, false],
 ] as const) test(
+  emptySlot ? "stalled safe permits first Approval 4 with an empty private activation slot" :
   paid ? "fresh generation-1 Quicknet and paid remote Live survive signed install-first Approval 4" :
   live ? "fresh generation-1 Quicknet and Live survive signed install-first Approval 4" :
   quicknet ? "fresh generation-1 Quicknet selection survives signed install-first Approval 4" :
@@ -1985,6 +1987,12 @@ for (const [quicknet, live, paid] of [
     const activationPath = join(wizardDir, "web2-activation-sidecar.json");
     const pendingBytes = await readFile(activationPath, "utf8");
     // --- 1A. Install-first plan (plan.draft.enrollment.operations === []): MUST SUCCEED ---
+    if (emptySlot) {
+      // The signed template permits an empty dormant slot at revision one.
+      await writeFile(join(admissionDir, "web2-private-practice-activation.json"), "",
+        { mode: 0o600, flag: "wx" });
+      assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
+    }
     const w1 = await openWizardHttp(installFirstPlan);
     try {
       const confirmRes = await w1.post("activation-confirm", {
