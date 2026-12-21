@@ -2,11 +2,11 @@
 import { createMemo, Show } from "solid-js";
 import { ErrorState } from "../ui/error-state.tsx";
 import { Button, Type } from "../design-system.ts";
+import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import {
-  liveStatusLocaleAttrs,
   walletStatusMessage,
   type WalletStatusKey,
-} from "../live-status-locale.ts";
+} from "../wallet/wallet-status-locale.ts";
 import { dollars } from "./reward-wallet.ts";
 import { WalletHub } from "../wallet/established/wallet-hub.tsx";
 import { WalletReceiveSheet } from "../wallet/established/wallet-receive-sheet.tsx";

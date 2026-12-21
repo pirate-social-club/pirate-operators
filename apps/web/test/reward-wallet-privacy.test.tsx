@@ -688,3 +688,51 @@ test("without ?lang=ar, wallet error copy ignores navigator.languages and saved 
     localStorage.removeItem("pirate.ui-language");
   }
 });
+
+for (const [label, url] of [
+  ["missing intent", "/verify/very?return_to=%2Fwallet%3Fclaim%3Dcredit_0001"],
+  [
+    "invalid intent",
+    "/verify/very?return_to=%2Fwallet%3Fclaim%3Dcredit_0001&intent=bad!",
+  ],
+] as const) {
+  test(`/verify/very with ${label} shows palmLinkIncomplete notice, resets URL to /wallet, and leaves wallet not busy`, async () => {
+    const f = http();
+    history.replaceState(null, "", url);
+    const x = mount(true);
+    await vi.waitFor(() =>
+      expect(x.host.querySelector('[role="alert"]')?.textContent).toBe(
+        "This palm verification link is incomplete. Press Claim to start again.",
+      ),
+    );
+    expect(location.pathname).toBe("/wallet");
+    expect(location.search).toBe("");
+    const refresh = x.host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh balances"]',
+    )!;
+    expect(refresh).toBeTruthy();
+    expect(refresh.disabled).toBe(false);
+    const claimButton = [...x.host.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Claim",
+    );
+    expect(claimButton).toBeTruthy();
+    expect(claimButton!.disabled).toBe(false);
+    expect(
+      f.requests.some((r) => /verification-intents/.test(r.path)),
+    ).toBe(false);
+    x.dispose();
+
+    // Also confirm controller state directly (busy === false, verifyingCreditId === null).
+    history.replaceState(null, "", url);
+    const c = mount(false);
+    await vi.waitFor(() =>
+      expect(c.controller().notice()).toBe(
+        "This palm verification link is incomplete. Press Claim to start again.",
+      ),
+    );
+    expect(location.pathname).toBe("/wallet");
+    expect(location.search).toBe("");
+    expect(c.controller().busy()).toBe(false);
+    expect(c.controller().verifyingCreditId()).toBeNull();
+  });
+}

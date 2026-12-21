@@ -9,12 +9,12 @@ import {
 import type { Accessor } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { SongPlaybackGrant } from "../playback-access.ts";
+import { liveStatusLocale } from "../../live-status-locale.ts";
 import {
-  liveStatusLocale,
   playbackStatusCatalog,
   playbackStatusMessage,
   type PlaybackStatusKey,
-} from "../../live-status-locale.ts";
+} from "./playback-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
 import { createPlaybackAccessCache } from "./access-cache.ts";
 import {

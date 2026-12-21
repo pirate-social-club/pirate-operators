@@ -5,9 +5,11 @@ import { Button, IconArrowLeft, Type } from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
+} from "../live-status-locale.ts";
+import {
   liveWatchStatusMessage,
   type LiveWatchStatusKey,
-} from "../live-status-locale.ts";
+} from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";

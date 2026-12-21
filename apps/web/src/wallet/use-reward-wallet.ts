@@ -26,11 +26,11 @@ import type {
   RewardWalletView,
   VerificationIntent,
 } from "../../../../packages/rewards/contracts.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import {
-  liveStatusLocale,
   walletStatusMessage,
   type WalletStatusKey,
-} from "../live-status-locale.ts";
+} from "./wallet-status-locale.ts";
 import type { LocaleCode } from "../locale.ts";
 import type { LiveRewardWalletProps } from "./wallet-page-ports.ts";
 

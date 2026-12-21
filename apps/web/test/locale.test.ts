@@ -5,13 +5,19 @@ import { catalogFor, directionOf, localeBootScript, message } from "../src/local
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
-  liveWatchStatusCatalog,
-  liveWatchStatusMessage,
+} from "../src/live-status-locale.ts";
+import {
   playbackStatusCatalog,
   playbackStatusMessage,
+} from "../src/shell/player/playback-locale.ts";
+import {
+  liveWatchStatusCatalog,
+  liveWatchStatusMessage,
+} from "../src/media/live-watch-locale.ts";
+import {
   walletStatusCatalog,
   walletStatusMessage,
-} from "../src/live-status-locale.ts";
+} from "../src/wallet/wallet-status-locale.ts";
 
 function boot(search: string, languages: string[], saved: string | null, storageThrows = false) {
   const stored = new Map<string, string>(saved === null ? [] : [["pirate.ui-language", saved]]);
