@@ -4,6 +4,7 @@ import { CommunityError } from "../packages/community/common.ts";
 import { createSwarmLiveTransport, publicationConfiguration } from "./community-live-swarm.ts";
 import { liveOrders, type LiveOrderQuote } from "./community-live-evidence.ts";
 import { livePaidReaders, paidLiveIssuer } from "./live-paid-readers.ts";
+import { minimumCheckoutBlocks } from "./live-order-quote.ts";
 
 function settled<T>(result: PromiseSettledResult<T>) {
   if (result.status === "rejected") throw result.reason;
@@ -63,7 +64,10 @@ export function withInstalledPaidLive(
           // come back for an order which may already have been paid.
           if (settled(payment)) return false;
           const fresh = settled(quoted);
-          if (fresh.perChunk !== order.perChunk) throw new CommunityError("live_quote_changed", 409);
+          // Only recheck the lifetime. The sponsor approved the original
+          // amount, and the receipt must still match the exact order bytes.
+          if (BigInt(order.perChunk) < BigInt(fresh.pricePerBlock) * minimumCheckoutBlocks)
+            throw new CommunityError("live_quote_changed", 409);
           if (fresh.first < order.first || fresh.first > order.last)
             throw new Error("live_order_unavailable");
           return true;

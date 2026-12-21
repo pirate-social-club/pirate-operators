@@ -229,6 +229,18 @@ test("expired batches allow a quote but both providers must agree on price and c
   await rejects(step, { "currentPrice()": word(209530) });
 });
 
+test("the validity floor for an outstanding order must cover the contract minimum", async () => {
+  const minimum = (blocks: bigint) => ({
+    "minimumValidityBlocks()": word(blocks),
+    "minimumInitialBalancePerChunk()": word(blocks * 209528n),
+  });
+  const boundary = minimum(129600n);
+  const q = await liveOrderQuote([provider(boundary).rpc, provider(boundary).rpc], clock)(scope);
+  assert.equal(q.perChunk, expected.perChunk);
+  const raised = minimum(129601n);
+  await rejects(raised, raised);
+});
+
 test("prices above the safe integer range retain exact PLUR units", async (t) => {
   deterministicOrders(t);
   const price = 2n ** 53n + 1n;

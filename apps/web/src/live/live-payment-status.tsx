@@ -28,6 +28,7 @@ const messages = {
   expired: "The quote has expired. Check any pending payment.",
   confirming: "Confirming payment. Don’t pay again.",
   preparing: "Preparing storage. Payment confirmed.",
+  released: "This storage no longer covers a full replay. The host can set up a new stream.",
   ready: "Storage is ready.",
 };
 
@@ -35,6 +36,7 @@ export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
   ready?: (tx: string) => void;
+  released?: () => void;
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   const [status, setStatus] = createSignal<Public>();
@@ -83,7 +85,8 @@ export function LiveOrder(props: {
       if (checked.tx && checked.phase !== "confirming") setPinned(checked.tx);
       if (checked.phase === "expired") setExpired(true);
       setResult(checked);
-      if (checked.validUntilMs) {
+      if (checked.phase === "released") props.released?.();
+      else if (checked.validUntilMs) {
         expires = setTimeout(() => {
           setResult(undefined);
           setError("Verify the purchase again to refresh the storage check.");
@@ -122,6 +125,7 @@ export function LiveOrder(props: {
         <Show when={tx()} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
         <Show when={result()} keyed fallback={<>
           <Show when={value.view.phase === "preparing"}><p>Purchase recorded. Don’t pay again.</p></Show>
+          <Show when={value.view.phase === "released"}><p>{messages.released}</p></Show>
           <Show when={value.view.phase === "expired" || (expired() && !tx())}><p>{messages.expired}</p></Show>
         </>}>{verified => <p role="status">{messages[verified.phase]}</p>}</Show>
         <Show when={props.payer} keyed fallback={
