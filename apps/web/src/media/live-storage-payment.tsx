@@ -18,7 +18,8 @@ interface PayerProps {
   open: boolean;
   canPay: boolean;
   canCheck: boolean;
-  submitted: (tx?: string) => void;
+  canReview: boolean;
+  submitted: (tx?: string, sent?: boolean) => void;
   receipt: (outcome: "pending" | "mined" | "reverted", tx: string) => void;
   handle: string; terms: MountedFunding; client: LiveCheckout; payer: string;
   current: () => string;
@@ -35,7 +36,7 @@ export function LivePayerReview(props: PayerProps) {
   onCleanup(() => lifetime.abort());
   const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal);
   async function review() {
-    if (busy() || !props.canCheck) return;
+    if (busy() || !props.canReview || !props.canCheck) return;
     setBusy(true);
     setNotice("");
     try {
@@ -61,7 +62,7 @@ export function LivePayerReview(props: PayerProps) {
   }
   return <div class="grid min-w-0 gap-3">
     <Show when={reviewed()} keyed fallback={
-      <Show when={props.canCheck}>
+      <Show when={props.canReview && props.canCheck}>
         <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
       </Show>
     }>
@@ -165,7 +166,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       const result = await wallet[action]();
       // Closing the review cancels the wait, not an already dispatched buy.
       if ((result.state === "pending" || result.state === "unknown") && result.action === "buy")
-        props.submitted(result.hash);
+        props.submitted(result.hash, action === "buy" && result.state === "pending" && Boolean(result.hash));
       if (!current()) { stop(); return; }
       setLast(result);
       if (result.state === "connected") setConnected(true);

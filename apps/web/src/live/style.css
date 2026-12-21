@@ -4,6 +4,7 @@
 @import "../styles/fonts.css";
 @import "./app-shell.css";
 @source "./";
+@source not "./*.stories.tsx";
 @source "../shell/";
 @source "../telegram/";
 @source "../media/";

@@ -164,7 +164,7 @@ export function TrackTimeline(
 }
 
 export function SongPlaybackControls(
-  props: PlayPauseButtonProps & TimelineProps,
+  props: Omit<PlayPauseButtonProps, "retry"> & TimelineProps,
 ) {
   return (
     <div

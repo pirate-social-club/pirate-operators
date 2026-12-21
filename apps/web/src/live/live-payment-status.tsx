@@ -133,9 +133,10 @@ export function LiveOrder(props: {
           {payer => <>
             <Show when={view()?.showReview}>
               <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
-                submitted={tx => send({ type: "submitted", tx })}
+                submitted={(tx, sent) => send({ type: "submitted", tx, sent })}
                 receipt={(outcome, tx) => send({ type: "receipt", outcome, tx })}
                 open={!!view()?.open} canPay={!!view()?.canPay} canCheck={!!view()?.canCheck}
+                canReview={!!view()?.canReview}
                 client={props.client} current={props.current} />
             </Show>
             <Show when={view()?.ready} fallback={

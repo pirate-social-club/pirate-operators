@@ -308,14 +308,14 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await button(page, "Verify purchase").click();
   await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
   await expect(page.getByRole("link", {name:"Purchase transaction"})).toBeVisible();
-  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("Purchase sent. Check again after it confirms.")).toBeVisible();
   for (const action of ["Review wallet order", "Approve xBZZ", "Buy storage"])
     await expect(button(page, action)).toHaveCount(0);
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
     route => route.fulfill({json: {handle, chainId: 100, phase: "waiting"}}), {times: 1});
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("The purchase hasn’t been found yet. Don’t pay again. Check again shortly.")).toBeVisible();
   await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
   await expect(page.getByText(payer, {exact: true})).toBeVisible();
   await expect(page.getByRole("link", {name:"Approval transaction"})).toBeVisible();
@@ -332,7 +332,7 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   state.expired = true;
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("The quote has expired. Check your purchase before paying again.")).toBeVisible();
   await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
@@ -598,5 +598,30 @@ test("a failed recorder download keeps the paid setup available after reload", a
   await button(page, "Open camera").click();
   await button(page, "Go live").click();
   await expect.poll(() => store.broadcasts.size).toBe(1);
+  expect(store.setups.size).toBe(1);
+});
+
+test("a recorder outage while setup is open does not block Go live later", async ({page}) => {
+  const {visit, state, store} = checkout();
+  let blockedDuringSetup = 0;
+  const blockCapture = (route: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+    blockedDuringSetup++;
+    return route.abort();
+  };
+  await visit(page, "host", origin);
+  await page.route(/\/live-capture-[^/]+\.js$/, blockCapture);
+  await button(page, "Post").click();
+  await page.getByLabel("Live title").fill("Evening session");
+  await button(page, "Create invitation").click();
+  await button(page, "Reserve for myself").click();
+  await button(page, "Show payment link").click();
+  state.ready = true;
+  await button(page, "Verify purchase").click();
+  await button(page, "Open camera").click();
+  expect(blockedDuringSetup).toBe(0);
+  await page.unroute(/\/live-capture-[^/]+\.js$/, blockCapture);
+  await button(page, "Go live").click();
+  await expect.poll(() => store.broadcasts.size).toBe(1);
+  await expect(page.getByText("You are live", { exact: true })).toBeVisible();
   expect(store.setups.size).toBe(1);
 });

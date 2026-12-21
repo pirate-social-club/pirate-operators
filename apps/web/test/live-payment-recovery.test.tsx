@@ -343,16 +343,27 @@ test("checking a purchase right after submitting in the same review replaces the
   await ui.click("Check wallet");
   await ui.click("Buy storage");
   await appears(
-    () => ui.statuses().includes("This browser already submitted a purchase. Don’t pay again."),
+    () => ui.statuses().includes("Purchase sent. Check again after it confirms."),
     "submitted buy status",
   );
-  expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+  expect(ui.statuses()).toEqual(["Purchase sent. Check again after it confirms."]);
+  expect(ui.text()).not.toContain("This browser already submitted a purchase. Don’t pay again.");
   expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
   expect(ui.text()).not.toContain("Start within about four days.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expectNoSpendButtons(ui.button);
   expect(sends).toHaveLength(1);
 
+  // Verify returning waiting replaces the sent notice and stays stable across repeats.
+  await ui.click("Verify purchase");
+  const waitingNotice = "The purchase hasn’t been found yet. Don’t pay again. Check again shortly.";
+  await appears(() => ui.statuses().includes(waitingNotice), "waiting notice after submitted buy");
+  expect(ui.statuses()).toEqual([waitingNotice]);
+  await ui.click("Verify purchase");
+  expect(ui.statuses()).toEqual([waitingNotice]);
+  expectNoSpendButtons(ui.button);
+
+  // A later wallet receipt check replaces waiting.
   await ui.click("Check wallet");
   const reverted = "The purchase reverted. Check the transaction and payment status before starting a new order.";
   await appears(() => ui.statuses().includes(reverted), "same-session reverted receipt");
@@ -360,6 +371,150 @@ test("checking a purchase right after submitting in the same review replaces the
   expectNoSpendButtons(ui.button);
   expect(sends).toHaveLength(1);
   expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+});
+
+test("quote expiry keeps wallet receipt checks working for an open submitted review and updates precedence cleanly", async () => {
+  const slot = await storageSlot(order, payer);
+  const sends: unknown[] = [];
+  let receipt: unknown = null;
+  vi.stubGlobal("ethereum", {
+    async request({ method, params }: { method: string; params?: { data?: string }[] }) {
+      switch (method) {
+        case "eth_requestAccounts":
+        case "eth_accounts":
+          return [payer];
+        case "eth_chainId":
+          return "0x64";
+        case "eth_getCode":
+          return "0x";
+        case "eth_call":
+          return "0x" + word(total);
+        case "eth_estimateGas":
+        case "eth_gasPrice":
+          return "0x1";
+        case "eth_getBalance":
+          return "0x100";
+        case "eth_sendTransaction":
+          sends.push(params?.[0]);
+          return purchaseHash;
+        case "eth_getTransactionReceipt":
+          return receipt;
+        default:
+          throw new Error("unexpected wallet method " + method);
+      }
+    },
+  });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+
+  // Case 1: Buy in this session, quote timer expires while buy is pending, then Check wallet sees reverted.
+  location.hash = paymentRoute;
+  const buyUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    {
+      [confirmPath]: [
+        [200, { handle, chainId: 100, phase: "waiting" }],
+        [200, { handle, chainId: 100, phase: "expired" }],
+      ],
+    },
+  );
+  await buyUi.click("Review wallet order");
+  await buyUi.click("Connect wallet");
+  await buyUi.click("Check wallet");
+  await buyUi.click("Buy storage");
+  await appears(() => buyUi.statuses().includes("Purchase sent. Check again after it confirms."), "sent after buy");
+  await buyUi.click("Verify purchase");
+  await appears(
+    () => buyUi.statuses().includes("The purchase hasn’t been found yet. Don’t pay again. Check again shortly."),
+    "waiting after buy",
+  );
+
+  // Expire the quote timer while the buy is pending.
+  await advance(605_000);
+  expect(buyUi.button("Check wallet")?.disabled).toBe(false);
+  expectNoSpendButtons(buyUi.button);
+
+  // Server returning expired replaces waiting; Check wallet still works and replaces expired with reverted.
+  await buyUi.click("Verify purchase");
+  await appears(
+    () => buyUi.statuses().includes("The quote has expired. Check your purchase before paying again."),
+    "expired replaces waiting",
+  );
+  expect(buyUi.button("Check wallet")?.disabled).toBe(false);
+  expectNoSpendButtons(buyUi.button);
+
+  receipt = { status: "0x0", transactionHash: purchaseHash, from: payer, to: postage };
+  await buyUi.click("Check wallet");
+  const reverted = "The purchase reverted. Check the transaction and payment status before starting a new order.";
+  await appears(() => buyUi.statuses().includes(reverted), "reverted receipt after quote expiry");
+  expect(buyUi.statuses()).toEqual([reverted]);
+  expect(buyUi.purchaseLinks()).toHaveLength(1);
+  expectNoSpendButtons(buyUi.button);
+  expect(sends).toHaveLength(1);
+  expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+
+  unmount();
+  vi.useRealTimers();
+
+  // Case 2: Reload with stored buy:<hash>, quote timer expires before Connect wallet, Connect + Check still work;
+  // mined outranks waiting, but a later expired outranks mined.
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  receipt = { status: "0x1", transactionHash: purchaseHash, from: payer, to: postage };
+  location.hash = paymentRoute;
+  const reloadUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    {
+      [confirmPath]: [
+        [200, { handle, chainId: 100, phase: "waiting" }],
+        [200, { handle, chainId: 100, phase: "expired" }],
+      ],
+    },
+  );
+  await reloadUi.click("Review wallet order");
+  await appears(() => reloadUi.button("Connect wallet"), "connect before expiry");
+  expect(reloadUi.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+
+  await advance(605_000);
+  const reviewCallsBeforeConnect = reloadUi.calls.filter(c => c === reviewPath).length;
+  await reloadUi.click("Connect wallet");
+  await appears(() => reloadUi.button("Check wallet"), "check wallet after post-expiry connect");
+  expect(reloadUi.calls.filter(c => c === reviewPath).length).toBe(reviewCallsBeforeConnect);
+  expectNoSpendButtons(reloadUi.button);
+
+  await reloadUi.click("Check wallet");
+  await appears(() => reloadUi.statuses().includes("Purchase mined. Verify it to confirm storage."), "mined after expiry");
+  // Waiting does not replace mined.
+  await reloadUi.click("Verify purchase");
+  expect(reloadUi.statuses()).toEqual(["Purchase mined. Verify it to confirm storage."]);
+  // Later expired does replace mined.
+  await reloadUi.click("Verify purchase");
+  await appears(
+    () => reloadUi.statuses().includes("The quote has expired. Check your purchase before paying again."),
+    "expired replaces mined",
+  );
+  expectNoSpendButtons(reloadUi.button);
+
+  unmount();
+  vi.useRealTimers();
+
+  // Case 3: After a reload with an already-expired quote, Verify purchase is the only route.
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  const expiredFunding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() - 10_000, phase: "expired", transactions: [],
+  };
+  location.hash = paymentRoute;
+  const expiredReloadUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    { ["GET /api/public/live-payment/" + handle]: [[200, { funding: expiredFunding }]] },
+  );
+  await appears(() => expiredReloadUi.button("Verify purchase"), "verify available on expired reload");
+  expect(expiredReloadUi.statuses()).toEqual(["The quote has expired. Check any pending payment."]);
+  expect(expiredReloadUi.button("Review wallet order")).toBeUndefined();
+  expect(expiredReloadUi.button("Connect wallet")).toBeUndefined();
+  expectNoSpendButtons(expiredReloadUi.button);
+  expect(expiredReloadUi.calls.filter(c => c === reviewPath)).toEqual([]);
 });
 
 test("malformed and unhashed stored values block the review and match case-insensitive payer slots", async () => {
@@ -533,4 +688,95 @@ test("a released order on the paid host preserves the browser streaming warning 
   await appears(() => ui.button("Reserve for myself"), "new invitation created");
   expect(ui.text()).not.toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
+});
+
+test("released during Go live closes the camera, returns to setup with the released notice, and keeps other confirm errors retryable", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const releaseCopy = "Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.";
+  const publicFunding = {
+    method: "contract",
+    network: "Gnosis",
+    community,
+    contractAddress: postage,
+    amountDisplay: amount,
+    expiresAtMs: Date.now() + 600_000,
+    phase: "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  };
+  const stopVideo = vi.fn();
+  const stopAudio = vi.fn();
+  const fakeVideoTrack = {
+    kind: "video", readyState: "live", enabled: true, stop: stopVideo,
+    getSettings: () => ({ width: 1280, height: 720 }),
+    addEventListener() {}, removeEventListener() {},
+  };
+  const fakeAudioTrack = {
+    kind: "audio", readyState: "live", enabled: true, stop: stopAudio,
+    getSettings: () => ({ channelCount: 1, sampleRate: 48_000 }),
+    addEventListener() {}, removeEventListener() {},
+  };
+  const fakeStream = {
+    getTracks: () => [fakeVideoTrack, fakeAudioTrack],
+    getVideoTracks: () => [fakeVideoTrack],
+    getAudioTracks: () => [fakeAudioTrack],
+  } as unknown as MediaStream;
+
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("VideoEncoder", Object.assign(function VideoEncoder() {}, {
+    isConfigSupported: async (config: unknown) => ({ supported: true, config }),
+  }));
+  vi.stubGlobal("AudioEncoder", Object.assign(function AudioEncoder() {}, {
+    isConfigSupported: async (config: unknown) => ({ supported: true, config }),
+  }));
+  const previousMediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia: vi.fn(async () => fakeStream) },
+  });
+  try {
+    const ui = mountView(
+      () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+      {
+        "GET /api/live/reserved-setup": [[200, { setupId }], [200, { setupId: null }]],
+        ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+        ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+        ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding }]],
+        [confirmPath]: [
+          [200, { handle, chainId: 100, phase: "ready", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }],
+          [503, {}],
+          [200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }],
+        ],
+      },
+    );
+
+    await ui.click("Verify purchase");
+    await appears(() => ui.button("Open camera"), "open camera ready");
+    // Supported browser shows no early browser-streaming warning.
+    expect(ui.text()).not.toContain("This browser may not stream video");
+
+    await ui.click("Open camera");
+    await appears(() => ui.button("Go live")?.disabled === false, "camera preview ready");
+
+    // Non-released confirm failure keeps the camera open with the retryable error.
+    await ui.click("Go live");
+    await appears(
+      () => ui.text().includes("Couldn’t check the purchase. Nothing started. Try again."),
+      "retryable confirm failure",
+    );
+    expect(stopVideo).not.toHaveBeenCalled();
+    expect(stopAudio).not.toHaveBeenCalled();
+    expect(ui.button("Go live")?.disabled).toBe(false);
+
+    // Released at Go live closes the camera, stops tracks, returns to setup with the released notice, and never starts.
+    await ui.click("Go live");
+    await appears(() => ui.root.querySelector<HTMLInputElement>("input[maxlength]"), "returned to setup after released at go live");
+    expect(stopVideo).toHaveBeenCalledTimes(1);
+    expect(stopAudio).toHaveBeenCalledTimes(1);
+    expect(ui.text()).toContain(releaseCopy);
+    expect(ui.button("Go live")).toBeUndefined();
+    expect(ui.calls.some(call => call.includes("/go-live") || call.includes("/broadcast"))).toBe(false);
+  } finally {
+    if (previousMediaDevices) Object.defineProperty(navigator, "mediaDevices", previousMediaDevices);
+    else Reflect.deleteProperty(navigator, "mediaDevices");
+  }
 });

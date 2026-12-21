@@ -97,6 +97,46 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     if (r.status !== "0x1") return { state: "approval_failed" };
   }
 
+  async function connectForReceipt(deadline: number): Promise<WalletResult> {
+    const active = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
+    function guard() {
+      active.throwIfAborted();
+      if (options.current() !== true || options.visible() !== true || Date.now() >= deadline)
+        throw Error("stale");
+    }
+    async function read(method: string, params: string[] = []) {
+      guard();
+      let stop!: () => void;
+      const stopped = new Promise<never>((_, reject) => { stop = () => reject(Error("stopped")); });
+      active.addEventListener("abort", stop, { once: true });
+      try {
+        return await Promise.race([stopped, provider.request({ method, params })]);
+      } finally {
+        active.removeEventListener("abort", stop);
+        guard();
+      }
+    }
+    try {
+      const requested = await read("eth_requestAccounts");
+      if (!Array.isArray(requested) || typeof requested[0] !== "string" ||
+          requested[0].toLowerCase() !== payer) return { state: "account" };
+      if (await read("eth_chainId") !== "0x64") return { state: "chain" };
+      const accounts = await read("eth_accounts");
+      if (!Array.isArray(accounts) || typeof accounts[0] !== "string" ||
+          accounts[0].toLowerCase() !== payer) return { state: "account" };
+      if (await read("eth_getCode", [payer, "latest"]) !== "0x") return { state: "not_eoa" };
+      return { state: "connected" };
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      if (code === 4001) return { state: "rejected" };
+      if (code === -32002) return { state: "pending" };
+      if (signal.aborted) return { state: "cancelled" };
+      if (options.current() !== true) return { state: "stale" };
+      if (options.visible() !== true) return { state: "hidden" };
+      return { state: "unavailable" };
+    }
+  }
+
   async function run(intent: Intent): Promise<WalletResult> {
     if (busy) return { state: "busy" };
     if (!identity) return { state: "changed" };
@@ -105,7 +145,15 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     checked = undefined;
     let sent: Action | undefined;
     try {
-      if (intent === "connect") return await wallet.connect();
+      if (intent === "connect") {
+        const key = await storageSlot(identity);
+        const store = browser ? browser.localStorage : window.localStorage;
+        const before = store.getItem(key);
+        if (before !== null && /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(before)) {
+          return await connectForReceipt(Date.now() + 15_000);
+        }
+        return await wallet.connect();
+      }
       const key = await storageSlot(identity);
       const locks: RecoveryBrowser["locks"] = browser ? browser.locks : navigator.locks;
       return await locks.request(key, { mode: "exclusive", ifAvailable: true }, async (lock): Promise<WalletResult> => {

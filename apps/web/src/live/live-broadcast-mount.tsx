@@ -21,6 +21,37 @@ export function LiveBroadcastMount(props: HostProps) {
 type Reservation = { setup: LiveSetupView; handle?: string };
 type Capture = { setup: LiveSetupView; handle: string; tx: string } | { active: ActiveLiveHost };
 
+// Setup-time streaming check uses browser encoder APIs directly without
+// importing live-capture.ts so a transient load error during setup cannot
+// cache a rejected module import and block Go live later. Never warns a
+// browser that can stream; Go live runs the full recorder check.
+async function checkBrowserStreamingSupport(): Promise<boolean> {
+  if (!globalThis.isSecureContext ||
+      typeof VideoEncoder !== "function" || typeof VideoEncoder.isConfigSupported !== "function" ||
+      typeof AudioEncoder !== "function" || typeof AudioEncoder.isConfigSupported !== "function") {
+    return false;
+  }
+  try {
+    const videoConfigs: VideoEncoderConfig[] = [
+      { codec: "avc1.42e01e", width: 640, height: 480 },
+      { codec: "avc1.42e01f", width: 1280, height: 720 },
+      { codec: "avc1.42e028", width: 1920, height: 1080 },
+    ];
+    const audioConfigs: AudioEncoderConfig[] = [
+      { codec: "opus", numberOfChannels: 1, sampleRate: 48_000 },
+      { codec: "opus", numberOfChannels: 2, sampleRate: 48_000 },
+    ];
+    const [videoResults, audioResults] = await Promise.all([
+      Promise.all(videoConfigs.map(config => VideoEncoder.isConfigSupported(config).catch(() => ({ supported: false })))),
+      Promise.all(audioConfigs.map(config => AudioEncoder.isConfigSupported(config).catch(() => ({ supported: false })))),
+    ]);
+    return videoResults.some(result => result.supported === true) &&
+      audioResults.some(result => result.supported === true);
+  } catch {
+    return true;
+  }
+}
+
 function PaidLiveHost(props: HostProps) {
   const lifetime = new AbortController();
   const csrf = props.csrf();
@@ -93,13 +124,13 @@ function PaidLiveHost(props: HostProps) {
   }
 
   // A host may reserve on one device and broadcast on another. This check
-  // never asks for camera access and must not block an existing reservation.
+  // never asks for camera access, imports no capture module, and must not
+  // block an existing reservation. Go live runs the full recorder check.
   const [captureNotice, setCaptureNotice] = createSignal("");
-  void ports.checkCapture?.().catch(failure => {
-    if (lifetime.signal.aborted) return;
-    setCaptureNotice(failure instanceof Error && failure.message === "live_capture_capability_unavailable"
-      ? "This browser may not stream video. Check the device you’ll stream from before paying."
-      : "Couldn’t check this browser. Check your streaming device before paying.");
+  void checkBrowserStreamingSupport().then(supported => {
+    if (!lifetime.signal.aborted && !supported) {
+      setCaptureNotice("This browser may not stream video. Check the device you’ll stream from before paying.");
+    }
   });
   async function create() {
     const text = title().trim();
@@ -129,8 +160,13 @@ function PaidLiveHost(props: HostProps) {
           if (!("setup" in allowed) || allowed.setup.id !== id) throw new CheckoutUnavailable();
           try {
             const result = await client.confirm(allowed.handle, allowed.tx);
-            if (result.phase !== "ready") throw new CheckoutUnavailable();
             currentToken();
+            if (result.phase === "released") {
+              setCapture(undefined);
+              renew();
+              throw new LiveStorageCheckFailed();
+            }
+            if (result.phase !== "ready") throw new CheckoutUnavailable();
           } catch {
             throw new LiveStorageCheckFailed();
           }
