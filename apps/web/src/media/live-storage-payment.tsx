@@ -39,8 +39,11 @@ export function LivePayerReview(props: PayerProps) {
       const pending = await pendingStoragePurchase(order.funding.review!.order, props.payer);
       props.current();
       if (lifetime.signal.aborted) return;
-      if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
-      else setReviewed(order);
+      if (pending === "unknown") setNotice("Check your wallet before trying again. A payment may be pending.");
+      else {
+        if (pending === "submitted") setNotice("This browser already submitted a purchase. Don’t pay again.");
+        setReviewed(order);
+      }
     } catch (error) {
       if (!lifetime.signal.aborted)
         setNotice(stillSettling(error) ? "Swarm prices are still updating. Your order hasn’t changed. Review it again shortly."

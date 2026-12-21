@@ -247,7 +247,11 @@ async function wallet(page: Page) {
       case "eth_estimateGas": return "0xc350";
       case "eth_gasPrice": return "0x77359400";
       case "eth_getBalance": return "0x1000000000000000";
-      case "eth_getTransactionReceipt": return { status: "0x1", transactionHash: approval, from: payer, to: token };
+      case "eth_getTransactionReceipt": {
+        const hash: unknown = req.params?.[0];
+        if (hash !== approval && hash !== purchase) return null;
+        return { status: "0x1", transactionHash: hash, from: payer, to: hash === approval ? token : postage };
+      }
       case "eth_sendTransaction":
         if (approved) return purchase;
         approved = true;
@@ -295,7 +299,14 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   expect(sends()).toEqual([{...common, to: token, data: review.approval}, {...common, to: postage, data: review.purchase}]);
   await page.reload();
   await button(page, "Review wallet order").click();
-  await expect(page.getByText(/already submitted|Check your wallet/)).toBeVisible();
+  await expect(page.getByText(/already submitted a purchase/)).toBeVisible();
+  await expect(button(page, "Buy storage")).toHaveCount(0);
+  await button(page, "Connect wallet").click();
+  await button(page, "Check wallet").click();
+  await expect(page.getByText(/Purchase mined/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Purchase transaction" }))
+    .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  await expect(button(page, "Approve xBZZ")).toHaveCount(0);
   await expect(button(page, "Buy storage")).toHaveCount(0);
   state.ready = true;
   await button(page,"Verify purchase").click();

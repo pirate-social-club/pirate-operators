@@ -28,8 +28,9 @@ async function storageSlot(identity: string) {
 
 // Display only. Always check the slot again under the lock before dispatch.
 export async function pendingStoragePurchase(order: string, payer: string) {
-  const value = localStorage.getItem(await storageSlot(order + ":" + payer));
-  return value !== null && value.endsWith(":?");
+  const value = localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase()));
+  if (value === null || /^approve:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return;
+  return /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value) ? "submitted" : "unknown";
 }
 
 export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
