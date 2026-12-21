@@ -689,7 +689,12 @@ export async function communityLiveApi(
       if (!await current()) return false;
       insist(available(), "live_payment_unavailable", 503);
       return true;
-    }).catch(() => { throw new CommunityError("live_payment_unavailable", 503); });
+    }).catch(error => {
+      // These two describe public contract prices. Keep every other cause private.
+      if (error instanceof CommunityError &&
+          (error.code === "live_quote_settling" || error.code === "live_quote_changed")) throw error;
+      throw new CommunityError("live_payment_unavailable", 503);
+    });
     insist(funding && now() < funding.expiresAtMs, "live_payment_not_found", 404);
     const response = reply({ handle, chainId: 100, funding });
     response.headers.set("cache-control", "private, no-store");

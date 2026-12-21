@@ -100,14 +100,28 @@ function remoteCheckout(
   ].map(([sig, val]) => [toFunctionSelector(sig!), val!] as const));
   const faults = new Map<string, unknown>();
   let mined = false, priceMoved = false;
+  // Contract values that differ from the settled defaults. A test can limit
+  // them to one provider to model a disagreement at the same block.
+  const terms = new Map<string, string>();
+  let only: string | undefined;
+  const settle = (values: Record<string, string> = {}, origin?: string) => {
+    terms.clear();
+    for (const [sig, value] of Object.entries(values)) terms.set(toFunctionSelector(sig), value);
+    only = origin;
+  };
+  const backlog = { "expiredBatchesExist()": "1" };
+  const step = { "currentPrice()": "210000" };
+  const moved = { "lastPrice()": "210000", "currentPrice()": "210000",
+    "minimumInitialBalancePerChunk()": String(17280 * 210000) };
   const requests: string[] = [], unsafe: string[] = [];
   let stamps = 0;
-  function chain(method: string, params: unknown[]) {
+  function chain(origin: string, method: string, params: unknown[]) {
     switch (method) {
       case "eth_chainId": return "0x64";
       case "eth_call": {
         const data = (params[0] as { data: `0x${string}` }).data;
-        const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999" : inputs.get(data);
+        const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999"
+          : (!only || only === origin) && terms.has(data) ? terms.get(data) : inputs.get(data);
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
       case "eth_blockNumber": return "0x1e";
@@ -145,7 +159,7 @@ function remoteCheckout(
     }
     if ((origin !== a && origin !== b) || auth || init.method !== "POST") unsafe.push("rpc_scope");
     const rpc = JSON.parse(String(init.body));
-    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(rpc.method, rpc.params) });
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(origin, rpc.method, rpc.params) });
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
     const service = withInstalledPaidLive(path, input, { ...ports, now: at }, () => ({} as FirstSongDriverPorts), wire);
@@ -154,6 +168,46 @@ function remoteCheckout(
     return communityFetch(request, input, service);
   }
   return {
+    // The reservation has not been made yet. A wait must leave no trace, and
+    // the terms saved afterwards must be the ones the contracts settled on.
+    async reserve(invite: string, sponsor: Login, rows: () => Promise<Record<string, unknown>[]>) {
+      const refusal = async () => {
+        const response = await call(invite, sponsor, "POST");
+        assert.deepEqual(await rows(), [], "a refused quote never saves an order");
+        return [response.status, await response.json()];
+      };
+      const waiting = (waitingFor: string) => [503, { error: "live_quote_settling", waitingFor }];
+      settle(step);
+      assert.deepEqual(await refusal(), waiting("price_update"));
+      // None of these clears by waiting, even while a backlog is also present.
+      const unavailable = [503, { error: "live_order_unavailable" }];
+      for (const [values, origin] of [
+        [backlog, b], [step, b], [moved, b],
+        [{ ...backlog, "paused()": "1" }], [{ ...step, "isPaused()": "1" }],
+        [{ ...backlog, "minimumInitialBalancePerChunk()": "1" }], [{ "expiredBatchesExist()": "2" }],
+      ] as [Record<string, string>, string?][]) {
+        settle(values, origin);
+        assert.deepEqual(await refusal(), unavailable, JSON.stringify([values, origin]));
+      }
+      settle(backlog);
+      faults.set("/health", { status: "error" });
+      assert.deepEqual(await refusal(), unavailable, "a wait never hides an unhealthy writer");
+      faults.clear();
+      settle({ ...moved, ...backlog });
+      const reserved = await call(invite, sponsor, "POST");
+      assert.deepEqual([reserved.status, await reserved.json()], [200, { reserved: true }]);
+      const saved = await rows();
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0]!.price_per_block, "210000");
+      assert.equal(saved[0]!.per_chunk, String(210000n * 138240n));
+      // A repeated request finds the same order without asking for a new quote.
+      settle(backlog);
+      const count = requests.length;
+      assert.equal((await call(invite, sponsor, "POST")).status, 200);
+      assert.equal(requests.length, count);
+      assert.deepEqual(await rows(), saved);
+      assert.deepEqual(unsafe, []);
+    },
     async superseded(path: string, sponsor: Login) {
       const count = requests.length;
       faults.set("/health", { status: "error" });
@@ -235,8 +289,31 @@ function remoteCheckout(
       priceMoved = true;
       assert.equal((await call(review, sponsor)).status, 503);
       priceMoved = false;
+      const reply = async () => {
+        const response = await call(review, sponsor);
+        return [response.status, await response.json()];
+      };
+      const unavailable = [503, { error: "live_payment_unavailable" }];
+      settle(backlog);
+      assert.equal((await call(review, sponsor)).status, 200, "createBatch clears expired batches");
+      settle(step);
+      assert.deepEqual(await reply(), [503, { error: "live_quote_settling", waitingFor: "price_update" }]);
+      settle(step, b);
+      assert.deepEqual(await reply(), unavailable);
+      // The reserved price is final. A settled new price refuses this order.
+      settle(moved);
+      assert.deepEqual(await reply(), [409, { error: "live_quote_changed" }]);
+      settle();
+      assert.equal((await call(review, sponsor)).status, 200, "the unchanged order is offered again");
       mined = true;
       assert.equal((await call(review, sponsor)).status, 404);
+      // A mined payment outranks a wait or a new price. Never suggest that the
+      // payer should come back and pay for the same order.
+      for (const values of [backlog, step, moved]) {
+        settle(values);
+        assert.equal((await call(review, sponsor)).status, 404);
+      }
+      settle();
       assert.deepEqual(unsafe, []);
     },
     async paid(host: Login) {
@@ -383,6 +460,9 @@ export async function checkPaidOrders(
       assert.equal(result.status, 503);
     }
     assert.deepEqual(await rows(), []);
+    await remoteCheckout(env, ports, () => now, id, payer, community, "", "").reserve(invite, sponsor, rows);
+    // Continue with the fixed order below. The reservation above has done its job.
+    await db.prepare("DELETE FROM live_paid_orders").run();
 
     // Interleave two same-payer retries and a different sponsor before any quote returns.
     const loser = await post(invite, host, undefined, async (a) => {
