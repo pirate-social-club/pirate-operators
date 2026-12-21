@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { Resolver } from "node:dns/promises";
@@ -481,7 +482,11 @@ test("production paired wizard drives consumed registration through managed atta
   const activationFile = join(bindingDirectory, "web2-publishing-activation.json");
   await mkdir(signingDirectory, { mode: 0o700 });
   await mkdir(bindingDirectory, { mode: 0o700 });
-  const installed = await services.linuxInputs({ directory: signingDirectory, installPlanFile });
+  const installed = await services.linuxInputs({ directory: signingDirectory, installPlanFile, attended: true });
+  const initialSocket = await lstat(installed.keyAgentSocket);
+  const checkRole = () => installed.key.withSecret("service-auth", 1, async bytes => hashText(Buffer.from(bytes).toString()));
+  // Even a syntactically valid signed record planted before admission must not release the dormant credential.
+  await assert.rejects(checkRole(), /key_channel_incomplete/);
   const policy = parsePolicyDocument(installed.record.body.publisherPolicy);
   const hostname = "wizard-positive.example", ipv4 = "203.0.113.10";
   const origin = "https://" + hostname;
@@ -700,7 +705,61 @@ test("production paired wizard drives consumed registration through managed atta
     managedProfileHash: hashText("managed fixture profile"), managedProfileGeneration: 1 };
   const derivedInputs = await provisionWeb2ManagedServiceInputs({ body: derivedInputsBody, trust: installed.trust,
     signing: installed.key, keyReference: "host-issuer", generation: 1 });
-  await writeFile(installed.installedInputsFile, canonical(derivedInputs), { mode: 0o600 });
+  // Exercise first delivery in the original service session. The service fixture
+  // initially installed the mismatched record above to test its refusal.
+  const packet = { commitment: hashText("fixture install"), initialized: hashText("fixture initialized"), record: derivedInputs };
+  const sealDigest = hashJson(packet);
+  const pending = join(evidence, "attended-approval.json"), sealed = join(evidence, "sealed.json");
+  const receiver = {
+    schema: "pirate.attended-managed-import/1", installationId: installed.installationId,
+    inputsTrust: installed.trust, managedInputsFile: installed.installedInputsFile,
+    credential: derived.credential, planDigest: wizardOriginal.installPlan!.planDigest,
+    registrationHash: expectedHash, sealDigest,
+  };
+  await writeFile(pending, canonical(receiver), { flag: "wx", mode: 0o600 });
+  await writeFile(sealed, canonical(packet), { flag: "wx", mode: 0o600 });
+  const deliver = async (action = "stage-attended", approval = hashJson(receiver)) => JSON.parse((await promisify(execFile)(
+    process.execPath, [join(import.meta.dirname, "../deploy/linux/web2-managed-delivery-cli.ts"),
+      "--action", action, "--config", pending, "--commitment", approval, "--packet", sealed,
+      "--seal-digest", sealDigest], { env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() }, timeout: 30_000 })).stdout);
+  await assert.rejects(deliver(), /install_destination_conflict/);
+  await unlink(installed.installedInputsFile);
+  await assert.rejects(deliver("stage-attended", hashText("unreviewed")), /install_receiver_changed/);
+  await assert.rejects(grants.prepare(derived.scope), /managed_inputs_unavailable/);
+  const stages = await Promise.allSettled([deliver(), deliver()]);
+  assert(stages.some(r => r.status === "fulfilled"), "one private handoff must be retained");
+  const staged = await deliver();
+  assert.equal(staged.sealDigest, sealDigest);
+  assert.equal(staged.admitted, false);
+  await assert.rejects(deliver("read-attended"), /install_receipt_unavailable/);
+  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(lstat(installed.installedInputsFile), { code: "ENOENT" });
+  const changed = { ...receiver, planDigest: "0".repeat(64) };
+  await writeFile(pending, canonical(changed));
+  await assert.rejects(deliver("stage-attended", hashJson(changed)), /install_destination_conflict/);
+  await writeFile(pending, canonical(receiver));
+  await assert.rejects(grants.prepare({ ...derived.scope, ownerWallet: "0x" + "8".repeat(40) } as typeof derived.scope),
+    /managed_scope_changed/);
+  assert.equal(grantRequests, requestsBeforeRefusal);
+  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  await assert.rejects(f.send("publishing-prepare", {
+    ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: false,
+  }), /web2_roles_review_required/);
+  await assert.rejects(checkRole(), /key_channel_incomplete/);
+  const reviewed = await f.send("publishing-prepare", {
+    ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: true,
+  });
+  assert(reviewed.publishing && !reviewed.publishing.attached);
+  const imported = await deliver("read-attended");
+  assert.deepEqual(imported, { commitment: packet.commitment, sealDigest, handbackDigest: hashJson(receiver),
+    recordDigest: hashJson(packet.record), credentialDigest: hashJson(derived.credential) });
+  const fileBeforeReplay = await lstat(installed.installedInputsFile);
+  assert.deepEqual(await readPrivateJSON(installed.installedInputsFile), derivedInputs);
+  assert.equal(await checkRole(), derived.credential.sha256);
+  assert.equal((await lstat(installed.keyAgentSocket)).ino, initialSocket.ino);
+  assert.deepEqual(await deliver(), staged);
+  assert.deepEqual(await deliver("read-attended"), imported);
+  assert.equal((await lstat(installed.installedInputsFile)).ino, fileBeforeReplay.ino);
 
   // Exercise the chain-first order through the same grant port used by the
   // binder, first before it has a plan and then after its signed plan has
@@ -743,6 +802,7 @@ test("production paired wizard drives consumed registration through managed atta
   const grantsBefore = grantRequests;
   view = await f.send("publishing-prepare", { ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: true });
   assert(view.publishing);
+  assert.equal(view.publishing.requestDigest, reviewed.publishing.requestDigest);
   assert(grantRequests > grantsBefore);
   view = await f.send("publishing-authorize", {
     signature: await f.sign(view.publishing.typedData),
@@ -887,7 +947,7 @@ test("production paired wizard drives consumed registration through managed atta
     scope: "Production paired wizard through consumed registration, managed grant attach and activation",
     consumedRegistration: consumed, transactionHash: registrationOperation?.transactionHash,
     grantRequests, publishingAttached: view.publishing?.attached, setupBroadcasts: f.broadcasts(),
-    replayWithoutIssuer: true, recoveredChainFirstPlanAfterEnrollmentProgress: true,
+    attendedImport: imported, replayWithoutIssuer: true, recoveredChainFirstPlanAfterEnrollmentProgress: true,
     installedProfiles: { matching: true, mismatchRefused: true, updatedAfterRestart: true, oldHashRefused: true },
   }, null, 2) + "\n", { mode: 0o600 });
   t.diagnostic(report);

@@ -2,6 +2,7 @@
 /** Host-only counterpart to the deliver action in harness/managed-install-cli.ts. */
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { attendedCommand, type AttendedReceiver } from "./web2-attended-import.ts";
 import { deliver, type Recipient } from "../../harness/managed-install-host.ts";
 import { CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { managedDigest } from "../../packages/release/managed-publishing-admission.ts";
@@ -18,12 +19,15 @@ async function main() {
       "seal-digest": { type: "string" },
     },
   });
-  insist(tokens.length === Object.keys(values).length && values.action === "deliver" &&
+  insist(tokens.length === Object.keys(values).length && (values.action === "deliver" ||
+    values.action === "stage-attended" || values.action === "read-attended") &&
     values.config && values.packet && values.commitment && values["seal-digest"], "install_arguments_required");
   const commitment = managedDigest(values.commitment);
-  const target = await readPrivateJSON<Recipient>(values.config);
+  const target = await readPrivateJSON<Recipient | AttendedReceiver>(values.config);
   insist(hashJson(target) === commitment, "install_receiver_changed", 409);
-  return deliver(target, values.packet, managedDigest(values["seal-digest"]));
+  const expected = managedDigest(values["seal-digest"]);
+  if (values.action === "deliver") return deliver(target as Recipient, values.packet, expected);
+  return attendedCommand(values.action, target as AttendedReceiver, commitment, values.packet, expected);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

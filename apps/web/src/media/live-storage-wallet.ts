@@ -24,13 +24,15 @@ export interface WalletOptions {
 }
 
 type Action = "approve" | "buy";
-type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilMs: number };
+// "replaces" is the nonzero allowance that an approval would change to the exact total.
+type Estimate = { state: "estimate"; action: Action; feeWei: bigint; validUntilMs: number; replaces?: bigint };
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
   "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
-  "unavailable" | "rejected" | "approval_failed";
+  "unavailable" | "rejected" | "approval_failed" | "settling" | "price_changed";
 
 export type WalletResult = Estimate | Submission |
+  { state: "purchase_mined" | "purchase_failed"; hash: string } |
   { state: "pending"; action?: undefined; hash?: undefined } |
   { state: Block | "connected" | "busy" };
 
@@ -114,7 +116,7 @@ export function createLiveStorageWallet(options: WalletOptions) {
     function guard() {
       if (signal.aborted) throw new Stop("cancelled");
       if (current() !== true) throw new Stop("stale");
-      if (visible() !== true) throw new Stop("hidden");
+      if (!dispatched && visible() !== true) throw new Stop("hidden");
       // Verification can pause spending during preflight. Once the wallet
       // has the request, keep listening for its reply.
       if (action && !dispatched && options.canSubmit?.() === false) throw new Stop("check_required");
@@ -142,7 +144,13 @@ export function createLiveStorageWallet(options: WalletOptions) {
     }
 
     async function refresh() {
-      const fresh = await wait(() => readCurrent(active));
+      // Every refresh precedes a dispatch, so either refusal leaves nothing pending.
+      const fresh = await wait(() => readCurrent(active)).catch((error: unknown) => {
+        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+        if (code === "live_quote_settling") throw new Stop("settling");
+        if (code === "live_quote_changed") throw new Stop("price_changed");
+        throw error;
+      });
       try {
         if (project(fresh, payer).key !== key) throw new Stop("changed");
       } catch { throw new Stop("changed"); }
@@ -169,16 +177,17 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (await rpc("eth_getCode", [payer, "latest"]) !== "0x") throw new Stop("not_eoa");
     }
 
-    async function funds(): Promise<Action> {
+    async function funds(): Promise<{ next: Action; replaces?: bigint }> {
       const { token, postage, total } = requests;
       const read = async (data: string) =>
         tokenAmount(await rpc("eth_call", [{ to: token, data }, "latest"]));
       const balance = await read("0x70a08231" + addressWord(payer));
       if (balance < BigInt(total)) throw new Stop("token_balance");
       const allowance = await read("0xdd62ed3e" + addressWord(payer) + addressWord(postage));
-      if (allowance === 0n && !approvalHash) return "approve";
-      if (allowance === BigInt(total)) return "buy";
-      throw new Stop("allowance");
+      if (allowance === BigInt(total)) return { next: "buy" };
+      // An approval already sent for this order is never followed by another.
+      if (approvalHash) throw new Stop("allowance");
+      return allowance === 0n ? { next: "approve" } : { next: "approve", replaces: allowance };
     }
 
     try {
@@ -199,8 +208,9 @@ export function createLiveStorageWallet(options: WalletOptions) {
         if (r.status !== "0x1") throw new Stop("approval_failed");
       }
 
-      const next = await funds();
+      const { next, replaces } = await funds();
       if (action && next !== action) throw new Stop("allowance");
+      if (action && replaces !== previous?.replaces) throw new Stop("check_required");
       // Use a new object for each request. Never pass through provider or order extras.
       const tx = () => ({
         chainId: "0x64", from: payer, value: "0x0",
@@ -215,13 +225,18 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (available < feeWei) throw new Stop("gas_balance");
       guard();
       if (!action) {
-        estimate = { state: "estimate", action: next, feeWei, validUntilMs: deadline };
+        estimate = { state: "estimate", action: next, feeWei, validUntilMs: deadline,
+          ...(replaces === undefined ? {} : { replaces }) };
         return { ...estimate };
       }
-      if (!previous || feeWei > previous.feeWei) throw new Stop("check_required");
+      // The displayed fee is an estimate. The click checks the current cost
+      // against the balance, and the wallet asks the payer to confirm it.
+      if (!previous) throw new Stop("check_required");
       await refresh();
       await identity();
-      if (await funds() !== action) throw new Stop("allowance");
+      const latest = await funds();
+      if (latest.next !== action) throw new Stop("allowance");
+      if (latest.replaces !== previous.replaces) throw new Stop("check_required");
 
       const hash = await rpc("eth_sendTransaction", [tx()]);
       guard();

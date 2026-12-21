@@ -1,8 +1,10 @@
-import { createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input } from "../design-system.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
-import { CheckoutUnavailable, liveCheckout, type LiveCheckout } from "./live-checkout.ts";
+import {
+  CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling, type LiveCheckout,
+} from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState } from "./live-payment-state.ts";
 
 export function ShareLink(props: {label: string; route: "live-payment" | "live-invite"; handle: string}) {
@@ -63,13 +65,12 @@ export function LiveOrder(props: {
       if (!stopped) setOrder("failed");
     }
   }
-  void read();
+  onSettled(() => { void read(); });
   function retry() {
     if (order() !== "failed") return;
     setOrder("loading");
     void read();
   }
-
   async function verify() {
     const previous = view();
     if (!previous || previous.checking) return;
@@ -131,7 +132,9 @@ export function LiveOrder(props: {
             <Show when={view()?.showReview}>
               <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
                 submitted={tx => send({ type: "submitted", tx })}
-                paused={!view()?.canPay} client={props.client} current={props.current} />
+                receipt={(outcome, tx) => send({ type: "receipt", outcome, tx })}
+                canPay={!!view()?.canPay} canCheck={!!view()?.canCheck}
+                client={props.client} current={props.current} />
             </Show>
             <Show when={view()?.ready} fallback={
               <Button variant="outline" disabled={view()?.checking} onClick={() => void verify()}>Verify purchase</Button>
@@ -164,15 +167,18 @@ export function LivePaymentPage(props: {
   const [busy, setBusy] = createSignal(false);
   const [reserved, setReserved] = createSignal(false);
   const [problem, setProblem] = createSignal("");
+  const [waiting, setWaiting] = createSignal("");
   async function reserve() {
     if (busy()) return;
     setBusy(true);
+    setProblem("");
     try {
-      await client.reserve(handle);
+      await whileSettling(() => client.reserve(handle), lifetime.signal, setWaiting);
       current();
       setReserved(true);
-    } catch {
-      if (!lifetime.signal.aborted) setProblem("Couldn’t reserve this invitation. Check with the host before trying again.");
+    } catch (error) {
+      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
+        : "Couldn’t reserve this invitation. Check with the host before trying again.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <section class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
@@ -189,6 +195,7 @@ export function LivePaymentPage(props: {
         <Show when={session} fallback={<Button onClick={props.signIn}>Sign in to reserve</Button>}>
           <Button disabled={busy()} onClick={() => void reserve()}>Reserve storage</Button>
         </Show>
+        <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
         <Show when={problem()}><p role="alert">{problem()}</p></Show>
       </Show>
     </Show>

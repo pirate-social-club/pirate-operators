@@ -28,11 +28,17 @@ const types: Record<string, string> = {
   RecognitionDatabase: "D1Database", RecognitionJobs: "Queues.Queue", RecognitionApp: "Worker", RecognitionConsumer: "Queues.Consumer",
 };
 
+// Preflight, creation and inspection of a single loaded package can share a
+// dependency graph. Each phase still rereads every file and resolution edge.
+const selections = new WeakMap<LoadedManagedWeb2Package, Awaited<ReturnType<typeof ownedManagedPackageDependencies>>>();
+
 async function packageFiles(loaded: LoadedManagedWeb2Package) {
   const { profile: p, packageDir: dir } = loaded;
   await privateDirectory(dir);
   const modules = await realpath(join(dir, "node_modules"));
-  const dependencies = await ownedManagedPackageDependencies();
+  let dependencies = selections.get(loaded);
+  if (dependencies) await dependencies.verify();
+  else dependencies = await ownedManagedPackageDependencies();
   const pins = (p as typeof p & {dependencies: {selection: unknown}}).dependencies.selection;
   insist(modules === dependencies.modules && canonical(pins) === canonical(dependencies.provenance),
     "install_dependency_root_changed", 409);
@@ -57,6 +63,7 @@ async function packageFiles(loaded: LoadedManagedWeb2Package) {
     }
   }
   insist(await readFile(join(dir, "managed-web2-package.json"), "utf8") === canonical(p), "install_package_changed", 409);
+  selections.set(loaded, dependencies);
   return modules;
 }
 

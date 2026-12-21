@@ -1,0 +1,374 @@
+// Mount the real host and payer views with the real checkout client and
+// browser storage recovery. Only HTTP replies, the wallet and time are local.
+import { render, type JSX } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, expect, test, vi } from "vitest";
+import type { CommunitySessionView } from "../src/api-contract.ts";
+import { LiveBroadcastMount } from "../src/live/live-broadcast-mount.tsx";
+import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
+
+const payer = "0x" + "2".repeat(40);
+const owner = "0x" + "3".repeat(40);
+const community = "0x" + "a".repeat(64);
+const order = "0x" + "4".repeat(64);
+const purchaseHash = "0x" + "9".repeat(64);
+const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
+const postage = "0x45a1502382541cd610cc9068e88727426b696293";
+const handle = "7".repeat(64);
+const setupId = "11111111-1111-4111-8111-111111111111";
+const per = 28965150720n;
+const total = per << 21n;
+const word = (value: bigint) => value.toString(16).padStart(64, "0");
+const amount = total.toString().slice(0, -16) + "." + total.toString().slice(-16) + " xBZZ";
+const confirmPath = "POST /api/live/payment-confirmation/" + handle;
+const reviewPath = "GET /api/live/payment-review/" + handle;
+const paymentRoute = "#/live-payment/" + handle;
+type Reply = [number, unknown] | "lost";
+
+let dispose: (() => void) | undefined;
+function unmount() {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+}
+afterEach(() => {
+  unmount();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  localStorage.clear();
+  location.hash = "";
+});
+
+async function storageSlot(orderId: string, payerAddress: string) {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(orderId + ":" + payerAddress.toLowerCase())),
+  );
+  return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function advance(ms = 0) {
+  await vi.advanceTimersByTimeAsync(ms);
+  for (let i = 0; i < 5; i++) await new Promise<void>(resolve => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+}
+
+async function appears(check: () => unknown, label: string) {
+  const limit = performance.now() + 2_000;
+  while (!check() && performance.now() < limit) await advance();
+  expect(check(), label).toBeTruthy();
+}
+
+const session = {
+  authenticated: true, authorId: "0x" + "1".repeat(64), mossAddress: payer, csrf: "csrf",
+  creator: null, pendingConnection: null, publisher: false, publicResults: "off",
+} as unknown as CommunitySessionView;
+
+function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const calls: string[] = [];
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+  };
+  const review = {
+    community, payer, owner, order, token, perChunk: String(per), total: String(total),
+    depth: 21, bucketDepth: 16, immutable: true,
+    approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
+    purchase: "0x5239af71" + word(BigInt(owner)) + word(per) + word(21n) + word(16n) + order.slice(2) + word(1n),
+  };
+  const standard: Record<string, Reply> = {
+    ["GET /api/public/live-payment/" + handle]: [200, { funding }],
+    [reviewPath]: [200, { handle, chainId: 100, funding: { ...funding, review } }],
+    [confirmPath]: [200, { handle, chainId: 100, phase: "waiting" }],
+    "GET /api/live/active": [200, { active: null }],
+    "GET /api/live/reserved-setup": [200, { setupId: null }],
+  };
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+    const key = (init.method ?? "GET") + " " + path;
+    calls.push(key);
+    const queue = script[key];
+    const reply = queue ? (queue.length > 1 ? queue.shift()! : queue[0]!) : standard[key];
+    if (!reply) throw new Error("unexpected request " + key);
+    if (reply === "lost") throw new TypeError("network");
+    return Response.json(reply[1], { status: reply[0] });
+  });
+  const root = document.body.appendChild(document.createElement("div"));
+  dispose = render(view, root);
+  const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  const paymentSection = () => root.querySelector('section[aria-label="Storage payment"]')!;
+  const statuses = () => [...paymentSection().querySelectorAll('[role="status"]')].map(el => el.textContent?.trim() ?? "");
+  const purchaseLinks = () => [...paymentSection().querySelectorAll("a")]
+    .filter(a => a.textContent?.includes("Purchase transaction"));
+  return {
+    root, calls, button, paymentSection, statuses, purchaseLinks,
+    async click(label: string) {
+      await appears(() => button(label)?.disabled === false, label);
+      button(label)!.click();
+      await advance();
+    },
+    text: () => root.textContent ?? "",
+  };
+}
+
+function stubWallet(receipts: () => unknown) {
+  const sends: unknown[] = [];
+  const receiptQueries: string[] = [];
+  vi.stubGlobal("ethereum", {
+    async request({ method, params }: { method: string; params?: unknown[] }) {
+      switch (method) {
+        case "eth_requestAccounts":
+        case "eth_accounts":
+          return [payer];
+        case "eth_chainId":
+          return "0x64";
+        case "eth_getCode":
+          return "0x";
+        case "eth_getTransactionReceipt":
+          receiptQueries.push(String(params?.[0] ?? ""));
+          return receipts();
+        case "eth_sendTransaction":
+          sends.push(params?.[0]);
+          throw new Error("spending must stay blocked for a stored purchase");
+        default:
+          throw new Error("unexpected wallet method " + method);
+      }
+    },
+  });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+  return { sends, receiptQueries };
+}
+
+function expectNoSpendButtons(button: (label: string) => HTMLButtonElement | undefined) {
+  expect(button("Approve xBZZ")).toBeUndefined();
+  expect(button("Change approval")).toBeUndefined();
+  expect(button("Buy storage")).toBeUndefined();
+}
+
+test("reload with a stored purchase hash checks a mined receipt without offering Approve or Buy", async () => {
+  const slot = await storageSlot(order, payer);
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  let receipt: unknown = null;
+  const wallet = stubWallet(() => receipt);
+  const script: Record<string, Reply[]> = {
+    [confirmPath]: [
+      [200, { handle, chainId: 100, phase: "waiting" }],
+      [200, { handle, chainId: 100, phase: "ready", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }],
+    ],
+  };
+  location.hash = paymentRoute;
+  const ui = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    script,
+  );
+
+  await ui.click("Review wallet order");
+  await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
+  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expect(ui.purchaseLinks()).toHaveLength(1);
+  expect(ui.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
+  expectNoSpendButtons(ui.button);
+
+  await ui.click("Connect wallet");
+  await appears(() => ui.button("Check wallet"), "check wallet after connect");
+  expectNoSpendButtons(ui.button);
+
+  // First check while still in mempool replaces the generic line with the pending line.
+  await ui.click("Check wallet");
+  await appears(() => ui.statuses().includes("Purchase sent. Check again after it confirms."), "pending receipt status");
+  expect(ui.statuses()).toEqual(["Purchase sent. Check again after it confirms."]);
+  expect(ui.button("Check wallet")).toBeTruthy();
+  expectNoSpendButtons(ui.button);
+
+  // Next check sees a mined receipt: replaces the status line, display-only until service confirms.
+  receipt = { status: "0x1", transactionHash: purchaseHash, from: payer, to: postage };
+  await ui.click("Check wallet");
+  await appears(
+    () => ui.statuses().includes("Purchase mined. Check the payment page for storage confirmation."),
+    "mined receipt status",
+  );
+  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.text()).not.toContain("Check your wallet. Don’t pay again.");
+  expect(ui.purchaseLinks()).toHaveLength(1);
+  expectNoSpendButtons(ui.button);
+  expect(ui.button("Check wallet")).toBeUndefined();
+  expect(ui.button("Connect wallet")).toBeUndefined();
+  expect(ui.button("Open camera")).toBeUndefined();
+  expect(ui.button("Verify purchase")?.disabled).toBe(false);
+  expect(wallet.receiptQueries).toEqual([purchaseHash, purchaseHash]);
+  expect(wallet.sends).toEqual([]);
+  expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+
+  // Closing the review preserves the mined receipt line and does not reopen payment controls.
+  await ui.click("Close review");
+  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(ui.button);
+
+  // Service returning waiting leaves the mined receipt status intact; only service ready marks it paid.
+  await ui.click("Verify purchase");
+  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  await ui.click("Verify purchase");
+  await appears(() => ui.statuses().includes("Storage is ready."), "service marks order ready");
+  expect(ui.statuses()).toEqual(["Storage is ready."]);
+  expect(wallet.sends).toEqual([]);
+});
+
+test("reload with a stored purchase hash shows a reverted receipt and never offers Approve or Buy", async () => {
+  const slot = await storageSlot(order, payer);
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  const wallet = stubWallet(() => ({ status: "0x0", transactionHash: purchaseHash, from: payer, to: postage }));
+  location.hash = paymentRoute;
+  const ui = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+  );
+
+  await ui.click("Review wallet order");
+  await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
+  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expectNoSpendButtons(ui.button);
+
+  await ui.click("Connect wallet");
+  await ui.click("Check wallet");
+  const reverted = "The purchase reverted. Check the transaction and payment status before starting a new order.";
+  await appears(() => ui.statuses().includes(reverted), "reverted receipt status");
+  expect(ui.statuses()).toEqual([reverted]);
+  expect(ui.text()).not.toContain("Check your wallet. Don’t pay again.");
+  expect(ui.purchaseLinks()).toHaveLength(1);
+  expect(ui.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
+  expectNoSpendButtons(ui.button);
+  expect(ui.button("Check wallet")).toBeUndefined();
+  expect(ui.button("Connect wallet")).toBeUndefined();
+  expect(wallet.receiptQueries).toEqual([purchaseHash]);
+  expect(wallet.sends).toEqual([]);
+  // The stored buy marker must never be removed, even after a revert.
+  expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+
+  await ui.click("Close review");
+  expect(ui.statuses()).toEqual([reverted]);
+  expect(ui.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(ui.button);
+  expect(ui.button("Verify purchase")?.disabled).toBe(false);
+});
+
+test("a mined receipt on the paid host view is display only until the service confirms readiness", async () => {
+  const slot = await storageSlot(order, payer);
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  const wallet = stubWallet(() => ({ status: "0x1", transactionHash: purchaseHash, from: payer, to: postage }));
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase: "ready", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
+    },
+  );
+
+  await appears(() => ui.button("Review wallet order"), "reserved host order loaded");
+  expect(ui.text()).not.toContain("Checking for an existing stream…");
+  await ui.click("Review wallet order");
+  await ui.click("Connect wallet");
+  await ui.click("Check wallet");
+  await appears(
+    () => ui.statuses().includes("Purchase mined. Check the payment page for storage confirmation."),
+    "host mined receipt status",
+  );
+  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expectNoSpendButtons(ui.button);
+  // Mined receipt alone never reveals Open camera.
+  expect(ui.button("Open camera")).toBeUndefined();
+  expect(ui.button("Verify purchase")?.disabled).toBe(false);
+
+  // Only service confirmation unlocks Open camera.
+  await ui.click("Verify purchase");
+  await appears(() => ui.button("Open camera"), "open camera after service confirmation");
+  expect(ui.statuses()).toEqual(["Storage is ready."]);
+  expect(wallet.sends).toEqual([]);
+});
+
+test("checking a purchase right after submitting in the same review replaces the status line without re-offering Buy", async () => {
+  const slot = await storageSlot(order, payer);
+  const sends: unknown[] = [];
+  let receipt: unknown = { status: "0x0", transactionHash: purchaseHash, from: payer, to: postage };
+  vi.stubGlobal("ethereum", {
+    async request({ method, params }: { method: string; params?: { data?: string }[] }) {
+      switch (method) {
+        case "eth_requestAccounts":
+        case "eth_accounts":
+          return [payer];
+        case "eth_chainId":
+          return "0x64";
+        case "eth_getCode":
+          return "0x";
+        case "eth_call":
+          return "0x" + word(total);
+        case "eth_estimateGas":
+        case "eth_gasPrice":
+          return "0x1";
+        case "eth_getBalance":
+          return "0x100";
+        case "eth_sendTransaction":
+          sends.push(params?.[0]);
+          return purchaseHash;
+        case "eth_getTransactionReceipt":
+          return receipt;
+        default:
+          throw new Error("unexpected wallet method " + method);
+      }
+    },
+  });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+  location.hash = paymentRoute;
+  const ui = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+  );
+
+  await ui.click("Review wallet order");
+  await ui.click("Connect wallet");
+  await ui.click("Check wallet");
+  await ui.click("Buy storage");
+  await appears(() => ui.statuses().includes("Check your wallet. Don’t pay again."), "submitted buy status");
+  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expect(ui.purchaseLinks()).toHaveLength(1);
+  expectNoSpendButtons(ui.button);
+  expect(sends).toHaveLength(1);
+
+  await ui.click("Check wallet");
+  const reverted = "The purchase reverted. Check the transaction and payment status before starting a new order.";
+  await appears(() => ui.statuses().includes(reverted), "same-session reverted receipt");
+  expect(ui.statuses()).toEqual([reverted]);
+  expectNoSpendButtons(ui.button);
+  expect(sends).toHaveLength(1);
+  expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+});
+
+test("a paid host moves past checking for an existing stream on initial mount and after retry", async () => {
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+  );
+  expect(ui.text()).toContain("Checking for an existing stream…");
+  await appears(() => ui.button("Create invitation"), "host reaches setup form");
+  expect(ui.text()).not.toContain("Checking for an existing stream…");
+  expect(ui.root.querySelector<HTMLInputElement>("input")?.placeholder).toBe("Give your live a title");
+  expect(ui.calls).toContain("GET /api/live/active");
+  expect(ui.calls).toContain("GET /api/live/reserved-setup");
+
+  unmount();
+  vi.useRealTimers();
+
+  const retryUi = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    { "GET /api/live/active": [[503, {}], [200, { active: null }]] },
+  );
+  await appears(() => retryUi.button("Try again"), "retry button after initial check fails");
+  expect(retryUi.text()).not.toContain("Checking for an existing stream…");
+  await retryUi.click("Try again");
+  await appears(() => retryUi.button("Create invitation"), "host reaches setup form after retry");
+  expect(retryUi.text()).not.toContain("Checking for an existing stream…");
+});

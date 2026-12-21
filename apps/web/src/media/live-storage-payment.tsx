@@ -1,7 +1,7 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import { Button } from "../design-system.ts";
-import type { LiveCheckout } from "../live/live-checkout.ts";
+import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
 import { createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
@@ -15,11 +15,16 @@ export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: st
 }
 
 interface PayerProps {
-  paused: boolean;
+  canPay: boolean;
+  canCheck: boolean;
   submitted: (tx?: string) => void;
+  receipt: (outcome: "pending" | "mined" | "reverted", tx: string) => void;
   handle: string; terms: MountedFunding; client: LiveCheckout; payer: string;
   current: () => string;
 }
+
+const priceChanged = "The storage price changed after this order was reserved, so it can’t be paid. " +
+  "When this quote expires, start again with a new invitation.";
 
 export function LivePayerReview(props: PayerProps) {
   const [reviewed, setReviewed] = createSignal<WalletOrder>();
@@ -29,29 +34,38 @@ export function LivePayerReview(props: PayerProps) {
   onCleanup(() => lifetime.abort());
   const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal);
   async function review() {
-    if (busy() || props.paused) return;
+    if (busy() || !props.canCheck) return;
     setBusy(true);
     setNotice("");
     try {
-      const order = await load(lifetime.signal);
+      const order = await whileSettling(() => load(lifetime.signal), lifetime.signal,
+        message => setNotice(message && message + " Your order hasn’t changed."));
       const pending = await pendingStoragePurchase(order.funding.review!.order, props.payer);
       props.current();
       if (lifetime.signal.aborted) return;
-      if (pending?.action === "buy") props.submitted(pending.hash);
-      else if (pending) setNotice("Check your wallet before trying again. A payment may be pending.");
-      else if (!props.paused) setReviewed(order);
-    } catch {
+      if (pending?.action === "buy") {
+        props.submitted(pending.hash);
+        if (pending.hash && props.canCheck) setReviewed(order);
+      } else if (pending) {
+        setNotice("Check your wallet before trying again. A payment may be pending.");
+      } else if (props.canPay) {
+        setReviewed(order);
+      }
+    } catch (error) {
       if (!lifetime.signal.aborted)
-        setNotice("Couldn’t verify this order. Sign in as the payer and check the payment.");
+        setNotice(stillSettling(error) ? "Swarm prices are still updating. Your order hasn’t changed. Review it again shortly."
+          : error instanceof CheckoutUnavailable && error.code === "live_quote_changed" ? priceChanged
+          : "Couldn’t verify this order. Sign in as the payer and check the payment.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <div class="grid min-w-0 gap-3">
     <Show when={reviewed()} keyed fallback={
-      <Show when={!props.paused}>
+      <Show when={props.canCheck}>
         <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
       </Show>
     }>
-      {order => <WalletSteps paused={props.paused} submitted={props.submitted} order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
+      {order => <WalletSteps canPay={props.canPay} canCheck={props.canCheck} submitted={props.submitted} receipt={props.receipt}
+        order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
     </Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
   </div>;
@@ -80,9 +94,11 @@ const problems = {
   stale: "The session changed. Reopen the order to review it.",
   expired: "This quote has expired. Check any pending payment before reserving again.",
   changed: "Order details changed. Close this review and verify the purchase.",
+  settling: "Swarm prices are updating. Nothing was sent to your wallet. Check again in a few seconds.",
+  price_changed: priceChanged,
 };
 
-function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
+function WalletSteps(props: Pick<PayerProps, "canPay" | "canCheck" | "submitted" | "receipt"> & {
   order: WalletOrder; current: () => string; refresh(signal: AbortSignal): Promise<WalletOrder>; close(): void;
 }) {
   const calls = sponsorReview(props.order.funding).view.requests!;
@@ -108,7 +124,8 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
     setLast(undefined);
     setNotice(problems.cancelled);
   };
-  const visibility = () => { if (!visible()) stop(); };
+  // A mobile wallet may hide the browser until it answers the signing request.
+  const visibility = () => { if (!visible() && !wallet?.sending()) stop(); };
   const accounts = (values?: unknown) => {
     if (!Array.isArray(values) || String(values[0]).toLowerCase() !== calls.payer) stop();
   };
@@ -125,7 +142,8 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
   });
 
   async function act(action: "connect" | "check" | "approve" | "buy") {
-    if (busy() || props.paused || lifetime.signal.aborted) return;
+    const spend = action === "approve" || action === "buy";
+    if (busy() || (spend ? !props.canPay : !props.canCheck) || lifetime.signal.aborted) return;
     setBusy(true);
     setNotice("");
     setLast(undefined);
@@ -140,7 +158,7 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
         for (const [name, fn] of events) provider.on?.(name, fn);
         wallet = createRecoveryWallet({
           provider, payer: calls.payer, reviewed: props.order, readCurrent: props.refresh,
-          current, visible, canSubmit: () => !props.paused, signal: lifetime.signal,
+          current, visible, canSubmit: () => props.canPay, signal: lifetime.signal,
         });
       }
       const result = await wallet[action]();
@@ -151,14 +169,20 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
       setLast(result);
       if (result.state === "connected") setConnected(true);
       else if (result.state === "estimate") {
+        if (!props.canPay) return;
         refreshTimer = setTimeout(() => {
           setLast(undefined);
           setNotice(problems.check_required);
         }, Math.max(0, result.validUntilMs - Date.now()));
+      } else if (result.state === "purchase_mined" || result.state === "purchase_failed") {
+        props.receipt(result.state === "purchase_mined" ? "mined" : "reverted", result.hash);
+        setStopped(true);
       } else if (result.state === "pending" || result.state === "unknown") {
         if (result.action === "approve" && result.hash) {
           setApproval(result.hash);
           setNotice("Approval sent. Check again after it confirms.");
+        } else if (result.action === "buy" && result.hash) {
+          if (action === "check") props.receipt("pending", result.hash);
         } else if (result.action) {
           if (result.action === "approve") setNotice("Check your wallet. Don’t pay again.");
           setStopped(true);
@@ -170,7 +194,7 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
 
   const estimate = () => {
     const view = last();
-    return view?.state === "estimate" ? view : undefined;
+    return props.canPay && view?.state === "estimate" ? view : undefined;
   };
 
   return <section aria-label="Wallet order" class="grid min-w-0 gap-2 text-sm sm:gap-3">
@@ -193,16 +217,20 @@ function WalletSteps(props: Pick<PayerProps, "paused" | "submitted"> & {
     </details>
     <Show when={approval()} keyed>{hash => <TransactionLink label="Approval" hash={hash} />}</Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
-    <Show when={!stopped() && !props.paused}>
+    <Show when={!stopped() && props.canCheck}>
       <Show when={estimate()} keyed fallback={
         <Button disabled={busy()} onClick={() => void act(connected() ? "check" : "connect")}>
           {connected() ? "Check wallet" : "Connect wallet"}
         </Button>
       }>
         {fee => <>
+          <Show when={fee.replaces}>
+            {current => <p class="[overflow-wrap:anywhere]">This wallet currently allows {formatUnits(current(), 16)} xBZZ for storage
+              purchases. Approving changes it to exactly {props.order.funding.amountDisplay}.</p>}
+          </Show>
           <p>Estimated fee {formatUnits(fee.feeWei, 18)} xDAI. Confirm the fee in your wallet.</p>
           <Button disabled={busy()} onClick={() => void act(fee.action)}>
-            {fee.action === "approve" ? "Approve xBZZ" : "Buy storage"}
+            {fee.action === "buy" ? "Buy storage" : fee.replaces ? "Change approval" : "Approve xBZZ"}
           </Button>
         </>}
       </Show>

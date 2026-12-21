@@ -1,10 +1,13 @@
 import type { Observation } from "./live-checkout.ts";
 
+type ReceiptOutcome = "pending" | "mined" | "reverted";
+
 // An observed transaction can disappear or be replaced before confirmation.
 // Only a recorded transaction is authoritative on the next server check.
+// A wallet receipt outcome is display only; only the service marks an order paid.
 type Purchase =
   | { kind: "none" }
-  | { kind: "submitted"; tx?: string }
+  | { kind: "submitted"; tx?: string; receipt?: ReceiptOutcome }
   | { kind: "seen" | "missing" | "recorded"; tx: string };
 
 type Check =
@@ -20,6 +23,7 @@ export interface PaymentState {
 
 type Event =
   | { type: "submitted"; tx?: string }
+  | { type: "receipt"; outcome: ReceiptOutcome; tx: string }
   | { type: "verify" }
   | { type: "verified"; result: Observation }
   | { type: "failed"; message: string }
@@ -42,6 +46,13 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       return state.purchase.kind === "none"
         ? { ...state, purchase: { kind: "submitted", tx: event.tx } }
         : state;
+    case "receipt":
+      // Receipt status is display only and never replaces service observation.
+      if (state.purchase.kind === "none")
+        return { ...state, purchase: { kind: "submitted", tx: event.tx, receipt: event.outcome } };
+      if (state.purchase.kind === "submitted")
+        return { ...state, purchase: { ...state.purchase, tx: state.purchase.tx ?? event.tx, receipt: event.outcome } };
+      return state;
     case "verify":
       return { ...state, check: { kind: "checking" } };
     case "failed":
@@ -88,7 +99,15 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
   const error = check.kind === "failed" ? check.message
     : check.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
   const message = () => {
-    if (purchase.kind === "submitted") return "Check your wallet. Don’t pay again.";
+    if (purchase.kind === "submitted") {
+      if (purchase.receipt === "mined")
+        return "Purchase mined. Check the payment page for storage confirmation.";
+      if (purchase.receipt === "reverted")
+        return "The purchase reverted. Check the transaction and payment status before starting a new order.";
+      if (purchase.receipt === "pending")
+        return "Purchase sent. Check again after it confirms.";
+      return "Check your wallet. Don’t pay again.";
+    }
     if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
     if (purchase.kind === "none" && quote === "expired") return messages.expired;
     if (result) return messages[result.phase];
@@ -96,6 +115,8 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
     if (purchase.kind === "recorded") return "Purchase recorded. Don’t pay again.";
     return "";
   };
+  const canCheckReceipt = quote === "open" && purchase.kind === "submitted" && Boolean(purchase.tx) &&
+    purchase.receipt !== "mined" && purchase.receipt !== "reverted";
   return {
     error, message: message(),
     tx: purchase.kind === "none" ? undefined : purchase.tx,
@@ -104,6 +125,7 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
     checking: check.kind === "checking",
     showReview: open || purchase.kind === "submitted",
     canPay: open && check.kind !== "checking" && !error,
+    canCheck: (open || canCheckReceipt) && check.kind !== "checking" && !error,
     open,
   };
 }
