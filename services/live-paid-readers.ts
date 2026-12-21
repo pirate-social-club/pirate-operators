@@ -1,7 +1,7 @@
 import type { liveOrders, LiveOrderQuote } from "./community-live-evidence.ts";
 import { conservativeFundingEnd, quotedBlocks, validate, type Observation, type Order } from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
-import { liveOrderQuote, type QuoteRpc } from "./live-order-quote.ts";
+import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
 import { readLiveReceiptPair } from "./live-receipt-pair.ts";
 
 type EvidenceSource = Parameters<typeof liveOrders>[2];
@@ -56,7 +56,8 @@ async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unav
   });
   try {
     return await Promise.race([read(controller.signal), timeout]);
-  } catch {
+  } catch (error) {
+    if (error instanceof LiveQuoteSettling) throw error;
     throw new Error(code);
   } finally {
     clearTimeout(timer);
