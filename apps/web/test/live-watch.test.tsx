@@ -325,3 +325,54 @@ test.each(["manifestLoadError", "levelLoadError"])("a %s retry for the previous 
   expect(players[1]!.destroyed).toBe(false);
   expect(players.map(player => player.starts)).toEqual([0, 0]);
 });
+
+test("unavailable announces an alert and Try again recovers even across an in-flight failing poll", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  let calls = 0;
+  let releaseSecond!: (value: Response) => void;
+  const second = new Promise<Response>((resolve) => { releaseSecond = resolve; });
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    calls += 1;
+    if (calls === 1) return Promise.resolve(new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }));
+    if (calls === 2) return second;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        broadcast: {
+          title: "Recovered Watch",
+          playlistPath: "live.m3u8",
+          postId: path.split("/").at(-1),
+          state: "ended",
+          replayPending: true,
+          replayUntilMs: Number.MAX_SAFE_INTEGER,
+        },
+      }),
+    });
+  }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage postId={firstPost} />, host);
+  await advance();
+
+  const alert = host.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Live post unavailable");
+  const retry = Array.from(host.querySelectorAll("button")).find(
+    (button) => button.textContent?.trim() === "Try again",
+  )!;
+  expect(retry).toBeTruthy();
+
+  // Trigger the 2s background poll and hold it in flight while the viewer clicks Try again.
+  await advance(2_000);
+  expect(calls).toBe(2);
+  retry.click();
+  flush();
+  expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("loading");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("Loading live post");
+
+  // Even when the superseded in-flight poll fails, the queued explicit retry runs and recovers.
+  releaseSecond(new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }));
+  await advance();
+  expect(calls).toBe(3);
+  expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("preparing");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("The replay is not ready yet.");
+});

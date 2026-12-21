@@ -167,7 +167,11 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           wallet.notice()
         }
       >
-        <Type role="status">{wallet.notice()}</Type>
+        <div class="mx-auto mt-3 w-full max-w-[640px]">
+          <Type role="alert" class="text-destructive-text">
+            {wallet.notice()}
+          </Type>
+        </div>
       </Show>
       <Show when={!wallet.intent() ? wallet.promptCreditId() : null}>
         {(creditId) => (

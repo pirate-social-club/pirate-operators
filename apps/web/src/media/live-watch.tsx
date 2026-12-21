@@ -31,15 +31,20 @@ export function LiveWatchPage(props: {
   let attachedPostId = "";
   let disposed = false;
   let reading = false;
+  let retryRequested = false;
 
-  const readBroadcast = async (initial = false) => {
-    if (reading) return;
+  const readBroadcast = async (explicit = false) => {
+    if (reading) {
+      if (explicit) retryRequested = true;
+      return;
+    }
     reading = true;
     try {
       const current = props.slug
         ? await readPublicLivePostBySlug(props.slug)
         : await readPublicLiveBroadcast(props.postId!);
       if (disposed) return;
+      retryRequested = false;
       setBroadcast(current);
       setState(
         current.state === "ended" && Date.now() >= current.replayUntilMs
@@ -47,10 +52,20 @@ export function LiveWatchPage(props: {
           : current.replayPending ? "preparing" : "ready",
       );
     } catch {
-      if (initial && !disposed) setState("unavailable");
+      if (explicit && !disposed) setState("unavailable");
     } finally {
       reading = false;
+      if (retryRequested && !disposed) {
+        retryRequested = false;
+        void readBroadcast(true);
+      }
     }
+  };
+  const retry = () => {
+    if (disposed) return;
+    attachAttempt = 0;
+    setState("loading");
+    void readBroadcast(true);
   };
   void readBroadcast(true);
   const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
@@ -293,20 +308,34 @@ export function LiveWatchPage(props: {
           <section class="grid place-items-center p-6 text-center">
             <div class="grid max-w-sm justify-items-center gap-4">
               <Show when={state() === "loading"}>
-                <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                <Type as="p" class="text-white" variant="body">Loading live post</Type>
+                <div role="status" class="grid justify-items-center gap-4">
+                  <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
+                  <Type as="p" class="text-white" variant="body">Loading live post</Type>
+                </div>
               </Show>
               <Show when={state() === "preparing"}>
-                <Type as="h2" class="text-white" variant="h2">Live ended</Type>
-                <Type as="p" class="text-white" variant="body">The replay is not ready yet.</Type>
+                <div role="status" class="grid justify-items-center gap-4">
+                  <Type as="h2" class="text-white" variant="h2">Live ended</Type>
+                  <Type as="p" class="text-white" variant="body">The replay is not ready yet.</Type>
+                </div>
               </Show>
               <Show when={state() === "expired"}>
                 <Type as="h2" class="text-white" variant="h2">Replay unavailable</Type>
                 <Type as="p" class="text-white/80" variant="caption">This replay has ended.</Type>
               </Show>
               <Show when={state() === "unavailable"}>
-                <Type as="h2" class="text-white" variant="h2">Live post unavailable</Type>
-                <Type as="p" class="text-white/80" variant="caption">This post could not be loaded here.</Type>
+                <div role="alert" class="grid justify-items-center gap-2">
+                  <Type as="h2" class="text-white" variant="h2">Live post unavailable</Type>
+                  <Type as="p" class="text-white/80" variant="caption">This post could not be loaded here.</Type>
+                </div>
+                <Button
+                  class="border-white/30 bg-white/10 text-white hover:bg-white/20"
+                  onClick={retry}
+                  type="button"
+                  variant="outline"
+                >
+                  Try again
+                </Button>
               </Show>
             </div>
           </section>
@@ -336,7 +365,7 @@ export function LiveWatchPage(props: {
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
               <Show when={measurements().firstPictureMs === undefined}>
-                <div class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur">
+                <div role="status" class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur">
                   <span class="size-8 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
                   <Type as="p" class="text-white" variant="body">{waitingCopy(current())}</Type>
                 </div>

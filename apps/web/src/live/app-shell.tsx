@@ -344,6 +344,7 @@ export function CommunityAppShell(props: {
               >
                 <div class="md:hidden">
                   <AppHeader
+                    class="border-b-0 bg-background backdrop-blur-none"
                     forceMobile
                     hideBrand
                     showCreateAction={false}

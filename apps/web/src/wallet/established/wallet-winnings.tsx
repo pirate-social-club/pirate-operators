@@ -8,6 +8,7 @@ import {
   onSettled,
 } from "solid-js";
 import { Button, Type } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
 import type {
   ClaimOutcome,
   RewardCredit,
@@ -179,10 +180,16 @@ export function WalletWinnings(props: WalletWinningsProps) {
         class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-3 border-t border-border-soft pt-3"
       >
         <Show when={failed()}>
-          <Type role="alert">Your winnings could not be loaded.</Type>
-          <Button variant="outline" onClick={() => void load()}>
-            Try again
-          </Button>
+          <ErrorState
+            title="Winnings unavailable"
+            description="Your winnings could not be loaded."
+            tone="retryable"
+            error
+            primaryAction={{
+              label: "Try again",
+              onClick: () => void load(),
+            }}
+          />
         </Show>
         <For each={views()}>
           {(view) => (
@@ -214,7 +221,9 @@ export function WalletWinnings(props: WalletWinningsProps) {
           )}
         </For>
         <Show when={notice().length > 0}>
-          <Type role="status">{notice()}</Type>
+          <Type role="alert" class="text-destructive-text">
+            {notice()}
+          </Type>
         </Show>
       </div>
     </Show>
