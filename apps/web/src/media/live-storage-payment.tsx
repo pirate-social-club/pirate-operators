@@ -15,6 +15,7 @@ export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: st
 }
 
 interface PayerProps {
+  open: boolean;
   canPay: boolean;
   canCheck: boolean;
   submitted: (tx?: string) => void;
@@ -64,7 +65,7 @@ export function LivePayerReview(props: PayerProps) {
         <Button onClick={() => void review()} disabled={busy()}>Review wallet order</Button>
       </Show>
     }>
-      {order => <WalletSteps canPay={props.canPay} canCheck={props.canCheck} submitted={props.submitted} receipt={props.receipt}
+      {order => <WalletSteps open={props.open} canPay={props.canPay} canCheck={props.canCheck} submitted={props.submitted} receipt={props.receipt}
         order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
     </Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
@@ -98,7 +99,7 @@ const problems = {
   price_changed: priceChanged,
 };
 
-function WalletSteps(props: Pick<PayerProps, "canPay" | "canCheck" | "submitted" | "receipt"> & {
+function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "submitted" | "receipt"> & {
   order: WalletOrder; current: () => string; refresh(signal: AbortSignal): Promise<WalletOrder>; close(): void;
 }) {
   const calls = sponsorReview(props.order.funding).view.requests!;
@@ -202,7 +203,9 @@ function WalletSteps(props: Pick<PayerProps, "canPay" | "canCheck" | "submitted"
       <span>Payer</span><code class="select-all break-all text-xs sm:text-sm">{calls.payer}</code>
       <span>Storage owner</span><code class="select-all break-all text-xs sm:text-sm">{calls.owner}</code>
     </div>
-    <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+    <Show when={props.open}>
+      <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+    </Show>
     <details class="min-w-0 rounded-xl border border-border-soft p-3">
       <summary class="cursor-pointer">Transaction details</summary>
       <div class="mt-3 grid min-w-0 gap-2 break-all">

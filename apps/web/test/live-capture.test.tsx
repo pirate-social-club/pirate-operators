@@ -145,7 +145,7 @@ async function primedCamera() {
 }
 
 // Same callback as the host. Only fetch and the camera/muxer are synthetic.
-async function httpCapture(reply: (path: string, n: number) => Response | Promise<Response>) {
+async function httpCapture(reply: (path: string, n: number, signal?: AbortSignal | null) => Response | Promise<Response>) {
   vi.useFakeTimers();
   const sent: { path: string; body: ArrayBuffer; headers: Headers; at: number }[] = [];
   const client = liveClient(() => "fixture", async (url, init) => {
@@ -155,7 +155,7 @@ async function httpCapture(reply: (path: string, n: number) => Response | Promis
     assert.ok(String(url).startsWith(prefix));
     const path = String(url).slice(prefix.length);
     sent.push({ path, body: init?.body as ArrayBuffer, headers: new Headers(init?.headers), at: Date.now() });
-    return reply(path, sent.filter(x => x.path === path).length);
+    return reply(path, sent.filter(x => x.path === path).length, init?.signal);
   });
   const current = await camera(vi.fn<LiveCaptureOptions["upload"]>(
     (path, body, meta) => client.uploadFile("fixture", path, body, meta),
@@ -217,6 +217,42 @@ for (const kind of ["dropped", "truncated", 408, 429, 500, 503, 599]) {
     assert.equal(f.failed.mock.calls.length, 0);
   });
 }
+
+// A connection that never answers, but does honor cancellation as fetch does.
+const hang = (signal?: AbortSignal | null) => new Promise<Response>((_, reject) => {
+  signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+});
+
+test("a hung upload is cut off in time to resend the same file before the capture fails", async () => {
+  const f = await httpCapture((path, n, signal) => path === segment && n === 1
+    ? hang(signal) : Response.json({ received: true }));
+  await f.publish();
+  await vi.advanceTimersByTimeAsync(12_000);
+  await f.session.stop();
+  assert.deepEqual(f.sent.map(x => x.path), ["init.m4s", segment, segment, "live.m3u8"]);
+  const original = f.sent[1]!, retry = f.sent[2]!;
+  // The service may hold a PUT for 5.5 s while its predecessor commits.
+  assert.ok(retry.at - original.at > 5_500);
+  assert.equal(retry.body, original.body);
+  assert.deepEqual([...retry.headers], [...original.headers]);
+  assert.equal(f.failed.mock.calls.length, 0);
+});
+
+test("a hung End is released and a later End reads the committed result", async () => {
+  vi.useFakeTimers();
+  let ends = 0;
+  const client = liveClient(() => "fixture", async (_url, init) => ++ends === 1
+    ? hang(init?.signal) : Response.json({ broadcast: { state: "ended" } }));
+  const settled = vi.fn();
+  const first = client.endBroadcast("fixture").catch(settled);
+  // The service itself can spend 60 s finishing the final playlist.
+  await vi.advanceTimersByTimeAsync(60_000);
+  assert.equal(settled.mock.calls.length, 0);
+  await vi.advanceTimersByTimeAsync(60_000);
+  assert.equal(settled.mock.calls.length, 1);
+  await first;
+  assert.equal((await client.endBroadcast("fixture")).state, "ended");
+});
 
 test("conflict during finalization cannot start a recovery pass in this or the next End", async () => {
   const f = await httpCapture((path, n) => path === "live.m3u8" && n > 1

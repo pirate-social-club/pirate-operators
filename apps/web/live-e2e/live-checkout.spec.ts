@@ -252,7 +252,11 @@ async function wallet(page: Page, buy = () => Promise.resolve(purchase)) {
       case "eth_estimateGas": return "0xc350";
       case "eth_gasPrice": return "0x77359400";
       case "eth_getBalance": return "0x1000000000000000";
-      case "eth_getTransactionReceipt": return { status: "0x1", transactionHash: approval, from: payer, to: token };
+      case "eth_getTransactionReceipt": {
+        const hash: unknown = req.params?.[0];
+        if (hash !== approval && hash !== purchase) return null;
+        return { status: "0x1", transactionHash: hash, from: payer, to: hash === approval ? token : postage };
+      }
       case "eth_sendTransaction":
         if (approved) return buy();
         approved = true;
@@ -303,14 +307,14 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await button(page, "Verify purchase").click();
   await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
   await expect(page.getByRole("link", {name:"Purchase transaction"})).toBeVisible();
-  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
   for (const action of ["Review wallet order", "Approve xBZZ", "Buy storage"])
     await expect(button(page, action)).toHaveCount(0);
   await page.route(origin + "/api/live/payment-confirmation/" + handle,
     route => route.fulfill({json: {handle, chainId: 100, phase: "waiting"}}), {times: 1});
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
   await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
   await expect(page.getByText(payer, {exact: true})).toBeVisible();
   await expect(page.getByRole("link", {name:"Approval transaction"})).toBeVisible();
@@ -327,7 +331,7 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   state.expired = true;
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
+  await expect(page.getByText("This browser already submitted a purchase. Don’t pay again.")).toBeVisible();
   await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
@@ -335,9 +339,14 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   state.expired = false;
   await page.reload();
   await button(page, "Review wallet order").click();
-  await expect(page.getByText(/already submitted|Check your wallet/)).toBeVisible();
-  await expect(page.getByRole("link", {name:"Purchase transaction"}))
+  await expect(page.getByText(/already submitted a purchase/)).toBeVisible();
+  await expect(button(page, "Buy storage")).toHaveCount(0);
+  await button(page, "Connect wallet").click();
+  await button(page, "Check wallet").click();
+  await expect(page.getByText(/Purchase mined/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Purchase transaction" }))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
+  await expect(button(page, "Approve xBZZ")).toHaveCount(0);
   await expect(button(page, "Buy storage")).toHaveCount(0);
   state.ready = true;
   await button(page,"Verify purchase").click();

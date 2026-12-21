@@ -101,12 +101,14 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
   const message = () => {
     if (purchase.kind === "submitted") {
       if (purchase.receipt === "mined")
-        return "Purchase mined. Check the payment page for storage confirmation.";
+        return "Purchase mined. Verify it to confirm storage.";
       if (purchase.receipt === "reverted")
         return "The purchase reverted. Check the transaction and payment status before starting a new order.";
       if (purchase.receipt === "pending")
         return "Purchase sent. Check again after it confirms.";
-      return "Check your wallet. Don’t pay again.";
+      return purchase.tx
+        ? "This browser already submitted a purchase. Don’t pay again."
+        : "Check your wallet. Don’t pay again.";
     }
     if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
     if (purchase.kind === "none" && quote === "expired") return messages.expired;

@@ -10,6 +10,23 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 
+// The capture gives each file 20 s in total, and the service can hold a segment
+// for 5.5 s while its predecessor commits. Allow two complete requests.
+const UPLOAD_TIMEOUT_MS = 9_000;
+// The service spends at most 60 s on the final playlist before it answers.
+const END_TIMEOUT_MS = 90_000;
+
+/** Bound a request without losing the caller's own cancellation. */
+async function within<T>(ms: number, run: (signal: AbortSignal) => Promise<T>, outer?: AbortSignal): Promise<T> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException("live_request_timeout", "TimeoutError")), ms);
+  try {
+    return await run(outer ? AbortSignal.any([outer, limit.signal]) : limit.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A definitive refusal of this PUT, even if the response body is unreadable. */
 export class LiveUploadRejected extends Error {
   readonly status: number;
@@ -98,9 +115,9 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       return reply.broadcast;
     },
     async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata): Promise<void> {
-      await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
+      await within(UPLOAD_TIMEOUT_MS, signal => call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
         method: "PUT",
-        signal: metadata?.signal,
+        signal,
         headers: {
           "content-type": "application/octet-stream",
           "x-live-upload-order": "contiguous",
@@ -108,14 +125,15 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
           ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
         },
         body,
-      });
+      }), metadata?.signal);
     },
     async endBroadcast(id: string): Promise<LiveBroadcastView> {
-      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}/end`, {
+      const reply = await within(END_TIMEOUT_MS, signal => call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}/end`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: "{}",
-      });
+        signal,
+      }));
       return reply.broadcast;
     },
   };

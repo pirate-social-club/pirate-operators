@@ -6,6 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { CommunitySessionView } from "../src/api-contract.ts";
 import { LiveBroadcastMount } from "../src/live/live-broadcast-mount.tsx";
 import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
+import { pendingStoragePurchase } from "../src/media/live-storage-recovery.ts";
 
 const payer = "0x" + "2".repeat(40);
 const owner = "0x" + "3".repeat(40);
@@ -166,7 +167,8 @@ test("reload with a stored purchase hash checks a mined receipt without offering
 
   await ui.click("Review wallet order");
   await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
-  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+  expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expect(ui.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
   expectNoSpendButtons(ui.button);
@@ -186,10 +188,11 @@ test("reload with a stored purchase hash checks a mined receipt without offering
   receipt = { status: "0x1", transactionHash: purchaseHash, from: payer, to: postage };
   await ui.click("Check wallet");
   await appears(
-    () => ui.statuses().includes("Purchase mined. Check the payment page for storage confirmation."),
+    () => ui.statuses().includes("Purchase mined. Verify it to confirm storage."),
     "mined receipt status",
   );
-  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.statuses()).toEqual(["Purchase mined. Verify it to confirm storage."]);
+  expect(ui.text()).not.toContain("This browser already submitted a purchase. Don’t pay again.");
   expect(ui.text()).not.toContain("Check your wallet. Don’t pay again.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expectNoSpendButtons(ui.button);
@@ -203,13 +206,13 @@ test("reload with a stored purchase hash checks a mined receipt without offering
 
   // Closing the review preserves the mined receipt line and does not reopen payment controls.
   await ui.click("Close review");
-  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.statuses()).toEqual(["Purchase mined. Verify it to confirm storage."]);
   expect(ui.button("Review wallet order")).toBeUndefined();
   expectNoSpendButtons(ui.button);
 
   // Service returning waiting leaves the mined receipt status intact; only service ready marks it paid.
   await ui.click("Verify purchase");
-  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.statuses()).toEqual(["Purchase mined. Verify it to confirm storage."]);
   await ui.click("Verify purchase");
   await appears(() => ui.statuses().includes("Storage is ready."), "service marks order ready");
   expect(ui.statuses()).toEqual(["Storage is ready."]);
@@ -227,7 +230,8 @@ test("reload with a stored purchase hash shows a reverted receipt and never offe
 
   await ui.click("Review wallet order");
   await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
-  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+  expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
   expectNoSpendButtons(ui.button);
 
   await ui.click("Connect wallet");
@@ -235,6 +239,7 @@ test("reload with a stored purchase hash shows a reverted receipt and never offe
   const reverted = "The purchase reverted. Check the transaction and payment status before starting a new order.";
   await appears(() => ui.statuses().includes(reverted), "reverted receipt status");
   expect(ui.statuses()).toEqual([reverted]);
+  expect(ui.text()).not.toContain("This browser already submitted a purchase. Don’t pay again.");
   expect(ui.text()).not.toContain("Check your wallet. Don’t pay again.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expect(ui.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
@@ -274,10 +279,10 @@ test("a mined receipt on the paid host view is display only until the service co
   await ui.click("Connect wallet");
   await ui.click("Check wallet");
   await appears(
-    () => ui.statuses().includes("Purchase mined. Check the payment page for storage confirmation."),
+    () => ui.statuses().includes("Purchase mined. Verify it to confirm storage."),
     "host mined receipt status",
   );
-  expect(ui.statuses()).toEqual(["Purchase mined. Check the payment page for storage confirmation."]);
+  expect(ui.statuses()).toEqual(["Purchase mined. Verify it to confirm storage."]);
   expectNoSpendButtons(ui.button);
   // Mined receipt alone never reveals Open camera.
   expect(ui.button("Open camera")).toBeUndefined();
@@ -330,11 +335,16 @@ test("checking a purchase right after submitting in the same review replaces the
   );
 
   await ui.click("Review wallet order");
+  expect(ui.text()).toContain("Approve the exact amount, then buy storage.");
   await ui.click("Connect wallet");
   await ui.click("Check wallet");
   await ui.click("Buy storage");
-  await appears(() => ui.statuses().includes("Check your wallet. Don’t pay again."), "submitted buy status");
-  expect(ui.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  await appears(
+    () => ui.statuses().includes("This browser already submitted a purchase. Don’t pay again."),
+    "submitted buy status",
+  );
+  expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+  expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expectNoSpendButtons(ui.button);
   expect(sends).toHaveLength(1);
@@ -346,6 +356,53 @@ test("checking a purchase right after submitting in the same review replaces the
   expectNoSpendButtons(ui.button);
   expect(sends).toHaveLength(1);
   expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+});
+
+test("malformed and unhashed stored values block the review and match case-insensitive payer slots", async () => {
+  const slot = await storageSlot(order, payer);
+  const upperPayer = payer.toUpperCase();
+  const validApprove = "approve:0x" + "8".repeat(64);
+
+  localStorage.setItem(slot, validApprove);
+  expect(await pendingStoragePurchase(order, upperPayer)).toBeUndefined();
+
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  expect(await pendingStoragePurchase(order, upperPayer)).toEqual({ action: "buy", hash: purchaseHash });
+
+  for (const malformed of ["", "junk", "approve:?", "buy:bad", "approve:0x" + "0".repeat(64), "buy:0x" + "0".repeat(64)]) {
+    localStorage.setItem(slot, malformed);
+    expect(await pendingStoragePurchase(order, upperPayer), malformed).toEqual({ action: "unknown" });
+  }
+
+  // On the mounted page, a malformed record never opens the wallet review.
+  localStorage.setItem(slot, "corrupted-record");
+  location.hash = paymentRoute;
+  const ui = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+  );
+  await ui.click("Review wallet order");
+  await appears(
+    () => ui.statuses().includes("Check your wallet before trying again. A payment may be pending."),
+    "malformed stored value warning",
+  );
+  expect(ui.button("Connect wallet")).toBeUndefined();
+  expectNoSpendButtons(ui.button);
+
+  unmount();
+  vi.useRealTimers();
+
+  // An unhashed buy:? record keeps the generic wallet-check warning without opening WalletSteps.
+  localStorage.setItem(slot, "buy:?");
+  location.hash = paymentRoute;
+  const unknownBuyUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+  );
+  await unknownBuyUi.click("Review wallet order");
+  await appears(() => unknownBuyUi.statuses().includes("Check your wallet. Don’t pay again."), "unhashed buy warning");
+  expect(unknownBuyUi.statuses()).toEqual(["Check your wallet. Don’t pay again."]);
+  expect(unknownBuyUi.button("Connect wallet")).toBeUndefined();
+  expect(unknownBuyUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(unknownBuyUi.button);
 });
 
 test("a paid host moves past checking for an existing stream on initial mount and after retry", async () => {
