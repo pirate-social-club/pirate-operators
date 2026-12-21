@@ -361,6 +361,25 @@ createServer().listen(0, "127.0.0.1");
   assert.deepEqual(await processIdentity(old.identity.hostPid), old.identity);
 });
 
+test("two real ingress processes cannot share the same public listener", { timeout: 40000 }, async (t) => {
+  const f = await ingressFixture();
+  t.after(() => f.close());
+  const old = await startPublicIngress(f.ingress, f.lease, () => f.lease.assertHeld());
+  t.after(async () => { await old.stop(); });
+  await f.ready();
+
+  // A surviving Caddy may allow another Caddy to bind via SO_REUSEPORT.
+  // A fresh supervisor must refuse to serve traffic alongside it.
+  const fresh = await ingressFixture();
+  t.after(() => fresh.close());
+  await assert.rejects(async () => {
+    const duplicate = await startPublicIngress(f.ingress, fresh.lease, () => fresh.lease.assertHeld());
+    await duplicate.stop();
+  }, new RegExp(`ingress_listener_not_owned_port_${f.ingress.httpsPort}|ingress_start_failed`));
+  assert.equal((await f.call()).status, 200);
+  assert.deepEqual(await processIdentity(old.identity.hostPid), old.identity);
+});
+
 test("Web2 ingress can clean its original child after the real operation lease is lost", async () => {
   const f = await ingressFixture();
   let edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;

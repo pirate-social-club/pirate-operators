@@ -459,11 +459,12 @@ export async function startPublicIngress(
     } else {
       // A previous supervisor's ingress can still serve a valid HTTPS reply.
       // Check the listener of this child while it starts, before reporting ready.
-      const deadline = performance.now() + 5000;
+      const ports = p.tls.kind === "public-acme" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
+      const deadline = performance.now() + 30_000;
       for (;;) {
         assert(child.exitCode === null && child.signalCode === null, "ingress_start_failed");
         assertOwnedChild();
-        if (await ownsIngressListeners(p, birth.pid, [p.httpsPort])) break;
+        if (await ownsIngressListeners(p, birth.pid, ports)) break;
         assert(performance.now() < deadline, "ingress_listener_not_owned");
         await delay(100);
       }

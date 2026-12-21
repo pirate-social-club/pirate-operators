@@ -242,8 +242,38 @@ export async function verifySharedListeners(p: PublicIngress, pid: number) {
 }
 
 export async function ownsIngressListeners(p: PublicIngress, pid: number, ports: readonly number[]) {
+  try {
+    return await checkListeners(p, pid, ports);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") throw Error("ingress_start_failed");
+    if (code === "EACCES" || code === "EPERM") throw Error("ingress_listener_inspection_denied");
+    throw error;
+  }
+}
+
+async function checkListeners(p: PublicIngress, pid: number, ports: readonly number[]) {
   const proc = "/proc/" + pid;
   const pending = new Set(ports);
+  // Snapshot listeners first. Otherwise a new socket opened after the fd scan
+  // could appear to belong to another process during a normal startup.
+  const listeners: { port: number; socket: string }[] = [];
+  for (const family of ["tcp", "tcp6"]) {
+    const table = await readFile(proc + "/net/" + family, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (family === "tcp6" && error.code === "ENOENT") return "";
+      throw error;
+    });
+    for (const line of table.split("\n")) {
+      const fields = line.trim().split(/\s+/);
+      if (fields[3] !== "0A") continue;
+      const [address, rawPort] = fields[1].split(":");
+      const port = Number.parseInt(rawPort, 16);
+      if (!ports.includes(port)) continue;
+      listeners.push({ port, socket: "socket:[" + fields[9] + "]" });
+      if (p.tls.kind !== "public-acme" || /^0+$/.test(address)) pending.delete(port);
+    }
+  }
+  if (!listeners.length) return false;
   const sockets = new Set<string>();
   for (const fd of await readdir(proc + "/fd")) {
     try {
@@ -253,19 +283,9 @@ export async function ownsIngressListeners(p: PublicIngress, pid: number, ports:
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  for (const family of ["tcp", "tcp6"]) {
-    const table = await readFile(proc + "/net/" + family, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (family === "tcp6" && error.code === "ENOENT") return "";
-      throw error;
-    });
-    for (const line of table.split("\n")) {
-      const fields = line.trim().split(/\s+/);
-      if (fields[3] !== "0A" || !sockets.has("socket:[" + fields[9] + "]")) continue;
-      const [address, port] = fields[1].split(":");
-      if (p.tls.kind === "public-acme" && !/^0+$/.test(address)) continue;
-      pending.delete(Number.parseInt(port, 16));
-    }
-  }
+  // SO_REUSEPORT allows two separate processes to serve the same address.
+  for (const {port, socket} of listeners)
+    assert(sockets.has(socket), "ingress_listener_not_owned_port_" + port);
   return pending.size === 0;
 }
 
