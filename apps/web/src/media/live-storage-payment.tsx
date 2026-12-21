@@ -205,6 +205,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
     </div>
     <Show when={props.open}>
       <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+      <p>Start within about four days.</p>
     </Show>
     <details class="min-w-0 rounded-xl border border-border-soft p-3">
       <summary class="cursor-pointer">Transaction details</summary>

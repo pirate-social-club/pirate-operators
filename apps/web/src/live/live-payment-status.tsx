@@ -28,6 +28,7 @@ export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
   ready?: (tx: string) => void;
+  released?: () => void;
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
@@ -81,7 +82,8 @@ export function LiveOrder(props: {
       if (stopped) return;
       props.current();
       send({ type: "verified", result });
-      if (result.validUntilMs) {
+      if (result.phase === "released") props.released?.();
+      else if (result.validUntilMs) {
         expires = setTimeout(() => send({ type: "stale", result }),
           Math.max(0, result.validUntilMs - Date.now()));
       }

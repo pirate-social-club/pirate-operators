@@ -1,0 +1,129 @@
+// A paid order that no longer covers a replay must say so and give the host a
+// new setup without a reload. A failed or incomplete reading must keep the old
+// order on screen. Reusing the first request would return the released setup.
+import { render, type JSX } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, expect, test, vi } from "vitest";
+import type { CommunitySessionView } from "../src/api-contract.ts";
+import { LiveBroadcastMount } from "../src/live/live-broadcast-mount.tsx";
+import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
+
+const community = "0x" + "c".repeat(64), payer = "0x" + "2".repeat(40);
+const purchase = "0x" + "6".repeat(64), handle = "7".repeat(64);
+const released = /no longer covers a full replay/;
+let dispose: (() => void) | undefined;
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  location.hash = "";
+  vi.unstubAllGlobals();
+});
+
+function mount(view: () => JSX.Element) {
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(view, host);
+  const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  return {
+    host, button,
+    async see(check: () => unknown) {
+      await vi.waitFor(() => { flush(); expect(check()).toBeTruthy(); });
+    },
+    async press(label: string) {
+      await vi.waitFor(() => { flush(); expect(button(label)?.disabled).toBe(false); });
+      button(label)!.click();
+      flush();
+    },
+  };
+}
+
+// Only HTTP replies are simulated. The page, its checks and its client are real.
+function server(phase: string) {
+  const state = { phase, reserved: null as string | null, failed: false };
+  const setups = new Map<string, { id: string; title: string }>();
+  const funding = () => ({
+    method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
+    contractAddress: "0x45a1502382541cd610cc9068e88727426b696293", expiresAtMs: Date.now() + 120_000,
+    phase: state.phase === "released" ? "released" : "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchase }],
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path === "/api/live/active") return Response.json({ active: null });
+    if (path === "/api/live/reserved-setup") return Response.json({ setupId: state.reserved });
+    if (path === "/api/live/setup") {
+      const { requestId, title } = JSON.parse(String(init?.body)) as { requestId: string; title: string };
+      const setup = setups.get(requestId) ?? { id: crypto.randomUUID(), title };
+      setups.set(requestId, setup);
+      return Response.json({ setup, reservationPath: "/api/live/setup/reserve/" + "1".repeat(64) });
+    }
+    if (path.startsWith("/api/live/setup/reserve/")) {
+      state.reserved = [...setups.values()].at(-1)!.id;
+      return Response.json({ reserved: true });
+    }
+    if (path.endsWith("/payment-link")) return Response.json({ sponsorUrl: "/api/public/live-payment/" + handle });
+    if (path.startsWith("/api/live/setup/")) {
+      const setup = [...setups.values()].find(row => path.endsWith(row.id))!;
+      return Response.json({ setup: { ...setup, communityId: community } });
+    }
+    if (path === "/api/public/live-payment/" + handle) return Response.json({ funding: funding() });
+    if (path === "/api/live/payment-confirmation/" + handle) {
+      if (state.failed) return Response.json({}, { status: 503 });
+      if (state.phase === "released") state.reserved = null;
+      return Response.json({ handle, chainId: 100, phase: state.phase, tx: purchase, validUntilMs: Date.now() + 60_000 });
+    }
+    throw new Error("unexpected request " + path);
+  }));
+  return { state, setups };
+}
+
+test("a released order explains itself and returns the host to a new setup", async () => {
+  const { state, setups } = server("preparing");
+  const page = mount(() => <LiveBroadcastMount csrf={() => "fixture-csrf"}
+    host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />);
+  const title = () => page.host.querySelector<HTMLInputElement>("input[maxlength]");
+  await page.see(title);
+  title()!.value = "Evening session";
+  title()!.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  await page.press("Create invitation");
+  await page.press("Reserve for myself");
+
+  state.failed = true;
+  await page.press("Verify purchase");
+  await page.see(() => /couldn’t check the purchase/.test(page.host.textContent!));
+  state.failed = false;
+  await page.press("Verify purchase");
+  await page.see(() => /Preparing storage/.test(page.host.textContent!));
+  expect(title()).toBeNull();
+  expect(page.host.textContent).not.toMatch(released);
+
+  state.phase = "released";
+  await page.press("Verify purchase");
+  await page.see(title);
+  expect(page.host.textContent).toMatch(released);
+  expect(page.host.textContent).not.toMatch(/Payment confirmed/);
+  expect(page.button("Verify purchase")).toBeUndefined();
+  await page.press("Create invitation");
+  await page.see(() => page.button("Reserve for myself"));
+  expect(page.host.textContent).not.toMatch(released);
+  expect(setups.size).toBe(2);
+});
+
+test("a sponsor sees why a released purchase cannot be used and is not asked to pay", async () => {
+  const { state } = server("preparing");
+  location.hash = "#/live-payment/" + handle;
+  const session = { csrf: "fixture-csrf", mossAddress: payer } as unknown as CommunitySessionView;
+  const page = mount(() => <LivePaymentPage route={location.hash} community={community} session={session}
+    signIn={() => {}} leave={() => {}} />);
+  await page.see(() => /Purchase recorded/.test(page.host.textContent!));
+  state.phase = "released";
+  await page.press("Verify purchase");
+  await page.see(() => released.test(page.host.textContent!));
+  dispose!();
+  // The public link explains the same thing before anyone verifies again.
+  const reopened = mount(() => <LivePaymentPage route={location.hash} community={community} session={null}
+    signIn={() => {}} leave={() => {}} />);
+  await reopened.see(() => released.test(reopened.host.textContent!));
+  expect(reopened.host.querySelector("a")?.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchase);
+  expect(reopened.button("Sign in to pay")).toBeUndefined();
+});

@@ -78,6 +78,7 @@ const checks = [
   ["live-flows-storage-payment--mined-receipt", 390],
   ["live-flows-storage-payment--reverted-receipt", 390],
   ["live-flows-storage-payment--reserve-waiting-for-price-update", 390],
+  ["live-flows-storage-payment--released-order", 390],
 ];
 for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
 

@@ -34,6 +34,7 @@ function PaidLiveHost(props: HostProps) {
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [waiting, setWaiting] = createSignal("");
+  const [releaseNotice, setReleaseNotice] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
@@ -74,19 +75,29 @@ function PaidLiveHost(props: HostProps) {
       }
       currentToken();
       setReservation({setup, handle});
+    } else if (reservation()) {
+      // The server released the order on screen. Reusing its request would
+      // return the same setup, so the next invitation needs a new one.
+      creation = undefined;
+      setInvitation(undefined);
+      setReservation(undefined);
     } else if (!initial) {
       setProblem("No reservation yet. Ask the payer to use the invitation, then check again.");
     }
     setLoaded(true);
   }
   onSettled(() => { void run(() => recover(true)); });
+  function renew() {
+    setReleaseNotice("Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.");
+    void perform(() => recover());
+  }
 
   // A host may reserve on one device and broadcast on another. This check
   // never asks for camera access and must not block an existing reservation.
-  const [notice, setNotice] = createSignal("");
+  const [captureNotice, setCaptureNotice] = createSignal("");
   void ports.checkCapture?.().catch(failure => {
     if (lifetime.signal.aborted) return;
-    setNotice(failure instanceof Error && failure.message === "live_capture_capability_unavailable"
+    setCaptureNotice(failure instanceof Error && failure.message === "live_capture_capability_unavailable"
       ? "This browser may not stream video. Check the device you’ll stream from before paying."
       : "Couldn’t check this browser. Check your streaming device before paying.");
   });
@@ -97,6 +108,7 @@ function PaidLiveHost(props: HostProps) {
     const created = await client.create(creation.requestId, text);
     currentToken();
     setInvitation(created.invitation);
+    setReleaseNotice("");
   }
   async function issue(setup: LiveSetupView) {
     const handle = await client.paymentLink(setup, true);
@@ -138,7 +150,7 @@ function PaidLiveHost(props: HostProps) {
           <p role="status">Checking for an existing stream…</p>
         </Show>
       }>
-        <Show when={notice()}><p role="status">{notice()}</p></Show>
+        <Show when={captureNotice()}><p role="status">{captureNotice()}</p></Show>
         <Show when={reservation()} keyed fallback={
           <Show when={invitation()} keyed fallback={
             <>
@@ -171,6 +183,7 @@ function PaidLiveHost(props: HostProps) {
                 <ShareLink label="Payment link" route="live-payment" handle={handle} />
                 <LiveOrder handle={handle} community={row.setup.communityId} client={client}
                   payer={props.host.mossAddress} current={currentToken}
+                  released={renew}
                   ready={tx => setCapture({setup: row.setup, handle, tx})} />
               </>}
             </Show>
@@ -178,6 +191,7 @@ function PaidLiveHost(props: HostProps) {
         </Show>
       </Show>
       <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
+      <Show when={releaseNotice()}><p role="status">{releaseNotice()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>{camera}</Show>;

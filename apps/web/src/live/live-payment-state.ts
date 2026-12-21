@@ -8,7 +8,8 @@ type ReceiptOutcome = "pending" | "mined" | "reverted";
 type Purchase =
   | { kind: "none" }
   | { kind: "submitted"; tx?: string; receipt?: ReceiptOutcome }
-  | { kind: "seen" | "missing" | "recorded"; tx: string };
+  | { kind: "seen" | "missing" | "recorded"; tx: string }
+  | { kind: "released"; tx?: string };
 
 type Check =
   | { kind: "idle" | "checking" | "stale" }
@@ -32,9 +33,13 @@ type Event =
 
 export function initialPayment(view: { phase: string; purchaseHash?: string }): PaymentState {
   return {
-    purchase: view.purchaseHash ? { kind: "recorded", tx: view.purchaseHash } : { kind: "none" },
+    purchase: view.phase === "released"
+      ? { kind: "released", tx: view.purchaseHash }
+      : view.purchaseHash
+        ? { kind: "recorded", tx: view.purchaseHash }
+        : { kind: "none" },
     check: { kind: "idle" },
-    quote: view.phase === "expired" ? "expired" : "open",
+    quote: view.phase === "expired" || view.phase === "released" ? "expired" : "open",
   };
 }
 
@@ -67,7 +72,9 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
     case "verified": {
       const { result } = event;
       let purchase = state.purchase;
-      if (purchase.kind !== "recorded") {
+      if (result.phase === "released") {
+        purchase = { kind: "released", tx: result.tx ?? (purchase.kind === "none" ? undefined : purchase.tx) };
+      } else if (purchase.kind !== "recorded" && purchase.kind !== "released") {
         if (result.tx) {
           purchase = { kind: result.phase === "confirming" ? "seen" : "recorded", tx: result.tx };
         } else if (purchase.kind === "seen") {
@@ -79,17 +86,18 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       return {
         purchase,
         check: { kind: "verified", result },
-        quote: result.phase === "expired" ? "expired" : state.quote,
+        quote: result.phase === "expired" || result.phase === "released" ? "expired" : state.quote,
       };
     }
   }
 }
 
-const messages = {
+const messages: Record<Observation["phase"], string> = {
   waiting: "No purchase found yet. Already paid? Wait and check again.",
   expired: "The quote has expired. Check any pending payment.",
   confirming: "Confirming payment. Don’t pay again.",
   preparing: "Preparing storage. Payment confirmed.",
+  released: "This storage no longer covers a full replay. The host can set up a new stream.",
   ready: "Storage is ready.",
 };
 
@@ -111,6 +119,7 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
         : "Check your wallet. Don’t pay again.";
     }
     if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
+    if (purchase.kind === "released") return messages.released;
     if (purchase.kind === "none" && quote === "expired") return messages.expired;
     if (result) return messages[result.phase];
     if (purchase.kind === "seen") return "Purchase seen. Don’t pay again.";
@@ -122,7 +131,7 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
   return {
     error, message: message(),
     tx: purchase.kind === "none" ? undefined : purchase.tx,
-    recorded: purchase.kind === "recorded" ? purchase.tx : undefined,
+    recorded: purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined,
     ready: result?.phase === "ready" ? result : undefined,
     checking: check.kind === "checking",
     showReview: open || purchase.kind === "submitted",

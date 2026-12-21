@@ -169,6 +169,7 @@ test("reload with a stored purchase hash checks a mined receipt without offering
   await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
   expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
   expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
+  expect(ui.text()).not.toContain("Start within about four days.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expect(ui.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
   expectNoSpendButtons(ui.button);
@@ -232,6 +233,7 @@ test("reload with a stored purchase hash shows a reverted receipt and never offe
   await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
   expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
   expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
+  expect(ui.text()).not.toContain("Start within about four days.");
   expectNoSpendButtons(ui.button);
 
   await ui.click("Connect wallet");
@@ -336,6 +338,7 @@ test("checking a purchase right after submitting in the same review replaces the
 
   await ui.click("Review wallet order");
   expect(ui.text()).toContain("Approve the exact amount, then buy storage.");
+  expect(ui.text()).toContain("Start within about four days.");
   await ui.click("Connect wallet");
   await ui.click("Check wallet");
   await ui.click("Buy storage");
@@ -345,6 +348,7 @@ test("checking a purchase right after submitting in the same review replaces the
   );
   expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
   expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
+  expect(ui.text()).not.toContain("Start within about four days.");
   expect(ui.purchaseLinks()).toHaveLength(1);
   expectNoSpendButtons(ui.button);
   expect(sends).toHaveLength(1);
@@ -428,4 +432,105 @@ test("a paid host moves past checking for an existing stream on initial mount an
   await retryUi.click("Try again");
   await appears(() => retryUi.button("Create invitation"), "host reaches setup form after retry");
   expect(retryUi.text()).not.toContain("Checking for an existing stream…");
+});
+
+test("a released order shows the released message on load and after verify without starting a refresh timer", async () => {
+  const releasedCopy = "This storage no longer covers a full replay. The host can set up a new stream.";
+  const publicFunding = (phase: "preparing" | "released") => ({
+    method: "contract",
+    network: "Gnosis",
+    community,
+    contractAddress: postage,
+    amountDisplay: amount,
+    expiresAtMs: Date.now() + 600_000,
+    phase,
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  });
+
+  // On initial load, a released order renders the released message rather than "Purchase recorded".
+  location.hash = paymentRoute;
+  const loadedUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={null} signIn={() => {}} leave={() => {}} />,
+    { ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding("released") }]] },
+  );
+  await appears(() => loadedUi.statuses().includes(releasedCopy), "released message on initial load");
+  expect(loadedUi.statuses()).toEqual([releasedCopy]);
+  expect(loadedUi.text()).not.toContain("Purchase recorded");
+  expect(loadedUi.purchaseLinks()).toHaveLength(1);
+  expect(loadedUi.purchaseLinks()[0]!.getAttribute("href")).toBe("https://gnosisscan.io/tx/" + purchaseHash);
+  expect(loadedUi.button("Sign in to pay")).toBeUndefined();
+  expect(loadedUi.button("Review wallet order")).toBeUndefined();
+  expect(loadedUi.button("Open camera")).toBeUndefined();
+  expectNoSpendButtons(loadedUi.button);
+
+  unmount();
+  vi.useRealTimers();
+
+  // After Verify returns released with a validUntilMs, the stale verify-again timer must not start.
+  location.hash = paymentRoute;
+  const verifiedUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    {
+      ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding("preparing") }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
+    },
+  );
+  await appears(() => verifiedUi.statuses().includes("Purchase recorded. Don’t pay again."), "recorded purchase loaded");
+  await verifiedUi.click("Verify purchase");
+  await appears(() => verifiedUi.statuses().includes(releasedCopy), "released message after verify");
+  expect(verifiedUi.statuses()).toEqual([releasedCopy]);
+  expect(verifiedUi.purchaseLinks()).toHaveLength(1);
+  expect(verifiedUi.button("Review wallet order")).toBeUndefined();
+  expect(verifiedUi.button("Open camera")).toBeUndefined();
+  expectNoSpendButtons(verifiedUi.button);
+
+  await advance(120_000);
+  expect(verifiedUi.root.querySelector('[role="alert"]')).toBeNull();
+  expect(verifiedUi.text()).not.toContain("Verify the purchase again to refresh the storage check.");
+  expect(verifiedUi.statuses()).toEqual([releasedCopy]);
+});
+
+test("a released order on the paid host preserves the browser streaming warning when creating a new invitation", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const nextSetup = { id: "22222222-2222-4222-8222-222222222222", communityId: community, title: "Next stream", createdAtMs: 2 };
+  const captureWarning = "This browser may not stream video. Check the device you’ll stream from before paying.";
+  const releaseCopy = "Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.";
+  const publicFunding = {
+    method: "contract",
+    network: "Gnosis",
+    community,
+    contractAddress: postage,
+    amountDisplay: amount,
+    expiresAtMs: Date.now() + 600_000,
+    phase: "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  };
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }], [200, { setupId: null }]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
+      "POST /api/live/setup": [[200, { setup: nextSetup, reservationPath: "/api/live/setup/reserve/" + "5".repeat(64) }]],
+    },
+  );
+
+  await appears(() => ui.button("Verify purchase"), "host order ready to verify");
+  await appears(() => ui.text().includes(captureWarning), "browser streaming warning visible");
+
+  await ui.click("Verify purchase");
+  await appears(() => ui.root.querySelector<HTMLInputElement>("input[maxlength]"), "host returns to setup form");
+  expect(ui.text()).toContain(releaseCopy);
+  expect(ui.text()).toContain(captureWarning);
+
+  const input = ui.root.querySelector<HTMLInputElement>("input[maxlength]")!;
+  input.value = "Next stream";
+  input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  flush();
+  await ui.click("Create invitation");
+  await appears(() => ui.button("Reserve for myself"), "new invitation created");
+  expect(ui.text()).not.toContain(releaseCopy);
+  expect(ui.text()).toContain(captureWarning);
 });

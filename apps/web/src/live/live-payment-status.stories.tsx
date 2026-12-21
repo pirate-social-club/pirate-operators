@@ -99,7 +99,7 @@ function storedPurchaseFixture(receiptStatus: "pending" | "mined" | "reverted") 
   };
 }
 
-function quote(phase: "review" | "preparing"): MountedFunding {
+function quote(phase: "review" | "preparing" | "released"): MountedFunding {
   return {
     method: "contract",
     network: "Gnosis",
@@ -293,6 +293,7 @@ export const SubmittedAfterReload: StoryObj<typeof meta> = {
       "href", "https://gnosisscan.io/tx/" + purchase,
     );
     await expect(canvas.queryByText(/Approve the exact amount, then buy storage/)).toBeNull();
+    await expect(canvas.queryByText(/Start within about four days/)).toBeNull();
     await expect(canvas.getByRole("button", { name: "Connect wallet" })).toBeEnabled();
     await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
     await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
@@ -375,5 +376,42 @@ export const ReserveWaitingForPriceUpdate: StoryObj<typeof meta> = {
       /Swarm is updating its storage price\..*Nothing is reserved yet\./,
     );
     await expect(reserve).toBeDisabled();
+  },
+};
+
+export const ReleasedOrder: StoryObj<typeof meta> = {
+  beforeEach: () => {
+    const original = window.fetch;
+    const funding = quote("released");
+    window.fetch = async (input, init) => {
+      if (input === "/api/public/live-payment/" + handle) return Response.json({ funding });
+      return original(input, init);
+    };
+    return () => { window.fetch = original; };
+  },
+  render: () => (
+    <main>
+      <LivePaymentPage
+        route={"#/live-payment/" + handle}
+        community={community}
+        session={null}
+        signIn={fn()}
+        leave={fn()}
+      />
+    </main>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText(amountDisplay)).toBeVisible();
+    await expect(
+      await canvas.findByText("This storage no longer covers a full replay. The host can set up a new stream."),
+    ).toBeVisible();
+    await expect(canvas.queryByText(/Purchase recorded/)).toBeNull();
+    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
+      "href", "https://gnosisscan.io/tx/" + purchase,
+    );
+    await expect(canvas.queryByRole("button", { name: "Sign in to pay" })).toBeNull();
+    await expect(canvas.queryByRole("button", { name: "Review wallet order" })).toBeNull();
+    await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
   },
 };
