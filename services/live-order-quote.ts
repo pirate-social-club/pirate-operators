@@ -21,6 +21,10 @@ const stamp = "0x45a1502382541cd610cc9068e88727426b696293";
 const token = "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da";
 const oracle = "0x47eef336e7fe5bed98499a4696bce8f28c1b0a8b";
 const blocks = quotedBlocks;
+// Leave at least seven and a half days at the current rate on a repeat
+// checkout. New orders still buy eight days. Both readers must confirm that
+// this lower bound also meets the contract's minimum to create a batch.
+export const minimumCheckoutBlocks = 129600n;
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("invalid_live_quote");
@@ -76,7 +80,7 @@ async function terms(rpc: QuoteRpc, tag: string) {
     ]);
   check(asset === BigInt(token) && decimals === 16n && target === BigInt(stamp));
   check(paused === 0n && stopped === 0n && expired <= 1n);
-  check(price > 0n && current > 0n && minimum > 0n && minimum <= blocks);
+  check(price > 0n && current > 0n && minimum > 0n && minimum <= minimumCheckoutBlocks);
   check(floor === minimum * price && bucket <= 16n);
   return { expired, price, current, minimum, bucket };
 }
