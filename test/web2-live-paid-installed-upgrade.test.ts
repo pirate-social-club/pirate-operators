@@ -88,7 +88,8 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     assert.equal(upgraded.exitCode, 0, upgraded.stderr);
     const outcome = JSON.parse(upgraded.stdout);
     assert.equal(outcome.generation, 2);
-    assert.equal(outcome.schemaMigrationMode, "same_schema");
+    // The outcome names a mode only when it appended a migration.
+    assert.equal(outcome.schemaMigrationMode, undefined);
     assert.deepEqual(history(), before);
 
     const launch = await readPrivateJSON<Web2LaunchConfiguration>(join(f.dirs.plan, "web2-launch.json"), 16 * 1024 ** 2);
