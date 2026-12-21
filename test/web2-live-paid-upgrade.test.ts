@@ -1,0 +1,373 @@
+/** Failure modes this file covers, written before the code:
+ * - an upgrade changes the owner, host, writer, gateway, readers, key path or
+ *   origins a paid purchase was bound to, or switches the kind of Live;
+ * - the signer accepts a paid selection that the installed release never had;
+ * - a successor drops or alters the paid order ledger;
+ * - the writer is stopped during a capture, an upload, an open quote or a
+ *   purchase that no broadcast has consumed;
+ * - an ended broadcast or an abandoned quote blocks every later upgrade;
+ * - a purchase the server released as too short to start blocks them too;
+ * - a damaged, foreign or inconclusive release record frees a paid order;
+ * - checking the state opens or changes the running writer's own database. */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { Miniflare } from "miniflare";
+import { privateKeyToAccount } from "viem/accounts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { profileDigest } from "../deploy/linux/profile-canonical.ts";
+import { hashJson } from "../packages/community/common.ts";
+import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
+import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+
+// web2-launch.ts starts the writer under this mask, so its directories are private.
+process.umask(0o077);
+
+const feedKey = "33".repeat(32);
+const feedOwner = privateKeyToAccount(`0x${feedKey}`).address.slice(2).toLowerCase();
+const paid = {
+  schema: "pirate.web2-live-policy/1", enabled: true,
+  hostWallet: "0x" + "11".repeat(20), swarmNodeUrl: "https://writer.example",
+  swarmGatewayUrl: "https://gateway.example", feedKeyFile: "/run/live/feed",
+  nodeAuthTokenFile: "/run/live/token",
+  paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://left.example", "https://right.example"],
+} as const;
+const { paidOwner: _owner, gnosisRpcUrls: _readers, ...common } = paid;
+const fixed = { ...common, postageBatchId: "55".repeat(32) };
+
+type Change = { live?: object; generation?: number; target?: object; graph?: object; liveClient?: object };
+function policy(change: Change = {}) {
+  const live = Object.hasOwn(change, "live") ? change.live : { ...paid };
+  const generation = change.generation ?? 1;
+  return {
+    installationId: "paid-upgrade", hostFingerprint: "host", generation, live,
+    ...(change.liveClient ? { liveClient: change.liveClient } : {}),
+    target: change.target ?? (generation > 1 && live ? { livePolicyDigest: profileDigest(live) } : {}),
+    graph: {
+      installationId: "paid-upgrade", durableScope: "scope",
+      stateRoots: {}, requiredRoles: [], applicationBindings: [], secretBindings: [], actors: [],
+      maintenanceConfiguration: { intervalSeconds: 60 },
+      allowedOrigins: ["https://community.example", paid.swarmNodeUrl, ...paid.gnosisRpcUrls],
+      ...change.graph,
+    },
+  } as unknown as Web2RuntimeBindingPolicy;
+}
+
+test("a paid installation upgrades only with its exact paid selection", () => {
+  const prior = policy();
+  const next = policy({ generation: 2 });
+  requireLiveContinuity(prior, next);
+  requireLiveContinuity(next, policy({ generation: 3 }));
+
+  const other = "https://other.example";
+  const origins = [...next.graph.allowedOrigins, other];
+  for (const change of [
+    { paidOwner: "0x" + "44".repeat(20) }, { hostWallet: "0x" + "44".repeat(20) },
+    { swarmNodeUrl: other }, { swarmGatewayUrl: other },
+    { gnosisRpcUrls: [paid.gnosisRpcUrls[1], paid.gnosisRpcUrls[0]] },
+    { gnosisRpcUrls: [paid.gnosisRpcUrls[0], other] },
+    { feedKeyFile: "/run/live/feed-2" }, { nodeAuthTokenFile: "/run/live/token-2" },
+  ]) {
+    const live = { ...paid, ...change };
+    const graph = { allowedOrigins: origins };
+    // Even with a matching digest, and with the origins already allowed before.
+    assert.throws(() => requireLiveContinuity(policy({ graph }), policy({ generation: 2, live, graph })),
+      /web2_live_selection_changed/, JSON.stringify(change));
+  }
+  assert.throws(() => requireLiveContinuity(prior, policy({ generation: 2, graph: { allowedOrigins: origins } })),
+    /web2_live_selection_changed/);
+  for (const [before, after] of [
+    [prior, policy({ generation: 2, live: fixed })],
+    [policy({ live: fixed }), next],
+    [policy({ live: undefined }), next],
+    [prior, policy({ generation: 2, live: undefined })],
+    [prior, policy({ generation: 2, live: { schema: paid.schema, enabled: false }, target: {} })],
+  ] as const) assert.throws(() => requireLiveContinuity(before, after), /web2_live_paid_fresh_only/);
+});
+
+test("a paid successor must commit its selection and keep the paid clock", () => {
+  const prior = policy();
+  for (const bad of [
+    policy({ generation: 2, target: {} }),
+    policy({ generation: 2, target: { livePolicyDigest: profileDigest(fixed) } }),
+    policy({ generation: 2, graph: { maintenanceConfiguration: { intervalSeconds: 300 } } }),
+    policy({ generation: 2, liveClient: { schema: "pirate.local-bee-client/1" } }),
+  ]) assert.throws(() => requireLiveContinuity(prior, bad), /web2_live_/);
+});
+
+type Row = { name: string; sql: string; sha256: string; statements: string[] };
+const migrations = "apps/community-wizard/infra/migrations";
+const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+test("a committed paid successor still needs the exact executable paid ledger", async () => {
+  const rows: Row[] = JSON.parse(execFileSync("python3", [
+    "-IB", "deploy/linux/split-migrations.py", migrations,
+    JSON.stringify(["0028_study_grader_v5.sql", "0029_live.sql", "0031_live_paid_orders.sql"]),
+  ], { encoding: "utf8" }));
+  const check = (plan: Row[], inventory = plan) => {
+    const bytes = Buffer.from(JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations: plan }));
+    const files = Object.fromEntries(inventory.map(row => ["sql/" + row.name, row.sha256]));
+    files["migration-plan.json"] = hash(bytes);
+    return validateWeb2PolicyFeatures(policy({ generation: 2 }), { files } as never, bytes);
+  };
+  await check(rows);
+  await assert.rejects(check(rows.slice(0, -1), rows), /web2_live_paid_ledger_required/);
+  await assert.rejects(check(rows, rows.slice(0, -1)), /web2_live_paid_ledger_required/);
+  await assert.rejects(check([...rows.slice(0, -1), { ...rows[2]!, statements: ["SELECT 1;"] }]),
+    /web2_live_paid_ledger_required/);
+});
+
+async function scratch(t: TestContext) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "paid-upgrade-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("the signer proves a paid successor from the installed signed release", async t => {
+  const dir = await scratch(t);
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const key = privateKey.export({ format: "der", type: "pkcs8" });
+  const trust = { keyId: "issuer", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const currentAdmissionFile = join(dir, "admission.json");
+  const at = (p: Web2RuntimeBindingPolicy) => ({ ...p, bindingDirectory: dir, currentAdmissionFile });
+  const install = async (installed: Web2RuntimeBindingPolicy, admitted = installed.generation) => {
+    const artifact = (generation: number) => "0x" + hash("release-" + generation);
+    const graph = applyWeb2LiveToGraph(
+      { ...installed.graph, directoryRuntimeBinding: "{}" }, installed.live).graph;
+    await writeFile(currentAdmissionFile, JSON.stringify(signRecord({
+      schema: "pirate.linux-web2-host-admission/1", installationId: "paid-upgrade", hostFingerprint: "host",
+      generation: admitted, releaseArtifactDigest: artifact(admitted),
+    }, trust, key)), { mode: 0o600 });
+    await writeFile(join(dir, "web2-launch.json"), JSON.stringify({
+      schema: "pirate.linux-web2-launch/1", minimumGeneration: installed.generation, currentAdmissionFile,
+      release: signRecord({
+        schema: "pirate.complete-linux-web2-release/1", artifactDigest: artifact(installed.generation), graph,
+      }, trust, key),
+    }), { mode: 0o600 });
+  };
+  const next = at(policy({ generation: 2 }));
+  await install(policy());
+  await verifyLiveSigningPolicy(next, trust);
+  // Stage 4 writes the admission first. A crash there must stay resumable.
+  await install(policy(), 2);
+  await verifyLiveSigningPolicy(next, trust);
+  await install(policy({ generation: 2 }));
+  await verifyLiveSigningPolicy(next, trust);
+
+  // A matching digest alone proves nothing about what was installed.
+  for (const installed of [
+    policy({ live: fixed }), policy({ live: undefined }),
+    policy({ live: { ...paid, paidOwner: "0x" + "44".repeat(20) } }),
+    policy({ live: { ...paid, feedKeyFile: "/run/live/feed-2" } }),
+  ]) {
+    await install(installed);
+    await assert.rejects(verifyLiveSigningPolicy(next, trust), /web2_live_selection_uncommitted/);
+  }
+  await install(policy());
+  await assert.rejects(verifyLiveSigningPolicy(at(policy({ generation: 3 })), trust), /web2_live_selection_uncommitted/);
+});
+
+const now = 1_800_000_000_000;
+const community = "0x" + "aa".repeat(32);
+
+async function database(t: TestContext) {
+  const dir = await scratch(t);
+  const root = join(dir, "database");
+  await mkdir(join(root, "d1"), { recursive: true, mode: 0o700 });
+  const feedKeyFile = join(dir, "feed");
+  await writeFile(feedKeyFile, feedKey, { mode: 0o600 });
+  const db = new DatabaseSync(join(root, "d1", "application.sqlite"));
+  t.after(() => db.close());
+  db.exec("PRAGMA journal_mode=WAL");
+  for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"])
+    db.exec(`CREATE TABLE ${table} (id INTEGER)`);
+  for (const name of ["0029_live.sql", "0031_live_paid_orders.sql"])
+    db.exec(await readFile(join(migrations, name), "utf8"));
+  const objects = join(dir, "objects");
+  await mkdir(objects, { mode: 0o700 });
+  const p = policy({ live: { ...paid, feedKeyFile }, graph: { stateRoots: { database: root, objects } } });
+  const { requireSettledPaidLive } = await import("../deploy/linux/web2-live-paid-state.ts");
+  return {
+    db, root, objects, policy: p, feedKeyFile,
+    check: (at = now, selected = p) => requireSettledPaidLive(selected, at),
+    order(setup: string, change: { expires?: number; tx?: string; owner?: string; host?: string } = {}) {
+      const { expires = now - 1, tx, owner = paid.paidOwner, host = paid.hostWallet } = change;
+      db.prepare(`INSERT INTO live_paid_orders VALUES (?,?,'account',?,?,?,?,'1','1',1,2048,?,?,?,?,?)`).run(
+        community, setup, host, owner, "0x" + "66".repeat(20), "nonce-" + setup, expires,
+        ...(tx ? [tx, 5, "0x" + "77".repeat(32), 0] : [null, null, null, null]));
+    },
+    broadcast(setup: string, state: string, json: object = {}, final: number | null = 1, owner = feedOwner) {
+      db.prepare(`INSERT INTO live_broadcasts VALUES (?,?,?,'account',NULL,?,?,?,?,0,NULL,1,1)`)
+        .run(community, "b-" + setup, setup, "p-" + setup, "s-" + setup, state, JSON.stringify(json));
+      db.prepare(`INSERT INTO live_swarm_publications
+        (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,created_at_ms,updated_at_ms)
+        VALUES (?,?,?,'topic',?,2,?,1,1)`).run(community, "b-" + setup, owner, paid.swarmGatewayUrl, final);
+    },
+    event(setup: string, status: string) {
+      db.prepare(`INSERT INTO live_swarm_publication_events
+        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms)
+        VALUES (?,?,1,'segment-1.m4s','media',?,1,1)`).run(community, "b-" + setup, status);
+    },
+  };
+}
+
+test("settled paid history does not block an upgrade", async t => {
+  const f = await database(t);
+  await f.check();
+  f.order("sung", { tx: "0x" + "01".repeat(32) });
+  f.broadcast("sung", "ended");
+  f.event("sung", "confirmed");
+  // Rows are never deleted, so an abandoned quote must not hold upgrades forever.
+  f.order("abandoned");
+  // Nothing resumes a cancelled broadcast, whatever its last upload was doing.
+  f.order("cancelled", { tx: "0x" + "02".repeat(32) });
+  f.broadcast("cancelled", "unpublished", {}, null);
+  f.event("cancelled", "uploading");
+  await f.check();
+  // Only a paid selection owns this state.
+  f.order("open", { expires: now + 1 });
+  await assert.rejects(f.check(), /web2_live_paid_/);
+  await f.check(now, policy({ live: undefined }));
+  await f.check(now, policy({ live: fixed }));
+});
+
+test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", async t => {
+  const cases: [string, RegExp, (f: Awaited<ReturnType<typeof database>>) => void][] = [
+    ["preparing capture", /web2_live_paid_capture_active/, f => f.broadcast("x", "preparing", {}, null)],
+    ["live capture", /web2_live_paid_capture_active/, f => f.broadcast("x", "live", {}, null)],
+    ["replay still closing", /web2_live_paid_replay_unsettled/, f => f.broadcast("x", "ended", { replayPending: true }, null)],
+    ["pending upload", /web2_live_paid_replay_unsettled/, f => { f.broadcast("x", "ended", {}, null); f.event("x", "pending"); }],
+    ["upload in flight", /web2_live_paid_replay_unsettled/, f => { f.broadcast("x", "ended", {}, null); f.event("x", "uploading"); }],
+    ["open quote", /web2_live_paid_quote_open/, f => f.order("x", { expires: now + 1 })],
+    ["unconsumed purchase", /web2_live_paid_purchase_outstanding/, f => f.order("x", { tx: "0x" + "01".repeat(32) })],
+    ["order for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20) })],
+    ["order for another host", /web2_live_paid_state_mismatch/, f => f.order("x", { host: "0x" + "88".repeat(20) })],
+    ["feed key replaced at the same path", /web2_live_paid_state_mismatch/, f => f.broadcast("x", "ended", {}, 1, "99".repeat(20))],
+    ["unreadable broadcast", /web2_live_paid_state_unavailable/, f => {
+      f.broadcast("x", "ended"); f.db.exec("UPDATE live_broadcasts SET broadcast_json='{'");
+    }],
+    ["missing order ledger", /web2_live_paid_state_unavailable/, f => f.db.exec("DROP TABLE live_paid_orders")],
+  ];
+  for (const [label, expected, arrange] of cases) {
+    const f = await database(t);
+    arrange(f);
+    await assert.rejects(f.check(), expected, label);
+  }
+});
+
+test("an upgrade needs exactly one application database to judge paid state", async t => {
+  const f = await database(t);
+  const empty = join(f.root, "..", "empty");
+  await mkdir(empty, { mode: 0o700 });
+  const elsewhere = { ...f.policy, graph: { ...f.policy.graph, stateRoots: { database: empty } } };
+  await assert.rejects(f.check(now, elsewhere), /web2_live_paid_state_unavailable/);
+  const second = new DatabaseSync(join(f.root, "second.sqlite"));
+  for (const table of ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"])
+    second.exec(`CREATE TABLE ${table} (id INTEGER)`);
+  second.close();
+  await assert.rejects(f.check(), /web2_live_paid_state_unavailable/);
+});
+
+const tx = "0x" + "01".repeat(32);
+const release = {
+  schema: "pirate.live-paid-release/1", communityId: community, setupId: "short", order: "nonce-short", tx,
+  batch: "0x" + "09".repeat(32), minimumSeconds: 345_600, remainingSeconds: 3_600, observedAtMs: now - 1_000,
+};
+const releaseKey = `live/${community}/paid-release/${hashJson(release.order).slice(2)}.json`;
+
+/** Store through the real bucket worker, under the installed bucket's name. */
+async function store(f: Awaited<ReturnType<typeof database>>, objects: Record<string, string>, bucket = "objects-scope") {
+  const mf = new Miniflare({
+    modules: true, script: "export default { fetch() { return new Response('store'); } }",
+    compatibilityDate: "2026-08-06", r2Buckets: { MEDIA: bucket }, r2Persist: f.objects,
+  });
+  try {
+    const media = await mf.getR2Bucket("MEDIA");
+    for (const [key, body] of Object.entries(objects)) await media.put(key, body);
+  } finally {
+    await mf.dispose();
+  }
+}
+
+test("a purchase released by its own verified record stops blocking an upgrade", async t => {
+  const f = await database(t);
+  f.order("short", { tx });
+  await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+  await store(f, { [releaseKey]: JSON.stringify(release) });
+  await f.check();
+  // One release never speaks for another purchase.
+  f.order("second", { tx: "0x" + "05".repeat(32) });
+  await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+});
+
+test("an unverified release never frees a paid order", async t => {
+  const cases: [string, Record<string, string>, string?][] = [
+    ["another transaction", { [releaseKey]: JSON.stringify({ ...release, tx: "0x" + "05".repeat(32) }) }],
+    ["another setup", { [releaseKey]: JSON.stringify({ ...release, setupId: "other" }) }],
+    ["another order", { [releaseKey]: JSON.stringify({ ...release, order: "nonce-other" }) }],
+    ["another community", { [releaseKey]: JSON.stringify({ ...release, communityId: "0x" + "bb".repeat(32) }) }],
+    ["unknown version", { [releaseKey]: JSON.stringify({ ...release, schema: "pirate.live-paid-release/2" }) }],
+    ["enough storage left", { [releaseKey]: JSON.stringify({ ...release, remainingSeconds: 345_600 }) }],
+    ["no reading", { [releaseKey]: JSON.stringify({ ...release, remainingSeconds: undefined }) }],
+    ["reading from the future", { [releaseKey]: JSON.stringify({ ...release, observedAtMs: now + 1 }) }],
+    ["no batch", { [releaseKey]: JSON.stringify({ ...release, batch: "0x" + "00".repeat(32) }) }],
+    ["extra claim", { [releaseKey]: JSON.stringify({ ...release, released: true }) }],
+    ["truncated", { [releaseKey]: JSON.stringify(release).slice(0, -1) }],
+    ["wrong key", { [releaseKey.replace(".json", ".txt")]: JSON.stringify(release) }],
+    ["another bucket", { [releaseKey]: JSON.stringify(release) }, "objects-other"],
+  ];
+  const f = await database(t);
+  f.order("short", { tx });
+  for (const [label, objects, bucket] of cases) {
+    await rm(f.objects, { recursive: true });
+    await mkdir(f.objects, { mode: 0o700 });
+    await store(f, objects, bucket);
+    await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/, label);
+  }
+  // Bytes changed on disk no longer match what the bucket recorded.
+  await rm(f.objects, { recursive: true });
+  await mkdir(f.objects, { mode: 0o700 });
+  await store(f, { [releaseKey]: JSON.stringify({ ...release, setupId: "shorT" }) });
+  const blobs = join(f.objects, "objects-scope", "blobs");
+  const [blob] = await readdir(blobs);
+  await writeFile(join(blobs, blob!), JSON.stringify(release));
+  await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
+});
+
+test("a release record cannot stand in for an unconfirmed payment or an open quote", async t => {
+  const f = await database(t);
+  await store(f, { [releaseKey]: JSON.stringify(release) });
+  f.order("short", { expires: now + 1 });
+  await assert.rejects(f.check(), /web2_live_paid_quote_open/);
+});
+
+test("the check reads a private copy, including the write-ahead log", async t => {
+  const f = await database(t);
+  f.db.exec("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)");
+  // Present only in the log, which a copy of the main file alone would miss.
+  f.broadcast("x", "live", {}, null);
+  // What a killed writer leaves: a log and no shared memory. SQLite would
+  // create files beside the original if it were opened in place.
+  const root = join(f.root, "..", "killed");
+  const directory = join(root, "d1");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  for (const name of ["application.sqlite", "application.sqlite-wal"])
+    await copyFile(join(f.root, "d1", name), join(directory, name));
+  const killed = { ...f.policy, graph: { ...f.policy.graph, stateRoots: { ...f.policy.graph.stateRoots, database: root } } };
+  const evidence = async () => Object.fromEntries(await Promise.all([".", ...(await readdir(directory)).sort()].map(async name => {
+    const { ino, size, mtimeMs, ctimeMs } = await stat(join(directory, name));
+    return [name, { ino, size, mtimeMs, ctimeMs }];
+  })));
+  const before = await evidence();
+  assert(before["application.sqlite-wal"]!.size > 0);
+  await assert.rejects(f.check(now, killed), /web2_live_paid_capture_active/);
+  assert.deepEqual(await evidence(), before);
+  // A rollback journal means the main file alone is not a consistent state.
+  await writeFile(join(directory, "application.sqlite-journal"), "hot", { mode: 0o600 });
+  await assert.rejects(f.check(now, killed), /web2_live_paid_state_unavailable/);
+});

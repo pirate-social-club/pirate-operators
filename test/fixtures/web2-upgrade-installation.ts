@@ -31,6 +31,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
+import { applyWeb2LiveToGraph, type Web2LivePolicySelection } from "../../deploy/linux/web2-live-release.ts";
 import {
   acquireOperation,
   hash,
@@ -195,6 +196,7 @@ export async function loadMigrationAndSchemaPlan(
     /** A release that grades Study by v5 carries 0028; earlier ones do not. */
     studyGraderV5?: boolean;
     liveAfterStudy?: boolean;
+    livePaid?: boolean;
   } = {},
 ) {
   const migrationDir = join(
@@ -218,8 +220,9 @@ export async function loadMigrationAndSchemaPlan(
     ...(options.privateDance ? { privateDance: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
     ...(options.liveAfterStudy ? { liveSwarm: true } : {}),
+    ...(options.livePaid ? { livePaid: true } : {}),
   });
-  if (options.liveAfterStudy) {
+  if (options.liveAfterStudy && !options.livePaid) {
     assert.deepEqual(files.slice(-2), ["0028_study_grader_v5.sql", "0029_live.sql"]);
   }
   const { stdout: migOut } = await execFileAsync(
@@ -281,6 +284,10 @@ export async function loadMigrationAndSchemaPlan(
     migrations,
     web2Schema,
   };
+}
+
+function migrationFiles(plan: { migrations: ReadonlyArray<{ name: string; sql: string }> }) {
+  return Object.fromEntries(plan.migrations.map(({ name, sql }) => ["sql/" + name, sql]));
 }
 
 export async function hasAmbientCheckoutOrModules(dir: string) {
@@ -1843,6 +1850,8 @@ export async function createDisposableInstallationFixture(
     seedPost?: boolean;
     appendPrivateDance?: boolean;
     studyBaseline?: boolean;
+    /** Both generations carry the same paid Live selection and ledger. */
+    paidLive?: boolean;
     gen2ExtraFiles?: Record<string, string>;
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
@@ -1905,7 +1914,17 @@ export async function createDisposableInstallationFixture(
   });
 
   // The first Live opt-in on hop two needs an installed Study ledger on hop one.
-  const baseline = options.studyBaseline ? { privateDance: true, studyGraderV5: true } : {};
+  const baseline = options.paidLive
+    ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, livePaid: true }
+    : options.studyBaseline ? { privateDance: true, studyGraderV5: true } : {};
+  const paidLive = options.paidLive ? {
+    schema: "pirate.web2-live-policy/1", enabled: true,
+    hostWallet: "0x" + "12".repeat(20), paidOwner: "0x" + "34".repeat(20),
+    swarmNodeUrl: "https://writer.example.invalid", swarmGatewayUrl: "https://gateway.example.invalid",
+    gnosisRpcUrls: ["https://left.example.invalid", "https://right.example.invalid"],
+    feedKeyFile: join(dirs.secrets, "live-feed.key"),
+  } as const satisfies Web2LivePolicySelection : undefined;
+  if (paidLive) await writeFile(paidLive.feedKeyFile, "11".repeat(32) + "\n", { mode: 0o600, flag: "wx" });
   const gen1ReleaseSha256 = hash("release-tree:" + GEN1_SOURCE_HEAD);
   const gen2ReleaseSha256 = hash("release-tree:" + GEN2_SOURCE_HEAD);
   const gen1MigrationPlan = await loadMigrationAndSchemaPlan(
@@ -1928,6 +1947,8 @@ export async function createDisposableInstallationFixture(
     "gen1",
     trust,
     signingKey,
+    undefined,
+    paidLive ? migrationFiles(gen1MigrationPlan) : undefined,
   );
   const gen2Bootstrap = await createImmutableReleaseTree(
     dirs.gen2Release,
@@ -1939,7 +1960,7 @@ export async function createDisposableInstallationFixture(
     trust,
     signingKey,
     undefined,
-    options.gen2ExtraFiles,
+    { ...options.gen2ExtraFiles, ...(paidLive ? migrationFiles(gen2MigrationPlan) : {}) },
   );
 
   // Persist signed gen-2 bootstrap file for the managed key agent's admission.
@@ -2131,10 +2152,14 @@ export async function createDisposableInstallationFixture(
       "assets",
     ],
     queueConfiguration: { scope: durableScope },
-    maintenanceConfiguration: { scope: durableScope },
+    maintenanceConfiguration: paidLive ? {
+      version: 1, scope: durableScope, name: "maintenance",
+      intervalSeconds: 60, retryDelaySeconds: 15, leaseMs: 120_000,
+    } : { scope: durableScope },
     allowedOrigins: [
       origin,
       hosted.proxyUrl,
+      ...(paidLive ? [paidLive.swarmNodeUrl, ...paidLive.gnosisRpcUrls] : []),
       ...(options.fixtureTransport
         ? options.fixtureTransport.routes.map((route) => route.origin)
         : []),
@@ -2153,7 +2178,10 @@ export async function createDisposableInstallationFixture(
   });
 
   const gen1Target = makeTarget(gen1ContainerSpec);
-  const gen2Target = makeTarget(gen2ContainerSpec);
+  const gen2Target: InstalledTarget = {
+    ...makeTarget(gen2ContainerSpec),
+    ...(paidLive ? { livePolicyDigest: canonicalDigest(paidLive) } : {}),
+  };
   const nowMs = Date.now();
   const currentAdmissionFile = join(dirs.admission, "web2-host-admission.json");
   const activationFile = join(dirs.admission, "web2-publishing-activation.json");
@@ -2179,6 +2207,7 @@ export async function createDisposableInstallationFixture(
     target: gen1Target,
     ingress,
     graph: makeBaseGraph(dirs.gen1Release, []),
+    ...(paidLive ? { live: paidLive } : {}),
   };
   const successorPolicyBody: Web2RuntimeBindingPolicy = {
     ...priorPolicyBody,
@@ -2195,6 +2224,10 @@ export async function createDisposableInstallationFixture(
   };
   const priorPolicy = signRecord(priorPolicyBody, trust, signingKey);
   const successorPolicy = signRecord(successorPolicyBody, trust, signingKey);
+  // The key agent signs Live bindings only against a retained signed policy.
+  if (paidLive) await writeFile(
+    join(dirs.secrets, "gen2-policy.json"), JSON.stringify(successorPolicy) + "\n", { mode: 0o600 },
+  );
 
   // Create immutable GEN-1 original plan, publishing activation, and launch files on disk.
   const gen1Evidence = await authenticateWeb2Enrollment(chain, draft);
@@ -2336,7 +2369,7 @@ export async function createDisposableInstallationFixture(
     { mode: 0o600 },
   );
 
-  const gen1Graph: NativeGraph = {
+  const gen1Graph: NativeGraph = applyWeb2LiveToGraph({
     ...structuredClone(priorPolicyBody.graph),
     directoryRuntimeBinding: JSON.stringify(deployment),
     applicationBindings: [
@@ -2345,7 +2378,7 @@ export async function createDisposableInstallationFixture(
       { name: "PLAN_ID", text: draft.deployment.planId },
       { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: activationFile },
     ],
-  };
+  }, paidLive).graph;
   const gen1FullReleaseBody: FullRelease = {
     ...structuredClone(gen1Bootstrap.body),
     schema: "pirate.complete-linux-web2-release/1",
@@ -2631,6 +2664,7 @@ export async function createDisposableInstallationFixture(
       registeredPlan: {
         currentAdmissionFile: join(dirs.plan, "web2-upgrade-admission.json"),
         boundRuntimeFile: join(dirs.plan, "web2-upgrade-bound-runtime.json"),
+        ...(paidLive ? { bindingPolicyFile: join(dirs.secrets, "gen2-policy.json") } : {}),
         registrationAuthority: gen1OriginalPlanBody.registrationAuthority,
       },
     },
@@ -2801,5 +2835,6 @@ export async function createDisposableInstallationFixture(
     grantScope: selBody.scope,
     speechKeyPath,
     recognitionProfile,
+    paidLive,
   };
 }
