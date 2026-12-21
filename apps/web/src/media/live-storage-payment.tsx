@@ -195,6 +195,7 @@ function WalletSteps(props: {
       <span>Storage owner</span><code class="select-all break-all text-xs sm:text-sm">{calls.owner}</code>
     </div>
     <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+    <p>Start within about four days.</p>
     <details class="min-w-0 rounded-xl border border-border-soft p-3">
       <summary class="cursor-pointer">Transaction details</summary>
       <div class="mt-3 grid min-w-0 gap-2 break-all">
