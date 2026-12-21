@@ -26,6 +26,12 @@ import type {
   RewardWalletView,
   VerificationIntent,
 } from "../../../../packages/rewards/contracts.ts";
+import {
+  liveStatusLocale,
+  walletStatusMessage,
+  type WalletStatusKey,
+} from "../live-status-locale.ts";
+import type { LocaleCode } from "../locale.ts";
 import type { LiveRewardWalletProps } from "./wallet-page-ports.ts";
 
 const TERMINAL_CLAIM_ERROR_CODES = new Set([
@@ -33,13 +39,6 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
   "reward_claim_not_available",
   "reward_verification_expired",
 ]);
-const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
-const OPENING_RECOVERY_NOTICE =
-  "That did not open. Press Claim again in a moment.";
-const WALLET_NETWORK_REFRESH_NOTICE =
-  "Your wallet could not be refreshed. Check your connection and try again.";
-const WALLET_NETWORK_ACTION_NOTICE =
-  "Could not reach the community. Check your connection and try again.";
 
 function isBrowserNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
@@ -60,14 +59,27 @@ function isBrowserNetworkError(error: unknown): boolean {
   );
 }
 
-function walletActionNotice(error: unknown, isRefresh: boolean): string {
+function walletActionNotice(
+  error: unknown,
+  isRefresh: boolean,
+  locale: LocaleCode,
+): { text: string; localized: boolean } {
   if (isBrowserNetworkError(error)) {
-    return isRefresh
-      ? WALLET_NETWORK_REFRESH_NOTICE
-      : WALLET_NETWORK_ACTION_NOTICE;
+    return {
+      text: walletStatusMessage(
+        locale,
+        isRefresh ? "networkRefresh" : "networkAction",
+      ),
+      localized: true,
+    };
   }
-  if (error instanceof Error && error.message.trim()) return error.message;
-  return "This step could not complete. Refresh to check again.";
+  if (error instanceof Error && error.message.trim()) {
+    return { text: error.message, localized: false };
+  }
+  return {
+    text: walletStatusMessage(locale, "stepFailed"),
+    localized: true,
+  };
 }
 
 function isTerminalClaimUnavailableError(error: unknown): boolean {
@@ -81,11 +93,17 @@ function isTerminalClaimUnavailableError(error: unknown): boolean {
 export function useRewardWalletController(props: LiveRewardWalletProps) {
   // Deliberate snapshot: later changes latch loss through the effect below.
   const capturedSession = untrack(() => props.csrf);
+  const locale = untrack(() => props.locale) ?? liveStatusLocale();
+  const t = (key: WalletStatusKey) => walletStatusMessage(locale, key);
   const data = props.data ?? rewardsData(capturedSession);
   const [view, setView] = createSignal<RewardWalletView | null>(null),
     [credits, setCredits] = createSignal<RewardCredit[]>([]),
     [busy, setBusy] = createSignal(false),
-    [notice, setNotice] = createSignal("Loading wallet…"),
+    [loadState, setLoadState] = createSignal<
+      "loading" | "ready" | "reloading" | "failed"
+    >("loading"),
+    [notice, setNoticeText] = createSignal(""),
+    [noticeLocalized, setNoticeLocalized] = createSignal(false),
     [intent, setIntent] = createSignal<VerificationIntent | null>(null),
     [promptCreditId, setPromptCreditId] = createSignal<string | null>(null),
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
@@ -94,6 +112,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [failedPolls, setFailedPolls] = createSignal(0),
     [refreshFailed, setRefreshFailed] = createSignal(false),
     [authorityLost, setAuthorityLost] = createSignal(false);
+  const clearNotice = () => {
+    setNoticeText("");
+    setNoticeLocalized(false);
+  };
+  const setNotice = (text: string, localized = false) => {
+    setNoticeText(text);
+    setNoticeLocalized(localized);
+  };
+  const setLocalizedNotice = (key: WalletStatusKey) => {
+    setNotice(t(key), true);
+  };
   let refreshSerial = 0,
     verificationSerial = 0,
     busySerial = 0,
@@ -147,7 +176,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setRefreshFailed(false);
     setView(null);
     setCredits([]);
-    setNotice("Sign in again to view your wallet.");
+    setLoadState("failed");
+    setLocalizedNotice("signInAgainNotice");
   }
   async function privateRequest<T>(
     action: () => Promise<T>,
@@ -197,12 +227,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       }
     }
     if (!currentVerification(serial)) return;
-    if (options?.showNotice !== false) setNotice(REWARD_UNAVAILABLE_NOTICE);
+    if (options?.showNotice !== false)
+      setLocalizedNotice("rewardUnavailable");
   }
   function handleOpeningIntentRecovery(serial: number) {
     if (!currentVerification(serial)) return;
     clearClaimVerificationUi();
-    setNotice(OPENING_RECOVERY_NOTICE);
+    setLocalizedNotice("openingRecovery");
   }
   async function refreshWallet(current = active) {
     if (!current()) return;
@@ -218,8 +249,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       wallet = await privateRequest(() => data.wallet(lifetime), belongs);
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
-      if (belongs() && view() && !rewardAuthorityLost(error))
-        setRefreshFailed(true);
+      if (belongs() && !rewardAuthorityLost(error)) {
+        if (view()) setRefreshFailed(true);
+        else setLoadState("failed");
+      }
       throw error;
     }
     if (!belongs()) return;
@@ -239,8 +272,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       );
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
-      if (belongs() && view() && !rewardAuthorityLost(error))
-        setRefreshFailed(true);
+      if (belongs() && !rewardAuthorityLost(error)) {
+        if (view()) setRefreshFailed(true);
+        else setLoadState("failed");
+      }
       throw error;
     }
     if (!belongs()) return;
@@ -263,15 +298,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setRefreshFailed(false);
       setView(null);
       setCredits([]);
-      setNotice("Account changed. Reloading your wallet…");
+      setLoadState("reloading");
+      clearNotice();
       if (props.onAccountChanged) props.onAccountChanged();
       else location.replace("/wallet");
       return;
     }
     setView(wallet);
     setCredits(rows);
+    setLoadState("ready");
     setRefreshFailed(false);
-    setNotice("");
+    clearNotice();
   }
   async function refresh() {
     const serial = verificationSerial;
@@ -286,8 +323,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       await action();
     } catch (error) {
       if (ownsBusy() && rewardAuthorityLost(error)) loseAuthority();
-      else if (ownsBusy())
-        setNotice(walletActionNotice(error, action === refresh));
+      else if (ownsBusy()) {
+        if (!view()) setLoadState("failed");
+        const next = walletActionNotice(error, action === refresh, locale);
+        setNotice(next.text, next.localized);
+      }
     } finally {
       if (ownsBusy()) setBusy(false);
     }
@@ -331,11 +371,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (currentVerification(serial)) {
         const failures = failedPolls() + 1;
         setFailedPolls(failures);
-        setNotice("Verification is still pending. Your winnings stay held.");
+        setLocalizedNotice("verificationPending");
         if (failures >= 5) {
-          setNotice(
-            "Verification could not be checked. Your winnings stay held. Press Check palm scan to resume this same verification.",
-          );
+          setLocalizedNotice("verificationCheckFailed");
           return;
         }
         timer = setTimeout(() => void poll(id, creditId, serial), 3000);
@@ -386,16 +424,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
       }
       if (!currentVerification(serial)) return;
-      setNotice(
-        "This palm scan is linked to another reward account. Your amount stays held; contact support.",
-      );
+      setLocalizedNotice("subjectConflict");
       return;
     }
     if (next.state === "expired") {
       history.replaceState(null, "", "/wallet");
-      setNotice(
-        "Verification expired. Your winnings stay held. Press Claim again.",
-      );
+      setLocalizedNotice("verificationExpired");
       setIntent(null);
       setVerifyingCreditId(null);
       setVerifierOpened(false);
@@ -435,7 +469,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifyingCreditId(creditId);
     setVerifierOpened(false);
     setQr("");
-    setNotice("");
+    clearNotice();
     // Verification owns a fresh busy ticket, including when started inside run().
     // An older wrapper's catch/finally must not clear this request's busy state.
     try {
@@ -453,9 +487,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           if (url.pathname === "/verify/very" && !existing) {
             history.replaceState(null, "", "/wallet");
             setVerifyingCreditId(null);
-            throw Error(
-              "This palm verification link is incomplete. Press Claim to start again.",
-            );
+            setLocalizedNotice("palmLinkIncomplete");
+            return;
           }
           let next: VerificationIntent;
           try {
@@ -564,9 +597,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       outcome.outcome === "verification_stale"
     ) {
       if (resumed) {
-        setNotice(
-          "Your palm scan could not be used to claim yet. Try verifying again.",
-        );
+        setLocalizedNotice("palmClaimNotReady");
         return;
       }
       await verify(id);
@@ -576,9 +607,9 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     await refreshWallet(() => currentVerification(serial));
     if (!currentVerification(serial)) return;
     if (outcome.outcome === "subject_conflict")
-      setNotice("Your amount stays held; contact support.");
+      setLocalizedNotice("amountHeldSupport");
     else if (outcome.outcome === "expired")
-      setNotice(REWARD_UNAVAILABLE_NOTICE);
+      setLocalizedNotice("rewardUnavailable");
   }
   // Solid 2 tracks only the compute phase. Scope loss permanently closes this
   // controller even if a later prop returns to the captured session value.
@@ -605,12 +636,15 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     );
   });
   return {
+    locale,
     view: () => (active() ? view() : null),
     credits: () => (active() ? credits() : []),
     busy: () => active() && busy(),
+    loadState,
     authorityLost: () =>
       authorityLost() || props.csrf !== capturedSession || !capturedSession,
     notice,
+    noticeLocalized,
     intent: () => (active() ? intent() : null),
     promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
@@ -634,7 +668,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     openClaimPrompt(creditId: string) {
       if (!active()) return;
       setRefreshFailed(false);
-      setNotice("");
+      clearNotice();
       setPromptCreditId(creditId);
     },
     dismissClaimPrompt() {
@@ -649,7 +683,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         setFailedPolls(0);
       }
       setPromptCreditId(null);
-      setNotice("");
+      clearNotice();
     },
     qr: () => (active() ? qr() : ""),
     failedPolls,
@@ -719,7 +753,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           if (view()) rewardSummary(view()!, nextCredits);
           setCredits(nextCredits);
           setRefreshFailed(true);
-          setNotice(walletActionNotice(error, true));
+          const next = walletActionNotice(error, true, locale);
+          setNotice(next.text, next.localized);
         }
       }
       if (!currentVerification(serial))
@@ -749,7 +784,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
-      setNotice("");
+      clearNotice();
     },
   };
 }

@@ -47,6 +47,8 @@ export function safeVerifierLaunchUrl(
 export function VeryClaimPrompt(props: {
   amountLabel?: string;
   notice?: string;
+  noticeLang?: string;
+  noticeDir?: "ltr" | "rtl";
   busy: boolean;
   onScanPalm: () => void;
   onCancel: () => void;
@@ -82,7 +84,14 @@ export function VeryClaimPrompt(props: {
             </ModalDescription>
           </ModalHeader>
           <Show when={props.notice}>
-            <Type as="p" role="alert" variant="body" class="text-destructive-text">
+            <Type
+              as="p"
+              role="alert"
+              variant="body"
+              class="text-destructive-text"
+              lang={props.noticeLang}
+              dir={props.noticeDir}
+            >
               {props.notice}
             </Type>
           </Show>
@@ -117,6 +126,8 @@ export function VeryClaimPresentation(props: {
   accountLabel?: string;
   qr: string;
   notice: string;
+  noticeLang?: string;
+  noticeDir?: "ltr" | "rtl";
   busy: boolean;
   retrying: boolean;
   verifierOpened?: boolean;
@@ -219,7 +230,14 @@ export function VeryClaimPresentation(props: {
             </div>
           </Show>
           <Show when={props.notice}>
-            <Type as="p" role="alert" variant="body" class="text-destructive-text">
+            <Type
+              as="p"
+              role="alert"
+              variant="body"
+              class="text-destructive-text"
+              lang={props.noticeLang}
+              dir={props.noticeDir}
+            >
               {props.notice}
             </Type>
           </Show>

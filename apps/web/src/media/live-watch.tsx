@@ -2,6 +2,13 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { Button, IconArrowLeft, Type } from "../design-system.ts";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+  liveWatchStatusMessage,
+  type LiveWatchStatusKey,
+} from "../live-status-locale.ts";
+import type { LocaleCode } from "../locale.ts";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
@@ -17,7 +24,11 @@ export function LiveWatchPage(props: {
   readonly postId?: string;
   readonly slug?: string;
   readonly onBack?: () => void;
+  readonly locale?: LocaleCode;
 }) {
+  const locale = props.locale ?? liveStatusLocale();
+  const statusAttrs = liveStatusLocaleAttrs(locale);
+  const t = (key: LiveWatchStatusKey) => liveWatchStatusMessage(locale, key);
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
   const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
@@ -314,8 +325,8 @@ export function LiveWatchPage(props: {
   });
   const waitingCopy = (current: PublicLiveBroadcastView) =>
     current.state === "live"
-      ? "Preparing live video"
-      : "Preparing recording";
+      ? t("preparingVideo")
+      : t("preparingRecording");
   return (
     <main
       class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
@@ -343,7 +354,14 @@ export function LiveWatchPage(props: {
         </div>
         <Show when={broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
-            <Show when={!broadcast()?.interrupted} fallback={<span role="status">Live interrupted</span>}>
+            <Show
+              when={!broadcast()?.interrupted}
+              fallback={
+                <span role="status" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+                  {t("interrupted")}
+                </span>
+              }
+            >
               <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
             </Show>
           </div>
@@ -362,28 +380,51 @@ export function LiveWatchPage(props: {
           <section class="grid place-items-center p-6 text-center">
             <div class="grid max-w-sm justify-items-center gap-4">
               <Show when={state() === "loading"}>
-                <div role="status" class="grid justify-items-center gap-4">
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-4"
+                >
                   <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                  <Type as="p" class="text-white" variant="body">Loading live post</Type>
+                  <Type as="p" class="text-white" variant="body">{t("loadingPost")}</Type>
                 </div>
               </Show>
               <Show when={state() === "preparing"}>
-                <div role="status" class="grid justify-items-center gap-4">
-                  <Type as="h2" class="text-white" variant="h2">Live ended</Type>
-                  <Type as="p" class="text-white" variant="body">The replay is not ready yet.</Type>
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-4"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("ended")}</Type>
+                  <Type as="p" class="text-white" variant="body">{t("replayNotReady")}</Type>
                 </div>
               </Show>
               <Show when={state() === "expired"}>
-                <Type as="h2" class="text-white" variant="h2">Replay unavailable</Type>
-                <Type as="p" class="text-white/80" variant="caption">This replay has ended.</Type>
+                <div
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-2"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("replayUnavailable")}</Type>
+                  <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
+                </div>
               </Show>
               <Show when={state() === "unavailable"}>
-                <div role="alert" class="grid justify-items-center gap-2">
-                  <Type as="h2" class="text-white" variant="h2">Live post unavailable</Type>
-                  <Type as="p" class="text-white/80" variant="caption">This post could not be loaded here.</Type>
+                <div
+                  role="alert"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-2"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("postUnavailable")}</Type>
+                  <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
                 </div>
                 <Button
                   class="border-white/30 bg-white/10 text-white hover:bg-white/20"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
                   onClick={retry}
                   ref={(element) => {
                     retryButton = element;
@@ -391,7 +432,7 @@ export function LiveWatchPage(props: {
                   type="button"
                   variant="outline"
                 >
-                  Try again
+                  {t("tryAgain")}
                 </Button>
               </Show>
             </div>
@@ -422,7 +463,12 @@ export function LiveWatchPage(props: {
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
               <Show when={measurements().firstPictureMs === undefined}>
-                <div role="status" class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur">
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur"
+                >
                   <span class="size-8 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
                   <Type as="p" class="text-white" variant="body">{waitingCopy(current())}</Type>
                 </div>

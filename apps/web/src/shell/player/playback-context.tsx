@@ -9,6 +9,13 @@ import {
 import type { Accessor } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import type { SongPlaybackGrant } from "../playback-access.ts";
+import {
+  liveStatusLocale,
+  playbackStatusCatalog,
+  playbackStatusMessage,
+  type PlaybackStatusKey,
+} from "../../live-status-locale.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { createPlaybackAccessCache } from "./access-cache.ts";
 import {
   mediaFacts,
@@ -22,21 +29,46 @@ type PlayerGrant = Omit<SongPlaybackGrant, "expires_at" | "renew_after"> & {
   readonly renew_after?: number;
 };
 
+const playbackMessageKeys = {
+  access: { short: "accessShort", detail: "accessDetail" },
+  audio: { short: "audioShort", detail: "audioDetail" },
+  blocked: { short: "blockedShort", detail: "blockedDetail" },
+  seek: { short: "seekShort", detail: "seekDetail" },
+} as const satisfies Record<
+  "access" | "audio" | "blocked" | "seek",
+  { readonly short: PlaybackStatusKey; readonly detail: PlaybackStatusKey }
+>;
+
+export type PlaybackIssue = keyof typeof playbackMessageKeys;
+
+const enPlayback = playbackStatusCatalog("en");
+
 export const playbackMessages = {
   access: {
-    short: "Couldn’t play",
-    detail: "This song could not be played. Try again.",
+    short: enPlayback.accessShort,
+    detail: enPlayback.accessDetail,
   },
   audio: {
-    short: "Couldn’t play",
-    detail: "Audio could not be loaded. Retry playback.",
+    short: enPlayback.audioShort,
+    detail: enPlayback.audioDetail,
   },
-  blocked: { short: "Press play", detail: "Press play to start the song." },
+  blocked: {
+    short: enPlayback.blockedShort,
+    detail: enPlayback.blockedDetail,
+  },
   seek: {
-    short: "Couldn’t seek",
-    detail: "This position could not be reached. Try again.",
+    short: enPlayback.seekShort,
+    detail: enPlayback.seekDetail,
   },
 };
+
+export function playbackMessage(
+  issue: PlaybackIssue,
+  variant: "short" | "detail",
+  locale: LocaleCode = liveStatusLocale(),
+): string {
+  return playbackStatusMessage(locale, playbackMessageKeys[issue][variant]);
+}
 
 export interface PersistentPlaybackTrack {
   readonly postId: string;

@@ -3,12 +3,16 @@ import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
+import type { LocaleCode } from "../locale.ts";
 import {
   createWalletStoryData,
   type WalletStoryScenario,
 } from "./wallet-story-fixtures.ts";
 
-function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
+function WalletRouteFixture(props: {
+  scenario: WalletStoryScenario;
+  locale?: LocaleCode;
+}) {
   const initialUrl =
     typeof location === "undefined"
       ? null
@@ -28,6 +32,7 @@ function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
         csrf="catalog-session"
         onExit={fn()}
         data={createWalletStoryData(props.scenario)}
+        locale={props.locale}
       />
     </div>
   );
@@ -72,6 +77,25 @@ export const LoadFailure: Story = {
     ).toHaveTextContent("Your wallets could not be loaded.");
     await expect(
       within(canvasElement).getByRole("button", { name: "Try again" }),
+    ).toBeEnabled();
+  },
+};
+
+export const UnavailableArabic: Story = {
+  args: { scenario: "failure", locale: "ar" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvasElement.ownerDocument.documentElement).toHaveAttribute(
+      "dir",
+      "ltr",
+    );
+    const alert = await canvas.findByRole("alert", {}, { timeout: 15_000 });
+    await expect(alert).toHaveAttribute("lang", "ar");
+    await expect(alert).toHaveAttribute("dir", "rtl");
+    await expect(alert).toHaveTextContent("المحفظة غير متاحة");
+    await expect(alert).toHaveTextContent("تعذّر تحميل محافظك.");
+    await expect(
+      canvas.getByRole("button", { name: "حاول مرة أخرى" }),
     ).toBeEnabled();
   },
 };

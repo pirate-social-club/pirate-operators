@@ -2,6 +2,7 @@ import { createSignal } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { MediaMore } from "../design-system.ts";
+import type { LocaleCode } from "../locale.ts";
 import { projectSongPosts } from "./decentralized-adapter.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import { CommunityPostCard } from "./reference/community-post-card.tsx";
@@ -24,7 +25,7 @@ type Story = StoryObj<typeof meta>;
 
 const communityId = "harbor-collective";
 
-function SongCard(props: { unavailable?: boolean }) {
+function SongCard(props: { unavailable?: boolean; locale?: LocaleCode }) {
   const [song] = projectSongPosts({
     schema: "pirate.community-feed/1",
     communityId,
@@ -52,7 +53,12 @@ function SongCard(props: { unavailable?: boolean }) {
   return (
     <div class="mx-auto max-w-xl">
       <SongPlaybackProvider scopeKey="story:community-card">
-        <CommunityPostCard post={post} titleHref={`/#song-${post.id}`} nativeNavigation />
+        <CommunityPostCard
+          post={post}
+          titleHref={`/#song-${post.id}`}
+          nativeNavigation
+          locale={props.locale}
+        />
       </SongPlaybackProvider>
     </div>
   );
@@ -76,6 +82,22 @@ export const PlaybackFailure: Story = {
     const post = within(within(canvasElement).getByRole("article"));
     await userEvent.click(post.getByRole("button", { name: "Play Low Tide" }));
     await expect(await post.findByText("This song could not be played. Try again.")).toBeVisible();
+    await expect(post.getByRole("button", { name: "Retry playback" })).toBeEnabled();
+  },
+};
+
+export const PlaybackFailureArabic: Story = {
+  render: () => <SongCard unavailable locale="ar" />,
+  play: async ({ canvasElement }) => {
+    const post = within(within(canvasElement).getByRole("article"));
+    await expect(canvasElement.ownerDocument.documentElement).toHaveAttribute("dir", "ltr");
+    await expect(post.getByRole("link", { name: "studio.8s28" })).toBeVisible();
+    await expect(post.getByRole("link", { name: "Low Tide" })).toBeVisible();
+    await userEvent.click(post.getByRole("button", { name: "Play Low Tide" }));
+    const status = await post.findByText("تعذّر تشغيل هذه الأغنية. حاول مرة أخرى.");
+    await expect(status).toBeVisible();
+    await expect(status).toHaveAttribute("lang", "ar");
+    await expect(status).toHaveAttribute("dir", "rtl");
     await expect(post.getByRole("button", { name: "Retry playback" })).toBeEnabled();
   },
 };

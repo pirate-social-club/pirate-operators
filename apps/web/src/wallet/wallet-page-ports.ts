@@ -1,4 +1,5 @@
 import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts";
+import type { LocaleCode } from "../locale.ts";
 import type { RewardsData } from "../live/rewards-data.ts";
 import type { WalletSendAdapterV1 } from "./contracts.ts";
 import type { WalletIdentityPresentation } from "./wallet-portfolio-view.ts";
@@ -12,4 +13,6 @@ export interface LiveRewardWalletProps {
   onAccountChanged?: () => void;
   /** Optional existing session presentation, accepted only for this exact MOSS address. */
   identity?: WalletIdentityPresentation;
+  /** Optional explicit locale override (defaults to `?lang=ar` in the live app). */
+  locale?: LocaleCode;
 }

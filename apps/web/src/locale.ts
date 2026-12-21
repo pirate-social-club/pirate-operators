@@ -6,6 +6,8 @@
 
 export const rtlLanguages = ["ar", "fa", "he", "ur"] as const;
 export const LANGUAGE_STORAGE_KEY = "pirate.ui-language";
+export type LocaleCode = "en" | "ar";
+export type MessageCatalog<K extends string> = Readonly<Record<K, string>>;
 
 export function directionOf(language: string): "ltr" | "rtl" {
   return (rtlLanguages as readonly string[]).includes(language) ? "rtl" : "ltr";
@@ -37,7 +39,7 @@ const en = {
 } as const;
 
 export type MessageKey = keyof typeof en;
-type Catalog = Record<MessageKey, string>;
+type Catalog = MessageCatalog<MessageKey>;
 
 const ar: Catalog = {
   home: "الرئيسية",
@@ -70,7 +72,7 @@ export function catalogFor(language: string): Catalog {
   return catalogs[language] ?? en;
 }
 
-export function message(catalog: Catalog, key: MessageKey, values: Record<string, string> = {}): string {
+export function message<K extends string>(catalog: MessageCatalog<K>, key: K, values: Record<string, string> = {}): string {
   return catalog[key].replace(/\{(\w+)\}/g, (_, name: string) => values[name] ?? `{${name}}`);
 }
 

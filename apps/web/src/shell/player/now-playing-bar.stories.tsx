@@ -17,9 +17,14 @@ import { MobileFooterNav, type FooterNavItemId } from "../reference/mobile-foote
 import { primaryNavigation } from "../reference/navigation-model.ts";
 import { createDiscussion, PlannedSong, PostActions, type PostComment } from "../../../test/song-engagement.tsx";
 import { YourSongsPage, type LibrarySong } from "../reference/your-songs-page.tsx";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+} from "../../live-status-locale.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { PlayPauseButton, TrackTimeline } from "./playback-controls.tsx";
 import {
-  playbackMessages, SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
+  playbackMessage, SongPlaybackProvider, useSongPlayback, type PersistentPlaybackTrack,
 } from "./playback-context.tsx";
 
 const meta = {
@@ -84,14 +89,21 @@ function PlayerBar(props: {
   track: PersistentPlaybackTrack;
   open: () => void;
   close: () => void;
+  locale?: LocaleCode;
 }) {
   const desktop = createMediaQuery("(min-width: 48rem)");
+  const locale = props.locale ?? liveStatusLocale();
+  const issueAttrs = liveStatusLocaleAttrs(locale);
   const retry = () => !!props.track.issue() && props.track.issue() !== "blocked";
+  const issueText = () => {
+    const issue = props.track.issue();
+    return issue && playbackMessage(issue, "short", locale);
+  };
   const status = () => {
     if (props.track.stalled()) return "Still loading";
-    const issue = props.track.issue();
-    return issue && playbackMessages[issue].short;
+    return issueText();
   };
+  const isLocalizedIssue = () => !props.track.stalled() && !!issueText();
   return (
     <section aria-label="Song player" class="flex h-17 shrink-0 items-center gap-3 border-t border-border bg-card ps-4 pe-1 text-card-foreground md:h-19 lg:gap-6 md:ps-6 md:pe-4">
       <button type="button" class="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:min-w-48 md:flex-none md:basis-[28%]"
@@ -103,11 +115,25 @@ function PlayerBar(props: {
         <span class="min-w-0">
           <span class="block truncate text-base font-semibold leading-snug">{props.song.title}</span>
           <Show when={status() || props.song.artist}>
-            <span aria-hidden={status() ? "true" : undefined} class="block truncate text-sm text-muted-foreground">{status() || props.song.artist}</span>
+            <span
+              aria-hidden={status() ? "true" : undefined}
+              lang={isLocalizedIssue() ? issueAttrs.lang : undefined}
+              dir={isLocalizedIssue() ? issueAttrs.dir : undefined}
+              class="block truncate text-sm text-muted-foreground"
+            >
+              {status() || props.song.artist}
+            </span>
           </Show>
         </span>
       </button>
-      <span role="status" class="sr-only">{status()}</span>
+      <span
+        role="status"
+        lang={isLocalizedIssue() ? issueAttrs.lang : undefined}
+        dir={isLocalizedIssue() ? issueAttrs.dir : undefined}
+        class="sr-only"
+      >
+        {status()}
+      </span>
       <Show when={desktop()}>
         <TrackTimeline variant="bar" title={props.song.title}
           position={props.track.position()} duration={props.track.duration()}

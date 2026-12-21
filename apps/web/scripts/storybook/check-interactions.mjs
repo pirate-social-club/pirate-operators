@@ -46,6 +46,7 @@ const checks = [
   ["community-screens-song-detail--loading", 1440],
   ["community-screens-song-detail--app-route", 390],
   ["community-parts-posts--playback-failure", 1440],
+  ["community-parts-posts--playback-failure-arabic", 390],
   // Planned discussion and joining use local fixtures.
   ["community-screens-song-detail--signed-in", 390],
   ["community-screens-song-detail--visitor", 390],
@@ -57,6 +58,7 @@ const checks = [
   ["wallet-screens-portfolio--claim-subject-conflict", 390],
   ["wallet-screens-portfolio--claim-opening-recovery", 390],
   ["wallet-screens-portfolio--refresh-failure-recovery", 390],
+  ["wallet-screens-portfolio--unavailable-arabic", 390],
   ["wallet-flows-send--details-and-review", 1280],
   ["wallet-flows-send--prepare-failure-recovery", 390],
   ["wallet-flows-send--unresolved-network-check", 1280],
@@ -65,6 +67,8 @@ const checks = [
   ["wallet-flows-send--unavailable-reload", 1280],
   ["live-screens-watch--unavailable", 390],
   ["live-screens-watch--unavailable-recovery", 390],
+  ["live-screens-watch--unavailable-arabic", 390],
+  ["live-screens-watch--interrupted-arabic", 390],
   ["live-flows-broadcast--mobile-live", 390],
   ["live-flows-broadcast--mobile-ended", 390],
   ["live-flows-broadcast--desktop-preview", 1280],
@@ -290,6 +294,12 @@ try {
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
+      if (id.endsWith("-arabic")) {
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        );
+        assert(!overflow, "Arabic RTL story overflows horizontally: " + id);
+      }
       console.log("Passed", label);
     } catch (error) {
       failures.push(label + ": " + error.message);

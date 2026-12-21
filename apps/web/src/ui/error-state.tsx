@@ -178,6 +178,8 @@ export interface ErrorStateProps {
   centered?: boolean;
   error?: boolean;
   icon?: JSX.Element;
+  lang?: string;
+  dir?: "ltr" | "rtl";
 }
 
 /**
@@ -190,6 +192,8 @@ export function ErrorState(props: ErrorStateProps) {
   return (
     <div
       role={failure() ? "alert" : undefined}
+      lang={props.lang}
+      dir={props.dir}
       class={cn(
         "flex flex-col gap-4",
         props.centered ? "items-center text-center" : "items-start",

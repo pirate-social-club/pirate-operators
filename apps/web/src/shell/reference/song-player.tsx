@@ -15,10 +15,15 @@ import {
   SongPlaybackControls,
   TrackTimeline,
 } from "../player/playback-controls.tsx";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+} from "../../live-status-locale.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { createPlaybackAccessCache } from "../player/access-cache.ts";
 import {
   createTrackSession,
-  playbackMessages,
+  playbackMessage,
   useSongPlayback,
   type PersistentPlaybackTrack,
   type SongPlaybackContextValue,
@@ -56,6 +61,8 @@ export interface SongPlayerProps {
   readonly cacheAccess?: boolean;
   /** Optional CORS attribute for cross-origin anonymous media mirrors. */
   readonly crossOrigin?: "anonymous" | "use-credentials";
+  /** Optional explicit locale override for playback issue copy. */
+  readonly locale?: LocaleCode;
 }
 
 function SongTileControls(props: {
@@ -69,6 +76,8 @@ function SongTileControls(props: {
   readonly canSeek: boolean;
   readonly active: boolean;
   readonly issue?: string;
+  readonly issueLang?: string;
+  readonly issueDir?: "ltr" | "rtl";
   readonly stalled?: boolean;
   readonly retryDisabled?: boolean;
   readonly onPlay: () => void;
@@ -153,7 +162,12 @@ function SongTileControls(props: {
       <Show when={props.issue}>
         {(message) => (
           <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-2.5">
-            <Type role="status" variant="caption">
+            <Type
+              role="status"
+              variant="caption"
+              lang={props.issueLang}
+              dir={props.issueDir}
+            >
               {message()}
             </Type>
             <Button
@@ -228,9 +242,11 @@ function SongPlayerInstance(
   const active = createMemo(
     () => local?.track ?? playback?.match(postId, reader),
   );
+  const locale = untrack(() => props.locale) ?? liveStatusLocale();
+  const issueAttrs = liveStatusLocaleAttrs(locale);
   const message = () => {
     const issue = active()?.issue();
-    return issue && playbackMessages[issue].detail;
+    return issue && playbackMessage(issue, "detail", locale);
   };
   const buffering = () => active()?.waiting() ?? false;
 
@@ -303,7 +319,12 @@ function SongPlayerInstance(
             </Show>
             <Show when={message()}>
               {(message) => (
-                <Type role="status" variant="caption">
+                <Type
+                  role="status"
+                  variant="caption"
+                  lang={issueAttrs.lang}
+                  dir={issueAttrs.dir}
+                >
                   {message()}
                 </Type>
               )}
@@ -334,6 +355,8 @@ function SongPlayerInstance(
           active={!!active()}
           stalled={active()?.stalled()}
           issue={message()}
+          issueLang={issueAttrs.lang}
+          issueDir={issueAttrs.dir}
           retryDisabled={active()?.busy() ?? false}
           onPlay={play}
           onPause={() => active()?.pause()}

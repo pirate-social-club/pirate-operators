@@ -5,6 +5,7 @@ import { SongContentFrame } from "../player/song-content-frame.tsx";
 import { Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { CommunityAvatar, IconMusicNote, Type } from "../../design-system.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { SongPlayer } from "./song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -21,6 +22,7 @@ function SongPost(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
+  locale?: LocaleCode;
 }) {
   return (
     <SongContentFrame
@@ -37,6 +39,7 @@ function SongPost(props: {
         title={props.post.mediaTitle ?? props.post.title}
         cacheAccess={false}
         crossOrigin={props.crossOrigin}
+        locale={props.locale}
         readAccess={props.post.readPlayback}
       />
     </SongContentFrame>
@@ -54,6 +57,7 @@ export function CommunityPostCard(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
+  locale?: LocaleCode;
 }) {
   const author = () => props.post.authorHandle ?? "Unknown author";
   return (
@@ -208,6 +212,7 @@ export function CommunityPostCard(props: {
             detail={props.detail}
             crossOrigin={props.crossOrigin}
             isolatePlayback={props.isolatePlayback}
+            locale={props.locale}
           />
         </Show>
       </Show>

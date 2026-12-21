@@ -478,3 +478,59 @@ test("Try again restores focus only when focus fell to body, never stealing focu
   expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
   expect(document.activeElement).toBe(backButton());
 });
+
+test("explicit ?lang=ar localizes Live watch status and error copy in RTL without changing document dir or saving preference", async () => {
+  const originalUrl = `${location.pathname}${location.search}${location.hash}`;
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  document.documentElement.dir = "ltr";
+  document.documentElement.lang = "en";
+  history.replaceState(null, "", "/posts/watch?lang=ar");
+  try {
+    const ui = await watch();
+    ui.serve({ state: "live", interrupted: true, replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    const interrupted = Array.from(ui.host.querySelectorAll('[role="status"]')).find(
+      (node) => node.textContent?.includes("انقطع البث المباشر"),
+    );
+    expect(interrupted).toBeTruthy();
+    expect(interrupted?.getAttribute("lang")).toBe("ar");
+    expect(interrupted?.getAttribute("dir")).toBe("rtl");
+    expect(ui.host.querySelector("h1")?.textContent).toBe("Watch");
+    expect(document.documentElement.dir).toBe("ltr");
+
+    fail(players[0]!, "bufferAppendError", true, "mediaError");
+    await advance();
+    const alert = ui.host.querySelector('[role="alert"]');
+    expect(alert?.getAttribute("lang")).toBe("ar");
+    expect(alert?.getAttribute("dir")).toBe("rtl");
+    expect(alert?.textContent).toContain("منشور البث المباشر غير متاح");
+    expect(alert?.textContent).toContain("تعذّر تحميل هذا المنشور هنا.");
+    const retry = Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "حاول مرة أخرى",
+    );
+    expect(retry?.getAttribute("lang")).toBe("ar");
+    expect(retry?.getAttribute("dir")).toBe("rtl");
+    expect(setItem).not.toHaveBeenCalled();
+  } finally {
+    history.replaceState(null, "", originalUrl);
+  }
+});
+
+test("without ?lang=ar, Live watch ignores navigator.languages and saved preference", async () => {
+  const originalUrl = `${location.pathname}${location.search}${location.hash}`;
+  localStorage.setItem("pirate.ui-language", "ar");
+  vi.spyOn(navigator, "languages", "get").mockReturnValue(["ar", "ar-EG"]);
+  history.replaceState(null, "", "/posts/watch");
+  try {
+    const ui = await watch();
+    fail(players[0]!, "bufferAppendError", true, "mediaError");
+    await advance();
+    const alert = ui.host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Live post unavailable");
+    expect(alert?.getAttribute("lang")).toBe("en");
+    expect(alert?.getAttribute("dir")).toBe("ltr");
+  } finally {
+    localStorage.removeItem("pirate.ui-language");
+    history.replaceState(null, "", originalUrl);
+  }
+});
