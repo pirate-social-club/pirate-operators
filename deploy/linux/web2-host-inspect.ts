@@ -240,7 +240,7 @@ async function inspectLifetime(holder: unknown) {
   return { hostPid: h.hostPid, uid: h.uid, lifetime };
 }
 
-async function listSqliteFiles(rootDir: string, stage: string, field: string): Promise<string[]> {
+export async function listSqliteFiles(rootDir: string, stage: string, field: string): Promise<string[]> {
   try { await lstat(rootDir); } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw new Web2HostInspectError("insecure_file_or_directory", stage, field, `Cannot stat ${field}.`);
@@ -324,7 +324,9 @@ async function copyBoundedFromFd(
   }
 }
 
-async function withPrivateSqliteSnapshot<T>(
+/** Read a private copy of a database and its log. The original is never opened
+ * through SQLite, and a source that changes while it is copied is refused. */
+export async function withPrivateSqliteSnapshot<T>(
   sourcePath: string, stage: string, field: string, fn: (db: DatabaseSync) => T,
   afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>,
 ): Promise<T> {

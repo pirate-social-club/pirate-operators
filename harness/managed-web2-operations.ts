@@ -59,6 +59,8 @@ export interface ManagedWeb2PackageProfile {
   admissionMigrationName: string;
   admissionWindowRotationMigrationName: string;
   recognitionMigrationName: string;
+  /** Absent only in a package built before the held-gate history existed. */
+  recognitionOperationsMigrationName?: string;
   migrations: string[];
   configurationDelivery: {
     schema: "pirate.embedded-managed-configuration/1";
@@ -68,6 +70,13 @@ export interface ManagedWeb2PackageProfile {
   bundles: Array<{ path: string; sha256: Hex; bytes: number }>;
   sourceHashes: Record<string, Hex>;
 }
+
+/** Every migration of the recognition database, in ledger order, with its source. */
+export const recognitionMigrations = (p: Pick<ManagedWeb2PackageProfile, "recognitionMigrationName" | "recognitionOperationsMigrationName">): Array<{ name: string; source: string }> => [
+  { name: p.recognitionMigrationName, source: "packages/recognition/schema.sql" },
+  ...(p.recognitionOperationsMigrationName === undefined ? []
+    : [{ name: p.recognitionOperationsMigrationName, source: "packages/recognition/operations-schema.sql" }]),
+];
 
 export interface LoadedManagedWeb2Package {
   readonly packageDir: string;
@@ -239,7 +248,8 @@ export async function loadManagedWeb2Package(
       Array.isArray(parsed.migrations) &&
       typeof parsed.admissionMigrationName === "string" &&
       typeof parsed.admissionWindowRotationMigrationName === "string" &&
-      typeof parsed.recognitionMigrationName === "string",
+      typeof parsed.recognitionMigrationName === "string" &&
+      ["string", "undefined"].includes(typeof parsed.recognitionOperationsMigrationName),
     "managed_web2_package_invalid",
     400,
   );
@@ -258,7 +268,7 @@ export async function loadManagedWeb2Package(
   const migrations: Array<[string, string]> = [
     [join(packageDir, "migrations", parsed.admissionMigrationName), "packages/release/schema/managed-publishing-admission.sql"],
     [join(packageDir, "migrations", parsed.admissionWindowRotationMigrationName), "packages/release/schema/managed-publishing-admission-window-rotation.sql"],
-    [join(packageDir, "recognition-migrations", parsed.recognitionMigrationName), "packages/recognition/schema.sql"],
+    ...recognitionMigrations(parsed).map(({ name, source }): [string, string] => [join(packageDir, "recognition-migrations", name), source]),
   ];
   for (const [diskPath, key] of migrations) {
     const expected = parsed.sourceHashes[key];
@@ -329,7 +339,7 @@ export function verifyManagedWeb2DeploymentReadback(
       pubD.name === `${prefix}-db` && typeof pubD.id === "string" && pubD.id.length > 0 &&
       pubMigs !== null && expectedPubMigs.every((m) => pubMigs.includes(m)) &&
       recD.name === `${prefix}-recognition-db` && typeof recD.id === "string" && recD.id.length > 0 &&
-      recMigs !== null && recMigs.includes(profile.recognitionMigrationName),
+      recMigs !== null && recognitionMigrations(profile).every(({ name }) => recMigs.includes(name)),
     "managed_web2_deployment_readback_mismatch",
     409,
   );

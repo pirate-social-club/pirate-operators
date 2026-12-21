@@ -407,6 +407,7 @@ interface SyntheticFixtureOptions {
   restartDeadlineAt?: number;
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
+  ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
   allowAppendOnlyInApproval?: boolean;
@@ -1054,6 +1055,8 @@ async function createSyntheticFixture(
     wizardDirectory: wizardDir,
     media: { keyRef: "media-key-1", keyGeneration: 1 },
     ...(includeSpeech ? { speech: { keyRef: "speech-key-1", keyGeneration: 1 } } : {}),
+    ...(Object.hasOwn(opts, "ensMirrorAdmissionFile")
+      ? { ensMirrorAdmissionFile: opts.ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
     canonicalIngress: { port: 19443, caFile: upstreamCaFile },
     wizard: {
@@ -2342,6 +2345,26 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       /web2_prepare_build_inputs_digest_mismatch/,
     );
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
+  });
+
+  it("accepts the ENS mirror key only in the shape the installed service accepts", async (t) => {
+    const prepare = async (options: SyntheticFixtureOptions) => {
+      const fx = await createSyntheticFixture(options);
+      t.after(() => fx.cleanup());
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    const file = "/srv/pirate/ens-mirror-admission.json";
+    assert.ok((await prepare({ ensMirrorAdmissionFile: file })).planDigest);
+    for (const options of [
+      { ensMirrorAdmissionFile: "relative.json" },
+      { ensMirrorAdmissionFile: "/srv/\u0000.json" },
+      { ensMirrorAdmissionFile: "/" + "a".repeat(1024) },
+      { ensMirrorAdmissionFile: { file } },
+      // Speech came first, so no release accepted the mirror without it.
+      { ensMirrorAdmissionFile: file, includeSpeechInBackend: false },
+    ]) {
+      await assert.rejects(prepare(options), /web2_prepare_backend_configuration_mismatch/);
+    }
   });
 
   it("rejects expired restart deadline, non-independent approval trust, unsupported predecessor, and missing serviceSpeech on 17-key legacy backend", async (t) => {

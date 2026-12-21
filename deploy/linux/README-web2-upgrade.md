@@ -20,6 +20,52 @@ requires its own signed settings and operating checks.
 
 Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. For an unchanged scheduler interval, use the verified pre-migration backup and restore procedure below to return to the earlier schema after applying `0029`.
 
+### Upgrading an installation with paid Live
+
+A paid installation can move to a later release only while it keeps the same Live
+graph and the same origins. The successor must carry an identical signed Live
+selection: paid owner, host wallet, writer URL, gateway URL, both payment readers
+in the same order, and the same key and token file paths. `graph.allowedOrigins`
+must also be identical, so an upgrade that needs any other new origin cannot be
+combined with paid Live. The maintenance interval stays at 60 seconds and the
+release must apply the same reviewed ledger through `0031_live_paid_orders.sql`.
+
+Leave `candidate.live` out of the preparation file. The successor inherits the
+selection and commits it in `target.livePolicyDigest`, which the release approval
+and the controller both sign through the target digest. The signing agent also
+checks the installed signed release, so a matching digest alone is not enough.
+Paid Live cannot be turned on, turned off or exchanged for a fixed batch by an
+upgrade, and it cannot be combined with the staged Bee client.
+
+The upgrade checks the paid state before it stops the writer and again after the
+stop, before the backup. It copies each database and its write-ahead log to a
+private temporary directory and opens only the copy. The directory follows
+`TMPDIR` and needs room for one copy at a time, up to 512 MiB for each file.
+
+| Refusal | What to do |
+| --- | --- |
+| `web2_live_paid_capture_active` | End the broadcast. |
+| `web2_live_paid_replay_unsettled` | Leave the current release running until the replay is final. |
+| `web2_live_paid_quote_open` | Wait for the quote to expire, at most ten minutes. |
+| `web2_live_paid_purchase_outstanding` | Start the purchased broadcast, or let the server release the order. |
+| `web2_live_paid_state_mismatch` | A stored order or feed belongs to another identity. Restore the original key file; do not edit rows. |
+| `web2_live_paid_state_unavailable` | The state could not be read reliably. Retry, then investigate. |
+
+A paid order counts as released only when the server's own record for that exact
+community, setup, order and transaction is intact in the media bucket and shows
+less storage time than a replay needs. A missing, damaged or inconclusive record
+leaves the order outstanding. Never write or edit one of these records by hand.
+
+A refusal before the stop leaves the running release alone. If work began during
+the stop, the journal stays at `stopped` and the writer is down: run
+`--action rollback` to restart the installed release. An expired quote without a
+known transaction does not block the upgrade. Its row stays in place, so a late
+payment can still be found by the successor.
+
+`--action restore-backup` refuses with `web2_restore_paid_live_forward_only`. A
+database archive would forget purchases that remain spent on chain. Once the
+successor has started, recovery is forward only.
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)

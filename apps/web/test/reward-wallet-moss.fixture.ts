@@ -23,6 +23,9 @@ export const mega = {
   async connect() {
     return { address, network: "testnet" };
   },
+  async status() {
+    return { status: "connected", address, network: "testnet" };
+  },
   async open() {
     increment("fixture_history");
   },

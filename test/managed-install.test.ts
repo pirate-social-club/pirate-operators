@@ -206,7 +206,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     publishingWorker: worker(0), recognitionWorker: worker(1),
     publishingDatabase: { id: "pub", name: prefix + "-db", migrationsApplied: [...pkg.profile.migrations,
       pkg.profile.admissionMigrationName, pkg.profile.admissionWindowRotationMigrationName] },
-    recognitionDatabase: { id: "rec", name: prefix + "-recognition-db", migrationsApplied: [pkg.profile.recognitionMigrationName] },
+    recognitionDatabase: { id: "rec", name: prefix + "-recognition-db", migrationsApplied: [pkg.profile.recognitionMigrationName, pkg.profile.recognitionOperationsMigrationName] },
     mediaBucket: { name: prefix + "-media", publicAccess: false },
     queues: { publishingQueueName: prefix + "-jobs", recognitionQueueName: prefix + "-recognition-jobs",
       publishingConsumerWorker: prefix, recognitionConsumerWorker: prefix + "-recognition" },

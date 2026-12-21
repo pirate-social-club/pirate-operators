@@ -2,11 +2,13 @@
 // VerticalFeed/MediaMore pure presentation components.
 import {
   createEffect,
+  createMemo,
   createSignal,
   For,
   onCleanup,
   onSettled,
   Show,
+  untrack,
   type Accessor,
 } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -23,6 +25,8 @@ import {
   Spinner,
   createMediaQuery,
 } from "../design-system.ts";
+import type { PublicLivePostView } from "../api-contract.ts";
+import { livePostCard } from "../shell/live-post-card.tsx";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 
@@ -40,6 +44,10 @@ export interface FeedShare {
 
 /** How many pages with nothing to show are read past without being asked. */
 const PAGES = 5;
+
+/** Full screen on a phone, a 9:16 card on a desktop. */
+const frameClass =
+  "relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg";
 
 const activityIcon = {
   study: IconChatCircleDots,
@@ -144,7 +152,7 @@ function FeedVideo(props: {
       data-media-post={props.item.id}
     >
       <div class="relative flex h-full w-full md:h-auto md:w-auto md:items-end md:gap-5">
-        <div class="relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg">
+        <div class={frameClass}>
           <FeedVideoPlayer
             videoUrl={props.item.playbackUrl}
             isPlaying={playing()}
@@ -209,6 +217,19 @@ function FeedVideo(props: {
   );
 }
 
+/** The broadcast that is on, in a video's place, with the Community card. */
+function FeedLive(props: { live: PublicLivePostView }) {
+  return (
+    <article
+      class="relative flex h-full w-full items-center justify-center bg-background"
+      aria-label={props.live.title}
+      data-live-post={props.live.postId}
+    >
+      <div class={frameClass}>{livePostCard(props.live)}</div>
+    </article>
+  );
+}
+
 function FeedMessage(props: {
   text: string;
   action: string;
@@ -228,6 +249,8 @@ function FeedMessage(props: {
 
 export function MediaFeed(props: {
   client: Pick<MediaClient, "feed">;
+  /** The broadcast that is on now, if there is one. */
+  live?: PublicLivePostView;
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
@@ -306,20 +329,54 @@ export function MediaFeed(props: {
       : reading() === "now"
         ? "loading"
         : "failed";
-  const posts = () =>
-    items().map(({ id }) => ({ id, placeholder: true as const }));
   const index = (id: string | undefined) =>
     items().findIndex((item) => item.id === id);
+  /** Which video the broadcast comes after; none puts it first. It is chosen
+   * once, so nobody further down is moved off the video they are watching. */
+  const livePlace = createMemo<{ id: string; after?: string } | undefined>(
+    (before) => {
+      const id = props.live?.postId;
+      if (!id || !items().length) return undefined;
+      if (before?.id === id) return before;
+      const watching = untrack(active) ?? untrack(() => props.startAt);
+      return { id, after: index(watching) > 0 ? watching : undefined };
+    },
+  );
+  const posts = createMemo(() => {
+    const rows = items().map(({ id }) => ({ id, placeholder: true as const }));
+    const id = props.live?.postId;
+    if (id)
+      rows.splice(index(livePlace()?.after) + 1, 0, { id, placeholder: true });
+    return rows;
+  });
+  /** Where to open: a broadcast that comes first is not scrolled past. */
+  const openOn = () =>
+    props.live && !livePlace()?.after ? props.live.postId : props.startAt;
+  // A broadcast waits for the first videos, which settle where it goes.
+  const shown = () =>
+    items().length > 0 || (!!props.live && reading() !== "now");
+  // Beside a broadcast alone, a failed read is only tried again when asked.
+  const readsOn = () => items().length > 0 && hasMore();
+  // Counted in rows, so the videos on both sides of a broadcast load ahead.
+  const place = (id: string | undefined) =>
+    posts().findIndex((post) => post.id === id);
   const near = (id: string) =>
-    Math.abs(index(id) - Math.max(0, index(active()))) <= 1;
+    Math.abs(place(id) - Math.max(0, place(active()))) <= 1;
   // On any other video, a swipe reads on.
   const stuck = () =>
     reading() !== "now" &&
     hasMore() &&
-    items().length > 0 &&
-    index(active()) === items().length - 1;
+    shown() &&
+    active() === posts().at(-1)?.id;
   const row = (id: string, context: VerticalFeedPlaceholderContext) => (
-    <Show when={items().find((item) => item.id === id)}>
+    <Show
+      when={items().find((item) => item.id === id)}
+      fallback={
+        <Show when={props.live?.postId === id ? props.live : undefined}>
+          {(live) => <FeedLive live={live()} />}
+        </Show>
+      }
+    >
       {(item: Accessor<MediaFeedItem>) => (
         <FeedVideo
           item={item()}
@@ -347,32 +404,32 @@ export function MediaFeed(props: {
           <Spinner size="lg" label="Loading" />
         </div>
       </Show>
-      <Show when={state() === "failed"}>
+      <Show when={state() === "failed" && !shown()}>
         <FeedMessage
           text="Couldn’t load the feed."
           action="Try again"
           onAction={() => void read()}
         />
       </Show>
-      <Show when={state() === "ready" && !items().length}>
+      <Show when={state() === "ready" && !shown()}>
         <FeedMessage
           text="Nothing here yet"
           action={hasMore() ? "Load more" : "Browse songs"}
           onAction={() => (hasMore() ? void read() : props.onBrowse())}
         />
       </Show>
-      <Show when={items().length}>
+      <Show when={shown()}>
         <VerticalFeed
           posts={posts()}
-          initialPostId={props.startAt}
+          initialPostId={openOn()}
           autoplay
           muted={muted()}
           onMuteToggle={(_id, next) => setMuted(next)}
-          hasMore={hasMore()}
+          hasMore={readsOn()}
           onEndReached={() => void read()}
           onActivePostChange={(id) => {
             setActive(id);
-            props.onVideo?.(id);
+            if (index(id) >= 0) props.onVideo?.(id);
           }}
           feedLabel="Videos"
           hasMobileFooter

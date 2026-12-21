@@ -530,7 +530,11 @@ async function runInstalledTwoHopUpgrade(
     ),
   };
   const f = await createDisposableInstallationFixture(t, {
-    gen2ExtraFiles: speechModule, studyBaseline: optIn === "live",
+    gen2ExtraFiles: {
+      ...speechModule,
+      ...(optIn === "live" ? { "source/deploy/linux/web2-ens-mirror.ts": "// packaged\n" } : {}),
+    },
+    studyBaseline: optIn === "live",
   });
   const clock = maintenanceIntervalSeconds === 60 ? {
     version: 1, scope: f.durableScope, name: "maintenance",
@@ -694,6 +698,13 @@ async function runInstalledTwoHopUpgrade(
   const nativeOriginal = await readFile(nativePath, "utf8");
   const firstBackup = gen2.completed.backupManifestPath;
   assert(firstBackup && gen2.completed.backupManifestSha256);
+  if (optIn === "live") {
+    // The operator configures a mirror after hop one; hop two must carry it.
+    const ensMirrorAdmissionFile = join(f.root, "ens-mirror-admission.json");
+    Object.assign(boot.gen1BackendConfigObj, { ensMirrorAdmissionFile });
+    const backend = await readPrivateJSON<Record<string, unknown>>(boot.backendConfigPath, 16 * 1024 ** 2);
+    await writeFile(boot.backendConfigPath, JSON.stringify({ ...backend, ensMirrorAdmissionFile }) + "\n", { mode: 0o600 });
+  }
   const gen2Controls = [
     ["serviceLocalInstallation", boot.serviceConfigPath],
     ["serviceRuntimeProfile", boot.runtimeProfilePath],

@@ -60,11 +60,19 @@ test("manual payout dispatch is durable before an explicit MOSS call; only the r
   const events: string[] = [];
   let request: Parameters<RewardMoss["callContract"]>[0] | undefined;
   const moss: RewardMoss = {
+    status: async () => {
+      events.push("status");
+      return { status: "connected", address: sender, network: "testnet" };
+    },
     initialise: async (config) => {
       assert.equal(config.network, "testnet");
       events.push("initialise");
     },
-    connect: async () => ({ address: sender, network: "testnet" }),
+    connect: async (...request) => {
+      assert.deepEqual(request, [{ address: sender }]);
+      events.push("connect");
+      return { address: sender, network: "testnet" };
+    },
     open: async () => {},
     callContract: async (value) => {
       events.push("call");
@@ -85,7 +93,13 @@ test("manual payout dispatch is durable before an explicit MOSS call; only the r
     },
     async () => moss,
   );
-  assert.deepEqual(events, ["initialise", "persist dispatch", "call"]);
+  assert.deepEqual(events, [
+    "initialise",
+    "connect",
+    "persist dispatch",
+    "status",
+    "call",
+  ]);
   assert.deepEqual(hash, { outcome: "approved", hash: `0x${"aa".repeat(32)}` });
   assert.equal(request?.silent, false);
   assert.equal(request?.sponsor, false);
@@ -105,9 +119,18 @@ test("manual payout dispatch is durable before an explicit MOSS call; only the r
 test("wrong accounts cannot dispatch; Send opens the same testnet wallet without spending permissions", async () => {
   let dispatchCount = 0,
     opened = 0;
+  const connects: unknown[][] = [];
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
-    connect: async () => ({ address: recipient, network: "testnet" }),
+    connect: async (...request) => {
+      connects.push(request);
+      return { address: recipient, network: "testnet" };
+    },
     open: async () => {
       opened++;
     },
@@ -126,7 +149,7 @@ test("wrong accounts cannot dispatch; Send opens the same testnet wallet without
       },
       async () => moss,
     ),
-    /Open the account/,
+    new RegExp(`From account ${sender}`),
   );
   assert.equal(dispatchCount, 0);
   const view: RewardWalletView = {
@@ -142,6 +165,8 @@ test("wrong accounts cannot dispatch; Send opens the same testnet wallet without
   };
   await openRewardWallet(view, async () => moss);
   assert.equal(opened, 1);
+  // Only the payment names an account; opening the wallet still connects without a hint.
+  assert.deepEqual(connects, [[{ address: sender }], []]);
 });
 test("dollar amounts preserve sub-cent entitlements and never pass atomic values through floating point", () => {
   assert.equal(dollars("180000", 6), "$0.18");
@@ -153,6 +178,11 @@ test("dollar amounts preserve sub-cent entitlements and never pass atomic values
 test("wallet outcomes remain distinct and never imply terminal cancellation; cancellation signs only the frozen nonce", async () => {
   for (const status of ["cancelled", "error", "approved", "unknown", "throw"]) {
     const moss: RewardMoss = {
+      status: async () => ({
+        status: "connected",
+        address: sender,
+        network: "testnet",
+      }),
       initialise: async () => {},
       connect: async () => ({ address: sender, network: "testnet" }),
       open: async () => {},
@@ -177,8 +207,16 @@ test("wallet outcomes remain distinct and never imply terminal cancellation; can
   }
   let calls = 0;
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
-    connect: async () => ({ address: sender, network: "testnet" }),
+    connect: async (...request) => {
+      assert.deepEqual(request, [{ address: sender }]);
+      return { address: sender, network: "testnet" };
+    },
     open: async () => {},
     callContract: async (request) => {
       calls++;
@@ -222,6 +260,11 @@ test("verified testnet MOSS receipts retain hash candidates when chainId is omit
     { status: "approved", receipts: [{ hash, chainId: "0x18c7" }] },
   ]) {
     const moss: RewardMoss = {
+      status: async () => ({
+        status: "connected",
+        address: sender,
+        network: "testnet",
+      }),
       initialise: async () => {},
       connect: async () => ({ address: sender, network: "testnet" }),
       open: async () => {},
@@ -245,6 +288,11 @@ test("missing receipt chain metadata never bypasses the connected network check"
   let persisted = 0,
     calls = 0;
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sender, network: "mainnet" }),
     open: async () => {},
@@ -264,7 +312,7 @@ test("missing receipt chain metadata never bypasses the connected network check"
       },
       async () => moss,
     ),
-    /Open the account/,
+    /Wrong wallet network/,
   );
   assert.equal(persisted, 0);
   assert.equal(calls, 0);
@@ -274,6 +322,11 @@ test("a provider-quoted native gas cap is forwarded exactly and invalid caps nev
   let calls = 0,
     persisted = 0;
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sender, network: "testnet" }),
     open: async () => {},
@@ -312,3 +365,51 @@ test("a provider-quoted native gas cap is forwarded exactly and invalid caps nev
   assert.equal(calls, 1);
   assert.equal(persisted, 1);
 });
+
+for (const action of ["pay", "cancel"] as const) {
+  test(`${action} stops if the wallet changes during dispatch`, async () => {
+    const connected = { status: "connected", network: "testnet", address: sender } as const;
+    for (const after of [
+      { ...connected, address: recipient },
+      { ...connected, network: "mainnet" },
+      { ...connected, address: undefined },
+      { ...connected, status: "disconnected" as const },
+      { ...connected, status: "cancelled" as const },
+      null,
+    ]) {
+      let calls = 0;
+      let persisted = false;
+      let checks = 0;
+      const moss: RewardMoss = {
+        initialise: async () => {},
+        connect: async () => connected,
+        status: async () => {
+          checks++;
+          if (!persisted) return connected;
+          if (!after) throw Error("Wallet unavailable");
+          return after;
+        },
+        open: async () => {},
+        callContract: async () => {
+          calls++;
+        },
+      };
+      const result = await signRewardPayment(
+        payment,
+        action,
+        "attempt_001",
+        async () => {
+          persisted = true;
+          const next = dispatched();
+          next.attempts[0].action = action;
+          return next;
+        },
+        async () => moss,
+      );
+      assert.equal(checks, 1);
+      assert.equal(persisted, true);
+      assert.equal(calls, 0);
+      assert.deepEqual(result, { outcome: "error" });
+    }
+  });
+}

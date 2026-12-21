@@ -87,12 +87,18 @@ export function supersededAnswers(saved:unknown):SupersededAnswer[] {
   return attempts as SupersededAnswer[];
 }
 export type LookupRepeat = { kind:"none" | "exhausted" } | { kind:"waiting"; at:number } | { kind:"due"; at:number; attempts:SupersededAnswer[] };
-/** Whether a saved answer lets the same lookup be sent once more. Decided only
- * from the journal, so a restart cannot extend the bound. */
-export function lookupRepeat(call:{state:string;receipt_json:string|null;started_at:number},now:number):LookupRepeat {
+/** A match or no-match describes the catalog it was asked about. Once the catalog
+ * has moved, no write accepts it, so only a fresh answer can move the song on. */
+export const outdatedAnswer=(receipt:ProviderResponse,call:{catalog_revision:number},revision:number)=>
+  identificationAnswer(receipt)==="conclusive" && call.catalog_revision<revision;
+/** Whether a saved answer lets the same lookup be sent once more: it said nothing
+ * about the song, or the catalog has moved to `revision` since. Decided only from
+ * the journal, so a restart cannot extend the bound. The caller holds a song that
+ * has no recording yet, so no upload can be repeated by this. */
+export function lookupRepeat(call:{state:string;receipt_json:string|null;started_at:number;catalog_revision:number},now:number,revision=call.catalog_revision):LookupRepeat {
   if(call.state!=="received" || !call.receipt_json) return {kind:"none"};
   const saved=JSON.parse(call.receipt_json) as ProviderResponse;
-  if(identificationAnswer(saved)!=="transient") return {kind:"none"};
+  if(identificationAnswer(saved)!=="transient" && !outdatedAnswer(saved,call,revision)) return {kind:"none"};
   const attempts=supersededAnswers(saved), delay=LOOKUP_REPEAT_DELAYS_MS[attempts.length];
   if(delay===undefined) return {kind:"exhausted"};
   const at=call.started_at+delay;

@@ -27,13 +27,17 @@ Read these before doing anything.
    different values and do not look for another way in.
 6. Resolving ends that one song. It is never published. Its creator submits it
    again as a new song. Nothing resolves in the song's favour.
+7. Adopt a catalog file only with the command below, after its own readback. A
+   file you can see in the console is not enough.
 
 ## What the service repairs by itself
 
 An identification is a lookup. It does not change the provider catalog, so an
 answer that says nothing about the song can be asked for again. The service
 repeats the lookup when the saved answer is HTTP 429, any HTTP 5xx, or a
-successful response whose body is not JSON.
+successful response whose body is not JSON. It also repeats the lookup when the
+saved answer was a match or no match but the catalog has changed since, because
+no decision may rest on an outdated answer. Both count towards the same limit.
 
 It makes at most five repeats, waiting at least 1, 2, 4, 8 and 16 minutes. All
 of them keep the original operation identity, authorization, quota charges and
@@ -43,13 +47,27 @@ The provider may still count each repeat as a request.
 
 The service does not repeat a lookup that was sent and never answered, a
 readable answer such as code 2004, any other HTTP status, or an answer whose
-saved bytes no longer match their hash. It never repeats a catalog upload.
+saved bytes no longer match their hash. It never repeats a catalog upload, and
+it never repeats a lookup for a song that already has a recording.
+
+While an upload has no answer, the service looks for the file each minute. If
+exactly one file carries the recording's title and marker, it carries on with
+that file by itself.
 
 ## When to act
 
-Look for `recognition_queue_failure` lines for the same `reservationId` that
-continue for more than an hour, or for several songs that all stay pending.
-Then inspect. An inspection reads only.
+The service raises a `recognition_gate_alert` when the same song has held the
+gate for more than ten minutes, and again each hour while it lasts. The alert
+gives the `reservationId`, the inspection result, the reason and how long it has
+been held. It names no community, answer or credential. A null `reservationId`
+means no song is at the gate but an unsettled recording still closes the catalog.
+
+Each alert is saved in `shared_recognition_gate_events` before it is written to
+the log, so a lost log line or a restart does not lose it. Nothing sends the
+alert to a person yet: watch the log, or read that table. A failure line whose
+stage is `gate_watch` means the alert itself is not working.
+
+An alert is not permission to act. Inspect first. An inspection reads only.
 
 | Inspection result | Meaning | Action |
 | --- | --- | --- |
@@ -58,8 +76,10 @@ Then inspect. An inspection reads only.
 | `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, for example code 2004. | May be resolved. |
 | `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. | May be resolved. |
 | `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. | May be resolved. |
+| `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
 | `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 401, 403, 404, 405, 411, 413, 415 or 422, and every upload in the journal was either refused that way or never sent. | May be resolved. |
-| `blocked` | The catalog effect is uncertain, or the evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
+| `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |
+| `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
 
 Code 2004 means the provider could not make a fingerprint from the audio.
 Sending the same audio again gives the same answer, so the service does not
@@ -69,8 +89,9 @@ repeat it.
 
 Use the reviewed private install config from [managed install](managed-install.md)
 and its commitment. The existing-resource credential launcher must select the
-exact operation, `recognition-inspect` or `recognition-resolve`. Do not reuse a
-credential session issued for another operation.
+exact operation: `recognition-inspect`, `recognition-resolve`,
+`recognition-readback` or `recognition-adopt`. Do not reuse a credential session
+issued for another operation.
 
 ```sh
 node harness/recognition-recovery-cli.ts --action recognition-inspect \
@@ -95,7 +116,57 @@ journal. It contacts the provider only for the read-only project and bucket
 checks that every managed command makes, and it deletes nothing there.
 
 If the connection drops before an answer arrives, run the same resolve command
-again. It reports `alreadyResolved` when the first attempt took effect.
+again. It reports `alreadyResolved` when the first attempt took effect, with the
+original time in `recordedAt`.
+
+The same transaction saves the reason, the time, the role `operator` and the
+reviewed evidence hash in `shared_recognition_gate_events`. Rows there cannot be
+changed or deleted. If that table is missing, the command refuses to run. If the
+provider's reply arrives after the song was refused, the service notes its hash
+once and changes nothing else.
+
+## Read back and adopt an uncertain upload
+
+Use this only for `blocked` with `catalog_effect_uncertain`. It asks the provider
+for the one file this recording would have, using the same listing the service
+uses. It uploads nothing, deletes nothing and adds no charge to an allowance.
+
+```sh
+node harness/recognition-recovery-cli.ts --action recognition-readback \
+  --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT"
+```
+
+| Readback | Meaning | Action |
+| --- | --- | --- |
+| `adoptable` | Exactly one finished file is in the reviewed bucket, with this recording's title, installation, recording and audio hash. No other recording uses it. | Review, then adopt. |
+| `held`, `absent` | No such file is listed. This does not prove that the upload was not stored. | Leave it held. Read back again later. |
+| `held`, `processing` | The provider has the file and has not finished it. | Read back again later. |
+| `held`, `provider_failed` | The provider has the file and could not process it. | Escalate. |
+| `held`, `ambiguous` | Several files, or more than one page, match. | Escalate. |
+| `held`, `mismatched` | A file has the title but not the marker, bucket or saved identity, or belongs to another recording. | Escalate. |
+| `held`, `unavailable` | The provider gave no usable listing. | Check the credential and provider, then read back again. |
+
+After review, pass back the exact values:
+
+```sh
+node harness/recognition-recovery-cli.ts --action recognition-adopt \
+  --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT" \
+  --reservation "$RESERVATION_ID" --evidence "$EVIDENCE_SHA256"
+```
+
+The command reads the listing again and changes nothing unless the song, its
+journal and the file are all as reviewed. It then records the file and returns
+the recording to `processing`. The song keeps the gate. The service verifies by
+sound that the file is this song, as it does after any upload, and only then
+opens the gate and lets the song publish. If that check is answered and fails,
+the song is held again and cannot be adopted a second time.
+
+When the file was already known and only its verification had no answer, the
+service sends that verification again under its first operation and charge. The
+provider may still count it as another request.
+
+If the connection drops, run the same adopt command again. It reports
+`alreadyAdopted` when the first attempt took effect.
 
 ## After resolving
 
@@ -109,6 +180,10 @@ pending, and nothing is published in either case.
 
 | Code | What to do |
 | --- | --- |
+| `recognition_adoption_not_applicable` | The gate is not held by an uncertain upload, a worker is using the recording, less than ten minutes passed, or the check was answered and failed. Inspect again. |
+| `recognition_adoption_evidence_changed` | The song, its journal or the file changed since the readback. Read back and review again. |
+| `recognition_recovery_catalog_token_required` | The credential session has no catalog token. Start one for this operation. |
+| `recognition_recovery_audit_unavailable` | The recognition database has no history table. Apply the package's recognition migrations first. |
 | `recognition_recovery_evidence_changed` | Something moved since the inspection. Inspect and review again. |
 | `recognition_recovery_not_resolvable` | The state is `automatic` or `blocked`. Follow the table above. |
 | `recognition_recovery_installation_changed` | The database does not match the reviewed package. Stop and check the config. |
@@ -116,9 +191,21 @@ pending, and nothing is published in either case.
 
 ## What still needs escalation
 
-A `blocked` result needs a reviewed repair, not this command. That includes an
-upload with no answer, a file the provider holds but failed to process or
-verify, several catalog files with one title, a match against a recording the
-service does not know, and a catalog that changed after the answer was saved.
-A song that is still `queued` at the gate has sent nothing. It reports
-`automatic`, and it clears when its community's authority or connection returns.
+These stay held, and every community waits, until a reviewed repair:
+
+- An upload with no answer and no listed file. The provider has no request
+  identity to ask about and no final answer for a file it never stored, so
+  nothing available here can prove absence.
+- Several catalog files with one title, or a file with the title but another
+  marker.
+- A file the provider could not process, or one whose verification was answered
+  and failed. Asking again would be a new paid lookup.
+- A match against a recording the service does not know, or no match for audio
+  that another creator already enrolled.
+- Altered or incomplete saved evidence.
+- A song whose community's authority or connection does not return. It reports
+  `automatic`, because the service can finish it as soon as that returns.
+- A recording that needs another lookup after the fixed lookup allowance is used
+  up. Each look for a missing file uses one, about one a minute, from that
+  community's allowance and from the one all communities share. Act on the
+  first alert.
