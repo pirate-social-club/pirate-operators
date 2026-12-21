@@ -114,7 +114,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     effects = { broadcasts: 0, catalogUploads: 0, pinAdds: 0 },
     rpcMethods: string[] = [],
     blockTags: string[] = [];
-  let heldSafe: Hex | undefined;
+  let heldSafe: Hex | undefined, safeUnavailable = false;
   let unavailable = false,
     loseBroadcastAck = false,
     dropBroadcast = false,
@@ -155,6 +155,12 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
             assert.ok(call.params?.[0]);
             broadcastTransactions.push(call.params[0]);
           }
+        }
+        if (safeUnavailable && !Array.isArray(calls) && String(calls.params?.[0]) === "safe") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: (calls as { id?: unknown }).id,
+            error: { code: -32000, message: "safe block not found" } }));
+          return;
         }
         // Only change the RPC selector. All replies and receipts come from Anvil.
         if (heldSafe) for (const call of Array.isArray(calls) ? calls : [calls]) {
@@ -436,6 +442,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         return BigInt(heldSafe);
       },
       releaseSafe: () => { heldSafe = undefined; },
+      /** Answer only the safe tag with the error a node without one returns. */
+      safeUnavailable: (value: boolean) => { safeUnavailable = value; },
       /** Accept the next transaction without sending it to the chain. */
       dropNextBroadcast: () => {
         dropBroadcast = true;

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,7 +186,44 @@ for (const included of [false, true]) test(included
     assert.equal(verified.state, "verified");
     return { verified, receipt };
   }
+  const beforeLearning = await request("evm_snapshot");
   const learning = await deployStep("learning", { danceReserveWei: "30000000000000" });
+  const record = async (name: string) => JSON.parse(await readFile(join(stateDirectory, `${name}.json`), "utf8"));
+  if (included) {
+    // The network replaces the block before it is safe. The same signed
+    // transaction is included again at another height.
+    const original = await record("verified-learning"), hash = learning.verified.transactionHash as Hex;
+    const raw = await request("eth_getRawTransactionByHash", [hash]);
+    assert.equal(await request("evm_revert", [beforeLearning]), true);
+    await request("anvil_mine", ["0x3"]);
+    const files = ["--step", "dance", ...inputs, ...await save("terms-early-dance", "terms", {
+      ...terms, step: "dance", danceReserveWei: "0", gas: "12500000" }), ...planFile];
+    await advance();
+    await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
+    assert.equal(await request("eth_sendRawTransaction", [raw]), hash);
+    const moved = await settled(hash);
+    assert.notEqual(moved.blockHash, learning.receipt.blockHash);
+    // Included, but the safe guard for Dance still holds.
+    await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
+    await assert.rejects(record("settled-learning"), { code: "ENOENT" });
+    await advance();
+    // The mark was made on inclusion. Without it, the first record is exact.
+    const mark = join(stateDirectory, "included-learning.json"), bytes = await readFile(mark);
+    await rm(mark);
+    await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
+    await writeFile(mark, bytes, { mode: 0o600 });
+    await run("prepare", files);
+    assert.deepEqual(await record("verified-learning"), original);
+    const now = await record("settled-learning");
+    assert.equal(now.blockNumber, String(moved.blockNumber));
+    assert.deepEqual([now.transactionHash, now.contract], [original.transactionHash, original.contract]);
+    // One proof at a safe block settles it. Another block is then refused.
+    const settledFile = join(stateDirectory, "settled-learning.json"), kept = await readFile(settledFile);
+    await writeFile(settledFile, JSON.stringify(original));
+    await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
+    await writeFile(settledFile, kept);
+    learning.receipt = moved;
+  }
   const dance = await deployStep("dance", { danceReserveWei: "0", gas: "12500000" });
 
   const onChain = await client.readContract({
@@ -203,6 +240,7 @@ for (const included of [false, true]) test(included
     assert.equal(result[name].runtimeCodeHash, stock[name].runtimeCodeHash);
   }
   assert.deepEqual(result.source, stock.source);
+  assert.equal(result.learningRecords.blockNumber, String(learning.receipt.blockNumber));
 
   // The check before the fourth approval reads the same saved result and plan files,
   // with the digests that their own commands returned. Only the batch is synthetic.

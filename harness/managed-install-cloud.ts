@@ -7,7 +7,7 @@ import { canonical, hashJson, insist } from "../packages/community/common.ts";
 import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
-import type { InstallConfig, InstallPorts } from "./managed-install.ts";
+import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
 import type { LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
 
 interface Query { sql: string; params: string[] }
@@ -152,6 +152,18 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
     worker: { name, versionId, bundleSha256: bundle.sha256, bindings: bindings.map((x: any) => x.name).sort() } };
 }
 
+/** Check the live community against the package. Callers outside first setup
+ * omit `confirmation` and read only safe state. */
+export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
+  const r = loaded.publishing.registrations[0]!.body;
+  const expectedLearningRecords = managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId);
+  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup });
+  let current = await read(confirmation === "included");
+  // Inclusion covers only the original configuration, never a later one.
+  if (confirmation && current.configurationRevision !== 1) current = await read(false);
+  insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
+}
+
 export function cloud(config: InstallConfig, action: string): InstallPorts {
   let deadline = 0;
   const active = () => insist(Date.now() < deadline, "install_authority_expired", 409);
@@ -189,27 +201,25 @@ export function cloud(config: InstallConfig, action: string): InstallPorts {
     active();
     return auth;
   }
-  async function check(loaded: LoadedManagedWeb2Package) {
-    const r = loaded.publishing.registrations[0]!.body;
-    const current = await readPinnedManagedCommunity(r, { expectedLearningRecords: managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId) });
-    insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
+  async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
+    await checkCommunity(loaded, confirmation);
     await catalog(loaded, ["deploy", "init", "seal"].includes(action));
   }
   let bootstrap: string | undefined;
   return {
-    async preflight(loaded, planDigest) {
+    async preflight(loaded, planDigest, confirmation) {
       bootstrap = await login(loaded, planDigest);
       await preflightStack(loaded);
-      await check(loaded);
+      await check(loaded, confirmation);
       active();
     },
     async deploy(loaded, plan) {
       insist(bootstrap, "install_bootstrap_required", 409);
       await stack(config, loaded, bootstrap, {plan, active});
     },
-    async inspect(loaded) {
+    async inspect(loaded, confirmation) {
       const auth = bootstrap ?? await login(loaded);
-      await check(loaded);
+      await check(loaded, confirmation);
       const cf: CloudRead = async (path, body) => {
         active();
         const raw = await request("https://api.cloudflare.com/client/v4/accounts/" + config.accountId + path, auth, body);

@@ -66,6 +66,7 @@ import {
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
   pendingWeb2Setup,
+  registrationRecordedOnInclusion,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
   type Web2HostAdmission,
@@ -527,12 +528,15 @@ export async function createWeb2RuntimeBinder(
   );
   const settledChain = ownWeb2ChainAuthority({ ...chain, initialSetup: false });
   let settled = !chain.initialSetup;
-  async function currentChain() {
-    if (settled) return settledChain;
+  async function originalPlan() {
     const original = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"),
     );
-    if (await pendingWeb2Setup(chain.client, original && verifyRecord(original, captured.trust))) return chain;
+    return original && verifyRecord(original, captured.trust);
+  }
+  async function currentChain() {
+    if (settled) return settledChain;
+    if (await pendingWeb2Setup(chain.client, await originalPlan())) return chain;
     settled = true;
     return settledChain;
   }
@@ -708,7 +712,7 @@ export async function createWeb2RuntimeBinder(
             ? { activationTransaction: bytes32(activePpRev.activationTransaction) } : {}) })
       : authority;
     const enrollment = await authenticateWeb2InstallEnrollment(
-      effectiveChain,
+      { ...effectiveChain, registrationMayMove: registrationRecordedOnInclusion(await originalPlan()) },
       draft,
       undefined,
       acceptedAt,

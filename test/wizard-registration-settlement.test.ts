@@ -58,12 +58,14 @@ async function included(t: TestContext) {
   t.after(async () => db.close());
   await db.exec(await readFile(new URL("../packages/community/schema/hosted-enrollment.sql", import.meta.url), "utf8"));
 
-  const chain = { safe: 60n, latest: 75n, sends: [] as Hex[], mined: undefined as Enrollment | undefined };
-  const hash = (n: bigint): Hex => `0x${n.toString(16).padStart(64, "b")}`;
+  const chain = { safe: 60n, latest: 75n, sends: [] as Hex[], mined: undefined as Enrollment | undefined,
+    registered: REGISTERED, fork: "b" };
+  // Heights up to safe are shared by every fork.
+  const hash = (n: bigint): Hex => `0x${n.toString(16).padStart(64, n <= 60n ? "b" : chain.fork)}`;
   const mined = () => {
     if (!chain.mined) return null;
     const raw = chain.sends[0]!, tx = parseTransaction(raw);
-    const at = { blockHash: hash(REGISTERED), blockNumber: numberToHex(REGISTERED), transactionIndex: "0x0", transactionHash: keccak256(raw) };
+    const at = { blockHash: hash(chain.registered), blockNumber: numberToHex(chain.registered), transactionIndex: "0x0", transactionHash: keccak256(raw) };
     return {
       transaction: { type: "0x2", hash: at.transactionHash, blockHash: at.blockHash, blockNumber: at.blockNumber,
         transactionIndex: "0x0", from: registrar.address, to: tx.to, input: tx.data, value: "0x0", nonce: "0x0",
@@ -83,7 +85,7 @@ async function included(t: TestContext) {
     if (method === "eth_getTransactionReceipt") return mined()?.receipt ?? null;
     if (method === "eth_getBlockByNumber") {
       const n = params[0] === "safe" ? chain.safe : params[0] === "latest" ? chain.latest : BigInt(params[0]);
-      const tx = n === REGISTERED ? mined()?.transaction : undefined;
+      const tx = n === chain.registered ? mined()?.transaction : undefined;
       return { number: numberToHex(n), hash: hash(n), timestamp: numberToHex(f.state.now), baseFeePerGas: "0x1",
         transactions: tx ? [params[1] ? tx : tx.hash] : [] };
     }
@@ -198,4 +200,37 @@ test("an unreachable registrar never blocks or stops setup", async (t) => {
   f.fail.next = 0;
   assert.equal((await f.act("registration-status")).enrollmentStep, "registered", "the operator's revision is still current");
   assert.equal(f.chain.sends.length, 1);
+});
+
+test("the journal follows the same registration to a new block, then keeps the settled one", async (t) => {
+  const f = await included(t);
+  type Saved = { revision: number; enrollment: { operations: { state: string; transactionHash: Hex;
+    receipt: { blockNumber: string; blockHash: Hex } }[] } };
+  const saved = async () => JSON.parse(await f.journal()) as Saved;
+  const first = await saved(), [before] = first.enrollment.operations, enrollment = f.chain.mined;
+  assert(before);
+
+  // The replacement chain has no registration yet. Setup keeps what it knows
+  // and keeps asking, although nothing is reported as pending settlement.
+  f.chain.mined = undefined;
+  f.chain.fork = "c";
+  const reads = f.reads();
+  assert(await f.until(() => f.reads() > reads + 2));
+  assert.deepEqual(await saved(), first);
+  assert.deepEqual(await f.ledger(), RESERVED);
+
+  f.chain.mined = enrollment;
+  f.chain.registered = 73n;
+  assert(await f.until(async () => (await saved()).enrollment.operations[0]!.receipt.blockNumber === "73"));
+  const moved = await saved(), [after] = moved.enrollment.operations;
+  assert.deepEqual({ ...after, receipt: null }, { ...before, receipt: null }, "only the receipt can change");
+  assert.deepEqual({ ...moved, enrollment: null }, { ...first, enrollment: null });
+  assert.equal(f.snapshot().revision, f.view.revision);
+
+  f.chain.safe = 74n;
+  assert(await f.until(async () => (await f.ledger()).state === "consumed"));
+  assert.deepEqual(await f.ledger(), SETTLED);
+  assert.deepEqual(await saved(), moved);
+  assert.equal(f.chain.sends.length, 1);
+  assert(!f.requests.includes("/redeem"));
 });

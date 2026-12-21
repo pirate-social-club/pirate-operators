@@ -60,7 +60,7 @@ These steps can use the current block, but only for the first installation on a 
 | --- | --- |
 | Connect wallet, Approval 1 and Approval 2 | Until the installation is approved and registered |
 | Approval 3 | Until the registration itself is safe |
-| Approval 4 | The first activation only |
+| Approval 4 | The first activation only: until the registration is safe, then only to confirm the activation transaction itself until it is safe |
 | [Early registration export](#original-registration) | After verified registrar removal and before Approval 4 |
 
 A restart during this time keeps using the current block. Once the registration and the first activation are safe, restarts use the safe block again. Renewals, upgrades and later generations always use it.
@@ -76,7 +76,7 @@ Run `prompt` before the first two of these steps. `setup` does not predict them.
 3. The first transfer of network fees waits until the registration is safe. This applies only when the service funds the installation.
 4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. Keep the Wizard running until then, because [it does the settling read](enrollment-origin-cli.md). For a funded installation, keep the page open too.
 5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
-6. Cloud preflight and inspection need [the original registration at a fresh safe block](managed-install.md). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again.
+6. Cloud preflight and inspection need the original registration at a fresh safe block unless the config sets [`confirmation` to `included`](managed-install.md#continue-after-inclusion). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again. After the first successful `health`, inspection always needs safe.
 7. [Dance contract verification](launch-contracts.md) needs a fresh safe block that covers both Learning and Dance. There is no `included` option for Dance.
 8. The public site shows only safe state.
 
@@ -113,19 +113,31 @@ Visitors to the public site can see “The network is confirming this community�
 
 ### If the authorization block is replaced
 
-The signed installation plan keeps the number and hash of the block that was checked at Approval 2. The host compares that hash when it resumes setup and when it starts the community. If the network has replaced the block, the check fails with `install_chain_reorganized`. A newer block does not clear the failure, and neither does a safe registration.
+The signed installation plan keeps the number and hash of the block that was checked at Approval 2. The host compares that hash when it resumes setup and when it starts the community. The plan never changes.
 
-An open Wizard shows “Setup stopped” with “The network replaced a block that this installation was checked against.” A restarted Wizard makes the same check and can fail before it opens. The host start log does not print it. That log shows a step ending in `-enrollment` with the error `unknown`.
+If the network has replaced the block, the host looks for this plan's own registration. If the registration is on the replacement chain, setup continues without a new approval. It uses the current block until the registration is safe, then the safe block. The Wizard saves the new block of the registration at its next status read, within 30 seconds.
+
+If the registration is not on the replacement chain, the check fails with `install_chain_reorganized`. The old approval is not used for a new registration. The failure clears only when the same transaction is included again. The rest of this section is about that case.
+
+An open Wizard shows “Setup stopped” with “The network replaced a block that this installation was checked against.” A restarted Wizard makes the same check and can fail before it opens. The host start log does not print that text. The log shows a step ending in `-enrollment` with the error `install_chain_reorganized`.
 
 The same message can appear once if the chain moves during a read. Choose Try again once. If the message returns, stop.
 
 1. Do not approve again, register again or delete the plan.
 2. Keep `web2-original.json`, `web2-wizard-original.json`, the transaction hash, the receipt and the registrar journal.
 3. Ask the reviewer to compare the replacement blocks with the registrar record.
-4. If the registration was consumed, keep this installation and reconcile it in place.
+4. If the registration was sent, keep this installation. [The registrar record](enrollment-origin-cli.md) shows whether the transaction was included again.
 5. Consider a clean directory only if the registration was never consumed and no send is unresolved.
 
 No command repairs the plan or accepts the new block. [Managed installation](managed-install.md) has the same rule for a replaced registration block.
+
+### If the activation block is replaced
+
+The host keeps the signed activation record from Approval 4. It names one transaction. While the Wizard is open, it checks that transaction every 30 seconds until it is safe.
+
+If the network loses the transaction, the Wizard returns to waiting and offers the same signed transaction again. Do not approve a second one. The community waits at startup for the same transaction. When it is included again, activation completes with the same record.
+
+If the transaction is included again but fails, the Wizard shows `web2_activation_transaction_reverted` and the community does not start with `web2_activation_receipt_mismatch`. No command replaces the activation record. Keep the installation and ask the reviewer.
 
 ## Digests
 

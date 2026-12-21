@@ -944,3 +944,17 @@ test("stale beyond full 600_000ms wait budget ends in named 503 web2_waiting_net
   assert.deepEqual(resumed, { resumed: true });
   assert.equal(resumedAttempts, 1);
 });
+
+test("startup waits for a lost first activation, but not for one that failed or was replaced", async () => {
+  const start = async (code: string) => {
+    let attempts = 0;
+    const result = web2Launch.waitForFreshWeb2Enrollment(async () => {
+      if (++attempts < 3) throw new CommunityError(code, 503);
+      return "started";
+    }, { pollIntervalMs: 5_000, maxWaitMs: 60_000, nowMs: () => 0, sleep: async () => {} });
+    return { result: await result.catch((error: CommunityError) => error.code), attempts };
+  };
+  assert.deepEqual(await start("web2_activation_transaction_pending"), { result: "started", attempts: 3 });
+  for (const code of ["web2_activation_receipt_mismatch", "install_chain_reorganized"])
+    assert.deepEqual(await start(code), { result: code, attempts: 1 });
+});

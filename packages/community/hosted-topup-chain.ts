@@ -29,7 +29,7 @@ import {
   getOperation,
   persistSigned,
   reserveOperation,
-  rememberRegistration,
+  reviseRegistration,
   settleOperation,
   requireActive,
   type HostedOperation,
@@ -215,6 +215,12 @@ function extraFee(raw: unknown, p: HostedPolicy): bigint {
   );
   return fee;
 }
+/** An inclusion saved before safe may move only when its own block is gone.
+ * A height the endpoint cannot answer proves nothing and stops here. */
+async function inclusionReplaced(client: HostedRuntime["client"], saved: string) {
+  const { blockNumber, blockHash } = JSON.parse(saved) as { blockNumber: string; blockHash: Hex };
+  return (await client.getBlock({ blockNumber: BigInt(blockNumber) })).hash !== blockHash;
+}
 export async function reconcileHostedOperation(
   r: HostedRuntime,
   e: Enrollment,
@@ -233,8 +239,10 @@ export async function reconcileHostedOperation(
     receipt = await r.client.getTransactionReceipt({ hash: op.tx_hash! });
   } catch (error) {
     if (error instanceof TransactionReceiptNotFoundError) {
-      insist(op.state === "dispatched" && op.receipt === null, "settled_receipt_unavailable", 503);
-      return op;
+      insist(op.state === "dispatched" && (op.receipt === null || await inclusionReplaced(r.client, op.receipt)),
+        "settled_receipt_unavailable", 503);
+      if (op.receipt !== null) await reviseRegistration(r.db, op, null);
+      return { ...op, receipt: null } satisfies HostedOperation;
     }
     throw error;
   }
@@ -312,7 +320,10 @@ export async function reconcileHostedOperation(
   };
   const body = canonical(evidence);
   insist(cost <= wei(op.reservation), "receipt_exceeds_reserved_budget", 503);
-  insist(op.receipt === null || op.receipt === body, "hosted_settlement_conflict", 503);
+  // Before safe the saved receipt is provisional. The same transaction may
+  // have moved to another block. A settled receipt never changes.
+  insist(op.receipt === null || op.receipt === body ||
+    op.state === "dispatched" && await inclusionReplaced(r.client, op.receipt), "hosted_settlement_conflict", 503);
   // If the safe tag is old or unavailable, only setup can advance. A later
   // status read performs the full settlement against the same receipt.
   const safe = setup ? await safeView(r.client, r.policy, r.now).catch(() => null) : head;
@@ -330,7 +341,7 @@ export async function reconcileHostedOperation(
   );
   assertFreshBlock(head, r.policy, r.now());
   if (setup && !settle) {
-    if (op.receipt === null) await rememberRegistration(r.db, op, body);
+    if (op.receipt !== body) await reviseRegistration(r.db, op, body);
     // This result describes the Directory action. The stored operation is
     // still dispatched. Funding reads that stored operation in settle mode.
     // Only the response carries the pending flag. The persisted receipt

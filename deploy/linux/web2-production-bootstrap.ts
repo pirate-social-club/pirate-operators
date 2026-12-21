@@ -481,6 +481,9 @@ export async function createProductionWeb2BootstrapInputs(
         throw new CommunityError("web2_private_practice_activation_changed", 409);
       }
     }
+    // The first activation reads the current block only while the registration
+    // is still confirming, or while this exact transaction is ahead of safe.
+    // A dormant template on a settled host uses safe like every later read.
     async function firstActivation(hash?: Hex) {
       if (bindingPolicy.generation !== 1 || bindingPolicy.privatePractice ||
           !bindingPolicy.privatePracticeTemplate) return false;
@@ -488,15 +491,15 @@ export async function createProductionWeb2BootstrapInputs(
       if ((plan && plan.generation !== 1) || await readVerifiedCompletedWeb2Upgrade({
         policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
       })) return false;
-      let raw: string;
+      let raw = "";
       try {
         raw = await readPrivateText(privatePracticeActivationFile);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-        throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       // Plan signing permits a private, zero-byte slot for a dormant template.
-      if (raw.length === 0) return true;
+      if (raw.length === 0)
+        return await initialSetupPending() || Boolean(hash && await pendingWeb2Activation(client, hash));
       if (!plan || !hash) return false;
       const retained = verifiedPracticeActivation(raw, plan);
       return retained.configurationRevision === 2 && retained.activationTransactionHash === hash &&

@@ -57,6 +57,7 @@ import {
   type Web2PrivatePracticePolicySelection,
 } from "../../../deploy/linux/web2-private-practice-release.ts";
 import { checkedCommunityActivationBatch } from "../src/web2-moss-window.ts";
+import { resendActivationTransaction, retainActivationTransaction } from "./web2-activation-transaction.ts";
 
 export interface Web2ActivationSidecar {
   schema: "pirate.web2-activation-sidecar/1";
@@ -743,6 +744,16 @@ export async function createWeb2ActivationSetup(
     return evidenceLog;
   }
 
+  /** Safe does not hold this community's records yet. Anything else is a fault. */
+  function missingAtSafe(error: unknown) {
+    const revert = error instanceof BaseError
+      ? error.walk(part => part instanceof ContractFunctionRevertedError) : undefined;
+    return (revert instanceof ContractFunctionRevertedError &&
+        revert.data?.errorName === "UnknownCommunity") ||
+      (error instanceof CommunityError &&
+        ["directory_not_confirmed", "configuration_history_missing"].includes(error.code));
+  }
+
   // When a signed activation outlives the browser reply, a lagging safe
   // reader can see revision one or no community at all. A newer canonical
   // record can explain the delay. It must not supply the missing authority.
@@ -765,13 +776,7 @@ export async function createWeb2ActivationSetup(
     try {
       stable = await readAt("safe");
     } catch (error) {
-      const revert = error instanceof BaseError
-        ? error.walk(part => part instanceof ContractFunctionRevertedError) : undefined;
-      const missing = (revert instanceof ContractFunctionRevertedError &&
-          revert.data?.errorName === "UnknownCommunity") ||
-        (error instanceof CommunityError &&
-          ["directory_not_confirmed", "configuration_history_missing"].includes(error.code));
-      if (!missing) throw error;
+      if (!missingAtSafe(error)) throw error;
       const safe = await authority.client.getBlock({ blockTag: "safe" });
       const current = await readAt("latest", true).catch(() => null);
       if (current?.eligibility.status === "available" && current.history[0] &&
@@ -1215,6 +1220,7 @@ export async function createWeb2ActivationSetup(
       activationPending: true,
     };
     await journal.save(confirmed);
+    if (host.firstActivation) await retainActivationTransaction(directory, chain.client, txHash);
     await input.checkActivationAdmission?.();
     const activationDigest = await host.activate(
       {
@@ -1428,6 +1434,7 @@ export async function createWeb2ActivationSetup(
               activationPending: true,
             });
           }
+          if (host.firstActivation) await resendActivationTransaction(directory, chain.client, txHash);
           return;
         }
       }
@@ -1438,8 +1445,40 @@ export async function createWeb2ActivationSetup(
     insist(false, "unknown_web2_action", 404);
   }
 
+  /** Whether an accepted first activation is safe, still confirming, or gone.
+   * Its signed record names one transaction, and only that one can settle it. */
+  async function confirmation(draft: LinuxWeb2Draft): Promise<"settled" | "confirming" | "lost"> {
+    const saved = journal.value;
+    if (!host?.firstActivation || !chain || !saved?.live || !saved.transactionHash) return "settled";
+    try {
+      return await host.firstActivation(saved.transactionHash) ? "confirming" : "settled";
+    } catch (error) {
+      if (!(error instanceof CommunityError) ||
+        !["web2_activation_transaction_pending", "web2_activation_receipt_mismatch"].includes(error.code)) throw error;
+    }
+    // A provider can forget an old receipt. Safe history still has the revision.
+    const targets = resolveTargets(draft);
+    try {
+      const read = await readWeb2Community(chain.client, targets.profile,
+        { now: chain.now, maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds }, chain.send, chain.cache);
+      return read.config.configurationRevision >= 2 ? "settled" : "lost";
+    } catch (error) {
+      if (missingAtSafe(error)) return "lost";
+      throw error;
+    }
+  }
+
+  /** Wait for the same transaction again. The host keeps its signed record, so
+   * completing it a second time changes nothing there. */
+  async function reopen() {
+    const saved = journal.value;
+    if (saved?.live) await journal.save({ ...saved, confirmedOnChain: false, activationPending: true, live: false });
+  }
+
   return {
     snapshot,
     act,
+    confirmation,
+    reopen,
   };
 }

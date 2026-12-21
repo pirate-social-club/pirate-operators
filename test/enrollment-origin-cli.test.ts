@@ -224,6 +224,7 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     const prepared = await f.prepare(selection);
     assert.equal((await execute("arm-service")).phase, "armed");
     f.state.heldSafe = `0x${(await f.local.getBlock()).number.toString(16)}`;
+    const parent = await f.rpc("evm_snapshot", []);
     assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 200);
     await f.mine();
     assert.equal((await f.post("/status", prepared.auth)).status, 200);
@@ -245,6 +246,20 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     await assert.rejects(execute("observe-inclusion"));
     f.state.changeBlockHash = false;
     assert.deepEqual((await allOperations(f.db, prepared.e.id))[0], before);
+    // The same transaction moves to another block before safe. The first
+    // witness stays, and the next one follows only after the ledger moved.
+    const first = await readFile(join(directory, "inclusion.json"), "utf8");
+    await f.fork(parent, 4, [before.raw]);
+    await assert.rejects(execute("observe-inclusion"), /registration_receipt_changed/);
+    assert.equal((await f.post("/status", prepared.auth)).status, 200);
+    const moved = await execute("observe-inclusion");
+    assert.equal(moved.inclusionFile, "inclusion-2.json");
+    assert.equal((await execute("observe-inclusion")).inclusionFile, "inclusion-2.json");
+    const successor = JSON.parse(await readFile(join(directory, "inclusion-2.json"), "utf8"));
+    assert.notEqual(successor.blockHash, proof.blockHash);
+    assert.deepEqual({ ...successor, blockHash: proof.blockHash, blockNumber: proof.blockNumber }, proof);
+    assert.equal(await readFile(join(directory, "inclusion.json"), "utf8"), first);
+    await f.rpc("anvil_mine", ["0x4"]);
     f.state.heldSafe = undefined;
     assert.equal((await f.post("/status", prepared.auth)).status, 200);
     const settled = await execute("observe");

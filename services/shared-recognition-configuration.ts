@@ -66,20 +66,20 @@ export async function readPinnedManagedCommunity(
   insist(original.transactionHash === r.registrationOriginal.transactionHash, "managed_registration_original_changed", 409);
   const policy = { now: () => BigInt(Math.floor(Date.now() / 1000)),
     maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) };
-  // Only initial setup can use inclusion. Once a fresh safe head covers
-  // this receipt, use the normal verified history. A failed Directory
-  // check never falls back to a different head or a previous result.
+  // Only initial setup can use inclusion, and only while the safe head is
+  // known to be behind this receipt. Once it covers the receipt, use the
+  // normal verified history, which refuses a stale safe head. A failed or
+  // empty safe read says nothing about the registration, so it never selects
+  // the current head.
   const initial = options?.initialSetup === true ? await Promise.all([
     observeWeb2Registration(client, original, "latest"),
-    client.getBlock({ blockTag: "safe" }).catch(() => null),
+    client.getBlock({ blockTag: "safe" }),
   ]) : null;
   let provisional = false;
   if (initial) {
     const [included, safe] = initial;
-    insist(included.status === "consumed", "managed_registration_not_safe", 503);
-    const now = policy.now();
-    provisional = !safe || safe.number == null || safe.number < included.receipt.blockNumber ||
-      safe.timestamp > now || now - safe.timestamp > policy.maxSafeBlockAgeSeconds;
+    insist(included.status === "consumed" && safe.number !== null, "managed_registration_not_safe", 503);
+    provisional = safe.number < included.receipt.blockNumber;
   }
   const [observedResult, readResult] = await Promise.allSettled([
     initial?.[0] ?? observeWeb2Registration(client, original),

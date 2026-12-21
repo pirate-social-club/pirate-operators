@@ -36,7 +36,7 @@ import {
   type Web2PublishingInputs,
   type Web2PublishingView,
 } from "./web2-publishing-setup.ts";
-import { createRegistrationSettlement } from "./web2-settlement.ts";
+import { createBackgroundRead, createRegistrationSettlement } from "./web2-settlement.ts";
 import { requireWeb2ActivationCommunity } from "./web2-activation-community.ts";
 import {
   createWeb2ActivationSetup,
@@ -392,7 +392,26 @@ export async function createWeb2Setup(
   const settlement = createRegistrationSettlement(async () => {
     insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
     return registrar.status(journal.prepared, journal.controllerSignature);
-  }, input.settlementReadMs);
+  }, input.settlementReadMs, async (status) => {
+    // The registrar can report the same transaction in another block until it
+    // settles. Without this, the journal would keep a block that is gone.
+    // The operator's revision and the signed installation draft stay the same.
+    const saved = registrationOf(journal), now = registrationOf({ enrollment: status });
+    if (!saved?.receipt || !now?.receipt || now.transactionHash !== saved.transactionHash ||
+      (now.state === saved.state && canonical(now.receipt) === canonical(saved.receipt))) return;
+    insist(!busy && !reopenRequired && journal.enrollment, "web2_revision_changed", 409);
+    busy = true;
+    try {
+      const enrollment = { ...journal.enrollment, operations: journal.enrollment.operations.map((op) =>
+        op.kind === "registration" ? now : op) };
+      const saving = save({ ...journal, enrollment });
+      active = saving.catch(() => {});
+      await saving;
+      journal.enrollment = enrollment;
+    } finally {
+      busy = false;
+    }
+  });
   const unfunded = () =>
     journal.prepared !== null && parseEnrollment(journal.prepared.enrollment).allowanceId === null;
   // A funded status keeps the flag: its page waits on it before funding.
@@ -462,6 +481,26 @@ export async function createWeb2Setup(
       return { restartElapsedMs };
     },
   });
+  // An accepted activation stays under observation until safe covers it. If
+  // its block is replaced, the page returns to waiting for that transaction.
+  const activationWatch = createBackgroundRead(async () => {
+    const state = await activation.confirmation(enrollmentDraft());
+    if (state === "settled") return;
+    if (state === "lost") {
+      insist(!busy && !reopenRequired, "web2_revision_changed", 409);
+      busy = true;
+      try {
+        const saving = activation.reopen();
+        active = saving.catch(() => {});
+        await saving;
+      } finally {
+        busy = false;
+      }
+      return;
+    }
+    activationWatch.schedule();
+  }, input.settlementReadMs);
+  if (activation.snapshot()?.live) activationWatch.schedule();
   const serverPublisher = input.publisherProof
     ? await input.publisherProof.selected()
     : null;
@@ -1256,6 +1295,7 @@ export async function createWeb2Setup(
         if (action !== "activation-reconcile") await requireVerifiedSpeech();
         const draft = enrollmentDraft();
         await activation.act(action, body, draft);
+        if (activation.snapshot()?.live) activationWatch.schedule();
       } else if (
         action === "installation-prepare" ||
         action === "install" ||
@@ -1712,6 +1752,7 @@ export async function createWeb2Setup(
     },
     async settled() {
       settlement.stop();
+      activationWatch.stop();
       await active;
     },
   };

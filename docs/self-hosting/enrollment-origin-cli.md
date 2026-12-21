@@ -95,7 +95,7 @@ run the following read against the same journal.
 node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
 ```
 
-Only `included` with `inclusion.json` permits the [early registration export](launch-commands.md#original-registration).
+Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`. It is `inclusion.json` unless the network moved the registration to another block.
 The command checks the live disarmed version, the sole reviewed nonce,
 the primary ledger receipt and the canonical transaction and events.
 It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
@@ -114,12 +114,19 @@ Wizard before or together with the enrollment service, because an older Wizard
 saves the pending flag in its journal. Keep both records. An inclusion witness
 does not authorize funding, a second registration or a new nonce.
 
-If the block that held the registration is replaced, the saved receipt no
-longer matches and the reservation cannot settle. The command can report
-`registration_receipt_changed`, or `observe` can stay at `dispatched` after
-a status read at a later safe block. Stop and keep the journal. Do not arm
-again. Follow the steps for
-[a replaced block](launch-commands.md#if-the-authorization-block-is-replaced).
+If the block that held the registration is replaced before it is safe, the
+same transaction can be included again in another block. Do not arm again.
+The next authenticated status read saves the new block. Until then
+`observe-inclusion` reports `registration_receipt_changed`. Repeat it after
+that read. It keeps the earlier witness and writes `inclusion-2.json` for the
+new block. It refuses when the earlier block is still part of the chain or
+when anything except the block changed. Repeat the export with the new file.
+
+If the replacement chain does not contain the transaction, status returns to
+`dispatched` with no receipt. The gas stays reserved. With
+`maxBroadcastAttempts` set to 1 the service does not send the transaction
+again. Keep the journal and ask the reviewer. Do not arm again and do not use
+a new nonce. A receipt that was settled at a safe block never changes.
 
 ## Interrupted work
 

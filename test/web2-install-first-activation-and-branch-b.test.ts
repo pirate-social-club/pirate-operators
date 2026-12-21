@@ -309,6 +309,8 @@ async function startAnvil(chainId = CHAIN_ID) {
   }
   // Expose the same frozen safe head to the Wizard and every host RPC client.
   let safeTag = "latest";
+  // A provider that has forgotten one receipt.
+  const forgotten = { hash: undefined as Hex | undefined, reads: 0 };
   const proxy = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
@@ -316,6 +318,12 @@ async function startAnvil(chainId = CHAIN_ID) {
       const body = Buffer.concat(chunks)
         .toString("utf8")
         .replaceAll('"safe"', JSON.stringify(safeTag));
+      if (forgotten.hash && body.includes("eth_getTransactionReceipt") && body.includes(forgotten.hash)) {
+        forgotten.reads++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: null }));
+        return;
+      }
       void fetch(rawRpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -341,7 +349,10 @@ async function startAnvil(chainId = CHAIN_ID) {
   return {
     rpcUrl,
     rpc,
-    freezeSafe(freeze: boolean) { safeTag = freeze ? "0x0" : "latest"; },
+    forgotten,
+    freezeSafe(freeze: boolean | bigint) {
+      safeTag = freeze === false ? "latest" : `0x${(freeze === true ? 0n : freeze).toString(16)}`;
+    },
     async mineSync(blocks = 2) {
       for (let i = 0; i < blocks; i++) {
         await rpc("evm_mine", []);
@@ -1790,6 +1801,8 @@ for (const [quicknet, live, paid, emptySlot] of [
     await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actPrep.snapshot()!;
     assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
+    const beforeActivation = await ctx.client.getBlockNumber();
+    const fork = await anvil.rpc("evm_snapshot", []);
 
     const publishTxHash = await ctx.controllerWallet.sendTransaction({
       to: preparedAct.batch.calls[0].address,
@@ -1904,6 +1917,7 @@ for (const [quicknet, live, paid, emptySlot] of [
     const openWizardHttp = async (plan: Web2InstallPlan) => {
       const port = await pickFreePort();
       const rt = await prod.createWizard({
+        ...{ settlementReadMs: 40 },
         directory: wizardDir,
         dist: distDir,
         authorization: { authorize: async () => {} },
@@ -1993,8 +2007,18 @@ for (const [quicknet, live, paid, emptySlot] of [
         { mode: 0o600, flag: "wx" });
       assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
     }
+    // The registration is safe and only the activation is not.
+    if (quicknet) anvil.freezeSafe(beforeActivation);
     const w1 = await openWizardHttp(installFirstPlan);
     try {
+      if (quicknet) {
+        // Without the transaction, a settled host does not use the current block.
+        const unnamed = await w1.post("activation-reconcile");
+        assert.equal(unnamed.status, 503);
+        assert.equal(unnamed.json.code, "web2_activation_safe_block_pending");
+        assert.equal(await readFile(activationPath, "utf8"), pendingBytes);
+        assert.equal(runtimeActivateCalls, 0);
+      }
       const confirmRes = await w1.post("activation-confirm", {
         transactionHash: publishTxHash.toLowerCase(),
         requestDigest: preparedAct.requestDigest,
@@ -2005,9 +2029,8 @@ for (const [quicknet, live, paid, emptySlot] of [
         `install-first activation-confirm must succeed, got ${confirmRes.status}: ${JSON.stringify(confirmRes.json)}`,
       );
       assert.equal(runtimeActivateCalls, 1);
-      if (!quicknet) {
-        assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
-      }
+      assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, quicknet ? beforeActivation : 0n);
+      if (quicknet) anvil.freezeSafe(false);
 
       const ppActFile = join(
         admissionDir,
@@ -2178,6 +2201,55 @@ for (const [quicknet, live, paid, emptySlot] of [
       await w1.rt.close();
     }
 
+    if (emptySlot) {
+      const accepted = await readFile(activationPath, "utf8");
+      const record = join(admissionDir, "web2-private-practice-activation.json");
+      const signed = await readFile(record, "utf8");
+      const sidecar = async () => JSON.parse(await readFile(activationPath, "utf8")) as {
+        live: boolean; activationPending: boolean; confirmedOnChain: boolean; transactionHash: Hex };
+      const until = async (ready: () => Promise<boolean>) => {
+        for (const end = Date.now() + 10_000; Date.now() < end; await new Promise(r => setTimeout(r, 25)))
+          if (await ready()) return true;
+        return false;
+      };
+      const danceRaw = await anvil.rpc("eth_getRawTransactionByHash", [danceTxHash]);
+      const w = await openWizardHttp(installFirstPlan);
+      try {
+        // The network replaces the activation's block and loses the transaction.
+        assert.equal(await anvil.rpc("evm_revert", [fork]), true);
+        await anvil.mineSync(4);
+        assert(await until(async () => !(await sidecar()).live));
+        assert.deepEqual(await sidecar(), { ...JSON.parse(accepted),
+          live: false, activationPending: true, confirmedOnChain: false });
+        assert.equal(await readFile(record, "utf8"), signed);
+        assert.equal(runtimeActivateCalls, 1);
+        // The next status read offers the owner's same signed transaction again.
+        assert.equal((await w.post("activation-reconcile")).status, 200);
+        assert.equal((await ctx.client.waitForTransactionReceipt({ hash: publishTxHash })).status, "success");
+        assert.equal(await anvil.rpc("eth_sendRawTransaction", [danceRaw]), danceTxHash);
+        await anvil.mineSync(2);
+        assert.equal((await w.post("activation-reconcile")).status, 200);
+        assert.equal(await readFile(activationPath, "utf8"), accepted);
+        assert.equal(await readFile(record, "utf8"), signed);
+        assert.equal(runtimeActivateCalls, 2);
+        // Once safe holds the revision, a forgotten receipt cannot undo it.
+        anvil.freezeSafe(false);
+        anvil.forgotten.hash = publishTxHash;
+        const restarted = await openWizardHttp(installFirstPlan);
+        try {
+          assert(await until(async () => anvil.forgotten.reads > 0));
+          await new Promise(r => setTimeout(r, 400));
+          assert.equal(await readFile(activationPath, "utf8"), accepted);
+        } finally {
+          await restarted.rt.close();
+        }
+      } finally {
+        await w.rt.close();
+        anvil.forgotten.hash = undefined;
+        anvil.freezeSafe(true);
+        runtimeActivateCalls = 1;
+      }
+    }
     if (!quicknet) {
       const liveBytes = await readFile(activationPath, "utf8");
       const live = await openWizardHttp(installFirstPlan);

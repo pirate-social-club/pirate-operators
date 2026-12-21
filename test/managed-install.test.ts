@@ -18,6 +18,7 @@ import { launchManagedMachine, type MachinePorts } from "../harness/managed-mach
 import { executeManagedWeb2Deploy, loadManagedWeb2Package, provisionManagedWeb2Journals,
   recoverManagedWeb2Deployment, verifyManagedWeb2PublishingReady } from "../harness/managed-web2-operations.ts";
 import { runInstallation, type InstallConfig, type InstallPorts } from "../harness/managed-install.ts";
+import { checkCommunity } from "../harness/managed-install-cloud.ts";
 import { deliver, type Recipient } from "../harness/managed-install-host.ts";
 import { installationEntryPoints, packageClosure } from "../harness/linux-full-target/build-local-installation.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
@@ -166,6 +167,9 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   t.after(() => rm(root, { recursive: true, force: true }));
   const f = await managedServicesFixture({ deferredOriginal: true, typedOwnerAuthorization: true });
   t.after(() => f.close());
+  // The registration is included but stays ahead of safe for all of setup.
+  const registered = await f.chain.client.getTransactionReceipt({ hash: f.chain.original.transactionHash });
+  await f.chain.holdSafe(registered.blockNumber - 1n);
   const host = await f.linuxInputs(), r = f.registration, prefix = "pirate-install-test";
   const pkg = await managedWeb2ServicesPackage({
     ...f.packageInputs(), prefix, planId: hashText("create stack"),
@@ -197,6 +201,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     planId: "install", planDigest: canonicalDigest({ plan: "install" }), draftDigest: hashText("draft"),
     custody: { bindingDigest: hashJson(pkg.profile.recognition.body.binding), writers: [prefix + "-recognition"],
       inventoryDigest: hashJson(inventory) },
+    confirmation: "included",
   };
   const worker = (i: number) => ({
     name: prefix + (i ? "-recognition" : ""), versionId: "revision-" + i,
@@ -214,7 +219,14 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   let dispatched = 0, loseReadiness = false;
   const ports: InstallPorts = {
     async deploy() { dispatched++; throw Error("lost reply"); },
-    async inspect() { return { readback: rb, publishingDb: f.db, recognitionDb }; },
+    // The real community check, with a simulated readback of the resources.
+    async inspect(loaded, confirmation) {
+      // Nothing else mines here. Keep the head fresh on a slow machine.
+      const head = await f.chain.client.getBlock({ blockTag: "latest" });
+      if (Date.now() / 1000 - Number(head.timestamp) > 400) await f.chain.rpc("evm_mine");
+      await checkCommunity(loaded, confirmation);
+      return { readback: rb, publishingDb: f.db, recognitionDb };
+    },
     async transport(request) {
       if (loseReadiness) throw Error("interrupted after provisioning");
       if (new URL(request.url).origin === r.serviceOrigin) return host.transport(request);
@@ -543,6 +555,13 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   assert.equal(ready.selectionDigest, selection.selectionDigest);
   assert.equal(ready.admissionReference, r.admissionReference);
   assert.equal(ready.serviceProfileHash, pkg.profileHash);
+  // Setup has ended. The same config now needs a safe registration.
+  const receiptBytes = await readFile(join(stateDir, "publishing-ready.json"));
+  for (const action of ["recover", "health"])
+    await assert.rejects(run(action), { code: "managed_registration_not_safe" });
+  assert.deepEqual(await readFile(join(stateDir, "publishing-ready.json")), receiptBytes);
+  f.chain.releaseSafe();
+  assert.equal((await run("recover")).action, "recover");
   assert.equal((await run("health")).action, "health");
   assert.equal(f.attachCalls(), 1);
   await save("web2-publishing-activation-applied", { ...applied, activationDigest: "stale" });

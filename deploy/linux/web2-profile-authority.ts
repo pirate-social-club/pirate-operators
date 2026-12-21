@@ -154,6 +154,10 @@ export interface Web2ChainAuthority {
   /** Only for the first, signed revision-two setup transition. Registration
    * and grant verification remain independently anchored to their own view. */
   activationTransaction?: Hex;
+  /** The retained receipt was recorded on inclusion, so the network may have
+   * moved the same transaction since. A receipt recorded at safe never sets
+   * this. See registrationRecordedOnInclusion. */
+  registrationMayMove?: boolean;
 }
 // Only a safe read may produce a safeBlock. Already signed installations
 // retain their original fields. New setup records explicitly name inclusion.
@@ -343,6 +347,20 @@ export function readWeb2InstallationDirectory(
   );
 }
 
+async function registrationBlockReplaced(client: PublicClient, witness: Record<string, unknown>) {
+  if (typeof witness.blockNumber !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(witness.blockNumber) ||
+      typeof witness.blockHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(witness.blockHash)) return false;
+  const block = await client.getBlock({ blockNumber: BigInt(witness.blockNumber) }).catch(() => null);
+  return typeof block?.hash === "string" && block.hash !== witness.blockHash.toLowerCase();
+}
+
+/** A first plan signed after inclusion keeps that receipt unchanged for good.
+ * It names the transaction. It does not pin a settled block. */
+export function registrationRecordedOnInclusion(plan: Web2InstallPlan | null | undefined) {
+  return plan?.generation === 1 && "includedBlock" in plan.enrollment &&
+    plan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1";
+}
+
 /** Reconstruct the genuine signed chain transaction using its signature fields.
  * This reuses the owning registration authenticator, not the JSON status receipt. */
 export async function authenticateWeb2Enrollment(
@@ -387,11 +405,16 @@ export async function authenticateWeb2Enrollment(
   // Recovery obtains these pins from the same canonical event and receipt
   // as the transaction. A public locator or a marker cannot stand in for them.
   const witness = object(original.receipt);
+  const unmoved = witness.blockHash === receipt.blockHash &&
+    witness.blockNumber === String(receipt.blockNumber) &&
+    (!Object.hasOwn(witness, "transactionIndex") || witness.transactionIndex === receipt.transactionIndex);
+  // Before safe, and for evidence recorded then, only the block may differ,
+  // and only once the recorded block is gone. Everything below still has to
+  // authenticate this exact signed transaction in its present block.
   insist(
     witness.transactionHash === expectedHash &&
-      witness.blockHash === receipt.blockHash &&
-      witness.blockNumber === String(receipt.blockNumber) &&
-      (!Object.hasOwn(witness, "transactionIndex") || witness.transactionIndex === receipt.transactionIndex),
+      (unmoved || ((authority.initialSetup || authority.registrationMayMove) &&
+        await registrationBlockReplaced(authority.client, witness))),
     "install_chain_reorganized",
     503,
   );
@@ -945,35 +968,53 @@ export async function authenticateWeb2InstallEnrollment(
   }
 }
 
-/** A retained inclusion is provisional only until safe covers that exact
- * block. A replaced block needs reconciliation, even if the tip moved on. */
+/** A retained inclusion is provisional only until safe covers the registration.
+ * The signed plan is never changed. If its block was replaced, only its own
+ * registration can continue this setup: the same transaction in its present
+ * block, or this plan's exact binding. Without one, the approval is not used
+ * again and the plan needs reconciliation. */
 export async function pendingWeb2Setup(
   client: PublicClient,
   plan: Web2InstallPlan | null,
 ): Promise<boolean> {
   if (!plan) return true;
   if (plan.generation !== 1 || !("includedBlock" in plan.enrollment)) return false;
-  const height = BigInt(plan.enrollment.includedBlock);
+  const { enrollment } = plan;
+  const height = BigInt(enrollment.includedBlock);
   const [safe, original] = await Promise.all([
     client.getBlock({ blockTag: "safe" }),
     client.getBlock({ blockNumber: height }),
   ]);
-  insist(typeof safe.number === "bigint" && safe.number >= 0n &&
-    original.number === height && original.hash === plan.enrollment.includedBlockHash,
+  insist(typeof safe.number === "bigint" && safe.number >= 0n && original.number === height,
     "install_chain_reorganized", 503);
-  if (safe.number < height) return true;
-  if (plan.enrollment.schema === "pirate.linux-web2-installation-authorization/1") {
-    // Installation-first plans record the authorization block. Registration
-    // can happen much later. V3 creates the exact binding at registration
-    // and never deletes it. Only its presence at safe can settle this plan.
-    const profile = parseWeb2ProfileDocument(plan.draft.deployment.directoryProfile);
-    const bound = await bindingPresent(client, profile, safe.number);
-    const canonical = await client.getBlock({ blockNumber: safe.number });
-    insist(canonical.hash === safe.hash && typeof safe.hash === "string",
+  const replaced = original.hash !== enrollment.includedBlockHash;
+  if (!replaced && safe.number < height) return true;
+  if (enrollment.schema === "pirate.linux-web2-enrollment-evidence/1") {
+    if (!replaced) return false;
+    const receipt = await client.getTransactionReceipt({ hash: enrollment.transactionHash }).catch((error) => {
+      if (error instanceof TransactionReceiptNotFoundError) return null;
+      throw error;
+    });
+    insist(receipt?.transactionHash === enrollment.transactionHash && receipt.status === "success" &&
+      (await client.getBlock({ blockNumber: receipt.blockNumber })).hash === receipt.blockHash,
       "install_chain_reorganized", 503);
-    return !bound;
+    return safe.number < receipt.blockNumber;
   }
-  return false;
+  // Installation-first plans record the authorization block. Registration
+  // can happen much later. V3 creates the exact binding at registration
+  // and never deletes it. Only its presence at safe can settle this plan.
+  const profile = parseWeb2ProfileDocument(plan.draft.deployment.directoryProfile);
+  async function boundAt(block: { number: bigint | null; hash: Hex | null }) {
+    insist(typeof block.number === "bigint" && typeof block.hash === "string", "install_chain_reorganized", 503);
+    const bound = await bindingPresent(client, profile, block.number);
+    insist((await client.getBlock({ blockNumber: block.number })).hash === block.hash,
+      "install_chain_reorganized", 503);
+    return bound;
+  }
+  if (safe.number >= profile.deploymentBlock && await boundAt(safe)) return false;
+  insist(!replaced || await boundAt(await client.getBlock({ blockTag: "latest" })),
+    "install_chain_reorganized", 503);
+  return true;
 }
 
 /** An approval has to be valid when the host signs an install plan for it.

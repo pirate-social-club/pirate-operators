@@ -14,7 +14,8 @@ import { spawn, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { createPublicClient, http, type PublicClient, type Hex } from "viem";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
-import { authenticateWeb2Enrollment, pendingWeb2Activation } from "../deploy/linux/web2-profile-authority.ts";
+import { authenticateWeb2Enrollment, pendingWeb2Activation, pendingWeb2Setup, registrationRecordedOnInclusion,
+  type Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
   installationAuthorityFixture,
   availablePort,
@@ -156,6 +157,79 @@ test("initial setup inclusion never supplies an ordinary safe installation check
   await assert.rejects(authenticateWeb2Enrollment(authority, pinned), /registration_not_safe/);
   f.chain.releaseSafe();
   assert.ok("safeBlock" in await authenticateWeb2Enrollment(authority, pinned));
+});
+
+test("a replaced block lets a first plan continue only with its own registration", async (t) => {
+  const f = await installationAuthorityFixture();
+  t.after(f.close);
+  const { chain } = f, { rawTransaction, transactionHash } = chain.original;
+  const client = createPublicClient({ transport: http(chain.deployment.rpcUrl, { retryCount: 0 }), cacheTime: 0 });
+  const authority = { ...f.authority, client };
+  const setup = { ...authority, initialSetup: true };
+  const receipt = await client.getTransactionReceipt({ hash: transactionHash });
+  const draft = structuredClone(f.draft);
+  draft.enrollment.operations[0]!.receipt = {
+    transactionHash, blockNumber: String(receipt.blockNumber), blockHash: receipt.blockHash,
+  };
+  await chain.holdSafe(receipt.blockNumber - 1n);
+  let parent = chain.beforeRegistration, balance = 1;
+  // Really replaces the registration's block. A balance keeps the hashes new.
+  async function fork(include: boolean) {
+    assert.equal(await chain.rpc("evm_revert", [parent]), true);
+    parent = await chain.rpc("evm_snapshot");
+    await chain.rpc("anvil_setBalance", ["0x" + "7".repeat(40), "0x" + (balance++).toString(16)]);
+    await chain.rpc("anvil_mine", ["0x3", "0x0"]);
+    if (include) {
+      await chain.rpc("eth_sendRawTransaction", [rawTransaction]);
+      await client.waitForTransactionReceipt({ hash: transactionHash });
+    }
+    await chain.rpc("anvil_mine", ["0x60", "0x0"]);
+  }
+  const plan = (enrollment: Web2InstallPlan["enrollment"]) =>
+    ({ generation: 1, enrollment, draft }) as unknown as Web2InstallPlan;
+
+  const early = plan(await authenticateWeb2Enrollment(setup, draft));
+  const signed = structuredClone(early);
+  assert.equal(await pendingWeb2Setup(client, early), true);
+  await fork(false);
+  await assert.rejects(pendingWeb2Setup(client, early), { code: "install_chain_reorganized" });
+  await assert.rejects(authenticateWeb2Enrollment(setup, draft), { code: "original_install_transaction_unavailable" });
+  await fork(true);
+  assert.equal(await pendingWeb2Setup(client, early), true);
+  const present = await client.getTransactionReceipt({ hash: transactionHash });
+  assert.notEqual(present.blockHash, receipt.blockHash);
+  const moved = await authenticateWeb2Enrollment(setup, draft);
+  assert.equal(moved.transactionHash, transactionHash);
+  assert.equal(moved.registrationBlockHash, present.blockHash);
+  // A recorded block that is still on the chain contradicts the receipt.
+  const contradicts = structuredClone(draft), other = await client.getBlock({ blockNumber: present.blockNumber + 1n });
+  contradicts.enrollment.operations[0]!.receipt = { transactionHash, blockNumber: String(other.number), blockHash: other.hash };
+  await assert.rejects(authenticateWeb2Enrollment(setup, contradicts), { code: "install_chain_reorganized" });
+
+  chain.releaseSafe();
+  assert.equal(await pendingWeb2Setup(client, early), false);
+  const settled = await authenticateWeb2Enrollment(
+    { ...authority, registrationMayMove: registrationRecordedOnInclusion(early) }, draft);
+  assert.ok("safeBlock" in settled);
+  assert.deepEqual(early, signed);
+  // Evidence recorded at safe keeps its exact block, also for the same transaction.
+  assert.equal(registrationRecordedOnInclusion(plan(settled)), false);
+  await assert.rejects(authenticateWeb2Enrollment(authority, draft), { code: "install_chain_reorganized" });
+
+  // An installation-first plan names the approval block, not a registration.
+  await fork(false);
+  await chain.holdSafe(receipt.blockNumber - 1n);
+  const anchor = await client.getBlock();
+  const approved = plan({ schema: "pirate.linux-web2-installation-authorization/1",
+    includedBlock: String(anchor.number), includedBlockHash: anchor.hash } as Web2InstallPlan["enrollment"]);
+  assert.equal(registrationRecordedOnInclusion(approved), false);
+  assert.equal(await pendingWeb2Setup(client, approved), true);
+  await fork(false);
+  await assert.rejects(pendingWeb2Setup(client, approved), { code: "install_chain_reorganized" });
+  await fork(true);
+  assert.equal(await pendingWeb2Setup(client, approved), true);
+  chain.releaseSafe();
+  assert.equal(await pendingWeb2Setup(client, approved), false);
 });
 
 test(

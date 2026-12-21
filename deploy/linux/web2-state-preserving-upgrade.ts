@@ -137,6 +137,7 @@ import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import { needsRegistrationWitness } from "./web2-plan-signing.ts";
 import {
   authenticateWeb2InstallEnrollment,
+  registrationRecordedOnInclusion,
   ownWeb2ChainAuthority,
   type Web2ChainAuthority,
   type Web2HostAdmission,
@@ -3377,6 +3378,7 @@ async function runWeb2StatePreservingUpgrade(
     {
       ...chain,
       initialSetup: false,
+      registrationMayMove: registrationRecordedOnInclusion(originalPlan),
       ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
     },
     originalPlan.draft,

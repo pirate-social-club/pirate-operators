@@ -547,16 +547,17 @@ export async function claimDispatch(
   return r.meta.changes === 1;
 }
 // A receipt seen before safe is a durable observation, never a settlement.
-// Keep the full reservation, fence a concurrent resend, and fail closed if a
-// fork changes this original. Only settleOperation can debit the budget.
-export async function rememberRegistration(
+// Keep the full reservation and fence a concurrent resend. The caller proves
+// that a fork replaced the receipt it read. Only that receipt is exchanged,
+// for this same signed transaction. Only settleOperation can debit the budget.
+export async function reviseRegistration(
   db: D1Database,
   op: HostedOperation,
-  receipt: string,
+  receipt: string | null,
 ) {
   await db.prepare(
-    "UPDATE hosted_operations SET receipt=? WHERE id=? AND kind='registration' AND state='dispatched' AND tx_hash=? AND receipt IS NULL",
-  ).bind(receipt, op.id, op.tx_hash).run();
+    "UPDATE hosted_operations SET receipt=? WHERE id=? AND kind='registration' AND state='dispatched' AND tx_hash=? AND receipt IS ?",
+  ).bind(receipt, op.id, op.tx_hash, op.receipt).run();
   const saved = await getOperation(db, op.id);
   insist(saved?.receipt === receipt && saved.tx_hash === op.tx_hash,
     "hosted_settlement_conflict", 503);
@@ -576,9 +577,9 @@ export async function settleOperation(
   const body = canonical(receipt);
   await db
     .prepare(
-      "UPDATE hosted_operations SET state=?,receipt=? WHERE id=? AND state='dispatched' AND tx_hash=? AND (receipt IS NULL OR receipt=?)",
+      "UPDATE hosted_operations SET state=?,receipt=? WHERE id=? AND state='dispatched' AND tx_hash=? AND (receipt IS NULL OR receipt IN(?,?))",
     )
-    .bind(state, body, op.id, op.tx_hash, body)
+    .bind(state, body, op.id, op.tx_hash, body, op.receipt ?? body)
     .run();
   const saved = (await getOperation(db, op.id))!;
   insist(

@@ -55,6 +55,7 @@ import {
   ownWeb2ChainAuthority,
   pendingWeb2Setup,
   pendingWeb2Activation,
+  registrationRecordedOnInclusion,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
   type Web2InstallPlan,
@@ -800,7 +801,8 @@ export async function createWeb2Installation(
     }
     let registrationWitness: Hex | undefined;
     const evidence = await authenticateWeb2InstallEnrollment(
-      { ...effectiveChain, initialSetup },
+      { ...effectiveChain, initialSetup,
+        registrationMayMove: registrationRecordedOnInclusion(originalPlan) },
       draft,
       (raw) => {
         if (needsRegistrationWitness(draft)) registrationWitness = raw;

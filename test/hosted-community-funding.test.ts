@@ -12,6 +12,8 @@ import {
   lower,
 } from "./fixtures/hosted-community-enrollment.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
+import { reconcileHostedOperation } from "../packages/community/hosted-topup-chain.ts";
+import { TransactionReceiptNotFoundError, type Hex } from "viem";
 
 async function enrolled(
   f: Awaited<ReturnType<typeof hostedFixture>>,
@@ -40,7 +42,6 @@ test("a second receipt cannot change the registration block, position, outcome o
   const { p } = await enrolled(f);
   const [op] = await allOperations(f.db, p.e.id);
   assert.ok(op && op.tx_hash);
-  const { reconcileHostedOperation } = await import("../packages/community/hosted-topup-chain.ts");
   const rpc = f.runtime.client;
   const raw = await rpc.request({ method: "eth_getTransactionReceipt", params: [op.tx_hash] });
   assert.ok(raw);
@@ -73,6 +74,76 @@ test("setup inclusion never authorizes a funded transfer or settles a reservatio
   assert.equal(confirmed?.tx_hash, held.tx_hash);
   assert.equal(confirmed?.receipt, held.receipt);
   assert.equal(f.state.sendCount, 1);
+});
+
+test("before safe the same registration may move to another block, then settles once and stays fixed", async (t) => {
+  const f = await hostedFixture();
+  t.after(() => f.close());
+  f.state.heldSafe = `0x${(await f.local.getBlock()).number.toString(16)}`;
+  let parent = await f.rpc("evm_snapshot", []);
+  const { p, body } = await enrolled(f);
+  const status = () => f.post("/status", p.auth);
+  const stored = async () => (await allOperations(f.db, p.e.id))[0]!;
+  const shown = (r: Awaited<ReturnType<typeof status>>) =>
+    (r.body.operations as { state: string; receipt: { blockHash: Hex } | null }[])[0]!;
+  assert.equal(shown(await status()).state, "consumed");
+  const first = await stored(), raw = first.raw!;
+  const block = (op: typeof first) => JSON.parse(op.receipt!) as { blockNumber: string; blockHash: Hex };
+  const budget = () => f.db.prepare("SELECT reserved,spent FROM spending_budgets WHERE scope=?")
+    .bind(`hosted:${f.policy.pilotId}:global`).first<{ reserved: string; spent: string }>();
+  const reserved = await budget();
+
+  // An endpoint that lost the receipt but still has its block is not a fork.
+  const missing = { ...f.runtime.client, getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+    throw new TransactionReceiptNotFoundError({ hash });
+  } } as unknown as typeof f.runtime.client;
+  await assert.rejects(reconcileHostedOperation({ ...f.runtime, client: missing }, p.e, first, "setup"),
+    { code: "settled_receipt_unavailable" });
+  assert.deepEqual(await stored(), first);
+
+  // Moved: only the block changes. No signature, send or budget follows.
+  parent = await f.fork(parent, 4, [raw]);
+  assert.equal(shown(await status()).state, "consumed");
+  const moved = await stored();
+  assert.notEqual(block(moved).blockHash, block(first).blockHash);
+  assert.deepEqual({ ...moved, receipt: first.receipt }, first);
+  await assert.rejects(reconcileHostedOperation(f.runtime, p.e, { ...first, tx_hash: "0x" + "9".repeat(64) as Hex }, "setup"));
+
+  // Shorter fork: the old height is unknown, which proves nothing.
+  parent = await f.fork(parent, 0);
+  assert(Number((await f.local.getBlock()).number) < Number(block(moved).blockNumber));
+  assert.notEqual((await status()).status, 200);
+  assert.deepEqual(await stored(), moved);
+  // Replaced without the transaction: pending again, still reserved.
+  parent = await f.fork(parent, 8);
+  assert.deepEqual([shown(await status()).state, shown(await status()).receipt], ["dispatched", null]);
+  assert.deepEqual({ ...await stored(), receipt: first.receipt }, first);
+  assert.deepEqual(await budget(), reserved);
+  assert.equal((await f.post("/initial-topup", body)).body.error, "safe_registration_required");
+
+  // It moves once more and the first read already finds it safe.
+  parent = await f.fork(parent, 4, [raw]);
+  assert.equal(shown(await status()).state, "consumed");
+  const recorded = await stored();
+  parent = await f.fork(parent, 12, [raw]);
+  await f.rpc("anvil_mine", ["0x4"]);
+  f.state.heldSafe = undefined;
+  assert.equal((await status()).status, 200);
+  const settled = await stored();
+  assert.equal(settled.state, "consumed");
+  assert.equal(settled.tx_hash, first.tx_hash);
+  assert.equal(block(settled).blockHash, (await f.local.getTransactionReceipt({ hash: first.tx_hash! })).blockHash);
+  assert.deepEqual(await budget(), { reserved: "0", spent: first.reservation });
+  assert.equal(f.state.sendCount, 1);
+  assert.equal(f.state.registrarSignatures, 1);
+
+  // A stale reader cannot replace settled evidence, and neither can a fork.
+  assert.equal(recorded.state, "dispatched");
+  await f.fork(parent, 20);
+  assert.notEqual((await status()).status, 200);
+  assert.deepEqual(await stored(), settled);
+  await assert.rejects(reconcileHostedOperation(f.runtime, p.e, recorded, "setup"));
+  assert.deepEqual(await stored(), settled);
 });
 
 test("initial topups meter exact receipt costs and permanently charge conservative bounds without duplicate transfers", async () => {

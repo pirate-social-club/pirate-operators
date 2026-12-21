@@ -362,6 +362,20 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       await pending.mine(rpc, { method: "anvil_mine", params: ["0x4"] }, expected);
       state.clock = Number((await local.getBlock()).timestamp) + 30;
     };
+    /** Really replace every block after `snapshot`. The raw transactions are
+     * included again, one block later than an unforked send would be. */
+    const fork = async (snapshot: unknown, blocks: number, raw: readonly Hex[] = []) => {
+      assert.equal(await rpc("evm_revert", [snapshot]), true);
+      const next = await rpc("evm_snapshot", []);
+      await rpc("anvil_mine", ["0x2"]);
+      for (const serializedTransaction of raw) {
+        const hash = await local.sendRawTransaction({ serializedTransaction });
+        assert.equal((await local.waitForTransactionReceipt({ hash })).status, "success");
+      }
+      if (blocks > 0) await rpc("anvil_mine", ["0x" + blocks.toString(16)]);
+      state.clock = Number((await local.getBlock()).timestamp) + 30;
+      return next;
+    };
     await mine();
     let db = await mf.getD1Database("DB");
     const sql = readFileSync(
@@ -750,6 +764,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       wallet,
       directory,
       accounts: { admin, registrar, funder, controller, publisher, stranger },
+      fork,
       mine,
       post,
       invite,

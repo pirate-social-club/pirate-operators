@@ -62,7 +62,7 @@ type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
 type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
-type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe };
+type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
 
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
@@ -140,8 +140,18 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     await check(closed);
     await remember("pending", { review, ...state.pending });
     await remember("original", { review, transactionHash: included.transactionHash });
-    await remember("inclusion", { review, ...included, disarmedVersionId: closed.versionId });
-    return { ...report("included"), pending: state.pending };
+    // Every witness is kept. A later one may only follow a replaced block of
+    // the same transaction. The last file is the current witness.
+    const witness = { review, ...included, disarmedVersionId: closed.versionId };
+    let name = "inclusion";
+    for (let n = 2, saved = await read<typeof witness>(name); saved && canonical(saved) !== canonical(witness); n++) {
+      insist(canonical({ ...saved, blockNumber: "", blockHash: "" }) === canonical({ ...witness, blockNumber: "", blockHash: "" }) &&
+        (await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
+        "origin_evidence_changed");
+      saved = await read<typeof witness>(name = "inclusion-" + n);
+    }
+    await remember(name, witness);
+    return { ...report("included"), pending: state.pending, inclusionFile: name + ".json" };
   }
   if (originalHash) {
     insist(action === "observe" && !started && !closing && !closed, "observe_original_only");

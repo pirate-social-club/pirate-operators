@@ -30,12 +30,18 @@ export interface InstallConfig {
   planDigest: string;
   draftDigest: Hex;
   custody: { bindingDigest: Hex; writers: string[]; inventoryDigest: Hex };
+  /** First installation only. Accept the original registration once it is
+   * included, until the first scoped health check succeeds. */
+  confirmation?: "included";
 }
 
+/** Omitted means that the registration must be safe. */
+export type SetupConfirmation = InstallConfig["confirmation"];
+
 export interface InstallPorts {
-  preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex): Promise<void>;
+  preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex, confirmation?: SetupConfirmation): Promise<void>;
   deploy(loaded: LoadedManagedWeb2Package, plan: ManagedWeb2PlanSummary): Promise<void>;
-  inspect(loaded: LoadedManagedWeb2Package): Promise<{
+  inspect(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation): Promise<{
     readback: ManagedWeb2DeploymentReadback; publishingDb: D1Database; recognitionDb: D1Database;
   }>;
   transport?: ManagedHttpTransport;
@@ -75,6 +81,9 @@ function qualify(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
     custody.bindingDigest === recognition.profile.providerBindingSha256 &&
     canonical(custody.writers) === canonical([profile.prefix + "-recognition"]), "install_catalog_custody_changed", 409);
   requireOwnerGrantTime(r.grant);
+  // A grant that replaces an active one is not a first installation.
+  insist(config.confirmation === undefined || (config.confirmation === "included" && !r.grant.earlySupersession),
+    "install_confirmation_invalid", 409);
   return signed;
 }
 
@@ -200,8 +209,10 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       return {...result, planDigest};
     }
     insist(canonical(await readPrivateJSON(path("installation"))) === canonical(intent), "install_intent_changed", 409);
+    // The first health receipt ends setup. Every later inspection needs safe.
+    const confirmation = has("publishing-ready") ? undefined : config.confirmation;
     const inspect = async () => {
-      const live = await ports.inspect(loaded), rb = live.readback;
+      const live = await ports.inspect(loaded, confirmation), rb = live.readback;
       verifyManagedWeb2DeploymentReadback(loaded, rb);
       insist(rb.queues && rb.publishingDatabase.id !== rb.recognitionDatabase.id, "install_readback_incomplete", 409);
       return live;
@@ -210,7 +221,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       readbackDeployment: async () => (await inspect()).readback };
     if (!prior) {
       insist(action === "deploy" && !receipt, "install_deployment_required", 409);
-      await ports.preflight?.(loaded, planDigest);
+      await ports.preflight?.(loaded, planDigest, confirmation);
       const outcome = await journal.deploy({ ...options, dispatchDeploy: () => ports.deploy(loaded, plan) });
       insist(outcome.ok, "install_recover_by_readback", 409);
       return result;

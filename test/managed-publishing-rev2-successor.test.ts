@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
 import { hashText } from "../packages/community/common.ts";
+import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import {
   managedPublishingConfiguration,
   type ManagedPublishingConfiguration,
@@ -25,6 +26,37 @@ test("an included first registration permits managed setup but cannot fund work 
     assert.ok(await f.admissionGate().reservationCondition(f.registration.grant, original));
     assert.equal((await f.ownerRequest()).status, 200);
   } finally {
+    await f.close();
+  }
+});
+
+test("only a safe head known to be behind the registration lets managed setup read the current head", async (t) => {
+  const f = await managedServicesFixture({ typedOwnerAuthorization: true });
+  try {
+    const { chain, registration } = f;
+    const read = () => readPinnedManagedCommunity(registration, { initialSetup: true });
+    const registered = (await chain.client.getTransactionReceipt({ hash: chain.original.transactionHash })).blockNumber;
+    await chain.holdSafe(registered - 1n);
+    assert.equal((await read()).configurationRevision, 1);
+
+    chain.safeUnavailable(true);
+    await assert.rejects(read(), /safe block not found/);
+    assert.equal((await f.prepare()).ok, false);
+    chain.safeUnavailable(false);
+
+    // The safe head covers the registration but stopped moving, while the
+    // current head stays fresh.
+    await chain.holdSafe(registered);
+    const later = Math.floor(Date.now() / 1000) + 3600;
+    await chain.rpc("evm_setNextBlockTimestamp", [later]);
+    await chain.rpc("evm_mine");
+    t.mock.method(Date, "now", () => (later + 1) * 1000);
+    await assert.rejects(read(), { code: "managed_canonical_unavailable" });
+    chain.releaseSafe();
+    await chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    assert.equal((await read()).configurationRevision, 1);
+  } finally {
+    t.mock.restoreAll();
     await f.close();
   }
 });

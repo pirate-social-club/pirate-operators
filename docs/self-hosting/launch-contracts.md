@@ -36,6 +36,8 @@ Write Dance's terms after Learning is verified, with fresh values. They do not a
 
 An `included` Learning proof does not let Dance start early. Dance reads Learning again at the safe block. Until the safe block covers Learning, `prepare` for Dance stops with `launch_contract_learning_not_verified`. Wait, then run the same `prepare` again. Nothing was claimed or sent.
 
+The network can replace Learning's block before it is safe. An `included` proof also writes `included-learning.json`. With that file, Dance accepts the same transaction and contract in another block, once the new block is safe. It writes the safe proof to `settled-learning.json` and keeps `verified-learning.json` unchanged. After that, only the settled proof is accepted. The final result uses it.
+
 If the code stays after the safe block has passed Learning's block, run `verify` for Learning. `launch_contract_record_changed` means that the chain no longer matches the saved proof, for example because the transaction is now in another block. Report it. Do not edit the proof or send Learning again.
 
 | Field | Meaning |
