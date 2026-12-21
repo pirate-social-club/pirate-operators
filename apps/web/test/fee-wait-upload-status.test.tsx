@@ -130,4 +130,19 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
 
   setItem(normalProcessingItem);
   await shows("Processing your song.", "Processing your song", "Processing your song");
+
+  // Both audio refusals name their reason on both surfaces and offer no retry.
+  for (const [reasonCode, reason] of [
+    ["recognition_music_match", "The audio matched an existing recording. Nothing was published."],
+    ["recognition_original_unresolved", "We couldn't check this song's audio. Nothing was published."],
+  ] as const) {
+    setItem({ ...feeWaitItem, view: { status: "processing_failed", submissionId, reasonCode, retryable: false } });
+    await vi.waitFor(() => {
+      for (const surface of ["pending", "posted"]) {
+        const element = root.querySelector(`[data-surface="${surface}"]`);
+        expect(element?.textContent).toContain(reason);
+        expect(element?.textContent).not.toMatch(/recognition_|try again/i);
+      }
+    });
+  }
 });
