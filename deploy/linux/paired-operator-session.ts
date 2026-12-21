@@ -24,6 +24,9 @@ export interface ReissuedPairingCode {
   expiresAt: number;
 }
 
+/** "finished" is permanent: setup closed, or a browser has paired once. */
+export type PairingRenewalState = "waiting" | "due" | "finished";
+
 export function createPairedOperatorSession(
   initialSecret: Uint8Array,
   clock: PairedOperatorClock = defaultPairedOperatorClock,
@@ -36,6 +39,12 @@ export function createPairedOperatorSession(
   let pairingGeneration = 1;
   let pairingAttempts = 0;
   let pairingTimer: ReturnType<typeof setTimeout> | undefined;
+  // The end of the latest window. Unlike pairingExpiresAt, it survives
+  // clearPairing, so renewal still works after a request cleared the code.
+  let pairingWindowEndsAt: number | null = null;
+  // Never reset. sessionState cannot serve here: it becomes "expired" when the
+  // seven-day session ends, and renewal must not start again then.
+  let everPaired = false;
 
   let sessionHash: Buffer | null = null;
   let sessionGeneration = 0;
@@ -109,11 +118,30 @@ export function createPairedOperatorSession(
     }, OPERATOR_SESSION_TTL_MS);
   }
 
+  function issuePairing(): ReissuedPairingCode {
+    clearPairing();
+    const fresh = randomBytes(32);
+    const pairingCode = fresh.toString("base64url");
+    pairing = fresh;
+    pairingAttempts = 0;
+    pairingExpiresAt = pairingWindowEndsAt = clock.now() + PAIRING_CODE_TTL_MS;
+    schedulePairingExpiry(pairingGeneration);
+    return { pairingCode, expiresAt: pairingExpiresAt };
+  }
+
+  function pairingRenewal(): PairingRenewalState {
+    if (closed || everPaired) return "finished";
+    // Only time makes a renewal due. Reaching the attempt limit does not.
+    return pairingWindowEndsAt !== null && clock.now() >= pairingWindowEndsAt
+      ? "due"
+      : "waiting";
+  }
+
   return {
     activateInitialPairing() {
       assert(!closed && !pairingActivated && pairing !== null, "pairing_already_activated");
       pairingActivated = true;
-      pairingExpiresAt = clock.now() + PAIRING_CODE_TTL_MS;
+      pairingExpiresAt = pairingWindowEndsAt = clock.now() + PAIRING_CODE_TTL_MS;
       schedulePairingExpiry(pairingGeneration);
     },
 
@@ -183,6 +211,7 @@ export function createPairedOperatorSession(
           clock.now() < pairingExpiresAt,
         "pairing_denied",
       );
+      everPaired = true;
       clearPairing();
       const rawSession = randomBytes(32);
       const nextHash = createHash("sha256").update(rawSession).digest();
@@ -266,14 +295,16 @@ export function createPairedOperatorSession(
     reissuePairing(): ReissuedPairingCode {
       assert(!closed && pairingActivated, "operator_proxy_closed");
       clearSession("unpaired");
-      clearPairing();
-      const fresh = randomBytes(32);
-      const pairingCode = fresh.toString("base64url");
-      pairing = fresh;
-      pairingAttempts = 0;
-      pairingExpiresAt = clock.now() + PAIRING_CODE_TTL_MS;
-      schedulePairingExpiry(pairingGeneration);
-      return { pairingCode, expiresAt: pairingExpiresAt };
+      return issuePairing();
+    },
+
+    pairingRenewal,
+
+    /** Replace an expired code that nobody ever used. Every check and the
+     * replacement happen in this one synchronous call, so a pairing cannot
+     * complete in between. canIssue runs last, just before the code exists. */
+    renewExpiredPairing(canIssue: () => boolean): ReissuedPairingCode | null {
+      return pairingRenewal() === "due" && canIssue() ? issuePairing() : null;
     },
 
     isClosed(): boolean {
