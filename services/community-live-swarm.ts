@@ -79,6 +79,13 @@ const RETRIES = 3;
 const LEASE_MS = 90_000;
 const UNCLAIMED_RECOVERY_DELAY_MS = 5_000;
 const FINALIZE_TIMEOUT_MS = 20_000;
+// The first round of a failed media file is RETRIES attempts. Later rounds
+// wait 2, 4, 8, 16, then 30 seconds. Only End or a new PUT renews the limit.
+const MEDIA_ATTEMPT_LIMIT = 8 * RETRIES;
+// No client waits for a feed POST longer than 20 s. Leave another 10 s before
+// sending the same bytes to the same slot again.
+const SOC_QUIET_MS = 30_000;
+const SOC_OUTSTANDING = "swarm_paid_soc_outstanding";
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
@@ -175,6 +182,17 @@ function eventRow(row: Record<string, unknown>): EventRow {
     confirmedAtMs: row.confirmed_at_ms == null ? undefined : Number(row.confirmed_at_ms),
     error: optionalString(row.error),
   };
+}
+/** When an unresolved feed POST was handed off. Zero means a release that did not save the time. */
+function handedOffAt(row: EventRow) {
+  if (row.status !== "uploading" || !row.error?.startsWith(SOC_OUTSTANDING)) return undefined;
+  return Number(/@(\d+)$/.exec(row.error)?.[1] ?? 0);
+}
+const RETRY_AFTER = / \[retry_after=(\d+)\]$/;
+function withRetryAfter(message: string, attempts: number) {
+  if (attempts >= MEDIA_ATTEMPT_LIMIT) return message;
+  const delay = Math.min(30_000, 2_000 * 2 ** (attempts / RETRIES - 1));
+  return `${message} [retry_after=${Date.now() + delay}]`;
 }
 function laterPlaylistConfirmed(rows: readonly EventRow[], row: EventRow) {
   return rows.some((later) =>
@@ -765,15 +783,15 @@ export function createSwarmLiveTransport(
   async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     for (;;) {
       if (runtime.slice?.signal.aborted || !(await hasLease(broadcast, runtime))) return;
-      let current = await event(broadcast, row.sequence);
+      const current = await event(broadcast, row.sequence);
       if (!current || current.status === "confirmed" || current.status === "failed") return;
       if (current.status === "uploading") {
         const fence = workerFence(broadcast, runtime);
         await db.prepare(
-          `UPDATE live_swarm_publication_events SET attempts=0 WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
+          `UPDATE live_swarm_publication_events SET attempts=attempts-attempts%${RETRIES}
+           WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
         ).bind(broadcast.communityId, broadcast.id, current.sequence, ...fence.args).run();
-        current = { ...current, attempts: 0 };
-      } else if (current.attempts >= RETRIES) return;
+      }
       await markUploading(broadcast, runtime, current);
       try {
         const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
@@ -791,51 +809,114 @@ export function createSwarmLiveTransport(
         const message = errorMessage(error);
         if (message === LEASE_LOST || runtime.slice?.signal.aborted) return;
         const latest = await event(broadcast, row.sequence);
-        const failed = (latest?.attempts ?? RETRIES) >= RETRIES;
-        await finishEvent(broadcast, runtime, current.sequence, { status: failed ? "failed" : "pending", error: message });
+        const attempts = latest?.attempts ?? RETRIES;
+        const failed = attempts % RETRIES === 0;
+        await finishEvent(broadcast, runtime, current.sequence, failed
+          ? { status: "failed", error: withRetryAfter(message, attempts) }
+          : { status: "pending", error: message });
         if (failed || !(await hasLease(broadcast, runtime))) return;
-        await sleep(250 * (latest?.attempts ?? 1));
+        await sleep(250 * (attempts % RETRIES));
       }
     }
   }
-  // Distinguish an unsent slot (including a staged pointer) from a POST
-  // that can still commit. Only the latter is restricted to exact reads.
-  const SOC_OUTSTANDING = "swarm_paid_soc_outstanding";
+  // The browser drops a segment once its PUT is accepted, so only the service
+  // can retry it. One failed file holds back every later playlist.
+  async function reopenMedia(broadcast: LiveBroadcastView, runtime: Runtime) {
+    const failed = await db.prepare(
+      `SELECT * FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND status='failed' AND kind='media' AND attempts<?
+       ORDER BY sequence LIMIT 100`,
+    ).bind(broadcast.communityId, broadcast.id, MEDIA_ATTEMPT_LIMIT).all<Record<string, unknown>>();
+    for (const row of failed.results.map(eventRow)) {
+      if (Number(RETRY_AFTER.exec(row.error ?? "")?.[1] ?? 0) > Date.now()) continue;
+      const fence = workerFence(broadcast, runtime);
+      await db.prepare(
+        `UPDATE live_swarm_publication_events SET status='pending', error=NULL
+         WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' AND attempts=?
+         AND EXISTS (SELECT 1 FROM live_swarm_publications s
+           WHERE s.community_id=? AND s.broadcast_id=? AND s.final_sequence IS NULL)${fence.sql}`,
+      ).bind(row.communityId, row.broadcastId, row.sequence, row.attempts,
+        row.communityId, row.broadcastId, ...fence.args).run();
+    }
+  }
+  // Distinguish an unsent slot (including a staged pointer) from a POST that
+  // can still commit. The marker also records when that POST was handed off.
+  const outstandingMarker = () => `${SOC_OUTSTANDING}@${Date.now()}`;
   async function dispatchMarker(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number,
-    index: string, digest: string, arm: boolean) {
+    index: string, digest: string, from: string | null, to: string | null) {
     const fence = workerFence(broadcast, runtime);
     const saved = await db.prepare(
       `UPDATE live_swarm_publication_events SET error=?
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND kind='playlist'
        AND status='uploading' AND feed_index=? AND payload_sha256=? AND error IS ?${fence.sql}`,
-    ).bind(arm ? SOC_OUTSTANDING : null, broadcast.communityId, broadcast.id, sequence,
-      index, digest, arm ? null : SOC_OUTSTANDING, ...fence.args).run();
+    ).bind(to, broadcast.communityId, broadcast.id, sequence, index, digest, from, ...fence.args).run();
     if (saved.meta.changes !== 1) throw new Error(LEASE_LOST);
   }
   async function resolveDispatched(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
-    // Leave the marker and exact intent intact on 404, conflict, timeout or
+    // Leave the marker and exact intent intact on conflict, timeout or
     // inconclusive reads. Bound this turn while allowing media to progress.
     runtime.deferredSOC = row.sequence;
-    if (!row.feedIndex || !row.payloadSha256 || row.status !== "uploading") return;
+    const sentAt = handedOffAt(row), { feedIndex, payloadSha256 } = row;
+    if (sentAt === undefined || !feedIndex || !payloadSha256) return;
     const state = await publication(broadcast);
+    const confirm = async () => {
+      if (!(await finishEvent(broadcast, runtime, row.sequence, { status: "confirmed", feedIndex, payloadSha256 }))) return;
+      delete runtime.deferredSOC;
+      if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
+      else queueAdmissionRecovery(broadcast, runtime);
+    };
+    let absent = false;
     for (let attempt = 0; attempt < RETRIES; attempt++) {
       if (attempt) await sleep(500 * attempt);
       if (closed || intakeClosed(runtime) || !(await hasLease(broadcast, runtime))) return;
-      const timeout = AbortSignal.timeout(VIEWER_READ_TIMEOUT_MS);
+      // A node can search the network for several seconds before it reports a
+      // missing chunk. Scheduled recovery has no request limit and can wait.
+      const timeout = AbortSignal.timeout(runtime.slice ? VIEWER_READ_TIMEOUT_MS : 15_000);
       const signal = runtime.slice ? AbortSignal.any([runtime.slice.signal, timeout]) : timeout;
       const writer = bee.feed.makeWriter(new Topic(state.feedTopic), key, { signal });
-      const result = await payloadState(writer, row.feedIndex, row.payloadSha256);
+      const result = await payloadState(writer, feedIndex, payloadSha256);
       if (result === "conflict") return;
-      if (result !== "match") continue;
-      if (await finishEvent(broadcast, runtime, row.sequence, {
-        status: "confirmed", feedIndex: row.feedIndex, payloadSha256: row.payloadSha256,
-      })) {
-        delete runtime.deferredSOC;
-        if (options?.waitUntil) await reconcileAdmission(broadcast).catch(() => undefined);
-        else queueAdmissionRecovery(broadcast, runtime);
-      }
-      return;
+      if (result === "match") return confirm();
+      absent = result === "absent";
     }
+    if (!absent) return;
+    try {
+      if (!sentAt) {
+        // Start the quiet period now, rather than guess when it was sent.
+        await dispatchMarker(broadcast, runtime, row.sequence, feedIndex, payloadSha256, row.error!, outstandingMarker());
+        return;
+      }
+      if (Date.now() < sentAt + SOC_QUIET_MS) return;
+      const payload = await journaledPayload(broadcast, row, state);
+      if (payload === undefined) return;
+      const batch = await postageFor(broadcast);
+      requestIO(runtime);
+      await dispatchMarker(broadcast, runtime, row.sequence, feedIndex, payloadSha256, row.error!, outstandingMarker());
+      const writer = writerFor(state, runtime);
+      if (closed) return;
+      try {
+        await writer.uploadPayload(batch, payload, { index: new FeedIndex(feedIndex) });
+      } catch {
+        // Even an explicit refusal describes only this request. The first
+        // handoff is still unknown, so keep the marker and its new delay.
+        return;
+      }
+      if (!runtime.slice?.signal.aborted) await confirm();
+    } catch (error) {
+      if (errorMessage(error) !== LEASE_LOST) throw error;
+    }
+  }
+  // The feed signature is deterministic and the payload carries no timestamp,
+  // so equal bytes at an equal index make an identical request. Send nothing
+  // unless the stored version still produces the payload that was journaled.
+  async function journaledPayload(broadcast: LiveBroadcastView, row: EventRow, state: PublicationRow) {
+    const rewritten = await rewrittenVersion(broadcast, row, await events(broadcast), state);
+    let payload = new TextDecoder().decode(rewritten);
+    if (rewritten.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
+      if (!row.reference) return undefined;
+      payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference: referenceHex(row.reference) });
+    }
+    return await sha256Hex(new TextEncoder().encode(payload)) === row.payloadSha256 ? payload : undefined;
   }
   async function publishPlaylist(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     for (;;) {
@@ -847,7 +928,7 @@ export function createSwarmLiveTransport(
       const intent = unresolvedFeedIntent(await events(broadcast));
       if (intent && intent.sequence !== sequence) return;
       // Resolve before markUploading can clear error or reset attempts.
-      if ("paidOwner" in config && current.status === "uploading" && current.error === SOC_OUTSTANDING)
+      if ("paidOwner" in config && handedOffAt(current) !== undefined)
         return resolveDispatched(broadcast, runtime, current);
       if (current.status === "uploading") {
         const fence = workerFence(broadcast, runtime);
@@ -907,7 +988,7 @@ export function createSwarmLiveTransport(
         // One fenced receipt survives a handoff. A successor reads the exact
         // index before deciding whether a SOC write is still needed.
         await setPlaylistIntent(broadcast, runtime, current.sequence, indexHex, payloadHash,
-          paidPointer && runtime.slice ? playlistReference : undefined);
+          paidPointer ? playlistReference : undefined);
         if (paidPointer && intakeClosed(runtime)) return;
         if (current.feedIndex) {
           const existing = await payloadState(writer, indexHex, payloadHash);
@@ -940,7 +1021,8 @@ export function createSwarmLiveTransport(
           // Write ahead of the network handoff, including on cold recovery.
           // A lost D1 reply must not fall through to the generic row reset.
           protectedSlot = true;
-          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, true);
+          const armed = outstandingMarker();
+          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, null, armed);
           let handedOff = false;
           try {
             requestIO(runtime);
@@ -956,7 +1038,7 @@ export function createSwarmLiveTransport(
             const rejected = typeof status === "number" &&
               [400, 401, 403, 404, 409, 413, 416, 429, 503].includes(status);
             if (handedOff && !rejected) return;
-            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, false);
+            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, null);
             protectedSlot = false;
             throw error;
           }
@@ -1151,6 +1233,7 @@ export function createSwarmLiveTransport(
       if (!acquired) return;
       runtime.workerFailures.clear();
       delete runtime.deferredSOC;
+      await reopenMedia(broadcast, runtime);
       for (;;) {
         if (closed || !(await hasLease(broadcast, runtime))) return;
         for (const [sequence, failure] of runtime.workerFailures) {
@@ -1288,7 +1371,7 @@ export function createSwarmLiveTransport(
         ...(state.finalPayloadSha256 ? { finalPayloadSha256: state.finalPayloadSha256 } : {}),
         ...(state.finalConfirmedAtMs !== undefined ? { finalConfirmedAtMs: state.finalConfirmedAtMs } : {}),
       } : {}),
-      ...(failed.at(-1)?.error ? { lastError: failed.at(-1)!.error! } : {}),
+      ...(failed.at(-1)?.error ? { lastError: failed.at(-1)!.error!.replace(RETRY_AFTER, "") } : {}),
     };
   }
   function wake(broadcast: LiveBroadcastView, runtime: Runtime, throughSequence?: number) {
@@ -2214,6 +2297,15 @@ export function createSwarmLiveTransport(
       // feed update. Allow at most three windows, only while the journal
       // confirms new work. Heartbeats and retries do not extend End.
       const absoluteDeadline = startedAt + 3 * FINALIZE_TIMEOUT_MS;
+      const unsealed = `EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
+        ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
+          WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
+          AND b.admission_state IN ('ended','unpublished'))` : ""})`;
+      // Every End gives failed media a fresh set of attempts, without a delay.
+      await db.prepare(
+        `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+         WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' ${fence} AND ${unsealed}`,
+      ).bind(broadcast.communityId, broadcast.id, ...args, broadcast.communityId, broadcast.id).run();
       let retried = false;
       for (;;) {
         // End runs in the foreground. Keep its remaining window available
@@ -2263,17 +2355,20 @@ export function createSwarmLiveTransport(
             deadline = Math.min(absoluteDeadline, Math.max(deadline, row.confirmedAtMs + FINALIZE_TIMEOUT_MS));
           }
         }
-        const blocked = final.status === "failed" ? final : unresolvedFeedIntent(progress);
+        const intent = unresolvedFeedIntent(progress);
+        // An unanswered feed write can be sent again only after its quiet
+        // period. Leave this End enough time to do that and finish.
+        const sentAt = intent && handedOffAt(intent);
+        if (sentAt)
+          deadline = Math.min(absoluteDeadline, Math.max(deadline, sentAt + SOC_QUIET_MS + FINALIZE_TIMEOUT_MS));
+        const blocked = final.status === "failed" ? final : intent;
         if (blocked?.status === "failed") {
           if (!retried) {
             retried = true;
             await db.prepare(
               `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
                WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='failed' ${fence}
-               AND EXISTS (SELECT 1 FROM live_swarm_publications p WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL
-                 ${await hasAdmissionTable() ? `AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
-                   WHERE b.community_id=p.community_id AND b.broadcast_id=p.broadcast_id
-                   AND b.admission_state IN ('ended','unpublished'))` : ""})`,
+               AND ${unsealed}`,
             ).bind(broadcast.communityId, broadcast.id, blocked.sequence, ...args, broadcast.communityId, broadcast.id).run();
           } else {
             await db.prepare(
