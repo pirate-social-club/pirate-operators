@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
@@ -32,6 +32,7 @@ function PaidLiveHost(props: HostProps) {
   const [title, setTitle] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [problem, setProblem] = createSignal("");
+  const [notice, setNotice] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
@@ -68,12 +69,22 @@ function PaidLiveHost(props: HostProps) {
       }
       currentToken();
       setReservation({setup, handle});
+    } else if (reservation()) {
+      // The server released the order on screen. Reusing its request would
+      // return the same setup, so the next invitation needs a new one.
+      creation = undefined;
+      setInvitation(undefined);
+      setReservation(undefined);
     } else if (!initial) {
       setProblem("No reservation yet. Ask the payer to use the invitation, then check again.");
     }
     setLoaded(true);
   }
-  void perform(() => recover(true));
+  onSettled(() => { void perform(() => recover(true)); });
+  function renew() {
+    setNotice("Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.");
+    void perform(() => recover());
+  }
 
   async function create() {
     const text = title().trim();
@@ -82,6 +93,7 @@ function PaidLiveHost(props: HostProps) {
     const created = await client.create(creation.requestId, text);
     currentToken();
     setInvitation(created.invitation);
+    setNotice("");
   }
   async function issue(setup: LiveSetupView) {
     const handle = await client.paymentLink(setup, true);
@@ -150,12 +162,14 @@ function PaidLiveHost(props: HostProps) {
                 <ShareLink label="Payment link" route="live-payment" handle={handle} />
                 <LiveOrder handle={handle} community={row.setup.communityId} client={client}
                   payer={props.host.mossAddress} current={currentToken}
+                  released={renew}
                   ready={tx => setCapture({setup: row.setup, handle, tx})} />
               </>}
             </Show>
           </>}
         </Show>
       </Show>
+      <Show when={notice()}><p role="status">{notice()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>{camera}</Show>;

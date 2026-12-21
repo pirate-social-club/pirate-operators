@@ -26,7 +26,7 @@ function parseLink(prefix: string, value: unknown) {
 }
 
 export type Observation = {
-  phase: "waiting" | "expired" | "confirming" | "preparing" | "ready";
+  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready";
   tx?: string;
   validUntilMs?: number;
 };
@@ -86,9 +86,10 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
       check(key.test(handle));
       const { funding } = await request<{ funding: MountedFunding }>(publicPath + handle, { public: true });
       check(funding.community === community && !("review" in funding) && !("payer" in funding) &&
-        (funding.phase === "review" || funding.phase === "preparing" || funding.phase === "expired"));
+        (funding.phase === "review" || funding.phase === "preparing" || funding.phase === "released" ||
+          funding.phase === "expired"));
       const view = sponsorReview(funding).view;
-      check(funding.phase === "preparing" ? view.purchaseHash && funding.transactions.length === 1
+      check(funding.phase === "preparing" || funding.phase === "released" ? view.purchaseHash && funding.transactions.length === 1
         : funding.transactions.length === 0);
       return { funding, view };
     },
@@ -114,7 +115,7 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
         return { phase };
       }
       const now = Date.now();
-      check((phase === "confirming" || phase === "preparing" || phase === "ready") &&
+      check((phase === "confirming" || phase === "preparing" || phase === "released" || phase === "ready") &&
         typeof tx === "string" && hash.test(tx) && (!known || known === tx) &&
         typeof validUntilMs === "number" && Number.isSafeInteger(validUntilMs) &&
         validUntilMs > now && Object.keys(body).length === 5);
