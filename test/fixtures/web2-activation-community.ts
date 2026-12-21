@@ -136,7 +136,7 @@ const wire = (value: unknown): unknown =>
   JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
 
 /** One host directory that can be reopened, as a service restart does. */
-export async function host(t: TestContext) {
+export async function host(t: TestContext, firstActivation?: () => Promise<boolean>) {
   const root = await mkdtemp(join(tmpdir(), "web2-activation-community-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, "wizard"),
@@ -290,6 +290,7 @@ export async function host(t: TestContext) {
         close: async () => {},
       },
       activation: {
+        ...(firstActivation && { firstActivation }),
         template,
         chain: {
           client: chain.client,

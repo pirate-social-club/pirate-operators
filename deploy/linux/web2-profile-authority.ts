@@ -49,6 +49,7 @@ import type {
 } from "../../packages/community/ipfs.ts";
 import {
   linuxWeb2DraftFrom,
+  recoverableWeb2Registration,
   type LinuxWeb2Draft,
 } from "../../packages/community-setup/linux-web2-profile.ts";
 import {
@@ -890,11 +891,7 @@ export async function authenticateWeb2InstallEnrollment(
   // registration receipt. Only a missing receipt permits private recovery.
   // Reconstruct the pins from the binding event and authenticate the full
   // original against the selected head without rewriting the signed plan.
-  insist(
-    draft.authorization !== undefined &&
-      (!original || (original.state !== "reverted" && original.receipt === null)),
-    "registration_not_confirmed",
-  );
+  insist(recoverableWeb2Registration(draft), "registration_not_confirmed");
   const authority = ownWeb2ChainAuthority(input),
     profile = admittedProfile(authority, draft),
     head = await installBlock(authority, profile);

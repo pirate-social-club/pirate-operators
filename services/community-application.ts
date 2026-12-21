@@ -77,6 +77,7 @@ import {
   installationReadbackMessage,
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
+import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
   accountSession,
@@ -2178,12 +2179,21 @@ async function communityFetchBusiness(
       const plan = (await web2ApplicationOriginal(env)).record.body;
       if (plan.generation !== 1) return;
       const registration = plan.enrollment;
-      const anchor = registration.schema === "pirate.linux-web2-enrollment-evidence/1"
+      let anchor = registration.schema === "pirate.linux-web2-enrollment-evidence/1"
         ? { blockNumber: BigInt(registration.registrationBlock),
             blockHash: registration.registrationBlockHash, transactionHash: registration.transactionHash }
         : undefined;
-      if (!anchor && !(registration.schema === "pirate.linux-web2-installation-authorization/1" &&
-          plan.draft.enrollment.operations.every(op => op.kind !== "registration"))) return;
+      if (!anchor) {
+        if (registration.schema !== "pirate.linux-web2-installation-authorization/1" ||
+            !recoverableWeb2Registration(plan.draft)) return;
+        const hash = plan.draft.enrollment.operations.find(op => op.kind === "registration")?.transactionHash;
+        if (hash) {
+          const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
+          insist(receipt && receipt.transactionHash === hash && receipt.status === "success",
+            "installation_readback_unavailable", 503);
+          anchor = { blockNumber: receipt.blockNumber, blockHash: receipt.blockHash, transactionHash: hash };
+        }
+      }
       const observed = await readWeb2Community(
         client, parseWeb2ProfileDocument(deployment.directoryProfile),
         { now: () => BigInt(Math.floor(Date.now() / 1000)),
@@ -2305,11 +2315,7 @@ async function communityFetchBusiness(
             "pirate.linux-web2-installation-authorization/1" &&
             plan.draft.enrollment.enrollmentId ===
               url.searchParams.get("enrollmentId") &&
-            plan.draft.enrollment.operations.every(
-              (operation) =>
-                operation.kind !== "registration" ||
-                operation.state !== "consumed",
-            ),
+            recoverableWeb2Registration(plan.draft),
           "community_authority_unavailable",
           503,
         );

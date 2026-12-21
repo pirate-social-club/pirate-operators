@@ -45,7 +45,8 @@ import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
-import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import { authenticateWeb2Enrollment, type Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import { installationAuthorityFixture } from "./fixtures/linux-web2-installation.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import {
   enrollmentDocument,
@@ -721,11 +722,23 @@ test(
   },
 );
 
-test(
-  "runWeb2Native performs 1 inventory scan per native launch, keeps mutable checks and rescans on restart/tamper",
+for (const scenario of ["authorization", "registration"] as const) test(
+  "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
   { timeout: 60000 },
   async (t) => {
-    const rpc = await startFixtureRpcServer();
+    // An authorization may be safe while the registration is still absent.
+    // Exercise a second, actual registration to distinguish settlement.
+    const registered = scenario === "registration" ? await installationAuthorityFixture() : undefined;
+    const rpc = registered ? {
+      url: registered.chain.deployment.rpcUrl,
+      close: registered.close,
+      selectors: registered.chain.blockTags,
+      blockQueries: () => registered.chain.rpcMethods.filter(m => m === "eth_getBlockByNumber").length,
+      resetCount() {
+        registered.chain.rpcMethods.length = 0;
+        registered.chain.blockTags.length = 0;
+      },
+    } : await startFixtureRpcServer();
     t.after(rpc.close);
 
     const tempRoot = process.env.TMPDIR;
@@ -778,7 +791,8 @@ process.on("SIGINT", shutdown);
 `;
 
     const origin = "https://community.test:18443";
-    const { draft } = await createAuthorizedWeb2Draft(origin, rpc.url);
+    const { draft } = registered ?? await createAuthorizedWeb2Draft(origin, rpc.url);
+    if (registered) await registered.chain.holdSafe(registered.chain.enrolled.receipt.blockNumber - 1n);
     const f = await createWeb2ReleaseFixture({
       extraFiles: 120,
       workerdScript,
@@ -821,7 +835,9 @@ process.on("SIGINT", shutdown);
       releaseSourceDigest: f.fullRelease.sourceDigest,
       targetDigest,
       hostFingerprint,
-      enrollment: {
+      enrollment: registered ? await authenticateWeb2Enrollment({
+        ...registered.authority, initialSetup: true,
+      }, draft) : {
         schema: "pirate.linux-web2-installation-authorization/1",
         enrollmentId: draft.enrollment.enrollmentId,
         controller: draft.configuration.controller,
@@ -834,8 +850,8 @@ process.on("SIGINT", shutdown);
         configurationSha256: canonicalDigest(draft.configuration),
       },
       registrationAuthority: {
-        registrar: registrarAddress,
-        registrarRevision: "1",
+        registrar: registered?.authority.registrar ?? registrarAddress,
+        registrarRevision: String(registered?.authority.registrarRevision ?? 1),
         maxSafeBlockAgeSeconds: "600",
       },
     };
@@ -891,6 +907,12 @@ process.on("SIGINT", shutdown);
     const firstMs = await runOneLaunch();
     const firstScans = capture.count();
     const firstRpcBlocks = rpc.blockQueries();
+    assert("includedBlock" in installPlan.enrollment);
+    assert(rpc.selectors.includes("latest"), "setup must check the pending original");
+    if (registered) {
+      registered.chain.releaseSafe();
+      await registered.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    }
     console.error(
       JSON.stringify({
         metric: "web2-launch-first",
@@ -917,8 +939,9 @@ process.on("SIGINT", shutdown);
     }
     rpc.resetCount();
     const secondMs = await runOneLaunch();
-    assert(rpc.selectors.includes("safe") && !rpc.selectors.includes("latest"),
-      "even a generation-one inclusion record must restart on safe after settlement");
+    assert(rpc.selectors.includes("safe"));
+    assert.equal(rpc.selectors.includes("latest"), !registered,
+      "only the authorization without a registration may stay pending after restart");
     const secondScans = capture.count();
     console.error(
       JSON.stringify({

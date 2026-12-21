@@ -1758,9 +1758,23 @@ for (const [quicknet, live, paid] of [
     try {
 
     assert.equal(prod.binding.chain.initialSetup, !quicknet);
+    // A generic activation reader has no initial setup authority. A later
+    // generation must never present an action the settled host would reject.
+    if (!quicknet) {
+      let pins = 0;
+      const later = await createWeb2ActivationSetup(wizardDir, {
+        activation: { template, chain: ctx.chain, activate: async () => "unused" },
+        pinConfiguration: async () => { pins++; },
+        now: () => Math.floor(Date.now() / 1000),
+      });
+      await assert.rejects(later.act("activation-prepare", {}, ctx.draftRegistered));
+      assert.equal(pins, 0);
+      assert.equal(later.snapshot()?.prepared, false);
+    }
     // Prepare real Approval 4 batch and execute both calls on Anvil.
     const actPrep = await createWeb2ActivationSetup(wizardDir, {
       activation: {
+        firstActivation: async () => !quicknet,
         template,
         chain: ctx.chain,
         activate: async () => "unused",

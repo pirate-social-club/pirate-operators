@@ -641,6 +641,9 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal(saved.mediaStorage?.state, "saved");
   const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: "sk_fixture_speech_ok", baseGeneration: null });
   assert.equal(savedSpeech.speechCredential?.state, "saved");
+  const beforeAuthorization = await services.chain.rpc("evm_snapshot");
+  const baseHeight = BigInt(await services.chain.rpc("eth_blockNumber") as Hex);
+  await services.chain.rpc("anvil_mine", ["0x1", "0x0"]);
   view = await f.prepare();
   assert.equal(view.phase, "prepared");
   view = await f.send("authorize", { signature: await f.sign(view.challenge) });
@@ -984,6 +987,22 @@ test("production paired wizard drives consumed registration through managed atta
   assert.deepEqual(await readPrivateJSON(activationFile), updated);
   assert.equal(f.broadcasts(), 1);
 
+  // Replace the authorization block in the local chain. Even after a
+  // successful settled restart the old approval may never be replayed.
+  const retainedHeight = BigInt(approval.includedBlock);
+  assert(retainedHeight > baseHeight);
+  const grantsBeforeReorg = grantRequests;
+  await assert.rejects(f.restart(async () => {
+    assert.equal(await services.chain.rpc("evm_revert", [beforeAuthorization]), true);
+    await services.chain.rpc("anvil_setBalance", [finalPlan.draft.configuration.publisher, "0x42"]);
+    await services.chain.rpc("anvil_mine", ["0x" + (retainedHeight - baseHeight + 64n).toString(16), "0x0"]);
+    const replaced = await services.chain.client.getBlock({ blockNumber: retainedHeight });
+    assert.equal(replaced.number, retainedHeight);
+    assert.notEqual(replaced.hash, approval.includedBlockHash);
+  }), /install_chain_reorganized/);
+  assert.equal(grantRequests, grantsBeforeReorg);
+  assert.equal(f.broadcasts(), 1);
+  assert.deepEqual(await readPrivateJSON(installPlanFile), plan);
   const report = join(evidence, "paired-positive.json");
   await writeFile(report, JSON.stringify({
     scope: "Production paired wizard through consumed registration, managed grant attach and activation",

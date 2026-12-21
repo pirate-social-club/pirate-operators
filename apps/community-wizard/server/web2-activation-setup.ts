@@ -94,6 +94,8 @@ export interface Web2ActivationView {
 export interface Web2ActivationHostPort {
   template: Web2PrivatePracticePolicySelection;
   chain: Web2ChainAuthority;
+  /** Only the original setup or the same still-confirming transaction. */
+  firstActivation?(transactionHash?: Hex): Promise<boolean>;
   /** Signs and atomically persists web2-private-practice-activation.json and
    * returns its canonical digest. */
   activate(
@@ -530,6 +532,8 @@ export async function createWeb2ActivationSetup(
   const journal = await createWeb2ActivationJournal(directory);
   const host = input.activation ?? null;
   const chain = host ? ownWeb2ChainAuthority(host.chain) : null;
+  const head = async (hash?: Hex) =>
+    !journal.value?.live && await host?.firstActivation?.(hash) ? "latest" as const : "safe" as const;
 
   function snapshot(): Web2ActivationView | null {
     if (!host) return null;
@@ -753,7 +757,7 @@ export async function createWeb2ActivationSetup(
       chain.send,
       chain.cache,
       undefined,
-      "latest",
+      await head(),
     );
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
@@ -827,7 +831,7 @@ export async function createWeb2ActivationSetup(
       chain.send,
       chain.cache,
       undefined,
-      "latest",
+      await head(normalizedTxHash),
     );
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
@@ -1241,7 +1245,7 @@ export async function createWeb2ActivationSetup(
         chain.send,
         chain.cache,
         undefined,
-        "latest",
+        await head(),
       );
       if (read.eligibility.status !== "available") {
         const error = new CommunityError(

@@ -8,6 +8,7 @@ import { CommunityError, insist } from "../../../packages/community/common.ts";
 import {
   assertFreshBlock,
   setupView,
+  safeView,
   type HostedPolicy,
 } from "../../../packages/community/hosted-enrollment.ts";
 import { address } from "../../../packages/community/manifest-core.ts";
@@ -56,7 +57,7 @@ const getter = (read: Promise<unknown>) =>
  * connects a wallet. activation-prepare repeats it after registration. */
 export async function requireWeb2ActivationCommunity(input: {
   policy: HostedPolicy;
-  activation: Pick<Web2ActivationHostPort, "template" | "chain"> | undefined;
+  activation: Pick<Web2ActivationHostPort, "template" | "chain" | "firstActivation"> | undefined;
   communityId: Hex | undefined;
 }): Promise<void> {
   const { policy, activation, communityId } = input;
@@ -73,7 +74,8 @@ export async function requireWeb2ActivationCommunity(input: {
   let learningCommunity: string, danceCommunity: string, danceLearning: string;
   try {
     // Checks the chain ID, the current block's age and the Directory code.
-    const safe = await setupView(client, policy, clock);
+    const read = await activation.firstActivation?.() ? setupView : safeView;
+    const safe = await read(client, policy, clock);
     const blockNumber = safe.number;
     const codes = await Promise.all([
       client.getCode({ address: learningRecords, blockNumber }),

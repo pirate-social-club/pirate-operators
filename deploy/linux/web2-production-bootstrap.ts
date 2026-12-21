@@ -54,7 +54,7 @@ import {
   validateWeb2PirateNamesPolicy,
 } from "./web2-pirate-names-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
-import { authenticateWeb2InstallEnrollment, pendingWeb2Setup, type Web2InstallPlan } from "./web2-profile-authority.ts";
+import { authenticateWeb2InstallEnrollment, pendingWeb2Activation, pendingWeb2Setup, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import type { Web2BootstrapInputs, SelectWeb2HostedOrigin } from "./web2-service.ts";
@@ -469,6 +469,38 @@ export async function createProductionWeb2BootstrapInputs(
     const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
     const authorityForRead = async () => attachmentCallScope.getStore() || !(await initialSetupPending())
       ? liveChain : chain;
+    function verifiedPracticeActivation(raw: string, plan: Web2InstallPlan) {
+      insist(bindingPolicy.privatePracticeTemplate, "web2_private_practice_template_unavailable", 409);
+      try {
+        return web2PrivatePracticeActivationBody(
+          verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, cfg.trust),
+          plan, bindingPolicy.privatePracticeTemplate,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError) throw error;
+        throw new CommunityError("web2_private_practice_activation_changed", 409);
+      }
+    }
+    async function firstActivation(hash?: Hex) {
+      if (bindingPolicy.generation !== 1 || bindingPolicy.privatePractice ||
+          !bindingPolicy.privatePracticeTemplate) return false;
+      const plan = await readOriginalPlan();
+      if ((plan && plan.generation !== 1) || await readVerifiedCompletedWeb2Upgrade({
+        policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
+      })) return false;
+      let raw: string;
+      try {
+        raw = await readPrivateText(privatePracticeActivationFile);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+        throw error;
+      }
+      if (!raw) return false;
+      if (!plan || !hash) return false;
+      const retained = verifiedPracticeActivation(raw, plan);
+      return retained.configurationRevision === 2 && retained.activationTransactionHash === hash &&
+        await pendingWeb2Activation(client, hash);
+    }
     const resolvePrivatePracticeRevision = async (draftForPending?: LinuxWeb2Draft) => {
       if (bindingPolicy.privatePractice) {
         return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
@@ -495,17 +527,7 @@ export async function createProductionWeb2BootstrapInputs(
       }
       const plan = await readOriginalPlan();
       insist(plan, "web2_private_practice_activation_plan_missing", 409);
-      let verified: ReturnType<typeof web2PrivatePracticeActivationBody>;
-      try {
-        verified = web2PrivatePracticeActivationBody(
-          verifyRecord(JSON.parse(raw) as SignedRecord<unknown>, cfg.trust),
-          plan,
-          bindingPolicy.privatePracticeTemplate,
-        );
-      } catch (error) {
-        if (error instanceof CommunityError) throw error;
-        throw new CommunityError("web2_private_practice_activation_changed", 409);
-      }
+      const verified = verifiedPracticeActivation(raw, plan);
       return {
         ...web2PrivatePracticeRevisionBinding(verified.privatePractice),
         activation: {
@@ -613,7 +635,8 @@ export async function createProductionWeb2BootstrapInputs(
       const selectedChain = await authorityForRead();
       const authority = await authenticateWeb2InstallEnrollment(
         { ...selectedChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          ...(options && plan && firstGeneration && !attachmentCallScope.getStore()
+          ...(options && plan && firstGeneration && !attachmentCallScope.getStore() &&
+              await firstActivation(options.activationTransaction)
             ? { activationTransaction: options.activationTransaction } : {}),
           initialSetup: firstGeneration && selectedChain.initialSetup && (!plan || "includedBlock" in plan.enrollment) },
         draft,
@@ -764,20 +787,7 @@ export async function createProductionWeb2BootstrapInputs(
       }
       const current = await readCurrent();
       if (current.length > 0) {
-        let retained: ReturnType<typeof web2PrivatePracticeActivationBody>;
-        try {
-          retained = web2PrivatePracticeActivationBody(
-            verifyRecord(
-              JSON.parse(current) as SignedRecord<unknown>,
-              cfg.trust,
-            ),
-            plan,
-            bindingPolicy.privatePracticeTemplate,
-          );
-        } catch (error) {
-          if (error instanceof CommunityError) throw error;
-          throw new CommunityError("web2_private_practice_activation_changed", 409);
-        }
+        const retained = verifiedPracticeActivation(current, plan);
         insist(
           canonical(retained) === canonical(body),
           "web2_private_practice_activation_changed",
@@ -1012,6 +1022,7 @@ export async function createProductionWeb2BootstrapInputs(
                 activation: {
                   template: bindingPolicy.privatePracticeTemplate,
                   chain,
+                  firstActivation,
                   activate: activatePrivatePractice,
                 },
               }

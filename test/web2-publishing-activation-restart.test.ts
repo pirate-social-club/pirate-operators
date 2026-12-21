@@ -874,6 +874,7 @@ export async function createInstallationHarness(
   options: {
     application?: Awaited<ReturnType<typeof installationAuthorityFixture>>;
     approvalExpiresAt?: number;
+    pendingRegistration?: boolean;
     offline?: Awaited<ReturnType<typeof renewalInstallation>>;
     practice?: Web2PrivatePracticePolicySelection;
   } = {},
@@ -896,7 +897,10 @@ export async function createInstallationHarness(
       noticeSha256: hashText("fixture notice"),
       plan: planDocument(auth.chain.original.plan),
     });
-    auth.draft.enrollment.operations = [];
+    auth.draft.enrollment.operations = options.pendingRegistration ? [{
+      kind: "registration", state: "dispatched",
+      transactionHash: auth.chain.original.transactionHash, receipt: null,
+    }] : [];
     auth.draft.authorization = {
       enrollment: enrollmentDocument(enrollment),
       controllerSignature: await web2Controller.signTypedData(
@@ -1710,10 +1714,12 @@ test(
   },
 );
 
-for (const step of [3, 4] as const) test(
-  "Approval " + step + " restart verifies actual application without publishing the included configuration",
+for (const scenario of [3, 4, "recovery"] as const) test(
+  "Approval " + (scenario === "recovery" ? "3 restart recovers a dispatched registration" :
+    scenario + " restart verifies actual application without publishing the included configuration"),
   { timeout: 110_000 },
   async (t) => {
+    const step = scenario === "recovery" ? 3 : scenario;
     const app = await installationAuthorityFixture();
     t.after(app.close);
     const rpc = createPublicClient({ chain: app.chain.client.chain, transport: http(app.chain.deployment.rpcUrl), cacheTime: 0 });
@@ -1739,8 +1745,22 @@ for (const step of [3, 4] as const) test(
     assert.equal(initial.number, held);
     const application = { ...app, authority: { ...app.authority, client: rpc,
       now: () => BigInt(Math.floor(Date.now() / 1000)) } };
-    const h = await createInstallationHarness(t, { application, practice: step === 4 ? practice : undefined });
+    const h = await createInstallationHarness(t, {
+      application, practice: step === 4 ? practice : undefined,
+      ...(scenario === "recovery" ? {
+        pendingRegistration: true, approvalExpiresAt: Math.floor(Date.now() / 1000) + 1800,
+      } : {}),
+    });
     t.after(() => h.firstService.shutdownService().catch(() => {}));
+    let checkpoint: unknown = app.chain.beforeRegistration;
+    if (scenario === "recovery") {
+      checkpoint = await app.chain.rpc("evm_snapshot");
+      const { rawTransaction, transactionHash } = app.chain.original;
+      assert.equal(await app.chain.rpc("eth_sendRawTransaction", [rawTransaction]), transactionHash);
+      await app.chain.rpc("evm_mine");
+      assert.equal((await rpc.getTransactionReceipt({ hash: transactionHash })).status, "success");
+      assert.equal(h.draft.enrollment.operations[0]!.receipt, null);
+    }
     const originalPlan = JSON.parse(await readFile(join(h.planDir, "web2-original.json"), "utf8")).body;
     assert.equal("includedBlock" in originalPlan.enrollment, step === 3);
     assert.equal("safeBlock" in originalPlan.enrollment, step === 4);
@@ -1835,7 +1855,7 @@ for (const step of [3, 4] as const) test(
       "SELECT revision FROM public_configurations WHERE revision>=?").bind(step - 2).first(), null);
     // Remove the registration's canonical block. No cached startup proof
     // can attest the orphan, including on a second request to the same worker.
-    assert.equal(await app.chain.rpc("evm_revert", [app.chain.beforeRegistration]), true);
+    assert.equal(await app.chain.rpc("evm_revert", [checkpoint]), true);
     const afterReorg = await probe();
     assert.equal(afterReorg.status, 503);
     assert.equal((await afterReorg.json() as {proof?:string}).proof, undefined);

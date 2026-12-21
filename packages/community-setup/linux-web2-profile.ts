@@ -57,6 +57,14 @@ export interface LinuxWeb2Draft {
     controllerSignature: Hex;
   };
 }
+/** A pending operation can locate the original registration. A reverted
+ * operation or a partial receipt must never be promoted by recovery. */
+export function recoverableWeb2Registration(draft: LinuxWeb2Draft) {
+  return draft.authorization !== undefined && draft.enrollment.operations.every(
+    (op) => op.kind !== "registration" ||
+      (op.state !== "consumed" && op.state !== "reverted" && op.receipt === null),
+  );
+}
 export interface LinuxWeb2PlanSelection {
   planId: string;
   planDigest: string;

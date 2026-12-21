@@ -24,13 +24,24 @@ import {
   type ChainState,
 } from "./fixtures/web2-activation-community.ts";
 
-test("a stalled safe head does not delay the contract community checks before approval", async (t) => {
-  const { open } = await host(t);
+test("the initial activation can check contracts while safe is stalled", async (t) => {
+  const { open } = await host(t, async () => true);
   const chain = rpc({ stalledSafe: true });
   const wizard = await open(chain);
   await wizard.preflight();
   assert.equal((await wizard.send("prepare", selection)).selection?.communityId, EXPECTED);
   assert.deepEqual(chain.reads.sort(), [[LEARNING, SAFE], [DANCE, SAFE], [DANCE, SAFE]]);
+});
+
+for (const [purpose, firstActivation] of [
+  ["unspecified", undefined],
+  ["later", async () => false],
+] as const) test("a stalled safe head holds activation with " + purpose + " scope before approval", async (t) => {
+  const { open } = await host(t, firstActivation);
+  const chain = rpc({ stalledSafe: true });
+  const wizard = await open(chain);
+  await assert.rejects(wizard.preflight(), { code: "web2_safe_block_stale" });
+  assert.equal(chain.reads.length, 0);
 });
 
 const refusals: Array<[name: string, chain: Partial<ChainState>, code: string, status: number]> = [
