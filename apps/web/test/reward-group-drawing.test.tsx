@@ -365,3 +365,56 @@ test("an overview refresh keeps the song and times the operator chose", async ()
   expect(p.field("Song").value).toBe("song_b");
   expect(p.field("Entries close").value).toBe(local(start + 300 * minute));
 });
+
+test("a refused continuation that has not advanced the opening reports the refusal", async () => {
+  const s = server({ ...drawing, phase: "opening", next: "open" });
+  s.write = () => ({ status: 409, body: { error: "reward_duplicate_group_draw" } });
+  const p = await page();
+  p.click("Continue opening");
+  await settle();
+  expect(s.writes).toHaveLength(1);
+  expect(p.panel().querySelector("[role=alert]")?.textContent).toContain("Choose another closing time");
+});
+
+test("blocked before the first drawing is visible and rereads without sending", async () => {
+  const s = server({ phase: "blocked", next: "wait", retryAfterMs: 5000 });
+  const p = await page();
+  expect(p.text()).toContain("The drawing cannot continue yet.");
+  expect(p.buttons()).toEqual([]);
+  s.state = { phase: "idle", next: "open" };
+  await settle(5100);
+  expect(p.buttons()).toEqual(["Open drawing"]);
+  expect(s.writes).toEqual([]);
+});
+
+test("a stale opening form rereads before accepting the click", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  s.state = { ...drawing, phase: "open", next: "wait" };
+  vi.setSystemTime(start + 2 * minute);
+  p.click("Open drawing");
+  await settle();
+  expect(s.reads).toBeGreaterThan(1);
+  expect(p.buttons()).toEqual([]);
+  expect(s.writes).toEqual([]);
+});
+
+test("routine service progress needs no clicks after opening", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  s.write = (body) => {
+    s.state = { ...drawing, ...body, sealBeforeMs: body.cutoffAt + 30 * minute,
+      phase: "opening", next: "wait", retryAfterMs: 5000 };
+    return { body: s.state };
+  };
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes).toHaveLength(1);
+  for (const phase of ["open", "sealing", "sealed", "settled"]) {
+    s.state = { ...s.state, phase, next: phase === "settled" ? "open" : "wait" };
+    await settle(5100);
+    expect(p.buttons()).toEqual(phase === "settled" ? ["Open drawing"] : []);
+  }
+  expect(p.text()).toContain("settled");
+  expect(s.writes).toHaveLength(1);
+});

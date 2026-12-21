@@ -192,7 +192,7 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
     !drawingSteps.includes(next) ||
     ![offerId, songKey].every(text) ||
     ![opensAt, cutoffAt, sealBeforeMs, retryAfterMs].every(count) ||
-    (phase !== "idle" && !offerId) ||
+    (phase !== "idle" && !offerId && !(phase === "blocked" && next === "wait")) ||
     (active &&
       (!songKey || opensAt === undefined || cutoffAt === undefined ||
         sealBeforeMs === undefined || opensAt >= cutoffAt || cutoffAt >= sealBeforeMs))

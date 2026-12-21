@@ -81,7 +81,7 @@ export function RewardGroupPanel(props: {
   function current(reading: { value: DrawingStatus; at: number }, at: number) {
     const { opensAt, cutoffAt, sealBeforeMs } = reading.value;
     return (
-      at - reading.at < FRESH_MS &&
+      at >= reading.at && at - reading.at < FRESH_MS &&
       ![opensAt, cutoffAt, sealBeforeMs].some(
         (edge) => edge !== undefined && reading.at < edge && edge <= at,
       )
@@ -172,7 +172,7 @@ export function RewardGroupPanel(props: {
         const after = await read();
         if (
           after &&
-          (body.action === "open"
+          (body.action === "open" && before?.offerId !== body.offerId
             ? after.offerId !== body.offerId
             : before && same(before, after))
         )
@@ -281,7 +281,11 @@ export function RewardGroupPanel(props: {
   };
 
   function open(terms: Omit<Terms, "offerId">) {
-    if (locked) return;
+    if (locked || !canOpen()) return;
+    if (!latest || !current(latest, Date.now())) {
+      tick();
+      return;
+    }
     const again =
       attempt?.songKey === terms.songKey &&
       attempt.opensAt === terms.opensAt &&
