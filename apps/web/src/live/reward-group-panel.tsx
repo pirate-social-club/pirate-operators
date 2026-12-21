@@ -206,6 +206,13 @@ export function RewardGroupPanel(props: {
     const value = reading();
     return !!value && !working() && !problem() && current(value, now());
   };
+  // Only the managed testnet profile on 6343 has a refill address.
+  const refill = () => {
+    const gas = status()?.gas;
+    return gas && gas.remaining !== null && gas.remaining <= 50
+      ? { address: gas.address, remaining: gas.remaining }
+      : null;
+  };
   const canOpen = () => {
     const value = status();
     return (
@@ -320,22 +327,16 @@ export function RewardGroupPanel(props: {
           <Type as="p" role="status">
             {text()}
           </Type>
-          <Show when={status()?.gas}>
-            {(gas) => {
-              const count = () => gas().remaining;
-              const refill = () => (count() ?? Infinity) <= 50;
-              return (
-                <Type as="p" class="break-words">
-                  {count() === null
-                    ? "Gas estimate unavailable."
-                    : `Gas for about ${count()} ${count() === 1 ? "drawing" : "drawings"}.`}
-                  <Show when={refill()}>
-                    {" "}Add 0.01 test ETH on chain 6343 to{" "}
-                    <code class="break-all">{gas().address}</code>
-                  </Show>
-                </Type>
-              );
-            }}
+          <Show when={refill()}>
+            {(gas) => (
+              <Type as="p" class="break-words">
+                {gas().remaining > 0
+                  ? `Gas for about ${gas().remaining} ${gas().remaining === 1 ? "drawing" : "drawings"}. `
+                  : ""}
+                Add 0.01 test ETH on chain 6343 to{" "}
+                <code class="break-all">{gas().address}</code>
+              </Type>
+            )}
           </Show>
           <Show when={error()}>
             <Type as="p" role="alert">

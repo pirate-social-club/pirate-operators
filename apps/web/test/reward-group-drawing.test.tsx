@@ -124,10 +124,10 @@ const idleWithGas = (remaining: number | null) => ({
   phase: "idle", next: "open", gas: { address: sender, remaining },
 });
 
-test("the operator sees remaining drawings, the drawing address at 50 and a refresh after funding", async () => {
+test("the operator sees a refill prompt only at 50 or fewer remaining drawings", async () => {
   const s = server(idleWithGas(740));
   const p = await page();
-  expect(p.text()).toContain("740 drawings");
+  expect(p.text()).not.toContain("740 drawings");
   expect(p.text()).not.toContain(sender);
   s.state = idleWithGas(50);
   await settle(15100);
@@ -136,14 +136,19 @@ test("the operator sees remaining drawings, the drawing address at 50 and a refr
   expect(p.text()).toContain(sender);
   expect(p.text()).not.toContain(overview.payoutWallet);
   expect(p.buttons()).toEqual(["Open drawing"]);
+  s.state = idleWithGas(1);
+  await settle(15100);
+  expect(p.text()).toContain("1 drawing.");
   s.state = idleWithGas(0);
   await settle(15100);
   expect(p.buttons()).toEqual([]);
+  expect(p.text()).toContain("Add 0.01 test ETH");
+  expect(p.text()).not.toContain("0 drawings");
   p.click("Open drawing");
   expect(s.writes).toEqual([]);
   s.state = idleWithGas(741);
   await settle(15100);
-  expect(p.text()).toContain("741 drawings");
+  expect(p.text()).not.toContain("741 drawings");
   expect(p.text()).not.toContain(sender);
   expect(p.buttons()).toEqual(["Open drawing"]);
 });
@@ -151,7 +156,7 @@ test("the operator sees remaining drawings, the drawing address at 50 and a refr
 test("an unavailable estimate never suggests a transfer and low gas leaves recovery available", async () => {
   const s = server(idleWithGas(null));
   const p = await page();
-  expect(p.text()).toContain("Gas estimate unavailable");
+  expect(p.text()).not.toContain("Gas estimate");
   expect(p.text()).not.toContain("Add 0.01");
   s.state = { ...idleWithGas(0), phase: "blocked", next: "wait" };
   await settle(15100);
