@@ -1,5 +1,5 @@
 import { sha256 } from "viem";
-import { hashJson, insist, object } from "../community/common.ts";
+import { hashJson, hashText, insist, object } from "../community/common.ts";
 import { identifyMp3, parseAcrResponse, type AcrCredentials } from "../moderation/acrcloud.ts";
 import { atStage, atStageSync } from "../moderation/failure-stage.ts";
 import { providerFetch, providerJson, type ProviderDeadlineTimer, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
@@ -51,6 +51,54 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
       handoff:()=>atStageSync("handoff_window",inside),
       release:()=>atStage("journal_release",journal.release)});
   }};
+}
+/** What one saved identification answer establishes.
+ * conclusive: the provider reported a match or no match.
+ * transient: 429, any 5xx, or a success that is not JSON. It says nothing about
+ *   the song, and an identification changes nothing at the provider, so the same
+ *   lookup may be repeated.
+ * inconclusive: a definite answer without an identification, such as code 2004.
+ * invalid: altered or unreadable. It supports no decision. */
+export type IdentificationAnswer = "conclusive" | "transient" | "inconclusive" | "invalid";
+export function identificationAnswer(receipt:ProviderResponse):IdentificationAnswer {
+  if(!Number.isInteger(receipt.status) || typeof receipt.contentType!=="string" || typeof receipt.body!=="string" ||
+    hashText(receipt.body)!==receipt.bodySha256) return "invalid";
+  if(receipt.status===429 || (receipt.status>=500 && receipt.status<=599)) return "transient";
+  if(receipt.status<200 || receipt.status>=300) return "inconclusive";
+  let body:Record<string,unknown>;
+  try {body=providerJson(receipt);} catch {return "transient";}
+  const status=body.status, code=typeof status==="object" && status!==null ? (status as {code?:unknown}).code : undefined;
+  if(code===0 || code===1001) return "conclusive";
+  return Number.isSafeInteger(code) ? "inconclusive" : "invalid";
+}
+/** An answer superseded by a repeat of the same lookup, kept beside the newer one. */
+export interface SupersededAnswer {
+  startedAt:number; status:number; contentType:string; requestId:string|null; bodySha256:string;
+  /** Null when too large to keep; the hash remains. */
+  body:string|null;
+}
+const KEPT_BODY=16*1024;
+/** Waits before each repeat. Their number is the bound on repeats. */
+export const LOOKUP_REPEAT_DELAYS_MS:readonly number[]=[60_000,120_000,240_000,480_000,960_000];
+export function supersededAnswers(saved:unknown):SupersededAnswer[] {
+  const attempts=object(saved).attempts;
+  if(attempts===undefined) return [];
+  insist(Array.isArray(attempts),"recognition_original_receipt_conflict",409);
+  return attempts as SupersededAnswer[];
+}
+export type LookupRepeat = { kind:"none" | "exhausted" } | { kind:"waiting"; at:number } | { kind:"due"; at:number; attempts:SupersededAnswer[] };
+/** Whether a saved answer lets the same lookup be sent once more. Decided only
+ * from the journal, so a restart cannot extend the bound. */
+export function lookupRepeat(call:{state:string;receipt_json:string|null;started_at:number},now:number):LookupRepeat {
+  if(call.state!=="received" || !call.receipt_json) return {kind:"none"};
+  const saved=JSON.parse(call.receipt_json) as ProviderResponse;
+  if(identificationAnswer(saved)!=="transient") return {kind:"none"};
+  const attempts=supersededAnswers(saved), delay=LOOKUP_REPEAT_DELAYS_MS[attempts.length];
+  if(delay===undefined) return {kind:"exhausted"};
+  const at=call.started_at+delay;
+  if(now<at) return {kind:"waiting",at};
+  return {kind:"due",at,attempts:[...attempts,{startedAt:call.started_at,status:saved.status,contentType:saved.contentType,
+    requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY?saved.body:null}]};
 }
 /** Only a raw no-match permits a new enrollment. The adapter's video-only
  * fallback is not a no-match here. Validate all rows before using any hit. */

@@ -317,7 +317,10 @@ test("optional Check and resume button invokes POST /resume once and returns to 
   }
 });
 
-test("a music match ends the wait without retrying or showing provider details", async ({ page }) => {
+for (const [name, code, reason] of [
+  ["a music match", "recognition_music_match", "The audio matched an existing recording. Nothing was published."],
+  ["an unresolved audio check", "recognition_original_unresolved", "We couldn't check this song's audio. Nothing was published."],
+] as const) test(`${name} ends the wait without retrying or showing provider details`, async ({ page }) => {
   const state = {
     jobPhase: "catalog_reserve",
     jobErrorCode: null as string | null,
@@ -325,15 +328,14 @@ test("a music match ends the wait without retrying or showing provider details",
     resumePosts: 0,
   };
   const srv = await startSongStatusFixture(state);
-  const reason = "The audio matched an existing recording. Nothing was published.";
   try {
     await submitSong(page, srv.origin);
     const posted = page.locator("[data-posted-song]");
     await expect(posted).toBeVisible();
-    state.jobErrorCode = "recognition_music_match";
+    state.jobErrorCode = code;
     state.jobPhase = "failed";
     await expect(posted).toContainText(reason, { timeout: 6000 });
-    await expect(posted).not.toContainText(/recognition_music_match|waiting for confirmation/i);
+    await expect(posted).not.toContainText(/recognition_|waiting for confirmation/i);
     await expect(posted.getByRole("button", { name: /resume|retry|view song/i })).toHaveCount(0);
     await page.locator("[data-posted-song-close]").click();
     const card = page.locator("[data-pending-song]");

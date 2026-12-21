@@ -1,5 +1,6 @@
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import { originalRefusals } from "../packages/recognition/reservation-receipt.ts";
 import {
   accountSession,
   authenticatedWrite,
@@ -189,7 +190,7 @@ export async function communityReleaseApi(
     }
     insist(read, "method_not_allowed", 405);
     // Preserve the obligation for audit without advertising another wake for a terminal refusal.
-    const refused=owned.phase==="failed" && owned.error_code==="recognition_music_match";
+    const refused=owned.phase==="failed" && owned.error_code!==null && originalRefusals.includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
