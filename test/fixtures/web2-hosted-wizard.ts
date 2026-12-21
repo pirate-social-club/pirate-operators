@@ -105,8 +105,12 @@ export async function hostedWizardFixture(
     /** Seed only the service-admitted funding enrollment preparation. The test
      * still uses the Wizard's real authorize/install/registration sequence. */
     fundedEnrollment?: boolean;
+    /** Keep the submitted registration in the mempool until the test calls mine(). */
+    holdRegistration?: boolean;
     invalidDeployment?: boolean;
     publishing?: boolean;
+    ordinaryPublishing?: boolean;
+    settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
     signingOrigin?:string;
@@ -655,7 +659,7 @@ export async function hostedWizardFixture(
       return {
         async checkRegisteredApproval(selection, commitment) {
           assert(retainedDraft && plan && selection.planId === plan.planId && selection.planDigest === plan.planDigest);
-          const evidence = await authenticateWeb2Enrollment(scriptedChain, retainedDraft);
+          const evidence = await authenticateWeb2Enrollment({ ...scriptedChain, initialSetup: true }, retainedDraft);
           await checkRegisteredInstallApproval(scriptedChain, retainedDraft, plan, commitment, evidence);
         },
         async checkReselection(draft, prior, commitment) {
@@ -744,6 +748,7 @@ export async function hostedWizardFixture(
     const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
       policy,
+      ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),
@@ -752,7 +757,7 @@ export async function hostedWizardFixture(
       notice,
       hostInstallationId:hostInstallationId,
       ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),
-      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
+      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,...(options.ordinaryPublishing ? {} : {initialSetup:true}),send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),
       deployment: options.invalidDeployment
         ? { ...hostDeployment, ipfsGateways: [] }
@@ -1133,6 +1138,8 @@ export async function hostedWizardFixture(
         );
       }
     };
+    let miningPaused = options.holdRegistration;
+    if (miningPaused) await chain.rpc("evm_setAutomine", [false]);
     return {
       get origin() {
         return origin;
@@ -1222,6 +1229,14 @@ export async function hostedWizardFixture(
       broadcasts: () => chain.effects.broadcasts - before,
       /** The next transaction is accepted but never reaches the chain. */
       dropNextBroadcast: () => chain.dropNextBroadcast(),
+      holdSafe: chain.holdSafe,
+      releaseSafe: chain.releaseSafe,
+      fork: async () => {
+        const snapshot = await chain.rpc("evm_snapshot");
+        return async () => assert.equal(await chain.rpc("evm_revert", [snapshot]), true);
+      },
+      registrationLedger: () => db.prepare("SELECT state, tx_hash FROM hosted_operations WHERE kind='registration'")
+        .first<{state: string; tx_hash: string}>(),
       preparationOriginal: () => db.prepare("SELECT id,request_hash,body FROM hosted_preparations").first<{
         id: string; request_hash: string; body: string;
       }>(),
@@ -1229,7 +1244,13 @@ export async function hostedWizardFixture(
         (await db
           .prepare("SELECT COUNT(*) AS n FROM hosted_preparations")
           .first<{ n: number }>())!.n,
-      mine: () => chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }),
+      mine: async () => {
+        if (miningPaused) {
+          await chain.rpc("evm_setAutomine", [true]);
+          miningPaused = false;
+        }
+        return chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      },
       recipientProofs: async (view: Web2WizardView) =>
         Promise.all(
           view.recipients.map(async (r) => ({

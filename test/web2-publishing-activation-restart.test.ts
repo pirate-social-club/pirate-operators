@@ -5,6 +5,15 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { createPublicClient, createWalletClient, http, keccak256, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
+import {
+  CANONICAL_CREATE2_FACTORY, CANONICAL_CREATE2_FACTORY_RUNTIME, deployCommunityActivation,
+} from "../harness/megaeth/deploy-community-activation.ts";
+import { readWeb2InstallationDirectory } from "../deploy/linux/web2-profile-authority.ts";
+import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
+import { nativeCanonical } from "../packages/community/native-business-binding.ts";
+import linuxApplication from "../services/linux-community.ts";
+import { communityRuntime } from "./community-runtime.ts";
 import {
   chmod,
   lstat,
@@ -16,6 +25,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createNetServer } from "node:net";
@@ -30,12 +40,14 @@ import {
   parseEnrollment,
   planDocument,
 } from "../packages/community/hosted-enrollment.ts";
+import { installationReadbackTypedData, parseInstallationReadbackProof } from "../packages/community/web2-installation-readback.ts";
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { web2PrivatePracticeActivationBodyFor } from "../packages/community/web2-private-practice-activation.ts";
+import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";
 import { web2ActivationProposal } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { readPracticeEvidence } from "../deploy/linux/web2-renewal-practice.ts";
-import { web2PrivatePracticeActorModules, type Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
+import { buildWeb2PrivatePracticeFromPolicy, web2PrivatePracticeActorModules, type Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
 import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
 import {
   ownerGrantDigest,
@@ -343,7 +355,8 @@ const server = createServer({ key, cert }, (req, res) => {
       ca,
       method: req.method,
       path: req.url,
-      headers: { host: ${JSON.stringify(expectedHost)} },
+      headers: { ...req.headers, "x-pirate-setup-peer": req.socket.remoteAddress === "127.0.0.1" ? "loopback" : "external",
+        host: ${JSON.stringify(expectedHost)} },
       timeout: 4000,
     },
     (up) => {
@@ -860,14 +873,18 @@ async function releaseSafeTempRoot(preferred: string) {
 export async function createInstallationHarness(
   t: TestContext,
   options: {
+    application?: Awaited<ReturnType<typeof installationAuthorityFixture>>;
     approvalExpiresAt?: number;
+    pendingRegistration?: boolean;
     offline?: Awaited<ReturnType<typeof renewalInstallation>>;
     practice?: Web2PrivatePracticePolicySelection;
+    /** Let a first plan with activities be signed before safe, as a launch does. */
+    initialSetup?: boolean;
   } = {},
 ) {
   const { offline } = options;
-  const auth = offline ?? (await installationAuthorityFixture());
-  if ("close" in auth) t.after(auth.close);
+  const auth = offline ?? options.application ?? (await installationAuthorityFixture());
+  if ("close" in auth && !options.application) t.after(auth.close);
   if ("chain" in auth && options.approvalExpiresAt !== undefined) {
     // Restore the actual pre-registration contract state and advance the safe
     // head past deployment. Hiding logs alone leaves a registered binding.
@@ -883,7 +900,10 @@ export async function createInstallationHarness(
       noticeSha256: hashText("fixture notice"),
       plan: planDocument(auth.chain.original.plan),
     });
-    auth.draft.enrollment.operations = [];
+    auth.draft.enrollment.operations = options.pendingRegistration ? [{
+      kind: "registration", state: "dispatched",
+      transactionHash: auth.chain.original.transactionHash, receipt: null,
+    }] : [];
     auth.draft.authorization = {
       enrollment: enrollmentDocument(enrollment),
       controllerSignature: await web2Controller.signTypedData(
@@ -1297,13 +1317,32 @@ export async function createInstallationHarness(
   // Hook fake-docker start -> optionally flip capabilitiesPayload to active!
   // We observe startCount changes via a small poller or wrapper; even simpler:
   // wrap upstreamServer handler to inspect docker-state.json's startCount!
+  // Revision two is event index one in fixtures/web2-directory.ts.
+  const fixtureActivation = keccak256(stringToHex("v3-config-1"));
   let practiceProposal: Awaited<ReturnType<typeof web2ActivationProposal>>["sidecar"] | undefined;
+  const probes: Array<{ path: string; status: number; body: string }> = [];
+  let applicationFetch: ((request: Request) => Promise<Response>) | undefined;
   upstreamServer.removeAllListeners("request");
   upstreamServer.on("request", (req, res) => {
     void (async () => {
       const state = await docker.readState();
       if (!state.running) {
         req.socket.destroy();
+        return;
+      }
+      if (applicationFetch) {
+        if (options.pendingRegistration && req.url?.startsWith("/.well-known/pirate-community.json") &&
+            !probes.some(p => p.path === "/.well-known/pirate-community.json")) {
+          const body = JSON.stringify({ error: "installation_readback_unavailable" });
+          probes.push({ path: "/.well-known/pirate-community.json", status: 503, body });
+          res.writeHead(503, { "content-type": "application/json" }).end(body);
+          return;
+        }
+        const reply = await applicationFetch(new Request(realOriginUrl.origin + req.url,
+          { headers: req.headers as Record<string, string> }));
+        const body = await reply.text();
+        probes.push({ path: req.url!.split("?")[0]!, status: reply.status, body });
+        res.writeHead(reply.status, Object.fromEntries(reply.headers)).end(body);
         return;
       }
       if (options.practice && req.url === "/health") {
@@ -1395,7 +1434,7 @@ export async function createInstallationHarness(
       lease,
       target,
       ingress,
-      chain: auth.authority,
+      chain: { ...auth.authority, initialSetup: options.initialSetup ?? (!!options.application && !options.practice) },
       ...(options.practice
         ? { privatePracticeTemplate: options.practice }
         : {}),
@@ -1435,6 +1474,48 @@ export async function createInstallationHarness(
     installationId,
   });
 
+  const runtime = options.application && await communityRuntime();
+  if (runtime) {
+    t.after(() => runtime.dispose());
+    const original = nativeCanonical({
+      schema: "pirate.web2-native-application-original/1",
+      trust, durableScope: fullReleaseBody.graph.durableScope,
+      record: JSON.parse(await readFile(join(planDir, "web2-original.json"), "utf8")),
+      release: applicationRelease,
+    });
+    await runtime.db.batch([
+      runtime.db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT, original_json TEXT)"),
+      runtime.db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
+    ]);
+    await initializeWeb2NativeOriginal(runtime.db, original);
+    const practice = options.practice ? buildWeb2PrivatePracticeFromPolicy(
+      auth.draft.deployment, fullReleaseBody.graph.durableScope, options.practice,
+    ) : undefined;
+    const speech = options.practice?.learning && speechRepairFixture({
+      communityId: auth.draft.enrollment.communityId, ...options.practice.learning.speechAdmission,
+    });
+    if (speech) t.after(() => speech.close());
+    // As in web2-launch.ts, practice is bound only once Approval 4 is signed.
+    const approved = () => existsSync(join(dirname(admissionFile), "web2-private-practice-activation.json"));
+    applicationFetch = async (request) => linuxApplication.fetch(request, {
+      SPEECH_BUDGET: speech?.env.SPEECH_BUDGET,
+      ...Object.fromEntries((approved() ? practice?.applicationBindings ?? [] : []).flatMap(
+        b => b.text !== undefined ? [[b.name, b.text]] : [])),
+      DB: runtime.db, MEDIA: runtime.media, JOBS: { send: async () => {} },
+      ASSETS: { fetch: async () => new Response("fixture") },
+      COMMUNITY_PIN_SERVICE: { fetch: async () => new Response(null, { status: 503 }) },
+      COMMUNITY_NAME: auth.draft.name, PLAN_ID: auth.draft.deployment.planId,
+      WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT: practiceProposal?.expiresAtSeconds.toString(),
+      KARAOKE_OPERATOR: { fetch: async () => new Response(null, { status: 503 }) },
+      KARAOKE_SIGNER_PRIVATE_KEY: "0x" + "11".repeat(32),
+      DANCE_PRIVATE_V2_RENDERER: { fetch: async () => new Response(null, { status: 503 }) },
+      APPLICATION_PROFILE_HASH: hashText("fixture"),
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(auth.draft.deployment),
+      NATIVE_APPLICATION_ORIGINAL_JSON: original,
+      WEB2_PUBLISHING_ACTIVATION_JSON: await readFile(activationFile, "utf8"),
+      COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + "11".repeat(32),
+    } as never);
+  }
   const planForActivation = {
     installationId,
     generation: 1,
@@ -1543,6 +1624,7 @@ export async function createInstallationHarness(
   return {
     root,
     planDir,
+    probes, runtime, applicationFetch, ingress,
     activationFile,
     installationId,
     selection,
@@ -1558,13 +1640,14 @@ export async function createInstallationHarness(
       assert(practiceProposal);
       await writeFile(join(planDir, "wizard", "web2-activation-sidecar.json"),
         canonical({...practiceProposal, confirmedOnChain:true, live:true,
-          transactionHash:hashText("activation"), restartElapsedMs}) + "\n",
+          transactionHash:fixtureActivation, restartElapsedMs}) + "\n",
         {flag:"wx",mode:0o600});
     },
-    async activatePractice() {
-      assert(offline && options.practice?.learning);
-      const pin = await offline.revisionTwo(options.practice.learning.contract);
-      if (options.practice.dance) {
+    async activatePractice(confirmed?: {uri:string; sha256:Hex; transactionHash:Hex; sidecar: NonNullable<typeof practiceProposal>}) {
+      assert(options.practice?.learning);
+      const pin = confirmed ?? await offline!.revisionTwo(options.practice.learning.contract);
+      if (confirmed) practiceProposal = confirmed.sidecar;
+      if (offline && options.practice.dance) {
         const { sidecar } = await web2ActivationProposal(offline.draft, {
           communityId: offline.draft.enrollment.communityId,
           directoryAddress: offline.draft.configuration.directory,
@@ -1581,7 +1664,7 @@ export async function createInstallationHarness(
         configurationRevision: 2,
         configurationUri: pin.uri,
         configurationSha256: pin.sha256,
-        activationTransactionHash: hashText("activation"),
+        activationTransactionHash: confirmed?.transactionHash ?? fixtureActivation,
         privatePractice: options.practice,
       });
       const path = join(
@@ -1640,6 +1723,183 @@ test(
       service.prepare(h.draft),
       /install_enrollment_authorization_expired/,
     );
+  },
+);
+
+for (const scenario of [3, 4, "recovery", "launch"] as const) test(
+  scenario === "launch"
+    ? "a launch plan without a registration passes Approvals 3 and 4 while safe stays behind the registration" :
+  "Approval " + (scenario === "recovery" ? "3 restart recovers a dispatched registration" :
+    scenario + " restart verifies actual application without publishing the included configuration"),
+  { timeout: 110_000 },
+  async (t) => {
+    const launch = scenario === "launch";
+    const step = scenario === "recovery" || launch ? 3 : scenario;
+    const app = await installationAuthorityFixture();
+    t.after(app.close);
+    const rpc = createPublicClient({ chain: app.chain.client.chain, transport: http(app.chain.deployment.rpcUrl), cacheTime: 0 });
+    const practice = renewalPractice(app.draft, tmpdir());
+    if (step === 4 || launch) {
+      // A launch deploys both contracts before the community is registered.
+      if (launch) assert.equal(await app.chain.rpc("evm_revert", [app.chain.beforeRegistration]), true);
+      await app.chain.rpc("anvil_setNextBlockBaseFeePerGas", ["0x2540be400"]);
+      await app.chain.rpc("evm_mine", []);
+      await app.chain.rpc("anvil_setCode", [CANONICAL_CREATE2_FACTORY, CANONICAL_CREATE2_FACTORY_RUNTIME]);
+      const activation = await deployCommunityActivation({
+        rpcUrl: app.chain.deployment.rpcUrl,
+        privateKey: ("0x" + "61".repeat(32)) as Hex,
+        directory: app.draft.configuration.directory,
+        posts: app.draft.configuration.postsContract,
+        communityKey: app.chain.profile.communityKey,
+        dryRun: false,
+      });
+      assert(activation.source);
+      practice.learning!.contract = activation.source.pin.learningRecords;
+      practice.dance!.source = activation.source;
+      if (launch) app.chain.beforeRegistration = await app.chain.rpc("evm_snapshot");
+    }
+    const held = await app.chain.holdSafe(step === 3 ? 0n : undefined);
+    const initial = await rpc.getBlock({ blockTag: "safe" });
+    assert.equal(initial.number, held);
+    const application = { ...app, authority: { ...app.authority, client: rpc,
+      now: () => BigInt(Math.floor(Date.now() / 1000)) } };
+    const h = await createInstallationHarness(t, {
+      application, practice: step === 4 || launch ? practice : undefined,
+      ...(launch ? { initialSetup: true } : {}),
+      ...(scenario === "recovery" || launch ? {
+        pendingRegistration: !launch, approvalExpiresAt: Math.floor(Date.now() / 1000) + 1800,
+      } : {}),
+    });
+    t.after(() => h.firstService.shutdownService().catch(() => {}));
+    let checkpoint: unknown = app.chain.beforeRegistration;
+    if (scenario === "recovery" || launch) {
+      checkpoint = await app.chain.rpc("evm_snapshot");
+      const { rawTransaction, transactionHash } = app.chain.original;
+      // The deployment above raised the base fee past this signed fee cap.
+      if (launch) await app.chain.rpc("anvil_setNextBlockBaseFeePerGas", ["0xf4240"]);
+      assert.equal(await app.chain.rpc("eth_sendRawTransaction", [rawTransaction]), transactionHash);
+      await app.chain.rpc("evm_mine");
+      assert.equal((await rpc.getTransactionReceipt({ hash: transactionHash })).status, "success");
+      if (launch) assert.deepEqual(h.draft.enrollment.operations, []);
+      else assert.equal(h.draft.enrollment.operations[0]!.receipt, null);
+    }
+    const originalPlan = JSON.parse(await readFile(join(h.planDir, "web2-original.json"), "utf8")).body;
+    if (launch) assert.equal(originalPlan.enrollment.schema, "pirate.linux-web2-installation-authorization/1");
+    assert.equal("includedBlock" in originalPlan.enrollment, step === 3);
+    assert.equal("safeBlock" in originalPlan.enrollment, step === 4);
+    const publishing = await h.writeSignedActivation(1);
+    assert(h.applicationFetch);
+    const record = JSON.parse(await readFile(h.activationFile, "utf8")).body;
+    const probe = () => h.applicationFetch!(new Request(h.draft.origin + "/api/capabilities",
+      { headers: { "X-Pirate-Setup-Peer": "loopback", "X-Pirate-Setup-Attachment": record.attachment.digest,
+        "X-Pirate-Setup-Nonce": "4".repeat(64) } }));
+    const checkProbe = async () => {
+      const revision = (await readWeb2InstallationDirectory(
+        { ...application.authority, initialSetup: true }, app.chain.profile)).config;
+      const query = new URLSearchParams({ enrollmentId: h.draft.enrollment.enrollmentId,
+        communityId: revision.communityId, installationId: revision.installationId, nonce: hashText("public") });
+      const external = await h.applicationFetch!(new Request(
+        h.draft.origin + "/.well-known/pirate-community.json?" + query,
+        { headers: { "X-Pirate-Setup-Revision": hashJson(revision) } }));
+      assert.equal(external.status, 503);
+      const received = await external.json() as Record<string, unknown>;
+      assert.equal(received.proof, undefined);
+      assert.equal(received.configuration, undefined);
+      const response = await probe();
+      const body = await response.json() as Record<string, unknown>;
+      assert.equal(response.status, 503, JSON.stringify(body));
+      assert.equal(body.error, "community_registration_confirming");
+      assert.match(String(body.proof), /^0x[a-f0-9]{64}$/);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(body.publication, undefined);
+    };
+    if (step === 3) {
+      await checkProbe();
+      const result = await h.firstService.activatePublishing!(h.selection, publishing);
+      assert.equal(result.state, "running");
+    }
+    if (launch) {
+      // A warm probe searches from the approval and fetches no document again.
+      app.chain.logSearches.length = app.chain.documentReads.length = 0;
+      assert.match(String((await (await probe()).json() as { proof?: string }).proof), /^0x[a-f0-9]{64}$/);
+      assert(app.chain.logSearches.length > 0);
+      assert(app.chain.logSearches.every(from => from >= BigInt(originalPlan.enrollment.includedBlock)));
+      assert.deepEqual(app.chain.documentReads, []);
+    }
+    if (step === 4 || launch) {
+      if (step === 4) {
+        // Seed the previous Approval 3 receipt from this running test
+        // container. The step 3 case exercises that restart directly.
+        const prior = await h.docker.readState();
+        await writeFile(join(h.planDir, "web2-publishing-activation-applied.json"), canonical({
+          schema: "pirate.web2-publishing-activation-applied/1", ...h.selection,
+          activationDigest: publishing,
+          containers: [{ key: "application", id: prior.containerId, startedAt: prior.startedAt }],
+        }), { flag: "wx", mode: 0o600 });
+      }
+      const { sidecar, rev2Bytes } = await web2ActivationProposal(app.draft, {
+        learningRecords: practice.learning!.contract, communityId: app.draft.enrollment.communityId,
+        danceVerdicts: practice.dance!.source.domain.verifier,
+        directoryAddress: app.draft.configuration.directory,
+      }, Math.floor(Date.now() / 1000));
+      app.chain.contents.set(sidecar.configurationUri.slice(7), rev2Bytes);
+      const wallet = createWalletClient({
+        chain: app.chain.client.chain, account: web2Controller, transport: http(app.chain.deployment.rpcUrl),
+      });
+      for (const call of sidecar.batch.calls) {
+        const hash = await wallet.sendTransaction({ to: call.address, data: call.data, value: 0n,
+          // The lowered base fee is below the tip that the client would add.
+          ...(launch ? { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n } : {}) });
+        assert.equal((await rpc.waitForTransactionReceipt({ hash })).status, "success");
+      }
+      const read = await readWeb2InstallationDirectory(
+        { ...application.authority, initialSetup: true }, app.chain.profile);
+      const { args, transactionHash } = read.configurationEvidence.log;
+      const activation = await h.activatePractice({ uri: args.uri, sha256: args.sha256Digest, transactionHash, sidecar });
+      await checkProbe();
+      const result = await h.firstService.activatePrivatePractice!(h.selection, activation);
+      assert.equal(result.state, "running");
+      await assert.rejects(inspectCommunityCapabilities(h.ingress, undefined, 5_000, {
+        attachment: record.attachment.digest, draftDigest: hashJson(h.draft),
+        activationTransactionHash: hashText("wrong activation"),
+        configurationSha256: args.sha256Digest, study: true, karaoke: true, dance: true,
+      }), /application_boot_pending/);
+    }
+    assert.equal((await rpc.getBlock({ blockTag: "safe" })).number, held);
+    // Even a signed first-install readback cannot publish a speculative
+    // configuration or supply registration evidence to an external consumer.
+    const challenged = h.probes.filter(p => p.path === "/.well-known/pirate-community.json");
+    if (scenario === "recovery") {
+      const cold = challenged.shift()!;
+      assert.equal(cold.status, 503);
+      assert.equal(JSON.parse(cold.body).error, "installation_readback_unavailable");
+    }
+    assert.ok(challenged.length >= 2);
+    for (const p of challenged) {
+      assert.equal(p.status, 503);
+      assert.equal(JSON.parse(p.body).configuration, undefined);
+      assert.equal(JSON.parse(p.body).error, "community_registration_confirming");
+      const { schema: _schema, signature, ...message } = parseInstallationReadbackProof(JSON.parse(p.body).proof);
+      assert.notEqual((await recoverTypedDataAddress({
+        ...installationReadbackTypedData(app.draft.configuration, message), signature,
+      })).toLowerCase(), message.publisher);
+    }
+    const capabilities = h.probes.filter(p => p.path === "/api/capabilities");
+    assert.ok(capabilities.length > 0);
+    for (const p of capabilities) {
+      assert.equal(p.status, 503);
+      assert.match(JSON.parse(p.body).proof, /^0x[a-f0-9]{64}$/);
+      assert.equal(JSON.parse(p.body).publication, undefined);
+    }
+    assert(h.runtime);
+    assert.equal(await h.runtime.db.prepare(
+      "SELECT revision FROM public_configurations WHERE revision>=?").bind(step - 2).first(), null);
+    // Remove the registration's canonical block. No cached startup proof
+    // can attest the orphan, including on a second request to the same worker.
+    assert.equal(await app.chain.rpc("evm_revert", [checkpoint]), true);
+    const afterReorg = await probe();
+    assert.equal(afterReorg.status, 503);
+    assert.equal((await afterReorg.json() as {proof?:string}).proof, undefined);
   },
 );
 

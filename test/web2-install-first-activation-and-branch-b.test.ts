@@ -37,6 +37,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { web2Wire } from "../apps/community-wizard/server/web2-journal.ts";
+import { requireWeb2ActivationCommunity } from "../apps/community-wizard/server/web2-activation-community.ts";
 import { createWeb2ActivationSetup } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { createWeb2SigningJournal } from "../apps/community-wizard/server/web2-signing-journal.ts";
 import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
@@ -81,6 +82,7 @@ import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-produc
 import {
   authenticateWeb2Enrollment,
   type Web2ChainAuthority,
+  type Web2EnrollmentEvidence,
   type Web2HostAdmission,
   type Web2InstallPlan,
 } from "../deploy/linux/web2-profile-authority.ts";
@@ -308,14 +310,32 @@ async function startAnvil(chainId = CHAIN_ID) {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  // Proxy JSON-RPC so Anvil responds to blockTag "safe" with "latest" for every HTTP RPC client.
+  // Expose the same frozen safe head to the Wizard and every host RPC client.
+  let safeTag = "latest";
+  // A provider that has forgotten one receipt.
+  const forgotten = { hash: undefined as Hex | undefined, reads: 0 };
+  // A network that accepts nothing. It keeps what it was offered.
+  const offline = { on: false, offered: [] as Hex[] };
   const proxy = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = Buffer.concat(chunks)
         .toString("utf8")
-        .replaceAll('"safe"', '"latest"');
+        .replaceAll('"safe"', JSON.stringify(safeTag));
+      if (forgotten.hash && body.includes("eth_getTransactionReceipt") && body.includes(forgotten.hash)) {
+        forgotten.reads++;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: null }));
+        return;
+      }
+      if (offline.on && body.includes("eth_sendRawTransaction")) {
+        const { id, params } = JSON.parse(body) as { id: number; params: [Hex] };
+        offline.offered.push(params[0]);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "offline" } }));
+        return;
+      }
       void fetch(rawRpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -341,6 +361,11 @@ async function startAnvil(chainId = CHAIN_ID) {
   return {
     rpcUrl,
     rpc,
+    forgotten,
+    offline,
+    freezeSafe(freeze: boolean | bigint) {
+      safeTag = freeze === false ? "latest" : `0x${(freeze === true ? 0n : freeze).toString(16)}`;
+    },
     async mineSync(blocks = 2) {
       for (let i = 0; i < blocks; i++) {
         await rpc("evm_mine", []);
@@ -1263,10 +1288,12 @@ async function checkFreshLiveQuicknetLedger(release: Web2BootstrapRelease, paid:
   }
 }
 
-for (const [quicknet, live, paid, drawing] of [
-  [false, false, false, false], [true, false, false, false], [true, true, false, false],
-  [true, true, true, false], [true, true, true, true],
+for (const [quicknet, live, paid, drawing, emptySlot] of [
+  [false, false, false, false, false], [false, false, false, false, true],
+  [true, false, false, false, false], [true, true, false, false, false],
+  [true, true, true, false, false], [true, true, true, true, false],
 ] as const) test(
+  emptySlot ? "stalled safe permits first Approval 4 with an empty private activation slot" :
   drawing ? "fresh generation-1 paid remote Live and a service-held drawing sender survive signed install-first Approval 4" :
   paid ? "fresh generation-1 Quicknet and paid remote Live survive signed install-first Approval 4" :
   live ? "fresh generation-1 Quicknet and Live survive signed install-first Approval 4" :
@@ -1567,8 +1594,15 @@ for (const [quicknet, live, paid, drawing] of [
         controller: ctx.configRev1.controller,
         enrollmentSha256: canonicalDigest(ctx.enrollmentRecord),
         expiresAt: String(ctx.enrollmentRecord.expiresAt),
-        safeBlock: String(ctx.regReceipt.blockNumber),
-        safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        // The stalled-head case signs the initial inclusion record. The
+        // three Quicknet variants retain their original settled records.
+        ...(quicknet ? {
+          safeBlock: String(ctx.regReceipt.blockNumber),
+          safeBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        } : {
+          includedBlock: String(ctx.regReceipt.blockNumber),
+          includedBlockHash: ctx.regReceipt.blockHash.toLowerCase() as Hex,
+        }),
         observedAt: String(Math.floor(Date.now() / 1000)),
         configurationRevision: 1,
         configurationSha256: canonicalDigest(ctx.configRev1),
@@ -1763,14 +1797,30 @@ for (const [quicknet, live, paid, drawing] of [
       { mode: 0o600 },
     );
 
+    if (!quicknet) anvil.freezeSafe(true);
     const prod = await createProductionWeb2BootstrapInputs(prodConfigPath, {
       contentTransport: ipfs.send,
     });
     try {
 
+    assert.equal(prod.binding.chain.initialSetup, !quicknet);
+    // A generic activation reader has no initial setup authority. A later
+    // generation must never present an action the settled host would reject.
+    if (!quicknet) {
+      let pins = 0;
+      const later = await createWeb2ActivationSetup(wizardDir, {
+        activation: { template, chain: ctx.chain, activate: async () => "unused" },
+        pinConfiguration: async () => { pins++; },
+        now: () => Math.floor(Date.now() / 1000),
+      });
+      await assert.rejects(later.act("activation-prepare", {}, ctx.draftRegistered));
+      assert.equal(pins, 0);
+      assert.equal(later.snapshot()?.prepared, false);
+    }
     // Prepare real Approval 4 batch and execute both calls on Anvil.
     const actPrep = await createWeb2ActivationSetup(wizardDir, {
       activation: {
+        firstActivation: async () => !quicknet,
         template,
         chain: ctx.chain,
         activate: async () => "unused",
@@ -1783,6 +1833,10 @@ for (const [quicknet, live, paid, drawing] of [
     await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actPrep.snapshot()!;
     assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
+    // A cached height can still be the one before the registration's block.
+    const beforeActivation = await ctx.client.getBlockNumber({ cacheTime: 0 });
+    assert(beforeActivation >= ctx.regReceipt.blockNumber);
+    const fork = await anvil.rpc("evm_snapshot", []);
 
     const publishTxHash = await ctx.controllerWallet.sendTransaction({
       to: preparedAct.batch.calls[0].address,
@@ -1897,6 +1951,7 @@ for (const [quicknet, live, paid, drawing] of [
     const openWizardHttp = async (plan: Web2InstallPlan) => {
       const port = await pickFreePort();
       const rt = await prod.createWizard({
+        ...{ settlementReadMs: 40 },
         directory: wizardDir,
         dist: distDir,
         authorization: { authorize: async () => {} },
@@ -1916,6 +1971,8 @@ for (const [quicknet, live, paid, drawing] of [
           checkPrivatePracticeActivation: async () => {},
           activatePrivatePractice: async () => {
             runtimeActivateCalls++;
+            // The actual restart, TLS challenge and publishing gate run in
+            // web2-publishing-activation-restart.test.ts against the Linux app.
             return {
               planId,
               planDigest: canonicalDigest(plan),
@@ -1975,9 +2032,27 @@ for (const [quicknet, live, paid, drawing] of [
       return { rt, post };
     };
 
+    const activationPath = join(wizardDir, "web2-activation-sidecar.json");
+    const pendingBytes = await readFile(activationPath, "utf8");
     // --- 1A. Install-first plan (plan.draft.enrollment.operations === []): MUST SUCCEED ---
+    if (emptySlot) {
+      // The signed template permits an empty dormant slot at revision one.
+      await writeFile(join(admissionDir, "web2-private-practice-activation.json"), "",
+        { mode: 0o600, flag: "wx" });
+      assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
+    }
+    // The registration is safe and only the activation is not.
+    if (quicknet) anvil.freezeSafe(beforeActivation);
     const w1 = await openWizardHttp(installFirstPlan);
     try {
+      if (quicknet) {
+        // Without the transaction, a settled host does not use the current block.
+        const unnamed = await w1.post("activation-reconcile");
+        assert.equal(unnamed.status, 503);
+        assert.equal(unnamed.json.code, "web2_activation_safe_block_pending");
+        assert.equal(await readFile(activationPath, "utf8"), pendingBytes);
+        assert.equal(runtimeActivateCalls, 0);
+      }
       const confirmRes = await w1.post("activation-confirm", {
         transactionHash: publishTxHash.toLowerCase(),
         requestDigest: preparedAct.requestDigest,
@@ -1988,6 +2063,8 @@ for (const [quicknet, live, paid, drawing] of [
         `install-first activation-confirm must succeed, got ${confirmRes.status}: ${JSON.stringify(confirmRes.json)}`,
       );
       assert.equal(runtimeActivateCalls, 1);
+      assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, quicknet ? beforeActivation : 0n);
+      if (quicknet) anvil.freezeSafe(false);
 
       const ppActFile = join(
         admissionDir,
@@ -2168,6 +2245,115 @@ for (const [quicknet, live, paid, drawing] of [
       await w1.rt.close();
     }
 
+    if (emptySlot) {
+      const accepted = await readFile(activationPath, "utf8");
+      const record = join(admissionDir, "web2-private-practice-activation.json");
+      const signed = await readFile(record, "utf8");
+      const sidecar = async () => JSON.parse(await readFile(activationPath, "utf8")) as {
+        live: boolean; activationPending: boolean; confirmedOnChain: boolean; transactionHash: Hex };
+      const until = async (ready: () => Promise<boolean>) => {
+        for (const end = Date.now() + 10_000; Date.now() < end; await new Promise(r => setTimeout(r, 25)))
+          if (await ready()) return true;
+        return false;
+      };
+      const danceRaw = await anvil.rpc("eth_getRawTransactionByHash", [danceTxHash]);
+      const publishRaw = await anvil.rpc("eth_getRawTransactionByHash", [publishTxHash]) as Hex;
+      const included = async () => (await anvil.rpc("eth_getTransactionReceipt", [publishTxHash])) !== null;
+      let w = await openWizardHttp(installFirstPlan);
+      try {
+        // The network replaces the activation's block and loses the transaction.
+        anvil.offline.on = true;
+        assert.equal(await anvil.rpc("evm_revert", [fork]), true);
+        const lost = await anvil.rpc("evm_snapshot", []);
+        await anvil.mineSync(4);
+        assert(await until(async () => !(await sidecar()).live));
+        assert.deepEqual(await sidecar(), { ...JSON.parse(accepted),
+          live: false, activationPending: true, confirmedOnChain: false });
+        assert.equal(await readFile(record, "utf8"), signed);
+        assert.equal(runtimeActivateCalls, 1);
+        // Without any request, the Wizard offers the owner's same signed bytes
+        // a limited number of times.
+        assert(await until(async () => anvil.offline.offered.length === 6));
+        await new Promise(r => setTimeout(r, 3_000));
+        assert.deepEqual(anvil.offline.offered, Array(6).fill(publishRaw));
+        assert.equal((await sidecar()).live, false);
+        // A restart offers them again, and stops once the network has them.
+        await w.rt.close();
+        anvil.offline.on = false;
+        w = await openWizardHttp(installFirstPlan);
+        assert(await until(included));
+        assert.equal(runtimeActivateCalls, 1);
+        // If it is lost once more, the next status read also offers it.
+        await new Promise(r => setTimeout(r, 400));
+        assert.equal(await anvil.rpc("evm_revert", [lost]), true);
+        await anvil.mineSync(4);
+        await new Promise(r => setTimeout(r, 400));
+        assert.equal(await included(), false);
+        assert.equal((await w.post("activation-reconcile")).status, 200);
+        assert(await until(included));
+        assert.equal(anvil.offline.offered.length, 6);
+        assert.equal(await anvil.rpc("eth_sendRawTransaction", [danceRaw]), danceTxHash);
+        await anvil.mineSync(2);
+        assert.equal((await w.post("activation-reconcile")).status, 200);
+        assert.equal(await readFile(activationPath, "utf8"), accepted);
+        assert.equal(await readFile(record, "utf8"), signed);
+        assert.equal(runtimeActivateCalls, 2);
+        // Once safe holds the revision, a forgotten receipt cannot undo it.
+        anvil.freezeSafe(false);
+        anvil.forgotten.hash = publishTxHash;
+        const restarted = await openWizardHttp(installFirstPlan);
+        try {
+          assert(await until(async () => anvil.forgotten.reads > 0));
+          await new Promise(r => setTimeout(r, 400));
+          assert.equal(await readFile(activationPath, "utf8"), accepted);
+        } finally {
+          await restarted.rt.close();
+        }
+      } finally {
+        await w.rt.close();
+        anvil.forgotten.hash = undefined;
+        anvil.freezeSafe(true);
+        runtimeActivateCalls = 1;
+      }
+    }
+    if (!quicknet) {
+      const liveBytes = await readFile(activationPath, "utf8");
+      const live = await openWizardHttp(installFirstPlan);
+      try {
+        assert.equal((await live.post("activation-prepare", {})).status, 200);
+        assert.equal((await live.post("activation-reconcile", {})).status, 200);
+        assert.equal(await readFile(activationPath, "utf8"), liveBytes);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await live.rt.close();
+      }
+      // The signed host record survived but the Wizard lost the transaction.
+      await writeFile(activationPath, pendingBytes);
+      const lost = await openWizardHttp(installFirstPlan);
+      try {
+        const pending = await lost.post("activation-reconcile", {});
+        assert.equal(pending.status, 503);
+        assert.equal(pending.json.code, "web2_activation_safe_block_pending");
+        assert.equal(await readFile(activationPath, "utf8"), pendingBytes);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await lost.rt.close();
+      }
+      await assert.rejects(requireWeb2ActivationCommunity({
+        policy: ctx.hostedPolicy, communityId: ctx.communityId,
+        activation: { template, chain: ctx.chain, firstActivation: async () => false },
+      }), { code: "web2_activation_safe_block_pending", status: 503 });
+      anvil.freezeSafe(false);
+      await writeFile(activationPath, liveBytes);
+      const settled = await openWizardHttp(installFirstPlan);
+      try {
+        assert.equal((await settled.post("activation-reconcile", {})).status, 200);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await settled.rt.close();
+      }
+    }
+
     // --- 1C. Tamper & coded HTTP responses through createWizardServer (NOT 502) ---
     const ppActFile = join(admissionDir, "web2-private-practice-activation.json");
     const savedSidecar = JSON.parse(
@@ -2287,6 +2473,46 @@ for (const [quicknet, live, paid, drawing] of [
       assert.equal(verifiedRegFirst.configurationRevision, 2);
     } finally {
       await wRegFirst.rt.close();
+    }
+
+    // --- 1C. The plan recorded the registration before safe, and the network
+    // then included the same transaction in another block. ---
+    const { transactionHash: _hash, registrationBlock: _block, registrationBlockHash: _blockHash,
+      safeBlock: _safe, safeBlockHash: _safeHash, ...evidence } = registerFirstPlan.enrollment as Web2EnrollmentEvidence & {
+        safeBlock: string; safeBlockHash: Hex };
+    const activateRecorded = async (blockNumber: bigint, blockHash: Hex, provisional: boolean) => {
+      const enrollment = { ...ctx.draftRegistered.enrollment, operations: ctx.draftRegistered.enrollment.operations.map(op =>
+        ({ ...op, receipt: { transactionHash: ctx.regTxHash, blockNumber: String(blockNumber), blockHash } })) };
+      const plan: Web2InstallPlan = { ...registerFirstPlan, draft: { ...ctx.draftRegistered, enrollment },
+        enrollment: { ...evidence, transactionHash: ctx.regTxHash,
+          registrationBlock: String(blockNumber), registrationBlockHash: blockHash,
+          ...(provisional ? { includedBlock: String(blockNumber), includedBlockHash: blockHash }
+            : { safeBlock: String(blockNumber), safeBlockHash: blockHash }) } as Web2EnrollmentEvidence };
+      await rm(ppActFile, { force: true });
+      await writeFile(planFile, canonical(signRecord(plan, trust, pkcs8)) + "\n", { mode: 0o600 });
+      await writeFile(wizardJournalPath, JSON.stringify(makeWizardJournal(plan, enrollment)), { mode: 0o600 });
+      await writeFile(join(wizardDir, "web2-activation-sidecar.json"), canonical({ ...savedSidecar, live: false,
+        confirmedOnChain: false, activationPending: true }) + "\n", { mode: 0o600 });
+      const w = await openWizardHttp(plan);
+      try {
+        const response = await w.post("activation-reconcile", {});
+        const signed = await readFile(ppActFile, "utf8").catch(() => null);
+        return { ...response, signed: signed !== null };
+      } finally {
+        await w.rt.close();
+      }
+    };
+    const registered = ctx.regReceipt.blockNumber;
+    const gone = hashText("a block the network replaced") as Hex;
+    const present = await ctx.client.getBlock({ blockNumber: registered - 1n });
+    const moved = await activateRecorded(registered, gone, true);
+    assert.equal(moved.status, 200, JSON.stringify(moved.json));
+    assert.equal(moved.signed, true);
+    // Evidence recorded at safe is final, and a recorded block that is still
+    // on the chain contradicts the receipt.
+    for (const [number, hash, provisional] of [[registered, gone, false], [present.number, present.hash, true]] as const) {
+      const refused = await activateRecorded(number, hash, provisional);
+      assert.deepEqual([refused.status, refused.json.code, refused.signed], [503, "install_chain_reorganized", false]);
     }
 
     // Direct unit check on authenticateWeb2Enrollment coded 503.

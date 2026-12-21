@@ -323,10 +323,8 @@ export function needsRegistrationWitness(draft: LinuxWeb2Draft) {
   );
 }
 
-const commonEvidence = [
+const evidenceFields = [
   "schema",
-  "safeBlock",
-  "safeBlockHash",
   "observedAt",
   "configurationRevision",
   "configurationSha256",
@@ -342,10 +340,16 @@ export async function verifyWeb2PlanForSigning(
     evidence = object(body.enrollment);
   const planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
   assert(canonicalDigest(draft) === canonicalDigest(body.draft) && body.planId === planId);
+  if (Object.hasOwn(evidence, "includedBlock"))
+    assert(body.generation === 1 && admission.generation === 1, "included_evidence_requires_first_generation");
+  const [height, hash] = Object.hasOwn(evidence, "includedBlock")
+    ? ["includedBlock", "includedBlockHash"] as const
+    : ["safeBlock", "safeBlockHash"] as const;
+  const commonEvidence = [...evidenceFields, height, hash];
   const config = draft.configuration,
-    safeBlock = wei(evidence.safeBlock),
+    checkedBlock = wei(evidence[height]),
     observedAt = wei(evidence.observedAt);
-  sharedBytes32(evidence.safeBlockHash);
+  sharedBytes32(evidence[hash]);
   const authority = object(body.registrationAuthority);
   exact(authority, ["registrar", "registrarRevision", "maxSafeBlockAgeSeconds"]);
   const policy = admission.registeredPlan;
@@ -416,8 +420,8 @@ export async function verifyWeb2PlanForSigning(
     observedNow = BigInt(Math.floor(Date.now() / 1000));
   assert(
     registrationBlock >= BigInt(draft.enrollment.profile.deploymentBlock) &&
-      registrationBlock <= safeBlock &&
-      (registrationBlock !== safeBlock || evidence.safeBlockHash === blockHash) &&
+      registrationBlock <= checkedBlock &&
+      (registrationBlock !== checkedBlock || evidence[hash] === blockHash) &&
       observedAt <= observedNow &&
       observedNow - observedAt <= age,
   );

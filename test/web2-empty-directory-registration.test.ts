@@ -315,6 +315,12 @@ test(
     await hosted.rpc("anvil_setChainId", [31337]);
     assert.equal((await chainReadback("0x" + "7".repeat(64))).status, 503);
     await hosted.rpc("anvil_setChainId", [6343]);
+    // No Directory existed at genesis. The signed pre-registration probe
+    // must verify that the binding is vacant at the current head.
+    hosted.state.heldSafe = "0x0";
+    assert.equal((await chainReadback("0x" + "9".repeat(64))).status, 200);
+    hosted.state.heldSafe = undefined;
+    const clockBeforeFuture = hosted.state.clock;
     const beforeFuture = await hosted.rpc("evm_snapshot");
     await hosted.rpc("anvil_setNextBlockTimestamp", [
       Math.floor(Date.now() / 1000) + 900,
@@ -327,6 +333,8 @@ test(
     );
     assert.equal((await chainReadback("0x" + "8".repeat(64))).status, 503);
     assert.equal(await hosted.rpc("evm_revert", [beforeFuture]), true);
+    // Reading the future head advances the fixture clock independently of Anvil.
+    hosted.state.clock = clockBeforeFuture;
 
     const realInstallation = hosted.state.readInstallation;
     hosted.state.readInstallation = async (url) => {
@@ -366,6 +374,9 @@ test(
     ingress.replaceUpstreamTrust(true);
     await ingress.ready();
 
+    hosted.state.heldSafe = "0x0";
+    // A dropped reply alone does not imply pending. Delay actual inclusion.
+    await hosted.rpc("evm_setAutomine", [false]);
     hosted.state.dropSend = 1;
     const redemption = await hosted.post("/redeem", prepared.registrationAuth);
     assert.equal(redemption.status, 200, JSON.stringify(redemption));
@@ -380,6 +391,7 @@ test(
 
     // A retry after the dropped broadcast acknowledgement reconciles the same
     // original registration and never signs or sends a replacement.
+    await hosted.rpc("evm_setAutomine", [true]);
     await hosted.mine();
     const again = await hosted.post("/redeem", prepared.registrationAuth);
     assert.equal(again.status, 200, JSON.stringify(again));
@@ -389,6 +401,17 @@ test(
       .find((op) => op.kind === "registration");
     assert.equal(recovered?.state, "consumed");
     assert.equal(recovered?.transactionHash, transactionHash);
+
+    // The local application can explain the delay. It must never publish
+    // the community configuration or claim a global name from pending data.
+    assert.equal((await ingress.call("/")).status, 200);
+    for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"]) {
+      const pending = await ingress.call(path);
+      assert.equal(pending.status, 503, path);
+      assert.deepEqual(JSON.parse(pending.body), { error: "community_registration_confirming" });
+    }
+    hosted.state.heldSafe = undefined;
+    assert.equal((await ingress.call("/.well-known/pirate-client.json")).status, 200);
 
     const restartAuthority = {
       client: hosted.client,
@@ -440,6 +463,7 @@ test(
     assert.equal(restartEvidence.transactionHash, transactionHash);
     // A saved checkpoint must never serve the current configuration without
     // consulting the chain. Count the actual getters and receipts on each read.
+    assert.ok("safeBlock" in restartEvidence);
     const head = BigInt(restartEvidence.safeBlock);
     assert(head >= BigInt(restartEvidence.registrationBlock));
     const reads: NonNullable<typeof hosted.state.directoryReads> = { calls: [], receipts: [] };
@@ -467,6 +491,7 @@ test(
     const repeated = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
     assert.equal(repeated.schema, "pirate.linux-web2-enrollment-evidence/1");
     assert.equal(repeated.transactionHash, transactionHash);
+    assert.ok("safeBlock" in repeated);
     assert.equal(repeated.safeBlock, restartEvidence.safeBlock);
     assert.equal(repeated.safeBlockHash, restartEvidence.safeBlockHash);
     checkLive(head, true);
@@ -488,7 +513,7 @@ test(
     assert.equal(advanced.config.configurationRevision, 1);
     checkLive(head + 1n, false);
     assert.deepEqual(hosted.state.logRanges, [["0x" + head.toString(16), "0x" + (head + 1n).toString(16)]],
-      "an advanced head must search from the previous safe block, never before registration");
+      "an advanced head must search from the earlier checked block, never before registration");
     hosted.state.directoryReads = undefined;
     assert.equal(hosted.state.sendCount, 1);
     hosted.state.failContractReads = true;

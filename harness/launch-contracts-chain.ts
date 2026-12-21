@@ -91,11 +91,11 @@ function requireFresh(launch: LaunchContracts, safe: Block, clock: () => number)
   const age = BigInt(Math.floor(clock() / 1000)) - safe.timestamp;
   insist(age >= 0n && age <= BigInt(launch.terms.maxSafeAgeSeconds), "launch_contract_safe_stale");
 }
-/** Checks the chain, its genesis and one fresh safe block. */
+/** Checks the chain, its genesis and a fresh block at the reviewed confirmation level. */
 async function safeBlock(rpc: PilotRpc, launch: LaunchContracts, clock: () => number) {
   await requireChain(rpc);
   insist((await block(rpc, "0x0")).hash === launch.inputs.genesisHash, "launch_contract_wrong_genesis");
-  const safe = await block(rpc, "safe");
+  const safe = await block(rpc, launch.terms.confirmation === "included" ? "latest" : "safe");
   requireFresh(launch, safe, clock);
   return safe;
 }
@@ -346,6 +346,9 @@ async function readProof(
   // Dance is read together with Learning, at the same safe block.
   if (step === "dance") await contractAt(rpc, launch, "learning", 0n, safe);
   const contract = await contractAt(rpc, launch, step, number, safe);
+  if (launch.terms.confirmation === "included") {
+    insist((await block(rpc, toHex(number))).hash === included.hash, "launch_contract_receipt_changed");
+  }
   await finish(rpc, launch, safe, clock);
   return {
     state: "verified" as const,

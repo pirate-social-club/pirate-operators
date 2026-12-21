@@ -350,11 +350,25 @@ export async function safeView(
   p: HostedPolicy,
   clock: () => number,
 ) {
+  return hostedView(client, p, clock, "safe");
+}
+
+/** Registration and zero-value setup only. Funding and settlement retain safeView. */
+export function setupView(client: PublicClient, p: HostedPolicy, clock: () => number) {
+  return hostedView(client, p, clock, "latest");
+}
+
+async function hostedView(
+  client: PublicClient,
+  p: HostedPolicy,
+  clock: () => number,
+  blockTag: "safe" | "latest",
+) {
   insist(
     (await client.getChainId()) === p.deployment.chainId,
     "wrong_application_chain",
   );
-  const block = await client.getBlock({ blockTag: "safe" }),
+  const block = await client.getBlock({ blockTag }),
     now = clock();
   insist(
     block.number !== null &&
@@ -398,12 +412,13 @@ export async function verifyEnrollmentProof(
   actor: Address,
   sig: Hex,
   clock: () => number,
+  purpose: "funding" | "setup" = "funding",
 ) {
   const owned = parseEnrollment(enrollmentDocument(e)),
     signer = address(actor),
     proof = signature(sig),
     typed = enrollmentTypedData(owned);
-  const block = await safeView(client, p, clock);
+  const block = await (purpose === "setup" ? setupView : safeView)(client, p, clock);
   const valid = await verifyAccountTypedData(client,{
     data:typed, address: signer, signature: proof, blockNumber: block.number,
   });

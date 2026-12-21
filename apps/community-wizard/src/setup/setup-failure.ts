@@ -117,7 +117,7 @@ export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
   const correction = fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
-  // The saved-install screen uses its existing short copy and error code.
+  // The saved-install screen uses its own short message below.
   const detail = code === "web2_installation_start_timeout" ? undefined : correction;
   return {
     kind: "stopped",
@@ -134,13 +134,21 @@ export interface StoppedStatusPresentation {
   detail?: string;
 }
 
-/** Projects stopped-screen props into terse display strings for StatusPage. */
+/** Shown when the runner's own text is missing or too long for the page. */
+const STOPPED_MESSAGES: Record<string, string> = {
+  web2_installation_start_timeout: "Your community didn’t answer in time. Wait a moment, then try again.",
+};
+
+/** Projects stopped-screen props into terse display strings for StatusPage. The
+ * page shows the detail. The code only marks the page for tests and support. */
 export function stoppedStatusPresentation(input: {
   code?: string;
   detail?: string;
 }): StoppedStatusPresentation {
   const code = safeErrorCode(input.code);
-  const detail = safeStoppedDetail(input.detail);
+  const detail =
+    safeStoppedDetail(input.detail) ??
+    (code ? (STOPPED_MESSAGES[code] ?? "This step did not complete.") : undefined);
   return {
     title: "Setup stopped",
     line: "Your progress is saved.",

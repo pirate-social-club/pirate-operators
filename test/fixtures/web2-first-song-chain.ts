@@ -112,7 +112,11 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
   });
   const contents = new Map<string, Uint8Array>(),
     effects = { broadcasts: 0, catalogUploads: 0, pinAdds: 0 },
-    rpcMethods: string[] = [];
+    rpcMethods: string[] = [],
+    blockTags: string[] = [],
+    logSearches: bigint[] = [],
+    documentReads: string[] = [];
+  let heldSafe: Hex | undefined, safeUnavailable = false;
   let unavailable = false,
     loseBroadcastAck = false,
     dropBroadcast = false,
@@ -145,6 +149,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         let broadcast = false;
         for (const call of Array.isArray(calls) ? calls : [calls]) {
           rpcMethods.push(call.method);
+          if (call.method === "eth_getLogs")
+            logSearches.push(BigInt((call.params?.[0] as unknown as { fromBlock: Hex }).fromBlock));
+          if (call.method === "eth_getBlockByNumber" && ["safe", "latest"].includes(String(call.params?.[0])))
+            blockTags.push(String(call.params?.[0]));
           if (call.method === "eth_sendRawTransaction") {
             effects.broadcasts++;
             broadcast = true;
@@ -152,10 +160,21 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
             broadcastTransactions.push(call.params[0]);
           }
         }
+        if (safeUnavailable && !Array.isArray(calls) && String(calls.params?.[0]) === "safe") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: (calls as { id?: unknown }).id,
+            error: { code: -32000, message: "safe block not found" } }));
+          return;
+        }
+        // Only change the RPC selector. All replies and receipts come from Anvil.
+        if (heldSafe) for (const call of Array.isArray(calls) ? calls : [calls]) {
+          if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
+            call.params![0] = heldSafe;
+        }
         const response = await fetch(direct, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body,
+          body: heldSafe ? JSON.stringify(calls) : body,
         });
         const bytes = Buffer.from(await response.arrayBuffer());
         // Record genuine acceptance before any simulated reply loss. An
@@ -180,6 +199,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         res.end(bytes);
         return;
       }
+      documentReads.push(req.url ?? "");
       const bytes = contents.get((req.url ?? "").slice("/ipfs/".length));
       res.writeHead(bytes ? 200 : 404);
       res.end(
@@ -412,6 +432,10 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       contents,
       effects,
       rpcMethods,
+      blockTags,
+      /** First block of each event search, and each document request. */
+      logSearches,
+      documentReads,
       original,
       beforeRegistration,
       enrolled,
@@ -421,6 +445,13 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       mine: (options: Parameters<typeof sends.mine>[1] = {}, expected?: readonly string[]) =>
         sends.mine(rpc, options, expected),
       broadcastTransactions,
+      holdSafe: async (number?: bigint) => {
+        heldSafe = number === undefined ? await rpc("eth_blockNumber") as Hex : `0x${number.toString(16)}`;
+        return BigInt(heldSafe);
+      },
+      releaseSafe: () => { heldSafe = undefined; },
+      /** Answer only the safe tag with the error a node without one returns. */
+      safeUnavailable: (value: boolean) => { safeUnavailable = value; },
       /** Accept the next transaction without sending it to the chain. */
       dropNextBroadcast: () => {
         dropBroadcast = true;

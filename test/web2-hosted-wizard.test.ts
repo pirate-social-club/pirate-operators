@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as wait } from "node:timers/promises";
 import { getAddress } from "viem";
 import {
   readFile,
@@ -15,6 +16,83 @@ import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
 // Failure plan precedes production in the onboarding document. These exercise
 // the actual paired HTTP server, hosted handlers, D1, signatures and local RPC.
+test("a stalled safe head allows canonical setup, but no spending or replay after a lost acknowledgment", async (t) => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, settlementReadMs: 250 });
+  t.after(() => f.close());
+  const frozen = await f.holdSafe();
+  let view = await f.prepare();
+  view = await f.send("authorize", { signature: await f.sign(view.challenge!) });
+  f.dropRedeemReply();
+  view = await f.install();
+  assert.equal(view.phase, "unknown");
+  await f.restart();
+  await f.mine();
+  view = await f.send("registration-status", {});
+  const op = view.enrollment?.operations.find((o) => o.kind === "registration");
+  assert.equal(op?.state, "consumed");
+  assert.ok(op?.transactionHash && op.receipt);
+  assert.ok(typeof op.receipt === "object" && "blockNumber" in op.receipt &&
+    typeof op.receipt.blockNumber === "string" && BigInt(op.receipt.blockNumber) > frozen);
+  assert.deepEqual(await f.registrationLedger(), { state: "dispatched", tx_hash: op.transactionHash });
+  view = await f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+  view = await f.send("publishing-authorize", {
+    signature: await f.sign(view.publishing!.typedData),
+    requestDigest: view.publishing!.requestDigest,
+    reviewed: true,
+  });
+  view = await f.send("publishing-attach", {});
+  assert.equal(view.publishing?.live, true);
+  assert.equal(f.broadcasts(), 1);
+  f.releaseSafe();
+  // No page asks again once publishing is live. The Wizard server settles it.
+  for (let i = 0; i < 80 && (await f.registrationLedger())?.state !== "consumed"; i++) await wait(250);
+  assert.deepEqual(await f.registrationLedger(), { state: "consumed", tx_hash: op.transactionHash });
+  await f.send("registration-status", {});
+  assert.deepEqual(await f.registrationLedger(), { state: "consumed", tx_hash: op.transactionHash });
+  assert.equal(f.broadcasts(), 1);
+  t.diagnostic(JSON.stringify({ registration: op.transactionHash, frozen: String(frozen), live: true, sends: 1 }));
+});
+
+test("publishing without first-install authority waits for the original safe receipt", async (t) => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, ordinaryPublishing: true });
+  t.after(() => f.close());
+  await f.holdSafe();
+  const prepared = await f.prepare();
+  await f.send("authorize", { signature: await f.sign(prepared.challenge!) });
+  await f.install();
+  await f.mine();
+  const registered = await f.send("registration-status", {});
+  assert.equal(registered.enrollment?.operations[0]?.state, "consumed");
+  const options = { ownerWallet: f.prepareInput.controller, rolesReviewed: true };
+  const pending = await f.post("publishing-prepare", options);
+  assert.equal(pending.status, 503);
+  assert.equal((await f.state()).publishing, null);
+  f.releaseSafe();
+  assert.equal((await f.post("publishing-prepare", options)).status, 200);
+  assert.equal(f.broadcasts(), 1);
+});
+
+test("a fork removing the included registration blocks publishing without a replacement send", async (t) => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  t.after(() => f.close());
+  await f.holdSafe();
+  let view = await f.prepare();
+  view = await f.send("authorize", { signature: await f.sign(view.challenge!) });
+  const rewind = await f.fork();
+  await f.install();
+  await f.mine();
+  view = await f.send("registration-status", {});
+  assert.equal(view.enrollment?.operations[0]?.state, "consumed");
+  await rewind();
+  await f.mine();
+  await f.restart();
+  const attempted = await f.post("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true });
+  assert.ok(attempted.status >= 400);
+  assert.equal((await f.state()).publishing, null);
+  assert.equal(f.broadcasts(), 1);
+  assert.equal((await f.registrationLedger())?.state, "dispatched");
+});
+
 test("paired Web2 Wizard retains one original across lost redeem reply and restart without Pirate-funded gas", async () => {
   const f = await hostedWizardFixture({ scriptedInstallation: true });
   try {

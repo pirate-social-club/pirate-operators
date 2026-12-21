@@ -7,6 +7,7 @@ import {
 import { CommunityError, insist } from "../../../packages/community/common.ts";
 import {
   assertFreshBlock,
+  setupView,
   safeView,
   type HostedPolicy,
 } from "../../../packages/community/hosted-enrollment.ts";
@@ -51,14 +52,37 @@ const getter = (read: Promise<unknown>) =>
     },
   );
 
+interface CommunityGate {
+  policy: HostedPolicy;
+  activation: Pick<Web2ActivationHostPort, "template" | "chain" | "firstActivation"> | undefined;
+  communityId: Hex | undefined;
+}
+
 /** Refuse a Learning and Dance pair that does not belong to this community.
  * The signed host policy fixes both contracts, so this can run before the owner
  * connects a wallet. activation-prepare repeats it after registration. */
-export async function requireWeb2ActivationCommunity(input: {
-  policy: HostedPolicy;
-  activation: Pick<Web2ActivationHostPort, "template" | "chain"> | undefined;
-  communityId: Hex | undefined;
-}): Promise<void> {
+export async function requireWeb2ActivationCommunity(input: CommunityGate): Promise<void> {
+  const { activation, policy } = input;
+  if (!activation?.template.dance) return;
+  const first = await activation.firstActivation?.();
+  try {
+    await verifyPair(input, first ? setupView : safeView);
+  } catch (error) {
+    // A settled host cannot authorize with the tip. If safe is still before
+    // the deployment, verify the newer pair only to explain the wait.
+    if (first || !(error instanceof CommunityError) ||
+        !["hosted_directory_code_changed", "web2_activation_contracts_not_deployed"].includes(error.code))
+      throw error;
+    const safe = await activation.chain.client.getBlock({ blockTag: "safe" });
+    if (typeof safe.number !== "bigint" ||
+        (error.code === "hosted_directory_code_changed" && safe.number >= policy.deployment.deploymentBlock))
+      throw error;
+    await verifyPair(input, setupView);
+    throw new CommunityError("web2_activation_safe_block_pending", 503);
+  }
+}
+
+async function verifyPair(input: CommunityGate, read: typeof safeView) {
   const { policy, activation, communityId } = input;
   if (!activation?.template.dance) return;
   insist(communityId, "web2_activation_community_unknown", 409);
@@ -69,11 +93,12 @@ export async function requireWeb2ActivationCommunity(input: {
     activation.template.dance.source.domain.verifier.toLowerCase(),
   );
   const { client, now } = activation.chain;
+  const expected = communityId.toLowerCase();
   const clock = () => Number(now());
   let learningCommunity: string, danceCommunity: string, danceLearning: string;
   try {
-    // Checks the chain ID, the safe block's age and the Directory code.
-    const safe = await safeView(client, policy, clock);
+    // Checks the chain ID, the current block's age and the Directory code.
+    const safe = await read(client, policy, clock);
     const blockNumber = safe.number;
     const codes = await Promise.all([
       client.getCode({ address: learningRecords, blockNumber }),
@@ -126,7 +151,6 @@ export async function requireWeb2ActivationCommunity(input: {
     }
     throw unavailable("web2_activation_community_check_unavailable", cause);
   }
-  const expected = communityId.toLowerCase();
   insist(
     learningCommunity === expected,
     "web2_activation_learning_community_mismatch",

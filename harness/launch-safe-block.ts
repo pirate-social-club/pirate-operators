@@ -30,8 +30,8 @@ async function requireChain({ client }: SafeBlockPorts) {
   insist(await read(() => client.getChainId()) === 6343, "chain_mismatch", 409);
 }
 
-async function readSafe({ client, now }: SafeBlockPorts): Promise<SafeBlock> {
-  const block = await read(() => client.getBlock({ blockTag: "safe" }));
+async function readHead({ client, now }: SafeBlockPorts, blockTag: "safe" | "latest" = "safe"): Promise<SafeBlock> {
+  const block = await read(() => client.getBlock({ blockTag }));
   // Take the time after the reply, so a slow reply makes the block older.
   const at = now(), timestamp = Number(block.timestamp), age = Math.floor(at / 1000) - timestamp;
   insist(typeof block.number === "bigint" && Number.isSafeInteger(age), "safe_read_failed", 503);
@@ -42,19 +42,20 @@ async function readSafe({ client, now }: SafeBlockPorts): Promise<SafeBlock> {
 function show(ports: SafeBlockPorts, label: string, block: SafeBlock, validSeconds?: number) {
   const before = validSeconds === undefined ? ""
     : ` invite_before ${new Date((block.timestamp + validSeconds) * 1000).toISOString()}`;
-  ports.line(`${label} safe_block ${block.number} age ${block.age} time ${block.time}${before}`);
+  const tag = label.startsWith("setup_") ? "latest" : "safe";
+  ports.line(`${label} ${tag}_block ${block.number} age ${block.age} time ${block.time}${before}`);
 }
 
 /** Wait for a safe block newer than the current one, then read it again. */
 export async function waitForConnect(ports: SafeBlockPorts) {
   await requireChain(ports);
-  let seen = await readSafe(ports);
+  let seen = await readHead(ports);
   show(ports, "waiting_for_new_block", seen);
   for (;;) {
     await ports.pause();
-    if ((await readSafe(ports)).number <= seen.number) continue;
+    if ((await readHead(ports)).number <= seen.number) continue;
     await requireChain(ports);
-    const again = await readSafe(ports);
+    const again = await readHead(ports);
     if (again.number > seen.number && again.age < CONNECT_BELOW_SECONDS) {
       show(ports, "connect_allowed", again, CONNECT_BELOW_SECONDS);
       return;
@@ -65,11 +66,12 @@ export async function waitForConnect(ports: SafeBlockPorts) {
 }
 
 /** One read immediately before a later approval or the sign-in. */
-export async function checkPrompt(ports: SafeBlockPorts) {
+export async function checkPrompt(ports: SafeBlockPorts, setup = false) {
   await requireChain(ports);
-  const block = await readSafe(ports), allowed = block.age <= PROMPT_MAX_SECONDS;
-  if (allowed) show(ports, "prompt_allowed", block, PROMPT_MAX_SECONDS + 1);
-  else show(ports, "prompt_held", block);
+  const block = await readHead(ports, setup ? "latest" : "safe");
+  const allowed = block.age <= PROMPT_MAX_SECONDS;
+  if (allowed) show(ports, setup ? "setup_allowed" : "prompt_allowed", block, PROMPT_MAX_SECONDS + 1);
+  else show(ports, setup ? "setup_held" : "prompt_held", block);
   return allowed;
 }
 
@@ -89,7 +91,7 @@ function endpoint(value: string) {
 
 if (import.meta.main) await report(async () => {
   const [command, ...rest] = process.argv.slice(2);
-  insist(command === "connect" || command === "prompt" || command === "staging", "launch_arguments_invalid");
+  insist(command === "setup" || command === "connect" || command === "prompt" || command === "staging", "launch_arguments_invalid");
   const { rpc } = options(rest, ["rpc"]);
   const ports: SafeBlockPorts = {
     client: megaethReadClient(undefined, endpoint(rpc)),
@@ -99,5 +101,5 @@ if (import.meta.main) await report(async () => {
   };
   if (command === "connect") await waitForConnect(ports);
   else if (command === "staging") await waitForStaging(ports);
-  else if (!await checkPrompt(ports)) process.exitCode = 2;
+  else if (!await checkPrompt(ports, command === "setup")) process.exitCode = 2;
 });

@@ -12,6 +12,8 @@ export interface OwnerVerification {
   currentConfiguration(): Promise<CommunityConfig>;
   now(): number;
   maxSafeBlockAgeSeconds: bigint;
+  /** Only the first Wizard attachment can use canonical inclusion. */
+  setup?: boolean;
 }
 /** Trusted caller selects the client and current authority. Provider exceptions
  * remain unavailable. Wrapped/account verification never uses address recovery. */
@@ -28,7 +30,7 @@ export async function verifyOwnerTypedAuthorization(
       "owner_authorization_verification_unavailable",
       503,
     );
-    const safe = await v.client.getBlock({ blockTag: "safe" });
+    const safe = await v.client.getBlock({ blockTag: v.setup ? "latest" : "safe" });
     function fresh() {
       const now = v.now();
       insist(

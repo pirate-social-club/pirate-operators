@@ -259,7 +259,7 @@ async function createHarness(t: test.TestContext): Promise<TestHarness> {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string };
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
       if (parsed.method === "eth_chainId") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: state.rpcChainIdHex }));
@@ -268,7 +268,7 @@ async function createHarness(t: test.TestContext): Promise<TestHarness> {
       if (parsed.method === "eth_getBlockByNumber") {
         const idx = Math.min(state.rpcSafeCallCount, state.rpcSafeTimestampsSec.length - 1);
         state.rpcSafeCallCount += 1;
-        const ts = state.rpcSafeTimestampsSec[idx]!;
+        const ts = parsed.params[0] === "latest" ? nowSec - 1 : state.rpcSafeTimestampsSec[idx]!;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { timestamp: `0x${ts.toString(16)}` } }));
         return;
@@ -473,6 +473,21 @@ test("wizard cookie forbidden in bundle JSON, refused over non-HTTPS non-loopbac
   assert.equal(r2.ok, false);
   assert.equal(r2.rows.find((r) => r.check === "storage_provider")?.status, "REFUSE_MISSING_EVIDENCE");
   assert.equal(r2.rows.find((r) => r.check === "speech_provider")?.status, "REFUSE_UNREACHABLE");
+});
+
+test("setup preflight checks a fresh latest head when safe stops advancing", async (t) => {
+  const fx = await createHarness(t);
+  fx.rpcSafeTimestampsSec = [fx.nowSec - 900];
+  const bundle = { ...fx.bundle, rpc: { ...fx.bundle.rpc, confirmation: "included" as const } };
+  const result = await evaluateProvisioningInputsPreflight(bundle, {
+    now: () => fx.nowMs,
+    sleep: async () => assert.fail("setup must not wait on safe"),
+    fetch: fx.fetch,
+    resolveDns: fx.resolveDns,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.rows.find((r) => r.section === "rpc" && r.check === "latest_block_age")?.status, "PASS");
+  assert.equal(result.rows.some((r) => r.check === "safe_block_age"), false);
 });
 
 test("RPC stale safe block recovers to PASS with waited seconds, and exhausted wait returns WAITING without fault", async (t) => {

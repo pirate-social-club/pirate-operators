@@ -1454,6 +1454,12 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
         typeof enrollment?.safeBlockHash === "string" && NONZERO_BYTES32_RE.test(enrollment.safeBlockHash)
           ? { blockNumber: enrollment.safeBlock, blockHash: enrollment.safeBlockHash.toLowerCase() }
           : null,
+      // A first plan can be signed on inclusion. That block was not safe then.
+      installEnrollmentIncludedBlock:
+        typeof enrollment?.includedBlock === "string" && /^\d+$/.test(enrollment.includedBlock) &&
+        typeof enrollment?.includedBlockHash === "string" && NONZERO_BYTES32_RE.test(enrollment.includedBlockHash)
+          ? { blockNumber: enrollment.includedBlock, blockHash: enrollment.includedBlockHash.toLowerCase() }
+          : null,
     },
     safeHead,
     policy: {

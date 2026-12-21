@@ -375,7 +375,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
     credentials = { host: "identify-eu-west-1.acrcloud.com", accessKey: "explicit-fixture-key", accessSecret: "explicit-fixture-secret" },
     namespace = hashText("new managed-service integration namespace"),
     binding: ManagedCatalogBinding = { schema: "pirate.managed-recognition-binding/1", namespace,
-      catalogOrigin: "https://api-v2.acrcloud.com", bucketId: "123", projectId: "explicit-fixture-project", identifyHost: credentials.host,
+      catalogOrigin: "https://api-v2.acrcloud.com", bucketId: "123", projectId: "456", identifyHost: credentials.host,
       accessKeySha256: hashJson({ accessKey: credentials.accessKey }), associationEvidenceSha256: hashText("explicit outside-provider project fixture") },
     profileBody = { schema: "pirate.recognition-profile/1" as const, namespace, origin: "https://recognition.web2.example",
       signer: signer.address.toLowerCase(), providerBindingSha256: hashJson(binding) },

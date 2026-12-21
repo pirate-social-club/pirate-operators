@@ -201,6 +201,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       corruptRevert: false,
       omitLogs: false,
       changeBlockHash: false,
+      heldSafe: undefined as Hex | undefined,
       clock: initialTimestamp + 30,
       invalidPin: false,
       redirectPin: false,
@@ -261,10 +262,12 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       state.beforeSend = undefined;
       await before();
     }
+    if (state.heldSafe && parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "safe")
+      parsed.params[0] = state.heldSafe;
     const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body,
+      body: state.heldSafe ? JSON.stringify(parsed) : body,
     });
     let text = await response.text();
     // Remember what the node accepted before any simulated reply loss below.
@@ -280,11 +283,18 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     }
     if (state.omitLogs && parsed.method === "eth_getLogs")
       text = JSON.stringify({ ...JSON.parse(text), result: [] });
+    // Change only a numbered recheck, irrespective of which head was pinned.
     if (state.changeBlockHash && parsed.method === "eth_getBlockByNumber" &&
-        JSON.parse(body.toString()).params[0] !== "safe") {
+        /^0x[0-9a-f]+$/.test(JSON.parse(body.toString()).params[0])) {
       const upstream = JSON.parse(text);
       upstream.result.hash = "0x" + "d".repeat(64);
       text = JSON.stringify(upstream);
+    }
+    // Anvil keeps real time between mines, but this clock only moves in mine().
+    // On a slow machine an auto-mined block could otherwise look like the future.
+    if (parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "latest") {
+      const head = JSON.parse(text).result;
+      if (head) state.clock = Math.max(state.clock, Number(head.timestamp));
     }
     if (parsed.method === "eth_sendRawTransaction") {
       state.sendCount++;
@@ -357,6 +367,20 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     const mine = async (expected: readonly Hex[] = []) => {
       await pending.mine(rpc, { method: "anvil_mine", params: ["0x4"] }, expected);
       state.clock = Number((await local.getBlock()).timestamp) + 30;
+    };
+    /** Really replace every block after `snapshot`. The raw transactions are
+     * included again, one block later than an unforked send would be. */
+    const fork = async (snapshot: unknown, blocks: number, raw: readonly Hex[] = []) => {
+      assert.equal(await rpc("evm_revert", [snapshot]), true);
+      const next = await rpc("evm_snapshot", []);
+      await rpc("anvil_mine", ["0x2"]);
+      for (const serializedTransaction of raw) {
+        const hash = await local.sendRawTransaction({ serializedTransaction });
+        assert.equal((await local.waitForTransactionReceipt({ hash })).status, "success");
+      }
+      if (blocks > 0) await rpc("anvil_mine", ["0x" + blocks.toString(16)]);
+      state.clock = Number((await local.getBlock()).timestamp) + 30;
+      return next;
     };
     await mine();
     let db = await mf.getD1Database("DB");
@@ -746,6 +770,7 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
       wallet,
       directory,
       accounts: { admin, registrar, funder, controller, publisher, stranger },
+      fork,
       mine,
       post,
       invite,

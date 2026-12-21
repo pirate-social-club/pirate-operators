@@ -50,7 +50,7 @@ When `firstSong` is `not_ready`, use `firstSongCheck` to interpret the result. `
 
 ## Offline default vs explicit `--chain-read`
 
-- Offline by default: no network or RPC traffic occurs. `installation.installEnrollmentSafeBlock` reports the install-time snapshot recorded in `web2-original.json` and is never substituted for a live safe head. `safeHead.status` is `offline_not_checked`.
+- Offline by default: no network or RPC traffic occurs. `installation.installEnrollmentSafeBlock` reports the install-time snapshot recorded in `web2-original.json` and is never substituted for a live safe head. A first plan signed on inclusion has no such snapshot: that field is `null`, and `installation.installEnrollmentIncludedBlock` reports the recorded block. It was not safe when it was recorded. `safeHead.status` is `offline_not_checked`.
 - Local publication receipts persisted by `packages/community/post-chain.ts` store `transactionHash`, `blockHash`, `blockNumber`, `postId`, and `revision`, not `transactionIndex`. Offline inspection therefore reports `receiptSlot.status: "offline_not_verified"` and `transactionIndexPresent: false`, never equating `chain_receipt_json` presence with verified block-slot inclusion.
 - Passing `--chain-read` opts into strictly read-only JSON-RPC calls against only the installed `service-secrets/backend.json` `rpcTransportUrl` (no arbitrary CLI RPC flag, no redirects, 5s timeout, 4 MiB response cap): `eth_chainId` (must equal `6343`), `eth_getBlockByNumber("safe", false)`, and for a job with a retained public transaction hash, `eth_getTransactionReceipt` and `eth_getBlockByNumber(receipt.blockNumber, true)` to verify canonical block-slot inclusion (`transactionIndex`, hash uniqueness, and block hash consistency).
 

@@ -257,7 +257,7 @@ export async function web2DirectoryFixture(
           state.blockTags.push(String(params?.[0]));
           if (fault === "safe-missing" && params?.[0] === "safe") return null;
           const number =
-            params?.[0] === "safe"
+            (params?.[0] === "safe" || params?.[0] === "latest")
               ? `0x${state.safe.toString(16)}`
               : params?.[0];
           if (typeof number !== "string" || BigInt(number) > state.safe + 100n)
@@ -273,7 +273,14 @@ export async function web2DirectoryFixture(
               fault === "timestamp"
                 ? undefined
                 : `0x${state.safeTimestamp.toString(16)}`,
-            transactions: [],
+            transactions: params?.[1] === true
+              ? records.flatMap((row, i) => row.block === BigInt(number) ? [{
+                hash: logs(i)[0]!.transactionHash,
+                blockNumber: number,
+                transactionIndex: "0x0",
+                blockHash: state.blockHashes.get(row.block) ?? state.hash,
+              }] : [])
+              : [],
           };
         }
         if (method === "eth_getLogs") {

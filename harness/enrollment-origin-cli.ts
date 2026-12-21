@@ -10,7 +10,7 @@ import { runOrigin } from "./enrollment-origin.ts";
 
 async function main(args: string[]) {
   const [action, request, review] = args;
-  insist(["plan", "arm-service", "observe", "disarm"].includes(action!) && request?.startsWith("/") &&
+  insist(["plan", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
     (action === "plan" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
     "origin_arguments_invalid");
   const input = object(await readPrivateJSON(request!));

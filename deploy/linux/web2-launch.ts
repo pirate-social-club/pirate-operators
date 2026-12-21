@@ -60,9 +60,12 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
+import { CommunityError } from "../../packages/community/common.ts";
 import {
   approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
+  pendingWeb2Setup,
+  registrationRecordedOnInclusion,
   createStaleSafeWaitingError,
   isStaleSafeError,
   readWeb2HostAdmission,
@@ -124,6 +127,7 @@ const launchErrors = new Set([
   "web2_host_admission_binding_changed", "web2_host_admission_expired",
   "web2_install_plan_revoked", "install_safe_view_unavailable",
   "web2_safe_block_stale", "web2_waiting_network_confirmation",
+  "web2_activation_transaction_pending", "web2_activation_receipt_mismatch", "install_chain_reorganized",
   "install_directory_unavailable",
   "install_authority_expired_during_read",
   "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
@@ -191,7 +195,10 @@ export interface Web2StaleSafeWaitOptions {
 }
 
 export function isTransientStaleSafeLaunchError(error: unknown): boolean {
-  return isStaleSafeError(error);
+  // A replaced block can briefly take a first activation off the chain. The
+  // signed record names that transaction, so wait for it like a late block.
+  return isStaleSafeError(error) ||
+    (error instanceof CommunityError && error.code === "web2_activation_transaction_pending");
 }
 
 async function defaultStaleSafeSleep(
@@ -533,6 +540,12 @@ async function launch(
         return authenticateWeb2InstallEnrollment(
           {
             client,
+            initialSetup: config.minimumGeneration === 1 && await pendingWeb2Setup(client, plan),
+            registrationMayMove: registrationRecordedOnInclusion(plan),
+            ...(config.minimumGeneration === 1 && plan.generation === 1 &&
+              activePrivatePractice?.configurationRevision === 2
+              ? { activationTransaction: activePrivatePractice.activationTransactionHash }
+              : {}),
             send: communityIpfsTransport(deployment, send),
             now: () => BigInt(Math.floor(Date.now() / 1000)),
             maxSafeBlockAgeSeconds: BigInt(

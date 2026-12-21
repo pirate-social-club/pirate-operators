@@ -150,6 +150,8 @@ interface HostFixtureOptions {
   leaveUncheckpointedWal?: boolean;
   extraQueuePending?: boolean;
   publisherCustody?: unknown;
+  /** The first plan was signed on inclusion, before its block was safe. */
+  enrolledOnInclusion?: boolean;
 }
 
 async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
@@ -357,8 +359,9 @@ async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
       transactionHash: "0x" + "99".repeat(32),
       registrationBlock: "48",
       registrationBlockHash: "0x" + "aa".repeat(32),
-      safeBlock: "50",
-      safeBlockHash: SAMPLE_ENROLL_SAFE_HASH,
+      ...(opts.enrolledOnInclusion
+        ? { includedBlock: "50", includedBlockHash: SAMPLE_ENROLL_SAFE_HASH }
+        : { safeBlock: "50", safeBlockHash: SAMPLE_ENROLL_SAFE_HASH }),
       observedAt: "2026-12-15T10:00:00Z",
       configurationRevision: 1,
       configurationSha256: "0x" + "bb".repeat(32),
@@ -1258,6 +1261,7 @@ test("offline inspection reads DB+WAL via private snapshots without mutating ori
     assert.equal(report.installation.configurationRevision.planRevision, 1);
     assert.equal(report.installation.configurationRevision.activeRevision, 2);
     assert.equal(report.installation.installEnrollmentSafeBlock?.blockNumber, "50");
+    assert.equal(report.installation.installEnrollmentIncludedBlock, null);
     assert.equal(report.safeHead.status, "offline_not_checked");
 
     // Leases & process lifetimes
@@ -2244,6 +2248,18 @@ test("inspectWeb2Host keeps offline default and wires opt-in continuity snapshot
       continuity: { enabled: true, transport, baseline: before.continuity },
     });
     assert.deepEqual(after.continuityDiff, { matched: true, differences: [] });
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("inspection reports a block recorded on inclusion separately, never as safe", async () => {
+  const fx = await createInstalledHostFixture({ enrolledOnInclusion: true });
+  try {
+    const { installation } = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+    assert.equal(installation.installEnrollmentSafeBlock, null);
+    assert.deepEqual(installation.installEnrollmentIncludedBlock,
+      { blockNumber: "50", blockHash: SAMPLE_ENROLL_SAFE_HASH.toLowerCase() });
   } finally {
     await fx.cleanup();
   }

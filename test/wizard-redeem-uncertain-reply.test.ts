@@ -25,7 +25,7 @@ async function approve(f: Fixture) {
 }
 
 test("503 JSON on /redeem stays unknown, transient /status reads fail with HTTP 503 hosted_status_unavailable preserving journal, and read settles without second redeem", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
 
@@ -131,7 +131,7 @@ test("503 JSON on /redeem stays unknown, transient /status reads fail with HTTP 
 });
 
 test("408 JSON directly on /redeem after dispatch stays unknown and settles via status read without refusal or second redeem", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
 
@@ -174,7 +174,7 @@ test("408 JSON directly on /redeem after dispatch stays unknown and settles via 
 });
 
 test("client-side timeout on /redeem itself settles via status read without refusal or second redeem", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
 
@@ -274,7 +274,7 @@ test("504 JSON on /redeem before delivery stays unconfirmed with zero auto-resen
 });
 
 test("approval expiring in flight during /redeem + 503 stays unknown and settles via status read", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   const realNow = Date.now;
   try {
     // Valid for 10 seconds at request start.

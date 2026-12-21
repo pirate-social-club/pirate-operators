@@ -66,7 +66,7 @@ import {
   stoppedFailureFromError,
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
-import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
+import { type WaitKind, fundingConfirmationPending, waitProgress } from "./setup/setup-progress.ts";
 import { SessionFrame } from "./setup/session-badge.tsx";
 import {
   createSessionAnchor,
@@ -188,7 +188,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   const [signingPreflight, setSigningPreflight] = createSignal<"idle" | "checking" | "ready" | "unavailable" | "missing">("idle");
   const [signingPreflightOrigin, setSigningPreflightOrigin] = createSignal<string | null>(null);
-  /** The preflight is repeating until the network's safe block is recent. */
+  /** The preflight is repeating until the network has a recent block. */
   const [networkWaiting, setNetworkWaiting] = createSignal(false);
   let signingPreflightAttempt = 0;
   const [installing, setInstalling] = createSignal(false);
@@ -1114,7 +1114,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** How often a pending chain operation is observed again. */
   const OBSERVE_MS = 3000;
   /** Consecutive temporary (503) observation failures tolerated, such as a
-   * receipt not yet at the service's safe block. */
+   * receipt not yet confirmed by the service. */
   const OBSERVE_TEMPORARY_LIMIT = 5;
   const temporaryFailures = new Map<string, number>();
   /** How long a host that is not running is observed before setup stops:
@@ -1346,7 +1346,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         auto: ["register-send", () => sendChecked("redeem"), { unsettled: "Registration was not sent." }],
       };
     if (!registrationConsumed())
-      // Sent, and waiting for a safe block. If it never arrives, Try again has
+      // Sent, and waiting for canonical inclusion. If it never arrives, Try again has
       // the service send the same transaction.
       return {
         page: "wait",
@@ -1361,6 +1361,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             retry: () => sendChecked("redeem"),
           },
         ],
+      };
+    // The original registration is included. A funded installation waits
+    // for settlement by reading status, without requesting a transfer.
+    if (v.fundingAvailable && v.recipients.length > 0 && fundingConfirmationPending(registration.receipt))
+      return {
+        page: "wait",
+        kind: "registering",
+        line: "Waiting for the network before funding fees.",
+        auto: ["funding-settlement", () => send("registration-status"), { every: OBSERVE_MS }],
       };
     if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
       return {
@@ -1445,7 +1454,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             {
               every: ACTIVATION_OBSERVE_MS,
               budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
-              unsettled: "Activation is still waiting for safe block confirmation.",
+              unsettled: "The network is still confirming activation.",
               unsettledCode: "web2_activation_safe_block_pending",
             },
           ],

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  BaseError,
+  ContractFunctionRevertedError,
   decodeEventLog,
   encodeFunctionData,
   keccak256,
@@ -48,6 +50,7 @@ import { learningResultsV5Abi } from "../../../packages/protocol/generated/learn
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
   ownWeb2ChainAuthority,
+  registrationBlockReplaced,
   type Web2ChainAuthority,
 } from "../../../deploy/linux/web2-profile-authority.ts";
 import {
@@ -55,6 +58,7 @@ import {
   type Web2PrivatePracticePolicySelection,
 } from "../../../deploy/linux/web2-private-practice-release.ts";
 import { checkedCommunityActivationBatch } from "../src/web2-moss-window.ts";
+import { resendActivationTransaction, retainActivationTransaction } from "./web2-activation-transaction.ts";
 
 export interface Web2ActivationSidecar {
   schema: "pirate.web2-activation-sidecar/1";
@@ -94,6 +98,10 @@ export interface Web2ActivationView {
 export interface Web2ActivationHostPort {
   template: Web2PrivatePracticePolicySelection;
   chain: Web2ChainAuthority;
+  /** Only the original setup or the same still-confirming transaction. */
+  firstActivation?(transactionHash?: Hex): Promise<boolean>;
+  /** Whether setup recorded the registration before its block was safe. */
+  registrationMayMove?(): Promise<boolean>;
   /** Signs and atomically persists web2-private-practice-activation.json and
    * returns its canonical digest. */
   activate(
@@ -530,6 +538,8 @@ export async function createWeb2ActivationSetup(
   const journal = await createWeb2ActivationJournal(directory);
   const host = input.activation ?? null;
   const chain = host ? ownWeb2ChainAuthority(host.chain) : null;
+  const head = async (hash?: Hex) =>
+    !journal.value?.live && await host?.firstActivation?.(hash) ? "latest" as const : "safe" as const;
 
   function snapshot(): Web2ActivationView | null {
     if (!host) return null;
@@ -737,22 +747,65 @@ export async function createWeb2ActivationSetup(
     return evidenceLog;
   }
 
+  /** Safe does not hold this community's records yet. Anything else is a fault. */
+  function missingAtSafe(error: unknown) {
+    const revert = error instanceof BaseError
+      ? error.walk(part => part instanceof ContractFunctionRevertedError) : undefined;
+    return (revert instanceof ContractFunctionRevertedError &&
+        revert.data?.errorName === "UnknownCommunity") ||
+      (error instanceof CommunityError &&
+        ["directory_not_confirmed", "configuration_history_missing"].includes(error.code));
+  }
+
+  // When a signed activation outlives the browser reply, a lagging safe
+  // reader can see revision one or no community at all. A newer canonical
+  // record can explain the delay. It must not supply the missing authority.
+  async function activationDirectory(
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+    options: { discover?: Web2ActivationSidecar; hash?: Hex } = {},
+  ) {
+    insist(chain, "web2_activation_unavailable", 503);
+    const authority = chain;
+    const readAt = (tag: "safe" | "latest", diagnostic = false) =>
+      readWeb2Community(
+        authority.client, targets.profile,
+        { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
+        authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
+      );
+    if (await head(options.hash) === "latest") return readAt("latest");
+
+    let stable: Awaited<ReturnType<typeof readAt>>;
+    try {
+      stable = await readAt("safe");
+    } catch (error) {
+      if (!missingAtSafe(error)) throw error;
+      const safe = await authority.client.getBlock({ blockTag: "safe" });
+      const current = await readAt("latest", true).catch(() => null);
+      if (current?.eligibility.status === "available" && current.history[0] &&
+          canonical(current.history[0]) === canonical(draft.configuration) &&
+          typeof safe.number === "bigint" && current.configurationEvidence.log.blockNumber > safe.number)
+        throw new CommunityError("web2_activation_safe_block_pending", 503);
+      throw error;
+    }
+    if (options.discover && stable.eligibility.status === "available" &&
+        stable.config.configurationRevision === 1 &&
+        canonical(stable.config) === canonical(draft.configuration)) {
+      const current = await readAt("latest", true);
+      if (current.eligibility.status === "available" && current.config.configurationRevision === 2 &&
+          assertDirectoryRevision2(current, options.discover, draft, targets).blockNumber > stable.blockNumber)
+        throw new CommunityError("web2_activation_safe_block_pending", 503);
+    }
+    return stable;
+  }
+
   async function discoverCompletedActivationHash(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
   ): Promise<Hex> {
     insist(host && chain, "web2_activation_unavailable", 503);
-    const read = await readWeb2Community(
-      chain.client,
-      targets.profile,
-      {
-        now: chain.now,
-        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-      },
-      chain.send,
-      chain.cache,
-    );
+    const read = await activationDirectory(draft, targets, { discover: saved });
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
         read.eligibility.reason === "safe_block_stale"
@@ -815,16 +868,7 @@ export async function createWeb2ActivationSetup(
       409,
     );
     const profile = targets.profile;
-    const read = await readWeb2Community(
-      chain.client,
-      profile,
-      {
-        now: chain.now,
-        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-      },
-      chain.send,
-      chain.cache,
-    );
+    const read = await activationDirectory(draft, targets, { hash: normalizedTxHash });
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
         read.eligibility.reason === "safe_block_stale"
@@ -916,9 +960,7 @@ export async function createWeb2ActivationSetup(
       const regBlockHash = regReceiptMeta.blockHash.toLowerCase();
       insist(
         regReceiptMeta.transactionHash.toLowerCase() === regTxHash &&
-          normalizedTxHash !== regTxHash &&
-          receipt.blockNumber >= regBlockNumber &&
-          read.blockNumber >= regBlockNumber,
+          normalizedTxHash !== regTxHash,
         "web2_activation_configuration_mismatch",
         409,
       );
@@ -936,11 +978,28 @@ export async function createWeb2ActivationSetup(
       insist(
         regReceipt.status === "success" &&
           regReceipt.transactionHash.toLowerCase() === regTxHash &&
-          regReceipt.blockNumber === regBlockNumber &&
-          regReceipt.blockHash.toLowerCase() === regBlockHash,
+          receipt.blockNumber >= regReceipt.blockNumber &&
+          read.blockNumber >= regReceipt.blockNumber,
         "web2_activation_configuration_mismatch",
         409,
       );
+      // A registration recorded before safe can be included again elsewhere.
+      // Only its block may differ, and only once the recorded block is gone.
+      if (
+        regReceipt.blockNumber !== regBlockNumber ||
+        regReceipt.blockHash.toLowerCase() !== regBlockHash
+      ) {
+        insist(
+          (await host?.registrationMayMove?.()) === true,
+          "web2_activation_configuration_mismatch",
+          409,
+        );
+        insist(
+          await registrationBlockReplaced(chain.client, regReceiptMeta),
+          "install_chain_reorganized",
+          503,
+        );
+      }
       try {
         await canonicalReceiptTransaction(chain.client, {
           hash: regTxHash,
@@ -1179,6 +1238,7 @@ export async function createWeb2ActivationSetup(
       activationPending: true,
     };
     await journal.save(confirmed);
+    if (host.firstActivation) await retainActivationTransaction(directory, chain.client, txHash);
     await input.checkActivationAdmission?.();
     const activationDigest = await host.activate(
       {
@@ -1226,17 +1286,7 @@ export async function createWeb2ActivationSetup(
         await assertSavedMatchesProposal(journal.value, draft, targets);
         return;
       }
-      const profile = targets.profile;
-      const read = await readWeb2Community(
-        chain.client,
-        profile,
-        {
-          now: chain.now,
-          maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-        },
-        chain.send,
-        chain.cache,
-      );
+      const read = await activationDirectory(draft, targets);
       if (read.eligibility.status !== "available") {
         const error = new CommunityError(
           read.eligibility.reason === "safe_block_stale"
@@ -1402,6 +1452,7 @@ export async function createWeb2ActivationSetup(
               activationPending: true,
             });
           }
+          if (host.firstActivation) await resendActivationTransaction(directory, chain.client, txHash);
           return;
         }
       }
@@ -1412,8 +1463,50 @@ export async function createWeb2ActivationSetup(
     insist(false, "unknown_web2_action", 404);
   }
 
+  /** Whether an accepted first activation is safe, still confirming, or gone.
+   * Its signed record names one transaction, and only that one can settle it. */
+  async function confirmation(draft: LinuxWeb2Draft): Promise<"settled" | "confirming" | "lost"> {
+    const saved = journal.value;
+    if (!host?.firstActivation || !chain || !saved?.live || !saved.transactionHash) return "settled";
+    try {
+      return await host.firstActivation(saved.transactionHash) ? "confirming" : "settled";
+    } catch (error) {
+      if (!(error instanceof CommunityError) ||
+        !["web2_activation_transaction_pending", "web2_activation_receipt_mismatch"].includes(error.code)) throw error;
+    }
+    // A provider can forget an old receipt. Safe history still has the revision.
+    const targets = resolveTargets(draft);
+    try {
+      const read = await readWeb2Community(chain.client, targets.profile,
+        { now: chain.now, maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds }, chain.send, chain.cache);
+      return read.config.configurationRevision >= 2 ? "settled" : "lost";
+    } catch (error) {
+      if (missingAtSafe(error)) return "lost";
+      throw error;
+    }
+  }
+
+  /** Wait for the same transaction again. The host keeps its signed record, so
+   * completing it a second time changes nothing there. */
+  async function reopen() {
+    const saved = journal.value;
+    if (saved?.live) await journal.save({ ...saved, confirmedOnChain: false, activationPending: true, live: false });
+  }
+
+  /** Offer the owner's same signed transaction again while it is missing.
+   * Returns false once there is nothing left to offer. */
+  async function resend() {
+    const saved = journal.value;
+    if (!host?.firstActivation || !chain || !saved || saved.live || !saved.activationPending || !saved.transactionHash)
+      return false;
+    return resendActivationTransaction(directory, chain.client, saved.transactionHash);
+  }
+
   return {
     snapshot,
     act,
+    confirmation,
+    reopen,
+    resend,
   };
 }

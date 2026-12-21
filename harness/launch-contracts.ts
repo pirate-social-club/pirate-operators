@@ -76,6 +76,31 @@ async function keep(launch: LaunchContracts, name: string, value: unknown) {
     return hash(saved);
   }
 }
+/** Accepts a repeated Learning proof. It must equal the record. The exception is a
+ * record first made on inclusion: until one proof at a safe block settles it, the
+ * same transaction and contract may have moved to another block. The first record
+ * is never rewritten, and a record without the inclusion mark is always exact. */
+async function repeatLearning(launch: LaunchContracts, proof: StepProof, code: string) {
+  const saved = await stored<StepProof>(launch, "verified-learning");
+  insist(saved, "launch_contract_learning_not_verified");
+  const mark = await stored<{ transactionHash: Hex }>(launch, "included-learning");
+  const settled = mark && await stored<StepProof>(launch, "settled-learning");
+  if (!mark || settled) return insist(canonical(settled ?? saved) === canonical(proof), code);
+  insist(
+    [mark.transactionHash, saved.transactionHash].every((hash) => hash === proof.transactionHash) &&
+      canonical(saved.contract) === canonical(proof.contract),
+    code,
+  );
+  if (launch.terms.confirmation !== "included") await keep(launch, "settled-learning", proof);
+}
+async function keepProof(launch: LaunchContracts, step: LaunchStep, proof: StepProof) {
+  if (step === "learning") {
+    if (await stored(launch, "verified-learning")) return repeatLearning(launch, proof, "launch_contract_record_changed");
+    if (launch.terms.confirmation === "included")
+      await keep(launch, "included-learning", { transactionHash: proof.transactionHash });
+  }
+  await keep(launch, `verified-${step}`, proof);
+}
 const unclaimed = async (launch: LaunchContracts, step: LaunchStep) =>
   insist(!(await stored(launch, `claim-${step}`)), "launch_contract_already_claimed");
 
@@ -135,13 +160,10 @@ async function prove(launch: LaunchContracts, step: LaunchStep, rpc: PilotRpc, c
 /** Rereads everything a step depends on. Dance also repeats the Learning proof. */
 async function ready(launch: LaunchContracts, step: LaunchStep, rpc: PilotRpc, clock: () => number) {
   if (step === "learning") return { observed: await observeStep(rpc, launch, step, clock), learning: null };
-  const saved = await stored<StepProof>(launch, "verified-learning");
-  insist(saved, "launch_contract_learning_not_verified");
+  insist(await stored(launch, "verified-learning"), "launch_contract_learning_not_verified");
   const { operation: previous, result } = await prove(launch, "learning", rpc, clock);
-  insist(
-    result.state === "verified" && canonical(result.proof) === canonical(saved),
-    "launch_contract_learning_not_verified",
-  );
+  insist(result.state === "verified", "launch_contract_learning_not_verified");
+  await repeatLearning(launch, result.proof, "launch_contract_learning_not_verified");
   const { transactionHash, blockNumber, contract, executionFeeWei } = result.proof;
   const learning: LearningProof = {
     address: contract.address, runtimeCodeHash: contract.runtimeCodeHash, transactionHash, blockNumber,
@@ -240,7 +262,9 @@ async function send(
 
 /** The stock receipt shape, with both contracts at the top level. */
 async function saveResult(launch: LaunchContracts, dance: StepProof) {
-  const learning = await stored<StepProof>(launch, "verified-learning");
+  // Dance could not be prepared until Learning was proven at a safe block.
+  const learning = await stored<StepProof>(launch, "settled-learning") ??
+    await stored<StepProof>(launch, "verified-learning");
   insist(learning, "launch_contract_learning_not_verified");
   const { source, deploymentBlock } = dance.contract, name = "launch-contracts-result";
   insist(source && deploymentBlock, "launch_contract_result");
@@ -269,9 +293,10 @@ async function verify(launch: LaunchContracts, step: LaunchStep, rpc: PilotRpc, 
     step, operationDigest: hashJson(operation), held, dispatch, attempted: !!(await stored(launch, `attempt-${step}`)),
   };
   if (result.state !== "verified") return { ...status, ...result };
-  const proven = { ...status, state: result.state, ...result.proof, safe: result.safe };
+  const anchor = launch.terms.confirmation === "included" ? { included: result.safe } : { safe: result.safe };
+  const proven = { ...status, state: result.state, ...result.proof, ...anchor };
   if (held) return proven;
-  await keep(launch, `verified-${step}`, result.proof);
+  await keepProof(launch, step, result.proof);
   return step === "dance" ? { ...proven, ...await saveResult(launch, result.proof) } : proven;
 }
 

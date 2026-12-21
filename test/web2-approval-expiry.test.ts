@@ -259,7 +259,7 @@ test("a host that refuses an expired approval plans the install with the renewed
 });
 
 test("a wizard that stops before the registrar replies sends nothing more on its own", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
     // The state on disk once the registrar has the request: what a killed

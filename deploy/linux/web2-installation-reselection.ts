@@ -28,7 +28,7 @@ export async function authenticateReselection(
     canonical(e.plan.config) === canonical(draft.configuration) && e.plan.uri === draft.enrollment.configurationUri &&
     e.plan.registrar === chain.registrar && e.plan.registrarRevision === chain.registrarRevision,
     "web2_original_changed", 409);
-  const evidence = await authenticateWeb2Enrollment(chain, draft);
+  const evidence = await authenticateWeb2Enrollment({ ...chain, initialSetup: false }, draft);
   const receipt = object(reg.receipt);
   insist(receipt.transactionHash === evidence.transactionHash && receipt.blockHash === evidence.registrationBlockHash &&
     receipt.blockNumber === evidence.registrationBlock, "web2_original_changed", 409);
@@ -44,7 +44,7 @@ export async function authenticateReselection(
     "install_chain_reorganized", 503);
 }
 
-/** New approval uses fresh safe state, independently of enrollment expiry.
+/** New approval uses fresh canonical state, independently of enrollment expiry.
  * The draft, plan summary and current registration evidence come from the host. */
 export async function checkRegisteredInstallApproval(chain: Web2ChainAuthority, draft: LinuxWeb2Draft,
   plan: LinuxWeb2PlanSummary, commitment: Web2InstallationPlanCommitment, evidence: Web2EnrollmentEvidence) {
@@ -54,13 +54,14 @@ export async function checkRegisteredInstallApproval(chain: Web2ChainAuthority, 
     installationId: enrollment.installationId, communityId: enrollment.communityId, ...plan.binding });
   insist(evidence.transactionHash === plan.summary.registrationTransaction &&
     canonical(binding) === canonical(expected), "web2_installation_review_changed", 409);
-  const blockNumber = BigInt(evidence.safeBlock);
+  const blockNumber = BigInt("includedBlock" in evidence ? evidence.includedBlock : evidence.safeBlock);
+  const blockHash = "includedBlockHash" in evidence ? evidence.includedBlockHash : evidence.safeBlockHash;
   const valid = await verifyAccountTypedData(chain.client, { address: draft.configuration.controller,
     data: installationPlanCommitmentTypedData(parseWeb2ProfileDocument(enrollment.profile), expected),
     blockNumber, signature: controllerSignature });
   const block = await chain.client.getBlock({blockNumber}), now = chain.now();
   insist(
-    block.hash === evidence.safeBlockHash && block.timestamp <= now,
+    block.hash === blockHash && block.timestamp <= now,
     "install_safe_view_unavailable",
     503,
   );

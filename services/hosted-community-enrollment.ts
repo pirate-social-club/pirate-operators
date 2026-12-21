@@ -30,6 +30,8 @@ import {
   policyHash,
   signature,
   verifyEnrollmentProof,
+  setupView,
+  assertFreshBlock,
   wei,
   type Enrollment,
 } from "../packages/community/hosted-enrollment.ts";
@@ -103,6 +105,7 @@ export function hostedError(error: unknown) {
 export async function authenticateHostedRequest(
   r: HostedRuntime,
   body: Record<string, unknown>,
+  purpose: "setup" | "funding" = "funding",
 ): Promise<Enrollment> {
   let id: Hex, sig: Hex;
   try {
@@ -122,6 +125,7 @@ export async function authenticateHostedRequest(
       e.plan.config.controller,
       sig,
       r.now,
+      purpose,
     );
     return e;
   } catch (error) {
@@ -136,12 +140,12 @@ export async function authenticateHostedRequest(
     insist(false, "enrollment_authentication_unavailable", 503);
   }
 }
-export async function publicHostedStatus(r: HostedRuntime, e: Enrollment) {
+export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpose: "setup" | "settle" = "settle") {
   const originalRuntime = { ...r, policy: await loadOriginalPolicy(r.db, e) };
   const ops = await allOperations(r.db, e.id),
     states = [];
   for (const op of ops) {
-    const current = await reconcileHostedOperation(originalRuntime, e, op);
+    const current = await reconcileHostedOperation(originalRuntime, e, op, purpose);
     states.push({
       kind: current.kind,
       state: current.state,
@@ -269,7 +273,7 @@ export async function verifyHostedInstallation(
     "installation_plan_commitment_mismatch",
     409,
   );
-  const safe = await r.client.getBlock({ blockTag: "safe" });
+  const safe = await setupView(r.client, r.policy, r.now);
   const valid = await verifyAccountTypedData(r.client, {
     data: installationPlanCommitmentTypedData(e.plan.profile, plan),
     address: e.plan.config.controller,
@@ -281,6 +285,7 @@ export async function verifyHostedInstallation(
     "hosted_chain_reorganized",
     503,
   );
+  assertFreshBlock(safe, r.policy, r.now());
   insist(valid, "installation_plan_commitment_invalid", 409);
 }
 
@@ -389,7 +394,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         });
       }
       exact(body, Object.hasOwn(body, "installationCommitment") ? ["enrollmentId", "controllerSignature", "installationCommitment"] : ["enrollmentId", "controllerSignature"]);
-      const e = await authenticateHostedRequest(r, body);
+      const e = await authenticateHostedRequest(r, body, "setup");
       if (path === "/redeem") {
         insist(
           e.policyHash === policyHash(r.policy),
@@ -401,7 +406,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         await redeemEnrollment(r.db, e, r.now());
         await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
       }
-      return hostedResponse(await publicHostedStatus(r, e));
+      return hostedResponse(await publicHostedStatus(r, e, "setup"));
     } catch (error) {
       return hostedError(error);
     }

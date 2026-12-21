@@ -1622,7 +1622,9 @@ async function deployWeb2ContractsOnAnvil(
           state: "consumed",
           transactionHash: rotatedRegTx,
           receipt: {
+            transactionHash: rotatedRegReceipt.transactionHash,
             blockNumber: rotatedRegReceipt.blockNumber.toString(),
+            blockHash: rotatedRegReceipt.blockHash,
             status: "success",
           },
         },
@@ -1693,7 +1695,9 @@ function makeWeb2Original(
           state: "consumed",
           transactionHash: regTx,
           receipt: {
+            transactionHash: regReceipt.transactionHash,
             blockNumber: regReceipt.blockNumber.toString(),
+            blockHash: regReceipt.blockHash,
             status: "success",
           },
         },
@@ -2924,7 +2928,9 @@ if (cmd[0] === "info") {
             state: "consumed",
             transactionHash: chain.regTx,
             receipt: {
+              transactionHash: chain.regReceipt.transactionHash,
               blockNumber: chain.regReceipt.blockNumber.toString(),
+              blockHash: chain.regReceipt.blockHash,
               status: "success",
             },
           },
