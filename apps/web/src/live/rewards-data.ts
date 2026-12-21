@@ -60,6 +60,8 @@ export interface RewardOperatorView {
   unmatched: import("../../../../packages/rewards/contracts.ts").ConfirmedTransfer[];
   observedBalanceAtomic: string | null;
   closeReadiness?: RewardCloseReadinessV1;
+  /** Present only when the service holds and sends the shared drawing. */
+  managedDrawings?: true;
 }
 import {
   assertRewardCreditOwner,
@@ -151,6 +153,63 @@ export function rewardsData(csrf: string) {
   };
 }
 export type RewardsData = ReturnType<typeof rewardsData>;
+
+const drawingPhases = ["idle", "opening", "open", "sealing", "sealed",
+  "settled", "missed", "blocked"] as const;
+const drawingSteps = ["open", "close", "recover", "settle", "wait"] as const;
+/** The current service-held drawing. Every time is in Unix milliseconds. */
+export interface DrawingStatus {
+  phase: (typeof drawingPhases)[number];
+  offerId?: string;
+  songKey?: string;
+  opensAt?: number;
+  cutoffAt?: number;
+  /** The seal must be on chain before this time. */
+  sealBeforeMs?: number;
+  next: (typeof drawingSteps)[number];
+  retryAfterMs?: number;
+}
+export type DrawingAction =
+  | {
+      action: "open";
+      offerId: string;
+      songKey: string;
+      opensAt: number;
+      cutoffAt: number;
+    }
+  | { action: "close" | "recover" | "settle"; offerId: string };
+
+/** Keeps only the public fields, and refuses a reply that cannot name its drawing. */
+function drawingStatus(value: DrawingStatus): DrawingStatus {
+  const text = (x: unknown) => x === undefined || (typeof x === "string" && !!x);
+  const count = (x: unknown) =>
+    x === undefined || (Number.isSafeInteger(x) && (x as number) >= 0);
+  const { phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs } =
+    value ?? {};
+  const active = ["opening", "open", "sealing"].includes(phase);
+  if (
+    !drawingPhases.includes(phase) ||
+    !drawingSteps.includes(next) ||
+    ![offerId, songKey].every(text) ||
+    ![opensAt, cutoffAt, sealBeforeMs, retryAfterMs].every(count) ||
+    (phase !== "idle" && !offerId) ||
+    (active &&
+      (!songKey || opensAt === undefined || cutoffAt === undefined ||
+        sealBeforeMs === undefined || opensAt >= cutoffAt || cutoffAt >= sealBeforeMs))
+  )
+    throw Error("The drawing could not be read.");
+  return { phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs };
+}
+export function drawingsData(csrf: string) {
+  const path = "/api/operator/rewards/drawings";
+  return {
+    current: async () =>
+      drawingStatus(await get<DrawingStatus>(path, { timeoutMs: 15000 })),
+    act: async (body: DrawingAction) =>
+      drawingStatus(await post<DrawingStatus>(path, body, csrf, undefined, 60000)),
+  };
+}
+export type DrawingsData = ReturnType<typeof drawingsData>;
 
 /** Mount only after lane 7's authenticated guarded-send capability is available. */
 export function walletSendData(csrf: string): WalletSendAdapterV1 {

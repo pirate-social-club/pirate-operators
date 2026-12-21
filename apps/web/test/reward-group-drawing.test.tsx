@@ -1,0 +1,367 @@
+// The real operator page and its real request code over a scripted server.
+// Ways this page could fail, each covered below:
+//  1. A community that did not opt in sees or requests anything new.
+//  2. A lost open reply creates a second drawing, or a reload loses the first.
+//  3. Two clicks in one tick send two requests.
+//  4. A late reply from an older read replaces a newer state.
+//  5. An old reading still offers Close after the seal deadline.
+//  6. A sealed drawing offers a way to cancel or replace the seal.
+//  7. A new drawing opens with less than 30 minutes of lead time, or a retry of
+//     the same drawing is blocked because that lead has since run down.
+//  8. The wrong account sees a drawing or an action.
+//  9. An overview refresh changes the selected song on screen.
+import { render } from "@solidjs/web";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { LiveRewardOperator } from "../src/live/reward-operator.tsx";
+
+const minute = 60000,
+  start = Date.UTC(2026, 11, 22, 12, 0, 0);
+const overview = {
+  offers: [], payments: [], ready: [], funding: [], unmatched: [],
+  inventory: { received_atomic: "0", reserved_atomic: "0", paid_atomic: "0", cost_atomic: "0" },
+  liabilities: { total: "0", unclaimed: "0", held: "0", accepted: "0" },
+  payoutWallet: `0x${"44".repeat(20)}`, token: `0x${"33".repeat(20)}`,
+  practiceOnly: true, decimals: 6, chainId: 6343, simulatedWinnings: false,
+  rehearsal: null, observedBalanceAtomic: "0",
+  songs: [{ songKey: "song_a", title: "First song" }, { songKey: "song_b", title: "Second song" }],
+};
+const cleanups: (() => void)[] = [];
+beforeEach(() => {
+  vi.useFakeTimers({ now: start });
+});
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+type Reply = { status?: number; body: unknown };
+function server(state: Record<string, unknown>, extra: Record<string, unknown> = { managedDrawings: true }) {
+  const s = {
+    state, extra,
+    reads: 0,
+    paths: [] as string[],
+    writes: [] as any[],
+    read: null as null | (() => Reply | Promise<Reply>),
+    write: (_body: any): Reply | Promise<Reply> => ({ body: s.state }),
+  };
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+    s.paths.push(path);
+    let reply: Reply;
+    if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
+    else if (path !== "/api/operator/rewards/drawings") throw Error(`Unexpected ${path}`);
+    else if (init.method === "POST") {
+      expect(new Headers(init.headers).get("x-csrf-token")).toBe("csrf_1");
+      const body = JSON.parse(String(init.body));
+      s.writes.push(body);
+      reply = await s.write(body);
+    } else {
+      s.reads++;
+      reply = s.read ? await s.read() : { body: s.state };
+    }
+    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200 });
+  });
+  return s;
+}
+const lost = () => Promise.reject(new TypeError("Failed to fetch"));
+const settle = (ms = 50) => vi.advanceTimersByTimeAsync(ms);
+const local = (ms: number) =>
+  new Date(ms - new Date(ms).getTimezoneOffset() * minute).toISOString().slice(0, 16);
+
+async function page() {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(() => <LiveRewardOperator csrf="csrf_1" onExit={() => {}} />, host);
+  let mounted = true;
+  const close = () => {
+    if (!mounted) return;
+    mounted = false;
+    dispose();
+    host.remove();
+  };
+  cleanups.push(close);
+  await settle();
+  const panel = () => host.querySelector<HTMLElement>("[data-reward-drawing]")!;
+  const field = (label: string) =>
+    [...panel().querySelectorAll("label")].find((l) => l.textContent?.trim().startsWith(label))!
+      .querySelector<HTMLInputElement>("input, select")!;
+  return {
+    host, close, panel, field,
+    text: () => panel().textContent ?? "",
+    buttons: () => [...panel().querySelectorAll("button")].filter((b) => !b.disabled)
+      .map((b) => b.textContent!.trim()),
+    click(name: string) {
+      const button = [...panel().querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+      expect(button, name).toBeTruthy();
+      button!.click();
+    },
+    async type(label: string, value: string) {
+      const input = field(label);
+      input.value = value;
+      input.dispatchEvent(new Event(input.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+      await settle();
+    },
+  };
+}
+const drawing = {
+  offerId: "drawing_00000001", songKey: "song_b",
+  opensAt: start - 60 * minute, cutoffAt: start + 10 * minute, sealBeforeMs: start + 40 * minute,
+};
+
+test("a community without managed drawings keeps the existing panel and requests nothing new", async () => {
+  const s = server({}, {});
+  const { host } = await page();
+  expect(host.textContent).toContain("Attach purchased tickets");
+  expect(host.querySelector("[data-reward-drawing]")).toBeNull();
+  await settle(120000);
+  expect(s.paths.filter((p) => p.endsWith("/drawings"))).toEqual([]);
+});
+
+test("the operator opens, closes and settles with one step at a time", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  expect(p.host.textContent).not.toContain("Attach purchased tickets");
+  expect(p.buttons()).toEqual(["Open drawing"]);
+  const opensAt = start + 40 * minute, cutoffAt = start + 70 * minute, sealBeforeMs = start + 100 * minute;
+  await p.type("Song", "song_b");
+  await p.type("Entries open", local(opensAt));
+  await p.type("Entries close", local(cutoffAt));
+  s.write = (body) => {
+    s.state = { phase: "opening", offerId: body.offerId, songKey: body.songKey, opensAt, cutoffAt,
+      sealBeforeMs, next: "wait", retryAfterMs: 5000 };
+    return { body: s.state };
+  };
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes).toEqual([
+    { action: "open", offerId: expect.stringMatching(/^[a-zA-Z0-9_-]{8,128}$/), songKey: "song_b", opensAt, cutoffAt },
+  ]);
+  const { offerId } = s.writes[0];
+  expect(p.text()).toContain("Second song");
+  expect(p.buttons()).toEqual([]);
+
+  // The page follows the server at the pace it asks for.
+  s.state = { ...s.state, phase: "open" };
+  await settle(5100);
+  expect(p.text()).toContain("Entries open at");
+  await settle(71 * minute);
+  expect(p.buttons()).toEqual([]); // The browser clock alone never offers Close.
+  s.state = { ...s.state, next: "close" };
+  await settle(5100);
+  expect(p.buttons()).toEqual(["Close entries"]);
+
+  s.write = (body) => {
+    s.state = { ...s.state, phase: body.action === "close" ? "sealed" : "settled",
+      next: body.action === "close" ? "wait" : "open" };
+    return { body: s.state };
+  };
+  p.click("Close entries");
+  await settle();
+  expect(p.buttons()).toEqual([]);
+  s.state = { ...s.state, next: "settle" };
+  await settle(5100);
+  expect(p.buttons()).toEqual(["Settle drawing"]);
+  s.extra = { managedDrawings: true, offers: [{ offerId, songKey: "song_b", drawingId: "1", cutoffAt,
+    opensAt, state: "no_prize", evidenceMode: "quicknet-6343" }] };
+  p.click("Settle drawing");
+  await settle();
+  expect(p.text()).toContain("no prize");
+  expect(p.buttons()).toEqual(["Open drawing"]);
+  expect(s.writes.slice(1)).toEqual([{ action: "close", offerId }, { action: "settle", offerId }]);
+  // Nothing about signing reaches the page.
+  expect(p.text()).not.toMatch(/nonce|0x|hash|commitment/i);
+});
+
+test("a lost open reply is recovered from the server, also after a reload", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  let p = await page();
+  s.write = (body) => {
+    const { action: _, ...terms } = body;
+    s.state = { phase: "opening", ...terms, sealBeforeMs: terms.cutoffAt + 30 * minute, next: "open" };
+    return lost();
+  };
+  p.click("Open drawing");
+  await settle();
+  expect(p.panel().querySelector("[role=alert]")).toBeNull();
+  expect(p.buttons()).toEqual(["Continue opening"]);
+  p.close();
+  p = await page();
+  expect(p.buttons()).toEqual(["Continue opening"]);
+
+  // The lead has run down. The same drawing still continues with the same terms.
+  await settle(45 * minute);
+  s.write = () => ({ body: { ...s.state, next: "wait" } });
+  p.click("Continue opening");
+  await settle();
+  expect(s.writes).toHaveLength(2);
+  expect(s.writes[1]).toEqual(s.writes[0]);
+});
+
+test("an open that never arrived retries as the same drawing, and changed terms are a new one", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  await p.type("Entries open", local(start + 31 * minute));
+  s.write = lost;
+  p.click("Open drawing");
+  await settle();
+  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("connection was lost");
+  await settle(5 * minute);
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes).toHaveLength(2);
+  expect(s.writes[1]).toEqual(s.writes[0]);
+  await p.type("Entries open", local(start + 50 * minute));
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes[2].offerId).not.toBe(s.writes[0].offerId);
+});
+
+test("a request without any reply ends, and the page asks the server what happened", async () => {
+  const s = server({ ...drawing, phase: "open", next: "close" });
+  const p = await page();
+  vi.stubGlobal("AbortSignal", Object.assign(Object.create(AbortSignal), {
+    timeout: (ms: number) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+      return controller.signal;
+    },
+  }));
+  const answer = fetch;
+  vi.stubGlobal("fetch", (path: string, init: RequestInit = {}) => {
+    if (init.method !== "POST") return answer(path, init);
+    s.state = { ...drawing, phase: "sealing", next: "wait" };
+    return new Promise((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+  });
+  p.click("Close entries");
+  await settle();
+  expect(p.buttons()).toEqual([]);
+  await settle(61000);
+  expect(p.text()).toContain("Sealing the entries");
+});
+
+test("two clicks in one tick send one request", async () => {
+  const s = server({ ...drawing, phase: "open", next: "close" });
+  const p = await page();
+  let finish = (_: Reply) => {};
+  s.write = () => new Promise<Reply>((resolve) => { finish = resolve; });
+  p.click("Close entries");
+  p.click("Close entries");
+  await settle();
+  expect(p.buttons()).toEqual([]);
+  finish({ body: { ...drawing, phase: "sealed", next: "wait" } });
+  await settle();
+  expect(s.writes).toEqual([{ action: "close", offerId: drawing.offerId }]);
+  expect(p.text()).toContain("Waiting for the random result");
+});
+
+test("an older read cannot replace the state after an action", async () => {
+  const s = server({ ...drawing, phase: "open", next: "close", retryAfterMs: 2000 });
+  const p = await page();
+  let finish = (_: Reply) => {};
+  s.read = () => new Promise<Reply>((resolve) => { finish = resolve; });
+  await settle(2100); // A poll is now waiting.
+  s.write = () => ({ body: { ...drawing, phase: "sealed", next: "wait" } });
+  p.click("Close entries");
+  await settle();
+  finish({ body: { ...drawing, phase: "open", next: "close" } });
+  await settle();
+  expect(p.buttons()).toEqual([]);
+  expect(p.text()).toContain("Waiting for the random result");
+});
+
+test("Close is withdrawn at the seal deadline until the server answers again", async () => {
+  const s = server({ ...drawing, phase: "open", next: "close", sealBeforeMs: start + 5000, cutoffAt: start - minute,
+    retryAfterMs: 60000 });
+  const p = await page();
+  expect(p.buttons()).toEqual(["Close entries"]);
+  s.read = lost;
+  await settle(6100);
+  expect(p.buttons()).toEqual(["Check again"]);
+  expect(p.text()).toContain("Could not check the drawing");
+  s.read = null;
+  s.state = { ...s.state, phase: "missed", next: "recover" };
+  p.click("Check again");
+  await settle();
+  expect(p.buttons()).toEqual(["Record missed drawing"]);
+  s.write = () => ({ body: { ...s.state, next: "open" } });
+  p.click("Record missed drawing");
+  await settle();
+  expect(s.writes).toEqual([{ action: "recover", offerId: drawing.offerId }]);
+  expect(p.text()).toContain("pays nobody");
+  expect(p.buttons()).toEqual(["Open drawing"]);
+});
+
+test("a sealed drawing offers nothing except its settlement", async () => {
+  const s = server({ ...drawing, phase: "sealed", next: "wait", retryAfterMs: 2000 });
+  const p = await page();
+  for (const next of ["wait", "recover", "close", "open"]) {
+    s.state = { ...s.state, next };
+    await settle(2100);
+    expect(p.buttons(), next).toEqual([]);
+  }
+  s.state = { ...s.state, next: "settle" };
+  await settle(2100);
+  expect(p.buttons()).toEqual(["Settle drawing"]);
+});
+
+test("a new drawing needs 30 minutes of lead and a later closing time", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  await p.type("Entries open", local(start + 29 * minute));
+  p.click("Open drawing");
+  await settle();
+  expect(p.text()).toContain("at least 30 minutes from now");
+  await p.type("Entries open", local(start + 40 * minute));
+  await p.type("Entries close", local(start + 40 * minute));
+  p.click("Open drawing");
+  await settle();
+  expect(p.text()).toContain("must close after they open");
+  expect(s.writes).toEqual([]);
+});
+
+test("a server refusal explains the reason and keeps the form", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  s.write = () => ({ status: 409, body: { error: "reward_duplicate_group_draw" } });
+  p.click("Open drawing");
+  await settle();
+  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("Choose another closing time");
+  expect(p.buttons()).toEqual(["Open drawing"]);
+});
+
+test("the wrong account sees no drawing and no action, before or during one", async () => {
+  const s = server({ ...drawing, phase: "open", next: "close" });
+  const p = await page();
+  expect(p.text()).toContain("Second song");
+  s.write = () => ({ status: 403, body: { error: "reward_operator_required" } });
+  s.read = () => ({ status: 403, body: { error: "reward_operator_required" } });
+  p.click("Close entries");
+  await settle();
+  expect(p.text()).toContain("Sign in with the operator account");
+  expect(p.text()).not.toContain("Second song");
+  expect(p.buttons()).toEqual(["Check again"]);
+  const reads = s.reads;
+  await settle(5 * minute);
+  expect(s.reads).toBe(reads);
+});
+
+test("an unreadable status offers no action", async () => {
+  server({ phase: "open", next: "close" }); // No drawing identity or times.
+  const p = await page();
+  expect(p.buttons()).toEqual(["Check again"]);
+});
+
+test("an overview refresh keeps the song and times the operator chose", async () => {
+  server({ phase: "idle", next: "open" }, {
+    managedDrawings: true,
+    offers: [{ offerId: "older_drawing_1", songKey: "song_a", drawingId: "1", cutoffAt: start, opensAt: 0,
+      state: "open", evidenceMode: "quicknet-6343" }], // An open record makes the overview poll.
+  });
+  const p = await page();
+  await p.type("Song", "song_b");
+  await p.type("Entries close", local(start + 300 * minute));
+  await settle(16000);
+  expect(p.field("Song").value).toBe("song_b");
+  expect(p.field("Entries close").value).toBe(local(start + 300 * minute));
+});
