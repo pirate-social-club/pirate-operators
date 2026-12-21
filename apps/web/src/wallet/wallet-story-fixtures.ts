@@ -3,7 +3,14 @@ import type {
   RewardWalletView,
   VerificationIntent,
 } from "../../../../packages/rewards/contracts.ts";
+import { CommunityRequestError } from "../live/api.ts";
 import type { RewardsData } from "../live/rewards-data.ts";
+import type { WalletSendIntentV1, WalletSendQuoteV1 } from "./contracts.ts";
+import {
+  WalletPortResponseValidationError,
+  type WalletSponsoredSendDependencies,
+  type WalletSponsoredSendRecord,
+} from "./sponsored-send-ports.ts";
 
 export type WalletStoryScenario =
   | "ready"
@@ -12,11 +19,24 @@ export type WalletStoryScenario =
   | "zero"
   | "megapot-shares"
   | "claimable"
-  | "verify-claim";
+  | "verify-claim"
+  | "claim-retry"
+  | "claim-expired"
+  | "claim-conflict"
+  | "claim-opening";
 
 const address = `0x${"11".repeat(20)}`;
+const recipientAddress = "0x9f2c4b7e1d3a5c6b8e0f2a4c6e8b0d2f4a6c3a1c";
 const token = `0x${"33".repeat(20)}`;
 const accountId = "11111111-1111-4111-8111-111111111111";
+
+export const walletSendStoryAddresses = {
+  accountId,
+  personaId: `megaeth:${address}`,
+  sender: address,
+  recipient: recipientAddress,
+  token,
+} as const;
 
 const wallet: RewardWalletView & { accountId: string } = {
   accountId,
@@ -82,6 +102,21 @@ const unclaimedCredit: RewardCredit = {
   payment_id: null,
 };
 
+const acceptedCredit: RewardCredit = {
+  ...unclaimedCredit,
+  claim: { status: "accepted", payout_status: "awaiting_payment" },
+};
+
+const expiredCredit: RewardCredit = {
+  ...unclaimedCredit,
+  claim: { status: "expired", payout_status: "awaiting_payment" },
+};
+
+const conflictedCredit: RewardCredit = {
+  ...unclaimedCredit,
+  claim: { status: "subject_conflict", payout_status: "awaiting_payment" },
+};
+
 const claimableCredits: RewardCredit[] = [
   unclaimedCredit,
   {
@@ -135,6 +170,15 @@ const unavailable = async (): Promise<never> => {
 
 /** Mock the route's data port, never WalletPortfolio's presentation props. */
 export function createWalletStoryData(scenario: WalletStoryScenario): RewardsData {
+  let claimAttempts = 0;
+  let currentCredit: RewardCredit = unclaimedCredit;
+  const hasClaimableBalance =
+    scenario === "claimable" ||
+    scenario === "verify-claim" ||
+    scenario === "claim-retry" ||
+    scenario === "claim-expired" ||
+    scenario === "claim-conflict" ||
+    scenario === "claim-opening";
   return {
     async wallet() {
       if (scenario === "loading") return new Promise(() => {});
@@ -144,38 +188,267 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
         balanceAtomic:
           scenario === "zero"
             ? "0"
-            : scenario === "claimable" || scenario === "verify-claim"
+            : hasClaimableBalance
               ? "12400000000000000000"
               : wallet.balanceAtomic,
         drawings:
           scenario === "megapot-shares"
             ? megapotDrawings
-            : scenario === "claimable" || scenario === "verify-claim"
+            : hasClaimableBalance
               ? [megapotDrawings[0]!, megapotDrawings[2]!]
               : [],
       };
     },
     async credits() {
       if (scenario === "claimable") return claimableCredits;
-      if (scenario === "verify-claim") return [unclaimedCredit];
+      if (hasClaimableBalance) return [currentCredit];
       return [];
     },
     claim:
-      scenario === "verify-claim"
+      scenario === "verify-claim" ||
+      scenario === "claim-conflict" ||
+      scenario === "claim-opening"
         ? async () => ({
             outcome: "verification_missing" as const,
-            credit: unclaimedCredit,
+            credit: currentCredit,
           })
-        : unavailable,
+        : scenario === "claim-retry"
+          ? async () => {
+              claimAttempts += 1;
+              if (claimAttempts === 1) {
+                throw new CommunityRequestError(
+                  "Service temporarily unavailable.",
+                  503,
+                  "service_unavailable",
+                );
+              }
+              currentCredit = acceptedCredit;
+              return { outcome: "accepted" as const, credit: acceptedCredit };
+            }
+          : scenario === "claim-expired"
+            ? async () => {
+                currentCredit = expiredCredit;
+                throw new CommunityRequestError(
+                  "This step could not complete. Retry the same step.",
+                  410,
+                  "reward_credit_expired",
+                );
+              }
+            : unavailable,
     intent:
       scenario === "verify-claim"
         ? async () => pendingVerificationIntent
-        : unavailable,
+        : scenario === "claim-conflict"
+          ? async () => ({ ...pendingVerificationIntent, launch_url: null })
+          : scenario === "claim-opening"
+            ? async () => ({
+                intent_id: "intent-story-opening-1",
+                state: "opening" as const,
+                expires_at: Date.UTC(2026, 11, 8, 12, 0, 0),
+                launch_url: null,
+              })
+            : unavailable,
     poll:
       scenario === "verify-claim"
         ? async () => pendingVerificationIntent
-        : unavailable,
+        : scenario === "claim-conflict"
+          ? async () => {
+              currentCredit = conflictedCredit;
+              return {
+                intent_id: pendingVerificationIntent.intent_id,
+                state: "subject_conflict" as const,
+                expires_at: pendingVerificationIntent.expires_at,
+                launch_url: null,
+              };
+            }
+          : unavailable,
     operator: unavailable,
     operation: unavailable,
+  };
+}
+
+export type WalletSendStoryScenario =
+  | "details-review"
+  | "prepare-failure"
+  | "unresolved-reconcile"
+  | "authorization-expired"
+  | "palm-required"
+  | "unavailable-reload";
+
+const sendBalanceAtomic = 12_400_000_000_000_000_000n;
+const sendReserveAtomic = "20000000000000000";
+const sendEstimatedAtomic = "5000000000000000";
+
+function buildQuote(recipient: string, amountAtomic: string): WalletSendQuoteV1 {
+  return {
+    schema: "pirate.wallet-send-quote/1",
+    quoteId: "quote-story-send-1",
+    chainId: 6343,
+    sender: address,
+    recipient,
+    token,
+    decimals: 18,
+    amountAtomic,
+    balanceAtomic: sendBalanceAtomic.toString(),
+    fee: {
+      token,
+      decimals: 18,
+      symbol: "test USDm",
+      reserveAtomic: sendReserveAtomic,
+      estimatedAtomic: sendEstimatedAtomic,
+    },
+    expiresAt: Date.UTC(2026, 11, 8, 12, 10, 0),
+    maxGasAllowanceWei: "500000000000",
+  };
+}
+
+function buildSendRecord(
+  status: WalletSponsoredSendRecord["status"],
+  options?: {
+    amountAtomic?: string;
+    recipient?: string;
+    everDispatched?: boolean;
+    transactionHash?: string | null;
+    verificationRequired?: boolean;
+  },
+): WalletSponsoredSendRecord {
+  const recipient = options?.recipient ?? recipientAddress;
+  const amountAtomic = options?.amountAtomic ?? "5000000000000000000";
+  const quote = buildQuote(recipient, amountAtomic);
+  const paymentState =
+    status === "reserved"
+      ? "prepared"
+      : status === "submitted" || status === "confirmed" || status === "cancelled"
+        ? status
+        : "review_required";
+  const intent: WalletSendIntentV1 = {
+    schema: "pirate.wallet-send-intent/1",
+    quote,
+    payment: {
+      paymentId: "send-story-1",
+      accountId,
+      sender: address,
+      recipient,
+      chainId: 6343,
+      token,
+      decimals: 18,
+      amountAtomic,
+      creditIds: [],
+      state: paymentState,
+      transactionHash: options?.transactionHash ?? null,
+      preparedAt: Date.UTC(2026, 11, 8, 12, 0, 0),
+      guardNonce: "7",
+      everDispatched: options?.everDispatched ?? false,
+      latestAttemptId: options?.everDispatched ? "attempt-story-1" : null,
+      attempts: [],
+    },
+  };
+  const terminal = status === "confirmed" || status === "cancelled";
+  return {
+    send_id: "send-story-1",
+    persona_id: walletSendStoryAddresses.personaId,
+    status,
+    chain_id: 6343,
+    token_address: token,
+    sender_address: address,
+    recipient_address: recipient,
+    amount_atomic: amountAtomic,
+    transaction_hash: options?.transactionHash ?? null,
+    verification_required: options?.verificationRequired ?? false,
+    authorization: terminal ? null : intent,
+    intent,
+  };
+}
+
+/** Local dependency doubles for WalletSponsoredSendSheet stories; never opens MOSS or submits transactions. */
+export function createWalletSendStoryDependencies(
+  scenario: WalletSendStoryScenario,
+  onReload?: () => void,
+): WalletSponsoredSendDependencies {
+  let authorized = scenario !== "authorization-expired";
+  let recorded: WalletSponsoredSendRecord | null =
+    scenario === "unresolved-reconcile"
+      ? buildSendRecord("submitted", {
+          everDispatched: true,
+          transactionHash: `0x${"5a".repeat(32)}`,
+        })
+      : scenario === "palm-required"
+        ? buildSendRecord("reserved", { verificationRequired: true })
+        : null;
+
+  return {
+    data: {
+      network: {
+        chainId: 6343,
+        token,
+        decimals: 18,
+        symbol: "test USDm",
+        label: "MegaETH testnet",
+        feeDescription:
+          "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
+      },
+      async sender() {
+        return { address };
+      },
+      async tokenBalance() {
+        return sendBalanceAtomic;
+      },
+      async read() {
+        if (scenario === "unavailable-reload") {
+          throw new WalletPortResponseValidationError("Schema mismatch.");
+        }
+        return recorded;
+      },
+      async preview(recipient, amount) {
+        const atomic =
+          amount === "max"
+            ? (sendBalanceAtomic - BigInt(sendReserveAtomic)).toString()
+            : amount;
+        return buildQuote(recipient, atomic);
+      },
+      async reserve(_identity, recipient, amount) {
+        if (scenario === "prepare-failure") {
+          recorded = buildSendRecord("reserved", {
+            recipient,
+            amountAtomic: amount,
+          });
+          throw new Error("prepare_response_lost");
+        }
+        return new Promise<WalletSponsoredSendRecord>(() => {});
+      },
+      async submit() {
+        return new Promise<WalletSponsoredSendRecord>(() => {});
+      },
+      async reconcile() {
+        recorded = buildSendRecord("confirmed", {
+          everDispatched: true,
+          transactionHash: `0x${"5a".repeat(32)}`,
+        });
+        return recorded;
+      },
+      async cancel() {
+        recorded = buildSendRecord("cancelled", {
+          recipient: recorded?.recipient_address,
+          amountAtomic: recorded?.amount_atomic,
+        });
+        return recorded;
+      },
+    },
+    async openWallet() {
+      return {
+        async restoreAuthorization() {
+          return authorized;
+        },
+        async approveRecorded() {
+          return new Promise(() => {});
+        },
+        dispose() {},
+      };
+    },
+    async reauthorize() {
+      authorized = true;
+      return true;
+    },
+    reload: onReload,
   };
 }

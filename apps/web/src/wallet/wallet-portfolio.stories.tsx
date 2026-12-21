@@ -17,7 +17,7 @@ function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
     if (
       initialUrl &&
       typeof location !== "undefined" &&
-      location.pathname === "/verify/very"
+      (location.pathname === "/verify/very" || location.pathname === "/wallet")
     ) {
       history.replaceState(null, "", initialUrl);
     }
@@ -172,6 +172,73 @@ export const ClaimWaiting: Story = {
     await expect(
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
+  },
+};
+
+export const ClaimFailureRetry: Story = {
+  args: { scenario: "claim-retry" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "Claiming failed. Try again.",
+    );
+    await userEvent.click(canvas.getByRole("button", { name: "Claim" }));
+    await expect(
+      await canvas.findByText("Awaiting payment. Payments are processed daily."),
+    ).toBeVisible();
+  },
+};
+
+export const ClaimExpired: Story = {
+  args: { scenario: "claim-expired" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "This reward is no longer available to claim.",
+    );
+    await expect(canvas.queryByRole("button", { name: "Claim" })).toBeNull();
+  },
+};
+
+export const ClaimSubjectConflict: Story = {
+  args: { scenario: "claim-conflict" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await userEvent.click(
+      await body.findByRole("button", { name: "Scan palm" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+    );
+    await expect(canvas.getByText("Held")).toBeVisible();
+  },
+};
+
+export const ClaimOpeningRecovery: Story = {
+  args: { scenario: "claim-opening" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await userEvent.click(
+      await body.findByRole("button", { name: "Scan palm" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "That did not open. Press Claim again in a moment.",
+    );
+    await expect(canvas.getByRole("button", { name: "Claim" })).toBeEnabled();
   },
 };
 

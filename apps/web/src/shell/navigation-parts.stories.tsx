@@ -160,6 +160,7 @@ export const CompactHeader: StoryObj<typeof MobilePageHeader> = {
 export const PhoneHeader: Story = {
   render: () => (
     <AppHeader
+      class="border-b-0 bg-background backdrop-blur-none"
       forceMobile
       hideBrand
       showCreateAction={false}
@@ -179,5 +180,8 @@ export const PhoneHeader: Story = {
     const canvas = within(canvasElement);
     await expect(canvas.getByText("Wallet")).toBeVisible();
     await expect(canvas.getByRole("button")).toHaveAccessibleName("Open navigation");
+    const header = canvasElement.querySelector("header");
+    await expect(header).not.toBeNull();
+    await expect(getComputedStyle(header!).borderBottomWidth).toBe("0px");
   },
 };

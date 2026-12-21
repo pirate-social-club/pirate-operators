@@ -8,9 +8,9 @@ const slug = "saturday-studio-session-abababab";
 
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
-function replay(state: "preparing" | "expired" | "unavailable") {
+function replay(state: "preparing" | "expired" | "unavailable" | "recover-preparing") {
   return () => {
-    const pending = state === "preparing";
+    const pending = state === "preparing" || state === "recover-preparing";
     const endedAtMs = Date.now() - (pending ? 60_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = {
       schema: "pirate.community-live-broadcast/1",
@@ -26,10 +26,15 @@ function replay(state: "preparing" | "expired" | "unavailable") {
       replayUntilMs: endedAtMs + 72 * 3_600_000,
       playlistPath: "live.m3u8",
     };
+    let attempts = 0;
     const original = window.fetch;
     window.fetch = async (input, init) => {
       if (input !== "/api/public/live/" + postId) return original(input, init);
+      attempts += 1;
       if (state === "unavailable") return Response.json({ error: "not_found" }, { status: 404 });
+      if (state === "recover-preparing" && attempts === 1) {
+        return Response.json({ error: "service_unavailable" }, { status: 503 });
+      }
       return Response.json({ broadcast });
     };
     return () => { window.fetch = original; };
@@ -71,7 +76,18 @@ export const Unavailable: Story = {
   beforeEach: replay("unavailable"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Live post unavailable" })).toBeVisible();
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
     await expect(canvas.getByText("This post could not be loaded here.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Try again" })).toBeEnabled();
+  },
+};
+
+export const UnavailableRecovery: Story = {
+  beforeEach: replay("recover-preparing"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
+    await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
+    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
   },
 };

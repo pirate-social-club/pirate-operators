@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 532 stories. The app owns 293 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 548 stories. The app owns 309 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -10,16 +10,16 @@ Counts come from the built Storybook index. The first three columns count tier t
 | --- | ---: | ---: | ---: | ---: |
 | Studying | 14 | 0 | 14 | 20 |
 | Karaoke | 11 | 13 | 7 | 20 |
-| Wallet | 16 | 0 | 0 | 13 |
-| Shell | 31 | 19 | 10 | 31 |
+| Wallet | 20 | 6 | 0 | 23 |
+| Shell | 31 | 19 | 15 | 36 |
 | Community | 31 | 19 | 23 | 28 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
-| Live | 3 | 12 | 0 | 15 |
+| Live | 4 | 12 | 0 | 16 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 106 | 119 | 68 | 164 |
+| Total | 111 | 125 | 73 | 180 |
 
-Shell includes settings, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
+Shell includes settings, owner videos, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
 ## Finding a design in Storybook
 
@@ -32,7 +32,7 @@ Paper groups sheets by tier. App stories group examples by feature, then tier. A
 | `Parts/Songs/NowPlayingBar` | `Shell/Flows/NowPlayingBar (planned)` |
 | Shared controls | Look up the component name in the link map. For example, `ActivityProgressHeader` lives under `Components/Feedback`. |
 | `Flows/Live/Broadcast` | `Live/Flows/Broadcast` for the camera, broadcast and ending. `Live/Flows/Storage payment` for checkout and verification. |
-| `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry and an unavailable post |
+| `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry, an unavailable post and manual retry recovery |
 | Community setup | Open the wizard catalog. Preview screens and flows carry the prototype label. Installed screens live under `Wizard/Screens/Installed Web2`. |
 
 The resize and recovery cases under `Dance/Flows/Regressions` reproduce past bugs. The planned marker in Paper covers Stage, JoinStage, Boost, the names store and Management. Management examples live on a separate branch.
@@ -89,7 +89,7 @@ Open `Patterns/Navigation/MobilePageHeader` in Paper and Compact Header under Sh
 
 The text post panel and Live watch each draw their own header. Upload video uses the taller default kit header with a divider. Align that screen with the borderless task header in `Flows/Posts/Video` when updating the app.
 
-The phone `AppHeader` is a separate issue. All 36 Paper placements blend into the page. Phone Header in Storybook and the app still show a bottom line and a translucent fill. Remove the line in the app follow-up. Keep an opaque page-coloured surface behind the fixed controls so scrolling content stays readable.
+The phone `AppHeader` matches Paper’s borderless placement in both the app shell and Phone Header in Storybook, keeping an opaque page-coloured surface (`bg-background`) behind the fixed controls so scrolling content stays readable without a bottom divider.
 
 ### Buttons and library examples
 
@@ -128,6 +128,6 @@ The focused gate is distinct from the supervised catalog audit. The full review 
 
 The signed-out payment example shows a sample quote with a real contract address. Never send funds to it. The host examples render `LiveOrder` in a sample setup screen. They cover verification of a recorded purchase, a failed check and retrying a failed order lookup. The examples never open a wallet or submit a payment. The checkout browser tests cover recovery in `PaidLiveHost` and a forced encoder refusal. The broadcast examples show how to leave after a refusal or device takeover. The host mount supplies the purchase link. The examples use a sample transaction. A confirmed End before any media arrives still needs a server recovery path.
 
-The viewer count and Add a cause action in Paper are planned. The host and watch screens have no viewer count in the app. The watch stories use local post metadata. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. Owner videos, video moderation and study publication status still need stories.
+The viewer count and Add a cause action in Paper are planned. The host and watch screens have no viewer count in the app. The watch stories use local post metadata, including recovery from an unavailable read. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. `Shell/Parts/Owner videos` covers on-demand video loading, load-failure retry, withdrawal confirmation and failure recovery, 401 session expiry and empty state; video moderation and study publication status still need stories.
 
-The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. Expand wallet send and claim recovery scenarios separately. Real devices, live providers, production accounts and transactions need their own acceptance checks.
+The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. `Wallet/Screens/Portfolio` covers claim failure retry, HTTP 410 expiry, subject conflict and opening recovery, and `Wallet/Flows/Send` covers recipient validation, quoted fee review, lost-prepare recovery, unresolved reconciliation, expired authorization, palm-gated sends and schema-mismatch reload recovery over local doubles. Real devices, live providers, production accounts and transactions need their own acceptance checks.
