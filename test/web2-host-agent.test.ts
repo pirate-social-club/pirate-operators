@@ -39,7 +39,6 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { buildSync } from "esbuild";
 import { canonical } from "../packages/community/common.ts";
 import {
   canonicalDigest,
@@ -71,22 +70,9 @@ import {
   runWeb2HostAgentCli,
 } from "../deploy/linux/web2-host-agent-cli.ts";
 
-// The unprivileged agent cannot traverse the hosted runner's private checkout.
-// Read its CLI and dependencies now. Only run the child after dropping privileges.
-const agentProgram = buildSync({
-  entryPoints: [fileURLToPath(new URL("../deploy/linux/web2-host-agent-cli.ts", import.meta.url))],
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  target: "node24",
-  write: false,
-}).outputFiles[0]!.contents;
-// The names module reads this asset relative to import.meta.url at runtime.
-const registryArtifact = await readFile(new URL("../packages/community-names/v4-registry-artifact.json", import.meta.url));
-
 // Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
 // execute each test file as uid=0. Drop privileges permanently to a real non-root
-// fixture identity (65534/nobody) before any fixtures run so production's non-root
+// fixture identity before any fixtures run so production's non-root
 // systemd guard stays unweakened and every test runs genuinely as non-root.
 let fixtureTempParent: string | undefined;
 if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
@@ -96,9 +82,18 @@ if (process.platform === "linux" && typeof process.getuid === "function" && proc
       typeof process.setuid === "function",
     "expected POSIX privilege drop primitives in root test worker",
   );
+  // Match the fresh-host CLI fixture. The child needs to read this private
+  // checkout after the drop, so prefer the non-root caller or checkout owner.
+  const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+  const checkout = await lstat(dirname(import.meta.dirname));
+  const account = [caller, checkout].find(({ uid, gid }) =>
+    Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
+  ) ?? { uid: 65534, gid: 65534 };
   process.setgroups([]);
-  process.setgid(65534);
-  process.setuid(65534);
+  process.setgid(account.gid);
+  process.setuid(account.uid);
+  assert.equal(process.getegid?.(), account.gid);
+  assert.equal(process.geteuid?.(), account.uid);
   assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
   assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
   const droppedUser = userInfo().username;
@@ -383,9 +378,6 @@ async function createAgentFixture(t: test.TestContext) {
   };
 
   const configFile = join(secretsDir, "agent-config.json");
-  const agentCli = join(root, "agent.mjs");
-  await writeFile(agentCli, agentProgram, { flag: "wx", mode: 0o600 });
-  await writeFile(join(root, "v4-registry-artifact.json"), registryArtifact, { flag: "wx", mode: 0o600 });
   const writeCfg = async (cfg: Web2HostAgentConfig = config) => {
     await writeFile(configFile, canonical(cfg) + "\n", { mode: 0o600 });
     return configFile;
@@ -850,19 +842,17 @@ test("systemd unit emit-unit, staged enablement verify-unit, Type=notify, mismat
   assert(!errLines.join("").includes("/nonexistent/secret.json"));
 });
 
+const AGENT_CLI = fileURLToPath(new URL("../deploy/linux/web2-host-agent-cli.ts", import.meta.url));
+await access(AGENT_CLI, constants.R_OK);
+await access(process.execPath, constants.X_OK);
 type AgentFixture = Awaited<ReturnType<typeof createAgentFixture>>;
 const lockFile = (f: AgentFixture) => join(f.agentControlDir, "active-web2-service.json");
 
 function launchAgent(t: test.TestContext, f: AgentFixture) {
-  // Import the bundle as a library. It also contains other commands whose
-  // entry guards would all see the same file URL if executed as the main file.
   const child = spawn(
     process.execPath,
-    ["--input-type=module", "--eval", `
-      const {runWeb2HostAgentCli} = await import("./agent.mjs");
-      if (!(await runWeb2HostAgentCli(process.argv.slice(1))).ok) process.exitCode = 1;
-    `, "--", "--action", "serve", "--config", f.configFile],
-    { cwd: f.root, stdio: ["ignore", "pipe", "pipe"] },
+    [AGENT_CLI, "--action", "serve", "--config", f.configFile],
+    { stdio: ["ignore", "pipe", "pipe"] },
   );
   t.after(() => child.kill("SIGKILL"));
   let errors = "";
