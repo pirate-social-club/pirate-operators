@@ -2155,6 +2155,7 @@ if (cmd[0] === "info") {
             transactionHash: regTx,
             receipt: {
               blockNumber: regReceipt.blockNumber.toString(),
+              blockHash: regReceipt.blockHash,
               status: "success",
             },
           },

@@ -73,10 +73,29 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    the original transaction hash, nonce, inclusion and safe block evidence.
    A pending response never means that another transaction is needed.
 4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
-   as soon as registration settles or whenever containment is required.
+   as soon as the Wizard reports the original registration included or whenever containment is required.
    This removes the registrar binding even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. Repeat observation when reads recover.
+
+For a first installation, after verified removal you can continue while the
+safe block catches up. If the Wizard has authenticated the original transaction,
+run the following read against the same journal.
+
+```sh
+node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
+```
+
+Only `included` with `inclusion.json` permits the [early registration export](launch-commands.md#original-registration).
+The command checks the live disarmed version, the sole reviewed nonce,
+the primary ledger receipt and the canonical transaction and events.
+It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
+the original registration through the authenticated Wizard status path.
+
+Keep the gas reservation and exclusive registrar custody until settlement.
+After the block becomes safe, use authenticated status again, then repeat
+`observe` until it reports `closed`. Keep both records. An inclusion witness
+does not authorize funding, a second registration or a new nonce.
 
 ## Interrupted work
 

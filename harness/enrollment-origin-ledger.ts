@@ -2,7 +2,7 @@
 // Read its primary ledger without copying raw originals into operator evidence.
 import { keccak256, type Hex, type PublicClient } from "viem";
 import { canonical, hashJson, insist, integer, object } from "../packages/community/common.ts";
-import { parseEnrollment, policyDocument, policyHash, safeView, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
+import { parseEnrollment, policyDocument, policyHash, safeView, setupView, assertFreshBlock, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, type Web2RegistrationPlan } from "../packages/community/web2-registration-chain.ts";
 
@@ -111,6 +111,36 @@ export async function preflight(io: LedgerPorts, selected: Selected, current: Aw
       && (await client.getBlock({ blockNumber })).hash === block.hash, "registrar_view_changed");
   }
   return nonce;
+}
+
+// After verified removal, a registration can unblock installation without
+// releasing its D1 reservation. The ordinary observer still owns closure.
+export async function includedRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>, nonce: number) {
+  const tx = current.original;
+  insist(tx && tx.nonce === nonce && current.competing === 0 &&
+    (current.previous === null || Number(current.previous) < nonce), "registration_nonce_changed");
+  insist((current.state === "dispatched" || current.state === "consumed") && typeof current.receipt === "string",
+    "registration_inclusion_unconfirmed");
+  const saved = object(JSON.parse(current.receipt));
+  const observed = await observeWeb2Registration(io.client, tx, "latest");
+  insist(observed.status === "consumed", "registration_inclusion_unconfirmed");
+  const { receipt } = observed;
+  const head = await setupView(io.client, io.policy, io.now);
+  insist(receipt.blockNumber <= head.number && saved.transactionHash === tx.transactionHash &&
+    saved.blockHash === receipt.blockHash && saved.blockNumber === String(receipt.blockNumber),
+    "registration_receipt_changed");
+  const address = io.policy.registrar;
+  const [count, pending, block, pinned] = await Promise.all([
+    io.client.getTransactionCount({ address, blockNumber: head.number }),
+    io.client.getTransactionCount({ address, blockTag: "pending" }),
+    io.client.getBlock({ blockNumber: receipt.blockNumber }),
+    io.client.getBlock({ blockNumber: head.number }),
+  ]);
+  insist(count === nonce + 1 && pending === count, "registration_nonce_changed");
+  insist(block.hash === receipt.blockHash && pinned.hash === head.hash, "registration_receipt_changed");
+  assertFreshBlock(head, io.policy, io.now());
+  return { transactionHash: tx.transactionHash, nonce, blockNumber: String(receipt.blockNumber),
+    blockHash: receipt.blockHash, communityId: observed.communityId };
 }
 
 export async function safeRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>) {

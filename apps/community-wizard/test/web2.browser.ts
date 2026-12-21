@@ -15,7 +15,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
   // The real native chain fixture consumes repository-owned compiled artifacts.
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin="https://signing.fixture.example";
-  const f = await hostedWizardFixture({ publishing: true, signingOrigin, preVerifyDns: false, scriptedInstallation: true, failFirstApply: true });
+  const f = await hostedWizardFixture({ holdRegistration: true, publishing: true, signingOrigin, preVerifyDns: false, scriptedInstallation: true, failFirstApply: true });
   try {
     await context.addCookies([
       { name: "wizard_fixture", value: "paired", url: f.origin },

@@ -42,12 +42,12 @@ test("registration export returns the original bytes and writes nothing on refus
   };
 
   let count = 0;
-  async function run(change: { input?: object; policy?: object; observation?: object }, output: string) {
+  async function run(change: { input?: object; policy?: object; observation?: object; included?: boolean }, output: string) {
     const n = ++count;
     const a = await files.json(`input-${n}.json`, change.input ?? input);
     const b = await files.json(`policy-${n}.json`, change.policy ?? policy);
     const c = await files.json(`observation-${n}.json`, change.observation ?? observation);
-    return runLaunch("launch-registration-export.ts", ["--input", a.path, "--input-sha256", a.sha256,
+    return runLaunch("launch-registration-export.ts", [...(change.included ? ["--confirmation", "included"] : []), "--input", a.path, "--input-sha256", a.sha256,
       "--policy", b.path, "--policy-sha256", b.sha256, "--observation", c.path, "--observation-sha256", c.sha256,
       "--output", join(files.directory, output)]);
   }
@@ -69,9 +69,24 @@ test("registration export returns the original bytes and writes nothing on refus
   await refuses({}, "original_install_transaction_unavailable");
   f.chain.unavailable(false);
 
+  await f.chain.holdSafe(0n);
+  const { safeBlockNumber: _safeNumber, safeBlockHash: _safeHash, ...common } = observation;
+  const included = { ...common,
+    disarmedVersionId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" };
+  const early = await run({ observation: included, included: true }, "included.json");
+  assert.equal(early.code, 0, early.stderr);
+  assert.equal(JSON.parse(early.stdout).safeBlock, undefined);
+  assert(BigInt(JSON.parse(early.stdout).includedBlock) >= receipt.blockNumber);
+  await refuses({ observation: included }, "invalid_fields");
+  await refuses({ observation: { ...included, disarmedVersionId: "" }, included: true },
+    "registration_export_observation_changed");
+  await refuses({ observation: { ...included, blockHash: hashText("another block") }, included: true },
+    "registration_export_observation_changed");
+  f.chain.releaseSafe();
   const result = await run({}, "original.json");
   assert.equal(result.code, 0, result.stderr);
   const bytes = await readFile(join(files.directory, "original.json"));
+  assert.deepEqual(await readFile(join(files.directory, "included.json")), bytes);
   assert.deepEqual(JSON.parse(bytes.toString()), { plan: input.plan, rawTransaction: original.rawTransaction,
     transactionHash: original.transactionHash });
   assert.equal(JSON.parse(result.stdout).registrationBlock, String(receipt.blockNumber));

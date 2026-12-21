@@ -19,7 +19,7 @@ test("funded enrollment observes registration and top-up to completion without a
   const previous = process.cwd();
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin="https://signing.fixture.example";
-  const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true, fundedEnrollment: true });
+  const f = await hostedWizardFixture({ holdRegistration: true, publishing: true, signingOrigin, scriptedInstallation: true, fundedEnrollment: true });
   try {
     await context.addCookies([
       { name: "wizard_fixture", value: "paired", url: f.origin },

@@ -23,6 +23,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
   let releaseRestart = () => {};
   const restartHeld = new Promise<void>((resolve) => (releaseRestart = resolve));
   const f = await hostedWizardFixture({
+    holdRegistration: true,
     publishing: true,
     signingOrigin,
     scriptedInstallation: true,

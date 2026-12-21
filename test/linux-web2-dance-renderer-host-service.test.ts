@@ -1386,6 +1386,7 @@ test("packaged install with zero fixtureTransport proves real launcher, globalOu
           transactionHash: registrationTxHash,
           receipt: {
             blockNumber: regReceipt.blockNumber.toString(),
+            blockHash: regReceipt.blockHash,
             status: "success",
           },
         },

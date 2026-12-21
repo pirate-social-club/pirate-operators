@@ -22,6 +22,7 @@ test("installed setup requires verified speech key, then paired operator connect
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin = "https://signing.fixture.example";
   const f = await hostedWizardFixture({
+    holdRegistration: true,
     publishing: true,
     signingOrigin,
     preVerifyDns: false,

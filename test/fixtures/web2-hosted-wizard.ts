@@ -105,6 +105,8 @@ export async function hostedWizardFixture(
     /** Seed only the service-admitted funding enrollment preparation. The test
      * still uses the Wizard's real authorize/install/registration sequence. */
     fundedEnrollment?: boolean;
+    /** Keep the submitted registration in the mempool until the test calls mine(). */
+    holdRegistration?: boolean;
     invalidDeployment?: boolean;
     publishing?: boolean;
     grantWindowSeconds?:number;
@@ -1133,6 +1135,8 @@ export async function hostedWizardFixture(
         );
       }
     };
+    let miningPaused = options.holdRegistration;
+    if (miningPaused) await chain.rpc("evm_setAutomine", [false]);
     return {
       get origin() {
         return origin;
@@ -1237,7 +1241,13 @@ export async function hostedWizardFixture(
         (await db
           .prepare("SELECT COUNT(*) AS n FROM hosted_preparations")
           .first<{ n: number }>())!.n,
-      mine: () => chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }),
+      mine: async () => {
+        if (miningPaused) {
+          await chain.rpc("evm_setAutomine", [true]);
+          miningPaused = false;
+        }
+        return chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      },
       recipientProofs: async (view: Web2WizardView) =>
         Promise.all(
           view.recipients.map(async (r) => ({

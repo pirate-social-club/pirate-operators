@@ -118,7 +118,7 @@ Any error is a stop before signing. Compare the limits and dates on the owner's 
 
 ## Original registration
 
-Run this after enrollment is closed and `observe` has saved `registration.json`, and before the activation batch is approved. The stock check requires the community's first configuration to be current, so the export refuses afterwards.
+Run before the activation batch is approved and after verified registrar removal. For the usual settled export, wait for `observe` to save `registration.json`. For the initial setup only, you can instead use [observe-inclusion](enrollment-origin-cli.md) and the resulting `inclusion.json`. The stock check requires the community's first configuration to be current, so the export refuses afterwards.
 
 On the host, project the public parts of the Wizard's journal. Do not copy the whole journal, which contains signatures.
 
@@ -129,7 +129,7 @@ jq -e '{schema: "pirate.public-registration-input/1", plan, deployment, enrollme
 sha256sum "$REGISTRATION_INPUT"
 ```
 
-Move the projection over the private route, then run this on the operator side.
+Move the projection over the private route. On the operator side, set `OBSERVATION_SHA256` to the reviewed digest of the observation you are using. For the early export, add `--confirmation included` and change the observation path below to `"$ORIGIN_JOURNAL/inclusion.json"`. The printout will have `includedBlock` and `includedBlockHash`. Keep the reservation and finish the separate safe settlement on the original journal. Run only one export.
 
 ```bash
 node harness/launch-registration-export.ts \

@@ -1,6 +1,6 @@
 // Export the original registration transaction from public chain reads.
 // The stock host authenticator rebuilds the bytes, requires their hash to match
-// and calls back only after its safe-block, receipt, event and current
+// and calls back only after its block, receipt, event and current
 // configuration checks have all passed. This file adds no reconstruction.
 import { keccak256, type Hex } from "viem";
 import { authenticateWeb2Enrollment } from "../deploy/linux/web2-profile-authority.ts";
@@ -13,8 +13,12 @@ import { communityIpfsTransport, isWeb2Deployment, validateCommunityDeploymentPr
 import { destination, options, pinnedJSON, report } from "./launch-cli.ts";
 
 await report(async () => {
-  const args = options(process.argv.slice(2), ["input", "input-sha256", "policy", "policy-sha256",
-    "observation", "observation-sha256", "output"]);
+  const argv = process.argv.slice(2);
+  const fields = ["input", "input-sha256", "policy", "policy-sha256",
+    "observation", "observation-sha256", "output"] as const;
+  const included = argv.includes("--confirmation");
+  const args = included ? options(argv, [...fields, "confirmation"]) : options(argv, fields);
+  if (included) insist("confirmation" in args && args.confirmation === "included", "launch_arguments_invalid");
   const write = await destination(args.output);
 
   // Public fields projected from the Wizard journal. Extra fields refuse, so a
@@ -48,10 +52,13 @@ await report(async () => {
     draft.enrollment.enrollmentId === hashText("hosted-enrollment:" + plan.commitment),
     "registration_export_enrollment_changed", 409);
 
-  // registration.json from enrollment-origin-cli.ts observe, after phase safe.
+  // The included and settled journals cannot be substituted for each other.
   const observed = await pinnedJSON(args.observation, args["observation-sha256"]);
   exact(observed, ["review", "transactionHash", "nonce", "blockNumber", "blockHash",
-    "communityId", "safeBlockNumber", "safeBlockHash"]);
+    "communityId", ...(included ? ["disarmedVersionId"] : ["safeBlockNumber", "safeBlockHash"])]);
+  if (included) insist(typeof observed.disarmedVersionId === "string" &&
+    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/.test(observed.disarmedVersionId),
+    "registration_export_observation_changed", 409);
   const transactionHash = bytes32(observed.transactionHash);
   const registration = draft.enrollment.operations.find((op) => op.kind === "registration");
   insist(registration?.state === "consumed" && registration.transactionHash === transactionHash &&
@@ -59,8 +66,7 @@ await report(async () => {
 
   const captured: Hex[] = [];
   const evidence = await authenticateWeb2Enrollment({
-    // This export attests to budget settlement after enrollment-origin closes.
-    requireSafe: true,
+    requireSafe: !included,
     client: megaethReadClient(undefined, deployment.rpcUrl),
     send: communityIpfsTransport(deployment, (request) => fetch(request, { redirect: "manual" })),
     now: () => BigInt(Math.floor(Date.now() / 1000)),
@@ -70,7 +76,7 @@ await report(async () => {
     registrarRevision: BigInt(policy.registrarRevision),
   }, draft, (raw) => { captured.push(raw); });
 
-  insist("safeBlock" in evidence && captured.length === 1, "registration_export_unconfirmed", 503);
+  insist(("includedBlock" in evidence) === included && captured.length === 1, "registration_export_unconfirmed", 503);
   const rawTransaction = captured[0]!;
   // Repeat the format and hash limits that the registration issuer will apply.
   insist(/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(rawTransaction) && rawTransaction.length <= 65536 &&
@@ -82,8 +88,11 @@ await report(async () => {
   const file = await write({ plan: document, rawTransaction, transactionHash });
   return {
     ok: true, communityId: plan.profile.communityId, transactionHash,
-    registrationBlock: evidence.registrationBlock, safeBlock: evidence.safeBlock,
-    safeBlockHash: evidence.safeBlockHash, rpcOrigin: new URL(deployment.rpcUrl).origin,
+    registrationBlock: evidence.registrationBlock,
+    ...("includedBlock" in evidence
+      ? { includedBlock: evidence.includedBlock, includedBlockHash: evidence.includedBlockHash }
+      : { safeBlock: evidence.safeBlock, safeBlockHash: evidence.safeBlockHash }),
+    rpcOrigin: new URL(deployment.rpcUrl).origin,
     fileSha256: file.sha256,
   };
 });
