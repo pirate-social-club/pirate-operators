@@ -18,7 +18,7 @@ export interface ProgressFacts {
   /** The last host observation the runner recorded. */
   observation?: { state: "prepared" | "starting" | "running" | "unavailable" } | null;
   /** Hosted enrollment operations, as the runner last recorded them. */
-  operations?: ReadonlyArray<{ kind: "registration" | "topup"; state: string }>;
+  operations?: ReadonlyArray<{ kind: "registration" | "topup"; state: string; receipt?: unknown }>;
   /** Recipients the service funds with one top-up each; 0 when funding is unavailable. */
   fundedRecipients?: number;
   /** Durable post-enrollment activity activation facts from the runner sidecar. */
@@ -46,6 +46,11 @@ const ACTIVATING_ACTIVITIES = [
   "Turning on activities on your server",
 ];
 
+export function fundingConfirmationPending(receipt: unknown) {
+  return receipt !== null && typeof receipt === "object" &&
+    "settlementPending" in receipt && receipt.settlementPending === true;
+}
+
 export function waitProgress(kind: WaitKind, facts: ProgressFacts): WaitProgress | undefined {
   if (kind === "installing")
     // Only a starting host places the install: the app is set up and starting.
@@ -66,7 +71,8 @@ export function waitProgress(kind: WaitKind, facts: ProgressFacts): WaitProgress
   const recipients = facts.fundedRecipients ?? 0;
   const steps = recipients > 0 ? [...REGISTERING, FUNDING] : REGISTERING;
   if (registration.state === "planned" || registration.state === "signed") return { steps, current: 0 };
-  if (registration.state === "dispatched") return { steps, current: 1 };
+  if (registration.state === "dispatched" || (recipients > 0 && fundingConfirmationPending(registration.receipt)))
+    return { steps, current: 1 };
   const topups = operations.filter((op) => op.kind === "topup");
   const funded = topups.length >= recipients && topups.every((op) => op.state === "consumed");
   return { steps, current: recipients > 0 && !funded ? 2 : steps.length };

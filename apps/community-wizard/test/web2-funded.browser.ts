@@ -182,7 +182,18 @@ test("funded enrollment observes registration and top-up to completion without a
       await route.fulfill({ response });
     });
     f.dropTopupReply();
+    // Inclusion lets setup read its registration. The paid step must
+    // keep observing until safe without attempting a top-up prematurely.
+    await f.holdSafe();
     await f.mine();
+    await expect.poll(async () => (await f.state()).enrollment?.operations[0]?.state, { timeout: 15000 }).toBe("consumed");
+    await expect(heading("Registering your community")).toBeVisible();
+    const settlementReads = () => statusReads() + posts("reconcile");
+    const confirming = settlementReads();
+    await expect.poll(settlementReads, { timeout: 15000 }).toBeGreaterThan(confirming);
+    expect(posts("topup")).toBe(0);
+    expect(f.broadcasts()).toBe(before + 1);
+    f.releaseSafe();
     // One top-up request funds each recipient with its own transaction.
     const recipients = (await f.state()).recipients.length;
     expect(recipients).toBeGreaterThan(0);

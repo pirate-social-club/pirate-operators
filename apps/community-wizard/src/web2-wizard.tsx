@@ -66,7 +66,7 @@ import {
   stoppedFailureFromError,
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
-import { type WaitKind, waitProgress } from "./setup/setup-progress.ts";
+import { type WaitKind, fundingConfirmationPending, waitProgress } from "./setup/setup-progress.ts";
 import { SessionFrame } from "./setup/session-badge.tsx";
 import {
   createSessionAnchor,
@@ -1361,6 +1361,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             retry: () => sendChecked("redeem"),
           },
         ],
+      };
+    // The original registration is included. A funded installation waits
+    // for settlement by reading status, without requesting a transfer.
+    if (v.fundingAvailable && v.recipients.length > 0 && fundingConfirmationPending(registration.receipt))
+      return {
+        page: "wait",
+        kind: "registering",
+        line: "Waiting for the network before funding fees.",
+        auto: ["funding-settlement", () => send("registration-status"), { every: OBSERVE_MS }],
       };
     if (v.fundingAvailable && (topups.length < v.recipients.length || topups.some(unsent)))
       return {

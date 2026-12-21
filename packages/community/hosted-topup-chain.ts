@@ -324,7 +324,11 @@ export async function reconcileHostedOperation(
     if (op.receipt === null) await rememberRegistration(r.db, op, body);
     // This result describes the Directory action. The stored operation is
     // still dispatched. Funding reads that stored operation in settle mode.
-    return { ...op, state: outcome, receipt: body } satisfies HostedOperation;
+    // Only the response carries the pending flag. The persisted receipt
+    // stays byte-identical to the one that must settle at safe.
+    const visible = outcome === "consumed" && e.allowanceId
+      ? canonical({ ...evidence, settlementPending: true }) : body;
+    return { ...op, state: outcome, receipt: visible } satisfies HostedOperation;
   }
   insist(safe, "hosted_safe_view_unavailable", 503);
   assertFreshBlock(safe, r.policy, r.now());
