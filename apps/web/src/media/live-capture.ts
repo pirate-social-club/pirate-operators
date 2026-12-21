@@ -134,9 +134,11 @@ export async function startLiveCapture(
   // the held segment and waiting manifests. Do not wait on PUTs in the muxer.
   const maxBytes = 4 * 1024 * 1024;
   const maxParts = 24;
-  // Three 5.5 s attempts plus 250/500 ms backoff fit. An ACK resets the
+  // Transient failures retry until this budget expires. An ACK resets the
   // no-progress watchdog, but never increases the memory or file limits.
   const budgetMs = 20_000;
+  const retryBaseMs = 250;
+  const retryMaxMs = 2_000;
   type Part = {
     path: string; body: ArrayBuffer; metadata: LiveUploadMetadata;
     through: number; closing: boolean; started: boolean;
@@ -186,8 +188,24 @@ export async function startLiveCapture(
     if (pending.size || held)
       alarm = setTimeout(() => interrupt(new Error("live_upload_timeout")), budgetMs);
   };
+  const backoffs = new Set<() => void>();
+  const backoff = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+    const wake = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
+      backoffs.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    signal.addEventListener("abort", wake, { once: true });
+    backoffs.add(wake);
+  });
+  // End resends at once and cancel leaves at once. Neither sits out a wait.
+  const endBackoffs = () => { for (const wake of [...backoffs]) wake(); };
   const uploadFile = async (part: Part, signal: AbortSignal) => {
-    for (let attempt = 0; !canceled; attempt++) {
+    // The caller's deadline and the watchdog abort the signal. They bound
+    // the retries, so there is no attempt limit here.
+    for (let delay = retryBaseMs; !canceled; delay = Math.min(delay * 2, retryMaxMs)) {
       signal.throwIfAborted();
       try {
         await options.upload(part.path, part.body, { ...part.metadata, signal });
@@ -209,8 +227,7 @@ export async function startLiveCapture(
           throw error;
         }
         signal.throwIfAborted();
-        if (attempt === 2) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        await backoff(delay, signal);
       }
     }
   };
@@ -619,7 +636,7 @@ export async function startLiveCapture(
   const stop = async () => {
     // A bounded wait per End, with the same original files on a later End.
     // Only a failure predating this action permits a recovery pass. Never
-    // give a PUT that exhausts its attempts during this End a second budget.
+    // give a PUT that exhausts its budget during this End a second one.
     const recovering = live.signal.aborted;
     let timer!: ReturnType<typeof setTimeout>;
     const timeout = new Promise<never>((_, reject) => {
@@ -630,6 +647,7 @@ export async function startLiveCapture(
       }, budgetMs);
     });
     try {
+      endBackoffs();
       await Promise.race([closeEncoder(), timeout]);
       // Never start a recovery pass while a previous request could still
       // acknowledge. Reuse the same barriers and byte-identical parts.
@@ -686,6 +704,7 @@ export async function startLiveCapture(
       held = undefined;
       pending.clear();
       clearTimeout(alarm);
+      endBackoffs();
       canceling ??= (async () => {
         let timer!: ReturnType<typeof setTimeout>;
         const timeout = new Promise<void>(resolve => {

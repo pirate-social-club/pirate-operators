@@ -55,6 +55,11 @@ export async function buildCompleteLinuxArtifacts(input:{
   const names=input.migrationPlan.map(row=>row.name);
   assert.deepEqual(names,communityMigrations(names,input.migrations),"web2_live_paid_migration_plan_required");
  }
+ if(input.migrations.drawingSender===true){
+  assert(web2 && input.migrations.quicknet===true && input.migrations.studyGraderV5===true,"web2_drawing_sender_schema_required");
+  const names=input.migrationPlan.map(row=>row.name);
+  assert.deepEqual(names,communityMigrations(names,input.migrations),"web2_drawing_sender_migration_plan_required");
+ }
  // A private-practice lesson starts under grader v5, which the base CHECK refuses.
  if(input.privatePractice)assert(input.migrations.studyGraderV5===true,"web2_study_grader_migration_required");
  const mergedActors=[...input.actorModules];

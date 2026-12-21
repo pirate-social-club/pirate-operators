@@ -50,6 +50,8 @@ export const WEB2_OPERATOR_ACTOR_MODULE = {
   output: "operator.mjs",
 } as const;
 
+export const DRAWING_KEY_BINDING = "DRAWING_SIGNER_PRIVATE_KEY";
+
 export const WEB2_DANCE_RENDERER_ACTOR_MODULE = {
   source: "services/dance-private-renderer-worker.ts",
   output: "dance-renderer.mjs",
@@ -159,6 +161,9 @@ export interface Web2PrivatePracticeRewardsSelection {
   /** Optional Base mainnet (8453) HTTPS RPC URL for mode: "live-testnet"
    * (defaults to https://mainnet.base.org); refused for mode: "simulated". */
   megapotRpcUrl?: string;
+  /** Required with, and only with, a Quicknet profile that has a drawingWallet.
+   * The managed key channel writes this file; no key text enters a policy. */
+  drawingKeyFile?: string;
 }
 
 export interface Web2PrivatePracticeReleaseInput {
@@ -262,6 +267,7 @@ export interface Web2PrivatePracticeReleaseBindings {
     studyGraderV5: true;
     privateDance?: true;
     quicknet?: true;
+    drawingSender?: true;
   };
   actorModules: Array<{ source: string; output: string }>;
   actors: NativeGraph["actors"];
@@ -678,6 +684,16 @@ export function buildWeb2PrivatePracticeReleaseBindings(
   if (rewards) {
     const validatedRewards = web2RewardProfile(JSON.stringify(rewards.profile));
     rewardsProfileHash = hashJson(validatedRewards);
+    const { drawingWallet } = validatedRewards;
+    insist((drawingWallet === undefined) === (rewards.drawingKeyFile === undefined),
+      "web2_drawing_key_selection_invalid", 409);
+    if (drawingWallet !== undefined && rewards.drawingKeyFile !== undefined) {
+      assertPrivateAbsolutePath(rewards.drawingKeyFile, "drawing_key");
+      const op = learning?.karaokeOperator;
+      insist(![op?.address, op?.issuerAddress, op?.communityAddress, op?.paymentsContract]
+        .some(wallet => wallet?.toLowerCase() === drawingWallet), "reward_drawing_wallet_role", 409);
+      secretBindings.push({ name: DRAWING_KEY_BINDING, path: rewards.drawingKeyFile });
+    }
     if (validatedRewards.mode === "simulated") {
       insist(
         rewards.megapotRpcUrl === undefined,
@@ -880,7 +896,8 @@ export function buildWeb2PrivatePracticeReleaseBindings(
       karaoke: karaokeSelected,
       dance: danceSelected,
       rewards: rewardsSelected,
-    }), ...(rewards?.profile.mode === "quicknet-6343" ? { quicknet: true as const } : {}) },
+    }), ...(rewards?.profile.mode === "quicknet-6343" ? { quicknet: true as const } : {}),
+    ...(rewards?.profile.drawingWallet !== undefined ? { drawingSender: true as const } : {}) },
     actorModules: web2PrivatePracticeActorModules({
       study: studySelected,
       karaoke: karaokeSelected,
@@ -914,6 +931,49 @@ export function assertNoDirectQuicknetAuthority(
   assert(![...graph.applicationBindings, ...graph.secretBindings,
     ...graph.actors.flatMap(a => a.bindings)].some(b => b.name === "QUICKNET_KARAOKE_SOURCE"),
     "web2_quicknet_publication_authority_conflict");
+  assert(![...graph.applicationBindings, ...graph.secretBindings,
+    ...graph.actors.flatMap(a => a.bindings)].some(b => b.name === DRAWING_KEY_BINDING),
+    "web2_drawing_key_conflict");
+}
+
+/** State roots are captured and backed up, and a release root is readable by
+ * design. A signing key belongs in neither. */
+export function assertDrawingKeyOutsideState(path: string, roots: readonly (string | undefined)[]) {
+  const file = posix.normalize(path);
+  for (const root of roots) {
+    if (root === undefined) continue;
+    const between = posix.relative(posix.normalize(root), file);
+    assert(between === ".." || between.startsWith("../"), "web2_drawing_key_location_refused");
+  }
+}
+
+/** A saved reward program keeps the sender it was created with. Its anchors are
+ * read back by sender, so an upgrade may neither add, drop nor replace one. */
+export function drawingSenderContinues(
+  prior: Web2PrivatePracticePolicySelection | undefined,
+  successor: Web2PrivatePracticePolicySelection | undefined,
+): boolean {
+  const before = prior?.rewards?.profile, after = successor?.rewards?.profile;
+  if (!before || !after || before.programId.toLowerCase() !== after.programId.toLowerCase()) return true;
+  return before.drawingWallet?.toLowerCase() === after.drawingWallet?.toLowerCase();
+}
+
+/** The drawing key goes to the application Worker alone, from its own file. */
+function assertDrawingKeyFile(graph: NativeGraph, produced: Web2PrivatePracticeReleaseBindings,
+  drawingWallet: string | undefined) {
+  const keys = produced.secretBindings.filter(b => b.name === DRAWING_KEY_BINDING);
+  const actors = [...graph.actors, ...produced.actors].flatMap(a => a.bindings);
+  assert(keys.length === (drawingWallet === undefined ? 0 : 1) &&
+    ![...produced.applicationBindings, ...actors].some(b => b.name === DRAWING_KEY_BINDING),
+    "web2_drawing_key_conflict");
+  const others = [
+    ...[...graph.secretBindings, ...produced.secretBindings]
+      .filter(b => b.name !== DRAWING_KEY_BINDING).map(b => b.path),
+    ...actors.map(b => b.file), graph.tls.keyFile, graph.tls.certificateFile, graph.readbackKeyFile,
+  ].flatMap(file => file === undefined ? [] : [posix.normalize(file)]);
+  assert(keys.every(b => !others.includes(posix.normalize(b.path))), "web2_drawing_key_file_shared");
+  for (const key of keys) assertDrawingKeyOutsideState(key.path,
+    [graph.releaseRoot, ...Object.values(graph.stateRoots), ...Object.values(produced.stateRoots)]);
 }
 
 /** Merges produced private-practice bindings, actors, roles, and state roots
@@ -979,6 +1039,11 @@ export function applyWeb2PrivatePracticeToGraph(
       conflict);
     operatorAuthorityDigest(op);
   }
+  const drawingWallet = rewardsProfileBinding?.text
+    ? web2RewardProfile(rewardsProfileBinding.text).drawingWallet : undefined;
+  assertDrawingKeyFile(graph, produced, drawingWallet);
+  assert((produced.migrations.drawingSender === true) === (drawingWallet !== undefined),
+    "web2_drawing_migration_selection_changed");
   if (rewardsProfileBinding?.text) {
     const validatedRewards = web2RewardProfile(rewardsProfileBinding.text);
     if (validatedRewards.mode === "live-testnet" || validatedRewards.mode === "quicknet-6343") {

@@ -8,6 +8,7 @@ import {
 } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import {
+  drawingsData,
   rewardsData,
   type RewardOperatorView,
   type RewardsData,
@@ -18,6 +19,7 @@ import {
   type RewardSelection,
 } from "./reward-payment-panel.tsx";
 import { RewardOfferPanel } from "./reward-offer-panel.tsx";
+import { RewardGroupPanel } from "./reward-group-panel.tsx";
 import type { RewardPayment } from "../../../../packages/rewards/contracts.ts";
 
 const field =
@@ -28,7 +30,8 @@ export function LiveRewardOperator(props: {
   data?: RewardsData;
   sign?: typeof signRewardPayment;
 }) {
-  const data = props.data ?? rewardsData(props.csrf);
+  const data = props.data ?? rewardsData(props.csrf),
+    drawings = drawingsData(props.csrf);
   const [view, setView] = createSignal<RewardOperatorView | null>(null),
     [busy, setBusy] = createSignal(false),
     [notice, setNotice] = createSignal("Loading reward operations…"),
@@ -323,12 +326,24 @@ export function LiveRewardOperator(props: {
               run={run}
               sign={props.sign}
             />
-            <RewardOfferPanel
-              view={current()}
-              data={data}
-              busy={busy()}
-              run={run}
-            />
+            <Show
+              when={current().managedDrawings === true}
+              fallback={
+                <RewardOfferPanel
+                  view={current()}
+                  data={data}
+                  busy={busy()}
+                  run={run}
+                />
+              }
+            >
+              <RewardGroupPanel
+                songs={current().songs}
+                offers={current().offers}
+                drawings={drawings}
+                onChange={() => void refresh().catch(() => {})}
+              />
+            </Show>
             <Card>
               <CardHeader>
                 <Type as="h2" variant="h3">

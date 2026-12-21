@@ -38,6 +38,8 @@ interface VerifiedRound {
 }
 export interface GroupSource {
   chain: import("./contracts.ts").RewardChain;
+  /** Present only when the profile names a service-held drawing wallet. */
+  drawingSender?: import("./drawing-contracts.ts").DrawingSender;
   nextNonce(): Promise<string>;
   verifyMissed?(first: string, second: string, beforeMs: number): Promise<{
     first: import("./group-anchors.ts").Consumption;
