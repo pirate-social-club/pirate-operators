@@ -242,6 +242,26 @@ export const ClaimOpeningRecovery: Story = {
   },
 };
 
+export const RefreshFailureRecovery: Story = {
+  args: { scenario: "refresh-failure" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("$12.40")).toBeVisible();
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Refresh balances" }),
+    );
+    const alert = await canvas.findByRole("alert");
+    await expect(alert).toHaveTextContent(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    );
+    await expect(alert).not.toHaveTextContent("Failed to fetch");
+    await expect(canvas.getByText("$12.40")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
+    await expect(canvas.queryByRole("alert")).toBeNull();
+    await expect(canvas.getByText("$12.40")).toBeVisible();
+  },
+};
+
 // A community without rewards, and a visitor. The page is the one the app
 // mounts at /wallet; only its session and community answers are supplied here.
 function WalletPageFixture(props: Partial<WalletPageProps>) {

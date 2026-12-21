@@ -78,7 +78,11 @@ export const Unavailable: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
     await expect(canvas.getByText("This post could not be loaded here.")).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Try again" })).toBeEnabled();
+    const retry = canvas.getByRole("button", { name: "Try again" });
+    await expect(retry).toBeEnabled();
+    await userEvent.click(retry);
+    const restored = await canvas.findByRole("button", { name: "Try again" });
+    await expect(restored).toHaveFocus();
   },
 };
 

@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 548 stories. The app owns 309 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 549 stories. The app owns 310 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
 
 ## App stories
 
@@ -10,14 +10,14 @@ Counts come from the built Storybook index. The first three columns count tier t
 | --- | ---: | ---: | ---: | ---: |
 | Studying | 14 | 0 | 14 | 20 |
 | Karaoke | 11 | 13 | 7 | 20 |
-| Wallet | 20 | 6 | 0 | 23 |
+| Wallet | 21 | 6 | 0 | 24 |
 | Shell | 31 | 19 | 15 | 36 |
 | Community | 31 | 19 | 23 | 28 |
 | Dance | 0 | 37 | 0 | 15 |
 | Telegram | 0 | 19 | 0 | 19 |
 | Live | 4 | 12 | 0 | 16 |
 | Shared app components | 0 | 0 | 14 | 3 |
-| Total | 111 | 125 | 73 | 180 |
+| Total | 112 | 125 | 73 | 181 |
 
 Shell includes settings, owner videos, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
 
@@ -130,4 +130,4 @@ The signed-out payment example shows a sample quote with a real contract address
 
 The viewer count and Add a cause action in Paper are planned. The host and watch screens have no viewer count in the app. The watch stories use local post metadata, including recovery from an unavailable read. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. `Shell/Parts/Owner videos` covers on-demand video loading, load-failure retry, withdrawal confirmation and failure recovery, 401 session expiry and empty state; video moderation and study publication status still need stories.
 
-The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. `Wallet/Screens/Portfolio` covers claim failure retry, HTTP 410 expiry, subject conflict and opening recovery, and `Wallet/Flows/Send` covers recipient validation, quoted fee review, lost-prepare recovery, unresolved reconciliation, expired authorization, palm-gated sends and schema-mismatch reload recovery over local doubles. Real devices, live providers, production accounts and transactions need their own acceptance checks.
+The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. `Wallet/Screens/Portfolio` covers claim failure retry, HTTP 410 expiry, subject conflict, opening recovery and post-load refresh failure recovery, and `Wallet/Flows/Send` covers recipient validation, quoted fee review, lost-prepare recovery, unresolved reconciliation, expired authorization, palm-gated sends and schema-mismatch reload recovery over local doubles. Real devices, live providers, production accounts and transactions need their own acceptance checks.

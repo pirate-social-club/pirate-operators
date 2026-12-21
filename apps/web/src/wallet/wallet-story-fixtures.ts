@@ -23,7 +23,8 @@ export type WalletStoryScenario =
   | "claim-retry"
   | "claim-expired"
   | "claim-conflict"
-  | "claim-opening";
+  | "claim-opening"
+  | "refresh-failure";
 
 const address = `0x${"11".repeat(20)}`;
 const recipientAddress = "0x9f2c4b7e1d3a5c6b8e0f2a4c6e8b0d2f4a6c3a1c";
@@ -170,6 +171,7 @@ const unavailable = async (): Promise<never> => {
 
 /** Mock the route's data port, never WalletPortfolio's presentation props. */
 export function createWalletStoryData(scenario: WalletStoryScenario): RewardsData {
+  let walletReads = 0;
   let claimAttempts = 0;
   let currentCredit: RewardCredit = unclaimedCredit;
   const hasClaimableBalance =
@@ -178,11 +180,16 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
     scenario === "claim-retry" ||
     scenario === "claim-expired" ||
     scenario === "claim-conflict" ||
-    scenario === "claim-opening";
+    scenario === "claim-opening" ||
+    scenario === "refresh-failure";
   return {
     async wallet() {
+      walletReads += 1;
       if (scenario === "loading") return new Promise(() => {});
       if (scenario === "failure") throw Error("Wallet service unavailable.");
+      if (scenario === "refresh-failure" && walletReads === 2) {
+        throw new TypeError("Failed to fetch");
+      }
       return {
         ...wallet,
         balanceAtomic:

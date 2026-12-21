@@ -1,7 +1,7 @@
 // Established WalletPortfolio page composition with explicit decentralized account/reward/MOSS ports.
 import { createMemo, Show } from "solid-js";
 import { ErrorState } from "../ui/error-state.tsx";
-import { Type } from "../design-system.ts";
+import { Button, Type } from "../design-system.ts";
 import { dollars } from "./reward-wallet.ts";
 import { WalletHub } from "../wallet/established/wallet-hub.tsx";
 import { WalletReceiveSheet } from "../wallet/established/wallet-receive-sheet.tsx";
@@ -167,10 +167,21 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
           wallet.notice()
         }
       >
-        <div class="mx-auto mt-3 w-full max-w-[640px]">
+        <div class="mx-auto mt-3 flex w-full max-w-[640px] flex-wrap items-center justify-between gap-3">
           <Type role="alert" class="text-destructive-text">
             {wallet.notice()}
           </Type>
+          <Show when={wallet.refreshFailed()}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={wallet.busy()}
+              onClick={() => void wallet.run(wallet.refresh)}
+            >
+              Try again
+            </Button>
+          </Show>
         </div>
       </Show>
       <Show when={!wallet.intent() ? wallet.promptCreditId() : null}>

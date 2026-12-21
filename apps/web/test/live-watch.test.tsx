@@ -376,3 +376,74 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
   expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("preparing");
   expect(host.querySelector('[role="status"]')?.textContent).toContain("The replay is not ready yet.");
 });
+
+test("repeated player failures back off automatic reattach while metadata succeeds, and Try again resets backoff", async () => {
+  const ui = await watch();
+  const retryButton = () =>
+    Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Try again",
+    );
+
+  // First fatal failure still reattaches on the next 2 s metadata poll.
+  fail(players[0]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(2);
+
+  // Second fatal failure backs off for 10 s so polls do not flap Try again every 2 s.
+  fail(players[1]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  const buttonDuringBackoff = retryButton();
+  expect(buttonDuringBackoff).toBeTruthy();
+  await advance(8_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(players).toHaveLength(2);
+  expect(retryButton()).toBe(buttonDuringBackoff);
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(3);
+
+  // Third fatal failure backs off for 30 s.
+  fail(players[2]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(28_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(players).toHaveLength(3);
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(4);
+
+  // Try again bypasses the 30 s backoff immediately and restores focus if playback fails again.
+  fail(players[3]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  retryButton()!.click();
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(5);
+
+  // Because Try again reset backoff, the next failure returns to the first 2 s reattach,
+  // and focus lands back on Try again.
+  fail(players[4]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(document.activeElement).toBe(retryButton());
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(6);
+
+  // A received picture also resets backoff for any later failure.
+  const video = ui.video()!;
+  Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+  video.dispatchEvent(new Event("loadeddata"));
+  fail(players[5]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(7);
+});

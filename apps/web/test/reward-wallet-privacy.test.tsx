@@ -350,6 +350,49 @@ test("temporary 503 retains the same projection and explicit retry can recover w
   expect(f.requests.some((r) => r.method === "POST")).toBe(false);
 });
 
+test("network drop on post-load refresh shows fixed copy and Try again while keeping loaded balances visible", async () => {
+  const f = http();
+  const x = mount(true);
+  await vi.waitFor(() => expect(x.host.textContent).toContain("0.03"));
+
+  const originalFetch = globalThis.fetch;
+  let failOnce = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new TypeError("Failed to fetch");
+      }
+      return originalFetch(input, init);
+    }),
+  );
+
+  const refresh = x.host.querySelector<HTMLButtonElement>(
+    'button[aria-label="Refresh balances"]',
+  )!;
+  refresh.click();
+
+  await vi.waitFor(() =>
+    expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    ),
+  );
+  expect(x.host.textContent).not.toContain("Failed to fetch");
+  expect(x.host.textContent).toContain("0.03");
+  const retry = [...x.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Try again",
+  )!;
+  expect(retry).toBeTruthy();
+
+  retry.click();
+  await vi.waitFor(() =>
+    expect(x.host.querySelector('[role="alert"]')).toBeNull(),
+  );
+  expect(x.host.textContent).toContain("0.03");
+  expect(f.requests.some((r) => r.method === "POST")).toBe(false);
+});
+
 function expectPermanentlyMasked(x: ReturnType<typeof mount>) {
   const controller = x.controller();
   expect(controller.authorityLost()).toBe(true);

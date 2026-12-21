@@ -36,6 +36,39 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
 const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
 const OPENING_RECOVERY_NOTICE =
   "That did not open. Press Claim again in a moment.";
+const WALLET_NETWORK_REFRESH_NOTICE =
+  "Your wallet could not be refreshed. Check your connection and try again.";
+const WALLET_NETWORK_ACTION_NOTICE =
+  "Could not reach the community. Check your connection and try again.";
+
+function isBrowserNetworkError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  if (
+    typeof DOMException !== "undefined" &&
+    error instanceof DOMException &&
+    (error.name === "AbortError" ||
+      error.name === "TimeoutError" ||
+      error.name === "NetworkError")
+  ) {
+    return true;
+  }
+  return (
+    error instanceof Error &&
+    /\b(?:failed to fetch|load failed|fetch failed|networkerror|network request failed)\b/i.test(
+      error.message,
+    )
+  );
+}
+
+function walletActionNotice(error: unknown, isRefresh: boolean): string {
+  if (isBrowserNetworkError(error)) {
+    return isRefresh
+      ? WALLET_NETWORK_REFRESH_NOTICE
+      : WALLET_NETWORK_ACTION_NOTICE;
+  }
+  if (error instanceof Error && error.message.trim()) return error.message;
+  return "This step could not complete. Refresh to check again.";
+}
 
 function isTerminalClaimUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -59,6 +92,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [verifierOpened, setVerifierOpened] = createSignal(false),
     [qr, setQr] = createSignal(""),
     [failedPolls, setFailedPolls] = createSignal(0),
+    [refreshFailed, setRefreshFailed] = createSignal(false),
     [authorityLost, setAuthorityLost] = createSignal(false);
   let refreshSerial = 0,
     verificationSerial = 0,
@@ -110,6 +144,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifierOpened(false);
     setQr("");
     setFailedPolls(0);
+    setRefreshFailed(false);
     setView(null);
     setCredits([]);
     setNotice("Sign in again to view your wallet.");
@@ -183,6 +218,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       wallet = await privateRequest(() => data.wallet(lifetime), belongs);
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
+      if (belongs() && view() && !rewardAuthorityLost(error))
+        setRefreshFailed(true);
       throw error;
     }
     if (!belongs()) return;
@@ -202,6 +239,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       );
     } catch (error) {
       if (superseded() && !rewardAuthorityLost(error)) return;
+      if (belongs() && view() && !rewardAuthorityLost(error))
+        setRefreshFailed(true);
       throw error;
     }
     if (!belongs()) return;
@@ -221,6 +260,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifyingCreditId(null);
       setQr("");
       setFailedPolls(0);
+      setRefreshFailed(false);
       setView(null);
       setCredits([]);
       setNotice("Account changed. Reloading your wallet…");
@@ -230,6 +270,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     }
     setView(wallet);
     setCredits(rows);
+    setRefreshFailed(false);
     setNotice("");
   }
   async function refresh() {
@@ -246,11 +287,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     } catch (error) {
       if (ownsBusy() && rewardAuthorityLost(error)) loseAuthority();
       else if (ownsBusy())
-        setNotice(
-          error instanceof Error
-            ? error.message
-            : "This step could not complete. Refresh to check again.",
-        );
+        setNotice(walletActionNotice(error, action === refresh));
     } finally {
       if (ownsBusy()) setBusy(false);
     }
@@ -596,6 +633,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     openClaimPrompt(creditId: string) {
       if (!active()) return;
+      setRefreshFailed(false);
       setNotice("");
       setPromptCreditId(creditId);
     },
@@ -615,6 +653,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     qr: () => (active() ? qr() : ""),
     failedPolls,
+    refreshFailed: () => active() && refreshFailed(),
     summary: () => (active() ? summary() : null),
     refresh,
     run,

@@ -24,14 +24,29 @@ export function LiveWatchPage(props: {
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   let video: HTMLVideoElement | undefined;
+  let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallback = 0;
   let attachAttempt = 0;
+  let playbackFailures = 0;
+  let nextAutoReattachAtMs = 0;
+  let focusRetryOnUnavailable = false;
   let attachedPostId = "";
   let disposed = false;
   let reading = false;
   let retryRequested = false;
+
+  const notePlaybackFailure = () => {
+    if (disposed) return;
+    playbackFailures += 1;
+    // Keep the first automatic reattach on the next 2 s metadata poll, then
+    // back off to 10 s and 30 s until a picture arrives or Try again runs.
+    const delayMs =
+      playbackFailures === 1 ? 0 : playbackFailures === 2 ? 10_000 : 30_000;
+    nextAutoReattachAtMs = delayMs > 0 ? Date.now() + delayMs : 0;
+    setState("unavailable");
+  };
 
   const readBroadcast = async (explicit = false) => {
     if (reading) {
@@ -45,12 +60,30 @@ export function LiveWatchPage(props: {
         : await readPublicLiveBroadcast(props.postId!);
       if (disposed) return;
       retryRequested = false;
+      const previousPostId = broadcast()?.postId;
+      if (previousPostId && previousPostId !== current.postId) {
+        playbackFailures = 0;
+        nextAutoReattachAtMs = 0;
+        attachAttempt = 0;
+        focusRetryOnUnavailable = false;
+      }
       setBroadcast(current);
-      setState(
+      const nextState =
         current.state === "ended" && Date.now() >= current.replayUntilMs
           ? "expired"
-          : current.replayPending ? "preparing" : "ready",
-      );
+          : current.replayPending ? "preparing" : "ready";
+      if (
+        nextState === "ready" &&
+        !explicit &&
+        state() === "unavailable" &&
+        Date.now() < nextAutoReattachAtMs
+      ) {
+        return;
+      }
+      if (nextState === "expired" || nextState === "preparing") {
+        focusRetryOnUnavailable = false;
+      }
+      setState(nextState);
     } catch {
       if (explicit && !disposed) setState("unavailable");
     } finally {
@@ -64,6 +97,9 @@ export function LiveWatchPage(props: {
   const retry = () => {
     if (disposed) return;
     attachAttempt = 0;
+    playbackFailures = 0;
+    nextAutoReattachAtMs = 0;
+    focusRetryOnUnavailable = true;
     setState("loading");
     void readBroadcast(true);
   };
@@ -88,8 +124,13 @@ export function LiveWatchPage(props: {
     const nowMs = Date.now();
     const current = measurements();
     const next: { firstPictureMs?: number; cameraDelayMs?: number } = {};
-    if (current.firstPictureMs === undefined && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)
-      next.firstPictureMs = nowMs - openedAtMs;
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      playbackFailures = 0;
+      nextAutoReattachAtMs = 0;
+      focusRetryOnUnavailable = false;
+      if (current.firstPictureMs === undefined)
+        next.firstPictureMs = nowMs - openedAtMs;
+    }
     const playingDate = hls?.playingDate;
     if (playingDate) next.cameraDelayMs = Math.max(0, nowMs - playingDate.getTime());
     if (Object.keys(next).length) publishMeasurements(next);
@@ -147,7 +188,7 @@ export function LiveWatchPage(props: {
           return;
         }
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
-        if (data.fatal && !disposed) setState("unavailable");
+        if (data.fatal && !disposed) notePlaybackFailure();
       });
       // hls.js 1.7.4 can merge a small gap behind the playhead and then
       // wait forever for that range before issuing EOS. Preserve normal gap
@@ -237,7 +278,7 @@ export function LiveWatchPage(props: {
       video.addEventListener("loadeddata", () => measureFrame(), { once: true });
       return;
     }
-    setState("unavailable");
+    notePlaybackFailure();
   };
   createEffect(
     () => [broadcast(), state()] as const,
@@ -249,6 +290,13 @@ export function LiveWatchPage(props: {
       } else if (current && attachedPostId !== current.postId) {
         attachedPostId = current.postId;
         attach(current);
+      }
+      if (currentState === "unavailable" && focusRetryOnUnavailable && retryButton) {
+        focusRetryOnUnavailable = false;
+        const button = retryButton;
+        queueMicrotask(() => {
+          if (!disposed && button.isConnected) button.focus();
+        });
       }
     },
   );
@@ -331,6 +379,9 @@ export function LiveWatchPage(props: {
                 <Button
                   class="border-white/30 bg-white/10 text-white hover:bg-white/20"
                   onClick={retry}
+                  ref={(element) => {
+                    retryButton = element;
+                  }}
                   type="button"
                   variant="outline"
                 >
