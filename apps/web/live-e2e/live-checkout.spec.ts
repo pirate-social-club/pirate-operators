@@ -276,6 +276,7 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await button(page, "Review wallet order").click();
   await expect(page.getByText(payer, { exact: true })).toBeVisible();
   await expect(page.getByText(owner, { exact: true })).toBeVisible();
+  await expect(page.getByText(/about four days to start.*less time.*nonrefundable/)).toBeVisible();
   await page.getByText("Transaction details", { exact: true }).click();
   for (const data of [review.approval,review.purchase])
     await expect(page.getByText(data, {exact: true})).toBeVisible();
