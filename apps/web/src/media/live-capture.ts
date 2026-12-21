@@ -212,6 +212,9 @@ export async function startLiveCapture(
   };
   function pump() {
     if (canceled || live.signal.aborted) return settle();
+    // Keep the muxer's final flush private until we know whether its last
+    // file is just a few Opus packets. In-flight PUTs still own their bytes.
+    if (options.singleRendition && encoderStoppedAtMs !== undefined && !finalized) return;
     if (!initAck) {
       const init = [...pending].find(p => p.path === "init.m4s");
       if (init && !active.has(init)) startPart(init);
@@ -381,8 +384,10 @@ export async function startLiveCapture(
       getInitPath: () => "init.m4s",
     }),
   });
+  let lastVideoMs = -Infinity;
   const videoConfig: VideoEncodingConfig = {
     codec: "avc",
+    onEncodedPacket(packet) { lastVideoMs = Math.max(lastVideoMs, packet.timestamp * 1000); },
     quality: videoQuality,
     fullCodecString: profile,
     keyFrameInterval: options.targetDurationSeconds ?? 2,
@@ -528,6 +533,35 @@ export async function startLiveCapture(
     }
     return { detach() {} };
   };
+  // A separate audio-only fragment at EOF can leave hls.js waiting forever
+  // for the video buffer to grow. Keep both CMAF fragments byte-for-byte in
+  // one segment, only when neither path has ever been sent.
+  function joinClosingAudio() {
+    if (!options.singleRendition || !closed || lastSegment < 2 || !Number.isFinite(lastVideoMs)) return;
+    const suffix = [...pending].filter(p => p.through >= lastSegment - 1);
+    if (suffix.some(p => p.started)) return;
+    const previous = suffix.find(p => p.path === `segment-${lastSegment - 1}.m4s`);
+    const tail = suffix.find(p => p.path === `segment-${lastSegment}.m4s`);
+    const end = suffix.find(p => p.closing);
+    if (!end || !previous?.metadata.segmentTiming || !tail?.metadata.segmentTiming) return;
+    const [first, date] = previous.metadata.segmentTiming.split(",");
+    const [extra, next] = tail.metadata.segmentTiming.split(",");
+    const duration = Number(first) + Number(extra);
+    if (Number(extra) > 0.25 || lastVideoMs < Date.parse(date!) || lastVideoMs >= Date.parse(next!) ||
+        Math.round(duration) > (options.targetDurationSeconds ?? 2)) return;
+    const lines = playlistBody(new TextDecoder().decode(end.body)).split(/\r?\n/);
+    if (lines.at(-4) !== previous.path || lines.at(-1) !== tail.path) return;
+    const combined = String(Number(duration.toFixed(12)));
+    lines.splice(-6, 6, `#EXTINF:${combined},`, `#EXT-X-PROGRAM-DATE-TIME:${date}`, previous.path);
+    const bytes = new Uint8Array(previous.body.byteLength + tail.body.byteLength);
+    bytes.set(new Uint8Array(previous.body));
+    bytes.set(new Uint8Array(tail.body), previous.body.byteLength);
+    previous.body = bytes.buffer;
+    previous.metadata = { ...tail.metadata, segmentTiming: combined + "," + date };
+    end.body = new TextEncoder().encode(lines.join("\n") + "\n#EXT-X-ENDLIST\n").buffer;
+    end.through = --lastSegment;
+    for (const part of suffix) if (part !== end && part !== previous) pending.delete(part);
+  }
   let sealing: Promise<void> | undefined;
   const seal = async () => {
     clearTimeout(alarm);
@@ -539,6 +573,7 @@ export async function startLiveCapture(
       videoSource.close();
       audioSource.close();
       await output.finalize();
+      joinClosingAudio();
     } catch (error) {
       failCapture(error);
     }

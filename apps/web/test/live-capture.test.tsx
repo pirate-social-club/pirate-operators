@@ -449,6 +449,43 @@ test("three seconds of delayed acknowledgement leave the muxer free and End drai
   expect(vi.getTimerCount()).toBe(0);
 });
 
+// Opus can outlast the last video frame by a few packets. An audio-only
+// final file made hls.js wait for video and never reach a natural end.
+test.each([
+  { scenario: "unsent Opus tail", videoTail: false, sent: false, joined: true },
+  { scenario: "short video fragment", videoTail: true, sent: false, joined: false },
+  { scenario: "already uploaded predecessor", videoTail: false, sent: true, joined: false },
+])("Swarm End preserves every byte of a $scenario", async ({ videoTail, sent, joined }) => {
+  const { emit, session, upload } = await camera(undefined, true);
+  await emit("init.m4s", "init");
+  const epoch = Date.parse("2026-12-13T04:00:02.000Z") / 1000;
+  const packet = videoConfig?.onEncodedPacket as ((p: { timestamp: number }) => void) | undefined;
+  packet?.({ timestamp: epoch + 1.95 });
+  const previous = playlist.replace("1.987123456789", "2.01990032196");
+  const both = previous + "#EXTINF:0.05999994278,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.020Z\nsegment-2.m4s\n";
+  const first = async () => {
+    await emit(segment, "video+audio");
+    await emit("live.m3u8", previous);
+  };
+  if (sent) await first();
+  finalize = async () => {
+    if (!sent) await first();
+    if (videoTail) packet?.({ timestamp: epoch + 2.021 });
+    await emit("segment-2.m4s", "tail");
+    await emit("live.m3u8", both);
+    await emit("live.m3u8", both + "#EXT-X-ENDLIST\n");
+  };
+  await session.stop();
+  const media = upload.mock.calls.filter(([name]) => name.startsWith("segment-"));
+  const final = upload.mock.calls.filter(([name]) => name === "live.m3u8").at(-1)!;
+  expect(media.map(([name]) => name)).toEqual(joined ? [segment] : [segment, "segment-2.m4s"]);
+  expect(media.map(([, body]) => new TextDecoder().decode(body)).join("")).toBe("video+audiotail");
+  const duration = joined ? "2.07990026474" : "2.01990032196";
+  expect(media[0]![2]?.segmentTiming).toBe(duration + ",2026-12-13T04:00:02.000Z");
+  const expected = joined ? previous.replace("2.01990032196", duration) : both;
+  expect(new TextDecoder().decode(final[1])).toBe(expected.trimEnd() + "\n#EXT-X-ENDLIST\n");
+});
+
 test("lost acknowledgement retries only the same segment before playlist and master", async () => {
   vi.useFakeTimers();
   const { emit, session, failed, upload } = await primedCamera();
@@ -850,7 +887,7 @@ test.each([
 
 // Drive the host through the real capture queue and HTTP client. Only device,
 // muxer and transport boundaries are synthetic. A 503 leaves End retryable.
-test.each(["outage", "timeout", "source loss", "expired",
+test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", "changed during End",
   "first playlist", "reserved", "resumed", "permanent", "recovery conflict", "expiry during stop", "expiry during End"])(
   "host keeps capture authority only for recoverable End failures (%s)", async mode => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
@@ -872,6 +909,7 @@ test.each(["outage", "timeout", "source loss", "expired",
     let drop!: () => void, conflict!: () => void;
     const resumed = mode === "resumed";
     const expiry = mode === "expiry during stop" || mode === "expiry during End";
+    const racingEnd = mode === "heartbeat sees End" || mode === "changed during End";
     const captures = new Set<string | null>();
     const pulses: boolean[] = [];
     const closings: { body: BodyInit | null | undefined; at: string | null }[] = [];
@@ -891,6 +929,8 @@ test.each(["outage", "timeout", "source loss", "expired",
       }
       if (path === root + "/heartbeat") {
         pulses.push(JSON.parse(String(init?.body)).failed);
+        if (racingEnd && ends)
+          return Response.json({ error: mode === "heartbeat sees End" ? "live_broadcast_ended" : "live_capture_changed" }, { status: 409 });
         if ((mode === "expired" && ends) || (expiry && closings.length))
           return Response.json({ error: "live_capture_expired" }, { status: 409 });
         return Response.json({});
@@ -910,7 +950,7 @@ test.each(["outage", "timeout", "source loss", "expired",
         if (path.endsWith("/live.m3u8") && new TextDecoder().decode(init?.body as ArrayBuffer).includes("#EXT-X-ENDLIST")) {
           closings.push({ body: init?.body, at: headers.get("x-live-capture-completed-at-ms") });
           if (mode === "permanent") return Response.json({ error: "live_media_conflict" }, { status: 409 });
-          if (!recovered && mode !== "expiry during End") {
+          if (!recovered && mode !== "expiry during End" && !racingEnd) {
             if (mode === "timeout" || mode === "expiry during stop") await blocked;
             return unavailable();
           }
@@ -920,6 +960,7 @@ test.each(["outage", "timeout", "source loss", "expired",
       }
       if (path === root + "/end") {
         ends++;
+        if (racingEnd) await blocked;
         if (mode === "expiry during End") { await blocked; return unavailable(); }
         // A preparing stream can accept End without ever publishing the post.
         return acknowledged || first || reserved || resumed ? Response.json({ broadcast: { ...broadcast, state: "ended" } }) : unavailable();
@@ -993,6 +1034,22 @@ test.each(["outage", "timeout", "source loss", "expired",
       }
       click("End live");
       await advance(mode === "timeout" ? 20_001 : 1_600);
+      if (racingEnd) {
+        expect(ends).toBe(1);
+        await advance(1_500);
+        expect(pulses).toEqual([false, false]);
+        const changed = mode === "changed during End";
+        expect(host.textContent?.includes("This camera is no longer broadcasting.")).toBe(changed);
+        expect(host.querySelector("[data-live-ended]")).toBeNull();
+        release();
+        await advance(4_000);
+        expect(!!host.querySelector("[data-live-ended]")).toBe(!changed);
+        expect(host.textContent?.includes("This camera is no longer broadcasting.")).toBe(changed);
+        expect([starts, ends, acknowledged]).toEqual([1, 1, 1]);
+        expect(pulses).toEqual([false, false]);
+        for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
+        return;
+      }
       if (expiry) {
         const sent = mode === "expiry during End" ? 1 : 0;
         expect(ends).toBe(sent);

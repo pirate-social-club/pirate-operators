@@ -128,6 +128,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   void refreshActive();
   let stopPulses: (() => void) | undefined;
+  let endRequest: Promise<LiveBroadcastView> | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
   const [authorityLost, setAuthorityLost] = createSignal(false);
   const lostAuthority = (reason: unknown) => reason instanceof Error &&
@@ -153,6 +154,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       try {
         await heartbeat(id, false);
       } catch (error) {
+        // A heartbeat can see our committed End before its HTTP reply arrives.
+        // Let that reply finish first. Capture replacement and expiry still
+        // revoke immediately, even while End is pending.
+        if (endRequest && error instanceof Error && error.message === "live_broadcast_ended")
+          await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
         if (!stopped && lostAuthority(error)) loseAuthority();
       } finally {
@@ -413,7 +419,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || authorityLost()) return;
       // Keep this capture's heartbeat through a retryable End rejection.
       // The monitor still handles source loss and server expiry.
-      const ended = await ports.endBroadcast(current.id);
+      endRequest = ports.endBroadcast(current.id);
+      const ended = await endRequest;
       if (disposed || authorityLost()) return;
       if (ended.endReason === "grace_expired") return loseAuthority();
       stopPulses?.();
@@ -427,6 +434,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (lostAuthority(reason)) return loseAuthority();
       setError("The live could not be ended safely.");
     } finally {
+      endRequest = undefined;
       setBusy(false);
     }
   };
