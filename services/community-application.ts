@@ -2492,7 +2492,12 @@ async function communityFetchBusiness(
       const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
       return new Response(body, { headers: security });
     }
-    if (request.method === "GET" && url.pathname === "/api/public/community")
+    if (request.method === "GET" && url.pathname === "/api/public/community") {
+      const [posts, livePosts] = await Promise.all([
+        publicSongViews(env.DB, config, publicReads),
+        // The page opens without it, and its next read of the feed has it.
+        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
+      ]);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
@@ -2503,8 +2508,10 @@ async function communityFetchBusiness(
         lang: "en",
         dir: "ltr",
         revision: 1,
-        posts: await publicSongViews(env.DB, config, publicReads),
+        posts,
+        livePosts,
       });
+    }
     if (request.method === "GET" && url.pathname === "/api/feed") {
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",

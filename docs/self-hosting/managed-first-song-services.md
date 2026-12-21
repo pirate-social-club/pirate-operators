@@ -195,8 +195,11 @@ reviewed distinct migration filenames after reviewing the current ledger.
 The admission SQL remains unnumbered, unchanged source. Root assigns generated
 copies `0005_managed_publishing_admission.sql` after the existing managed0001–0004
 ledger and `0001_shared_recognition.sql` for the separate new recognition DB.
-That recognition source already includes reservations: never also apply
-reservation-schema.sql. Qualification applies only these copies in disposable
+The held-gate history is a second recognition migration,
+`0002_recognition_operations.sql`, unless integration selects another later
+ordinal. It is additive: never fold it into the first file, whose hash an
+installed service pins. The first recognition source already includes
+reservations: never also apply reservation-schema.sql. Qualification applies only these copies in disposable
 local engines and checks repeat application preserves ledgers/counters. No live
 ledger, migration ordinal reservation or existing deployment database changes.
 

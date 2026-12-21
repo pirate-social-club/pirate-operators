@@ -28,10 +28,12 @@ import {
   isPaidLiveWriter,
   paidLiveSelected,
   livePaidWriterMatches,
+  publicPlaylistVersion,
   inspectLiveConfiguration,
   reportIncompleteLiveConfiguration,
   type LiveConfigEnvironment,
 } from "./community-live-swarm.ts";
+import { sharePlaylistRead } from "./community-live-playlist-share.ts";
 import { localPublication, type LiveMediaTransport } from "./community-live-transport.ts";
 
 interface LiveEnv extends LiveConfigEnvironment {
@@ -68,6 +70,8 @@ type StoredLiveBroadcast = LiveBroadcastView & {
 };
 
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The only names a broadcast's playlists and media have, including a resumed camera's init. */
+const PUBLIC_FILE_NAME = /^(?:(?:live|master)\.m3u8|init(?:-r[1-9]\d{0,8})?\.m4s|segment-[1-9]\d{0,8}\.m4s)$/;
 
 function key(communityId: string, id: string) {
   return `live/${communityId}/setup/${id}.json`;
@@ -549,6 +553,58 @@ export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" |
   return broadcast.state === "ended" && nowMs >= broadcast.replayUntilMs;
 }
 
+/** Why nobody may read this file of a visible broadcast now, if so. */
+function publicFileRefusal(broadcast: StoredLiveBroadcast, path: string, nowMs: number) {
+  if (broadcast.replayPending) return new CommunityError("live_replay_pending", 503);
+  if (!PUBLIC_FILE_NAME.test(path)) return new CommunityError("invalid_request", 400);
+  if (publicExpiryReply(broadcast, nowMs)) return new CommunityError("live_replay_expired", 410);
+  return null;
+}
+function publicFileHeaders(path: string) {
+  return new Headers({
+    "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
+    "content-type": contentType(path),
+    "x-content-type-options": "nosniff",
+  });
+}
+/** The directory check, then the transport's own limit for a playlist. */
+const PLAYLIST_VIEWER_BUDGET_MS = 12_000;
+/** Viewers who ask together share one directory check and one verified read. The
+ * read exists only once its directory check has passed. Null leaves the request,
+ * refusals included, to the usual path. */
+async function sharedPublicPlaylist(
+  request: Request, env: LiveEnv, communityId: string, postId: string, path: string,
+  now: () => number, authority: LiveAuthority,
+) {
+  // Without this hook a first viewer who leaves would strand those waiting.
+  const waitUntil = env.LIVE_WAIT_UNTIL;
+  if (!waitUntil || !path.endsWith(".m3u8") || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  const visible = async () => (await visibleBroadcastAuthority(env.DB, communityId, "post_id", postId))?.broadcast;
+  const stored = await visible();
+  if (!stored || stored.postId !== postId || stored.mediaTransport !== "swarm" ||
+      publicFileRefusal(stored, path, now())) return null;
+  const version = await publicPlaylistVersion(env, stored);
+  if (!version) return null;
+  const bytes = await sharePlaylistRead({
+    database: env.DB, broadcast: `${communityId}/${stored.id}`, version, waitUntil,
+    budgetMs: PLAYLIST_VIEWER_BUDGET_MS,
+    async read(budgetMs) {
+      insist(budgetMs > 0, "live_playlist_unavailable", 503);
+      const deadline = Date.now() + budgetMs;
+      const transport = broadcastTransport(stored, (await resolveLivePorts(env, authority)).liveTransport);
+      const playlist = await transport?.readPlaylist(stored, deadline - Date.now());
+      insist(playlist, "live_media_not_found", 404);
+      return playlist;
+    },
+  });
+  // The wait can outlast the broadcast's time in public.
+  const current = await visible();
+  insist(current && current.postId === postId, "live_broadcast_not_found", 404);
+  const refusal = publicFileRefusal(current, path, now());
+  if (refusal) throw refusal;
+  return new Response(request.method === "HEAD" ? null : new Uint8Array(bytes), { headers: publicFileHeaders(path) });
+}
+
 export async function findLiveBroadcastBySlug(
   db: D1Database,
   bucket: R2Bucket,
@@ -805,6 +861,10 @@ export async function communityLiveApi(
   if (captureId !== null)
     insist(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(captureId), "invalid_request", 400);
   const nowMs = now();
+  if (publicLive?.[2]) {
+    const shared = await sharedPublicPlaylist(request, env, context.communityId, publicLive[1]!, publicLive[2], now, authority);
+    if (shared) return shared;
+  }
   const livePorts = await resolveLivePorts(env, authority);
   const configuredTransport = livePorts.liveTransport;
 
@@ -824,14 +884,10 @@ export async function communityLiveApi(
     const stored = visibleAuthority?.broadcast ?? legacyStored;
     insist(stored && stored.postId === postId, "live_broadcast_not_found", 404);
     if (!publicLive[2]) return reply({ broadcast: publicBroadcast(stored, env.PUBLIC_REPORT_URL) });
-    insist(!stored.replayPending, "live_replay_pending", 503);
     const path = publicLive[2]!;
-    insist(validFileName(path), "invalid_request", 400);
-    insist(!publicExpiryReply(stored, nowMs), "live_replay_expired", 410);
-    const headers = new Headers({
-      "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
-      "content-type": contentType(path),
-    });
+    const refusal = publicFileRefusal(stored, path, nowMs);
+    if (refusal) throw refusal;
+    const headers = publicFileHeaders(path);
     const playbackTransport = broadcastTransport(stored, configuredTransport);
     if (playbackTransport) {
       const bytes = path.endsWith(".m3u8")

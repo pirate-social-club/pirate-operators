@@ -3,6 +3,7 @@
 // authorization and queue entrypoints are the actual ones; only the provider
 // network and the clock are explicit simulations.
 import assert from "node:assert/strict";
+import type { RecognitionGateAlert } from "../packages/recognition/gate-watch.ts";
 import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import { reservationId } from "../packages/recognition/intent.ts";
@@ -11,29 +12,29 @@ import { otherOwner, reservationFixture } from "./recognition-reservation-fixtur
 import { rows, submit } from "./recognition-reservation-helpers.ts";
 
 export const minutes = (n: number) => n * 60_000;
-type Answer = Response | Error | (() => Response | Promise<Response>);
+type Answer = Response | Error | ((request: Request) => Response | Promise<Response>);
 
 export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
-  const failures: RecognitionFailureEvent[] = [], identify: Answer[] = [], upload: Answer[] = [];
+  const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
   const sent = { identifies: 0, uploads: 0, deletes: 0 };
   // Distinct songs have distinct fingerprints: the catalog matches only the
   // verification that follows an upload, never another song's original.
   let verify: string | undefined;
-  const answer = async (value: Answer) => {
+  const answer = async (value: Answer, request: Request) => {
     if (value instanceof Error) throw value;
-    return typeof value === "function" ? value() : value;
+    return typeof value === "function" ? value(request) : value;
   };
   const f = await reservationFixture({
     ...(options.second ? { secondCommunity: true, secondCreator: otherOwner } : {}),
     serviceNow: now, clientNow: now, providerTimer: options.providerTimer,
-    diagnostics: event => { failures.push(event); }, timingDiagnostics() {}, reservationTimingDiagnostics() {},
+    diagnostics: event => { failures.push(event); }, gateAlerts: alert => { alerts.push(alert); }, timingDiagnostics() {}, reservationTimingDiagnostics() {},
     wrapProvider: inner => ({
       async request(request) {
         if (new URL(request.url).pathname === "/v1/identify") {
           sent.identifies++;
           const scripted = identify.shift();
-          if (scripted) return answer(scripted);
+          if (scripted) return answer(scripted, request);
           const id = verify;
           verify = undefined;
           return Response.json(id ? { status: { code: 0 }, metadata: { custom_files: [{ acrid: id }] } } : { status: { code: 1001 } });
@@ -42,7 +43,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
         if (request.method !== "POST") return inner.request(request);
         sent.uploads++;
         const scripted = upload.shift();
-        if (scripted) return answer(scripted);
+        if (scripted) return answer(scripted, request);
         const response = await inner.request(request);
         verify = (await response.clone().json() as { data: { acr_id: string } }).data.acr_id;
         return response;
@@ -51,7 +52,9 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   });
   const read = async (table: string) => rows(f.db, `shared_recognition_${table}`);
   return {
-    f, clock, now, failures, identify, upload, sent, read,
+    f, clock, now, failures, alerts, identify, upload, sent, read,
+    /** The catalog file the next unscripted identification hears. */
+    hear(matchId: string) { verify = matchId; },
     /** The service's signed status, requested the way a community polls it. */
     async status(song: Pick<Awaited<ReturnType<typeof submit>>, "app" | "intent">) {
       const { publisher, transport } = song.app.f.ports.catalog!;

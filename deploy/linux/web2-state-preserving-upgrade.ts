@@ -89,9 +89,11 @@ import {
 } from "./web2-managed-service-inputs.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import {
-  liveUpgradeOrigins, requireLiveContinuity, requireLiveGraph,
+  liveUpgradeOrigins, requireLiveContinuity, requireLiveGraph, selectsPaidLive,
   verifyWeb2LiveSecretCustody, type Web2LiveOptIn,
 } from "./web2-live-release.ts";
+import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import {
   ensureWeb2PirateNamesSigningKey,
   verifyWeb2PirateNamesSecretCustody,
@@ -1376,31 +1378,6 @@ interface ServiceBootPromotionPlan {
   promote(lease: OperationLease): Promise<void>;
 }
 
-const PRODUCTION_BACKEND_CONFIG_KEYS = [
-  "bindingPolicy",
-  "bootstrap",
-  "canonicalIngress",
-  "controlDirectory",
-  "dns",
-  "installationId",
-  "keyAgent",
-  "keyAuthenticationFile",
-  "managedInputsFile",
-  "managedInputsTrust",
-  "media",
-  "rpcTransportUrl",
-  "schema",
-  "signingOrigin",
-  "trust",
-  "wizard",
-  "wizardDirectory",
-];
-
-const PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH = [
-  ...PRODUCTION_BACKEND_CONFIG_KEYS,
-  "speech",
-].sort();
-
 function parseServiceSpeechKeyReference(
   raw: unknown,
   errorCode: string,
@@ -1685,14 +1662,10 @@ async function validateAndPlanServiceBootPromotion(input: {
     backendConfigurationFile,
     16 * 1024 ** 2,
   );
-  const backendKeysSorted = Object.keys(backendConfig).sort().join(",");
   const backendHasSpeech = Object.hasOwn(backendConfig, "speech");
-  const expectedExistingKeys = backendHasSpeech
-    ? PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH.join(",")
-    : PRODUCTION_BACKEND_CONFIG_KEYS.join(",");
   insist(
     backendConfig.schema === "pirate.production-web2-bootstrap/1" &&
-      backendKeysSorted === expectedExistingKeys &&
+      knownBackendConfigurationKeys(backendConfig) &&
       backendConfig.installationId === installationId &&
       canonicalDigest(backendConfig.trust) === expectedTrustDigest,
     "web2_upgrade_service_boot_entry_mismatch",
@@ -1838,9 +1811,12 @@ async function validateAndPlanServiceBootPromotion(input: {
     // release shipped web2-production-bootstrap.ts without community-speech-bootstrap.ts
     // (for example, shipped generation-1 b427d02b which refused any 18th key).
     const priorFiles = backendBootstrap.files;
+    // The mirror setting is held to the same rule.
     if (
       Object.hasOwn(priorFiles, "source/deploy/linux/web2-production-bootstrap.ts") &&
-      !Object.hasOwn(priorFiles, "source/deploy/linux/community-speech-bootstrap.ts")
+      (!Object.hasOwn(priorFiles, "source/deploy/linux/community-speech-bootstrap.ts") ||
+        (Object.hasOwn(backendConfig, "ensMirrorAdmissionFile") &&
+          !Object.hasOwn(priorFiles, "source/deploy/linux/web2-ens-mirror.ts")))
     ) {
       insist(false, "web2_upgrade_service_boot_entry_mismatch", 409);
     }
@@ -3969,6 +3945,8 @@ async function runWeb2StatePreservingUpgrade(
       await privateDirectory(root);
     await verifyWeb2TelegramSecretCustody(successorGraph);
     await verifyWeb2LiveSecretCustody(successorGraph);
+    // Refuse while the writer still runs, so a capture is never cut off here.
+    await requireSettledPaidLive(priorPolicy, now());
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -4031,6 +4009,9 @@ async function runWeb2StatePreservingUpgrade(
   );
   if (PHASE_ORDER[journal.phase] < PHASE_ORDER.backed_up) {
     await checkLive();
+    // Work may have begun between the first check and the stop barrier. Nothing
+    // has been retired yet, so the ordinary rollback restarts this generation.
+    await requireSettledPaidLive(priorPolicy, now());
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }
@@ -5945,6 +5926,9 @@ async function runWeb2BackupRestore(
     "web2_restore_installation_mismatch",
     409,
   );
+  // An archive would rewind order pins and consumed batches that remain spent
+  // on chain. Decide from the installed policy, even without a successor's.
+  insist(!selectsPaidLive(priorPolicy.live), "web2_restore_paid_live_forward_only", 409);
   // The database archive cannot rewind the separate scheduler namespace.
   // Never swap a database beneath a worker expecting a different identity.
   if (successorPolicy) {
@@ -7607,6 +7591,8 @@ export function deriveWeb2SuccessorInputs(input: {
   const maintenanceTransition = input.maintenanceIntervalSeconds === undefined
     ? undefined : deriveMaintenanceTransition(prior, input.maintenanceIntervalSeconds);
   const live = input.live === undefined ? undefined : structuredClone(input.live);
+  // A paid selection is inherited unchanged, and its successor must commit it.
+  const committedLive = live ?? (selectsPaidLive(prior.live) ? prior.live : undefined);
   const successorGraph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
     ...prior.graph,
     ...(live !== undefined ? { allowedOrigins: liveUpgradeOrigins(prior, live) } : {}),
@@ -7636,7 +7622,7 @@ export function deriveWeb2SuccessorInputs(input: {
     ...(live ? { live } : {}),
     target: {
       ...target,
-      ...(live ? { livePolicyDigest: canonicalDigest(live) } : {}),
+      ...(committedLive ? { livePolicyDigest: canonicalDigest(committedLive) } : {}),
       ...(maintenanceTransition ? { maintenanceTransition } : {}),
       containers,
     },

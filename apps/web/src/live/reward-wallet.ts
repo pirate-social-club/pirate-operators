@@ -16,7 +16,14 @@ export interface RewardMoss {
     logging: "error";
     sponsorMode: "explicit";
   }): Promise<unknown>;
-  connect(): Promise<{ address?: string; network: string }>;
+  connect(request?: {
+    address?: `0x${string}`;
+  }): Promise<{ address?: string; network: string }>;
+  status(): Promise<{
+    status: "connected" | "disconnected" | "cancelled";
+    address?: string;
+    network: string;
+  }>;
   open(): Promise<void>;
   send?(request: { token: `0x${string}` }): Promise<unknown>;
   callContract(request: {
@@ -31,9 +38,18 @@ export interface RewardMoss {
 async function wallet() {
   return (await import("@megaeth-labs/wallet-sdk")).mega;
 }
+/** Raised only while connecting, before any payment attempt is dispatched. */
+export class RewardWalletAccountError extends Error {
+  constructor(expected: string) {
+    super(
+      `Wrong wallet account. Open the From account ${expected} to continue.`,
+    );
+  }
+}
 export async function connectRewardWallet(
   expected: string,
   load: () => Promise<RewardMoss>,
+  hint?: `0x${string}`,
 ) {
   const moss = await load();
   await moss.initialise({
@@ -41,12 +57,14 @@ export async function connectRewardWallet(
     logging: "error",
     sponsorMode: "explicit",
   });
-  const account = await moss.connect();
-  if (
-    account.network !== "testnet" ||
-    account.address?.toLowerCase() !== expected.toLowerCase()
-  )
-    throw Error("Open the account used for this payment.");
+  // A hint only helps the wallet offer the right account; the checks below decide.
+  const account = await (hint
+    ? moss.connect({ address: hint })
+    : moss.connect());
+  if (account.network !== "testnet")
+    throw Error("Wrong wallet network. This payment uses MegaETH testnet.");
+  if (account.address?.toLowerCase() !== expected.toLowerCase())
+    throw new RewardWalletAccountError(expected);
   return moss;
 }
 /** Opening the hosted wallet requests no standing token allowance. */
@@ -85,7 +103,7 @@ export async function signRewardPayment(
       BigInt(options.maxGasAllowanceWei) >= 2n ** 256n)
   )
     throw Error("The quoted fee allowance is invalid.");
-  const moss = await connectRewardWallet(payment.sender, load);
+  const moss = await connectRewardWallet(payment.sender, load, request.address);
   const dispatched = await beforeCall(),
     attempt = dispatched.attempts.find((a) => a.attemptId === attemptId);
   if (
@@ -103,6 +121,19 @@ export async function signRewardPayment(
     dispatched.guardNonce !== payment.guardNonce
   )
     throw Error("The prepared payment changed. Check its status.");
+  // The account can change while the server records the attempt. Record a
+  // definite error for that attempt if we cannot verify the sender again.
+  try {
+    const current = await moss.status();
+    if (
+      current.status !== "connected" ||
+      current.network !== "testnet" ||
+      current.address?.toLowerCase() !== payment.sender.toLowerCase()
+    )
+      return { outcome: "error" };
+  } catch {
+    return { outcome: "error" };
+  }
   let result: Awaited<ReturnType<RewardMoss["callContract"]>>;
   try {
     result = await moss.callContract({
@@ -117,7 +148,7 @@ export async function signRewardPayment(
   } catch {
     return { outcome: "unknown" };
   }
-  // connect() already required the prepared sender on testnet. This is only a submitted hash candidate.
+  // The server still checks the transaction against the reviewed payment.
   const parsed = parseRewardTransactionResult(result, {
     network: "testnet",
     expectedAccountVerified: true,

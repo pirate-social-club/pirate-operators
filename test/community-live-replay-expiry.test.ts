@@ -217,6 +217,34 @@ async function seedBroadcastRow(
   return broadcast;
 }
 
+test("the first community read lists the same Live posts as the feed", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const row = {
+      communityId: f.configuration.communityId, accountId: f.accountId,
+      startedAtMs: f.now() - 10_000, replayUntilMs: f.now() + REPLAY_WINDOW_MS,
+    };
+    const seed = (digit: string, title: string, rest: Pick<Parameters<typeof seedBroadcastRow>[1], "state" | "admissionState" | "endedAtMs">) =>
+      seedBroadcastRow(f.community.db, { ...row, ...rest, title, broadcastId: crypto.randomUUID(), setupId: crypto.randomUUID(),
+        postId: `0x${digit.repeat(64)}`, slug: `set-${digit}` });
+    await seed("2", "On now", { state: "live", admissionState: "live" });
+    // The table keeps one broadcast in progress, so what stays private here has ended.
+    await seed("3", "Replay", { state: "ended", admissionState: "ended", endedAtMs: f.now() - 5_000 });
+    await seed("4", "Taken down", { state: "ended", admissionState: "unpublished", endedAtMs: f.now() - 5_000 });
+    const read = async (path: string) => {
+      const response = await f.call(path);
+      assert.equal(response.status, 200);
+      return (await response.json()) as { posts: unknown[]; livePosts: { title: string; state: string }[] };
+    };
+    const [community, feed] = [await read("/api/public/community"), await read("/api/feed")];
+    assert.deepEqual(community.livePosts.map(({ title, state }) => [title, state]).sort(), [["On now", "live"], ["Replay", "ended"]]);
+    assert.deepEqual(community.livePosts, feed.livePosts);
+    assert.deepEqual(community.posts, feed.posts);
+  } finally {
+    await f.community.dispose();
+  }
+});
+
 test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media only while preserving playback semantics", async () => {
   const f = await setupCommunityFixture();
   try {

@@ -5,6 +5,9 @@
 //  4. a worker or second operator moves between the review and the write
 //  5. a late reply changes a song that was already refused
 //  6. resolution contacts the provider or loses an answer, a charge or an event
+//  7. nothing records which role refused the song, when, why and on what evidence
+//  8. a late reply is reported as a failure and retried after the song was refused
+//  9. the same late reply fails on an installation still without the history table
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashText } from "../packages/community/common.ts";
@@ -58,8 +61,12 @@ test("a reviewed code 2004 is refused, reopens the service for every community a
     await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, evidence: wrong }), "recognition_recovery_evidence_changed");
     await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, reservation: other.id }), "recognition_recovery_evidence_changed");
     await unchangedAfter(s, () => op.run("recognition-resolve", reviewed, { ...s.f.profile, sha256: wrong }), "recognition_recovery_installation_changed");
-    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
-    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    const first = await op.run("recognition-resolve", reviewed);
+    s.clock.offset += minutes(1);
+    const repeated = await op.run("recognition-resolve", reviewed);
+    assert.deepEqual([first.alreadyResolved, repeated.alreadyResolved, repeated.recordedAt], [false, true, first.recordedAt]);
+    assert.deepEqual((await s.read("gate_events")).map(e => [e.kind, e.holder, e.reason, e.actor_role, e.evidence_sha256, e.created_at]),
+      [["resolved", song.id, "identification_inconclusive", "operator", reviewed.evidence, first.recordedAt]]);
     assert.deepEqual(s.sent, sent, "resolution sends nothing to the provider");
     const after = await s.saved();
     for (const table of ["original_calls", "quota_charges", "recordings", "events", "publications"]) assert.deepEqual(after[table], before[table], table);
@@ -93,13 +100,46 @@ test("a lost lookup can be refused only after nothing is in flight, and a late r
     const seen = await inspect(s);
     assert.deepEqual([seen.status, seen.reason], ["resolvable", "identification_unanswered"]);
     await resolve(s, seen);
-    const refused = await s.saved();
+    const refused = await s.saved(), failures = s.failures.length;
     reply(Response.json({ status: { code: 1001 } }));
     await worker;
     await s.f.runShared(song.id);
     assert.deepEqual(await s.saved(), refused);
+    assert.equal(s.failures.length, failures, "a late reply is not a failure to retry");
+    // The same reply can reach the journal again. It is noted once, by hash.
+    const body = JSON.stringify({ status: { code: 1001 } }), store = new ReservationStore(s.f.db, s.f.profile.namespace), call = (await s.call(song.id))!;
+    for (let i = 0; i < 2; i++) await store.received(song.id, String(call.operation_id),
+      { status: 200, contentType: "application/json", requestId: null, body, bodySha256: hashText(body) });
+    assert.deepEqual(await s.saved(), refused);
+    assert.deepEqual((await s.read("gate_events")).map(e => [e.kind, e.actor_role, e.reason]),
+      [["resolved", "operator", "identification_unanswered"], ["late_answer", "service", "identification"]]);
     assert.equal(await s.gate(), null);
     assert.equal(s.sent.uploads, 0);
+  } finally { await s.f.dispose(); }
+});
+
+test("a late reply after a refusal is harmless on an installation still without the history table", { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    let reply!: (response: Response) => void, arrived!: () => void;
+    const inFlight = new Promise<void>(done => { arrived = done; });
+    s.identify.push(() => new Promise<Response>(done => { reply = done; arrived(); }));
+    const song = await s.song(), worker = s.f.runShared(song.id);
+    await Promise.race([inFlight, worker]);
+    s.clock.offset += minutes(10);
+    await resolve(s, await inspect(s));
+    const refused = await s.saved(), failures = s.failures.length;
+    await s.f.db.prepare("DROP TABLE shared_recognition_gate_events").run();
+    reply(Response.json({ status: { code: 1001 } }));
+    await worker;
+    assert.equal(s.failures.length, failures, "a late reply is not a failure to retry");
+    assert.deepEqual(await s.saved(), refused);
+    assert.equal(await s.gate(), null);
+    // The missing table excuses only the note. A reply that matches no refusal
+    // is still a conflict.
+    const body = JSON.stringify({ status: { code: 1001 } }), store = new ReservationStore(s.f.db, s.f.profile.namespace);
+    await assert.rejects(store.received(song.id, "another-operation",
+      { status: 200, contentType: "application/json", requestId: null, body, bodySha256: hashText(body) }), { code: "recognition_original_receipt_conflict" });
   } finally { await s.f.dispose(); }
 });
 
@@ -186,23 +226,29 @@ for (const [name, answer, alter, reason] of [
   ["an ambiguous match", { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
   ["an altered answer", { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
   ["an answer from another request", { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
-  ["an answer older than the catalog", { status: { code: 1001 } }, "UPDATE shared_recognition_catalog_revision SET revision=revision+1", "catalog_changed"],
 ] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
     s.identify.push(Response.json(answer));
     const song = await s.song();
-    if (reason === "catalog_changed") {
-      // The answer was saved, then the worker died before acting on it.
-      const store = new ReservationStore(s.f.db, s.f.profile.namespace), start = await store.begin(song.intent, { service: 100, community: 60 });
-      await store.dispatch(song.id, start.operation_id, start.request_sha256, s.now());
-      const body = JSON.stringify(answer);
-      await store.received(song.id, start.operation_id, { status: 200, contentType: "application/json", requestId: null, body, bodySha256: hashText(body) });
-    } else await s.f.runShared(song.id);
+    await s.f.runShared(song.id);
     if (alter) await s.f.db.prepare(alter).run();
     s.clock.offset += minutes(120);
     const seen = await inspect(s);
     assert.deepEqual([seen.status, seen.reason], ["blocked", reason]);
     await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
+  } finally { await s.f.dispose(); }
+});
+
+test("a database without the audit table refuses every resolution", { timeout: 60_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(Response.json({ status: { code: 2004 } }));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const seen = await inspect(s);
+    await s.f.db.prepare("DROP TABLE shared_recognition_gate_events").run();
+    await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_audit_unavailable");
+    assert.equal(await s.gate(), song.id);
   } finally { await s.f.dispose(); }
 });

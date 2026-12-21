@@ -1,0 +1,237 @@
+// One press of Verify purchase follows the same confirmation for a short, bounded time.
+// Only HTTP replies and time are simulated. The order view and its client are real.
+import { render } from "@solidjs/web";
+import { createSignal, flush } from "solid-js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { liveCheckout } from "../src/live/live-checkout.ts";
+import { LiveOrder } from "../src/live/live-payment-status.tsx";
+
+const community = "0x" + "c".repeat(64), purchase = "0x" + "6".repeat(64);
+const payer = "0x" + "2".repeat(40), otherPayer = "0x" + "3".repeat(40);
+const handle = "7".repeat(64), otherHandle = "8".repeat(64);
+const confirmation = "POST /api/live/payment-confirmation/" + handle;
+let dispose: (() => void) | undefined;
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+type Phase = "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready" | "failed";
+
+async function order(...phases: Phase[]) {
+  const reads: { call: string; signal: AbortSignal }[] = [];
+  const state = { open: 0, most: 0, hold: undefined as Promise<void> | undefined, session: true };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path.startsWith("/api/public/live-payment/")) return Response.json({ funding: {
+      method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
+      contractAddress: "0x45a1502382541cd610cc9068e88727426b696293", expiresAtMs: Date.now() + 600_000,
+      phase: "review", transactions: [],
+    } });
+    // Anything other than a confirmation, such as a reservation or wallet order, is also recorded.
+    reads.push({ call: init?.method + " " + path, signal: init!.signal! });
+    const phase = phases[Math.min(reads.length, phases.length) - 1]!;
+    state.most = Math.max(state.most, ++state.open);
+    await state.hold;
+    state.open--;
+    if (phase === "failed") return Response.json({}, { status: 503 });
+    return Response.json({ handle: path.split("/").at(-1), chainId: 100, phase,
+      ...(phase === "waiting" || phase === "expired" ? {} : { tx: purchase, validUntilMs: Date.now() + 60_000 }) });
+  }));
+  const current = () => { if (!state.session) throw Error("session changed"); return "fixture-csrf"; };
+  const [who, setWho] = createSignal(payer), [link, setLink] = createSignal(handle);
+  const lifetime = new AbortController(), ready = vi.fn(), released = vi.fn();
+  const host = document.body.appendChild(document.createElement("div"));
+  const client = liveCheckout(current, lifetime.signal);
+  dispose = render(() => <LiveOrder handle={link()} community={community} client={client}
+    payer={who()} current={current} ready={ready} released={released} />, host);
+  const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  const pass = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+  await pass(0);
+  return {
+    reads, state, button, pass, ready, released, setWho, setLink,
+    text: () => host.textContent!,
+    async verify() {
+      expect(button("Verify purchase")?.disabled).toBe(false);
+      button("Verify purchase")!.click();
+      flush();
+      await pass(0);
+    },
+  };
+}
+
+test("one press follows a purchase to ready without offering payment again", async () => {
+  const page = await order("waiting", "confirming", "preparing", "ready");
+  await page.pass(60_000);
+  expect(page.reads).toHaveLength(0);
+  await page.verify();
+  expect(page.text()).toMatch(/No purchase found yet/);
+  await page.pass(2_000);
+  expect(page.reads).toHaveLength(1);
+  await page.pass(2_000);
+  expect(page.text()).toMatch(/Confirming payment/);
+
+  // The last answer stays on screen while the next read is in progress.
+  let release!: () => void;
+  page.state.hold = new Promise(resolve => { release = resolve; });
+  await page.pass(4_000);
+  expect(page.reads).toHaveLength(3);
+  expect(page.text()).toMatch(/Confirming payment/);
+  expect(page.button("Review wallet order")).toBeUndefined();
+  release();
+  await page.pass(0);
+  expect(page.text()).toMatch(/Preparing storage/);
+  await page.pass(4_000);
+  expect(page.button("Open camera")).toBeDefined();
+  await page.pass(30_000);
+  expect(page.reads.map(read => read.call)).toEqual(Array(4).fill(confirmation));
+  expect(page.ready).not.toHaveBeenCalled();
+});
+
+test("an unseen purchase is read six times in total for each press", async () => {
+  const page = await order("waiting");
+  await page.verify();
+  await page.pass(50_000);
+  expect(page.reads.map(read => read.call)).toEqual(Array(6).fill(confirmation));
+  expect(page.text()).toMatch(/No purchase found yet/);
+  await page.verify();
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(12);
+});
+
+test("a press between reads replaces the pending one", async () => {
+  const page = await order("waiting");
+  await page.verify();
+  await page.pass(3_000);
+  await page.verify();
+  await page.pass(3_000);
+  expect(page.reads).toHaveLength(2);
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(7);
+  expect(page.state.most).toBe(1);
+});
+
+test("a slow read is never overlapped", async () => {
+  const page = await order("confirming");
+  let release!: () => void;
+  page.state.hold = new Promise(resolve => { release = resolve; });
+  await page.verify();
+  await page.pass(20_000);
+  expect(page.reads).toHaveLength(1);
+  expect(page.button("Verify purchase")?.disabled).toBe(true);
+  release();
+  await page.pass(4_000);
+  expect(page.reads).toHaveLength(2);
+  expect(page.state.most).toBe(1);
+});
+
+test.each(["ready", "expired", "failed"] as const)("a first %s answer is not retried", async phase => {
+  const page = await order(phase, "ready");
+  await page.verify();
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(1);
+});
+
+test("a failed later read stops and keeps the warning not to pay again", async () => {
+  const page = await order("confirming", "failed", "ready");
+  await page.verify();
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(2);
+  expect(page.text()).toMatch(/Couldn’t verify this purchase/);
+  expect(page.text()).toMatch(/Don’t pay again/);
+  expect(page.button("Review wallet order")).toBeUndefined();
+});
+
+test("leaving the page cancels a scheduled read and one in progress", async () => {
+  const waiting = await order("preparing");
+  await waiting.verify();
+  dispose!();
+  await waiting.pass(50_000);
+  expect(waiting.reads).toHaveLength(1);
+
+  const reading = await order("preparing");
+  let release!: () => void;
+  reading.state.hold = new Promise(resolve => { release = resolve; });
+  await reading.verify();
+  expect(reading.reads[0]!.signal.aborted).toBe(false);
+  dispose!();
+  expect(reading.reads[0]!.signal.aborted).toBe(true);
+  release();
+  await reading.pass(50_000);
+  expect(reading.reads).toHaveLength(1);
+});
+
+test.each(["payer", "order"] as const)("a changed %s cancels a scheduled read and discards one in progress", async change => {
+  const move = (page: Awaited<ReturnType<typeof order>>) => {
+    if (change === "payer") page.setWho(otherPayer); else page.setLink(otherHandle);
+    flush();
+  };
+  const waiting = await order("preparing");
+  await waiting.verify();
+  move(waiting);
+  await waiting.pass(50_000);
+  expect(waiting.reads).toHaveLength(1);
+  dispose!();
+
+  const reading = await order("ready");
+  let release!: () => void;
+  reading.state.hold = new Promise(resolve => { release = resolve; });
+  await reading.verify();
+  move(reading);
+  expect(reading.reads[0]!.signal.aborted).toBe(true);
+  release();
+  await reading.pass(50_000);
+  expect(reading.reads).toHaveLength(1);
+  expect(reading.button("Open camera")).toBeUndefined();
+  expect(reading.button("Verify purchase")?.disabled).toBe(false);
+});
+
+test("a replaced session or route sends no further read", async () => {
+  const page = await order("preparing");
+  await page.verify();
+  page.state.session = false;
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(1);
+});
+
+test("a release stops polling and refreshes the host once without reopening checkout", async () => {
+  const page = await order("preparing", "released", "ready");
+  await page.verify();
+  await page.pass(50_000);
+  expect(page.reads).toHaveLength(2);
+  expect(page.released).toHaveBeenCalledOnce();
+  expect(page.text()).toMatch(/no longer covers a full replay/);
+  expect(page.button("Open camera")).toBeUndefined();
+  expect(page.button("Review wallet order")).toBeUndefined();
+});
+
+test("a purchase first seen on read six gets five minutes to become ready", async () => {
+  const waiting = Array<"waiting">(5).fill("waiting");
+  const confirming = Array<"confirming">(73).fill("confirming");
+  const page = await order(...waiting, ...confirming, "preparing", "ready");
+  await page.verify();
+  await page.pass(20_000);
+  expect(page.text()).toMatch(/Confirming payment/);
+  await page.pass(292_000);
+  expect(page.text()).toMatch(/Preparing storage/);
+  await page.pass(4_000);
+  expect(page.button("Open camera")).toBeDefined();
+  await page.pass(60_000);
+  expect(page.reads).toHaveLength(80);
+});
+
+test("preparation shares the confirmation deadline, including the last check", async () => {
+  const page = await order("confirming", "preparing");
+  await page.verify();
+  await page.pass(299_999);
+  expect(page.reads).toHaveLength(75);
+  await page.pass(1);
+  expect(page.reads).toHaveLength(76);
+  await page.pass(90_000);
+  expect(page.reads).toHaveLength(76);
+  expect(page.button("Verify purchase")?.disabled).toBe(false);
+});

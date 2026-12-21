@@ -106,6 +106,11 @@ test("unavailable balance stays unknown; exact sub-cent assets and source Receiv
 test("hosted MOSS is disjoint token-only navigation, with no guarded quote/prepare, fabricated record or standing permission", async () => {
   const requests: unknown[] = [];
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sourceSender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sourceSender, network: "testnet" }),
     open: async () => {},
@@ -166,6 +171,11 @@ test("guarded adapter refuses changed nonce before MOSS; cancellation retains fr
     cancel: async () => structuredClone(intent),
   };
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sourceSender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sourceSender, network: "testnet" }),
     open: async () => {},
@@ -200,6 +210,11 @@ test("an aborted hosted open, changed account or production chain never dispatch
   let view: RewardWalletView = sourceWalletView,
     calls = 0;
   const moss: RewardMoss = {
+    status: async () => ({
+      status: "connected",
+      address: sourceSender,
+      network: "testnet",
+    }),
     initialise: async () => {},
     connect: async () => ({ address: sourceSender, network: "testnet" }),
     open: async () => {},

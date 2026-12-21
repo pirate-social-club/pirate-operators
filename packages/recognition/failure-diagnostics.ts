@@ -15,6 +15,8 @@ export const recognitionFailureStages = [
   "reservation_load", "journal_begin", "identification", "sample_read", "freshness", "authorization",
   "final_freshness", "authorization_window", "dispatch_prepare", "journal_dispatch", "handoff_window", "journal_release", "dispatch", "response_body", "receipt_persistence",
   "journal_recovery", "disposition", "ready_refresh",
+  // Scheduled look at how long the catalog has been held.
+  "gate_watch",
   // Queue run of a recording.
   "recording_run", "preflight",
   // Reservation requests.
