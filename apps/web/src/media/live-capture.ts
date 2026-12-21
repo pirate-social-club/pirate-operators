@@ -13,6 +13,7 @@ import {
   type AudioEncodingConfig,
   type VideoEncodingConfig,
 } from "mediabunny";
+import { LiveUploadRejected } from "./live-client.ts";
 
 export interface LiveCaptureSession {
   readonly error: Promise<void>;
@@ -25,11 +26,15 @@ export interface LiveCaptureSession {
 }
 export interface LiveUploadMetadata {
   captureCompletedAtMs: number;
+  /** Browser cancellation only. Never included in the HTTP headers. */
+  readonly signal?: AbortSignal;
   /** Exact EXTINF and program date of this segment from the muxer. */
   segmentTiming?: string;
 }
 export interface LiveCaptureOptions {
   readonly stream: MediaStream;
+  /** The Swarm feed serves the media playlist directly. */
+  readonly singleRendition?: boolean;
   readonly upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   readonly videoBitrate?: number;
   readonly audioBitrate?: number;
@@ -99,8 +104,8 @@ export async function checkLiveCapture(stream?: MediaStream): Promise<void> {
 }
 
 /** Starts browser-owned live HLS/CMAF capture from the already-previewed
- * camera stream. File writes are uploaded in completion order; playlist updates
- * therefore cannot overtake the init or media segment they name. */
+ * camera stream. Distinct immutable media may overlap. Mutable manifests stay
+ * ordered and cannot overtake any init or segment they reference. */
 export async function startLiveCapture(
   options: LiveCaptureOptions,
 ): Promise<LiveCaptureSession> {
@@ -112,9 +117,9 @@ export async function startLiveCapture(
   const uploaded: string[] = [];
   let bytes = 0;
   let captureFailure: Error | undefined;
+  let rejectedUpload: LiveUploadRejected | undefined;
   let encoderStoppedAtMs: number | undefined;
   let closingSourceError: Error | undefined;
-  const writers = new Set<() => void>();
   let canceled = false;
   let finalized = false;
   let rejectError!: (error: Error) => void;
@@ -125,36 +130,155 @@ export async function startLiveCapture(
   void errorPromise.catch(() => {});
   const asError = (error: unknown) => error instanceof Error ? error : new Error(String(error));
 
-  type Part = { path: string; body: ArrayBuffer; metadata: LiveUploadMetadata };
+  // At 1.196 Mbps a 20 s window is about 3 MB. Include all active bodies,
+  // the held segment and waiting manifests. Do not wait on PUTs in the muxer.
+  const maxBytes = 4 * 1024 * 1024;
+  const maxParts = 24;
+  // Three 5.5 s attempts plus 250/500 ms backoff fit. An ACK resets the
+  // no-progress watchdog, but never increases the memory or file limits.
+  const budgetMs = 20_000;
+  type Part = {
+    path: string; body: ArrayBuffer; metadata: LiveUploadMetadata;
+    through: number; closing: boolean; started: boolean;
+  };
   const pending = new Set<Part>();
-  let uploadChain = Promise.resolve();
-  const uploadFile = async (part: Part) => {
+  const active = new Set<Part>();
+  let held: Part | undefined;
+  let initialized = false;
+  let initAck = false;
+  let lastSegment = 0;
+  let published = 0;
+  let closed = false;
+  let live = new AbortController();
+  let idle: Promise<void> | undefined;
+  let wakeDrain: (() => void) | undefined;
+  const settle = () => {
+    if (!active.size && (!pending.size || canceled || live.signal.aborted)) {
+      wakeDrain?.();
+      wakeDrain = undefined;
+      idle = undefined;
+    }
+  };
+  const settled = () => {
+    const wait = idle ??= new Promise<void>(resolve => { wakeDrain = resolve; });
+    settle();
+    return wait;
+  };
+  let alarm: ReturnType<typeof setTimeout> | undefined;
+  let closeOnFailure: (() => void) | undefined;
+  const interrupt = (error: Error) => {
+    if (canceled || live.signal.aborted) return;
+    clearTimeout(alarm);
+    // After sealing starts, a transport failure belongs to this End only.
+    // A failed heartbeat would revoke the capture needed for a later retry.
+    if (encoderStoppedAtMs === undefined) rejectError(error);
+    live.abort(error);
+    settle();
+    // Stop producing new data. Retain all unacknowledged parts for End.
+    if (encoderStoppedAtMs === undefined) closeOnFailure?.();
+  };
+  const watch = (progress = false) => {
+    if (progress) {
+      clearTimeout(alarm);
+      alarm = undefined;
+    }
+    if (alarm !== undefined || canceled || live.signal.aborted || encoderStoppedAtMs !== undefined) return;
+    if (pending.size || held)
+      alarm = setTimeout(() => interrupt(new Error("live_upload_timeout")), budgetMs);
+  };
+  const uploadFile = async (part: Part, signal: AbortSignal) => {
     for (let attempt = 0; !canceled; attempt++) {
+      signal.throwIfAborted();
       try {
-        await options.upload(part.path, part.body, part.metadata);
+        await options.upload(part.path, part.body, { ...part.metadata, signal });
+        // A late positive acknowledgement still owns this exact entry.
+        // Remove it before a subsequent End examines the retained suffix.
         pending.delete(part);
+        if (part.path === "init.m4s") initAck = true;
+        if (part.path === "live.m3u8") published = part.through;
         uploaded.push(part.path);
         bytes += part.body.byteLength;
+        watch(true);
         return;
       } catch (error) {
         if (canceled) return;
+        // A sibling may already have aborted the group. Keep this definitive
+        // response even then, so End cannot replay a rejected file.
+        if (error instanceof LiveUploadRejected) {
+          rejectedUpload ??= error;
+          throw error;
+        }
+        signal.throwIfAborted();
         if (attempt === 2) throw error;
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
     }
   };
+  const startPart = (part: Part) => {
+    part.started = true;
+    active.add(part);
+    // Progress on a different file cannot hide a stuck request or retry.
+    const deadline = setTimeout(() => interrupt(new Error("live_upload_timeout")), budgetMs);
+    void uploadFile(part, live.signal)
+      .catch(error => interrupt(asError(error)))
+      .finally(() => {
+        clearTimeout(deadline);
+        active.delete(part);
+        pump();
+      });
+  };
+  function pump() {
+    if (canceled || live.signal.aborted) return settle();
+    // Keep the muxer's final flush private until we know whether its last
+    // file is just a few Opus packets. In-flight PUTs still own their bytes.
+    if (options.singleRendition && encoderStoppedAtMs !== undefined && !finalized) return;
+    if (!initAck) {
+      const init = [...pending].find(p => p.path === "init.m4s");
+      if (init && !active.has(init)) startPart(init);
+      return;
+    }
+    // The service requires n-4 to be committed even if n-1 is still in
+    // flight. Anchor the window at the earliest outstanding ordinal.
+    let floor = Infinity;
+    for (const part of pending) {
+      if (!part.path.endsWith(".m4s")) continue;
+      floor = Math.min(floor, part.through);
+      if (!active.has(part) && part.through < floor + 4) startPart(part);
+    }
+    // Never wait for the newest encoder revision to become eligible. Pick
+    // the newest fully acknowledged prefix. Once all media is confirmed,
+    // ENDLIST covers every untouched prefix, even before first publication.
+    // An attempted revision still owns its place until acknowledged.
+    const closing = finalized && closed && floor === Infinity;
+    for (const path of ["live.m3u8", "master.m3u8"]) {
+      const playlist = path === "live.m3u8";
+      const ready = [...pending].filter(p => p.path === path && !active.has(p) &&
+        (playlist ? p.through < floor : (closing && published > 0) || p.through <= published));
+      const latest = playlist && closing ? undefined : ready.filter(p => !p.closing).at(-1);
+      for (const part of ready) {
+        if (part.started || part === latest || part.closing || (playlist && !closing && part.through === 1)) continue;
+        pending.delete(part);
+        if (playlist && !(closing && part.through === lastSegment)) {
+          // A master produced alongside a superseded live revision can
+          // never become its current master. Do not retain it until End.
+          for (const master of pending)
+            if (master.path === "master.m3u8" && !master.started && master.through === part.through)
+              pending.delete(master);
+        }
+      }
+      if ([...active].some(p => p.path === path)) continue;
+      // During End, let the final media catch up before selecting a revision.
+      if (encoderStoppedAtMs !== undefined && (!finalized || floor !== Infinity)) continue;
+      const next = ready.find(p => pending.has(p));
+      if (next) startPart(next);
+    }
+    settle();
+  }
   const enqueueUpload = (part: Part) => {
     pending.add(part);
-    uploadChain = uploadChain.then(() => uploadFile(part));
-    // Keep the chain rejected so a playlist cannot overtake a failed segment.
-    // The source error path can enqueue a final segment without a waiting writer.
-    void uploadChain.catch(error => {
-      if (!canceled) rejectError(asError(error));
-    });
-    return uploadChain;
+    pump();
   };
 
-  let held: Part | undefined;
   const failCapture = (error: unknown) => {
     captureFailure ??= asError(error);
     rejectError(captureFailure);
@@ -178,18 +302,64 @@ export async function startLiveCapture(
   const completePart = async (path: string, body: ArrayBuffer) => {
     if (canceled || finalized) return;
     if (captureFailure) throw captureFailure;
-    const part = { path, body, metadata: { captureCompletedAtMs: Date.now() } };
-    if (/^segment-\d+\.m4s$/.test(path)) {
+    if (options.singleRendition && path === "master.m3u8") return;
+    let size = body.byteLength + (held?.body.byteLength ?? 0);
+    for (const part of pending) size += part.body.byteLength;
+    const full = () => size > maxBytes || pending.size + Number(!!held) >= maxParts;
+    if (full()) {
+      // A delayed init ACK can fill the queue before any prefix is playable.
+      // Keep the earliest waiting snapshot for progress and the newest for
+      // coverage. Reclaim only untouched intermediate live/master pairs.
+      const waiting = [...pending].filter(p => p.path === "live.m3u8" && !p.started && !p.closing);
+      for (const older of waiting.slice(1, -1).reverse()) {
+        const master = [...pending].find(p => p.path === "master.m3u8" &&
+          !p.started && p.through === older.through);
+        if (!master && !options.singleRendition) continue;
+        pending.delete(older);
+        if (master) pending.delete(master);
+        size -= older.body.byteLength + (master?.body.byteLength ?? 0);
+        if (!full()) break;
+      }
+    }
+    if (full()) {
+      const error = failCapture(new Error("live_upload_capacity"));
+      interrupt(error);
+      throw error;
+    }
+    const media = /^segment-([1-9]\d{0,8})\.m4s$/.exec(path);
+    if (path === "init.m4s") {
+      if (initialized) throw failCapture(new Error("live_init_sequence"));
+      initialized = true;
+    } else if (!initialized || (closed && path !== "master.m3u8") ||
+        (!media && path !== "live.m3u8" && path !== "master.m3u8")) {
+      throw failCapture(new Error("live_capture_sequence"));
+    }
+    if (media && Number(media[1]) !== lastSegment + 1)
+      throw failCapture(new Error("live_segment_sequence"));
+    if (media) lastSegment++;
+    const part: Part = { path, body, through: lastSegment, started: false, closing: false,
+      metadata: { captureCompletedAtMs: Date.now() } };
+    if (media) {
       if (held) {
         const error = failCapture(new Error("live_segment_playlist_missing"));
         enqueueUpload(part);
         throw error;
       }
       held = part;
+      watch();
       return;
     }
     if (path === "live.m3u8") {
-      const text = playlistBody(new TextDecoder().decode(body));
+      const raw = new TextDecoder().decode(body);
+      const text = playlistBody(raw);
+      part.closing = /\r?\n#EXT-X-ENDLIST$/.test(raw.trimEnd());
+      if (part.closing && encoderStoppedAtMs === undefined)
+        throw failCapture(new Error("live_playlist_sequence"));
+      const names = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+      if (!text.includes('#EXT-X-MAP:URI="init.m4s"') || names.length !== lastSegment ||
+          names.some((name, i) => name !== `segment-${i + 1}.m4s`))
+        throw failCapture(new Error("live_segment_timing_missing"));
+      closed = part.closing;
       if (held) {
         const timing = segmentTiming(text, held.path);
         if (!timing) throw failCapture(new Error("live_segment_timing_missing"));
@@ -197,23 +367,14 @@ export async function startLiveCapture(
         enqueueUpload(held);
         held = undefined;
         lastPlaylist = text;
-      } else if (text !== lastPlaylist) {
+      } else if (!part.closing || text !== lastPlaylist) {
         // At End the muxer repeats the last complete playlist with ENDLIST.
         throw failCapture(new Error("live_segment_playlist_missing"));
       }
     }
-    const uploaded = enqueueUpload(part);
-    if (encoderStoppedAtMs !== undefined) return;
-    // Apply backpressure during recording. At End, release the muxer lock
-    // even if a PUT is stalled. stop() drains the same ordered uploads.
-    let release!: () => void;
-    const closing = new Promise<void>(resolve => { release = resolve; });
-    writers.add(release);
-    try {
-      await Promise.race([uploaded, closing]);
-    } finally {
-      writers.delete(release);
-    }
+    // Capture retains the original buffer and completion time until ACK.
+    enqueueUpload(part);
+    watch();
   };
   const target = new PathedTarget(
     "master.m3u8",
@@ -240,8 +401,10 @@ export async function startLiveCapture(
       getInitPath: () => "init.m4s",
     }),
   });
+  let lastVideoMs = -Infinity;
   const videoConfig: VideoEncodingConfig = {
     codec: "avc",
+    onEncodedPacket(packet) { lastVideoMs = Math.max(lastVideoMs, packet.timestamp * 1000); },
     quality: videoQuality,
     fullCodecString: profile,
     keyFrameInterval: options.targetDurationSeconds ?? 2,
@@ -387,10 +550,66 @@ export async function startLiveCapture(
     }
     return { detach() {} };
   };
-  try {
-    activeReader = await attachVideoTrack(video);
-  } catch (error) {
+  // A separate audio-only fragment at EOF can leave hls.js waiting forever
+  // for the video buffer to grow. Keep both CMAF fragments byte-for-byte in
+  // one segment, only when neither path has ever been sent.
+  function joinClosingAudio() {
+    if (!options.singleRendition || !closed || lastSegment < 2 || !Number.isFinite(lastVideoMs)) return;
+    const suffix = [...pending].filter(p => p.through >= lastSegment - 1);
+    if (suffix.some(p => p.started)) return;
+    const previous = suffix.find(p => p.path === `segment-${lastSegment - 1}.m4s`);
+    const tail = suffix.find(p => p.path === `segment-${lastSegment}.m4s`);
+    const end = suffix.find(p => p.closing);
+    if (!end || !previous?.metadata.segmentTiming || !tail?.metadata.segmentTiming) return;
+    const [first, date] = previous.metadata.segmentTiming.split(",");
+    const [extra, next] = tail.metadata.segmentTiming.split(",");
+    const duration = Number(first) + Number(extra);
+    if (Number(extra) > 0.25 || lastVideoMs < Date.parse(date!) || lastVideoMs >= Date.parse(next!) ||
+        Math.round(duration) > (options.targetDurationSeconds ?? 2)) return;
+    const lines = playlistBody(new TextDecoder().decode(end.body)).split(/\r?\n/);
+    if (lines.at(-4) !== previous.path || lines.at(-1) !== tail.path) return;
+    const combined = String(Number(duration.toFixed(12)));
+    lines.splice(-6, 6, `#EXTINF:${combined},`, `#EXT-X-PROGRAM-DATE-TIME:${date}`, previous.path);
+    const bytes = new Uint8Array(previous.body.byteLength + tail.body.byteLength);
+    bytes.set(new Uint8Array(previous.body));
+    bytes.set(new Uint8Array(tail.body), previous.body.byteLength);
+    previous.body = bytes.buffer;
+    previous.metadata = { ...tail.metadata, segmentTiming: combined + "," + date };
+    end.body = new TextEncoder().encode(lines.join("\n") + "\n#EXT-X-ENDLIST\n").buffer;
+    end.through = --lastSegment;
+    for (const part of suffix) if (part !== end && part !== previous) pending.delete(part);
+  }
+  let sealing: Promise<void> | undefined;
+  const seal = async () => {
+    clearTimeout(alarm);
+    encoderStoppedAtMs = Date.now();
     videoClosed = true;
+    activeReader?.detach();
+    activeReader = undefined;
+    try {
+      videoSource.close();
+      audioSource.close();
+      await output.finalize();
+      joinClosingAudio();
+    } catch (error) {
+      failCapture(error);
+    }
+    finalized = true;
+    if (held) failCapture(new Error("live_segment_playlist_missing"));
+    pump();
+  };
+  const closeEncoder = () => sealing ??= seal();
+  closeOnFailure = () => { void closeEncoder(); };
+  try {
+    live.signal.throwIfAborted();
+    activeReader = await attachVideoTrack(video);
+    live.signal.throwIfAborted();
+  } catch (error) {
+    canceled = true;
+    clearTimeout(alarm);
+    live.abort();
+    videoClosed = true;
+    activeReader?.detach();
     await output.cancel().catch(() => {});
     throw error;
   }
@@ -398,26 +617,36 @@ export async function startLiveCapture(
   let stopping: Promise<void> | undefined;
   let canceling: Promise<void> | undefined;
   const stop = async () => {
-    if (!finalized) {
-      encoderStoppedAtMs = Date.now();
-      videoClosed = true;
-      activeReader?.detach();
-      activeReader = undefined;
-      for (const release of writers) release();
-      try {
-        videoSource.close();
-        audioSource.close();
-        await output.finalize();
-      } catch (error) {
-        failCapture(error);
+    // A bounded wait per End, with the same original files on a later End.
+    // Only a failure predating this action permits a recovery pass. Never
+    // give a PUT that exhausts its attempts during this End a second budget.
+    const recovering = live.signal.aborted;
+    let timer!: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error("live_upload_timeout");
+        interrupt(error);
+        reject(error);
+      }, budgetMs);
+    });
+    try {
+      await Promise.race([closeEncoder(), timeout]);
+      // Never start a recovery pass while a previous request could still
+      // acknowledge. Reuse the same barriers and byte-identical parts.
+      await Promise.race([settled(), timeout]);
+      if (recovering && pending.size && !rejectedUpload) {
+        live = new AbortController();
+        pump();
+        await Promise.race([settled(), timeout]);
       }
-      finalized = true;
-      if (held) failCapture(new Error("live_segment_playlist_missing"));
+      // Either pass can retain a definitive refusal after a sibling aborts.
+      if (rejectedUpload) throw rejectedUpload;
+      if (pending.size) live.signal.throwIfAborted();
+      if (captureFailure) throw captureFailure;
+      if (closingSourceError) throw closingSourceError;
+    } finally {
+      clearTimeout(timer);
     }
-    await uploadChain.catch(() => {});
-    for (const part of pending) await uploadFile(part);
-    if (captureFailure) throw captureFailure;
-    if (closingSourceError) throw closingSourceError;
   };
   const replaceVideoTrack = async (nextTrack: MediaStreamTrack) => {
     if (videoClosed || canceled || finalized || encoderStoppedAtMs !== undefined || captureFailure) {
@@ -456,9 +685,18 @@ export async function startLiveCapture(
       activeReader = undefined;
       held = undefined;
       pending.clear();
+      clearTimeout(alarm);
       canceling ??= (async () => {
-        if (!finalized) await output.cancel().catch(() => {});
-        await uploadChain.catch(() => {});
+        let timer!: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<void>(resolve => {
+          timer = setTimeout(() => { live.abort(); resolve(); }, budgetMs);
+        });
+        const cleanup = sealing ?? (finalized ? Promise.resolve() : output.cancel().catch(() => {}));
+        try {
+          await Promise.race([Promise.all([cleanup, settled()]), timeout]);
+        } finally {
+          clearTimeout(timer);
+        }
       })();
       return canceling;
     },

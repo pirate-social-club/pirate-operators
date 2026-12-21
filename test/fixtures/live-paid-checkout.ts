@@ -121,7 +121,7 @@ function remoteCheckout(
   }
   const stampPath = "/stamps/" + batch.slice(2);
   const good: Record<string, unknown> = {
-    "/health": { status: "ok", version: "2.8.5" }, "/readiness": { status: "ok" },
+    "/health": { status: "ok", version: "2.8.5" }, "/readiness": { status: "ready" },
     "/addresses": { ethereum: owner }, "/peers": { peers: [{}] },
     "/chainstate": { block: 30, chainTip: 30 },
     [stampPath]: { ...v.bee.stamp, blockNumber: 20 },
@@ -130,7 +130,7 @@ function remoteCheckout(
     requests.push(url);
     const { origin, pathname } = new URL(url);
     const auth = new Headers(init.headers).get("authorization");
-    if (init.redirect !== "error" || init.credentials !== "omit" || init.cache !== "no-store" || !init.signal)
+    if (init.redirect !== "manual" || init.credentials !== "omit" || init.cache !== "no-store" || !init.signal)
       unsafe.push("request_policy");
     if (origin === site) {
       if (init.method !== "GET" || init.body || auth !== "Bearer " + token || !Object.hasOwn(good, pathname))
@@ -216,7 +216,8 @@ function remoteCheckout(
       assert.equal((await valid.json() as { funding: { review: { purchase: string } } }).funding.review.purchase, buy.data);
       for (const url of [a + "/", b + "/", site + "/addresses", site + "/chainstate"]) assert.ok(requests.includes(url));
       for (const [path, body] of [
-        ["/health", { status: "error" }], ["/readiness", () => new Response("private reply", { status: 503 })],
+        ["/health", { status: "error" }], ["/readiness", { status: "starting" }],
+        ["/readiness", () => new Response("private reply", { status: 503 })],
         ["/addresses", { ethereum: payer }], ["/peers", { peers: [] }],
         ["/chainstate", { block: 2, chainTip: 30 }], ["/chainstate", { block: 1, chainTip: 1 }],
         ["/addresses", () => Response.redirect("https://unexpected.invalid/")],

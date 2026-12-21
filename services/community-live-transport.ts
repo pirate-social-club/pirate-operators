@@ -2,6 +2,8 @@ import type { LiveBroadcastView, LivePublicationView } from "../packages/communi
 
 export interface LiveTransportUpload {
   readonly captureId?: string;
+  /** New encoders overlap requests for a contiguous sequence of segments. */
+  readonly orderedCapture?: boolean;
   readonly continuation?: import("./community-live-health.ts").LiveContinuation;
   readonly segmentTiming?: string;
   readonly broadcast: LiveBroadcastView;

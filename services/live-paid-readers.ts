@@ -111,7 +111,7 @@ export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<Live
   const root = endpoint.href.replace(/\/+$/, "");
   function read(signal: AbortSignal, path: string) {
     return fetchImpl(root + path, {
-      method: "GET", redirect: "error", credentials: "omit", cache: "no-store",
+      method: "GET", redirect: "manual", credentials: "omit", cache: "no-store",
       referrerPolicy: "no-referrer", signal,
       headers: nodeAuthToken ? { authorization: "Bearer " + nodeAuthToken } : {},
     }).then(r => jsonRecord(r, signal));
@@ -121,7 +121,8 @@ export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<Live
       ["/health", "/readiness", "/addresses", "/chainstate", "/peers"].map(path => read(signal, path)),
     );
     const ok = (v: unknown) => typeof v === "string" && v.toLowerCase() === "ok";
-    check(ok(health.status) && ok(ready.status));
+    // Bee 2.8.5 returns "ready" on /readiness and "ok" on /health.
+    check(ok(health.status) && (ok(ready.status) || ready.status === "ready"));
     check(typeof addresses.ethereum === "string" && addresses.ethereum.toLowerCase() === paidOwner);
     const { block, chainTip } = state;
     check(typeof block === "number" && Number.isSafeInteger(block) && block > 0 &&
@@ -167,7 +168,7 @@ export function livePaidReaders({
       check(methods.has(method) && !signal.aborted);
       const id = ++nextId;
       const response = await fetchImpl(url, {
-        method: "POST", redirect: "error", credentials: "omit", cache: "no-store",
+        method: "POST", redirect: "manual", credentials: "omit", cache: "no-store",
         referrerPolicy: "no-referrer", signal,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),

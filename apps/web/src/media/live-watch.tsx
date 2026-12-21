@@ -159,6 +159,9 @@ export function LiveWatchPage(props: {
       const player = new Hls({
         enableWorker: true,
         lowLatencyMode: true,
+        // Rounding the Unix timestamp and its MSE offset separately can put
+        // the opening keyframe just before zero. Keep it inside the append window.
+        timelineOffset: 0.000002,
         backBufferLength: 90,
         // The playlist comes from the Swarm feed, whose edge moves only once per feed write
         // (about 6 s on the public network), several segments at a time. Holding fewer than six

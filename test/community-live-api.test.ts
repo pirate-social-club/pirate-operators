@@ -2994,7 +2994,7 @@ test("a live-only playlist cannot finalize as replay until the closing playlist 
   }
 });
 
-test("packaged Live requires all five settings, hides Go live and refuses direct requests on partial config, reports privately, and keeps the community up", async () => {
+test("packaged Live requires all five settings, hides Go live and refuses direct requests on partial config, reports privately, and keeps the community up", async (t) => {
   const fixture = await startSwarmFixture();
   const community = await communityRuntime();
   let envToClose: CommunityEnv | undefined;
@@ -3519,6 +3519,87 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
     assert.equal(completeLogs.length, 0, "complete valid configuration must not log errors");
     await checkPaidOrders(selected, ports, hostAuth, otherAuth, ownerAuth,
       learner.address.toLowerCase(), context.communityId, waitFor);
+    await t.test("a committed host PUT stays retryable while a confirmed feed awaits admission", async (step) => {
+      // Exercise the mounted owner route, including its normal configured writer.
+      const capture = crypto.randomUUID();
+      const account = {
+        cookie: hostAuth.cookie, origin: hostAuth.origin,
+        "x-csrf-token": hostAuth["x-csrf-token"],
+      };
+      const headers = { ...account, "x-live-capture": capture };
+      const json = { ...account, "content-type": "application/json" };
+      const created = await callApp(completeEnv, "/api/live/setup", {
+        method: "POST", headers: json,
+        body: JSON.stringify({ requestId: "capture-admission-outage", title: "Admission recovery" }),
+      });
+      assert.equal(created.status, 201);
+      const { setup } = await created.json() as { setup: { id: string } };
+      const started = await callApp(completeEnv, `/api/live/setup/${setup.id}/go-live`, { method: "POST", headers });
+      assert.equal(started.status, 201);
+      const { broadcast } = await started.json() as { broadcast: { id: string; postId: string } };
+      const root = "/api/live/broadcast/" + broadcast.id;
+      const publicPath = "/api/public/live/" + broadcast.postId;
+      const put = (file: string, body: string, epoch: string = capture) => callApp(completeEnv, root + "/file/" + file, {
+        method: "PUT", body, headers: {
+          ...headers, "x-live-capture": epoch, "x-live-upload-order": "contiguous",
+          "content-type": "application/octet-stream", "content-length": String(new TextEncoder().encode(body).length),
+        },
+      });
+      const visible = async () => {
+        const feed = await callApp(completeEnv, "/api/feed");
+        assert.equal(feed.status, 200);
+        const { livePosts } = await feed.json() as { livePosts: Array<{ postId: string }> };
+        return livePosts.filter(row => row.postId === broadcast.postId).length;
+      };
+      const confirmed = async () => (await community.db.prepare(
+        "SELECT path FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=? AND status='confirmed' ORDER BY sequence",
+      ).bind(context.communityId, broadcast.id).all<{ path: string }>()).results.map(row => row.path);
+      const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n';
+      // Only the transition to public visibility fails. The media store,
+      // version journal, publisher and capture fences remain operational.
+      await community.db.prepare(
+        `CREATE TRIGGER hold_host_admission BEFORE UPDATE OF admission_state ON live_broadcasts
+         WHEN OLD.admission_state='preparing' AND NEW.admission_state='live'
+         BEGIN SELECT RAISE(ABORT,'admission temporarily unavailable'); END`,
+      ).run();
+      const first = ["init.m4s", "segment-1.m4s", "live.m3u8"];
+      try {
+        assert.equal((await put("init.m4s", "init")).status, 201);
+        assert.equal((await put("segment-1.m4s", "one")).status, 201);
+        assert.equal((await put("live.m3u8", playlist)).status, 201);
+        await waitFor(async () => (await confirmed()).includes("live.m3u8"), "playlist did not confirm");
+        assert.deepEqual(await confirmed(), first);
+        const stale = await put("segment-1.m4s", "one", crypto.randomUUID());
+        assert.equal(stale.status, 409);
+        assert.deepEqual(await stale.json(), { error: "live_capture_changed" });
+        assert.equal((await put("segment-1.m4s", "one")).status, 201);
+        const conflict = await put("segment-1.m4s", "replacement");
+        assert.equal(conflict.status, 409);
+        assert.deepEqual(await conflict.json(), { error: "live_media_conflict" });
+        assert.deepEqual(await confirmed(), first);
+        assert.equal((await callApp(completeEnv, publicPath)).status, 404);
+        assert.equal(await visible(), 0);
+      } finally {
+        await community.db.prepare("DROP TRIGGER hold_host_admission").run();
+      }
+      const status = await callApp(completeEnv, root, { headers: { cookie: hostAuth.cookie } });
+      assert.equal(status.status, 200);
+      const view = (await status.json() as { broadcast: { publication: { confirmedPlaylistUpdates: number } } }).broadcast;
+      assert.equal(view.publication.confirmedPlaylistUpdates, 1);
+      assert.equal((await callApp(completeEnv, publicPath)).status, 200);
+      assert.equal(await visible(), 1);
+      assert.equal((await put("live.m3u8", playlist + "#EXT-X-ENDLIST\n")).status, 201);
+      const ended = await callApp(completeEnv, root + "/end", { method: "POST", headers: { ...json, "x-live-capture": capture }, body: "{}" });
+      assert.equal(ended.status, 200);
+      assert.equal((await put("segment-1.m4s", "one")).status, 409);
+      const replay = await callApp(completeEnv, publicPath);
+      assert.equal(replay.status, 200);
+      const state = (await replay.json() as { broadcast: { state: string } }).broadcast.state;
+      assert.equal(state, "ended");
+      const paths = await confirmed();
+      assert.deepEqual(paths, [...first, "live.m3u8"]);
+      step.diagnostic(JSON.stringify({ schema: "live-admission-recovery/1", paths, state }));
+    });
   } finally {
     if (envToClose) configuredSwarmLiveTransport(envToClose)?.close();
     await community.dispose();
