@@ -1,4 +1,4 @@
-// Live watch status and error copy (English and unreviewed Arabic).
+// Live watch status and error copy (English and Arabic).
 // Kept beside live-watch.tsx so it stays in the lazy Live watch chunk.
 import {
   message,
@@ -22,15 +22,14 @@ const liveWatchEn = {
 
 export type LiveWatchStatusKey = keyof typeof liveWatchEn;
 
-// Unreviewed Arabic copy.
 const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   tryAgain: "حاول مرة أخرى",
   interrupted: "انقطع البث المباشر",
   loadingPost: "جارٍ تحميل منشور البث المباشر",
   ended: "انتهى البث المباشر",
-  replayNotReady: "إعادة التشغيل غير جاهزة بعد.",
-  replayUnavailable: "إعادة التشغيل غير متاحة",
-  replayEnded: "انتهت إعادة التشغيل هذه.",
+  replayNotReady: "إعادة البث غير جاهزة بعد.",
+  replayUnavailable: "إعادة البث غير متاحة",
+  replayEnded: "انتهت مدة إعادة البث.",
   postUnavailable: "منشور البث المباشر غير متاح",
   postLoadFailed: "تعذّر تحميل هذا المنشور هنا.",
   preparingVideo: "جارٍ تجهيز البث المباشر",

@@ -1,4 +1,4 @@
-// Playback error copy (English and unreviewed Arabic).
+// Playback error copy (English and Arabic).
 import {
   message,
   type LocaleCode,
@@ -18,14 +18,13 @@ const playbackEn = {
 
 export type PlaybackStatusKey = keyof typeof playbackEn;
 
-// Unreviewed Arabic copy.
 const playbackAr: MessageCatalog<PlaybackStatusKey> = {
   accessShort: "تعذّر التشغيل",
   accessDetail: "تعذّر تشغيل هذه الأغنية. حاول مرة أخرى.",
   audioShort: "تعذّر التشغيل",
   audioDetail: "تعذّر تحميل الصوت. أعد محاولة التشغيل.",
   blockedShort: "اضغط للتشغيل",
-  blockedDetail: "اضغط للتشغيل لبدء الأغنية.",
+  blockedDetail: "اضغط زر التشغيل لبدء الأغنية.",
   seekShort: "تعذّر الانتقال",
   seekDetail: "تعذّر الوصول إلى هذا الموضع. حاول مرة أخرى.",
 };

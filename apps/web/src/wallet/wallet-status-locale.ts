@@ -1,4 +1,4 @@
-// Reward wallet ErrorState and fixed failure notices (English and unreviewed Arabic).
+// Reward wallet ErrorState and fixed failure notices (English and Arabic).
 // Kept beside the reward wallet so it stays in the lazy rewards chunk.
 import {
   message,
@@ -36,8 +36,8 @@ const walletEn = {
 
 export type WalletStatusKey = keyof typeof walletEn;
 
-// Unreviewed Arabic copy. Keep untranslated action names verbatim where the
-// surrounding live screen is still English.
+// Keep untranslated action names verbatim where the surrounding live screen
+// is still English.
 const walletAr: MessageCatalog<WalletStatusKey> = {
   tryAgain: "حاول مرة أخرى",
   unavailableTitle: "المحفظة غير متاحة",
@@ -45,23 +45,23 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   signInAgain: "سجّل الدخول مرة أخرى",
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
   rewardUnavailable: "لم تعد هذه المكافأة متاحة للمطالبة بها.",
-  openingRecovery: "لم يُفتح ذلك. اضغط على Claim مرة أخرى بعد قليل.",
+  openingRecovery: "تعذّر الفتح. اضغط على Claim مرة أخرى بعد لحظات.",
   networkRefresh:
     "تعذّر تحديث محفظتك. تحقّق من اتصالك وحاول مرة أخرى.",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
-  stepFailed: "تعذّر إكمال هذه الخطوة. حدّث الصفحة للتحقّق مرة أخرى.",
-  verificationPending: "التحقّق لا يزال معلّقًا. تبقى أرباحك محفوظة.",
+  stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
+  verificationPending: "لا يزال التحقّق قيد الانتظار. تبقى مكافأتك محفوظة.",
   verificationCheckFailed:
-    "تعذّر التحقّق من حالة المسح. تبقى أرباحك محفوظة. اضغط على Check palm scan لاستئناف التحقّق نفسه.",
+    "تعذّر التحقّق من حالة المسح. تبقى مكافأتك محفوظة. اضغط على Check palm scan لاستئناف عملية التحقّق نفسها.",
   subjectConflict:
     "مسح راحة اليد هذا مرتبط بحساب مكافآت آخر. يبقى مبلغك محفوظًا؛ تواصل مع الدعم.",
   verificationExpired:
-    "انتهت صلاحية التحقّق. تبقى أرباحك محفوظة. اضغط على Claim مرة أخرى.",
+    "انتهت صلاحية التحقّق. تبقى مكافأتك محفوظة. اضغط على Claim مرة أخرى.",
   palmLinkIncomplete:
-    "رابط التحقّق من راحة اليد هذا غير مكتمل. اضغط على Claim للبدء من جديد.",
+    "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
-    "تعذّر استخدام مسح راحة اليد للمطالبة بعد. حاول التحقّق مرة أخرى.",
+    "لا يمكن استخدام مسح راحة يدك للمطالبة بالمكافأة بعد. حاول التحقّق مرة أخرى.",
   amountHeldSupport: "يبقى مبلغك محفوظًا؛ تواصل مع الدعم.",
 };
 
