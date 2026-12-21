@@ -34,7 +34,7 @@ function healthy(): LiveIssuer {
     owner: order.owner, healthy: true, peers: 2, syncedBlock: 30,
     stamp: {
       batchID: batch.slice(2), exists: true, usable: true, immutableFlag: true,
-      depth: 21, bucketDepth: 16, batchTTL: 604800, utilization: 16, utilizationRatio: 0.5,
+      depth: 21, bucketDepth: 16, batchTTL: 345600, utilization: 16, utilizationRatio: 0.5,
     },
   };
 }
@@ -281,6 +281,53 @@ test("issuer outage leaves a pinnable claim and a pinned retry samples again", a
   assert.deepEqual(batches, Array(3).fill(batch.slice(2)));
 });
 
+test("only both providers can prove that a stamp missing from Bee has expired", async () => {
+  // Tuple and calls as read from both providers at the recorded expiry on December 20.
+  const word = (n: bigint) => n.toString(16).padStart(64, "0");
+  const normalized = 0x6be752001n, owner = BigInt(order.owner);
+  const stored = (balance: bigint, holder = owner) =>
+    "0x" + [holder, 21n, 16n, 1n, balance, 20n].map(word).join("");
+  const removed = "0x" + word(0n).repeat(6);
+  const { state, source, calls } = fixture();
+  type View = { batch: unknown; out: bigint };
+  async function observed(a: View, b: View = a) {
+    state.view = (url, c) => {
+      if (c.method !== "eth_call") return answer(c);
+      const { to, data } = c.params[0] as { to: string; data: string };
+      assert.equal(to, buy.to);
+      assert.equal(c.params[1], "0x15", "the expiry is read at the finalized block");
+      const view = url === left ? a : b;
+      if (data === toFunctionSelector("currentTotalOutPayment()")) return "0x" + word(view.out);
+      assert.equal(data, toFunctionSelector("batches(bytes32)") + batch.slice(2));
+      return view.batch;
+    };
+    const s = await source.observe(order, pin);
+    assert.ok(s);
+    return validate(order, s).state;
+  }
+  state.issuer = async () => null;
+  const expired = { batch: stored(normalized), out: normalized };
+  assert.equal(await observed(expired), "paid_short");
+  assert.equal(await observed({ batch: removed, out: normalized }), "paid_short");
+  const funded = { batch: stored(normalized), out: normalized - 1n };
+  for (const [a, b] of [
+    [funded],
+    [{ batch: stored(normalized + 1n), out: normalized }],
+    [{ batch: removed, out: normalized - 1n }],
+    [{ batch: stored(normalized, BigInt(order.payer)), out: normalized }],
+    [{ batch: "0x", out: normalized }],
+    [expired, funded],
+    [funded, expired],
+    [expired, { batch: removed, out: normalized }],
+    [expired, { batch: null, out: normalized }],
+  ] as [View, View?][]) assert.equal(await observed(a, b), "paid_hold");
+  // A stamp Bee still reports is judged by that reading alone.
+  state.issuer = async () => healthy();
+  calls.length = 0;
+  assert.equal(await observed(expired), "claimable");
+  assert.ok(!calls.some((c) => c.method === "eth_call"));
+});
+
 test("a local change during pinning cannot reuse the initial ready view", async () => {
   const { state, source, batches } = fixture();
   const initial = healthy();
@@ -303,7 +350,7 @@ test("a local change during pinning cannot reuse the initial ready view", async 
   assert.deepEqual(batches, Array(6).fill(batch.slice(2)));
 });
 
-test("a block boundary during pinning preserves readiness without relaxing the seven-day minimum", async () => {
+test("a block boundary during pinning preserves readiness without relaxing the minimum", async () => {
   const { state, source } = fixture();
   const first = healthy();
   first.stamp.batchTTL += 5;
