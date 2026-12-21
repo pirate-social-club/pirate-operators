@@ -238,7 +238,12 @@ export async function verifySharedListeners(p: PublicIngress, pid: number) {
     assert(/^CapPrm:\s*0+$/m.test(status) && /^CapEff:\s*0+$/m.test(status),
       "shared_ingress_child_capabilities_refused");
   }
-  const pending = new Set([p.httpPort, p.httpsPort]);
+  assert(await ownsIngressListeners(p, pid, [p.httpPort, p.httpsPort]), "shared_ingress_listener_not_owned");
+}
+
+export async function ownsIngressListeners(p: PublicIngress, pid: number, ports: readonly number[]) {
+  const proc = "/proc/" + pid;
+  const pending = new Set(ports);
   const sockets = new Set<string>();
   for (const fd of await readdir(proc + "/fd")) {
     try {
@@ -261,7 +266,7 @@ export async function verifySharedListeners(p: PublicIngress, pid: number) {
       pending.delete(Number.parseInt(port, 16));
     }
   }
-  assert(pending.size === 0, "shared_ingress_listener_not_owned");
+  return pending.size === 0;
 }
 
 /** Process creation alone does not prove which leaf Caddy actually selected.
