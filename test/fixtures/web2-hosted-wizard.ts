@@ -109,6 +109,7 @@ export async function hostedWizardFixture(
     holdRegistration?: boolean;
     invalidDeployment?: boolean;
     publishing?: boolean;
+    ordinaryPublishing?: boolean;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
     signingOrigin?:string;
@@ -754,7 +755,7 @@ export async function hostedWizardFixture(
       notice,
       hostInstallationId:hostInstallationId,
       ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),
-      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
+      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,...(options.ordinaryPublishing ? {} : {initialSetup:true}),send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),
       deployment: options.invalidDeployment
         ? { ...hostDeployment, ipfsGateways: [] }

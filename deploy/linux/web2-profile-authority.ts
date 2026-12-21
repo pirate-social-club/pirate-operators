@@ -244,6 +244,7 @@ export function ownWeb2ChainAuthority(
     : undefined;
   const result = {
     ...input,
+    initialSetup: input.initialSetup === true,
     deployment: structuredClone(input.deployment),
     registrar: address(input.registrar),
     ...(privatePracticeRevision ? { privatePracticeRevision } : {}),

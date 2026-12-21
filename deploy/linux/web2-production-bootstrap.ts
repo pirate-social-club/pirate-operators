@@ -432,10 +432,6 @@ export async function createProductionWeb2BootstrapInputs(
             baseContentTransport,
           )
         : baseContentTransport;
-    const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
-      cache: configurationBytes,
-      now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
-      deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
     const activationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-publishing-activation.json");
     const privatePracticeActivationFile = join(dirname(cfg.bindingPolicy.body.currentAdmissionFile), "web2-private-practice-activation.json");
     const originalPath = join(bindingPolicy.bindingDirectory, "web2-original.json");
@@ -447,6 +443,14 @@ export async function createProductionWeb2BootstrapInputs(
         throw error;
       }
     };
+    const installed = await readOriginalPlan();
+    const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
+      // An existing safe record and every later generation keep safe.
+      initialSetup: bindingPolicy.generation === 1 && (!installed || (
+        installed.generation === 1 && "includedBlock" in installed.enrollment)),
+      cache: configurationBytes,
+      now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
+      deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
     const resolvePrivatePracticeRevision = async (draftForPending?: LinuxWeb2Draft) => {
       if (bindingPolicy.privatePractice) {
         return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
@@ -467,7 +471,7 @@ export async function createProductionWeb2BootstrapInputs(
           privatePracticeActivationFile,
           privatePracticeTemplate: bindingPolicy.privatePracticeTemplate,
           draft: linuxWeb2DraftFrom(candidateDraft),
-          chain: { ...chain, initialSetup: bindingPolicy.generation === 1 },
+          chain,
         });
         return pending?.revisionBinding;
       }
@@ -589,7 +593,7 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined);
       const authority = await authenticateWeb2InstallEnrollment(
         { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          initialSetup: bindingPolicy.generation === 1 && (!plan || plan.generation === 1) },
+          initialSetup: chain.initialSetup && (!plan || (plan.generation === 1 && "includedBlock" in plan.enrollment)) },
         draft,
       );
       insist(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required", 409);
@@ -769,7 +773,7 @@ export async function createProductionWeb2BootstrapInputs(
       const activePpRev = await resolvePrivatePracticeRevision();
       return authenticateWeb2InstallEnrollment(
         { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          initialSetup: initialSetup && bindingPolicy.generation === 1 },
+          initialSetup: initialSetup && chain.initialSetup },
         draft,
       );
     };

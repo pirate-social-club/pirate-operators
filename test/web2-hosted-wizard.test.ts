@@ -49,6 +49,25 @@ test("a stalled safe head allows canonical setup, but no spending or replay afte
   t.diagnostic(JSON.stringify({ registration: op.transactionHash, frozen: String(frozen), live: true, sends: 1 }));
 });
 
+test("publishing without first-install authority waits for the original safe receipt", async (t) => {
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, ordinaryPublishing: true });
+  t.after(() => f.close());
+  await f.holdSafe();
+  const prepared = await f.prepare();
+  await f.send("authorize", { signature: await f.sign(prepared.challenge!) });
+  await f.install();
+  await f.mine();
+  const registered = await f.send("registration-status", {});
+  assert.equal(registered.enrollment?.operations[0]?.state, "consumed");
+  const options = { ownerWallet: f.prepareInput.controller, rolesReviewed: true };
+  const pending = await f.post("publishing-prepare", options);
+  assert.equal(pending.status, 503);
+  assert.equal((await f.state()).publishing, null);
+  f.releaseSafe();
+  assert.equal((await f.post("publishing-prepare", options)).status, 200);
+  assert.equal(f.broadcasts(), 1);
+});
+
 test("a fork removing the included registration blocks publishing without a replacement send", async (t) => {
   const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
   t.after(() => f.close());

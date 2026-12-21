@@ -64,13 +64,27 @@ export async function readPinnedManagedCommunity(
     nonce: tx.nonce, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
   insist(original.transactionHash === r.registrationOriginal.transactionHash, "managed_registration_original_changed", 409);
-  // Setup can attach the initial selection. Never share its checkpoint
-  // with recognition, reservations or any other settled service reader.
-  const tag = options?.initialSetup ? "latest" : "safe";
+  const policy = { now: () => BigInt(Math.floor(Date.now() / 1000)),
+    maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) };
+  // Only initial setup can use inclusion. Once a fresh safe head covers
+  // this receipt, use the normal verified history. A failed Directory
+  // check never falls back to a different head or a previous result.
+  const initial = options?.initialSetup === true ? await Promise.all([
+    observeWeb2Registration(client, original, "latest"),
+    client.getBlock({ blockTag: "safe" }).catch(() => null),
+  ]) : null;
+  let provisional = false;
+  if (initial) {
+    const [included, safe] = initial;
+    insist(included.status === "consumed", "managed_registration_not_safe", 503);
+    const now = policy.now();
+    provisional = !safe || safe.number == null || safe.number < included.receipt.blockNumber ||
+      safe.timestamp > now || now - safe.timestamp > policy.maxSafeBlockAgeSeconds;
+  }
   const [observedResult, readResult] = await Promise.allSettled([
-    observeWeb2Registration(client, original, tag),
-    readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes, options?.initialSetup ? undefined : directoryCheckpoints, tag),
+    initial?.[0] ?? observeWeb2Registration(client, original),
+    readWeb2Community(client, p, policy, communityIpfsTransport(d), configurationBytes,
+      provisional ? undefined : directoryCheckpoints, provisional ? "latest" : "safe"),
   ]);
   if (observedResult.status === "rejected") throw observedResult.reason;
   insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);

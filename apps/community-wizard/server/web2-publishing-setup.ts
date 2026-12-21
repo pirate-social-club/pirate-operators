@@ -186,13 +186,14 @@ export async function createWeb2PublishingSetup(
       }
       return { revision, activation: resolved?.activation };
     };
+    const initialSetup = chain.initialSetup === true && !options?.renewal;
     const { revision: ppRev, activation } = await resolveRevision();
     const effectiveChain = ppRev
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
       : chain;
     await (input.publishing.authenticateEnrollment
-      ? input.publishing.authenticateEnrollment(draft, !options?.renewal)
-      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup: !options?.renewal }, draft));
+      ? input.publishing.authenticateEnrollment(draft, initialSetup)
+      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup }, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&
@@ -236,7 +237,7 @@ export async function createWeb2PublishingSetup(
         chain.send,
         chain.cache,
         undefined,
-        options?.renewal ? "safe" : "latest",
+        initialSetup ? "latest" : "safe",
       );
       if (options?.renewal && activation)
         insist(
@@ -294,7 +295,7 @@ export async function createWeb2PublishingSetup(
       scope,
       selected,
       verification: {
-        setup: !options?.renewal,
+        setup: initialSetup,
         client: chain.client,
         currentConfiguration,
         now: input.now,
