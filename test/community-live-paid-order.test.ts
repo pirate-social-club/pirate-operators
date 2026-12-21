@@ -1,0 +1,1215 @@
+// Integration companion to community-live-api.test.ts. Synthetic session, receipt and Bee wire.
+// No fixed stamp, provider account, payment, chain client or application overrides.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
+import { keccak256, toHex, type Hex } from "viem";
+import { LIVE_BROADCAST_VERSION, type LiveBroadcastView } from "../packages/community/live.ts";
+import type { LiveStartAdmission } from "../services/community-live-start.ts";
+import type { HostCapture } from "../services/community-live-health.ts";
+
+const bytes = (s: string) => new TextEncoder().encode(s);
+const sha = (v: Uint8Array) => createHash("sha256").update(v).digest("hex");
+const word = (s: string) => "0x" + sha(bytes(s));
+const origin = "https://paid-bee.invalid";
+const hostWallet = "0x" + "11".repeat(20), owner = "0x" + "22".repeat(20), payer = "0x" + "33".repeat(20);
+const order = word("order");
+const batch = keccak256(("0x" + payer.slice(2).padStart(64, "0") + order.slice(2)) as Hex);
+const index = (n: number) => n.toString(16).padStart(16, "0");
+const time = (n: number) => new Date(1_800_000_000_000 + 2_000*n).toISOString();
+const segment = (n: number) => "segment-" + n + ".m4s";
+const manifest = (n: number, end = false) =>
+  '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n' +
+  Array.from({length:n}, (_,i) => "#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:" + time(i+1) + "\n" + segment(i+1) + "\n").join("") +
+  (end ? "#EXT-X-ENDLIST\n" : "");
+function latch() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+async function until(condition: () => boolean | Promise<boolean>) {
+  const limit = Date.now() + 12_000;
+  while (!(await condition())) {
+    assert.ok(Date.now() < limit, "publication did not reach the required state");
+    await pause(15);
+  }
+}
+
+// Wire format as in harness/live-demo.ts. Exercise the SDK's file, SOC and
+// specific-index reads. Fail closed on any unrecognized HTTP request.
+function beeFixture() {
+  const files = new Map<string, Uint8Array>(), chunks = new Map<string, Uint8Array>();
+  const feeds: Uint8Array[] = [], started: string[] = [], ack: string[] = [];
+  const history: string[] = [];
+  const control = {
+    beforeFile: async (_digest: string) => {},
+    beforeFeedAck: async (_index: number) => {},
+    soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
+    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, hideChunks:false,
+  };
+  const missing = () => Response.json({ message:"not found", code:404 }, {status:404});
+  const send: typeof fetch = async (resource, init) => {
+    const request = new Request(resource, init);
+    const url = new URL(request.url);
+    const refuse = (): never => { control.unexpected++; throw new Error("outside Bee fixture"); };
+    if (url.origin !== origin) return refuse();
+    if (request.method === "POST") {
+      if (request.headers.get("swarm-postage-batch-id")?.replace(/^0x/,"") !== batch.slice(2)) {
+        control.badBatch++;
+        return refuse();
+      }
+      const body = new Uint8Array(await request.arrayBuffer());
+      const reference = sha(body);
+      if (url.pathname === "/bzz") {
+        started.push(reference);
+        control.active++;
+        control.peak = Math.max(control.peak, control.active);
+        try {
+          await control.beforeFile(reference);
+          files.set(reference, body);
+          ack.push(reference);
+        } finally { control.active--; }
+      } else if (url.pathname.startsWith("/soc/")) {
+        const [, , signer, id] = url.pathname.split("/");
+        const signature = (url.searchParams.get("sig") ?? "").replace(/^0x/, "");
+        if (!signer || !id || !/^[a-f0-9]{130}$/i.test(signature)) return refuse();
+        const address = keccak256(("0x" + id + signer) as Hex).slice(2);
+        // Keep the caller's signal alive through a delayed reply. The
+        // temporary Request can be collected after its body has been read.
+        return control.soc(init?.signal ?? request.signal,async()=>{
+          if (chunks.has(address)) return refuse();
+          chunks.set(address, new Uint8Array(Buffer.concat([Buffer.from(id+signature,"hex"),body])));
+          const payload = body.slice(8);
+          feeds.push(payload);
+          const text = new TextDecoder().decode(payload);
+          const rendered = text.startsWith("#EXTM3U") ? text :
+            new TextDecoder().decode(files.get(JSON.parse(text).reference));
+          history.push(rendered);
+          await control.beforeFeedAck(feeds.length - 1);
+          return Response.json({ reference }, {status:201});
+        });
+      } else return refuse();
+      return Response.json({ reference }, { status:201 });
+    }
+    if (request.method !== "GET") return refuse();
+    if (url.pathname.startsWith("/feeds/")) {
+      const payload = feeds.at(-1);
+      if (!payload) return missing();
+      return new Response(payload.slice(), {headers:{
+        "content-type":"application/octet-stream", "swarm-feed-index":index(feeds.length-1),
+        "swarm-feed-index-next":index(feeds.length),
+      }});
+    }
+    const [, kind, key] = url.pathname.split("/");
+    if ((kind !== "bzz" && kind !== "chunks") || !key) return refuse();
+    if (kind === "chunks") {
+      control.exactReads++;
+      if (control.hideChunks) return missing();
+    }
+    const value = (kind === "bzz" ? files : chunks).get(key);
+    return value ? new Response(value.slice(), {headers:{"content-type":"application/octet-stream"}}) : missing();
+  };
+  return { files, feeds, history, control, send, started, ack };
+}
+
+// Install the fixture before loading Bee. Even a module that caches fetch
+// must dispatch to the current test's isolated ledger or refuse.
+let active: ReturnType<typeof beeFixture> | undefined;
+const denyOutsideFixture: typeof fetch = (...args) => {
+  if (!active) throw new Error("no Bee fixture");
+  return active.send(...args);
+};
+async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, observe: (db:D1Database)=>D1Database = db=>db) {
+  const bee = beeFixture();
+  const originalFetch = globalThis.fetch;
+  assert.equal(active,undefined);
+  active = bee;
+  globalThis.fetch = denyOutsideFixture;
+  const pending = new Set<Promise<unknown>>();
+  const release: (()=>void)[] = [];
+  const close: (()=>void)[] = [];
+  let dispose: (()=>Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      for (const done of release) done();
+      for (const stop of close) stop();
+      await Promise.allSettled([...pending]);
+      await dispose?.();
+      assert.equal(bee.control.badBatch,0);
+      assert.equal(bee.control.unexpected,0);
+    } finally { active=undefined; globalThis.fetch=originalFetch; }
+  });
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const { checkedPurchase } = await import("../services/community-live-start.ts");
+  const { communityRuntime } = await import("./community-runtime.ts");
+  const runtime = await communityRuntime({profiles:true});
+  dispose = async () => { await runtime.dispose(); };
+  const db = observe(runtime.db), media = beforePut ? new Proxy(runtime.media, {
+    get(bucket,key) {
+      if(key==="put") return async (...args:Parameters<R2Bucket["put"]>)=>{
+        await beforePut(args[0]);
+        return bucket.put(...args);
+      };
+      const property=Reflect.get(bucket,key);
+      return typeof property==="function" ? property.bind(bucket) : property;
+    },
+  }) : runtime.media;
+  const now = Date.now();
+  const binding = {communityId:word("community"), setupId:"", accountId:crypto.randomUUID(), hostWallet};
+  const receipt:LiveStartAdmission={owner, async read(scope) {
+    assert.deepEqual(scope,binding);
+    return {chainId:100,finalized:true,community:scope.communityId,setup:keccak256(toHex(JSON.stringify(
+      [scope.communityId,scope.setupId]))),accountId:scope.accountId,hostWallet,owner,payer,order,
+      total:"1",tx:word("transaction"),batch,verifiedAt:now,observedAt:now,fundedUntilMs:now+3_600_000};
+  }};
+  const config = {paidOwner:owner,hostWallet,nodeUrl:origin,gatewayUrl:origin,feedPrivateKey:sha(bytes("public test fixture only"))};
+  function worker() {
+    const transport = createSwarmLiveTransport(db,media,config,{
+      recoverOnStart:false,waitUntil(p){pending.add(p);void p.then(()=>pending.delete(p),()=>pending.delete(p));},
+    });
+    close.push(()=>transport.close());
+    return transport;
+  }
+  const transport = worker();
+  const { communityLiveApi } = await import("../services/community-live.ts");
+  const { hashText } = await import("../packages/community/common.ts");
+  const context={communityId:binding.communityId as Hex,origin:"https://community.invalid"};
+  const session=sha(bytes("test session")),csrf=sha(bytes("test csrf")),bindingId=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)")
+      .bind(binding.accountId,word("author"),now),
+    db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) "+
+      "VALUES(?,?,'moss',6343,?,?)").bind(bindingId,binding.accountId,hostWallet,now),
+    db.prepare("INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) "+
+      "VALUES(?,?,?,?,?,?,?)").bind(hashText(session),binding.communityId,context.origin,binding.accountId,bindingId,csrf,now+3600000),
+  ]);
+  const env={DB:db,MEDIA:media,LIVE_HOST_WALLET:hostWallet,LIVE_PAID_OWNER:owner,
+    LIVE_SWARM_NODE_URL:origin,LIVE_SWARM_GATEWAY_URL:origin,LIVE_SWARM_FEED_PRIVATE_KEY:config.feedPrivateKey};
+  const capture=crypto.randomUUID();
+  const reply=(value:unknown,status=200)=>Response.json(value,{status});
+  const authority=(liveTransport:typeof transport)=>async()=>({
+    get config(): never { throw new Error("unexpected config access"); }, ports:{liveTransport},
+  });
+  const headers={origin:context.origin,cookie:"__Host-community_session="+session,
+    "x-csrf-token":csrf,"content-type":"application/json"};
+  const setup=await communityLiveApi(new Request(context.origin+"/api/live/setup",{
+    method:"POST",headers,body:JSON.stringify({requestId:crypto.randomUUID(),title:"fixture"}),
+  }),env,context,reply,authority(worker()),Date.now,receipt);
+  assert.ok(setup);
+  assert.equal(setup.status,201);
+  binding.setupId=(await setup.json() as {setup:{id:string}}).setup.id;
+  const paidAdmission=await checkedPurchase(receipt,binding,Date.now);
+  const go=()=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
+    method:"POST",headers:{...headers,"x-live-capture":capture},
+  }),env,context,reply,authority(worker()),Date.now,receipt);
+  const created=await go();
+  assert.ok(created);
+  assert.equal(created.status,201);
+  const view=(await created.json() as {broadcast:LiveBroadcastView}).broadcast;
+  assert.equal(view.mediaTransport,"swarm");
+  assert.equal(view.schema,LIVE_BROADCAST_VERSION);
+  assert.ok(!("paidAdmission" in view) && !("hostCapture" in view));
+  const id=view.id,scope=[view.communityId,id] as const;
+  const retry=await go();
+  assert.ok(retry);
+  assert.equal(retry.status,200);
+  assert.equal((await retry.json() as {broadcast:LiveBroadcastView}).broadcast.id,id);
+  assert.equal(bee.started.length+bee.feeds.length,0);
+  async function state(){
+    const r=await db.prepare("SELECT revision,admission_state,broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+      .bind(...scope).first<{revision:number;admission_state:string;broadcast_json:string}>();
+    assert.ok(r);
+    const current=JSON.parse(r.broadcast_json) as LiveBroadcastView & {paidAdmission:typeof paidAdmission;hostCapture:HostCapture};
+    assert.deepEqual(current.paidAdmission,paidAdmission);
+    return {revision:r.revision,admission:r.admission_state,current};
+  }
+  const journal=async()=> (await transport.journal!(view)).events;
+  // Direct route calls use the stock account lookup, origin, CSRF, paid binding,
+  // capture fence, base object put, journal and admission. No HTTP server.
+  async function route(suffix:string,content:string,port:typeof transport,epoch:string,headers:Record<string,string>={}) {
+    const upload=suffix.startsWith("/file/");
+    const request=new Request(context.origin+"/api/live/broadcast/"+id+suffix,{
+      method:upload?"PUT":"POST",body:content,headers:{
+        origin:context.origin,cookie:"__Host-community_session="+session,"x-csrf-token":csrf,
+        "content-length":String(bytes(content).length),"x-live-capture":epoch,
+        "content-type":upload?"application/octet-stream":"application/json",...headers,
+      }});
+    const response=await communityLiveApi(request,env,context,reply,authority(port));
+    assert.ok(response);
+    assert.equal(response.status,upload?201:200);
+    const result=await response.json() as {broadcast?:LiveBroadcastView};
+    if(upload) assert.deepEqual(result,{stored:true});
+    return result;
+  }
+  async function put(path:string,content=path,port=transport,epoch:{id:string}={id:capture},at=Date.now()){
+    const n=Number(/^segment-(\d+)\.m4s$/.exec(path)?.[1]);
+    await route("/file/"+path,content,port,epoch.id,{
+      "x-live-capture-completed-at-ms":String(at),...(n?{"x-live-segment-timing":"2,"+time(n)}:{})});
+  }
+  const play=(n:number,end=false)=>put("live.m3u8",manifest(n,end));
+  const gate=()=>{
+    const g=latch();
+    const timer=setTimeout(g.release,15_000);
+    const done=()=>{clearTimeout(timer);g.release();};
+    release.push(done);
+    return {promise:g.promise,release:done};
+  };
+  async function drain(){
+    await until(()=>!pending.size);
+    await transport.drain(view);
+    await until(()=>!pending.size);
+  }
+  async function interrupt(age:number) {
+    await db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+      "WHERE community_id=? AND broadcast_id=? AND admission_state='live'").bind(Date.now()-age,...scope).run();
+    return state();
+  }
+  assert.equal((await state()).admission,"preparing");
+  const { withInstalledPaidLive } = await import("../services/live-paid-runtime.ts");
+  function installed(rejectRegistration=false){
+    type Installed=Parameters<typeof withInstalledPaidLive>;
+    const jobs:Promise<unknown>[]=[];
+    const ctx={ waitUntil(p:Promise<unknown>) {
+      if (rejectRegistration) throw new Error("fixture registration refused");
+      jobs.push(p);
+      pending.add(p);
+      void p.then(()=>pending.delete(p),()=>pending.delete(p));
+    }};
+    const requestEnv={...env,LIVE_PAID_RPC_A:"https://rpc-a.invalid",LIVE_PAID_RPC_B:"https://rpc-b.invalid",
+      LIVE_WAIT_UNTIL:(p:Promise<unknown>)=>ctx.waitUntil(p)};
+    const ports=withInstalledPaidLive("/api/live/broadcast/"+id+"/file/",requestEnv as unknown as Installed[1],
+      {} as Installed[2],()=>({} as ReturnType<Installed[3]>),async()=>{throw new Error("unexpected issuer read");});
+    const writer=ports.releaseRuntime?.({} as Parameters<Installed[3]>[0]).liveTransport;
+    assert.ok(writer);
+    close.push(()=>writer.close());
+    return {writer,jobs};
+  }
+  async function recoverScheduled(){
+    const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
+    try { await cold.recover(); } finally { cold.close(); }
+  }
+  return {recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
+}
+const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
+const uri = (content:string) => origin+"/bzz/"+sha(bytes(content))+"/";
+
+type Fixture = Awaited<ReturnType<typeof start>>;
+const digest = (n:number) => sha(bytes(segment(n)));
+const render = (source:string) => source.replace(/init\.m4s|segment-\d+\.m4s/g, uri);
+const snapshots = async (f:Fixture) => (await f.journal()).filter(r=>r.kind==="playlist");
+async function checkVersion(f:Fixture, row:{sequence:number;path:string;ingestSha256?:string}, content:string) {
+  const key = "live/"+f.view.communityId+"/broadcast/"+f.view.id+"/swarm-version/"+
+    String(row.sequence).padStart(8,"0")+"/"+row.path;
+  const object = await f.media.get(key);
+  assert.ok(object);
+  assert.equal(await object.text(),content);
+  assert.equal(object.customMetadata?.ingestsha256,sha(bytes(content)));
+  assert.equal(row.ingestSha256,sha(bytes(content)));
+  if (row.path.startsWith("segment-")) assert.equal(object.customMetadata?.orderedsegment,"1");
+}
+async function replay(f:Fixture, expected:string, capture:string=f.capture) {
+  const cold = f.worker();
+  const result=await f.route("/end","{}",cold,capture);
+  assert.equal(result.broadcast?.state,"ended");
+  assert.equal((await f.state()).admission,"ended");
+  const actual = await cold.readPlaylist(f.view);
+  assert.deepEqual(actual,bytes(expected));
+  const latest = (await snapshots(f)).at(-1)!;
+  assert.equal(latest.status,"confirmed");
+  assert.equal(latest.feedIndex,index(f.bee.feeds.length-1));
+  assert.equal(latest.payloadSha256,sha(f.bee.feeds.at(-1)!));
+  const seal=await f.db.prepare("SELECT final_sequence,final_feed_index,final_payload_sha256 FROM live_swarm_publications "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).first();
+  assert.deepEqual({...seal},{final_sequence:latest.sequence,final_feed_index:latest.feedIndex,
+    final_payload_sha256:latest.payloadSha256});
+  assert.ok(f.bee.control.exactReads>0);
+}
+
+test("paid publication: 5.5 s Bee media delay, reversed ACKs and absent intermediate playlist",async t=>{
+  const f=await start(t), hold=f.gate();
+  await f.put("init.m4s");
+  await f.drain();
+  const {bee}=f;
+  bee.control.beforeFile=async key=>{
+    if(key===digest(1)) await Promise.all([hold.promise,pause(5500)]);
+  };
+  await f.put(segment(1));
+  await until(()=>bee.started.includes(digest(1)));
+  await f.play(1);
+  await f.put(segment(2));
+  await f.put(segment(3));
+  await f.play(3); // The browser never emitted a playlist through 2.
+  await until(async()=> (await f.journal()).filter(r=>r.kind==="media" && r.status==="confirmed").length===3);
+  assert.ok(bee.control.peak>=2 && bee.control.peak<=8);
+  assert.equal(bee.ack.includes(digest(1)),false);
+  assert.equal(bee.feeds.length,0);
+  assert.equal((await f.state()).admission,"preparing");
+  hold.release();
+  await f.drain();
+  assert.equal(bee.ack.at(-1),digest(1));
+  assert.deepEqual(bee.history,[render(manifest(3))]);
+  assert.deepEqual((await snapshots(f)).map(r=>[r.status,r.feedIndex]),[["skipped",undefined],["confirmed",index(0)]]);
+  assert.equal((await f.state()).admission,"live");
+  await f.play(3,true);
+  await f.drain();
+  await replay(f,render(manifest(3,true)));
+  assert.deepEqual(await f.transport.readMedia(f.view,segment(2)),bytes(segment(2)));
+  assert.equal(bee.started.length,4);
+  assert.equal(bee.feeds.length,2);
+  await assert.rejects(f.put(segment(4)),errorCode("live_broadcast_ended"));
+});
+
+test("paid feed: lost SOC response preserves intent while later unslotted snapshots coalesce",async t=>{
+  const f=await start(t), blocked=f.gate();
+  const {bee}=f;
+  bee.control.beforeFeedAck=async slot=>{
+    if(slot===0){await blocked.promise;throw new Error("fixture_lost_soc_reply");}
+  };
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await until(()=>bee.feeds.length===1);
+  const first=(await snapshots(f))[0]!;
+  assert.equal(first.status,"uploading");
+  assert.equal(first.feedIndex,index(0));
+  assert.equal(first.payloadSha256,sha(bee.feeds[0]!));
+  await f.put(segment(2));
+  await f.play(2);
+  await f.put(segment(3));
+  await f.put(segment(4));
+  await f.play(4);
+  await until(async()=> (await f.journal()).filter(r=>r.kind==="media" && r.status==="confirmed").length===5);
+  assert.equal(bee.feeds.length,1);
+  assert.equal((await f.state()).admission,"preparing");
+  blocked.release();
+  await f.drain();
+  assert.ok(bee.control.exactReads>=1);
+  assert.deepEqual(bee.history,[render(manifest(1)),render(manifest(4))]);
+  const rows=await snapshots(f);
+  assert.deepEqual(rows.map(r=>[r.status,r.feedIndex]),[
+    ["confirmed",index(0)],["skipped",undefined],["confirmed",index(1)]]);
+  assert.equal(rows[0]!.payloadSha256,first.payloadSha256);
+  assert.equal((await f.state()).admission,"live");
+  await Promise.all(rows.map((row,i)=>checkVersion(f,row,manifest([1,2,4][i]!))));
+});
+
+test("paid D1 admission: reordered requests, idempotent retries and immutable winning versions",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.drain();
+  const second=f.put(segment(2),segment(2),f.worker());
+  void second.catch(()=>{});
+  await pause(100);
+  assert.equal((await f.journal()).length,1);
+  await f.put(segment(1));
+  await second;
+  await f.drain();
+  const media=await f.journal();
+  assert.deepEqual(media.map(r=>r.path),["init.m4s",segment(1),segment(2)]);
+  assert.ok(media[1]!.sequence<media[2]!.sequence);
+  await f.put(segment(2));
+  await assert.rejects(f.put(segment(2),"changed"),errorCode("live_media_conflict"));
+  await assert.rejects(f.put(segment(7)),errorCode("live_media_order"));
+  await assert.rejects(f.play(3),errorCode("live_media_order"));
+  await assert.rejects(f.play(1,true),errorCode("live_media_order"));
+  await f.drain();
+  assert.deepEqual(await f.journal(),media);
+  assert.equal(f.bee.started.length,3);
+  await checkVersion(f,media[2]!,segment(2));
+  const race=await Promise.allSettled(["left","right"].map(body=>f.put(segment(3),body,f.worker())));
+  assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
+  assert.ok(race.some(r=>r.status==="rejected" && errorCode("live_media_conflict")(r.reason)));
+  await f.drain();
+  const winner=race[0]!.status==="fulfilled"?"left":"right";
+  const rows=(await f.journal()).filter(r=>r.path===segment(3));
+  assert.equal(rows.length,1);
+  await checkVersion(f,rows[0]!,winner);
+  assert.deepEqual(await f.worker().readMedia(f.view,segment(3)),bytes(winner));
+  assert.equal(f.bee.started.length,4);
+});
+
+test("paid immutable retry: one failed Bee file POST retries the same version and stamp",async t=>{
+  const f=await start(t);
+  let failures=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(1) && !failures){failures++;throw new Error("fixture_transient_file");}
+  };
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  assert.equal(failures,1);
+  assert.equal(f.bee.started.filter(key=>key===digest(1)).length,2);
+  assert.equal(f.bee.ack.filter(key=>key===digest(1)).length,1);
+  assert.deepEqual(f.bee.history,[render(manifest(1))]);
+  assert.equal((await f.journal()).filter(r=>r.path===segment(1)).length,1);
+  await f.play(1);
+  await f.drain();
+  assert.equal((await snapshots(f)).length,1);
+  assert.equal(f.bee.feeds.length,1);
+});
+
+async function crossing(t:TestContext) {
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.put(segment(2)); // raced ahead of the older playlist
+  await f.play(1);
+  await f.put(segment(3)); // arrived afterwards, no playlist through 2 or 3
+  await f.drain();
+  assert.equal((await f.state()).admission,"live");
+  assert.deepEqual(f.bee.history,[render(manifest(1))]);
+  return f;
+}
+
+test("paid interruption: one Resume revision wins, old capture fenced, joined tail is immutable",async t=>{
+  const f=await crossing(t);
+  const prior=(await snapshots(f))[0]!;
+  const {revision}=await f.interrupt(11_000);
+  const candidates=[crypto.randomUUID(),crypto.randomUUID()];
+  const resume=(id:string)=>f.route("/resume",JSON.stringify({revision}),f.worker(),id);
+  const results=await Promise.allSettled(candidates.map(resume));
+  assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+  assert.ok(results.some(r=>r.status==="rejected" && errorCode("live_capture_changed")(r.reason)));
+  const {current,revision:next}=await f.state();
+  assert.equal(next,revision+1);
+  const epoch=current.hostCapture;
+  assert.equal(epoch.id,candidates[results.findIndex(r=>r.status==="fulfilled")]);
+  assert.equal(epoch.continuation?.source,prior.sequence);
+  assert.equal(epoch.continuation?.offset,3);
+  await resume(epoch.id); // response-loss retry of the winner
+  assert.equal((await f.state()).revision,next);
+  await assert.rejects(f.put(segment(1)),errorCode("live_capture_changed"));
+  const port=f.worker();
+  await f.put("init.m4s","next-init",port,epoch);
+  await f.put(segment(1),"next-segment",port,epoch);
+  await f.put("live.m3u8",manifest(1,true),port,epoch);
+  await f.drain();
+  const expected=render(manifest(3))+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri("next-init")+
+    '"\n#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:'+time(1)+"\n"+uri("next-segment")+"\n#EXT-X-ENDLIST\n";
+  await replay(f,expected,epoch.id);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  await checkVersion(f,prior,manifest(1));
+  const media=(await f.journal()).filter(r=>r.kind==="media");
+  assert.deepEqual(media.map(r=>r.path),["init.m4s",segment(1),segment(2),segment(3),"init-r"+revision+".m4s",segment(4)]);
+  await checkVersion(f,media.at(-1)!,"next-segment");
+});
+
+test("paid grace expiry: cold recovery appends both sides of a lagging snapshot once",async t=>{
+  const f=await crossing(t);
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  const {current,admission}=await f.state();
+  assert.equal(admission,"ended");
+  assert.equal(current.endReason,"grace_expired");
+  assert.equal(current.replayPending,undefined);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(3,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(3,true))));
+  const rows=await snapshots(f);
+  assert.equal(rows.length,2);
+  await checkVersion(f,rows[1]!,manifest(3,true));
+  await f.worker().recover();
+  assert.deepEqual(await snapshots(f),rows);
+  assert.equal(f.bee.feeds.length,2);
+  assert.equal(f.bee.started.length,4);
+});
+
+test("paid interruption: a missing timing on a crossed segment never fabricates replay",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.route("/file/"+segment(2),segment(2),f.transport,f.capture);
+  await f.play(1);
+  await f.drain();
+  const {revision}=await f.interrupt(11_000);
+  await assert.rejects(f.route("/resume",JSON.stringify({revision}),f.worker(),crypto.randomUUID()),
+    errorCode("live_resume_unavailable"));
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  assert.deepEqual(f.bee.history,[render(manifest(1))]);
+});
+
+test("paid pointer: immutable playlist POST before SOC, exact pointer and corrupted gateway refusal",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  const source=manifest(1,true).replace("#EXT-X-ENDLIST","#"+"x".repeat(3900)+"\n#EXT-X-ENDLIST");
+  const expected=render(source),reference=sha(bytes(expected)),hold=f.gate();
+  f.bee.control.beforeFile=async key=>{if(key===reference)await hold.promise;};
+  await f.put("live.m3u8",source);
+  await until(()=>f.bee.started.includes(reference));
+  assert.equal(f.bee.feeds.length,1);
+  assert.equal((await snapshots(f)).at(-1)!.feedIndex,undefined);
+  hold.release();
+  await f.drain();
+  assert.equal(f.bee.started.length,3);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(f.bee.feeds[1]!)),
+    {schema:"pirate.live-playlist-reference/1",reference});
+  await replay(f,expected);
+  f.bee.files.set(reference,bytes(render(manifest(1))));
+  await assert.rejects(f.worker().readPlaylist(f.view),errorCode("live_playlist_unavailable"));
+});
+
+// Keep the provider slow on *every* upload of this object. Speeding up a
+// retry would hide a lost pointer receipt. No further PUT or drain rescues it.
+for (const [delay, cold] of [[6250,false],[10500,true]] as const) {
+  test("paid pointer: slow indirect file then SOC via "+(cold?"cold recovery":"one registered request"),async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    const source=manifest(1,true).replace("#EXT-X-ENDLIST","#"+"p".repeat(3900)+"\n#EXT-X-ENDLIST");
+    const expected=render(source), reference=sha(bytes(expected));
+    const pointer={schema:"pirate.live-playlist-reference/1",reference};
+    const acked=()=>f.bee.ack.filter(key=>key===reference).length;
+    let posts=0, early=false;
+    f.bee.control.beforeFile=async key=>{if(key===reference)await pause(delay);};
+    f.bee.control.soc=async (signal,commit)=>{
+      posts++;
+      if(!acked()) early=true;
+      await pause(5488);
+      signal.throwIfAborted();
+      return commit();
+    };
+    const request=f.installed();
+    await f.put("live.m3u8",source,request.writer);
+    await Promise.all(request.jobs);
+    request.writer.close();
+    // Production runs the recovery transport without a request context.
+    // Use a new writer after the only PUT's registered lifetime has ended.
+    if(cold) await f.recoverScheduled();
+    assert.equal(acked(),1,"the already accepted pointer file was uploaded again");
+    assert.equal(f.bee.started.filter(key=>key===reference).length,1);
+    assert.equal(early,false);
+    assert.equal(posts,1,"the indirect update never reached the feed exactly once");
+    assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(f.bee.feeds[1]!)),pointer);
+    const latest=(await snapshots(f)).at(-1)!;
+    assert.equal(latest.status,"confirmed");
+    assert.equal(latest.reference,reference);
+    assert.equal((await leaseState(f)).owner,null);
+    await replay(f,expected);
+    assert.equal(posts,1);
+    assert.equal(acked(),1);
+    t.diagnostic(JSON.stringify({delay,cold,posts,fileAcks:acked(),feedIndex:latest.feedIndex,
+      pointerSha256:latest.payloadSha256,playlistSha256:reference}));
+  });
+}
+
+test("paid authority: invalid CSRF, capture or private writer digest never causes a Bee POST",async t=>{
+  const f=await start(t);
+  await assert.rejects(f.route("/file/init.m4s","init",f.worker(),f.capture,{"x-csrf-token":"bad"}),
+    errorCode("csrf_required"));
+  await assert.rejects(f.route("/file/init.m4s","init",f.worker(),crypto.randomUUID()),
+    errorCode("live_capture_changed"));
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.paidAdmission.writer.digest',?) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(word("wrong"),...f.scope).run();
+  await assert.rejects(f.put("init.m4s"),errorCode("live_paid_writer_invalid"));
+  await assert.rejects(f.worker().recover(),errorCode("live_paid_writer_invalid"));
+  assert.equal(f.bee.started.length+f.bee.feeds.length,0);
+  const count=await f.db.prepare("SELECT COUNT(*) AS n FROM live_swarm_publication_events WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first();
+  assert.equal(count?.n,0);
+});
+
+test("paid snapshots: stale known retry ACKs only its own bytes, unseen revisions cannot roll back",async t=>{
+  const f=await start(t);
+  const at=Date.now()-1000;
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.put("live.m3u8",manifest(1),f.transport,{id:f.capture},at);
+  await f.drain();
+  await f.put(segment(2));
+  await f.put("live.m3u8",manifest(2),f.worker(),{id:f.capture},at+1);
+  await f.drain();
+  const before=await snapshots(f);
+  await f.put("live.m3u8",manifest(1),f.worker(),{id:f.capture},at);
+  await assert.rejects(f.put("live.m3u8",manifest(1,true),f.worker(),{id:f.capture},at),errorCode("live_media_order"));
+  await assert.rejects(f.play(1),errorCode("live_media_order"));
+  await f.drain();
+  assert.deepEqual(await snapshots(f),before);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2))]);
+  await checkVersion(f,before[0]!,manifest(1));
+  await checkVersion(f,before[1]!,manifest(2));
+});
+
+test("paid grace recovery: uncertain close is read at its saved index and never sent again",async t=>{
+  const f=await crossing(t);
+  await f.interrupt(41_000);
+  f.bee.control.beforeFeedAck=async slot=>{
+    if(slot===1){
+      f.bee.control.hideChunks=true;
+      throw new Error("fixture_uncertain_close");
+    }
+  };
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  assert.equal(f.bee.feeds.length,2);
+  const reads=f.bee.control.exactReads;
+  await f.worker().recover();
+  assert.ok(f.bee.control.exactReads>reads);
+  assert.equal((await f.state()).current.replayPending,true);
+  assert.equal(f.bee.feeds.length,2);
+  f.bee.control.hideChunks=false;
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,undefined);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(3,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(3,true))));
+});
+
+test("paid competing playlist revisions: two independent retries get one version and one feed slot",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.drain();
+  const at=Date.now();
+  const same=()=>f.put("live.m3u8",manifest(1),f.worker(),{id:f.capture},at);
+  await Promise.all([same(),same()]);
+  await f.drain();
+  const initial=await snapshots(f);
+  assert.equal(initial.length,1);
+  await checkVersion(f,initial[0]!,manifest(1));
+  assert.deepEqual(f.bee.history,[render(manifest(1))]);
+  await f.put(segment(2));
+  await f.put(segment(3));
+  const race=await Promise.allSettled([2,3].map(n=>
+    f.put("live.m3u8",manifest(n),f.worker(),{id:f.capture},at+1)));
+  assert.ok(race.some(r=>r.status==="fulfilled"));
+  for(const result of race) if(result.status==="rejected"){
+    assert.ok(["live_media_conflict","live_media_order"].includes(result.reason?.code));
+  }
+  await f.drain();
+  const rows=await snapshots(f);
+  const accepted=[1,...[2,3].filter((_,i)=>race[i]!.status==="fulfilled")];
+  assert.deepEqual(rows.map(r=>r.playlist?.highestContiguousMediaSegment),accepted);
+  for(const [i,row] of rows.entries())await checkVersion(f,row,manifest(accepted[i]!));
+  assert.deepEqual(f.bee.history,rows.filter(r=>r.status==="confirmed").map(r=>
+    render(manifest(r.playlist!.highestContiguousMediaSegment))));
+  assert.equal(f.bee.history.at(-1),render(manifest(accepted.at(-1)!)));
+});
+
+
+// Keep each PUT's installed writer and waitUntil separate. D1 and R2 remain
+// the real fixture bindings. The probe delays only one bound release UPDATE.
+function leaseMeter() {
+  const m = { claims:0, renewals:0, releases:0, reads:0, delayed:false, failAck:false,
+    finishes:0, beforeRelease: async () => {}, beforeFinish: async () => {} };
+  function wrap(db:D1Database):D1Database {
+    return new Proxy(db, {get(target, key) {
+      if (key !== "prepare") {
+        const value = Reflect.get(target,key,target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+      return (sql:string) => {
+        const statement=target.prepare(sql);
+        if (/^\s*SELECT/i.test(sql) && sql.includes("live_swarm_publications")) m.reads++;
+        const field = /SET lease_owner=NULL/.test(sql) ? "releases" :
+          /SET lease_owner=\?/.test(sql) ? "claims" :
+          /SET lease_expires_at_ms=\?/.test(sql) ? "renewals" :
+          /SET status=\?, reference=COALESCE/.test(sql) ? "finishes" : null;
+        if (!field) return statement;
+        return { bind(...args:unknown[]) {
+          const bound=statement.bind(...args);
+          return { async run() {
+            m[field]++;
+            if(field==="releases") await m.beforeRelease();
+            if(field==="finishes") await m.beforeFinish();
+            const result=await bound.run();
+            if(field==="claims" && m.failAck && result.meta.changes===1) {
+              m.failAck=false;
+              throw new Error("fixture lost claim acknowledgement");
+            }
+            return result;
+          }};
+        }};
+      };
+    }});
+  }
+  return {m,wrap};
+}
+async function leaseState(f:Fixture) {
+  const row=await f.db.prepare("SELECT lease_owner AS owner,lease_expires_at_ms AS expires "+
+    "FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{owner:string|null;expires:number}>();
+  assert.ok(row);
+  return row;
+}
+
+test("paid lease: last fresh PUT during release survives a missed poll without drain", async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+  m.beforeRelease=async()=>{m.delayed=true; await hold.promise;};
+  const first=f.installed();
+  await f.put("init.m4s","init.m4s",first.writer);
+  await until(()=>m.delayed);
+  const reads=m.reads;
+  assert.equal(first.jobs.length,1);
+  const second=f.installed();
+  await f.put(segment(1),segment(1),second.writer);
+  assert.equal(second.jobs.length,1);
+  await pause(4000); // Exhausts the old 8 attempts, including the final sleep.
+  assert.ok(m.reads-reads<24,"unexpected polling amplification");
+  const attempts=m.claims;
+  assert.equal(f.bee.started.includes(digest(1)),false);
+  hold.release();
+  await Promise.all([...first.jobs,...second.jobs]);
+  assert.equal(f.bee.ack.filter(x=>x===digest(1)).length,1);
+  assert.equal(attempts,1);
+  assert.equal(m.claims,2);
+  assert.equal(m.renewals,0);
+  assert.deepEqual({...await leaseState(f)},{owner:null,expires:0});
+});
+
+test("paid lease: refused lifetime registration leaves no writer and exact retry resumes",async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  await assert.rejects(f.put("init.m4s","init.m4s",f.installed(true).writer),/fixture registration refused/);
+  await pause(125);
+  assert.equal(m.claims,0);
+  assert.equal(f.bee.started.length,0);
+  assert.equal((await leaseState(f)).owner,null);
+  const retry=f.installed();
+  await f.put("init.m4s","init.m4s",retry.writer);
+  await Promise.all(retry.jobs);
+  assert.equal(m.claims,1);
+  assert.equal((await f.journal()).length,1);
+  assert.equal(f.bee.ack.length,1);
+});
+
+test("paid lease: fresh PUTs share one capped writer while End waits for the last bytes",async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+  const init=f.installed();
+  await f.put("init.m4s","init.m4s",init.writer);
+  await Promise.all(init.jobs);
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  assert.equal((await f.state()).admission,"live");
+  const baseline=m.claims;
+  f.bee.control.beforeFile=async key=>{if(key===digest(2))await hold.promise;};
+  const a=f.installed(), b=f.installed(), c=f.installed();
+  const at=Date.now();
+  await f.put(segment(2),segment(2),a.writer);
+  await until(()=>f.bee.started.includes(digest(2)));
+  const first=await leaseState(f);
+  assert.ok(first.owner && first.expires>at && first.expires-at<27_000);
+  await f.put(segment(3),segment(3),b.writer);
+  await f.put("live.m3u8",manifest(3,true),c.writer);
+  await until(()=>f.bee.ack.includes(digest(3)));
+  assert.deepEqual({...await leaseState(f)},{...first});
+  assert.equal(m.claims-baseline,1);
+  assert.equal(m.renewals,0);
+  assert.ok(f.bee.control.peak>=2 && f.bee.control.peak<=8);
+  const end=replay(f,render(manifest(3,true)));
+  await pause(350);
+  assert.equal((await f.state()).current.state==="ended",false);
+  assert.equal(f.bee.feeds.length,1);
+  hold.release();
+  await end;
+  await Promise.all([...a.jobs,...b.jobs,...c.jobs]);
+  assert.equal(f.bee.feeds.length,2);
+  assert.equal(f.bee.started.length,4);
+  assert.equal((await leaseState(f)).owner,null);
+});
+
+test("paid lease: lost claim acknowledgement recovers the same commit once",async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  m.failAck=true;
+  const a=f.installed();
+  await f.put("init.m4s","init.m4s",a.writer);
+  await Promise.all(a.jobs);
+  assert.equal(m.failAck,false);
+  assert.equal(f.bee.ack.length,1);
+  assert.equal(m.claims,1);
+  assert.equal((await leaseState(f)).owner,null);
+  const b=f.installed();
+  await f.put("init.m4s","init.m4s",b.writer);
+  await Promise.all(b.jobs);
+  assert.equal(m.claims,1);
+  assert.equal(f.bee.started.length,1);
+});
+
+test("paid lease: takeover between the last read and D1 commit fences stale acknowledgement",async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  const successor=crypto.randomUUID();
+  m.beforeFinish=async()=>{
+    await f.db.prepare("UPDATE live_swarm_publications SET lease_owner = ?, lease_expires_at_ms = ? "+
+      "WHERE community_id=? AND broadcast_id=?").bind(successor,Date.now()+8000,...f.scope).run();
+  };
+  const a=f.installed();
+  await f.put("init.m4s","init.m4s",a.writer);
+  await Promise.all(a.jobs);
+  assert.equal(m.finishes,1);
+  assert.equal((await leaseState(f)).owner,successor);
+  assert.equal((await f.journal())[0]?.status,"uploading");
+  assert.equal(f.bee.started.length,1);
+});
+
+test("paid lease: partition stops intake, then the waiting request takes over",async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+  const a=f.installed(), b=f.installed();
+  f.bee.control.beforeFile=async()=>hold.promise;
+  await f.put("init.m4s","init.m4s",a.writer);
+  await until(()=>f.bee.started.length===1);
+  const initial=await leaseState(f);
+  await pause(6400);
+  await f.put(segment(1),segment(1),b.writer);
+  await pause(650);
+  assert.equal(f.bee.started.length,1);
+  assert.equal((await leaseState(f)).owner,initial.owner);
+  hold.release();
+  await Promise.all([...a.jobs,...b.jobs]);
+  assert.deepEqual(f.bee.ack,[sha(bytes("init.m4s")),digest(1)]);
+  assert.equal(m.claims,2);
+  assert.equal(m.releases,2);
+  assert.equal(m.renewals,0);
+});
+
+// A client timeout does not cancel an accepted storage operation. Run
+// the same handoff with acceptance on each side of the lost response.
+for (const outcome of ["late acceptance","hidden acceptance","gateway lost response"] as const) {
+  test("paid SOC: unresolved handoff with "+outcome,async t=>{
+    const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    await f.put(segment(2));
+    await f.drain();
+    const {bee}=f, allow=latch();
+    const source=manifest(2), closing=manifest(3,true);
+    const expected=sha(bytes(render(source)));
+    const startAt=Date.now(), initialClaims=m.claims;
+    let calls=0, overlaps=0, stored=0, aborted=false, visible=false;
+    const storage:Promise<Response>[]=[];
+    const facts:unknown[]=[];
+    bee.control.soc=async(signal,commit)=>{
+      const ordinal=++calls;
+      if(ordinal===1) return Response.json({message:"explicit refusal"},{status:503});
+      if(ordinal!==2){
+        if(!visible){overlaps++;return Response.json({message:"parallel SOC"},{status:409});}
+        return commit();
+      }
+      const row=(await snapshots(f)).at(-1)!;
+      const lease=await leaseState(f);
+      facts.push({ordinal,claim:m.claims-initialClaims,ageMs:Date.now()-startAt,
+        leaseMs:lease.expires-Date.now(),sequence:row.sequence,slot:row.feedIndex,digest:row.payloadSha256});
+      const accept=async()=>{const r=await commit();stored++;return r;};
+      if(outcome!=="late acceptance"){
+        bee.control.hideChunks=true;
+        storage.push(accept());
+        await storage[0];
+        // The installed proxy translates a malformed success response to 502.
+        if(outcome==="gateway lost response") return Response.json({message:"bad gateway"},{status:502});
+        throw new DOMException("The operation was aborted due to timeout","TimeoutError");
+      }
+      storage.push(allow.promise.then(accept));
+      // Use the actual request's abort signal. The storage operation is
+      // independent and can finish after all request work has settled.
+      return new Promise<never>((_,reject)=>{
+        const cancel=()=>{aborted=true;reject(signal.reason);};
+        if(signal.aborted)cancel();
+        else signal.addEventListener("abort",cancel,{once:true});
+      });
+    };
+    const first=f.installed();
+    try {
+      await f.put("live.m3u8",source,first.writer);
+      await Promise.all(first.jobs);
+      assert.equal(calls,2,"retry explicit refusal once, never retry ambiguous delivery");
+      assert.equal(aborted,outcome==="late acceptance");
+      const outstanding=(await snapshots(f))[1]!;
+      assert.equal(outstanding.feedIndex,index(1));
+      assert.equal(outstanding.payloadSha256,expected);
+      assert.equal(stored,outcome==="late acceptance"?0:1);
+      assert.equal((await leaseState(f)).owner,null);
+      const before=bee.control.exactReads;
+      const retry=f.installed(), next=f.installed(), tail=f.installed();
+      await f.put("live.m3u8",source,retry.writer);
+      await f.put(segment(3),segment(3),next.writer);
+      await f.put("live.m3u8",closing,tail.writer);
+      await Promise.all([...retry.jobs,...next.jobs,...tail.jobs]);
+      assert.ok(bee.control.exactReads>before,"successor did not check the outstanding slot");
+      assert.ok(bee.ack.includes(digest(3)));
+      assert.equal(overlaps,0);
+      assert.equal(calls,2);
+      const pending=(await snapshots(f))[1]!;
+      assert.equal(pending.sequence,outstanding.sequence);
+      assert.equal(pending.feedIndex,index(1));
+      assert.equal(pending.payloadSha256,expected);
+      assert.ok(["pending","uploading","failed"].includes(pending.status));
+      const seal=await f.db.prepare("SELECT final_sequence FROM live_swarm_publications "+
+        "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).first();
+      assert.equal(seal?.final_sequence,null);
+      allow.release();
+      await Promise.all(storage);
+      bee.control.hideChunks=false;
+      visible=true;
+      const reads=bee.control.exactReads;
+      if(outcome==="late acceptance") await f.recoverScheduled();
+      else {
+        const resume=f.installed();
+        await f.put("live.m3u8",closing,resume.writer);
+        await Promise.all(resume.jobs);
+      }
+      assert.ok(bee.control.exactReads>reads);
+      const resolved=(await snapshots(f))[1]!;
+      assert.equal(resolved.status,"confirmed");
+      assert.equal(resolved.feedIndex,index(1));
+      assert.equal(resolved.payloadSha256,expected);
+      assert.deepEqual(bee.history,[render(manifest(1)),render(source),render(closing)]);
+      await replay(f,render(closing));
+      assert.equal(calls,3);
+      assert.equal(stored,1);
+      assert.deepEqual(bee.ack,[sha(bytes("init.m4s")),digest(1),digest(2),digest(3)]);
+      t.diagnostic(JSON.stringify({outcome,facts,aborted,overlaps,stored,calls,seal:sha(bee.feeds[2]!)}));
+    } finally {
+      allow.release();
+      await Promise.allSettled(storage);
+      bee.control.hideChunks=false;
+    }
+  });
+}
+
+test("paid lease: a clipped second turn must yield the SOC before dispatch", async t => {
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  assert.equal((await f.state()).admission,"live");
+  const first=f.installed(), waiting=f.installed(), file=f.gate();
+  const wire=latch();
+  const now=Date.now;
+  let elapsed=0, attempts=0, aborted=0, parallel=0, pending=false;
+  t.mock.method(Date,"now",()=>now()+elapsed);
+  const server:Promise<void>[]=[];
+  f.bee.control.beforeFile=async hash=>{
+    if(hash===digest(2))await file.promise;
+  };
+  f.bee.control.soc=async(signal,commit)=>{
+    attempts++;
+    if(pending){
+      parallel++;
+      return Response.json({message:"parallel SOC"},{status:409});
+    }
+    wire.release();
+    pending=true;
+    // Only the client stops on abort. The accepted write stays invisible
+    // to the exact-index GET until the server commits it at 5488 ms.
+    const reply=pause(5488).then(commit).finally(()=>{pending=false;});
+    server.push(reply.then(()=>{}));
+    return Promise.race([reply,new Promise<never>((_,reject)=>{
+      const stop=()=>{aborted++;reject(new Error("fixture client timeout"));};
+      if(signal.aborted)stop();
+      else signal.addEventListener("abort",stop,{once:true});
+    })]);
+  };
+  const prior=m.claims;
+  try {
+    await f.put(segment(2),segment(2),first.writer);
+    await until(()=>f.bee.started.includes(digest(2)));
+    await f.put("live.m3u8",manifest(2),waiting.writer);
+    assert.equal(first.jobs.length,1);
+    assert.equal(waiting.jobs.length,1);
+    // Age both dispatches, keeping the first 22 s lease valid. At the
+    // next claim there are about 3.3 s until cancellation, not 20 s.
+    elapsed=20_700;
+    file.release();
+    const old=Promise.all([...first.jobs,...waiting.jobs]);
+    await Promise.race([old,wire.promise]);
+    const premature=attempts;
+    const fresh=f.installed();
+    await f.put("live.m3u8",manifest(2),fresh.writer);
+    await Promise.all([old,...fresh.jobs]);
+    await Promise.all(server);
+    assert.equal(parallel,0,"a second POST reached a still-running SOC");
+    assert.equal(aborted,0);
+    assert.equal(premature,0,"old request posted with a clipped signal");
+    assert.equal(attempts,1);
+    assert.equal(m.claims-prior,2);
+    assert.equal((await leaseState(f)).owner,null);
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2))]);
+    assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
+  } finally {
+    file.release();
+    await Promise.allSettled(server);
+  }
+});
+
+test("paid End: a cold request takes over an abandoned lease within the finalization window", async t => {
+  const f = await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  assert.equal((await f.state()).admission, "live");
+  // The last PUT committed its snapshot but its worker never started.
+  // End is the only surviving request. There is no heartbeat or new PUT.
+  const closing = manifest(1, true);
+  await assert.rejects(f.put("live.m3u8", closing, f.installed(true).writer), /fixture registration refused/);
+  const expires = Date.now() + 7_000;
+  await f.db.prepare(
+    "UPDATE live_swarm_publications SET lease_owner=?, lease_expires_at_ms=? WHERE community_id=? AND broadcast_id=?",
+  ).bind(crypto.randomUUID(), expires, ...f.scope).run();
+  f.bee.control.beforeFeedAck = async () => { assert.ok(Date.now() >= expires); };
+  await replay(f, render(closing));
+  assert.deepEqual(f.bee.history, [render(manifest(1)), render(closing)]);
+  assert.equal((await leaseState(f)).owner, null);
+});
+
+test("paid End: one press can finish a slow final file followed by a slow feed write", async t => {
+  const f = await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  assert.equal((await f.state()).admission, "live");
+  // Neither operation stalls for 20 seconds. Their combined duration
+  // exceeds that interval and the final snapshot depends on both.
+  f.bee.control.beforeFile = async key => {
+    if (key === digest(2)) await pause(11_000);
+  };
+  f.bee.control.beforeFeedAck = async slot => {
+    if (slot === 1) await pause(12_000);
+  };
+  const last = f.installed(), closing = f.installed();
+  await f.put(segment(2), segment(2), last.writer);
+  await f.put("live.m3u8", manifest(2, true), closing.writer);
+  await replay(f, render(manifest(2, true)));
+  await Promise.all([...last.jobs, ...closing.jobs]);
+  assert.deepEqual(f.bee.history, [render(manifest(1)), render(manifest(2, true))]);
+  assert.equal(f.bee.started.filter(hash => hash === digest(2)).length, 1);
+});
+
+test("paid release: a second request wakes delivery during a slow direct file POST",async t=>{
+  const f=await start(t),hold=f.gate();
+  await f.put("init.m4s");
+  await f.drain();
+  f.bee.control.beforeFile=async key=>{if(key===digest(1))await hold.promise;};
+  await f.put(segment(1),segment(1),f.worker());
+  await until(()=>f.bee.started.includes(digest(1)));
+  // Let the first worker enter its idle wait. A fresh request has a different
+  // runtime and cannot resolve the lease holder's in-memory wake promise.
+  await pause(250);
+  await f.put(segment(2),segment(2),f.worker());
+  await f.put("live.m3u8",manifest(2),f.worker());
+  const limit=Date.now()+5_500;
+  while(!f.bee.ack.includes(digest(2)) && Date.now()<limit)await pause(25);
+  const overlapped=f.bee.ack.includes(digest(2));
+  assert.equal(f.bee.feeds.length,0);
+  hold.release();
+  // Do not call drain here. It would start an extra pump and hide a lost wake.
+  await until(()=>f.bee.feeds.length===1);
+  assert.deepEqual(f.bee.history,[render(manifest(2))]);
+  assert.ok(overlapped,"second request waited behind the lease holder's Bee file POST");
+  assert.ok(f.bee.control.peak>=2 && f.bee.control.peak<=8);
+});
+
+test("paid closing: accepted ENDLIST fences new media before End, preserving exact retries",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.play(1,true);
+  await f.drain();
+  await f.put(segment(1));
+  await f.play(1,true);
+  await assert.rejects(f.put(segment(2),segment(2),f.worker()),errorCode("live_media_order"));
+  await f.drain();
+  assert.equal(f.bee.started.length,2);
+  assert.equal(f.bee.feeds.length,2);
+  await replay(f,render(manifest(1,true)));
+});
+
+test("paid grace expiry keeps a verified prefix when the final upload never reached Bee",async t=>{
+  const f=await crossing(t);
+  // Simulate a worker that went away before recording the third receipt.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(3)).run();
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,undefined);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2,true))));
+});
+
+test("paid resume after an abandoned camera init uses only the camera that recorded media",async t=>{
+  const f=await crossing(t);
+  for (const init of ["abandoned","restarted"]) {
+    const {revision}=await f.interrupt(11_000);
+    const epoch={id:crypto.randomUUID()};
+    const port=f.worker();
+    await f.route("/resume",JSON.stringify({revision}),port,epoch.id);
+    await f.put("init.m4s",init,port,epoch);
+    await f.drain();
+    if(init==="abandoned")continue;
+    await f.put(segment(1),"new-media",port,epoch);
+    await f.put("live.m3u8",manifest(1,true),port,epoch);
+    await f.drain();
+    const expected=render(manifest(3))+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri(init)+
+      '"\n#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:'+time(1)+"\n"+uri("new-media")+"\n#EXT-X-ENDLIST\n";
+    await replay(f,expected,epoch.id);
+  }
+});
+
+test("paid acknowledgement after a newer playlist in the same millisecond does not roll back the feed",async t=>{
+  const f=await start(t);
+  const at=Date.now();
+  const post=(n:number,end=false)=>f.put("live.m3u8",manifest(n,end),f.worker(),{id:f.capture},at);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await post(1);
+  await f.drain();
+  await f.put(segment(2));
+  await post(2,true);
+  await f.drain();
+  await post(1);
+  await assert.rejects(post(1,true),errorCode("live_media_order"));
+  await f.drain();
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2,true))]);
+  await replay(f,render(manifest(2,true)));
+});
+
+test("paid ingest: overlapping an earlier playlist cannot force a media retry or lose a segment",async t=>{
+  const started=latch(),allow=latch();
+  let writes=0;
+  const f=await start(t,async key=>{
+    if(key.includes("/swarm-version/") && key.endsWith("/"+segment(2))){
+      writes++;
+      started.release();
+      await allow.promise;
+    }
+  });
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  const uploading=f.put(segment(2),segment(2),f.worker());
+  try{
+    await started.promise;
+    await f.play(1);
+  }finally{allow.release();}
+  await uploading;
+  assert.equal(writes,1);
+  await f.play(2,true);
+  await f.drain();
+  await replay(f,render(manifest(2,true)));
+});
+
+test("paid ingest: changing the master retains each version once and refuses unknown stale bytes",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  const at=Date.now()-100;
+  const submit=(content:string,time:number)=>f.put("master.m3u8",content,f.worker(),{id:f.capture},time);
+  await submit("first",at);
+  await submit("changed",at+1);
+  await submit("first",at);
+  await assert.rejects(submit("stale",at),errorCode("live_media_order"));
+  await f.drain();
+  const objects=await f.media.list({prefix:"live/"+f.view.communityId+"/broadcast/"+f.view.id+"/"});
+  assert.equal(objects.objects.filter(o=>o.key.endsWith("/master.m3u8")).length,2);
+  assert.equal((await f.journal()).filter(e=>e.kind==="master").length,2);
+});

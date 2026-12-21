@@ -10,6 +10,15 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 
+/** A definitive refusal of this PUT, even if the response body is unreadable. */
+export class LiveUploadRejected extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super("live_upload_rejected");
+    this.status = status;
+  }
+}
+
 async function parse<T>(response: Response): Promise<T> {
   let body: { error?: unknown } | null = null;
   try {
@@ -32,7 +41,13 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       headers.set("x-csrf-token", csrf());
       if (path !== "/api/live/setup") headers.set("x-live-capture", captureId);
     }
-    return parse<T>(await transport(path, { ...init, headers, credentials: "same-origin" }));
+    const response = await transport(path, { ...init, headers, credentials: "same-origin" });
+    const { status } = response;
+    if (init.method === "PUT" && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      void response.body?.cancel().catch(() => {});
+      throw new LiveUploadRejected(status);
+    }
+    return parse<T>(response);
   };
   return {
     async active(): Promise<ActiveLiveHost | null> {
@@ -85,8 +100,10 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata): Promise<void> {
       await call(`/api/live/broadcast/${id}/file/${encodeURIComponent(path)}`, {
         method: "PUT",
+        signal: metadata?.signal,
         headers: {
           "content-type": "application/octet-stream",
+          "x-live-upload-order": "contiguous",
           ...(metadata?.segmentTiming ? { "x-live-segment-timing": metadata.segmentTiming } : {}),
           ...(metadata ? { "x-live-capture-completed-at-ms": String(metadata.captureCompletedAtMs) } : {}),
         },
