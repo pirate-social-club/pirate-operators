@@ -298,7 +298,10 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
         const button = retryButton;
         queueMicrotask(() => {
-          if (!disposed && button.isConnected) button.focus();
+          const active = document.activeElement;
+          if (!disposed && button.isConnected && (active === null || active === document.body)) {
+            button.focus();
+          }
         });
       }
     },

@@ -696,8 +696,32 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           throw error;
         }
       }
-      if (currentVerification(serial))
-        await refreshWallet(() => currentVerification(serial));
+      if (currentVerification(serial)) {
+        try {
+          await refreshWallet(() => currentVerification(serial));
+        } catch (error) {
+          if (!currentVerification(serial) || rewardAuthorityLost(error)) {
+            throw error;
+          }
+          // The claim itself succeeded and passed owner checks; only the
+          // post-claim refresh failed. Retain the returned credit locally and
+          // surface a retryable refresh error instead of claiming failure.
+          const current = credits();
+          const nextCredits = current.some(
+            (item) => item.credit_id === result.credit.credit_id,
+          )
+            ? current.map((item) =>
+                item.credit_id === result.credit.credit_id
+                  ? result.credit
+                  : item,
+              )
+            : [...current, result.credit];
+          if (view()) rewardSummary(view()!, nextCredits);
+          setCredits(nextCredits);
+          setRefreshFailed(true);
+          setNotice(walletActionNotice(error, true));
+        }
+      }
       if (!currentVerification(serial))
         throw Error("The account or wallet changed. Reopen your wallet.");
       return result;

@@ -682,3 +682,128 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(pollCalls).toBe(2);
   });
 });
+
+describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure", () => {
+  test("accepted claim followed by dropped refresh updates row to Claimed, shows refresh notice with Try again, and does not claim failure", async () => {
+    let accepted = false;
+    let walletCalls = 0;
+    let claimCalls = 0;
+
+    const data: RewardsData = {
+      wallet: async () => {
+        walletCalls += 1;
+        if (walletCalls === 2) {
+          throw new TypeError("Failed to fetch");
+        }
+        return makeView();
+      },
+      credits: async () => [makeCredit(accepted)],
+      claim: async () => {
+        claimCalls += 1;
+        accepted = true;
+        return { outcome: "accepted", credit: makeCredit(true) };
+      },
+      intent: async () => {
+        throw Error("unused");
+      },
+      poll: async () => {
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-claim-refresh-drop" onExit={() => {}} data={data} />
+    ));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+    });
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    });
+    expect(claimCalls).toBe(1);
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Claim",
+      ),
+    ).toBeUndefined();
+    expect(host.textContent).not.toContain("Claiming failed");
+    expect(host.textContent).not.toContain("Failed to fetch");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    );
+
+    const retryBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Try again",
+    )!;
+    expect(retryBtn).toBeDefined();
+    retryBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(claimCalls).toBe(1);
+    expect(walletCalls).toBe(3);
+    expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
+  });
+
+  test("a claim that actually fails still reports Claiming failed and keeps the Claim button", async () => {
+    let claimCalls = 0;
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => {
+        claimCalls += 1;
+        throw new TypeError("Failed to fetch");
+      },
+      intent: async () => {
+        throw Error("unused");
+      },
+      poll: async () => {
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-claim-actual-fail" onExit={() => {}} data={data} />
+    ));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+    });
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+        "Claiming failed. Try again.",
+      );
+    });
+    expect(claimCalls).toBe(1);
+    expect(host.textContent).not.toContain("Awaiting payment. Payments are processed daily.");
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Claim",
+      )?.disabled,
+    ).toBe(false);
+  });
+});

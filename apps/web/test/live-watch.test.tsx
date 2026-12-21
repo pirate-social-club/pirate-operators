@@ -447,3 +447,34 @@ test("repeated player failures back off automatic reattach while metadata succee
   expect(ui.attribute("data-live-watch-state")).toBe("ready");
   expect(players).toHaveLength(7);
 });
+
+test("Try again restores focus only when focus fell to body, never stealing focus from Back", async () => {
+  const ui = await watch();
+  const retryButton = () =>
+    Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Try again",
+    );
+  const backButton = () =>
+    ui.host.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!;
+
+  // Case 1: focus dropped to body after clicking Try again -> focus restores to Try again.
+  fail(players[0]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  retryButton()!.focus();
+  retryButton()!.click();
+  await advance();
+  expect(document.activeElement).toBe(document.body);
+  fail(players[1]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(document.activeElement).toBe(retryButton());
+
+  // Case 2: viewer moved focus to Back while retry was in flight -> failure must not steal focus.
+  retryButton()!.click();
+  await advance();
+  backButton().focus();
+  expect(document.activeElement).toBe(backButton());
+  fail(players[2]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(document.activeElement).toBe(backButton());
+});
