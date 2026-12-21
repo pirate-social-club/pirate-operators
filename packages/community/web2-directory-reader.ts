@@ -163,6 +163,8 @@ export function evaluateWeb2Eligibility(
   });
 }
 
+type InitialRegistration = Pick<ConfigurationLog, "transactionHash" | "blockHash" | "blockNumber">;
+
 // Explicit V3 reader. Bounded pages, no lifetime cap, no V1/V2 cache/schema
 // fallback. Without a checkpoint it searches from the deployment block.
 export async function readWeb2Community(
@@ -175,9 +177,16 @@ export async function readWeb2Community(
   /** Where an earlier complete read ended; it only narrows the event search. */
   checkpoints?: Web2HistoryCheckpoints,
   blockTag: "safe" | "latest" = "safe",
+  initialRegistration?: InitialRegistration,
 ) {
-  const p = validateWeb2Profile(profile),
-    saved = checkpoints?.load(p);
+  const p = validateWeb2Profile(profile);
+  // A provisional event is never a checkpoint for this or any future read.
+  // A verified original can narrow today's live search. Reprove revision
+  // one from the chain, including its receipt, on every attempt.
+  if (blockTag === "latest")
+    return readDirectory(client, p, policy, blockTag, send, cache, undefined, undefined,
+      initialRegistration && { ...initialRegistration });
+  const saved = checkpoints?.load(p);
   if (saved)
     try {
       return await readDirectory(client, p, policy, blockTag, send, cache, checkpoints, saved);
@@ -243,6 +252,7 @@ async function readDirectory(
   cache?: PublicIpfsCache,
   checkpoints?: Web2HistoryCheckpoints,
   resume?: Web2HistoryCheckpoint,
+  registration?: InitialRegistration,
 ) {
   // Own the policy before awaits; a concurrent caller cannot replace it midway.
   const now = policy?.now,
@@ -270,12 +280,15 @@ async function readDirectory(
   const through = safe.number,
     safeHash = sharedBytes32(safe.hash),
     blockTimestamp = safe.timestamp;
+  if (registration) insist(registration.blockNumber >= p.deploymentBlock &&
+    registration.blockNumber <= through, "directory_registration_event_mismatch", 503);
   const cleanup = {
+    registration,
     background: [] as Promise<unknown>[],
     pinnedReads: undefined as readonly unknown[] | undefined,
     pinnedSettled: false,
     coldRest: !resume
-      ? configurationLogPages(client, p, p.deploymentBlock, through)
+      ? configurationLogPages(client, p, registration?.blockNumber ?? p.deploymentBlock, through)
       : undefined,
   };
   try {
@@ -314,6 +327,7 @@ async function readDirectoryAtSafeHead(
   safeHash: Hex,
   blockTimestamp: bigint,
   cleanup: {
+    registration?: InitialRegistration;
     background: Promise<unknown>[];
     pinnedReads: readonly unknown[] | undefined;
     pinnedSettled: boolean;
@@ -686,6 +700,12 @@ async function readDirectoryAtSafeHead(
   const capturedAt = now();
   queryTime(capturedAt);
   insist(capturedAt >= startedAt, "directory_query_clock_regressed", 503);
+  if (cleanup.registration) {
+    const first = verified[0], registration = cleanup.registration;
+    insist(first && first.args.revision === 1n && first.blockNumber === registration.blockNumber &&
+      first.blockHash === registration.blockHash && first.transactionHash === registration.transactionHash,
+      "directory_registration_event_mismatch", 503);
+  }
   checkpoints?.save(p, { through, blockHash: safeHash, logs: verified });
   const verificationSnapshot: Web2VerificationSnapshot = Object.freeze({
     schema: "pirate.directory-verification-snapshot/2",

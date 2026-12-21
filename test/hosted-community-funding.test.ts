@@ -34,6 +34,24 @@ async function enrolled(
   );
   return { i, p, body: { ...p.auth, recipientProofs } };
 }
+test("a second receipt cannot change the registration block, position, outcome or charged gas", async (t) => {
+  const f = await hostedFixture();
+  t.after(() => f.close());
+  const { p } = await enrolled(f);
+  const [op] = await allOperations(f.db, p.e.id);
+  assert.ok(op && op.tx_hash);
+  const { reconcileHostedOperation } = await import("../packages/community/hosted-topup-chain.ts");
+  const rpc = f.runtime.client;
+  const raw = await rpc.request({ method: "eth_getTransactionReceipt", params: [op.tx_hash] });
+  assert.ok(raw);
+  for (const field of ["blockNumber", "transactionIndex", "status", "gasUsed", "effectiveGasPrice"]) {
+    const client = { ...rpc, request: async () => ({ ...raw, [field]: "0xabcdef" }) } as unknown as typeof rpc;
+    await assert.rejects(reconcileHostedOperation({ ...f.runtime, client }, p.e, op, "setup"), /receipt_changed/);
+    assert.deepEqual((await allOperations(f.db, p.e.id))[0], op);
+  }
+  assert.equal(f.state.sendCount, 1);
+});
+
 test("setup inclusion never authorizes a funded transfer or settles a reservation until safe", async (t) => {
   const f = await hostedFixture();
   t.after(() => f.close());

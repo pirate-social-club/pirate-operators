@@ -63,6 +63,42 @@ async function original(policies?: Parameters<typeof web2DirectoryFixture>[2]) {
   return { f, plan, raw, operation };
 }
 
+test("a provisional Directory read never reads, updates or discards a safe checkpoint", async () => {
+  const { f, operation } = await original();
+  const calls: string[] = [];
+  const checkpoints = {
+    load() { calls.push("load"); return undefined; },
+    save() { calls.push("save"); },
+    discard() { calls.push("discard"); },
+  };
+  const read = () => readWeb2Community(f.client, f.profile, f.policy, f.transport, undefined, checkpoints, "latest");
+  const view = await read();
+  assert.equal(view.history[0]?.configurationRevision, 1);
+  assert.deepEqual(calls, []);
+  f.state.receiptMissing = true;
+  await assert.rejects(read());
+  assert.deepEqual(calls, []);
+  f.state.receiptMissing = false;
+  await readWeb2Community(f.client, f.profile, f.policy, f.transport, undefined, checkpoints);
+  assert.deepEqual(calls, ["load", "save"]);
+  const observed = await observeWeb2Registration(f.client, operation, "latest");
+  assert.equal(observed.status, "consumed");
+  const misplaced = {
+    ...f.client,
+    async getBlock(input: Parameters<typeof f.client.getBlock>[0]) {
+      const block = await f.client.getBlock(input);
+      return input?.includeTransactions
+        ? { ...block, transactions: [h("f"), ...block.transactions] }
+        : block;
+    },
+  } as unknown as typeof f.client;
+  await assert.rejects(observeWeb2Registration(misplaced, operation, "latest"),
+    /canonical_transaction_slot_mismatch/);
+  await assert.rejects(readWeb2Community(f.client, f.profile, f.policy, f.transport,
+    undefined, checkpoints, "latest", { ...observed.receipt, blockHash: h("f") }),
+    /registration_event_mismatch/);
+});
+
 test("Web2 registration accepts a canonical zero priority fee only for an expected zero tip", async () => {
   const { f, plan } = await original();
   const zero = { ...limits, maxPriorityFeePerGas: 0n };

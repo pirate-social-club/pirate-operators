@@ -467,7 +467,7 @@ export async function createProductionWeb2BootstrapInputs(
           privatePracticeActivationFile,
           privatePracticeTemplate: bindingPolicy.privatePracticeTemplate,
           draft: linuxWeb2DraftFrom(candidateDraft),
-          chain,
+          chain: { ...chain, initialSetup: bindingPolicy.generation === 1 },
         });
         return pending?.revisionBinding;
       }
@@ -588,7 +588,8 @@ export async function createProductionWeb2BootstrapInputs(
           ? web2PrivatePracticeRevisionBinding(bindingPolicy.privatePracticeTemplate)
           : undefined);
       const authority = await authenticateWeb2InstallEnrollment(
-        activePpRev ? { ...chain, privatePracticeRevision: activePpRev } : chain,
+        { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
+          initialSetup: bindingPolicy.generation === 1 && (!plan || plan.generation === 1) },
         draft,
       );
       insist(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required", 409);
@@ -761,13 +762,14 @@ export async function createProductionWeb2BootstrapInputs(
       }
       return canonicalDigest(body);
     };
-    const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft) => {
+    const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft, initialSetup = false) => {
       const scope = attachmentCallScope.getStore();
-      if (scope?.consumed && scope.draftCanonical === canonical(draft))
+      if (initialSetup && scope?.consumed && scope.draftCanonical === canonical(draft))
         return scope.consumed;
       const activePpRev = await resolvePrivatePracticeRevision();
       return authenticateWeb2InstallEnrollment(
-        activePpRev ? { ...chain, privatePracticeRevision: activePpRev } : chain,
+        { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
+          initialSetup: initialSetup && bindingPolicy.generation === 1 },
         draft,
       );
     };

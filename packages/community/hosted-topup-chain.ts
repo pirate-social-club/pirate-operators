@@ -263,6 +263,10 @@ export async function reconcileHostedOperation(
     insist(
       observed.receipt.blockHash === receipt.blockHash &&
         observed.receipt.blockNumber === receipt.blockNumber &&
+        observed.receipt.transactionIndex === receipt.transactionIndex &&
+        observed.receipt.gasUsed === receipt.gasUsed &&
+        observed.receipt.effectiveGasPrice === receipt.effectiveGasPrice &&
+        observed.receipt.status === receipt.status &&
         observed.status === (receipt.status === "success" ? "consumed" : "reverted"),
       "registration_receipt_disagrees",
       503,
@@ -280,7 +284,12 @@ export async function reconcileHostedOperation(
   insist(
     raw &&
       raw.blockHash === receipt.blockHash &&
-      raw.transactionHash === op.tx_hash,
+      raw.transactionHash === op.tx_hash &&
+      raw.blockNumber === "0x" + receipt.blockNumber.toString(16) &&
+      raw.transactionIndex === "0x" + receipt.transactionIndex.toString(16) &&
+      raw.gasUsed === "0x" + receipt.gasUsed.toString(16) &&
+      raw.effectiveGasPrice === "0x" + receipt.effectiveGasPrice.toString(16) &&
+      raw.status === (receipt.status === "success" ? "0x1" : "0x0"),
     "receipt_changed",
     503,
   );

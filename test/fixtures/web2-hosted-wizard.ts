@@ -657,7 +657,7 @@ export async function hostedWizardFixture(
       return {
         async checkRegisteredApproval(selection, commitment) {
           assert(retainedDraft && plan && selection.planId === plan.planId && selection.planDigest === plan.planDigest);
-          const evidence = await authenticateWeb2Enrollment(scriptedChain, retainedDraft);
+          const evidence = await authenticateWeb2Enrollment({ ...scriptedChain, initialSetup: true }, retainedDraft);
           await checkRegisteredInstallApproval(scriptedChain, retainedDraft, plan, commitment, evidence);
         },
         async checkReselection(draft, prior, commitment) {

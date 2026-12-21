@@ -22,7 +22,7 @@ test(
       parseEnrollment,
       planDocument,
     } = await import("../packages/community/hosted-enrollment.ts");
-    const { authenticateWeb2InstallationAuthorization } = await import(
+    const { authenticateWeb2InstallationAuthorization, authenticateWeb2InstallEnrollment } = await import(
       "../deploy/linux/web2-profile-authority.ts"
     );
 
@@ -78,8 +78,21 @@ test(
       evidence.configurationRevision,
       f.draft.configuration.configurationRevision,
     );
-    assert.ok("includedBlock" in evidence);
-    assert.ok(BigInt(evidence.includedBlock) > 0n);
+    assert.ok("safeBlock" in evidence);
+    assert.ok(BigInt(evidence.safeBlock) > 0n);
+
+    // The private chain lookup is for missing evidence. A caller cannot
+    // select it by moving a contradictory receipt into an unfinished row.
+    const recovered = await authenticateWeb2InstallEnrollment(f.authority, genuine);
+    assert.equal(recovered.schema, "pirate.linux-web2-enrollment-evidence/1");
+    for (const [state, receipt] of [
+      ["dispatched", { discovered: true }], ["signed", {}], ["reverted", null],
+    ]) {
+      const operation = { kind: "registration", transactionHash: f.chain.original.transactionHash, state, receipt };
+      await assert.rejects(authenticateWeb2InstallEnrollment(f.authority, {
+        ...genuine, enrollment: { ...genuine.enrollment, operations: [operation] },
+      }), /registration_not_confirmed/);
+    }
 
     // A wrong signer never authorizes, even over the genuine document.
     await assert.rejects(

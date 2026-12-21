@@ -578,6 +578,7 @@ async function launch(
         return authenticateWeb2InstallEnrollment(
           {
             client,
+            initialSetup: plan.generation === 1 && "includedBlock" in plan.enrollment,
             send: communityIpfsTransport(deployment, send),
             now: () => BigInt(Math.floor(Date.now() / 1000)),
             maxSafeBlockAgeSeconds: BigInt(

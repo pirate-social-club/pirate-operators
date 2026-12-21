@@ -66,7 +66,7 @@ await report(async () => {
 
   const captured: Hex[] = [];
   const evidence = await authenticateWeb2Enrollment({
-    requireSafe: !included,
+    initialSetup: included,
     client: megaethReadClient(undefined, deployment.rpcUrl),
     send: communityIpfsTransport(deployment, (request) => fetch(request, { redirect: "manual" })),
     now: () => BigInt(Math.floor(Date.now() / 1000)),

@@ -28,7 +28,7 @@ export async function authenticateReselection(
     canonical(e.plan.config) === canonical(draft.configuration) && e.plan.uri === draft.enrollment.configurationUri &&
     e.plan.registrar === chain.registrar && e.plan.registrarRevision === chain.registrarRevision,
     "web2_original_changed", 409);
-  const evidence = await authenticateWeb2Enrollment(chain, draft);
+  const evidence = await authenticateWeb2Enrollment({ ...chain, initialSetup: false }, draft);
   const receipt = object(reg.receipt);
   insist(receipt.transactionHash === evidence.transactionHash && receipt.blockHash === evidence.registrationBlockHash &&
     receipt.blockNumber === evidence.registrationBlock, "web2_original_changed", 409);

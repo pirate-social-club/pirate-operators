@@ -62,7 +62,7 @@ export interface Web2PublishingInputs {
   grants: ManagedOwnerGrantPort;
   renewal?: Web2PublishingRenewal;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
-  authenticateEnrollment?(draft: LinuxWeb2Draft): Promise<unknown>;
+  authenticateEnrollment?(draft: LinuxWeb2Draft, initialSetup: boolean): Promise<unknown>;
   /** Optional dynamic rev >= 2 private-practice revision binding once
    * post-enrollment activation has written web2-private-practice-activation.json. */
   resolvePrivatePracticeRevision?(): Promise<
@@ -191,8 +191,8 @@ export async function createWeb2PublishingSetup(
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
       : chain;
     await (input.publishing.authenticateEnrollment
-      ? input.publishing.authenticateEnrollment(draft)
-      : authenticateWeb2Enrollment(effectiveChain, draft));
+      ? input.publishing.authenticateEnrollment(draft, !options?.renewal)
+      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup: !options?.renewal }, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&

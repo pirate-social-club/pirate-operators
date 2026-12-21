@@ -548,7 +548,7 @@ export async function createWeb2RuntimeBinder(
         privatePracticeActivationFile,
         privatePracticeTemplate: policy.privatePracticeTemplate,
         draft: targetDraft,
-        chain,
+        chain: { ...chain, initialSetup: policy.generation === 1 },
       });
       return pending?.revisionBinding;
     }
@@ -663,7 +663,7 @@ export async function createWeb2RuntimeBinder(
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
       : chain;
     const enrollment = await authenticateWeb2InstallEnrollment(
-      effectiveChain,
+      { ...effectiveChain, initialSetup: policy.generation === 1 },
       draft,
       undefined,
       acceptedAt,

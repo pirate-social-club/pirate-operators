@@ -2658,6 +2658,7 @@ if (cmd[0] === "info") {
             state: "consumed",
             transactionHash: chain.regTx,
             receipt: {
+              transactionHash: chain.regReceipt.transactionHash,
               blockNumber: chain.regReceipt.blockNumber.toString(),
               blockHash: chain.regReceipt.blockHash,
               status: "success",

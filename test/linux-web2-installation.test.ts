@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
 import { join } from "node:path";
-import type { PublicClient, Hex } from "viem";
+import { createPublicClient, http, type PublicClient, type Hex } from "viem";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import { authenticateWeb2Enrollment } from "../deploy/linux/web2-profile-authority.ts";
 import {
@@ -136,6 +136,25 @@ test(
   },
 );
 
+test("initial setup inclusion never supplies an ordinary safe installation checkpoint", async (t) => {
+  const f = await installationAuthorityFixture();
+  t.after(f.close);
+  const receipt = await f.chain.client.getTransactionReceipt({ hash: f.chain.original.transactionHash });
+  const authority = { ...f.authority, client: createPublicClient({
+    transport: http(f.chain.deployment.rpcUrl, { retryCount: 0 }), cacheTime: 0,
+  }) };
+  const pinned = structuredClone(f.draft);
+  pinned.enrollment.operations[0]!.receipt = {
+    transactionHash: receipt.transactionHash, blockNumber: String(receipt.blockNumber), blockHash: receipt.blockHash,
+  };
+  await f.chain.holdSafe(receipt.blockNumber - 1n);
+  const early = await authenticateWeb2Enrollment({ ...authority, initialSetup: true }, pinned);
+  assert.ok("includedBlock" in early);
+  await assert.rejects(authenticateWeb2Enrollment(authority, pinned), /registration_not_safe/);
+  f.chain.releaseSafe();
+  assert.ok("safeBlock" in await authenticateWeb2Enrollment(authority, pinned));
+});
+
 test(
   "Web2 installation authenticates the original enrollment and refuses changed source, configuration or stale evidence",
   { timeout: 120000 },
@@ -145,7 +164,7 @@ test(
     const original = await authenticateWeb2Enrollment(f.authority, f.draft);
     assert.equal(original.transactionHash, f.chain.original.transactionHash);
     assert.equal(original.configurationRevision, 1);
-    assert.ok("includedBlock" in original);
+    assert.ok("safeBlock" in original);
     const observed = await f.chain.client.getTransactionReceipt({
       hash: original.transactionHash,
     });
@@ -162,6 +181,17 @@ test(
       (await authenticateWeb2Enrollment(f.authority, pinned)).transactionHash,
       original.transactionHash,
     );
+    for (const incomplete of [
+      {}, { discovered: true }, { transactionHash: original.transactionHash },
+      { blockHash: observed.blockHash, blockNumber: String(observed.blockNumber) },
+    ]) {
+      const changed = structuredClone(f.draft);
+      changed.enrollment.operations[0]!.receipt = incomplete;
+      await assert.rejects(
+        authenticateWeb2Enrollment(f.authority, changed),
+        /install_chain_reorganized/,
+      );
+    }
     for (const mutation of [
       { transactionHash: "0x" + "ff".repeat(32) },
       { transactionIndex: observed.transactionIndex + 1 },
@@ -176,7 +206,7 @@ test(
       );
     }
     const head = await f.chain.client.getBlock({
-      blockNumber: BigInt(original.includedBlock),
+      blockNumber: BigInt(original.safeBlock),
     });
     f.setNow(head.timestamp + 600n);
     assert.equal(

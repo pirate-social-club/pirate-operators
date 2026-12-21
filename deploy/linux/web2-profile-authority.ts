@@ -147,8 +147,8 @@ export interface Web2ChainAuthority {
   privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
   /** Optional chunking/retry bounds for cold-boot CommunityBound eth_getLogs scans. */
   logScan?: ChunkedLogScanOptions;
-  /** Maintenance and funding readers explicitly retain safe settlement. */
-  requireSafe?: boolean;
+  /** Only first-install interactions opt into canonical inclusion. */
+  initialSetup?: boolean;
 }
 // Only a safe read may produce a safeBlock. Already signed installations
 // retain their original fields. New setup records explicitly name inclusion.
@@ -300,6 +300,7 @@ function historyFor(client: PublicClient) {
 export function readWeb2InstallationDirectory(
   chain: Web2ChainAuthority,
   profile: ReturnType<typeof parseWeb2ProfileDocument>,
+  registration?: { transactionHash: Hex; blockNumber: bigint; blockHash: Hex },
 ) {
   return readWeb2Community(
     chain.client,
@@ -307,8 +308,9 @@ export function readWeb2InstallationDirectory(
     chain,
     chain.send,
     chain.cache,
-    historyFor(chain.client),
-    chain.requireSafe ? "safe" : "latest",
+    chain.initialSetup ? undefined : historyFor(chain.client),
+    chain.initialSetup ? "latest" : "safe",
+    registration,
   );
 }
 
@@ -340,7 +342,7 @@ export async function authenticateWeb2Enrollment(
   try {
     [receipt, receiptHead] = await Promise.all([
       authority.client.getTransactionReceipt({ hash: expectedHash }),
-      authority.client.getBlock({ blockTag: authority.requireSafe ? "safe" : "latest" }),
+      authority.client.getBlock({ blockTag: authority.initialSetup ? "latest" : "safe" }),
     ]);
   } catch {
     throw new CommunityError("original_install_transaction_unavailable", 503);
@@ -353,15 +355,14 @@ export async function authenticateWeb2Enrollment(
     "original_install_registration_not_safe",
     503,
   );
-  // A consumed hosted receipt names a specific inclusion. A reorg must not
-  // silently move it to a new block. Recovery only has a transaction locator.
+  // Recovery obtains these pins from the same canonical event and receipt
+  // as the transaction. A public locator or a marker cannot stand in for them.
   const witness = object(original.receipt);
-  const pinned = Object.hasOwn(witness, "blockHash") || Object.hasOwn(witness, "blockNumber");
   insist(
-    (!Object.hasOwn(witness, "transactionHash") || witness.transactionHash === expectedHash) &&
-      (!Object.hasOwn(witness, "transactionIndex") || witness.transactionIndex === receipt.transactionIndex) &&
-      (!pinned || (witness.blockHash === receipt.blockHash &&
-        witness.blockNumber === String(receipt.blockNumber))),
+    witness.transactionHash === expectedHash &&
+      witness.blockHash === receipt.blockHash &&
+      witness.blockNumber === String(receipt.blockNumber) &&
+      (!Object.hasOwn(witness, "transactionIndex") || witness.transactionIndex === receipt.transactionIndex),
     "install_chain_reorganized",
     503,
   );
@@ -418,7 +419,7 @@ export async function authenticateWeb2Enrollment(
     maxFeePerGas: tx.maxFeePerGas,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
-  const observed = await observeWeb2Registration(authority.client, operation, authority.requireSafe ? "safe" : "latest");
+  const observed = await observeWeb2Registration(authority.client, operation, authority.initialSetup ? "latest" : "safe");
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
@@ -435,9 +436,9 @@ export async function authenticateWeb2Enrollment(
   // V3 emits revision one in the verified registration transaction. Use it
   // to start the normal history reader, which rechecks the checkpoint block,
   // all receipts, the overlapping log range and the current configuration.
-  const history = historyFor(authority.client);
+  const history = authority.initialSetup ? undefined : historyFor(authority.client);
   const { blockNumber, blockHash } = observed.receipt;
-  if (!history.load(p)) {
+  if (history && !history.load(p)) {
     const published = parseEventLogs({
       abi: directoryV3Abi,
       eventName: "ConfigurationPublished",
@@ -469,15 +470,15 @@ export async function authenticateWeb2Enrollment(
       ],
     });
   }
-  const current = await readWeb2InstallationDirectory(authority, p);
-  const first = history.load(p)?.logs[0];
+  const current = await readWeb2InstallationDirectory(authority, p, authority.initialSetup
+    ? { blockNumber, blockHash, transactionHash: expectedHash } : undefined);
+  const first = history?.load(p)?.logs[0];
   if (
     current.blockNumber < blockNumber ||
-    first?.blockNumber !== blockNumber ||
-    first.blockHash !== blockHash ||
-    first.transactionHash !== expectedHash
+    (history && (first?.blockNumber !== blockNumber ||
+      first.blockHash !== blockHash || first.transactionHash !== expectedHash))
   ) {
-    history.discard(p);
+    history?.discard(p);
     throw new CommunityError("directory_registration_event_mismatch", 503);
   }
   // An unlisted community is installable. Unavailable evidence is not authority.
@@ -561,7 +562,7 @@ export async function authenticateWeb2Enrollment(
     transactionHash: expectedHash,
     registrationBlock: String(observed.receipt.blockNumber),
     registrationBlockHash: observed.receipt.blockHash,
-    ...(authority.requireSafe
+    ...(!authority.initialSetup
       ? { safeBlock: String(current.blockNumber), safeBlockHash: current.blockHash }
       : { includedBlock: String(current.blockNumber), includedBlockHash: current.blockHash }),
     observedAt: String(now),
@@ -579,7 +580,7 @@ async function installBlock(
     "wrong_application_chain",
     503,
   );
-  const block = await authority.client.getBlock({ blockTag: authority.requireSafe ? "safe" : "latest" });
+  const block = await authority.client.getBlock({ blockTag: authority.initialSetup ? "latest" : "safe" });
   const now = authority.now();
   insist(
     block.number !== null &&
@@ -704,7 +705,7 @@ async function authorizeAt(
     controller,
     enrollmentSha256: canonicalDigest(enrollmentDocument(enrollment)),
     expiresAt: String(enrollment.expiresAt),
-    ...(authority.requireSafe
+    ...(!authority.initialSetup
       ? { safeBlock: String(block.number), safeBlockHash: block.hash }
       : { includedBlock: String(block.number), includedBlockHash: block.hash }),
     observedAt: String(now),
@@ -828,7 +829,7 @@ async function locateRegistration(
     );
     if (event) {
       insist(event.transactionHash, "install_registration_event_missing", 503);
-      return event.transactionHash;
+      return event;
     }
   }
   throw new CommunityError("install_registration_event_missing", 503);
@@ -847,32 +848,32 @@ export async function authenticateWeb2InstallEnrollment(
   const original = draft.enrollment.operations.find(
     (op) => op.kind === "registration",
   );
-  if (
-    original &&
-    original.state === "consumed" &&
-    original.transactionHash &&
-    original.receipt !== null
-  )
+  if (original?.state === "consumed")
     return authenticateWeb2Enrollment(input, draft, onRegistration);
-  // A Wizard can stop after registration lands but before its hosted receipt is
-  // saved. The signed installation original must not be rewritten for that
-  // recovery case. Rediscover the community's exact binding event through the
-  // safe chain view, then use its transaction hash only as a lookup: the normal
-  // enrollment authenticator still reconstructs and validates the transaction,
-  // receipt, registration events, safe block and current Directory binding.
-  insist(draft.authorization !== undefined, "registration_not_confirmed");
+  // A Wizard can stop before the authenticated original acquires its
+  // registration receipt. Only a missing receipt permits private recovery.
+  // Reconstruct the pins from the binding event and authenticate the full
+  // original against the selected head without rewriting the signed plan.
+  insist(
+    draft.authorization !== undefined &&
+      (!original || (original.state !== "reverted" && original.receipt === null)),
+    "registration_not_confirmed",
+  );
   const authority = ownWeb2ChainAuthority(input),
     profile = admittedProfile(authority, draft),
-    safe = await installBlock(authority, profile);
-  if (!(await bindingPresent(authority.client, profile, safe.number)))
-    return authorizeAt(authority, draft, safe, acceptedAt);
-  const history = historyFor(authority.client);
-  const hint = history.load(profile)?.logs[0]?.transactionHash;
-  const transactionHash =
-    hint ?? (await locateRegistration(authority, profile, safe.number));
+    head = await installBlock(authority, profile);
+  if (!(await bindingPresent(authority.client, profile, head.number)))
+    return authorizeAt(authority, draft, head, acceptedAt);
+  const history = authority.initialSetup ? undefined : historyFor(authority.client);
+  const hint = history?.load(profile)?.logs[0];
+  const locator = hint ?? await locateRegistration(authority, profile, head.number);
+  const { transactionHash, blockNumber, blockHash } = locator;
+  insist(transactionHash && blockHash && blockNumber !== null && blockNumber <= head.number &&
+    (!original?.transactionHash || original.transactionHash === transactionHash),
+    "install_chain_reorganized", 503);
   insist(
-    (await authority.client.getBlock({ blockNumber: safe.number })).hash ===
-      safe.hash,
+    (await authority.client.getBlock({ blockNumber: head.number })).hash ===
+      head.hash,
     "install_chain_reorganized",
     503,
   );
@@ -888,7 +889,7 @@ export async function authenticateWeb2InstallEnrollment(
           kind: "registration",
           state: "consumed",
           transactionHash,
-          receipt: { discovered: true },
+          receipt: { transactionHash, blockHash, blockNumber: String(blockNumber) },
         },
       ],
     },
@@ -901,7 +902,7 @@ export async function authenticateWeb2InstallEnrollment(
     );
   } catch (error) {
     // A stale hint cannot confer authority or trap the next recovery attempt.
-    if (hint) history.discard(profile);
+    if (hint) history?.discard(profile);
     throw error;
   }
 }

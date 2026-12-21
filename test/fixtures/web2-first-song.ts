@@ -443,7 +443,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
             kind: "registration",
             state: "consumed",
             transactionHash: c.original.transactionHash,
-            receipt: { transactionHash: c.original.transactionHash },
+            receipt: {
+              transactionHash: c.original.transactionHash,
+              blockNumber: String(c.enrolled.receipt.blockNumber),
+              blockHash: c.enrolled.receipt.blockHash,
+            },
           },
         ],
       },

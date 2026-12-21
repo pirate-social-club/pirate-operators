@@ -273,7 +273,14 @@ export async function web2DirectoryFixture(
               fault === "timestamp"
                 ? undefined
                 : `0x${state.safeTimestamp.toString(16)}`,
-            transactions: [],
+            transactions: params?.[1] === true
+              ? records.flatMap((row, i) => row.block === BigInt(number) ? [{
+                hash: logs(i)[0]!.transactionHash,
+                blockNumber: number,
+                transactionIndex: "0x0",
+                blockHash: state.blockHashes.get(row.block) ?? state.hash,
+              }] : [])
+              : [],
           };
         }
         if (method === "eth_getLogs") {

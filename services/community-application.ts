@@ -317,6 +317,7 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT?: string;
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
+  NATIVE_APPLICATION_UPGRADE_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
   NATIVE_READBACK_KEY?: string;
   COMMUNITY_MIRRORS_JSON?: string;
@@ -2327,10 +2328,20 @@ async function communityFetchBusiness(
             const stable = await client.getBlock({ blockTag: "safe" }).catch(() => null);
             if (!stable || stable.number == null ||
                 observed.configurationEvidence.log.blockNumber <= stable.number) throw error;
-            const original = await web2ApplicationOriginal(env);
+            const plan = (await web2ApplicationOriginal(env)).record.body;
             const current = checkedConfiguration(observed.config);
-            if (current.controller === original.record.body.draft.configuration.controller &&
-                current.publisher === original.record.body.draft.configuration.publisher)
+            const log = observed.configurationEvidence.log;
+            const first = plan.generation === 1 && !env.NATIVE_APPLICATION_UPGRADE_JSON &&
+              current.configurationRevision === 1 && observed.history.length === 1 &&
+              log.args.revision === 1n && log.args.uri === plan.draft.enrollment.configurationUri &&
+              canonical(current) === canonical(plan.draft.configuration);
+            const registration = plan.enrollment;
+            if (first && (registration.schema === "pirate.linux-web2-enrollment-evidence/1"
+              ? registration.transactionHash === log.transactionHash &&
+                registration.registrationBlockHash === log.blockHash &&
+                registration.registrationBlock === String(log.blockNumber)
+              : registration.schema === "pirate.linux-web2-installation-authorization/1" &&
+                plan.draft.enrollment.operations.every(op => op.kind !== "registration")))
               return reply({ error: "community_registration_confirming" }, 503);
           }
         }

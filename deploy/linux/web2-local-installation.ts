@@ -777,7 +777,7 @@ export async function createWeb2Installation(
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             draft,
-            chain,
+            chain: { ...chain, initialSetup: selected.minimumGeneration === 1 && retainedGeneration === 1 },
           });
           if (pending) {
             effectiveChain = ownWeb2ChainAuthority({
@@ -790,7 +790,7 @@ export async function createWeb2Installation(
     }
     let registrationWitness: Hex | undefined;
     const evidence = await authenticateWeb2InstallEnrollment(
-      effectiveChain,
+      { ...effectiveChain, initialSetup: selected.minimumGeneration === 1 && retainedGeneration === 1 },
       draft,
       (raw) => {
         if (needsRegistrationWitness(draft)) registrationWitness = raw;
@@ -988,7 +988,7 @@ export async function createWeb2Installation(
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             draft: body.draft,
-            chain,
+            chain: { ...chain, initialSetup: selected.minimumGeneration === 1 && body.generation === 1 },
           })
         : null;
     const configuration = signedPrivatePractice

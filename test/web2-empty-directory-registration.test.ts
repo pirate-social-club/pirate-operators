@@ -460,8 +460,8 @@ test(
     assert.equal(restartEvidence.transactionHash, transactionHash);
     // A saved checkpoint must never serve the current configuration without
     // consulting the chain. Count the actual getters and receipts on each read.
-    assert.ok("includedBlock" in restartEvidence);
-    const head = BigInt(restartEvidence.includedBlock);
+    assert.ok("safeBlock" in restartEvidence);
+    const head = BigInt(restartEvidence.safeBlock);
     assert(head >= BigInt(restartEvidence.registrationBlock));
     const reads: NonNullable<typeof hosted.state.directoryReads> = { calls: [], receipts: [] };
     hosted.state.directoryReads = reads;
@@ -488,9 +488,9 @@ test(
     const repeated = await authenticateWeb2InstallEnrollment(restartAuthority, draft);
     assert.equal(repeated.schema, "pirate.linux-web2-enrollment-evidence/1");
     assert.equal(repeated.transactionHash, transactionHash);
-    assert.ok("includedBlock" in repeated);
-    assert.equal(repeated.includedBlock, restartEvidence.includedBlock);
-    assert.equal(repeated.includedBlockHash, restartEvidence.includedBlockHash);
+    assert.ok("safeBlock" in repeated);
+    assert.equal(repeated.safeBlock, restartEvidence.safeBlock);
+    assert.equal(repeated.safeBlockHash, restartEvidence.safeBlockHash);
     checkLive(head, true);
     assert.deepEqual(hosted.state.logRanges, []);
     // The activation and first publication checks run on the same host RPC
@@ -499,7 +499,7 @@ test(
     assert.equal(directory.configurationEvidence.log.transactionHash, transactionHash);
     assert.equal(directory.config.configurationRevision, 1);
     assert.equal(directory.blockNumber, head);
-    assert.equal(directory.blockHash, restartEvidence.includedBlockHash);
+    assert.equal(directory.blockHash, restartEvidence.safeBlockHash);
     checkLive(head, false);
     assert.deepEqual(hosted.state.logRanges, []);
 
