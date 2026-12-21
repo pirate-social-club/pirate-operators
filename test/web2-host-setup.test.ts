@@ -1,0 +1,497 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer } from "node:https";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { privateKeyToAccount } from "viem/accounts";
+import type { Hex } from "viem";
+import { hash } from "../deploy/linux/backend-state.ts";
+import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { evaluateProvisioningInputsPreflight, type ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
+import { createDrawingSender, createHostIdentities, createServiceCredential } from "../deploy/linux/web2-host-keys.ts";
+import { communityMigrations } from "../harness/package-migrations.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { hashJson, hashText } from "../packages/community/common.ts";
+import { h, hostServicesFixture, recognitionBinding, recognitionKey, recognitionProfileFor } from "./fixtures/web2-host-setup.ts";
+
+const run = promisify(execFile);
+const supportsDrawing = existsSync(new URL("../deploy/linux/web2-drawing-key.ts", import.meta.url));
+const repo = join(import.meta.dirname, "..");
+const linux = join(repo, "deploy/linux");
+
+async function root(t: TestContext) {
+  const path = await mkdtemp(join(tmpdir(), "host-"));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+async function folders(base: string, ...names: string[]) {
+  for (const name of names) await mkdir(join(base, name), { recursive: true, mode: 0o700 });
+}
+/** The setup program and its parts, as a release lists them. */
+async function setupProgramFiles() {
+  const names = ["web2-host-setup-cli.py", ...(await readdir(join(linux, "web2-host-setup"))).map(name => "web2-host-setup/" + name)];
+  return Object.fromEntries(await Promise.all(names.map(async name => ["source/deploy/linux/" + name, hash(await readFile(join(linux, name)))])));
+}
+const missing = (path: string) => assert.rejects(lstat(path), { code: "ENOENT" });
+
+test("a drawing sender is created once, in the exact runtime form, and only its address is returned", async t => {
+  const base = await root(t), directory = join(base, "drawing"), state = join(base, "state");
+  await folders(base, "drawing", "state/drawing");
+  const first = await createDrawingSender(directory, [state]);
+  const text = await readFile(first.drawingKeyFile, "latin1");
+  assert.match(text, /^0x[0-9a-f]{64}$/);
+  assert.equal(text.length, 66);
+  assert.equal((await lstat(first.drawingKeyFile)).mode & 0o777, 0o600);
+  assert.equal(first.drawingWallet, privateKeyToAccount(text as Hex).address.toLowerCase());
+  assert(!JSON.stringify(first).includes(text.slice(2)));
+  assert.deepEqual(await createDrawingSender(directory, [state]), first);
+
+  // Interrupted after the final name appeared: keep that key.
+  await link(first.drawingKeyFile, first.drawingKeyFile + ".new");
+  assert.deepEqual(await createDrawingSender(directory, [state]), first);
+  assert.deepEqual(await readdir(directory), ["drawing.hex"]);
+  // Another pending key is never swapped in, and nothing is removed.
+  await writeFile(first.drawingKeyFile + ".new", "0x" + "1".repeat(64), { mode: 0o600 });
+  await assert.rejects(createDrawingSender(directory, [state]), /host_setup_drawing_key_conflict/);
+  await unlink(first.drawingKeyFile + ".new");
+  // Interrupted before the final name appeared: the partial key was never used.
+  await folders(base, "second");
+  await writeFile(join(base, "second/drawing.hex.new"), "0x12", { mode: 0o600 });
+  await createDrawingSender(join(base, "second"), [state]);
+
+  for (const damage of [text + "\n", text.toUpperCase().replace("0X", "0x"), text.slice(0, 65)]) {
+    await writeFile(first.drawingKeyFile, damage);
+    await assert.rejects(createDrawingSender(directory, [state]));
+    assert.equal(await readFile(first.drawingKeyFile, "latin1"), damage);
+  }
+  await writeFile(first.drawingKeyFile, text);
+  await chmod(first.drawingKeyFile, 0o640);
+  await assert.rejects(createDrawingSender(directory, [state]));
+  await assert.rejects(createDrawingSender(join(state, "drawing"), [state]), /location_refused/);
+  await missing(join(state, "drawing/drawing.hex"));
+});
+
+test("host identities use a chosen community key, repeat exactly and refuse a partial or changed set", async t => {
+  const base = await root(t);
+  await folders(base, "public", "inputs", "roles", "again/public");
+  const input = { record: join(base, "public"), inputs: join(base, "inputs"), roles: join(base, "roles"),
+    hostname: "a.community.example", communityKey: h("a") };
+  const made = await createHostIdentities(input);
+  // The ID needs only the public key, so contracts can be deployed before this.
+  assert.equal(made.communityId, directoryInstanceId(6343, h("a")));
+  assert.deepEqual(await createHostIdentities(input), made);
+  const printed = JSON.stringify(made);
+  for (const name of await readdir(input.inputs)) {
+    if (name.endsWith(".crt")) continue;
+    assert(!printed.includes((await readFile(join(input.inputs, name), "latin1")).replace(/^0x/, "")), name);
+    assert.equal((await lstat(join(input.inputs, name))).mode & 0o777, 0o600);
+  }
+  assert.equal("0x" + (await readFile(join(input.roles, "publisher.bin"))).toString("hex"),
+    await readFile(join(input.inputs, "publisher.hex"), "latin1"));
+  await assert.rejects(createHostIdentities({ ...input, communityKey: h("b") }), /community_key_changed/);
+  await assert.rejects(createHostIdentities({ ...input, hostname: "b.community.example" }), /hostname_changed/);
+  // The same files without their record are an interrupted set.
+  await assert.rejects(createHostIdentities({ ...input, record: join(base, "again/public") }), /identities_incomplete/);
+  await writeFile(join(input.inputs, "operator.hex"), h("7"));
+  await assert.rejects(createHostIdentities(input), /identities_changed/);
+
+  const credential = await createServiceCredential(join(input.roles, "service-auth.txt"));
+  assert.deepEqual(await createServiceCredential(join(input.roles, "service-auth.txt")), credential);
+  assert.equal(credential.sha256, "0x" + hash(await readFile(join(input.roles, "service-auth.txt"))));
+});
+
+test("a drawing sender is refused before any key exists unless this release can use it", async t => {
+  const base = await root(t);
+  await folders(base, "public", "inputs", "roles", "drawing");
+  const request = join(base, "request.json");
+  await writeFile(request, JSON.stringify({ record: join(base, "public"), inputs: join(base, "inputs"), roles: join(base, "roles"),
+    hostname: "a.example", drawing: { directory: join(base, "drawing"), stateRoots: [join(base, "state")] } }), { mode: 0o600 });
+  const started = run(process.execPath, [join(linux, "web2-host-compose-cli.ts"), "--action", "identities", "--request", request]);
+  if (supportsDrawing) {
+    const { identities, drawing } = JSON.parse((await started).stdout);
+    assert(!Object.values(identities.addresses).includes(drawing.drawingWallet));
+    assert.equal(drawing.drawingWallet, privateKeyToAccount(await readFile(drawing.drawingKeyFile, "latin1") as Hex).address.toLowerCase());
+    return;
+  }
+  await assert.rejects(started, { code: 1, stdout: "", stderr: '{"error":"host_setup_drawing_sender_unsupported_by_release"}\n' });
+  for (const name of ["inputs", "roles", "drawing", "public"]) assert.deepEqual(await readdir(join(base, name)), []);
+});
+
+test("a release built without the drawing migration refuses a drawing sender before any folder or key", async t => {
+  const base = await root(t), program = join(linux, "web2-host-setup-cli.py");
+  const verify = async (drawingSender: boolean, files: object) => {
+    await writeFile(join(base, "bootstrap-body.json"), JSON.stringify({ root: "/opt/release", files: {
+      ...await setupProgramFiles(), ...files } }));
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, pathlib, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+class Checked(m.Setup):
+    def receiver(self, action, *args): return 0, "{}"
+setup = Checked(m.Host(), {"hostname": "a.example", "drawingSender": sys.argv[3] == "true"})
+setup.inbox = pathlib.Path(sys.argv[2])
+try: print(json.dumps(setup.verify()))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, program, base, String(drawingSender)]);
+    return JSON.parse(stdout);
+  };
+  await writeFile(join(base, "release-build-manifest.json"), JSON.stringify({ oci: { planDirectory: "/site/plans" } }));
+  const verified = { release: "/opt/release", plans: "/site/plans" };
+  assert.deepEqual(await verify(true, {}), { error: "host_setup_drawing_sender_unsupported_by_release" });
+  assert.deepEqual(await verify(true, { "sql/0032_drawing_sender.sql": "1".repeat(64) }), verified);
+  assert.deepEqual(await verify(false, {}), verified);
+  // The release must contain this program and every one of its parts.
+  for (const path of Object.keys(await setupProgramFiles()))
+    assert.deepEqual(await verify(false, { [path]: "1".repeat(64) }), { error: "setup_program_not_from_this_release" }, path);
+});
+
+async function composed(t: TestContext, features: HostFacts["features"]) {
+  const base = await root(t);
+  await folders(base, "public", "state/inputs", "state/plans", "keys/roles", "tools", "bin");
+  const identities = await createHostIdentities({ record: join(base, "public"), inputs: join(base, "state/inputs"),
+    roles: join(base, "keys/roles"), hostname: "a.community.example", communityKey: h("a") });
+  for (const name of ["docker", "caddy", "ca"]) await writeFile(join(base, "bin", name), name);
+  // The real migrations, split by the same program that the build uses.
+  const directory = join(repo, "apps/community-wizard/infra/migrations");
+  const names = communityMigrations(await readdir(directory), { rewards: true, ownerPublishing: true, v4: true, rewardClosure: true,
+    media: true, dance: true, quicknet: true, privateDance: true, liveSwarm: true, studyGraderV5: true,
+    ...(supportsDrawing ? { drawingSender: true } : {}) });
+  const { stdout } = await run("/usr/bin/python3", ["-B", join(linux, "split-migrations.py"), directory, JSON.stringify(names)],
+    { maxBuffer: 64 * 1024 ** 2 });
+  const migrations = JSON.parse(stdout) as { name: string; sha256: string }[];
+  const plan = JSON.stringify({ schema: "pirate.linux-migration-plan/1", migrations });
+  await writeFile(join(base, "tools/migration-plan.json"), plan);
+  const files = Object.fromEntries([...migrations.map(row => ["sql/" + row.name, row.sha256]),
+    ...["application.mjs", "operator.mjs", "dance-renderer.mjs", "source/services/community-application.ts"].map(n => [n, hash(n)]),
+    ["migration-plan.json", hash(plan)]]);
+  const bootstrap = { root: join(base, "release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), files,
+    artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
+  const at = (path: string) => join(base, path);
+  const facts: HostFacts = {
+    schema: "pirate.web2-host-facts/1", installationId: "a-community-example", hostname: "a.community.example",
+    serverIpv4: "203.0.113.10", serviceUser: "pirate", features,
+    paths: { state: at("state"), plans: at("state/plans"), keys: at("keys"), runtime: "/run/pirate-test", issuer: at("keys/issuer"),
+      signed: at("keys/signed"), systemd: "/etc/systemd/system", canonicalCa: at("bin/ca"), caddy: at("bin/caddy"),
+      docker: at("bin/docker"), dockerSocket: "/run/docker.sock", tools: at("tools") },
+    ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
+    containerName: "pirate-a", network: "n".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
+  };
+  const services = await hostServicesFixture(identities.communityId, features);
+  const compose = (change: object = {}, other: Partial<HostFacts> = {}) => composeHost({ facts: { ...facts, ...other },
+    services: { ...services, ...change }, identities, bootstrap, now: Date.now(),
+    issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
+  return { base, compose, services, identities, facts };
+}
+
+test("every feature composes into files that pass the stock policy checks and contain no secret", async t => {
+  const { base, compose, services, identities } = await composed(t, ["study", "karaoke", "dance", "live", "rewards"]);
+  const files = await compose();
+  const policy = files.provision.bindingPolicyBody, all = JSON.stringify(files);
+  for (const directory of ["state/inputs", "keys/roles"]) for (const name of await readdir(join(base, directory))) {
+    if (name.endsWith(".crt")) continue;
+    const bytes = await readFile(join(base, directory, name));
+    for (const form of [bytes.toString("latin1").replace(/^0x/, ""), bytes.toString("hex")]) assert(!all.includes(form), name);
+  }
+  // The chosen port reaches both places that must agree.
+  assert.equal(policy.target.containers[0]!.ports[0]!.host, 31443);
+  assert.equal(policy.ingress!.upstream, "https://127.0.0.1:31443");
+  assert.equal(policy.graph.stateRoots.configuration, files.provision.directories.bindingDirectory);
+  assert.equal((policy.graph.maintenanceConfiguration as { intervalSeconds: number }).intervalSeconds, 60);
+  for (const origin of ["https://writer.example", "https://api.drand.sh", "https://reward-rpc.example"])
+    assert(policy.graph.allowedOrigins.includes(origin), origin);
+  const template = policy.privatePracticeTemplate!;
+  assert.equal(template.learning!.karaokeOperator.issuerAddress, identities.addresses.publisher);
+  assert.equal(template.rewards!.profile.programId, identities.rewardsProgramId);
+  assert.deepEqual(files.lifetimes.danceOwnerWindow, services.dance!.ownerWindow);
+  // A first installation starts from the current block while the safe one is behind.
+  const now = Math.floor(Date.now() / 1000);
+  const report = await evaluateProvisioningInputsPreflight(files.preflight as ProvisioningInputsBundle, { resolveDns: async () => [], staleSafeMaxWaitMs: 1,
+    fetch: async (_url, init) => {
+      const { method, params } = JSON.parse(String(init?.body ?? "{}"));
+      const age = params?.[0] === "safe" ? 100_000 : 5;
+      return Response.json({ jsonrpc: "2.0", id: 1, result: method === "eth_chainId" ? "0x18c7" : { timestamp: "0x" + (now - age).toString(16) } });
+    } });
+  assert.deepEqual(report.rows.filter(row => row.section === "rpc").map(row => row.status), ["PASS", "PASS"]);
+});
+
+test("a drawing sender composes with its key outside every state root", { skip: !supportsDrawing && "this release has no drawing sender" }, async t => {
+  const { base, compose, services } = await composed(t, ["study", "karaoke", "rewards"]);
+  await folders(base, "keys/drawing", "state/data/db");
+  const drawing = await createDrawingSender(join(base, "keys/drawing"), [join(base, "state")]);
+  const funding = { ...services.funding, drawingMinimumWei: "10000000000000000" };
+  await assert.rejects(compose({}, { drawing }), /funding_invalid/);
+  // The release's own check opens the key and compares its address and place.
+  const files = await compose({ funding }, { drawing });
+  const policy = files.provision.bindingPolicyBody;
+  assert.equal((policy.privatePracticeTemplate!.rewards!.profile as { drawingWallet?: string }).drawingWallet, drawing.drawingWallet);
+  assert(policy.target.containers[0]!.mounts.some(m => m.source === join(base, "keys/drawing") && m.readOnly));
+  assert.deepEqual(files.funding.accounts.map(row => row.name), ["publisher", "drawing"]);
+  assert(!JSON.stringify(files).includes((await readFile(drawing.drawingKeyFile, "latin1")).slice(2)));
+  await assert.rejects(compose({ funding }, { drawing: { ...drawing, drawingWallet: "0x" + "9".repeat(40) } }), /drawing_key/);
+  const inside = join(base, "state/data/db/drawing.hex");
+  await writeFile(inside, await readFile(drawing.drawingKeyFile), { mode: 0o600 });
+  await assert.rejects(compose({ funding }, { drawing: { ...drawing, drawingKeyFile: inside } }), /drawing_key/);
+});
+
+test("a services file for another community or feature selection is refused", async t => {
+  const { compose, services, facts } = await composed(t, ["study", "karaoke", "dance", "rewards"]);
+  await assert.rejects(compose({ communityId: h("b") }), /services_community_mismatch/);
+  const other = await hostServicesFixture(h("b"), ["dance"]);
+  await assert.rejects(compose({ dance: other.dance }), /dance_community_mismatch/);
+  await assert.rejects(compose({ dance: undefined }));
+  await assert.rejects(compose({}, { features: ["study", "karaoke", "rewards"] }), /dance_selection_mismatch/);
+  await assert.rejects(compose({}, { features: ["study", "dance", "rewards"] }), /rewards_requires_karaoke/);
+  await assert.rejects(compose({ rewards: { ...services.rewards!, token: "0x" + "5".repeat(40) } }), /rewards_token_mismatch/);
+  await assert.rejects(compose({ enrollment: { ...services.enrollment, notice: "changed" } }), /notice_mismatch/);
+  await assert.rejects(compose({ chainRpcUrl: "https://user:pass@rpc.example" }), /url_invalid/);
+  await assert.rejects(compose({ hostname: facts.hostname }));
+  await assert.rejects(compose({}, { features: ["study", "karaoke", "dance"], drawing: { drawingKeyFile: "/k", drawingWallet: "0x" } }));
+});
+
+/** Run the shipped command and keep everything that it could reveal. */
+async function recognition(base: string, files: { binding: object; profile?: object; provision?: object },
+  source: "env" | "fd:0" | "fd:3" | "file" | string, credentials: object | string, env: Record<string, string> = {}) {
+  const at = (name: string) => join(base, name), put = (name: string, value: unknown) =>
+    writeFile(at(name), typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+  const input = files.provision ?? { recognition: files.profile };
+  await put("input.json", input);
+  await put("binding.json", files.binding);
+  await put("key.json", credentials);
+  await put("request.json", { [files.provision ? "provision" : "services"]: at("input.json"), binding: at("binding.json"),
+    credentials: source === "file" ? "file:" + at("key.json") : source });
+  const before = (await readdir(base)).sort();
+  const args = [join(linux, "web2-host-compose-cli.ts"), "--action", "recognition", "--request", at("request.json")];
+  const child = spawn(process.execPath, args, { cwd: base, env: { PATH: "/usr/bin:/bin", ...env }, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout!.on("data", data => stdout += data);
+  child.stderr!.on("data", data => stderr += data);
+  for (const [fd, stream] of [[0, child.stdin!], [3, child.stdio[3] as typeof child.stdin]] as const) {
+    stream!.on("error", () => undefined); // The command may stop before it reads.
+    stream!.end(source === "fd:" + fd ? await readFile(at("key.json")) : "");
+  }
+  const code = await new Promise<number | null>(resolve => child.on("close", resolve));
+  const key = typeof credentials === "string" ? recognitionKey : (credentials as { accessKey?: string }).accessKey ?? recognitionKey;
+  for (const form of [key, Buffer.from(key).toString("hex"), Buffer.from(key).toString("base64")])
+    assert(!(stdout + stderr + args.join(" ")).includes(form), "secret in output");
+  assert.deepEqual((await readdir(base)).sort(), before); // Read only.
+  return { code, stdout, stderr, error: stderr ? JSON.parse(stderr).error as string : undefined };
+}
+
+test("the recognition check accepts the canonical key digest from each private source and prints only digests", async t => {
+  const base = await root(t), binding = recognitionBinding(), profile = recognitionProfileFor(binding);
+  const key = { accessKey: recognitionKey, host: binding.identifyHost };
+  const expected = { schema: "pirate.web2-host-recognition-check/1", checkedSha256: hash(JSON.stringify({ recognition: profile })),
+    profileSha256: profile.sha256, providerBindingSha256: hashJson(binding), accessKeySha256: hashJson({ accessKey: recognitionKey }),
+    identifyHostChecked: true };
+  for (const source of ["fd:0", "fd:3", "file"]) {
+    const done = await recognition(base, { binding, profile }, source, key);
+    assert.deepEqual([done.code, done.stderr], [0, ""], source);
+    assert.deepEqual(JSON.parse(done.stdout), expected, source);
+  }
+  const env = await recognition(base, { binding, profile }, "env", {}, { ACRCLOUD_ACCESS_KEY: recognitionKey });
+  assert.deepEqual(JSON.parse(env.stdout), { ...expected, identifyHostChecked: false });
+  assert(![binding.projectId, binding.bucketId, binding.identifyHost].some(value => env.stdout.includes(`"${value}"`)));
+});
+
+test("the recognition check refuses a raw key digest without showing the key", async t => {
+  const base = await root(t), key = { accessKey: recognitionKey };
+  // Every other digest is consistent, so only the key can show the fault.
+  const binding = recognitionBinding({ accessKeySha256: hashText(recognitionKey) });
+  assert.equal(binding.accessKeySha256, "0x" + hash(recognitionKey));
+  for (const [source, env] of [["fd:0", {}], ["file", {}], ["env", { ACRCLOUD_ACCESS_KEY: recognitionKey }]] as const) {
+    const done = await recognition(base, { binding, profile: recognitionProfileFor(binding) }, source, key, env);
+    assert.deepEqual([done.code, done.stdout, done.stderr],
+      [1, "", '{"error":"host_setup_recognition_access_key_raw_sha256"}\n'], source);
+  }
+});
+
+test("the recognition check refuses another key, host, profile or policy", async t => {
+  const base = await root(t), binding = recognitionBinding(), profile = recognitionProfileFor(binding);
+  const key = { accessKey: recognitionKey };
+  const refused = async (reason: string, files: Parameters<typeof recognition>[1], credentials: object | string = key, source = "fd:0") => {
+    const done = await recognition(base, files, source, credentials);
+    assert.deepEqual([done.code, done.stdout, done.error], [1, "", reason]);
+  };
+  await refused("host_setup_recognition_access_key_mismatch", { binding, profile }, { accessKey: "another-invented-key" });
+  await refused("host_setup_recognition_identify_host_mismatch", { binding, profile },
+    { ...key, host: "identify-us-west-2.acrcloud.com" });
+  await refused("host_setup_recognition_profile_mismatch", { binding, profile: recognitionProfileFor(binding, { providerBindingSha256: h("3") }) });
+  await refused("host_setup_recognition_profile_mismatch", { binding, profile: recognitionProfileFor(binding, { namespace: h("5") }) });
+  await refused("host_setup_recognition_profile_mismatch", { binding: { ...binding, bucketId: "710009" }, profile });
+  await refused("recognition_profile_hash_changed", { binding, profile: { ...profile, signer: "0x" + "9".repeat(40) } });
+  const foreign = recognitionBinding({ catalogOrigin: "https://catalog.example" });
+  await refused("host_setup_recognition_binding_invalid", { binding: foreign, profile: recognitionProfileFor(foreign) });
+
+  // The composed file names the profile twice. Both must be the checked one.
+  const composedFile = (policy: object, bound: object) => ({ wizard: { configuration: { policies: { recognition: policy } } },
+    bindingPolicyBody: { graph: { applicationBindings: [{ name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(bound) }] } } });
+  assert.equal((await recognition(base, { binding, provision: composedFile(profile, profile) }, "fd:0", key)).code, 0);
+  const other = recognitionProfileFor(binding, { origin: "https://other.example" });
+  await refused("host_setup_recognition_policy_mismatch", { binding, provision: composedFile(profile, other) });
+
+  // The access secret, damaged JSON, a stray newline and the key itself as a source.
+  const invalid = "host_setup_recognition_credentials_invalid";
+  await refused(invalid, { binding, profile }, { ...key, accessSecret: "not-needed" });
+  await refused(invalid, { binding, profile }, recognitionKey);
+  await refused(invalid, { binding, profile }, { accessKey: recognitionKey + "\n" });
+  await refused(invalid, { binding, profile }, {}, "env");
+  await refused("host_setup_recognition_credentials_source_invalid", { binding, profile }, key, recognitionKey);
+  await writeFile(join(base, "open.json"), JSON.stringify(key));
+  await chmod(join(base, "open.json"), 0o644);
+  await refused("backend_private_file_required", { binding, profile }, key, "file:" + join(base, "open.json"));
+});
+
+test("the composed host file carries the profile that the recognition check reads", async t => {
+  const { base, compose, services } = await composed(t, []);
+  const { provision } = await compose();
+  await folders(base, "check");
+  const done = await recognition(join(base, "check"), { binding: recognitionBinding(), provision }, "fd:0", { accessKey: recognitionKey });
+  assert.deepEqual([done.code, done.stderr], [0, ""]);
+  assert.equal(JSON.parse(done.stdout).profileSha256, services.recognition.sha256);
+});
+
+// Runs the real program. Only the steps after the key are replaced, by one that
+// ends in the requested way. `reading` also pauses while the file is open.
+const EXITS = `
+import importlib.util, os, sys, time
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+way, choices = sys.argv[2:4]
+class Machine(m.Host):
+    def check(self): pass
+class Ends(m.Setup):
+    def main(self, *args):
+        assert self.key and not os.path.lexists(self.c["recognition"]["credentials"])
+        if way == "pause": raise m.Stop("some_pause", 3)
+        if way == "refusal": raise m.Stop("some_refusal")
+        if way == "crash": raise ValueError(self.key)
+        if way == "running": print("ready", flush=True); time.sleep(30)
+if way == "reading":
+    real = os.path.samestat
+    def slow(*args): print("ready", flush=True); time.sleep(0.7); return real(*args)
+    os.path.samestat = slow
+if way != "root": m.Setup = Ends
+sys.exit(m.main([choices], m.Host() if way == "root" else Machine()))
+`;
+
+test("setup removes the provider key file on every exit", async t => {
+  const base = await root(t), choices = join(base, "choices.json"), credentials = join(base, "recognition-key.json");
+  const chosen = { schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
+    shipment: { directory: base, sha256: "0".repeat(64) }, features: [], recognition: { binding: join(base, "binding.json"), credentials } };
+  await writeFile(choices, JSON.stringify(chosen));
+  const attempt = async (way: string, signal?: NodeJS.Signals, content = JSON.stringify({ accessKey: recognitionKey }), mode = 0o600) => {
+    await writeFile(credentials, content);
+    await chmod(credentials, mode);
+    const child = spawn("/usr/bin/python3", ["-I", "-B", "-c", EXITS, join(linux, "web2-host-setup-cli.py"), way, choices],
+      { stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", data => {
+      output += data;
+      if (signal && output.includes("ready")) child.kill(signal);
+    });
+    child.stderr.on("data", data => output += data);
+    const [code, killed] = await new Promise<[number | null, NodeJS.Signals | null]>(resolve => child.on("close", (a, b) => resolve([a, b])));
+    await missing(credentials);
+    assert(!output.includes(recognitionKey), way);
+    return { code, killed, output };
+  };
+  assert.deepEqual(await attempt("finish"), { code: 0, killed: null, output: "" });
+  assert.equal((await attempt("pause")).code, 3);
+  assert.equal((await attempt("refusal")).code, 1);
+  assert.deepEqual(await attempt("crash"), { code: 1, killed: null, output: '{"error": "setup_failed", "type": "ValueError"}\n' });
+  if (process.getuid!() !== 0) assert.match((await attempt("root")).output, /root_required/); // The unmodified program.
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) for (const way of ["reading", "running"]) {
+    const { code, killed } = await attempt(way, signal);
+    assert(killed === signal || (signal === "SIGINT" && code !== 0), signal + " " + way);
+  }
+  assert.equal((await attempt("running", "SIGKILL")).killed, "SIGKILL");
+  // A file that is refused is removed too, because it may still hold the key.
+  assert.match((await attempt("finish", undefined, undefined, 0o640)).output, /credentials_not_private/);
+  assert.match((await attempt("finish", undefined, "x".repeat(20_000))).output, /credentials_not_private/);
+
+  // Without a file the program goes on. A path with another name is never removed.
+  const other = join(base, "keep.json");
+  await writeFile(other, "{}", { mode: 0o600 });
+  await writeFile(choices, JSON.stringify({ ...chosen, recognition: { ...chosen.recognition, credentials: other } }));
+  await assert.rejects(run("/usr/bin/python3", ["-I", "-B", join(linux, "web2-host-setup-cli.py"), choices]),
+    { stderr: '{"error": "choices_recognition_key_name_invalid"}\n' });
+  assert.equal(await readFile(other, "utf8"), "{}");
+});
+
+test("downloads resume, and accept only the pinned bytes over HTTPS", async t => {
+  const base = await root(t), body = Buffer.alloc(300_000, "shipment");
+  await run("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", join(base, "key"), "-out", join(base, "cert")]);
+  const ranges: (string | undefined)[] = [];
+  const server = createServer({ key: readFileSync(join(base, "key")), cert: readFileSync(join(base, "cert")) }, (req, res) => {
+    if (req.url === "/redirect") return void res.writeHead(302, { location: "http://localhost/file" }).end();
+    ranges.push(req.headers.range);
+    const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
+    res.writeHead(from ? 206 : 200, { "content-length": body.length - from });
+    // The first reply breaks part way through.
+    if (ranges.length === 1) return void res.write(body.subarray(0, 100_000), () => setTimeout(() => res.destroy(), 50));
+    res.end(body.subarray(from));
+  });
+  await new Promise<void>(resolve => server.listen(0, "localhost", resolve));
+  t.after(() => server.close());
+  const origin = "https://localhost:" + (server.address() as AddressInfo).port;
+  const get = (path: string, pin: string, size: number) => run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, pathlib, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+download = sys.modules["web2_host_setup_download"].download
+try: download(sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4], int(sys.argv[5]))
+except m.Stop as stop: print(stop); sys.exit(1)
+`, join(linux, "web2-host-setup-cli.py"), origin + path, join(base, "file"), pin, String(size)],
+  { env: { SSL_CERT_FILE: join(base, "cert"), PATH: "/usr/bin:/bin" } });
+  await get("/file", hash(body), body.length);
+  assert.deepEqual(await readFile(join(base, "file")), body);
+  assert.deepEqual(ranges, [undefined, "bytes=100000-"]);
+  await rm(join(base, "file"));
+  await assert.rejects(get("/file", "0".repeat(64), body.length), { stdout: "download_digest_mismatch\n" });
+  await assert.rejects(get("/file", hash(body), body.length - 1), { stdout: "download_too_large\n" });
+  await assert.rejects(get("/redirect", hash(body), body.length), { stdout: "download_redirect_refused\n" });
+  await missing(join(base, "file"));
+});
+
+test("a refused release command is reported by its code and nothing else it wrote", async () => {
+  const child = 'import sys; print(\'{"error":"some_fixed_code"} private detail\', file=sys.stderr); sys.exit(1)';
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+try:
+    setup.Host().run(["/usr/bin/python3", "-I", "-c", sys.argv[2]])
+except setup.Stop as stop:
+    print(json.dumps(stop.report))`, join(linux, "web2-host-setup-cli.py"), child]);
+  assert.deepEqual(JSON.parse(stdout), { error: "command_failed", command: "python3", exit: 1, reason: "some_fixed_code" });
+});
+
+test("funding is read from the right chain and never sent", async t => {
+  const base = await root(t), methods = new Set<string>();
+  let chain = "0x18c7";
+  const server = createHttpServer(async (req, res) => {
+    let text = "";
+    for await (const part of req) text += part;
+    const { id, method, params } = JSON.parse(text);
+    methods.add(method);
+    const result = method === "eth_chainId" ? chain : params[0].endsWith("1") ? "0x64" : "0x63";
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const request = join(base, "funding.json");
+  await writeFile(request, JSON.stringify({ rpcUrl: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+    accounts: ["1", "2"].map(n => ({ name: "account-" + n, address: "0x" + n.repeat(40), minimumWei: "100" })) }), { mode: 0o600 });
+  const read = () => run(process.execPath, [join(linux, "web2-host-compose-cli.ts"), "--action", "funding", "--request", request]);
+  assert.deepEqual(JSON.parse((await read()).stdout).map((r: { balanceWei: string; funded: boolean }) => [r.balanceWei, r.funded]),
+    [["100", true], ["99", false]]);
+  assert.deepEqual([...methods].sort(), ["eth_chainId", "eth_getBalance"]);
+  chain = "0x1";
+  await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
+});

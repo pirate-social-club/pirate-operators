@@ -181,7 +181,11 @@ When its input has a Wizard origin, the provisioning preflight adds one `paired_
 
 ## Attended Boot for Pairing
 
-The rehearsal on release `9e4ab587` used this exact command with the service account and paths substituted below. It reached Connect wallet with the key agent running and the installed control unit inactive. Reaching that page did not show that `HOME` was right, because that release does not compare it before pairing. With the two drop-ins in place, both the boot process and the control service received the signed HOME before and after pairing. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
+[Set up a new host](../../docs/self-hosting/host-setup.md) starts this service without a terminal, and stops it. Prefer that. The command below does the same by hand. Never add `--pty`, `--pipe` or `--scope`: the service handles only `SIGINT` and `SIGTERM`, so a lost SSH connection would then end it with `SIGHUP` and leave its lease behind.
+
+systemd runs the service in its own control group, which also holds Caddy. If the main process ends unexpectedly, `KillMode=control-group` makes systemd end everything else in that group, so no old public listener stays open. The lease stays as evidence.
+
+The rehearsal on release `9e4ab587` used an earlier form of this command that was attached to a terminal. It reached Connect wallet with the key agent running and the installed control unit inactive. Reaching that page did not show that `HOME` was right, because that release does not compare it before pairing. With the two drop-ins in place, both the boot process and the control service received the signed HOME before and after pairing. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
 
 Confirm all of these first.
 
@@ -190,24 +194,34 @@ Confirm all of these first.
 3. The key agent unit is active.
 4. The configured Docker socket is a local Unix socket on this host, and Docker is running.
 5. The check in [Before the first prepare](#before-the-first-prepare) shows that the socket's group is named `docker`. If the group has another name, stop, because this command does not cover that case.
-6. The terminal is private and interactive, and its output is not recorded. The setup code appears there.
+6. No earlier output file is reused. The setup code appears only in the new file, which only the service account and root can read. A service that renews an unused code requires exactly this file: regular, owned by the service account, mode `0600`, with one link.
 7. The administrator is already authorized for `sudo` without a prompt. `sudo -n` fails instead of asking for a password.
 8. Both `home.conf` files in [Service HOME](#service-home) are in place with the signed value, and systemd has been reloaded since they were added.
 
 Replace `<service-user>` with the unit's non-root `User=`, `<release>` with the installed release root and `<service>` with `serviceDirectory`.
 
 ```sh
-sudo -n systemd-run --pty --wait --collect \
+sudo -n install -d -m 0755 /var/lib/pirate-web2-attended
+OUTPUT=$(sudo -n mktemp /var/lib/pirate-web2-attended/session-XXXXXXXX)
+sudo -n chown <service-user>: "$OUTPUT"
+sudo -n systemd-run --service-type=exec \
   --unit=pirate-web2-attended \
   --uid=<service-user> \
   --property=SupplementaryGroups=docker \
   --property=UMask=0077 \
+  --property=LimitCORE=0 \
+  --property=KillMode=control-group \
+  --property=StandardInput=null \
+  --property=StandardOutput=file:"$OUTPUT" \
+  --property=StandardError=journal \
   --setenv=PATH=/usr/bin:/bin \
   <release>/toolchain/node \
   --import <release>/toolchain/node_modules/tsx/dist/loader.mjs \
   <release>/source/deploy/linux/web2-service-boot.ts \
   <service>/web2-local-installation.json
 ```
+
+Read the code with `sudo tail -n 1 "$OUTPUT"`. Remove the file after the service has stopped.
 
 Processes that this boot starts inherit the Docker group, as they do under the installed unit. The command changes no group membership, socket permission or installed unit. If it reports `web2_docker_socket_access_denied`, recheck the socket's group and do not widen access.
 

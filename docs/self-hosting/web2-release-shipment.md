@@ -16,6 +16,10 @@ paths against the reviewed build and the host configuration. Those errors
 can also indicate other failed checks. To change an installed path, rebuild
 with the corrected configuration and review the new shipment.
 
+[Set up a new host](host-setup.md) runs the receiver and every later step on this
+page with one command. The packer also prints `setupSha256`, the digest of that
+command's program in the release.
+
 This handoff starts with a reviewed [paired build](../../deploy/linux/README-web2-release-build.md)
 in `build-and-smoke` mode. It ends with one verified release directory and the
 unsigned `bootstrapBody` for [host provisioning](../../deploy/linux/README-web2-host-provision.md).

@@ -11,6 +11,7 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Web2 release and optional HNS delivery plan](self-hosting/checkpoint-1-pilot-delivery-20261114.md) — authoritative scope, checkpoints, service responsibilities, funding policy, storage limits, and acceptance boundaries.
 - [Hosted Wizard contract](web2-onboarding-linux-wizard.md) — current operator onboarding behavior and remaining implementation joins.
 - [Linux Web2 first-song installation](self-hosting/linux-web2-first-song.md) — native Linux installation profile and host evidence.
+- [Set up a new host](self-hosting/host-setup.md) — one command from the six release files to the attended Wizard, and the order of operator work around it.
 - [Linux runtime foundation candidate](self-hosting/linux-foundation-v1.md) — foundation Compose/runtime boundary.
 - [First-song acceptance status](self-hosting/checkpoint-1-pilot-delivery-20261114.md#first-song-acceptance-status) — single volatile VM-versus-live-staging status entry.
 - [Managed first-song services](self-hosting/managed-first-song-services.md) — managed publishing, recognition, and admission service composition.

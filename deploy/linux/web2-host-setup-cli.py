@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Prepare one fresh Linux host for a Web2 community, up to the attended Wizard.
+
+    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]
+
+Pin this file before running it. It pins its own parts in `web2-host-setup/`, and
+runs none of them if one has changed. It needs only the Python standard library.
+It runs the release's own commands and records each finished step, so the same
+command continues after any stop. All work that does not need the operator's
+services file happens first, while contracts are deployed and verified
+elsewhere. This program sends no transaction and moves no funds. Commands are
+argument lists without a shell. Secrets are created by the service account in
+private files and never reach arguments, output or the record.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import types
+
+SELF = "source/deploy/linux/web2-host-setup-cli.py"
+FOLDER = "web2-host-setup"
+# In load order. The digest of this file, which the operator compares, covers
+# every part. test/web2-host-setup-attended.test.ts prints the current values.
+PARTS = {
+    "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
+    "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
+    "choices": "5f80dae02d57b67ae57e315999b46b78a5e277fe01e1d552555c6a780fde331e",
+    "host": "a04e69a976564d972156032e7c1672b6c5cfab929c2f1a1d50af9e5a38a0c432",
+    "record": "518b9e34200d613b38e8784a8478f4249e9945c145a8dfe15544d3d0cc96352f",
+    "release": "34cc6056a4639ddb3e1716b1ad3a8a61215a1f9619f40427fcdd2564bfebf738",
+    "compose": "a60ce1db72d44f2e09fa10b73ae41050c5eb32d1fb769d178049148685d64078",
+    "approval": "b9778c390b6b42af72dbb12e805f393c971d8d762dc7c4f1ba9fea619b32c275",
+    "units": "6b5fd36547f205669d0b99ae1184e29ca1ad38ae03cc550a75ed67bd3c137d3b",
+    "attended": "1f67b51da2283bf991c92756f285d29c23cc1d803329cbc19b16dea55838be44",
+}
+STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def load(folder):
+    """Check every part, then run exactly the bytes that were checked."""
+    code = {}
+    for name, pin in PARTS.items():
+        try:
+            code[name] = (folder / (name + ".py")).read_bytes()
+        except OSError:
+            code[name] = b""
+        if hashlib.sha256(code[name]).hexdigest() != pin:
+            print(json.dumps({"error": "setup_part_changed", "part": name}), file=sys.stderr)
+            sys.exit(1)
+    for name, data in code.items():
+        # Registered first, so a later part imports this one and never a file.
+        module = sys.modules["web2_host_setup_" + name] = types.ModuleType("web2_host_setup_" + name)
+        module.__file__ = str(folder / (name + ".py"))
+        exec(compile(data, module.__file__, "exec"), module.__dict__)
+
+
+load(Path(__file__).resolve().parent / FOLDER)
+
+from web2_host_setup_approval import ApprovalSteps  # noqa: E402
+from web2_host_setup_attended import AttendedSteps  # noqa: E402
+from web2_host_setup_base import Stop, require, sha256  # noqa: E402
+from web2_host_setup_choices import load_choices, pinned, take_key  # noqa: E402
+from web2_host_setup_compose import ComposeSteps  # noqa: E402
+from web2_host_setup_host import Host  # noqa: E402
+from web2_host_setup_release import ReleaseSteps  # noqa: E402
+
+
+class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
+    """The order of the steps. Each part holds the steps themselves."""
+    def program(self):
+        folder = SELF.removesuffix("-cli.py")
+        return {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
+
+    def main(self, stop_attended=False):
+        self.h.check()
+        self.directory(self.root, private=False)
+        lock = os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Stop("setup_already_running")
+        try:
+            self.recorded()
+            self.stop_attended() if stop_attended else self.steps()
+        finally:
+            os.close(lock)
+
+    def recorded(self):
+        saved = self.root / "steps.json"
+        if saved.exists():
+            self.done = json.loads(saved.read_bytes())
+        # These decide every path and key, so a second value needs a new host.
+        fixed = {k: self.c[k] for k in ("hostname", "serverIpv4", "features", "drawingSender", "serviceUser", "ports")}
+        fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
+        self.fixed = fixed
+        require(self.done.get("choices", fixed) == fixed, "choices_changed")
+        if "verify" in self.done:
+            self.place(self.done["verify"])
+
+    def place(self, verified):
+        self.release, self.state = Path(verified["release"]), Path(verified["plans"]).parent
+        self.name = "pirate-" + self.id[:80]
+
+    def steps(self):
+        # A Unix socket path is limited to 107 bytes. Check before keys exist.
+        require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
+        self.step("choices", lambda: self.fixed)
+        self.h.account(self.c["serviceUser"], self.root)
+        for name in ("requests", "public"):
+            self.directory(self.root / name)
+        self.together("shipment", "engine", "caddy")
+        verified = self.step("verify", self.verify)
+        self.place(verified)
+        self.h.home = str(self.state)
+        self.step("clear", self.clear)
+        self.together("tools", "image", "folders")
+        self.step("issuer", self.issuer)
+        public = self.step("identities", self.identities)
+        self.step("measure", self.measure)
+        self.step("install", self.layout)
+        if "services" not in self.c:
+            shown = {**public["identities"], "issuer": self.done["issuer"]}
+            if "drawing" in public:
+                shown["drawingWallet"] = public["drawing"]["drawingWallet"]
+            raise Stop("awaiting_services", 3, public=shown)
+        self.saved = self.compose()  # Rechecked on every run.
+        if "signed" not in self.done:
+            self.recognition()
+        if "prepare" not in self.done:
+            self.check()
+            self.preflight()
+        self.step("prepare", self.prepare)
+        self.step("review", self.review)
+        self.step("signed", self.sign)
+        self.step("temporary_agent", self.temporary_agent)
+        self.step("provisioned", self.provisioned)
+        self.step("credential", self.credential)
+        self.step("agent_unit", lambda: self.agent("emit-unit"))
+        self.step("units", self.install_units)
+        self.step("ready", self.ready)
+        self.attend()
+
+
+def main(args, host):
+    try:
+        # Hold signals until the key file is gone. Every later exit, including
+        # one that nothing can catch, then finds no key on the disk.
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
+        try:
+            stopping = args[1:] == ["--stop-attended"]
+            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping else None
+            key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        approve = None
+        if len(args) == 3 and args[1] == "--approve":
+            approve = pinned(args[2])
+        else:
+            require(len(args) == 1 or stopping, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]")
+        Setup(host, choices, approve, key).main(stopping)
+        return 0
+    except Stop as stop:
+        print(json.dumps(stop.report), file=sys.stdout if stop.status == 3 else sys.stderr, flush=True)
+        return stop.status
+    except subprocess.TimeoutExpired:
+        print('{"error":"command_timed_out"}', file=sys.stderr)
+    except Exception as error:
+        # The type is enough to report. A message can contain host details.
+        print(json.dumps({"error": "setup_failed", "type": type(error).__name__}), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    if not (sys.flags.isolated and sys.dont_write_bytecode):
+        print('{"error":"run_with_python3_-I_-B"}', file=sys.stderr)
+        sys.exit(1)
+    sys.exit(main(sys.argv[1:], Host()))

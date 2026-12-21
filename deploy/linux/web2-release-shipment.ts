@@ -124,7 +124,8 @@ export async function packWeb2ReleaseShipment(config: string) {
   const manifest = await readPrivateText(join(cfg.result, name));
   assert.equal(hash(manifest), cfg.manifestSha256);
   const m: Web2ReleaseBuildManifest = JSON.parse(manifest);
-  const body = Buffer.from(JSON.stringify(await bootstrap(cfg, m)) + "\n");
+  const release = await bootstrap(cfg, m), shippedFiles = release.files;
+  const body = Buffer.from(JSON.stringify(release) + "\n");
   assert(body.length < limit);
   await transfer(join(cfg.result, "release-paired.tar"), m.reproducibleBuild.pairedArchiveSha256);
   const archive = "release-primary.tar";
@@ -148,7 +149,10 @@ export async function packWeb2ReleaseShipment(config: string) {
   const index = { schema: withBee ? "pirate.web2-release-shipment/2" : "pirate.web2-release-shipment/1", files };
   const receipt = await write(cfg.output, "shipment.json", Buffer.from(JSON.stringify(index) + "\n"));
   await syncDirectory(cfg.output);
-  return { shipmentSha256: receipt.sha256, receiverSha256: cfg.receiverSha256, imageId: m.oci.imageId };
+  // The host administrator pins this before the first root command.
+  const setupSha256 = shippedFiles["source/deploy/linux/web2-host-setup-cli.py"];
+  return { shipmentSha256: receipt.sha256, receiverSha256: cfg.receiverSha256, imageId: m.oci.imageId,
+    ...(setupSha256 ? { setupSha256 } : {}) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
