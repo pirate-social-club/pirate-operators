@@ -313,6 +313,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   DANCE_PRIVATE_V2_SOURCE_JSON?: string;
   DANCE_PRIVATE_V2_RENDERER?: Pick<Fetcher, "fetch">;
   DANCE_PUBLISHER_PRIVATE_KEY?: string;
+  /** Signs draw anchors only, for a Quicknet profile that names its wallet. */
+  DRAWING_SIGNER_PRIVATE_KEY?: string;
   COMMUNITY_DEPLOYMENT_PROFILE_JSON?: string;
   COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON?: string;
   WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT?: string;
@@ -3005,7 +3007,14 @@ async function installedQuicknet(
   // Keep Karaoke chain and token checks inside the shared admission gate.
   // A failed gate still allows scheduled recovery of existing payment guards.
   await requireQuicknetAuthority(env, config, profile);
+  // Another role sending from this wallet would break a reserved nonce pair.
+  insist(profile.drawingWallet === undefined || ![
+    config.publisher, config.controller, env.KARAOKE_OPERATOR_ADDRESS, env.KARAOKE_COMMUNITY_ADDRESS,
+  ].some(wallet => wallet?.toLowerCase() === profile.drawingWallet),
+    "reward_drawing_wallet_role", 503);
   return quicknetRewards({
+    drawingKey: () => env.DRAWING_SIGNER_PRIVATE_KEY,
+    now: ports.now,
     async recheckAuthority() {
       const current = await ports.freshConfiguration?.().catch(() => undefined);
       insist(current && current.schema === "pirate.community-config/4" &&
@@ -3028,6 +3037,8 @@ function validateWeb2RewardsPolicy(
   env: CommunityEnv,
   profile: RewardsProfile,
 ): string | undefined {
+  insist(profile.drawingWallet !== undefined || env.DRAWING_SIGNER_PRIVATE_KEY === undefined,
+    "web2_drawing_binding_invalid", 503);
   if (profile.mode === "simulated") {
     insist(
       env.WEB2_REWARDS_MEGAPOT_RPC_URL === undefined,

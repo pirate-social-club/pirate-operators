@@ -86,6 +86,7 @@ function parseProfile(raw: string, web2: boolean): RewardsProfile {
   exact(p, [
     ...keys,
     ...(group ? ["quicknet"] : []),
+    ...(group && Object.hasOwn(p, "drawingWallet") ? ["drawingWallet"] : []),
     ...(Object.hasOwn(p, "rehearsal") ? ["rehearsal"] : []),
     ...(Object.hasOwn(p, "rehearsalHistory") ? ["rehearsalHistory"] : []),
   ]);
@@ -117,7 +118,13 @@ function parseProfile(raw: string, web2: boolean): RewardsProfile {
     "invalid_reward_mode",
   );
   let quicknet: RewardsProfile["quicknet"];
+  let drawingWallet: string | undefined;
   if (group) {
+    if (Object.hasOwn(p, "drawingWallet")) {
+      drawingWallet = rewardAddress(p.drawingWallet);
+      insist(![p.operatorWallet, p.payoutWallet, p.token].some(x => rewardAddress(x) === drawingWallet),
+        "reward_drawing_wallet_role", 503);
+    }
     const policy = object(p.quicknet);
     exact(policy, ["numerator", "denominator", "prizeAtomic", "delayMs", "sealMarginMs", "verifierCodeHash"]);
     const numerator = rewardAmount(policy.numerator), denominator = rewardAmount(policy.denominator);
@@ -181,6 +188,7 @@ function parseProfile(raw: string, web2: boolean): RewardsProfile {
     token: rewardAddress(p.token),
     operatorWallet: rewardAddress(p.operatorWallet),
     payoutWallet: rewardAddress(p.payoutWallet),
+    ...(drawingWallet ? { drawingWallet } : {}),
     ticketWallet: group ? "" : rewardAddress(p.ticketWallet),
     ...(quicknet ? { quicknet } : {}),
     resultSourceHash: bytes32(p.resultSourceHash),
