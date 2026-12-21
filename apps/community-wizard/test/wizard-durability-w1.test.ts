@@ -737,7 +737,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
     [rev1Pin.uri.slice("ipfs://".length), rev1Bytes],
   ]);
 
-  let latestHead = 12n;
+  let latestHead = 12n, safeHead = 12n;
   let actReceiptState: "missing" | "offline" | "success" | "reverted" = "missing";
   let rev2Uri = "";
   let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
@@ -841,7 +841,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
     getChainId: async () => CHAIN_ID,
     getBlock: async (args: { blockTag?: string; blockNumber?: bigint }) => {
       const blocks = blockMap();
-      if (args.blockTag === "safe") return blocks["12"]!;
+      if (args.blockTag === "safe") return safeHead === 0n ? { ...blocks["12"]!, number: 0n } : blocks[String(safeHead)]!;
       if (args.blockTag === "latest") return blocks[String(latestHead)]!;
       return blocks[String(args.blockNumber)]!;
     },
@@ -910,7 +910,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
       return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
     },
     readContract: async (args: { address: Address; functionName: string; blockNumber?: bigint }) => {
-      const rev = latestHead >= 25n && rev2Uri ? 2n : 1n;
+      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri ? 2n : 1n;
       if (args.address.toLowerCase() === directory) {
         switch (args.functionName) {
           case "getCommunity":
@@ -1095,6 +1095,17 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   // 5. Fail-closed check: latest catches up, but dance contract is not admitted -> rejects 409!
   actReceiptState = "success";
   latestHead = 25n;
+  // A later activation must keep waiting even though the receipt and the
+  // expected configuration are already visible at the latest block.
+  safeHead = 0n;
+  const later = await openSetup();
+  await later.act("activation-reconcile", {}, draft);
+  assert.equal(later.snapshot()?.confirmedOnChain, false);
+  assert.equal(later.snapshot()?.waitingForSafeBlock, true);
+  assert.equal(hostActivateCalls, 0);
+  assert.equal(runtimeActivateCalls, 0);
+
+  safeHead = latestHead;
   danceAdmitted = false;
   await assert.rejects(
     () => restarted.act("activation-reconcile", {}, draft),
@@ -1105,7 +1116,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   );
   assert.equal(hostActivateCalls, 0);
 
-  // 6. Once latest catches up and all on-chain invariants pass, activation-reconcile
+  // 6. Once safe catches up and all on-chain invariants pass, activation-reconcile
   //    completes host activation and marks live: true, waitingForSafeBlock: false.
   danceAdmitted = true;
   await restarted.act("activation-reconcile", {}, draft);
@@ -1115,6 +1126,11 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   assert.equal(liveSnap.waitingForSafeBlock, false);
   assert.equal(liveSnap.live, true);
   assert.equal(liveSnap.restartElapsedMs, 1234);
+  safeHead = 0n;
+  const reloaded = await openSetup();
+  await reloaded.act("activation-prepare", {}, draft);
+  await reloaded.act("activation-reconcile", {}, draft);
+  assert.deepEqual(reloaded.snapshot(), liveSnap);
   assert.equal(hostActivateCalls, 1);
   assert.equal(runtimeActivateCalls, 1);
 });
@@ -1318,7 +1334,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
     [rev1Pin.uri.slice("ipfs://".length), rev1Bytes],
   ]);
 
-  let latestHead = 12n;
+  let latestHead = 12n, safeHead = 12n;
   let rev2Uri = "";
   let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
   let validFromSaved = 0n;
@@ -1507,7 +1523,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
         }
       >;
       const block =
-        args.blockTag === "safe" ? blocks["12"]! : args.blockTag === "latest"
+        args.blockTag === "safe" ? blocks[String(safeHead)]! : args.blockTag === "latest"
           ? blocks[String(latestHead)]!
           : blocks[String(args.blockNumber)]!;
       return args.includeTransactions
@@ -1564,9 +1580,10 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
     readContract: async (args: {
       address: Address;
       functionName: string;
+      blockNumber?: bigint;
       args?: readonly unknown[];
     }) => {
-      const rev = latestHead >= 25n && rev2Uri ? 2n : 1n;
+      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri ? 2n : 1n;
       if (args.address.toLowerCase() === directory) {
         switch (args.functionName) {
           case "getCommunity":
@@ -1762,6 +1779,15 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(restarted.snapshot()?.transactionHash, null);
   assert.equal(restarted.snapshot()?.live, false);
 
+  await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
+    code: "web2_activation_safe_block_pending", status: 503,
+  });
+  assert.equal(restarted.snapshot()?.transactionHash, null);
+  assert.equal(restarted.snapshot()?.live, false);
+  assert.equal(hostActivateCalls, 0);
+  assert.equal(runtimeActivateCalls, 0);
+
+  safeHead = latestHead;
   await restarted.act("activation-reconcile", {}, draft);
 
   const liveSnap = restarted.snapshot()!;
@@ -2011,7 +2037,7 @@ test("activation-reconcile with lost transactionHash fails closed on rev-1, miss
     [altRev2Pin.uri.slice("ipfs://".length), altRev2Bytes],
   ]);
 
-  let latestHead = 12n;
+  let latestHead = 12n, safeHead = 12n;
   let rev2Uri = "";
   let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
   let validFromSaved = 0n;
@@ -2230,7 +2256,7 @@ test("activation-reconcile with lost transactionHash fails closed on rev-1, miss
         }
       >;
       const block =
-        args.blockTag === "safe" ? blocks["12"]! : args.blockTag === "latest"
+        args.blockTag === "safe" ? blocks[String(safeHead)]! : args.blockTag === "latest"
           ? blocks[String(latestHead)]!
           : blocks[String(args.blockNumber)]!;
       return args.includeTransactions
@@ -2328,9 +2354,10 @@ test("activation-reconcile with lost transactionHash fails closed on rev-1, miss
     readContract: async (args: {
       address: Address;
       functionName: string;
+      blockNumber?: bigint;
       args?: readonly unknown[];
     }) => {
-      const rev = latestHead >= 25n && rev2Uri ? 2n : 1n;
+      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri ? 2n : 1n;
       if (args.address.toLowerCase() === directory) {
         switch (args.functionName) {
           case "getCommunity":
@@ -2497,8 +2524,8 @@ test("activation-reconcile with lost transactionHash fails closed on rev-1, miss
   );
   await assertSidecarUnmutated();
 
-  // Advance latest to block 25 for negative/ambiguity checks.
-  latestHead = 25n;
+  // The negative cases inspect the final transaction and its effects.
+  safeHead = latestHead = 25n;
 
   // 2. Missing CommandAppliedV2 in rev-2 receipt (non-atomic / split tx).
   resetFaults();

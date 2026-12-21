@@ -37,6 +37,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { web2Wire } from "../apps/community-wizard/server/web2-journal.ts";
+import { requireWeb2ActivationCommunity } from "../apps/community-wizard/server/web2-activation-community.ts";
 import { createWeb2ActivationSetup } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { createWeb2SigningJournal } from "../apps/community-wizard/server/web2-signing-journal.ts";
 import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
@@ -1981,6 +1982,8 @@ for (const [quicknet, live, paid] of [
       return { rt, post };
     };
 
+    const activationPath = join(wizardDir, "web2-activation-sidecar.json");
+    const pendingBytes = await readFile(activationPath, "utf8");
     // --- 1A. Install-first plan (plan.draft.enrollment.operations === []): MUST SUCCEED ---
     const w1 = await openWizardHttp(installFirstPlan);
     try {
@@ -1996,7 +1999,6 @@ for (const [quicknet, live, paid] of [
       assert.equal(runtimeActivateCalls, 1);
       if (!quicknet) {
         assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
-        anvil.freezeSafe(false);
       }
 
       const ppActFile = join(
@@ -2166,6 +2168,44 @@ for (const [quicknet, live, paid] of [
       assert.equal(await readFile(ppActFile, "utf8"), beforeBytes);
     } finally {
       await w1.rt.close();
+    }
+
+    if (!quicknet) {
+      const liveBytes = await readFile(activationPath, "utf8");
+      const live = await openWizardHttp(installFirstPlan);
+      try {
+        assert.equal((await live.post("activation-prepare", {})).status, 200);
+        assert.equal((await live.post("activation-reconcile", {})).status, 200);
+        assert.equal(await readFile(activationPath, "utf8"), liveBytes);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await live.rt.close();
+      }
+      // The signed host record survived but the Wizard lost the transaction.
+      await writeFile(activationPath, pendingBytes);
+      const lost = await openWizardHttp(installFirstPlan);
+      try {
+        const pending = await lost.post("activation-reconcile", {});
+        assert.equal(pending.status, 503);
+        assert.equal(pending.json.code, "web2_activation_safe_block_pending");
+        assert.equal(await readFile(activationPath, "utf8"), pendingBytes);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await lost.rt.close();
+      }
+      await assert.rejects(requireWeb2ActivationCommunity({
+        policy: ctx.hostedPolicy, communityId: ctx.communityId,
+        activation: { template, chain: ctx.chain, firstActivation: async () => false },
+      }), { code: "web2_activation_safe_block_pending", status: 503 });
+      anvil.freezeSafe(false);
+      await writeFile(activationPath, liveBytes);
+      const settled = await openWizardHttp(installFirstPlan);
+      try {
+        assert.equal((await settled.post("activation-reconcile", {})).status, 200);
+        assert.equal(runtimeActivateCalls, 1);
+      } finally {
+        await settled.rt.close();
+      }
     }
 
     // --- 1C. Tamper & coded HTTP responses through createWizardServer (NOT 502) ---

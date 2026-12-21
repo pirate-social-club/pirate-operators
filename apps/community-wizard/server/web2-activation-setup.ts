@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  BaseError,
+  ContractFunctionRevertedError,
   decodeEventLog,
   encodeFunctionData,
   keccak256,
@@ -741,24 +743,61 @@ export async function createWeb2ActivationSetup(
     return evidenceLog;
   }
 
+  // When a signed activation outlives the browser reply, a lagging safe
+  // reader can see revision one or no community at all. A newer canonical
+  // record can explain the delay. It must not supply the missing authority.
+  async function activationDirectory(
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+    options: { discover?: Web2ActivationSidecar; hash?: Hex } = {},
+  ) {
+    insist(chain, "web2_activation_unavailable", 503);
+    const authority = chain;
+    const readAt = (tag: "safe" | "latest", diagnostic = false) =>
+      readWeb2Community(
+        authority.client, targets.profile,
+        { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
+        authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
+      );
+    if (await head(options.hash) === "latest") return readAt("latest");
+
+    let stable: Awaited<ReturnType<typeof readAt>>;
+    try {
+      stable = await readAt("safe");
+    } catch (error) {
+      const revert = error instanceof BaseError
+        ? error.walk(part => part instanceof ContractFunctionRevertedError) : undefined;
+      const missing = (revert instanceof ContractFunctionRevertedError &&
+          revert.data?.errorName === "UnknownCommunity") ||
+        (error instanceof CommunityError &&
+          ["directory_not_confirmed", "configuration_history_missing"].includes(error.code));
+      if (!missing) throw error;
+      const safe = await authority.client.getBlock({ blockTag: "safe" });
+      const current = await readAt("latest", true).catch(() => null);
+      if (current?.eligibility.status === "available" && current.history[0] &&
+          canonical(current.history[0]) === canonical(draft.configuration) &&
+          typeof safe.number === "bigint" && current.configurationEvidence.log.blockNumber > safe.number)
+        throw new CommunityError("web2_activation_safe_block_pending", 503);
+      throw error;
+    }
+    if (options.discover && stable.eligibility.status === "available" &&
+        stable.config.configurationRevision === 1 &&
+        canonical(stable.config) === canonical(draft.configuration)) {
+      const current = await readAt("latest", true);
+      if (current.eligibility.status === "available" && current.config.configurationRevision === 2 &&
+          assertDirectoryRevision2(current, options.discover, draft, targets).blockNumber > stable.blockNumber)
+        throw new CommunityError("web2_activation_safe_block_pending", 503);
+    }
+    return stable;
+  }
+
   async function discoverCompletedActivationHash(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
   ): Promise<Hex> {
     insist(host && chain, "web2_activation_unavailable", 503);
-    const read = await readWeb2Community(
-      chain.client,
-      targets.profile,
-      {
-        now: chain.now,
-        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-      },
-      chain.send,
-      chain.cache,
-      undefined,
-      await head(),
-    );
+    const read = await activationDirectory(draft, targets, { discover: saved });
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
         read.eligibility.reason === "safe_block_stale"
@@ -821,18 +860,7 @@ export async function createWeb2ActivationSetup(
       409,
     );
     const profile = targets.profile;
-    const read = await readWeb2Community(
-      chain.client,
-      profile,
-      {
-        now: chain.now,
-        maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-      },
-      chain.send,
-      chain.cache,
-      undefined,
-      await head(normalizedTxHash),
-    );
+    const read = await activationDirectory(draft, targets, { hash: normalizedTxHash });
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
         read.eligibility.reason === "safe_block_stale"
@@ -1234,19 +1262,7 @@ export async function createWeb2ActivationSetup(
         await assertSavedMatchesProposal(journal.value, draft, targets);
         return;
       }
-      const profile = targets.profile;
-      const read = await readWeb2Community(
-        chain.client,
-        profile,
-        {
-          now: chain.now,
-          maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
-        },
-        chain.send,
-        chain.cache,
-        undefined,
-        await head(),
-      );
+      const read = await activationDirectory(draft, targets);
       if (read.eligibility.status !== "available") {
         const error = new CommunityError(
           read.eligibility.reason === "safe_block_stale"

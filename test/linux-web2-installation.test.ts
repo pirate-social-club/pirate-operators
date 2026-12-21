@@ -14,7 +14,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { createPublicClient, http, type PublicClient, type Hex } from "viem";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
-import { authenticateWeb2Enrollment } from "../deploy/linux/web2-profile-authority.ts";
+import { authenticateWeb2Enrollment, pendingWeb2Activation } from "../deploy/linux/web2-profile-authority.ts";
 import {
   installationAuthorityFixture,
   availablePort,
@@ -148,6 +148,9 @@ test("initial setup inclusion never supplies an ordinary safe installation check
     transactionHash: receipt.transactionHash, blockNumber: String(receipt.blockNumber), blockHash: receipt.blockHash,
   };
   await f.chain.holdSafe(receipt.blockNumber - 1n);
+  await assert.rejects(pendingWeb2Activation(authority.client, ("0x" + "ab".repeat(32)) as Hex), {
+    code: "web2_activation_transaction_pending", status: 503,
+  });
   const early = await authenticateWeb2Enrollment({ ...authority, initialSetup: true }, pinned);
   assert.ok("includedBlock" in early);
   await assert.rejects(authenticateWeb2Enrollment(authority, pinned), /registration_not_safe/);

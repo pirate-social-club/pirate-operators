@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   BaseError,
+  TransactionReceiptNotFoundError,
   ContractFunctionRevertedError,
   keccak256,
   parseEventLogs,
@@ -306,7 +307,11 @@ function historyFor(client: PublicClient) {
 export async function pendingWeb2Activation(client: PublicClient, hash: Hex) {
   const [safe, receipt] = await Promise.all([
     client.getBlock({ blockTag: "safe" }),
-    client.getTransactionReceipt({ hash }),
+    client.getTransactionReceipt({ hash }).catch((error) => {
+      if (error instanceof TransactionReceiptNotFoundError)
+        throw new CommunityError("web2_activation_transaction_pending", 503);
+      throw error;
+    }),
   ]);
   insist(typeof safe.number === "bigint" && safe.number >= 0n &&
     receipt.transactionHash === hash && receipt.status === "success" &&

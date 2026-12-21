@@ -1328,6 +1328,13 @@ export async function createInstallationHarness(
         return;
       }
       if (applicationFetch) {
+        if (options.pendingRegistration && req.url?.startsWith("/.well-known/pirate-community.json") &&
+            !probes.some(p => p.path === "/.well-known/pirate-community.json")) {
+          const body = JSON.stringify({ error: "installation_readback_unavailable" });
+          probes.push({ path: "/.well-known/pirate-community.json", status: 503, body });
+          res.writeHead(503, { "content-type": "application/json" }).end(body);
+          return;
+        }
         const reply = await applicationFetch(new Request(realOriginUrl.origin + req.url,
           { headers: req.headers as Record<string, string> }));
         const body = await reply.text();
@@ -1833,6 +1840,11 @@ for (const scenario of [3, 4, "recovery"] as const) test(
     // Even a signed first-install readback cannot publish a speculative
     // configuration or supply registration evidence to an external consumer.
     const challenged = h.probes.filter(p => p.path === "/.well-known/pirate-community.json");
+    if (scenario === "recovery") {
+      const cold = challenged.shift()!;
+      assert.equal(cold.status, 503);
+      assert.equal(JSON.parse(cold.body).error, "installation_readback_unavailable");
+    }
     assert.ok(challenged.length >= 2);
     for (const p of challenged) {
       assert.equal(p.status, 503);
