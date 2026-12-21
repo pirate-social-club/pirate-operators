@@ -281,10 +281,10 @@ export async function requireLiveLedger(bootstrap: Web2BootstrapRelease, archive
 // A generation-one template can be dormant until Approval 4. Check its schema
 // against the verified release before binding even the first-song graph.
 async function requireFreshRewardMigration(
-  bootstrap: Web2BootstrapRelease, name: string, pin: string, refusal: string,
+  bootstrap: Web2BootstrapRelease, name: string, pin: string, refusal: string, archivePlan?: Buffer,
 ) {
   assert(bootstrap.files["sql/" + name] === pin, refusal);
-  const bytes = await readFile(join(bootstrap.root, "migration-plan.json"));
+  const bytes = archivePlan ?? await readFile(join(bootstrap.root, "migration-plan.json"));
   assert(createHash("sha256").update(bytes).digest("hex") === bootstrap.files["migration-plan.json"], refusal);
   const plan = JSON.parse(bytes.toString("utf8"));
   assert(plan?.schema === "pirate.linux-migration-plan/1" && Array.isArray(plan.migrations), refusal);
@@ -335,12 +335,13 @@ export async function validateWeb2PolicyFeatures(
       (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
        policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
     await requireFreshRewardMigration(bootstrap, "0030_quicknet.sql",
-      "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627", "web2_quicknet_migration_required");
-    if (policy.privatePracticeTemplate?.rewards?.profile?.drawingWallet ||
-        policy.privatePractice?.rewards?.profile?.drawingWallet) {
-      await requireFreshRewardMigration(bootstrap, "0032_drawing_sender.sql",
-        "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07", "web2_drawing_migration_required");
-    }
+      "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627", "web2_quicknet_migration_required", archivePlan);
+  }
+  // Every generation: a successor cannot name a sender its ledger never created.
+  if ([policy.privatePracticeTemplate, policy.privatePractice]
+    .some(selection => selection?.rewards?.profile?.drawingWallet !== undefined)) {
+    await requireFreshRewardMigration(bootstrap, "0032_drawing_sender.sql",
+      "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07", "web2_drawing_migration_required", archivePlan);
   }
   requireQuicknetPublisher(policy);
   assertNoDirectQuicknetAuthority(policy.graph);

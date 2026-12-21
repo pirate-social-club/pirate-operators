@@ -55,6 +55,7 @@ import {
 } from "./web2-initialization.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import {
+  drawingSenderContinues,
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
@@ -1279,7 +1280,7 @@ function validatePrivatePracticeContinuityPreStop(
   }
 }
 
-function validatePolicyContinuityPreStop(
+export function validatePolicyContinuityPreStop(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
@@ -1346,6 +1347,14 @@ function validatePolicyContinuityPreStop(
     !(prior.privatePractice && prior.privatePracticeTemplate) &&
       !(successor.privatePractice && successor.privatePracticeTemplate),
     "web2_private_practice_template_conflict",
+    409,
+  );
+  insist(
+    drawingSenderContinues(
+      prior.privatePractice ?? prior.privatePracticeTemplate,
+      successor.privatePractice ?? successor.privatePracticeTemplate,
+    ),
+    "web2_prepare_drawing_sender_changed",
     409,
   );
   validatePrivatePracticeContinuityPreStop(

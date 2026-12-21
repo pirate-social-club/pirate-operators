@@ -1420,7 +1420,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
   const names = (await chain(COMMUNITY)).map((path) => path.split("/").at(-1)!);
   assert.deepEqual(
     names.map((name) => Number(name.slice(0, 4))),
-    Array.from({ length: 31 }, (_, index) => index + 1),
+    Array.from({ length: 32 }, (_, index) => index + 1),
   );
   const profiles = [
     { rewards: false, ownerPublishing: false, v4: false },
@@ -1462,6 +1462,17 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
       livePaid: true,
       quicknet,
     })),
+    // The service-held drawing sender, alone after Quicknet and after paid Live.
+    ...[{}, { liveSwarm: true, livePaid: true }].map((live) => ({
+      rewards: true,
+      ownerPublishing: true,
+      v4: true,
+      rewardClosure: true,
+      studyGraderV5: true,
+      quicknet: true,
+      drawingSender: true,
+      ...live,
+    })),
   ];
   for (const selected of profiles) {
     const runtime = new Miniflare({
@@ -1473,6 +1484,8 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
     try {
       const db = await runtime.getD1Database("DB");
       const selectedNames = communityMigrations(names, selected);
+      const drawing = "drawingSender" in selected && selected.drawingSender === true;
+      assert.equal(selectedNames.includes("0032_drawing_sender.sql"), drawing);
       const records = await migrate(
         db,
         selectedNames.map((name) => `${COMMUNITY}/${name}`),
@@ -1516,6 +1529,7 @@ test("each selected package profile applies through the actual Alchemy D1 bounda
         );
       const quicknet = "quicknet" in selected && selected.quicknet === true;
       assert.equal(present.has("reward_anchor_slots"), quicknet);
+      assert.equal(present.has("reward_drawing_intents"), drawing);
       assert.equal(
         present.has("live_paid_orders"),
         "livePaid" in selected && selected.livePaid === true,

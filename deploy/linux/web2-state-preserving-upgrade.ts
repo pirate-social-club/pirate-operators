@@ -97,9 +97,11 @@ import {
   verifyWeb2PirateNamesSecretCustody,
 } from "./web2-pirate-names-release.ts";
 import {
+  drawingSenderContinues,
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import { verifyWeb2DrawingKeySelection } from "./web2-drawing-key.ts";
 import {
   validateWeb2TelegramPolicy,
   verifyWeb2TelegramSecretCustody,
@@ -571,7 +573,7 @@ function validatePrivatePracticeContinuity(
 /** Member records written by the running generation name these settings, and
  * the application refuses any other value. Dropping or changing one would
  * silently strand saved activity or switch a feature off. */
-function validateFeatureContinuity(
+export function validateFeatureContinuity(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
 ) {
@@ -579,6 +581,14 @@ function validateFeatureContinuity(
     !(prior.privatePractice && prior.privatePracticeTemplate) &&
       !(successor.privatePractice && successor.privatePracticeTemplate),
     "web2_private_practice_template_conflict",
+    409,
+  );
+  insist(
+    drawingSenderContinues(
+      prior.privatePractice ?? prior.privatePracticeTemplate,
+      successor.privatePractice ?? successor.privatePracticeTemplate,
+    ),
+    "web2_upgrade_drawing_sender_changed",
     409,
   );
   validatePrivatePracticeContinuity(prior.privatePractice, successor.privatePractice);
@@ -2839,6 +2849,10 @@ async function runWeb2StatePreservingUpgrade(
   );
   await validateWeb2PolicyFeatures(successorPolicy, bootstrap);
   await verifyOperatorSigner(priorPolicy, successorPolicy);
+  await verifyWeb2DrawingKeySelection(
+    successorPolicy.graph,
+    successorPolicy.privatePractice ?? successorPolicy.privatePracticeTemplate,
+  );
 
   const priorIngress = publicIngressFrom(priorPolicy.ingress);
   const ingress = publicIngressFrom(successorPolicy.ingress);

@@ -936,6 +936,28 @@ export function assertNoDirectQuicknetAuthority(
     "web2_drawing_key_conflict");
 }
 
+/** State roots are captured and backed up, and a release root is readable by
+ * design. A signing key belongs in neither. */
+export function assertDrawingKeyOutsideState(path: string, roots: readonly (string | undefined)[]) {
+  const file = posix.normalize(path);
+  for (const root of roots) {
+    if (root === undefined) continue;
+    const between = posix.relative(posix.normalize(root), file);
+    assert(between === ".." || between.startsWith("../"), "web2_drawing_key_location_refused");
+  }
+}
+
+/** A saved reward program keeps the sender it was created with. Its anchors are
+ * read back by sender, so an upgrade may neither add, drop nor replace one. */
+export function drawingSenderContinues(
+  prior: Web2PrivatePracticePolicySelection | undefined,
+  successor: Web2PrivatePracticePolicySelection | undefined,
+): boolean {
+  const before = prior?.rewards?.profile, after = successor?.rewards?.profile;
+  if (!before || !after || before.programId.toLowerCase() !== after.programId.toLowerCase()) return true;
+  return before.drawingWallet?.toLowerCase() === after.drawingWallet?.toLowerCase();
+}
+
 /** The drawing key goes to the application Worker alone, from its own file. */
 function assertDrawingKeyFile(graph: NativeGraph, produced: Web2PrivatePracticeReleaseBindings,
   drawingWallet: string | undefined) {
@@ -950,6 +972,8 @@ function assertDrawingKeyFile(graph: NativeGraph, produced: Web2PrivatePracticeR
     ...actors.map(b => b.file), graph.tls.keyFile, graph.tls.certificateFile, graph.readbackKeyFile,
   ].flatMap(file => file === undefined ? [] : [posix.normalize(file)]);
   assert(keys.every(b => !others.includes(posix.normalize(b.path))), "web2_drawing_key_file_shared");
+  for (const key of keys) assertDrawingKeyOutsideState(key.path,
+    [graph.releaseRoot, ...Object.values(graph.stateRoots), ...Object.values(produced.stateRoots)]);
 }
 
 /** Merges produced private-practice bindings, actors, roles, and state roots
