@@ -65,6 +65,7 @@ import {
 import {
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
+  pendingWeb2Setup,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
   type Web2HostAdmission,
@@ -161,7 +162,11 @@ export interface Web2RuntimeBindingInputs {
   /** Unix epoch milliseconds for the host binding policy and its validity window. */
   now: () => number;
   /** Private sidecar belongs to the paired Wizard. No request supplies its path. */
-  publishing?: { directory: string; grants: ManagedOwnerGrantPort; publisher: PublisherProofSigner };
+  publishing?: {
+    directory: string; grants: ManagedOwnerGrantPort; publisher: PublisherProofSigner;
+    /** The production grant reader independently authenticates the retained original. */
+    settledGrants?: ManagedOwnerGrantPort;
+  };
   signRelease(body: FullRelease): Promise<SignedRecord<FullRelease>>;
   signApplicationRelease(
     body: Web2NativeOriginal["release"]["body"],
@@ -520,6 +525,17 @@ export async function createWeb2RuntimeBinder(
     dirname(policy.currentAdmissionFile),
     "web2-private-practice-activation.json",
   );
+  const settledChain = ownWeb2ChainAuthority({ ...chain, initialSetup: false });
+  let settled = !chain.initialSetup;
+  async function currentChain() {
+    if (settled) return settledChain;
+    const original = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
+      join(policy.bindingDirectory, "web2-original.json"),
+    );
+    if (await pendingWeb2Setup(chain.client, original && verifyRecord(original, captured.trust))) return chain;
+    settled = true;
+    return settledChain;
+  }
   const pendingActivationScope = new AsyncLocalStorage<{
     draft: LinuxWeb2Draft;
     allowPendingActivation: boolean;
@@ -527,6 +543,8 @@ export async function createWeb2RuntimeBinder(
   const resolvePrivatePracticeRevision = async (
     draft?: LinuxWeb2Draft,
     allowPendingActivation = false,
+    authority?: Web2ChainAuthority,
+    firstActivation = false,
   ) => {
     if (policy.privatePractice) {
       return web2PrivatePracticeRevisionBinding(policy.privatePractice);
@@ -549,9 +567,12 @@ export async function createWeb2RuntimeBinder(
         privatePracticeActivationFile,
         privatePracticeTemplate: policy.privatePracticeTemplate,
         draft: targetDraft,
-        chain,
+        chain: authority ?? await currentChain(),
+        firstActivation,
       });
-      return pending?.revisionBinding;
+      return pending && firstActivation
+        ? { ...pending.revisionBinding, activationTransaction: pending.activationTransactionHash }
+        : pending?.revisionBinding;
     }
     const planRecord = await optionalWeb2Record<SignedRecord<Web2InstallPlan>>(
       join(policy.bindingDirectory, "web2-original.json"),
@@ -563,12 +584,30 @@ export async function createWeb2RuntimeBinder(
       plan,
       policy.privatePracticeTemplate,
     );
-    return web2PrivatePracticeRevisionBinding(verified.privatePractice);
+    return {
+      ...web2PrivatePracticeRevisionBinding(verified.privatePractice),
+      ...(firstActivation && plan.generation === 1 && verified.configurationRevision === 2
+        ? { activationTransaction: verified.activationTransactionHash } : {}),
+    };
   };
-  const publishing = input.publishing ? await createWeb2PublishingSetup(input.publishing.directory, {
-    hostInstallationId:policy.installationId,publisher:input.publishing.publisher,
-    publishing:{chain,grants:input.publishing.grants,resolvePrivatePracticeRevision},now:()=>Math.floor(now()/1000),
-  }) : null;
+  const publishing = input.publishing;
+  // Decide again for each read, including signing after a long Wizard session.
+  // A completed upgrade retains the first-generation original only as history.
+  const readAttachment = async (draft: LinuxWeb2Draft, upgraded = false) => {
+    insist(publishing, "web2_publishing_authority_unavailable", 503);
+    const authority = upgraded ? settledChain : await currentChain();
+    const reader = await createWeb2PublishingSetup(publishing.directory, {
+      hostInstallationId: policy.installationId,
+      publisher: publishing.publisher,
+      publishing: {
+        chain: authority,
+        grants: authority.initialSetup ? publishing.grants : publishing.settledGrants ?? publishing.grants,
+        resolvePrivatePracticeRevision: () => resolvePrivatePracticeRevision(undefined, false, authority),
+      },
+      now: () => Math.floor(now() / 1000),
+    });
+    return reader.attachment(draft);
+  };
   const ingress = publicIngressFrom(policy.ingress);
   assert(
     ingress.origin === policy.origin &&
@@ -634,6 +673,7 @@ export async function createWeb2RuntimeBinder(
     allowPendingActivation = false,
     acceptedAt?: bigint,
     verificationScope?: InstalledArtifactVerificationScope,
+    upgraded = false,
   ) {
     live();
     await lease.assertHeld();
@@ -655,14 +695,18 @@ export async function createWeb2RuntimeBinder(
         409,
       );
     }
+    const authority = upgraded ? settledChain : await currentChain();
     const activePpRev =
-      (await resolvePrivatePracticeRevision(draft, allowPendingActivation)) ??
+      (await resolvePrivatePracticeRevision(draft, allowPendingActivation, authority,
+        policy.generation === 1 && !upgraded)) ??
       (expectTemplateRevision && policy.privatePracticeTemplate
         ? web2PrivatePracticeRevisionBinding(policy.privatePracticeTemplate)
         : undefined);
     const effectiveChain = activePpRev
-      ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
-      : chain;
+      ? ownWeb2ChainAuthority({ ...authority, privatePracticeRevision: activePpRev,
+          ...("activationTransaction" in activePpRev && typeof activePpRev.activationTransaction === "string"
+            ? { activationTransaction: bytes32(activePpRev.activationTransaction) } : {}) })
+      : authority;
     const enrollment = await authenticateWeb2InstallEnrollment(
       effectiveChain,
       draft,
@@ -860,7 +904,7 @@ export async function createWeb2RuntimeBinder(
       insist(publishing,"web2_publishing_authority_unavailable",503);
       const currentAttachment = await pendingActivationScope.run(
         { draft, allowPendingActivation },
-        () => publishing.attachment(draft),
+        () => readAttachment(draft),
       );
       insist(canonical(currentAttachment) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed",409);
     }
@@ -912,7 +956,7 @@ export async function createWeb2RuntimeBinder(
       lease,
       target: structuredClone(policy.target),
       ingress,
-      chain,
+      chain: await currentChain(),
       currentAdmissionFile: policy.currentAdmissionFile,
       minimumGeneration: policy.generation,
       planDirectory: policy.bindingDirectory,
@@ -940,7 +984,7 @@ export async function createWeb2RuntimeBinder(
       signProfile: async (body,generation,registrationWitness) => {
         if (bound.intent.publishingAttachment) {
           insist(publishing,"web2_publishing_authority_unavailable",503);
-          insist(canonical(await publishing.attachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed",409);
+          insist(canonical(await readAttachment(draft)) === canonical(bound.intent.publishingAttachment),"web2_publishing_attachment_changed",409);
         }
         return signProfile(body,generation,registrationWitness);
       },
@@ -1010,6 +1054,7 @@ export async function createWeb2RuntimeBinder(
       allowPendingActivation,
       undefined,
       verificationScope,
+      true,
     );
     // The release embeds the attachment the original binding was prepared with.
     // A later change to the retained attachment needs a new reviewed release.
@@ -1017,7 +1062,7 @@ export async function createWeb2RuntimeBinder(
       insist(publishing, "web2_publishing_authority_unavailable", 503);
       const currentAttachment = await pendingActivationScope.run(
         { draft, allowPendingActivation },
-        () => publishing.attachment(draft),
+        () => readAttachment(draft, true),
       );
       insist(
         canonical(currentAttachment) ===
@@ -1053,7 +1098,7 @@ export async function createWeb2RuntimeBinder(
       lease,
       target: structuredClone(policy.target),
       ingress,
-      chain,
+      chain: settledChain,
       currentAdmissionFile: policy.currentAdmissionFile,
       minimumGeneration: policy.generation,
       planDirectory: policy.bindingDirectory,
@@ -1092,10 +1137,10 @@ export async function createWeb2RuntimeBinder(
       );
       insist(draft.origin === policy.origin && prior.planId === "web2-" + draft.enrollment.enrollmentId.slice(2),
         "web2_original_installation_changed", 409);
-      const activePpRev = await resolvePrivatePracticeRevision(draft, true);
+      const activePpRev = await resolvePrivatePracticeRevision(draft, true, settledChain);
       const effectiveChain = activePpRev
-        ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: activePpRev })
-        : chain;
+        ? ownWeb2ChainAuthority({ ...settledChain, privatePracticeRevision: activePpRev })
+        : settledChain;
       await authenticateReselection(effectiveChain, draft, commitment);
       await checkCutover(prior);
       return successorFor(draft);
@@ -1187,7 +1232,7 @@ export async function createWeb2RuntimeBinder(
             publishing &&
             enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
           )
-            attachment = await publishing.attachment(draft);
+            attachment = await readAttachment(draft);
           const graph = graphFor(draft, attachment);
           intent = {
             schema: "pirate.web2-runtime-binding-intent/1",

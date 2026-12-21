@@ -2168,6 +2168,77 @@ async function communityFetchBusiness(
       },
     );
     if (release) return release;
+    // A loopback challenge can prove that a just restarted process loaded
+    // its signed files while the directory is still confirming. Never send
+    // provisional evidence to the public cache or use it for a capability.
+    const pendingConfiguration = async () => {
+      const client = ports.publicReads?.client;
+      if (!web2 || !client || !env.NATIVE_APPLICATION_ORIGINAL_JSON ||
+          env.NATIVE_APPLICATION_UPGRADE_JSON) return;
+      const plan = (await web2ApplicationOriginal(env)).record.body;
+      if (plan.generation !== 1) return;
+      const registration = plan.enrollment;
+      const anchor = registration.schema === "pirate.linux-web2-enrollment-evidence/1"
+        ? { blockNumber: BigInt(registration.registrationBlock),
+            blockHash: registration.registrationBlockHash, transactionHash: registration.transactionHash }
+        : undefined;
+      if (!anchor && !(registration.schema === "pirate.linux-web2-installation-authorization/1" &&
+          plan.draft.enrollment.operations.every(op => op.kind !== "registration"))) return;
+      const observed = await readWeb2Community(
+        client, parseWeb2ProfileDocument(deployment.directoryProfile),
+        { now: () => BigInt(Math.floor(Date.now() / 1000)),
+          maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
+        communityIpfsTransport(deployment), undefined, undefined, "latest", anchor,
+      );
+      if (observed.eligibility.status !== "available") return;
+      const { config, history, configurationEvidence: { log } } = observed;
+      const approved = plan.draft.configuration;
+      checkedConfiguration(config);
+      if (!history[0] || approved.configurationRevision !== 1 ||
+          canonical(history[0]) !== canonical(approved)) return;
+      if (config.configurationRevision === 1) {
+        if (history.length !== 1 || log.args.revision !== 1n ||
+            log.args.uri !== plan.draft.enrollment.configurationUri) return;
+      } else {
+        if (config.configurationRevision !== 2 || history.length !== 2 ||
+            log.args.revision !== 2n || !privatePractice ||
+            canonical(config) !== canonical({ ...approved, configurationRevision: 2,
+              learningRecords: config.learningRecords })) return;
+        if (privatePractice.activities.study) requirePrivateStudy(env, config, privatePractice);
+        if (privatePractice.activities.karaoke) requirePrivateKaraoke(env, config, privatePractice);
+        const dance = privatePractice.activities.dance;
+        if (dance) {
+          const runtime = resolveWeb2PrivateDanceV2Inputs(env, config, publicReads);
+          insist(runtime && dance.kind === "private-v2" && hashJson(runtime.policy) === dance.policyHash,
+            "dance_private_v2_runtime_required", 503);
+        }
+      }
+      const stable = await client.getBlock({ blockTag: "safe" });
+      if (typeof stable.number !== "bigint" || log.blockNumber <= stable.number) return;
+      return { plan, config, log };
+    };
+    // Caddy replaces this value with its socket peer. It never trusts
+    // forwarding headers. The upstream itself listens only on loopback.
+    const localSetup = request.headers.get("X-Pirate-Setup-Peer") === "loopback";
+    const setupNonce = localSetup ? request.headers.get("X-Pirate-Setup-Nonce") : null;
+    if (request.method === "GET" && url.pathname === "/api/capabilities" &&
+        setupNonce && /^[a-f0-9]{64}$/.test(setupNonce) && env.WEB2_PUBLISHING_ACTIVATION_JSON &&
+        request.headers.get("X-Pirate-Setup-Attachment") === env.WEB2_PUBLISHING_ATTACHMENT_SHA256) {
+      const pending = await pendingConfiguration();
+      if (pending) {
+        const { config, plan, log } = pending;
+        security.set("cache-control", "no-store");
+        return reply({ error: "community_registration_confirming", proof: hashJson({
+          nonce: setupNonce, draftDigest: hashJson(plan.draft),
+          attachment: env.WEB2_PUBLISHING_ATTACHMENT_SHA256,
+          configurationSha256: hashJson(config),
+          activationTransactionHash: config.configurationRevision === 2 ? log.transactionHash : null,
+          study: Boolean(privatePractice?.activities.study),
+          karaoke: Boolean(privatePractice?.activities.karaoke),
+          dance: Boolean(privatePractice?.activities.dance),
+        }) }, 503);
+      }
+    }
     const readbackConfiguration = async () => {
       try {
         return await configuration();
@@ -2249,8 +2320,14 @@ async function communityFetchBusiness(
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-community.json"
     ) {
-      const config = await readbackConfiguration();
       const nonce = url.searchParams.get("nonce");
+      const target = request.headers.get("X-Pirate-Setup-Revision");
+      if (target && !localSetup) return reply({error:"installation_readback_unavailable"}, 503);
+      const pending = target && nonce && /^0x[a-f0-9]{64}$/.test(nonce)
+        ? await pendingConfiguration().catch(() => undefined) : undefined;
+      if (pending) insist(target === hashJson(pending.config),
+        "installation_readback_unavailable", 503);
+      const config = pending?.config ?? await readbackConfiguration();
       if (!nonce) return reply(config);
       insist(
         config.schema === "pirate.community-config/4" &&
@@ -2288,7 +2365,7 @@ async function communityFetchBusiness(
       try {
         signature = await privateKeyToAccount(
           env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
-        ).signTypedData(installationReadbackTypedData(web2Config, message));
+        ).signTypedData(installationReadbackTypedData(web2Config, message, !!pending));
       } catch {
         throw new CommunityError("installation_readback_unavailable", 503);
       }
@@ -2298,14 +2375,15 @@ async function communityFetchBusiness(
         "installation_readback_unavailable",
         503,
       );
+      const proof = { schema: "pirate.web2-installation-readback/1", ...message, signature };
+      if (pending) {
+        security.set("cache-control", "no-store");
+        return reply({ error: "community_registration_confirming", proof }, 503);
+      }
       return reply({
         schema: "pirate.web2-installation-readback-response/1",
         configuration: config,
-        proof: {
-          schema: "pirate.web2-installation-readback/1",
-          ...message,
-          signature,
-        },
+        proof,
       });
     }
     let config: CommunityConfig;
@@ -2316,35 +2394,9 @@ async function communityFetchBusiness(
       // to wait. Never expose a pending configuration or grant any capability.
       if (web2 && env.NATIVE_APPLICATION_ORIGINAL_JSON && request.method === "GET" &&
           ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"].includes(url.pathname)) {
-        const client = ports.publicReads?.client;
-        if (client) {
-          const observed = await readWeb2Community(
-            client, parseWeb2ProfileDocument(deployment.directoryProfile),
-            { now: () => BigInt(Math.floor(Date.now() / 1000)),
-              maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
-            communityIpfsTransport(deployment), configurationBytes, undefined, "latest",
-          ).catch(() => null);
-          if (observed?.eligibility.status === "available") {
-            const stable = await client.getBlock({ blockTag: "safe" }).catch(() => null);
-            if (!stable || stable.number == null ||
-                observed.configurationEvidence.log.blockNumber <= stable.number) throw error;
-            const plan = (await web2ApplicationOriginal(env)).record.body;
-            const current = checkedConfiguration(observed.config);
-            const log = observed.configurationEvidence.log;
-            const first = plan.generation === 1 && !env.NATIVE_APPLICATION_UPGRADE_JSON &&
-              current.configurationRevision === 1 && observed.history.length === 1 &&
-              log.args.revision === 1n && log.args.uri === plan.draft.enrollment.configurationUri &&
-              canonical(current) === canonical(plan.draft.configuration);
-            const registration = plan.enrollment;
-            if (first && (registration.schema === "pirate.linux-web2-enrollment-evidence/1"
-              ? registration.transactionHash === log.transactionHash &&
-                registration.registrationBlockHash === log.blockHash &&
-                registration.registrationBlock === String(log.blockNumber)
-              : registration.schema === "pirate.linux-web2-installation-authorization/1" &&
-                plan.draft.enrollment.operations.every(op => op.kind !== "registration")))
-              return reply({ error: "community_registration_confirming" }, 503);
-          }
-        }
+        const pending = await pendingConfiguration().catch(() => undefined);
+        if (pending?.config.configurationRevision === 1)
+          return reply({ error: "community_registration_confirming" }, 503);
       }
       throw error;
     }

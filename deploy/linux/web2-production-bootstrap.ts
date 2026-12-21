@@ -54,7 +54,7 @@ import {
   validateWeb2PirateNamesPolicy,
 } from "./web2-pirate-names-release.ts";
 import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
-import { authenticateWeb2InstallEnrollment, type Web2InstallPlan } from "./web2-profile-authority.ts";
+import { authenticateWeb2InstallEnrollment, pendingWeb2Setup, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
 import type { Web2BootstrapInputs, SelectWeb2HostedOrigin } from "./web2-service.ts";
@@ -447,11 +447,18 @@ export async function createProductionWeb2BootstrapInputs(
         throw error;
       }
     };
-    const installed = await readOriginalPlan();
+    let settled = bindingPolicy.generation !== 1;
+    const initialSetupPending = async () => {
+      if (settled) return false;
+      const plan = await readOriginalPlan();
+      const pending = await pendingWeb2Setup(client, plan);
+      if (!pending || (plan && await readVerifiedCompletedWeb2Upgrade({
+        policy: cfg.bindingPolicy, bootstrap: cfg.bootstrap, trust: cfg.trust,
+      }))) settled = true;
+      return !settled;
+    };
     const chain = { client, send: proofSeam.contentTransport ?? defaultContentTransport,
-      // An existing safe record and every later generation keep safe.
-      initialSetup: bindingPolicy.generation === 1 && (!installed || (
-        installed.generation === 1 && "includedBlock" in installed.enrollment)),
+      initialSetup: await initialSetupPending(),
       cache: configurationBytes,
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
       deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
@@ -460,7 +467,8 @@ export async function createProductionWeb2BootstrapInputs(
     // while the Wizard is open and using the same bootstrap inputs.
     const liveChain = { ...chain, initialSetup: false };
     const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
-    const authorityForRead = () => attachmentCallScope.getStore() ? liveChain : chain;
+    const authorityForRead = async () => attachmentCallScope.getStore() || !(await initialSetupPending())
+      ? liveChain : chain;
     const resolvePrivatePracticeRevision = async (draftForPending?: LinuxWeb2Draft) => {
       if (bindingPolicy.privatePractice) {
         return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
@@ -481,7 +489,7 @@ export async function createProductionWeb2BootstrapInputs(
           privatePracticeActivationFile,
           privatePracticeTemplate: bindingPolicy.privatePracticeTemplate,
           draft: linuxWeb2DraftFrom(candidateDraft),
-          chain: authorityForRead(),
+          chain: await authorityForRead(),
         });
         return pending?.revisionBinding;
       }
@@ -524,7 +532,7 @@ export async function createProductionWeb2BootstrapInputs(
         transactionHash: Hex;
       }>;
     }
-    async function consumedOriginalUncached(value?: LinuxWeb2Draft, options?: { expectTemplateRevision?: boolean }) {
+    async function consumedOriginalUncached(value?: LinuxWeb2Draft, options?: { activationTransaction: Hex }) {
       const plan = await readOriginalPlan();
       let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
       try {
@@ -538,6 +546,7 @@ export async function createProductionWeb2BootstrapInputs(
       insist(wizard.schema === "pirate.web2-wizard-original/1" && wizard.enrollment,
         "web2_publishing_registration_required", 409);
 
+      let firstGeneration = bindingPolicy.generation === 1 && (!plan || plan.generation === 1);
       if (plan && policyCustody) {
         const targetDigest = web2TargetDigest(
           bindingPolicy.target, publicIngressFrom(bindingPolicy.ingress), bindingPolicy.nativeRuntimeDirectory);
@@ -547,6 +556,7 @@ export async function createProductionWeb2BootstrapInputs(
           trust: cfg.trust,
         });
         const activePlan = upgraded ? upgraded.upgradePlan : plan;
+        if (upgraded) firstGeneration = false;
         const summary = wizard.installPlan;
         // Prepare retains the signed plan before its summary returns to the
         // Wizard. A restart at that cut may revalidate the same original draft.
@@ -597,21 +607,23 @@ export async function createProductionWeb2BootstrapInputs(
       insist(draft.enrollment.operations.some(op => op.kind === "registration" && op.state === "consumed"),
         "web2_publishing_registration_required", 409);
       const activePpRev = (await resolvePrivatePracticeRevision(draft)) ??
-        (options?.expectTemplateRevision && bindingPolicy.privatePracticeTemplate
+        (options?.activationTransaction && bindingPolicy.privatePracticeTemplate
           ? web2PrivatePracticeRevisionBinding(bindingPolicy.privatePracticeTemplate)
           : undefined);
-      const selectedChain = authorityForRead();
+      const selectedChain = await authorityForRead();
       const authority = await authenticateWeb2InstallEnrollment(
         { ...selectedChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          initialSetup: selectedChain.initialSetup && (!plan || (plan.generation === 1 && "includedBlock" in plan.enrollment)) },
+          ...(options && plan && firstGeneration && !attachmentCallScope.getStore()
+            ? { activationTransaction: options.activationTransaction } : {}),
+          initialSetup: firstGeneration && selectedChain.initialSetup && (!plan || "includedBlock" in plan.enrollment) },
         draft,
       );
       insist(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required", 409);
       return { plan, draft, transactionHash: authority.transactionHash };
     }
-    async function consumedOriginal(value?: LinuxWeb2Draft, options?: { expectTemplateRevision?: boolean }) {
+    async function consumedOriginal(value?: LinuxWeb2Draft, options?: { activationTransaction: Hex }) {
       const scope = attachmentCallScope.getStore();
-      if (!scope || options?.expectTemplateRevision) return consumedOriginalUncached(value, options);
+      if (!scope || options?.activationTransaction) return consumedOriginalUncached(value, options);
       if (scope.consumed) {
         const result = await scope.consumed;
         if (value) assertSameRegistration(linuxWeb2DraftFrom(value), result.draft);
@@ -709,7 +721,12 @@ export async function createProductionWeb2BootstrapInputs(
       } finally { await rm(temporary, { force: true }); }
       return canonicalDigest(body);
     }
-    const publishing = { chain, grants, activate, resolvePrivatePracticeRevision };
+    const publishing = { chain, grants, activate, initialSetupPending, resolvePrivatePracticeRevision };
+    const settledGrants: ManagedOwnerGrantPort = {
+      prepare: (target, draft) => attachmentCallScope.run({}, () => grants.prepare(target, draft)),
+      attach: (digest, draft) => attachmentCallScope.run({}, () => grants.attach(digest, draft)),
+      reconcile: (digest, draft) => attachmentCallScope.run({}, () => grants.reconcile(digest, draft)),
+    };
     const activatePrivatePractice = async (
       activationInput: {
         configurationRevision: number;
@@ -725,7 +742,7 @@ export async function createProductionWeb2BootstrapInputs(
         "web2_private_practice_template_unavailable",
         409,
       );
-      const { plan } = await consumedOriginal(draft, { expectTemplateRevision: true });
+      const { plan } = await consumedOriginal(draft, { activationTransaction: activationInput.activationTransactionHash });
       insist(plan, "web2_publishing_registration_required", 409);
       const body = web2PrivatePracticeActivationBodyFor({
         plan,
@@ -911,7 +928,7 @@ export async function createProductionWeb2BootstrapInputs(
           }
         : {}),
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
-        publishing: { directory: cfg.wizardDirectory, grants, publisher: publisherProof },
+        publishing: { directory: cfg.wizardDirectory, grants, settledGrants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
         signApplicationRelease: (body) => signDynamic("application-release", body, cfg.bindingPolicy.body.generation),
         signAdmission: (body) => signDynamic("host-admission", body, body.generation),

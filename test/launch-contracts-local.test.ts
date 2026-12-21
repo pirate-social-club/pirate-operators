@@ -41,7 +41,7 @@ async function freePort() {
 }
 
 for (const included of [false, true]) test(included
-  ? "stalled safe head allows both canonical setup deployments under reviewed inclusion terms"
+  ? "a stalled safe head allows initial Learning inclusion but cannot qualify canonical Dance output"
   : "the command deploys and proves both real contracts on a local chain", { timeout: 120_000 }, async (t) => {
   const url = `http://127.0.0.1:${await freePort()}`;
   const anvil = spawn("anvil", [
@@ -132,7 +132,7 @@ for (const included of [false, true]) test(included
   });
   const planFile = await save("plan", "plan", plan);
   const terms = {
-    ...(included ? { confirmation: "included" } : {}),
+
     schema: "pirate.launch-contract-terms/1", rpcUrl: "https://local.example/", maxSafeAgeSeconds: 900, approvalWindowSeconds: 600,
     walletBalanceCapWei: "1000000000000000", gas: "12000000", maxFeePerGasWei: "2000000", maxPriorityFeePerGasWei: "0",
     dataFeeReserveWei: "1000", reviewedTopUpWei: "0",
@@ -156,20 +156,28 @@ for (const included of [false, true]) test(included
     launchContractsMain(["--action", action, ...args], ports) as Promise<Record<string, any>>;
   const states: string[] = [];
   async function deployStep(step: "learning" | "dance", own: object) {
-    const files = ["--step", step, ...inputs, ...await save(`terms-${step}`, "terms", { ...terms, step, ...own }), ...planFile];
-    if (!included || step === "learning") await advance();
+    const provisional = included && step === "learning";
+    const reviewed = { ...terms, step, ...own };
+    if (included && step === "dance") {
+      const refused = await save("unsafe-dance", "terms", { ...reviewed, confirmation: "included" });
+      await assert.rejects(run("prepare", ["--step", step, ...inputs, ...refused, ...planFile]), /launch_contract_dance_requires_safe/);
+    }
+    const files = ["--step", step, ...inputs, ...await save(`terms-${step}`, "terms", {
+      ...reviewed, ...(provisional ? { confirmation: "included" } : {}),
+    }), ...planFile];
+    await advance();
     const { operationDigest } = await run("prepare", files);
     const { reviewDigest } = await run("review", ["--operation", operationDigest, ...files]);
     const sent = await run("send", ["--approve", reviewDigest, ...files]);
     assert.equal(sent.state, "sent", JSON.stringify(sent));
     const receipt = await settled(sent.transactionHash);
     // The contract exists in the latest block, but that block is not safe yet.
-    if (!included) {
+    if (!provisional) {
       assert.equal((await run("verify", files)).state, "waiting");
       await advance();
     }
     const verified = await run("verify", files);
-    if (included) {
+    if (provisional) {
       assert.equal(verified.safe, undefined);
       assert.ok(BigInt(verified.included.number) > safe);
       assert.equal(verified.blockHash, receipt.blockHash);

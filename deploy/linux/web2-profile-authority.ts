@@ -149,6 +149,9 @@ export interface Web2ChainAuthority {
   logScan?: ChunkedLogScanOptions;
   /** Only first-install interactions opt into canonical inclusion. */
   initialSetup?: boolean;
+  /** Only for the first, signed revision-two setup transition. Registration
+   * and grant verification remain independently anchored to their own view. */
+  activationTransaction?: Hex;
 }
 // Only a safe read may produce a safeBlock. Already signed installations
 // retain their original fields. New setup records explicitly name inclusion.
@@ -296,6 +299,25 @@ function historyFor(client: PublicClient) {
   return history;
 }
 
+/** An already safe original and a first activation may have different
+ * confirmation clocks. An activation witness never changes the view used
+ * for enrollment, grants, paid operations or the public directory. */
+export async function pendingWeb2Activation(client: PublicClient, hash: Hex) {
+  const [safe, receipt] = await Promise.all([
+    client.getBlock({ blockTag: "safe" }),
+    client.getTransactionReceipt({ hash }),
+  ]);
+  insist(typeof safe.number === "bigint" && safe.number >= 0n &&
+    receipt.transactionHash === hash && receipt.status === "success" &&
+    typeof receipt.blockNumber === "bigint" && receipt.blockNumber >= 0n,
+    "web2_activation_receipt_mismatch", 503);
+  if (receipt.blockNumber <= safe.number) return false;
+  const original = await client.getBlock({ blockNumber: receipt.blockNumber });
+  insist(original.number === receipt.blockNumber && original.hash === receipt.blockHash,
+    "install_chain_reorganized", 503);
+  return true;
+}
+
 /** Activation and publication use the same verified history as the installer.
  * The reader authenticates retained events and queries the live head again. */
 export function readWeb2InstallationDirectory(
@@ -437,7 +459,10 @@ export async function authenticateWeb2Enrollment(
   // V3 emits revision one in the verified registration transaction. Use it
   // to start the normal history reader, which rechecks the checkpoint block,
   // all receipts, the overlapping log range and the current configuration.
-  const history = authority.initialSetup ? undefined : historyFor(authority.client);
+  const activation = authority.activationTransaction;
+  const included = authority.initialSetup || Boolean(activation &&
+    await pendingWeb2Activation(authority.client, activation));
+  const history = included ? undefined : historyFor(authority.client);
   const { blockNumber, blockHash } = observed.receipt;
   if (history && !history.load(p)) {
     const published = parseEventLogs({
@@ -471,8 +496,18 @@ export async function authenticateWeb2Enrollment(
       ],
     });
   }
-  const current = await readWeb2InstallationDirectory(authority, p, authority.initialSetup
-    ? { blockNumber, blockHash, transactionHash: expectedHash } : undefined);
+  const current = await readWeb2InstallationDirectory(
+    { ...authority, initialSetup: included }, p,
+    included ? { blockNumber, blockHash, transactionHash: expectedHash } : undefined,
+  );
+  if (activation) {
+    const active = current.configurationEvidence.log;
+    insist(authority.privatePracticeRevision && current.history.length === 2 &&
+      active.transactionHash === activation && active.args.revision === 2n &&
+      canonical(current.config) === canonical({ ...draft.configuration,
+        configurationRevision: 2, learningRecords: authority.privatePracticeRevision.learningContract }),
+      "web2_activation_transaction_mismatch", 503);
+  }
   const first = history?.load(p)?.logs[0];
   if (
     current.blockNumber < blockNumber ||
@@ -563,7 +598,7 @@ export async function authenticateWeb2Enrollment(
     transactionHash: expectedHash,
     registrationBlock: String(observed.receipt.blockNumber),
     registrationBlockHash: observed.receipt.blockHash,
-    ...(!authority.initialSetup
+    ...(!included
       ? { safeBlock: String(current.blockNumber), safeBlockHash: current.blockHash }
       : { includedBlock: String(current.blockNumber), includedBlockHash: current.blockHash }),
     observedAt: String(now),
@@ -906,6 +941,37 @@ export async function authenticateWeb2InstallEnrollment(
     if (hint) history?.discard(profile);
     throw error;
   }
+}
+
+/** A retained inclusion is provisional only until safe covers that exact
+ * block. A replaced block needs reconciliation, even if the tip moved on. */
+export async function pendingWeb2Setup(
+  client: PublicClient,
+  plan: Web2InstallPlan | null,
+): Promise<boolean> {
+  if (!plan) return true;
+  if (plan.generation !== 1 || !("includedBlock" in plan.enrollment)) return false;
+  const height = BigInt(plan.enrollment.includedBlock);
+  const [safe, original] = await Promise.all([
+    client.getBlock({ blockTag: "safe" }),
+    client.getBlock({ blockNumber: height }),
+  ]);
+  insist(typeof safe.number === "bigint" && safe.number >= 0n &&
+    original.number === height && original.hash === plan.enrollment.includedBlockHash,
+    "install_chain_reorganized", 503);
+  if (safe.number < height) return true;
+  if (plan.enrollment.schema === "pirate.linux-web2-installation-authorization/1") {
+    // Installation-first plans record the authorization block. Registration
+    // can happen much later. V3 creates the exact binding at registration
+    // and never deletes it. Only its presence at safe can settle this plan.
+    const profile = parseWeb2ProfileDocument(plan.draft.deployment.directoryProfile);
+    const bound = await bindingPresent(client, profile, safe.number);
+    const canonical = await client.getBlock({ blockNumber: safe.number });
+    insist(canonical.hash === safe.hash && typeof safe.hash === "string",
+      "install_chain_reorganized", 503);
+    return !bound;
+  }
+  return false;
 }
 
 /** An approval has to be valid when the host signs an install plan for it.

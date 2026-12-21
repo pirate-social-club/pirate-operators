@@ -30,7 +30,7 @@ The file holds the community ID, not the community key. First confirm separately
 
 ### Terms, one file for each step
 
-By default each proof waits for the safe head. For zero-value setup with no top-up, include `"confirmation": "included"` in each step’s reviewed terms. The command uses the current head, checks the receipt’s block and the selected head again, and reports `included` instead of `safe`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
+By default each proof waits for the safe head. For the initial zero-value Learning deployment with no top-up, you can include `"confirmation": "included"` in the reviewed Learning terms. Omit this field for Dance. It writes the final canonical source record and requires safe confirmation of both contracts. With the Learning option set, the command uses the current head, checks the receipt’s block and the selected head again, and reports `included`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
 
 Write Dance's terms after Learning is verified, with fresh values. They do not affect Learning's proof.
 

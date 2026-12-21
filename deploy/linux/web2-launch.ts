@@ -62,6 +62,7 @@ import { assertStartAllowed } from "./maintenance-guard.ts";
 import {
   approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
+  pendingWeb2Setup,
   createStaleSafeWaitingError,
   isStaleSafeError,
   readWeb2HostAdmission,
@@ -578,7 +579,11 @@ async function launch(
         return authenticateWeb2InstallEnrollment(
           {
             client,
-            initialSetup: plan.generation === 1 && "includedBlock" in plan.enrollment,
+            initialSetup: config.minimumGeneration === 1 && await pendingWeb2Setup(client, plan),
+            ...(config.minimumGeneration === 1 && plan.generation === 1 &&
+              activePrivatePractice?.configurationRevision === 2
+              ? { activationTransaction: activePrivatePractice.activationTransactionHash }
+              : {}),
             send: communityIpfsTransport(deployment, send),
             now: () => BigInt(Math.floor(Date.now() / 1000)),
             maxSafeBlockAgeSeconds: BigInt(

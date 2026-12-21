@@ -189,6 +189,17 @@ test("Web2 Caddy uses verified upstream TLS, exact Host, private-route refusal a
       "x-pirate-private-forwarder",
     ])
       assert.equal(actual.headers[header], undefined, header);
+    assert.equal(actual.headers["x-pirate-setup-peer"], "loopback");
+    const attemptedSpoof = await f.call("/api/public/community", {
+      localAddress: "127.0.0.2",
+      headers: {
+        Host: new URL(f.ingress.origin).host,
+        "X-Pirate-Setup-Peer": "loopback",
+        "X-Forwarded-For": "127.0.0.1",
+      },
+    });
+    assert.equal(attemptedSpoof.status, 200);
+    assert.equal(JSON.parse(attemptedSpoof.body).headers["x-pirate-setup-peer"], "external");
     assert.notEqual(actual.headers["x-forwarded-for"], "203.0.113.9");
     assert.notEqual(actual.headers["x-forwarded-host"], "attacker.test");
     assert.notEqual(actual.headers["x-forwarded-proto"], "http");

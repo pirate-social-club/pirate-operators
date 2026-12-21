@@ -197,6 +197,7 @@ async function createSelfSignedCert(dir: string, name: string) {
 
 async function startFixtureRpcServer() {
   let blockQueries = 0;
+  const selectors: string[] = [];
   let blockTimestamp = Math.floor(Date.now() / 1000) - 5;
   const blockNumberHex = "0x100";
   const blockHash = ("0x" + "ab".repeat(32)) as Hex;
@@ -215,6 +216,7 @@ async function startFixtureRpcServer() {
         }
         if (rpc.method === "eth_getBlockByNumber") {
           blockQueries++;
+          selectors.push(String(rpc.params?.[0]));
           return {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -293,8 +295,10 @@ async function startFixtureRpcServer() {
   return {
     url: `http://127.0.0.1:${addr.port}`,
     blockQueries: () => blockQueries,
+    selectors,
     resetCount: () => {
       blockQueries = 0;
+      selectors.length = 0;
     },
     setTimestamp: (ts: number) => {
       blockTimestamp = ts;
@@ -823,8 +827,8 @@ process.on("SIGINT", shutdown);
         controller: draft.configuration.controller,
         enrollmentSha256: canonicalDigest(draft.authorization!.enrollment),
         expiresAt: String(parseEnrollment(draft.authorization!.enrollment).expiresAt),
-        safeBlock: "256",
-        safeBlockHash: ("0x" + "ab".repeat(32)) as Hex,
+        includedBlock: "256",
+        includedBlockHash: ("0x" + "ab".repeat(32)) as Hex,
         observedAt: String(Math.floor(nowMs / 1000)),
         configurationRevision: draft.configuration.configurationRevision,
         configurationSha256: canonicalDigest(draft.configuration),
@@ -911,7 +915,10 @@ process.on("SIGINT", shutdown);
     for (const d of await readdir(privateRunDir)) {
       await rm(join(privateRunDir, d), { recursive: true, force: true });
     }
+    rpc.resetCount();
     const secondMs = await runOneLaunch();
+    assert(rpc.selectors.includes("safe") && !rpc.selectors.includes("latest"),
+      "even a generation-one inclusion record must restart on safe after settlement");
     const secondScans = capture.count();
     console.error(
       JSON.stringify({

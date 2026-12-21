@@ -338,6 +338,8 @@ export async function verifyWeb2PlanForSigning(
     evidence = object(body.enrollment);
   const planId = "web2-" + draft.enrollment.enrollmentId.slice(2);
   assert(canonicalDigest(draft) === canonicalDigest(body.draft) && body.planId === planId);
+  if (Object.hasOwn(evidence, "includedBlock"))
+    assert(body.generation === 1 && admission.generation === 1, "included_evidence_requires_first_generation");
   const [height, hash] = Object.hasOwn(evidence, "includedBlock")
     ? ["includedBlock", "includedBlockHash"] as const
     : ["safeBlock", "safeBlockHash"] as const;

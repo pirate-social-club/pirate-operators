@@ -1751,6 +1751,7 @@ for (const [quicknet, live, paid] of [
       { mode: 0o600 },
     );
 
+    if (!quicknet) anvil.freezeSafe(true);
     const prod = await createProductionWeb2BootstrapInputs(prodConfigPath, {
       contentTransport: ipfs.send,
     });
@@ -1769,7 +1770,6 @@ for (const [quicknet, live, paid] of [
       },
       now: () => Math.floor(Date.now() / 1000),
     });
-    if (!quicknet) anvil.freezeSafe(true);
     await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actPrep.snapshot()!;
     assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
@@ -1906,6 +1906,8 @@ for (const [quicknet, live, paid] of [
           checkPrivatePracticeActivation: async () => {},
           activatePrivatePractice: async () => {
             runtimeActivateCalls++;
+            // The actual restart, TLS challenge and publishing gate run in
+            // web2-publishing-activation-restart.test.ts against the Linux app.
             return {
               planId,
               planDigest: canonicalDigest(plan),

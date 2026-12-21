@@ -653,6 +653,25 @@ test("production paired wizard drives consumed registration through managed atta
   const registrationOperation = view.enrollment?.operations.find(
     (operation) => operation.kind === "registration" && operation.state === "consumed");
   assert(registrationOperation?.transactionHash);
+  // The retained plan was signed before the registrar sent its transaction.
+  // Its block alone cannot settle a later registration.
+  const approval = verifyRecord(
+    await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile), installed.trust,
+  ).enrollment;
+  assert(approval.schema === "pirate.linux-web2-installation-authorization/1" && "includedBlock" in approval);
+  const registrationReceipt = await services.chain.client.getTransactionReceipt({
+    hash: registrationOperation.transactionHash as Hex,
+  });
+  const beforeRegistration = registrationReceipt.blockNumber - 1n;
+  assert(beforeRegistration >= BigInt(approval.includedBlock));
+  await services.chain.holdSafe(beforeRegistration);
+  try {
+    await f.restart();
+    assert.equal(factory?.binding.chain.initialSetup, true,
+      "the authorization block cannot settle a later registration");
+  } finally {
+    services.chain.releaseSafe();
+  }
   assert(factory?.binding.publishing);
   const grants = factory.binding.publishing.grants;
   const requestsBeforeRefusal = grantRequests;
@@ -956,7 +975,11 @@ test("production paired wizard drives consumed registration through managed atta
   const issuerPath = join(dirname(installed.keyAgentSocket), "host-issuer");
   await rename(issuerPath, issuerPath + ".held");
   await f.restart();
+  assert.equal(factory.binding.chain.initialSetup, false, "a settled generation-one restart must use safe authority");
+  const restartedTags = services.chain.blockTags.length;
   view = await f.send("publishing-reconcile", {});
+  const replayTags = services.chain.blockTags.slice(restartedTags);
+  assert(replayTags.includes("safe") && !replayTags.includes("latest"));
   assert.equal(view.publishing?.attached, true);
   assert.deepEqual(await readPrivateJSON(activationFile), updated);
   assert.equal(f.broadcasts(), 1);

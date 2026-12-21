@@ -61,6 +61,8 @@ export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
   renewal?: Web2PublishingRenewal;
+  /** A long-lived first-install session must stop using inclusion after settlement. */
+  initialSetupPending?(): Promise<boolean>;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
   authenticateEnrollment?(draft: LinuxWeb2Draft, initialSetup: boolean): Promise<unknown>;
   /** Optional dynamic rev >= 2 private-practice revision binding once
@@ -186,7 +188,8 @@ export async function createWeb2PublishingSetup(
       }
       return { revision, activation: resolved?.activation };
     };
-    const initialSetup = chain.initialSetup === true && !options?.renewal;
+    const initialSetup = chain.initialSetup === true && !options?.renewal &&
+      (!input.publishing.initialSetupPending || await input.publishing.initialSetupPending());
     const { revision: ppRev, activation } = await resolveRevision();
     const effectiveChain = ppRev
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
