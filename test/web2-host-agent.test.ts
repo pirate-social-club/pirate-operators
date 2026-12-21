@@ -39,6 +39,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { buildSync } from "esbuild";
 import { canonical } from "../packages/community/common.ts";
 import {
   canonicalDigest,
@@ -69,6 +70,19 @@ import {
   redactAgentCliError,
   runWeb2HostAgentCli,
 } from "../deploy/linux/web2-host-agent-cli.ts";
+
+// The unprivileged agent cannot traverse the hosted runner's private checkout.
+// Read its CLI and dependencies now. Only run the child after dropping privileges.
+const agentProgram = buildSync({
+  entryPoints: [fileURLToPath(new URL("../deploy/linux/web2-host-agent-cli.ts", import.meta.url))],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node24",
+  write: false,
+}).outputFiles[0]!.contents;
+// The names module reads this asset relative to import.meta.url at runtime.
+const registryArtifact = await readFile(new URL("../packages/community-names/v4-registry-artifact.json", import.meta.url));
 
 // Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
 // execute each test file as uid=0. Drop privileges permanently to a real non-root
@@ -369,6 +383,9 @@ async function createAgentFixture(t: test.TestContext) {
   };
 
   const configFile = join(secretsDir, "agent-config.json");
+  const agentCli = join(root, "agent.mjs");
+  await writeFile(agentCli, agentProgram, { flag: "wx", mode: 0o600 });
+  await writeFile(join(root, "v4-registry-artifact.json"), registryArtifact, { flag: "wx", mode: 0o600 });
   const writeCfg = async (cfg: Web2HostAgentConfig = config) => {
     await writeFile(configFile, canonical(cfg) + "\n", { mode: 0o600 });
     return configFile;
@@ -833,15 +850,19 @@ test("systemd unit emit-unit, staged enablement verify-unit, Type=notify, mismat
   assert(!errLines.join("").includes("/nonexistent/secret.json"));
 });
 
-const AGENT_CLI = fileURLToPath(new URL("../deploy/linux/web2-host-agent-cli.ts", import.meta.url));
 type AgentFixture = Awaited<ReturnType<typeof createAgentFixture>>;
 const lockFile = (f: AgentFixture) => join(f.agentControlDir, "active-web2-service.json");
 
 function launchAgent(t: test.TestContext, f: AgentFixture) {
+  // Import the bundle as a library. It also contains other commands whose
+  // entry guards would all see the same file URL if executed as the main file.
   const child = spawn(
     process.execPath,
-    [AGENT_CLI, "--action", "serve", "--config", f.configFile],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    ["--input-type=module", "--eval", `
+      const {runWeb2HostAgentCli} = await import("./agent.mjs");
+      if (!(await runWeb2HostAgentCli(process.argv.slice(1))).ok) process.exitCode = 1;
+    `, "--", "--action", "serve", "--config", f.configFile],
+    { cwd: f.root, stdio: ["ignore", "pipe", "pipe"] },
   );
   t.after(() => child.kill("SIGKILL"));
   let errors = "";
