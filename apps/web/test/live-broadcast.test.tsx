@@ -730,3 +730,216 @@ test("flip camera is disabled until the initial preview resolves, preventing con
   expect(rearVideo.stopped).toBe(false);
   expect(mic.stopped).toBe(false);
 });
+
+test("while broadcasting normally, a heartbeat returning live_broadcast_ended during End preserves Live ended", async () => {
+  let finishEnd!: (view: LiveBroadcastView) => void;
+  const ui = await mountMobileLive({
+    endBroadcast: vi.fn(() => new Promise<LiveBroadcastView>(resolve => { finishEnd = resolve; })),
+  });
+  expect(ui.heartbeat).toHaveBeenCalledTimes(1);
+
+  ui.heartbeat.mockRejectedValueOnce(new Error("live_broadcast_ended"));
+  ui.endButton().click();
+  await advance(3_000);
+  expect(ui.heartbeat).toHaveBeenCalledTimes(2);
+  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
+
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui.host.querySelector("[data-live-ended]")).toBeTruthy();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
+});
+
+test("stop() failure with unacknowledged files skips endBroadcast, keeps heartbeats running, and succeeds on retry", async () => {
+  let uploadFn!: (path: string, body: ArrayBuffer) => Promise<void>;
+  let uploadShouldFail = true;
+  let stopShouldFail = true;
+  const uploaded: string[] = [];
+  const stop = vi.fn(async () => {
+    await uploadFn("segment-1.m4s", new ArrayBuffer(4)).catch(() => undefined);
+    if (stopShouldFail) throw new Error("offline");
+    uploaded.push("segment-1.m4s");
+  });
+  const ui = await mountMobileLive({
+    uploadFile: vi.fn(async () => {
+      if (uploadShouldFail) throw new Error("offline");
+    }),
+    startCapture: vi.fn(async ({ upload }) => {
+      uploadFn = upload;
+      return {
+        error: new Promise<void>(() => {}),
+        uploadedPaths: () => uploaded,
+        bytesUploaded: () => 0,
+        encoderStoppedAtMs: () => 1_500,
+        stop,
+        cancel: async () => {},
+        replaceVideoTrack: async () => {},
+      };
+    }),
+  });
+
+  const pulsesBefore = ui.heartbeat.mock.calls.length;
+  ui.endButton().click();
+  await advance();
+  expect(ui.endBroadcast).not.toHaveBeenCalled();
+  expect(ui.host.textContent).toContain("The live could not be ended safely.");
+  expect(ui.frontVideo.stopped).toBe(false);
+
+  await advance(3_000);
+  expect(ui.heartbeat.mock.calls.length).toBeGreaterThan(pulsesBefore);
+
+  uploadShouldFail = false;
+  stopShouldFail = false;
+  ui.endButton().click();
+  await advance();
+  expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+  expect(ui.host.querySelector("[data-live-ended]")).toBeTruthy();
+  expect(ui.host.textContent).not.toContain("incomplete");
+});
+
+test("only closing live.m3u8 unacknowledged ends with incomplete notice for ordinary host, but blocks End for initialSetup and resumeHost", async () => {
+  const runCase = async (mode: "ordinary" | "initialSetup" | "resumeHost") => {
+    stubPhoneViewport();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const frontVideo = new FakeTrack("video", "front-" + mode);
+    const mic = new FakeTrack("audio", "mic-" + mode);
+    const initialStream = fakeStream([frontVideo, mic]);
+    const uploaded: string[] = [];
+    let uploadFn!: (path: string, body: ArrayBuffer) => Promise<void>;
+    let rejectPlaylist = false;
+    const endBroadcast = vi.fn(async () => ({ ...sampleBroadcast, state: "ended" as const, endedAtMs: 2_000 }));
+    const ports: LiveBroadcastPorts = {
+      openPreview: async () => initialStream,
+      createSetup: async () => sampleSetup,
+      goLive: async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }),
+      resume: async () => sampleBroadcast,
+      readBroadcast: async () => sampleBroadcast,
+      endBroadcast,
+      heartbeat: vi.fn(async () => {}),
+      uploadFile: vi.fn(async (_id, path) => {
+        if (rejectPlaylist && path === "live.m3u8") throw new Error("offline");
+        uploaded.push(path);
+      }),
+      startCapture: vi.fn(async ({ upload }) => {
+        uploadFn = upload;
+        return {
+          error: new Promise<void>(() => {}),
+          uploadedPaths: () => uploaded,
+          bytesUploaded: () => uploaded.length * 4,
+          encoderStoppedAtMs: () => 1_500,
+          stop: async () => {
+            rejectPlaylist = true;
+            await uploadFn("live.m3u8", new ArrayBuffer(4));
+          },
+          cancel: async () => {},
+          replaceVideoTrack: async () => {},
+        };
+      }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <LiveBroadcastFlow
+        initialSetup={mode === "initialSetup" ? sampleSetup : undefined}
+        resumeHost={mode === "resumeHost" ? { id: sampleBroadcast.id, title: sampleSetup.title, revision: 2, interrupted: true } : undefined}
+        ports={ports}
+        onClose={() => {}}
+      />
+    ), host);
+    await advance();
+    if (mode === "ordinary") {
+      const title = host.querySelector<HTMLInputElement>('input[aria-label="Live title"]')!;
+      title.value = sampleSetup.title;
+      title.dispatchEvent(new Event("input", { bubbles: true }));
+      await advance();
+    }
+    const startLabel = mode === "resumeHost" ? "Resume live" : "Go live";
+    [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === startLabel)!.click();
+    await advance();
+
+    // Publish an earlier live.m3u8 cleanly, then fail only the closing live.m3u8 inside stop().
+    await uploadFn("live.m3u8", new ArrayBuffer(4));
+    [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "End live")!.click();
+    await advance();
+
+    if (mode === "ordinary") {
+      expect(endBroadcast).toHaveBeenCalledTimes(1);
+      expect(host.querySelector("[data-live-ended]")).toBeTruthy();
+      expect(host.textContent).toContain("The end of the recording may be incomplete.");
+    } else {
+      expect(endBroadcast).not.toHaveBeenCalled();
+      expect(host.querySelector("[data-live-ended]")).toBeNull();
+      expect(host.textContent).toContain("The live could not be ended safely.");
+    }
+    unmount();
+  };
+
+  await runCase("ordinary");
+  await runCase("initialSetup");
+  await runCase("resumeHost");
+});
+
+test("ordinary host deliberate End failure followed by clean second stop() and End clears the incomplete notice", async () => {
+  const uploaded: string[] = [];
+  let uploadFn!: (path: string, body: ArrayBuffer) => Promise<void>;
+  let rejectClosing = true;
+  const endBroadcast = vi.fn<LiveBroadcastPorts["endBroadcast"]>()
+    .mockRejectedValueOnce(new Error("end_503"))
+    .mockResolvedValueOnce({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  const ui = await mountMobileLive({
+    endBroadcast,
+    uploadFile: vi.fn(async (_id, path) => {
+      if (rejectClosing && path === "live.m3u8" && uploaded.includes("live.m3u8")) {
+        throw new Error("offline");
+      }
+      uploaded.push(path);
+    }),
+    startCapture: vi.fn(async ({ upload }) => {
+      uploadFn = upload;
+      return {
+        error: new Promise<void>(() => {}),
+        uploadedPaths: () => uploaded,
+        bytesUploaded: () => uploaded.length * 4,
+        encoderStoppedAtMs: () => 1_500,
+        stop: async () => {
+          await uploadFn("live.m3u8", new ArrayBuffer(4));
+        },
+        cancel: async () => {},
+        replaceVideoTrack: async () => {},
+      };
+    }),
+  });
+
+  await uploadFn("live.m3u8", new ArrayBuffer(4));
+  ui.endButton().click();
+  await advance();
+  expect(endBroadcast).toHaveBeenCalledTimes(1);
+  expect(ui.host.querySelector("[data-live-ended]")).toBeNull();
+  expect(ui.host.textContent).toContain("Try End live again");
+
+  rejectClosing = false;
+  ui.endButton().click();
+  await advance();
+  expect(endBroadcast).toHaveBeenCalledTimes(2);
+  expect(ui.host.querySelector("[data-live-ended]")).toBeTruthy();
+  expect(ui.host.textContent).not.toContain("incomplete");
+});
+
+test("endBroadcast returning endReason grace_expired closes the camera with the lost-camera message", async () => {
+  const ui = await mountMobileLive({
+    endBroadcast: vi.fn(async () => ({
+      ...sampleBroadcast,
+      state: "ended" as const,
+      endReason: "grace_expired" as const,
+      endedAtMs: 2_000,
+    })),
+  });
+
+  ui.endButton().click();
+  await advance();
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(ui.mic.stopped).toBe(true);
+  expect(ui.host.querySelector("video")).toBeNull();
+  expect(ui.host.querySelector("[data-live-ended]")).toBeNull();
+  expect(ui.host.textContent).toContain("This camera is no longer broadcasting");
+});

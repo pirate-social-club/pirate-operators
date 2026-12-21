@@ -513,6 +513,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     } catch (failure) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera();
+      // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
       setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
       setError(
         drainFailed
