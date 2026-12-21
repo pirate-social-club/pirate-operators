@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as wait } from "node:timers/promises";
 import { getAddress } from "viem";
 import {
   readFile,
@@ -16,7 +17,7 @@ import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 // Failure plan precedes production in the onboarding document. These exercise
 // the actual paired HTTP server, hosted handlers, D1, signatures and local RPC.
 test("a stalled safe head allows canonical setup, but no spending or replay after a lost acknowledgment", async (t) => {
-  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  const f = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, settlementReadMs: 250 });
   t.after(() => f.close());
   const frozen = await f.holdSafe();
   let view = await f.prepare();
@@ -43,6 +44,9 @@ test("a stalled safe head allows canonical setup, but no spending or replay afte
   assert.equal(view.publishing?.live, true);
   assert.equal(f.broadcasts(), 1);
   f.releaseSafe();
+  // No page asks again once publishing is live. The Wizard server settles it.
+  for (let i = 0; i < 80 && (await f.registrationLedger())?.state !== "consumed"; i++) await wait(250);
+  assert.deepEqual(await f.registrationLedger(), { state: "consumed", tx_hash: op.transactionHash });
   await f.send("registration-status", {});
   assert.deepEqual(await f.registrationLedger(), { state: "consumed", tx_hash: op.transactionHash });
   assert.equal(f.broadcasts(), 1);

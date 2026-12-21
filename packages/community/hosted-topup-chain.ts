@@ -334,8 +334,9 @@ export async function reconcileHostedOperation(
     // This result describes the Directory action. The stored operation is
     // still dispatched. Funding reads that stored operation in settle mode.
     // Only the response carries the pending flag. The persisted receipt
-    // stays byte-identical to the one that must settle at safe.
-    const visible = outcome === "consumed" && e.allowanceId
+    // stays byte-identical to the one that must settle at safe. Without
+    // funding, the flag is the only sign that a later read is still needed.
+    const visible = outcome === "consumed" || !e.allowanceId
       ? canonical({ ...evidence, settlementPending: true }) : body;
     return { ...op, state: outcome, receipt: visible } satisfies HostedOperation;
   }

@@ -110,6 +110,7 @@ export async function hostedWizardFixture(
     invalidDeployment?: boolean;
     publishing?: boolean;
     ordinaryPublishing?: boolean;
+    settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
     signingOrigin?:string;
@@ -747,6 +748,7 @@ export async function hostedWizardFixture(
     const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
       policy,
+      ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),

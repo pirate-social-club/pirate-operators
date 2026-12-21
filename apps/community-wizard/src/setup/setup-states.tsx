@@ -16,16 +16,16 @@ import {
 import type { JSX } from "@solidjs/web";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import { formatWaitElapsed, type WaitKind, type WaitProgress } from "./setup-progress.ts";
-import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";
+import { SetupShell } from "./setup-shell.tsx";
 
 const WAITS: Record<WaitKind, { title: string; line: string }> = {
   preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
   installing: { title: "Installing your community", line: "This can take a few minutes." },
-  registering: { title: "Registering your community", line: "This can take up to 10 minutes." },
+  registering: { title: "Registering your community", line: "This can take several minutes." },
   activating: { title: "Turning on publishing", line: "This can take a few minutes." },
   "activating-activities": {
     title: "Turning on Study, Karaoke, and Dance",
-    line: "This can take up to 15 minutes.",
+    line: "This can take a few minutes.",
   },
   resuming: { title: "Picking up where setup stopped", line: "This takes a moment." },
 };
@@ -143,7 +143,7 @@ export interface StatusPageProps {
   domain?: string;
   /** Live only: where "Open community" goes. */
   href?: string;
-  /** Stopped only: validated snake-case error code from the runner. */
+  /** Stopped only: validated runner code. Kept as an attribute, never printed. */
   code?: string;
   /** Stopped only: runner correction or pending-step message. */
   detail?: string;
@@ -159,7 +159,11 @@ export function StatusPage(props: StatusPageProps) {
       : undefined;
   return (
     <SetupShell>
-      <section class="flex flex-col items-center gap-5" role={props.kind === "live" ? "status" : "alert"}>
+      <section
+        class="flex flex-col items-center gap-5"
+        data-error-code={stopped()?.code}
+        role={props.kind === "live" ? "status" : "alert"}
+      >
         <Show
           when={props.kind !== "live" && STATUSES[props.kind as Exclude<StatusKind, "live">]}
           fallback={
@@ -184,9 +188,6 @@ export function StatusPage(props: StatusPageProps) {
                     {detail()}
                   </Type>
                 )}
-              </Show>
-              <Show when={stopped()?.code}>
-                {(code) => <SetupErrorCode class="text-center" code={code()} />}
               </Show>
               <Show when={status().action}>
                 {(action) => (

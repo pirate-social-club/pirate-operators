@@ -36,6 +36,7 @@ import {
   type Web2PublishingInputs,
   type Web2PublishingView,
 } from "./web2-publishing-setup.ts";
+import { createRegistrationSettlement } from "./web2-settlement.ts";
 import { requireWeb2ActivationCommunity } from "./web2-activation-community.ts";
 import {
   createWeb2ActivationSetup,
@@ -285,6 +286,8 @@ export interface Web2SetupInputs {
   hostInstallationId?: string;
   transport?: typeof fetch;
   clock?: () => number;
+  /** Time between the reads that settle an unfunded registration. */
+  settlementReadMs?: number;
 }
 export function isInstallationStartTimeout(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
@@ -385,7 +388,21 @@ export async function createWeb2Setup(
     journal.pending = "redeem";
     await save();
   }
-  const client = createHostedEnrollmentClient(policy, input.transport, clock);
+  const registrar = createHostedEnrollmentClient(policy, input.transport, clock);
+  const settlement = createRegistrationSettlement(async () => {
+    insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
+    return registrar.status(journal.prepared, journal.controllerSignature);
+  }, input.settlementReadMs);
+  const unfunded = () =>
+    journal.prepared !== null && parseEnrollment(journal.prepared.enrollment).allowanceId === null;
+  // A funded status keeps the flag: its page waits on it before funding.
+  const observed = (status: HostedEnrollmentStatus) => unfunded() ? settlement.observe(status) : status;
+  const client: typeof registrar = {
+    ...registrar,
+    redeem: async (...args) => observed(await registrar.redeem(...args)),
+    status: async (...args) => observed(await registrar.status(...args)),
+  };
+  if (unfunded() && ["consumed", "reverted"].includes(registrationOf(journal)?.state ?? "")) settlement.resume();
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -1694,6 +1711,7 @@ export async function createWeb2Setup(
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
     async settled() {
+      settlement.stop();
       await active;
     },
   };

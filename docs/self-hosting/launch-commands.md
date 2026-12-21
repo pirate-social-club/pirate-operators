@@ -31,11 +31,11 @@ node harness/launch-safe-block.ts prompt --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts staging --rpc https://carrot.megaeth.com/rpc
 ```
 
-For fresh setup on this release, use `setup` immediately before Connect wallet and before each setup approval. It checks chain 6343 and the current block without waiting for the safe tag to advance. The setup preflight bundle supports `rpc.confirmation` set to `included` for the same freshness check. Omitting that option retains the safe preflight.
+For fresh setup on this release, use `setup` immediately before Connect wallet and before each setup approval. It checks chain 6343 and the current block without waiting for the safe tag to advance. The setup preflight bundle supports `rpc.confirmation` set to `included` for the same freshness check. Omitting that option retains the safe preflight. `setup` accepts a current block up to 600 seconds old.
 
-The Wizard checks the transaction, its receipt, the block hash and the current Directory state before continuing. A lost reply requires checking the original transaction. Never repeat a send to make confirmation faster. Setup can continue before final settlement. A public site can show that registration is confirming while the safe head catches up. Registration gas stays reserved until a later status or funding read settles it. Keep the original enrollment record for that check.
+The Wizard checks the transaction, its receipt, the block hash and the current Directory state before continuing. A lost reply requires checking the original transaction. Never repeat a send to make confirmation faster. Setup can continue before final settlement. A public site can show that registration is confirming while the safe head catches up. Registration gas stays reserved until a later status or funding read settles it. For an installation without funding, the Wizard server repeats that status read by itself while it runs. For a funded installation, the open page repeats it. Keep the original enrollment record for that check.
 
-Use `connect` and `prompt` for the separate safe checks required by earlier releases. Sign-in, budget settlement and name claims retain their own checks.
+Use `connect` for earlier releases only. This release still needs `prompt` before the steps that [wait for a safe block](#where-setup-still-waits-for-a-safe-block). Sign-in, budget settlement and name claims retain their own checks.
 
 | Last line | Exit | Next |
 | --- | --- | --- |
@@ -51,6 +51,81 @@ Use `connect` and `prompt` for the separate safe checks required by earlier rele
 `connect` needs a new safe block under 150 seconds old. `prompt` uses the 600-second freshness limit. The service rechecks freshness when it handles the request. Check the remaining enrollment time after each wait. Require at least 900 seconds for Approval 1 and 600 seconds for Approval 2.
 
 For [fresh staging](enrollment-bootstrap.md#fresh-staging), use `setup` before each automated setup approval and `staging` for a safe check before sign-in. It accepts the current safe block through age 600 seconds. While the block is stale it repeats only the chain and block reads every five seconds. A wrong chain, a future block or a failed read stops the command. Check the saved operation before resuming an interrupted setup. This command never submits or repeats a transaction.
+
+### What the first installation can do early
+
+These steps can use the current block, but only for the first installation on a generation 1 host.
+
+| Step | Limit |
+| --- | --- |
+| Connect wallet, Approval 1 and Approval 2 | Until the installation is approved and registered |
+| Approval 3 | Until the registration itself is safe |
+| Approval 4 | The first activation only |
+| [Early registration export](#original-registration) | After verified registrar removal and before Approval 4 |
+
+A restart during this time keeps using the current block. Once the registration and the first activation are safe, restarts use the safe block again. Renewals, upgrades and later generations always use it.
+
+The Learning contract has [its own option](launch-contracts.md#terms-one-file-for-each-step).
+
+### Where setup still waits for a safe block
+
+Run `prompt` before the first two of these steps. `setup` does not predict them.
+
+1. `plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) need a fresh safe block.
+2. Approval 3 needs a fresh safe block if the registration became safe before the owner reached it.
+3. The first transfer of network fees waits until the registration is safe. This applies only when the service funds the installation.
+4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. Keep the Wizard running until then, because [it does the settling read](enrollment-origin-cli.md). For a funded installation, keep the page open too.
+5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
+6. Cloud preflight and inspection need [the original registration at a fresh safe block](managed-install.md). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again.
+7. [Dance contract verification](launch-contracts.md) needs a fresh safe block that covers both Learning and Dance. There is no `included` option for Dance.
+8. The public site shows only safe state.
+
+### Which page setup resumes on
+
+Preflight, inspection and Dance verification are operator commands. The Wizard does not show that they are waiting, and it does not move when they pass. Run `prompt`, then run the same command again. Leave the setup tab open and do not reload it.
+
+| Command that waits | Page an open Wizard stays on | After it passes |
+| --- | --- | --- |
+| Setup preflight | Connect your wallet | The owner connects |
+| Dance contract `verify` | Connect your wallet | The owner connects |
+| `deploy`, `recover`, `init` or `seal` | Turn on publishing | Finish delivery. The owner then reviews the limits for Approval 3 |
+| `attach` or `health` | Turn on Study, Karaoke, and Dance | The owner gives Approval 4 |
+
+The signed host policy names both contracts, so finish Dance verification before the owner connects. The Wizard also checks the two contracts, and for a first installation that check reads the current block. It can pass while `verify` still waits, and it does not replace `verify`.
+
+If the owner must reload during a wait, the page first shows “Picking up where setup stopped” and then returns to the page in the table.
+
+### What the operator sees while waiting
+
+| Page | Text | What happens |
+| --- | --- | --- |
+| Connect your wallet | Waiting for network confirmation… | The checked block is too old. The page checks again every five seconds |
+| Registering your community | Waiting for the network to confirm | The page checks the same transaction every three seconds for up to 15 minutes |
+| Registering your community | Waiting for the network before funding fees. | The registration is included but not safe. The page checks every three seconds with no time limit |
+| Turning on Study, Karaoke, and Dance | Confirming the transaction on the network | The page checks the same transaction every five seconds for up to 15 minutes |
+| Setup stopped | Waiting for network confirmation. | The checked block was too old for that step. Run `setup` and `prompt`, then choose Try again |
+| Setup stopped | Registration was not confirmed. | The page stopped checking. Try again continues the original registration |
+| Setup stopped | The network is still confirming activation. | The page stopped checking. Try again checks the saved transaction for another 15 minutes |
+
+“Setup stopped” always adds “Your progress is saved.” It explains the reason in plain words and does not print an error code. The server’s reply still contains the code for the reviewer.
+
+Visitors to the public site can see “The network is confirming this community’s registration. Try again shortly.” while the registration is included but not safe.
+
+### If the authorization block is replaced
+
+The signed installation plan keeps the number and hash of the block that was checked at Approval 2. The host compares that hash when it resumes setup and when it starts the community. If the network has replaced the block, the check fails with `install_chain_reorganized`. A newer block does not clear the failure, and neither does a safe registration.
+
+An open Wizard shows “Setup stopped” with “The network replaced a block that this installation was checked against.” A restarted Wizard makes the same check and can fail before it opens. The host start log does not print it. That log shows a step ending in `-enrollment` with the error `unknown`.
+
+The same message can appear once if the chain moves during a read. Choose Try again once. If the message returns, stop.
+
+1. Do not approve again, register again or delete the plan.
+2. Keep `web2-original.json`, `web2-wizard-original.json`, the transaction hash, the receipt and the registrar journal.
+3. Ask the reviewer to compare the replacement blocks with the registrar record.
+4. If the registration was consumed, keep this installation and reconcile it in place.
+5. Consider a clean directory only if the registration was never consumed and no send is unresolved.
+
+No command repairs the plan or accepts the new block. [Managed installation](managed-install.md) has the same rule for a replaced registration block.
 
 ## Digests
 

@@ -79,6 +79,7 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
       title: "Setup stopped",
       line: "Your progress is saved.",
       code: "web2_installation_start_timeout",
+      detail: "Your community didn’t answer in time. Wait a moment, then try again.",
     },
   );
   assert.deepEqual(stoppedStatusPresentation({ code: "BadCode" }), {

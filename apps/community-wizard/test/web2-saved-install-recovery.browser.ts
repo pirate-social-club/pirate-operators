@@ -217,8 +217,10 @@ async function prepareGen2SavedInstallDeadline(
     page.locator('[data-error-code="web2_installation_start_timeout"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Error code: web2_installation_start_timeout"),
+    page.getByText("Your community didn’t answer in time. Wait a moment, then try again.", { exact: true }),
   ).toBeVisible();
+  // The code marks the page but is not printed on it.
+  await expect(page.getByText(/web2_installation_start_timeout/)).toHaveCount(0);
   // Stopped copy stays terse: long runner prose must not be printed on the page.
   await expect(
     page.getByText(/did not answer before the startup wait expired/),

@@ -151,7 +151,7 @@ test("transient stale safe returns HTTP 503 web2_safe_block_stale instead of 409
   assert.equal(staleReply.body.code, "web2_safe_block_stale");
   assert.equal(
     staleReply.body.error,
-    "Waiting for network confirmation. Your progress is saved.",
+    "Waiting for network confirmation.",
   );
 
   await assert.rejects(
@@ -556,7 +556,7 @@ test("Wizard http.ts -> web2-api.ts and web api.ts discriminate stale-caused err
   });
 
   const expectedWizard =
-    "Waiting for network confirmation. Your progress is saved.";
+    "Waiting for network confirmation.";
   const expectedWeb =
     "Waiting for network confirmation. Your release is saved.";
   assert.equal(JARGON_OR_COUNTDOWN.test(expectedWizard), false);
@@ -910,7 +910,7 @@ test("stale beyond full 600_000ms wait budget ends in named 503 web2_waiting_net
   assert.equal(rawReply.body.reason, "safe_block_stale");
   assert.equal(
     rawReply.body.error,
-    "Waiting for network confirmation. Your progress is saved.",
+    "Waiting for network confirmation.",
   );
 
   let clientWaitingErr: unknown;

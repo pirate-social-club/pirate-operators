@@ -58,6 +58,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    controller, publisher, configuration CID, notice, policy and revision.
    This checks the stock bundle, primary ledger, original nonce, gas budget,
    registrar permission and exact simulation at safe and latest heads.
+   Both `plan` and a new `arm-service` need a fresh safe block, including
+   for a first installation. Run
+   [`launch-safe-block.ts prompt`](launch-commands.md#safe-block-age) first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
@@ -72,11 +75,17 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    A normal success reports `safe` and writes `registration.json` with
    the original transaction hash, nonce, inclusion and safe block evidence.
    A pending response never means that another transaction is needed.
+   For a first installation, do not wait here for `safe`. Continue with
+   step 4 when the registration is included.
 4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
-   as soon as the Wizard reports the original registration included or whenever containment is required.
+   as soon as the original registration is included or whenever containment is required.
+   The Wizard shows inclusion by moving from “Registering your community”
+   to “Turn on publishing”. A funded installation shows “Waiting for the
+   network before funding fees.” instead.
    This removes the registrar binding even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
-   `contained` confirms removal only. Repeat observation when reads recover.
+   `contained` confirms removal only. It is the normal result while the
+   safe block catches up. Repeat observation later or when reads recover.
 
 For a first installation, after verified removal you can continue while the
 safe block catches up. If the Wizard has authenticated the original transaction,
@@ -94,8 +103,23 @@ the original registration through the authenticated Wizard status path.
 
 Keep the gas reservation and exclusive registrar custody until settlement.
 After the block becomes safe, use authenticated status again, then repeat
-`observe` until it reports `closed`. Keep both records. An inclusion witness
+`observe` until it reports `closed`. Until that status read, `observe` reports
+`dispatched`. The Wizard does this read. The page of a funded installation
+repeats it while it waits. For an installation without funding, the Wizard
+server repeats it every 30 seconds, also after the page has moved to “Turn on
+publishing” and after a restart. If the service does not answer, the server
+waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
+send. Keep the Wizard running until `observe` reports `closed`. Upgrade the
+Wizard before or together with the enrollment service, because an older Wizard
+saves the pending flag in its journal. Keep both records. An inclusion witness
 does not authorize funding, a second registration or a new nonce.
+
+If the block that held the registration is replaced, the saved receipt no
+longer matches and the reservation cannot settle. The command can report
+`registration_receipt_changed`, or `observe` can stay at `dispatched` after
+a status read at a later safe block. Stop and keep the journal. Do not arm
+again. Follow the steps for
+[a replaced block](launch-commands.md#if-the-authorization-block-is-replaced).
 
 ## Interrupted work
 
