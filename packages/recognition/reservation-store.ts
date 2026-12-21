@@ -1,5 +1,6 @@
-import { canonical, hashJson, insist } from "../community/common.ts";
+import { canonical, hashJson, hashText, insist } from "../community/common.ts";
 import { originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
+import { gateEvent, hasGateHistory } from "./gate-watch.ts";
 import { operatorResolved } from "./operator-recovery.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import { associationId, recordingId, verifiedPublication, type VerifiedPublication } from "./model.ts";
@@ -146,16 +147,24 @@ export class ReservationStore {
     insist(!(await this.call(id)),"recognition_original_release_unresolved",409);
   }
   /** Saves the one outstanding answer. Answers superseded by a repeat are
-   * already in the pending row and stay beside the new one. A refused song
-   * accepts nothing more; saving the same answer again changes nothing. */
-  async received(id: string, operation: string, receipt: object) {
+   * already in the pending row and stay beside the new one. Saving the same
+   * answer again changes nothing. A song an operator refused accepts nothing
+   * more: its late reply is noted once, by hash, and is not an error. */
+  async received(id: string, operation: string, receipt: object, now = Date.now()) {
     const call=await this.call(id), prior=call?.receipt_json??null, attempts=supersededAnswers(prior===null?{}:JSON.parse(prior)),
       json=canonical({...receipt,...(attempts.length?{attempts}:{})});
     await this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?
       WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json IS ?
         AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown')`)
       .bind(json,id,operation,prior,id).run();
-    insist((await this.call(id))?.receipt_json===json,"recognition_original_receipt_conflict",409);
+    const after=await this.call(id);
+    if(after?.receipt_json===json) return;
+    const row=await this.database.withSession("first-primary").prepare("SELECT * FROM shared_recognition_reservations WHERE reservation_id=? AND namespace=?")
+      .bind(id,this.namespace).first<Reservation>();
+    insist(row && after?.operation_id===operation && await operatorResolved(this.database,row,after),"recognition_original_receipt_conflict",409);
+    // The refusal already stands. Without the history table only the note is lost.
+    if(!await hasGateHistory(this.database)) return;
+    await gateEvent(this.database,{namespace:this.namespace,holder:id,kind:"late_answer",reason:"identification",actorRole:"service",evidenceSha256:hashText(json),at:now}).run();
   }
   /** Journals one repeat of a lookup whose saved answer said nothing about the
    * song, under the fence, operation and charges it already holds. The exact

@@ -8,7 +8,7 @@ import { managedPrivatePracticeTarget } from "../packages/release/managed-publis
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
 import type { InstallConfig, InstallPorts } from "./managed-install.ts";
-import type { LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
+import { recognitionMigrations, type LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
 
 interface Query { sql: string; params: string[] }
 export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
@@ -142,7 +142,7 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
   insist(info.uuid === dbId && info.name === name + "-db", "install_database_changed", 409);
   const db = database(body => cf(dbPath + "/query", body));
   const rows = (await db.prepare("SELECT id,name,hash FROM __alchemy_migrations ORDER BY id").all()).results;
-  const names = recognition ? [p.recognitionMigrationName] : [...p.migrations, p.admissionMigrationName, p.admissionWindowRotationMigrationName];
+  const names = recognition ? recognitionMigrations(p).map(m => m.name) : [...p.migrations, p.admissionMigrationName, p.admissionWindowRotationMigrationName];
   for (const [i, migration] of names.entries()) {
     const bytes = await readFile(join(loaded.packageDir, recognition ? "recognition-migrations" : "migrations", migration));
     insist(rows[i]?.id === i + 1 && rows[i]?.name === migration && rows[i]?.hash === hash(bytes), "install_ledger_changed", 409);

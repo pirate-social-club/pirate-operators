@@ -17,17 +17,17 @@ import type { CanonicalCommunity } from "../packages/recognition/canonical-commu
 import type { RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { ProviderDeadlineTimer, ProviderTransport } from "../packages/moderation/provider-http.ts";
+import type { RecognitionGateAlert } from "../packages/recognition/gate-watch.ts";
 import type { RecognitionFailureEvent, RecognitionReservationTimingSink, RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 
 export const recognitionOwner=privateKeyToAccount(`0x${"51".repeat(32)}`),otherOwner=privateKeyToAccount(`0x${"52".repeat(32)}`),
   reservationSigner=privateKeyToAccount(`0x${"73".repeat(32)}`);
 let recognitionSchemaStatements: Promise<string[]> | undefined;
 function loadRecognitionSchema(): Promise<string[]> {
-  recognitionSchemaStatements ??= readFile(
-    new URL("../packages/recognition/schema.sql", import.meta.url),
-    "utf8",
-  ).then((sql) =>
-    sql
+  recognitionSchemaStatements ??= Promise.all(["schema.sql", "operations-schema.sql"].map((file) =>
+    readFile(new URL("../packages/recognition/" + file, import.meta.url), "utf8"),
+  )).then((files) =>
+    files.join("\n")
       .replace(/^--.*$/gm, "")
       .split(/;\s*(?=CREATE\s|$)/)
       .map((v) => v.trim())
@@ -40,6 +40,7 @@ function loadRecognitionSchema(): Promise<string[]> {
 export async function reservationFixture(options:{secondCommunity?:boolean;secondCreator?:typeof recognitionOwner;serviceDatabase?:(db:D1Database)=>D1Database;
   providerTimer?:ProviderDeadlineTimer;diagnostics?:(event:RecognitionFailureEvent)=>void;timingDiagnostics?:RecognitionTimingSink;
   reservationTimingDiagnostics?:RecognitionReservationTimingSink;reservationRequestBudgetMs?:number;
+  gateAlerts?:(alert:RecognitionGateAlert)=>void;
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
   /** The recognition service's clock in milliseconds; the communities keep real time unless clientNow is set. */
   serviceNow?:()=>number;
@@ -157,7 +158,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   const build=()=>{
     return sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities:liveCommunities,grants,now:options.serviceNow,
     quotas:{service:100,community:60},journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
-    providerTimer:options.providerTimer,diagnostics:options.diagnostics,timingDiagnostics:options.timingDiagnostics,
+    providerTimer:options.providerTimer,diagnostics:options.diagnostics,gateAlerts:options.gateAlerts,timingDiagnostics:options.timingDiagnostics,
     reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,enrollmentLeaseMs:options.enrollmentLeaseMs,
     cancellation:async(ports,p)=>{
       const operation=await ports.db.withSession('first-primary').prepare("SELECT operation_id FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL").bind(p.jobId).first();

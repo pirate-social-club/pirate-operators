@@ -8,7 +8,7 @@ import { canonical, hashText, insist } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { requireDedicatedManagedSigner, managedDigest } from "../packages/release/managed-publishing-admission.ts";
 import { validateProviderBinding } from "../packages/recognition/provider-binding.ts";
-import type { LoadedManagedWeb2Package, ManagedWeb2PlanSummary } from "./managed-web2-operations.ts";
+import { recognitionMigrations, type LoadedManagedWeb2Package, type ManagedWeb2PlanSummary } from "./managed-web2-operations.ts";
 import type { InstallConfig } from "./managed-install.ts";
 
 export function required(name: string) {
@@ -49,12 +49,12 @@ async function packageFiles(loaded: LoadedManagedWeb2Package) {
     if (file.endsWith(".ts")) insist((await readFile(join(dir, file))).equals(bytes), "install_stack_source_changed", 409);
   }
   const ledger = { migrations: [...p.migrations, p.admissionMigrationName, p.admissionWindowRotationMigrationName],
-    "recognition-migrations": [p.recognitionMigrationName] };
+    "recognition-migrations": recognitionMigrations(p).map(m => m.name) };
   for (const [subdir, names] of Object.entries(ledger)) {
     const actual = await readdir(join(dir, subdir));
     insist(canonical(actual.sort()) === canonical([...names].sort()), "install_migration_changed", 409);
     for (const name of names) {
-      const source = name === p.recognitionMigrationName && subdir === "recognition-migrations" ? "packages/recognition/schema.sql"
+      const source = subdir === "recognition-migrations" ? recognitionMigrations(p).find(m => m.name === name)!.source
         : name === p.admissionMigrationName ? "packages/release/schema/managed-publishing-admission.sql"
         : name === p.admissionWindowRotationMigrationName ? "packages/release/schema/managed-publishing-admission-window-rotation.sql"
         : "apps/managed-moderation/migrations/" + name;
