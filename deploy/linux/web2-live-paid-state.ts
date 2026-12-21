@@ -1,0 +1,80 @@
+/** Refuse to stop or replace a paid Live writer while its state still holds work
+ * that only the running generation may finish. Reads private snapshots and
+ * changes nothing. The chain is not consulted, so a payment sent for an expired
+ * quote is not detected here; its row stays in place for the successor. */
+import assert from "node:assert/strict";
+import type { DatabaseSync } from "node:sqlite";
+import type { Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { listSqliteFiles } from "./web2-host-inspect.ts";
+import { allPaidOrdersReleased, paidLiveSnapshot, type PaidOrder } from "./web2-live-paid-release.ts";
+import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+
+const UNAVAILABLE = "web2_live_paid_state_unavailable";
+const APPLICATION_TABLES = ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"];
+
+function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: number) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
+  if (!APPLICATION_TABLES.every(name => tables.has(name))) return undefined;
+  const any = (sql: string, ...values: (string | number)[]) =>
+    db.prepare(`SELECT EXISTS (${sql}) AS found`).get(...values)!.found === 1;
+  const refuse = (refusal: string) => ({ refusal, purchases: [] as PaidOrder[], quoteOpen: false });
+  if (any("SELECT 1 FROM live_broadcasts WHERE NOT json_valid(broadcast_json)")) return refuse(UNAVAILABLE);
+  // A paid installation has had one identity since generation one.
+  if (any("SELECT 1 FROM live_paid_orders WHERE lower(owner)<>? OR lower(host_wallet)<>?",
+    live.paidOwner.toLowerCase(), live.hostWallet.toLowerCase()) ||
+    // The key file may have been replaced at the same signed path.
+    any("SELECT 1 FROM live_swarm_publications WHERE replace(lower(feed_owner),'0x','')<>?", feedOwner))
+    return refuse("web2_live_paid_state_mismatch");
+  if (any("SELECT 1 FROM live_broadcasts WHERE admission_state IN ('preparing','live')"))
+    return refuse("web2_live_paid_capture_active");
+  // A final sequence closes intake and nothing resumes an unpublished broadcast,
+  // so events left behind by either are inert.
+  if (any("SELECT 1 FROM live_broadcasts WHERE COALESCE(json_extract(broadcast_json,'$.replayPending'),0)<>0") ||
+    any(`SELECT 1 FROM live_swarm_publication_events e
+      LEFT JOIN live_swarm_publications p ON p.community_id=e.community_id AND p.broadcast_id=e.broadcast_id
+      LEFT JOIN live_broadcasts b ON b.community_id=e.community_id AND b.broadcast_id=e.broadcast_id
+      WHERE e.status IN ('pending','uploading') AND p.final_sequence IS NULL
+        AND COALESCE(b.admission_state,'')<>'unpublished'`))
+    return refuse("web2_live_paid_replay_unsettled");
+  const unused = `FROM live_paid_orders o WHERE NOT EXISTS (SELECT 1 FROM live_broadcasts b
+    WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;
+  const purchases = db.prepare(`SELECT o.community_id AS communityId, o.setup_id AS setupId, o.nonce AS "order", o.tx
+    ${unused} AND o.tx IS NOT NULL`).all().map(row => ({ ...row }) as unknown as PaidOrder);
+  return { refusal: undefined, purchases, quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, now) };
+}
+
+export async function requireSettledPaidLive(
+  policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph">, now: number,
+): Promise<void> {
+  const { live } = policy;
+  if (!selectsPaidLive(live)) return;
+  const key = await readPrivateSecretText(live.feedKeyFile, 4096);
+  let feedOwner: string;
+  try {
+    feedOwner = privateKeyToAccount(("0x" + key.replace(/^0x/, "")) as Hex).address.slice(2).toLowerCase();
+  } catch {
+    throw new Error("web2_live_feed_key_invalid");
+  }
+  const { database, objects } = policy.graph.stateRoots;
+  let state: NonNullable<ReturnType<typeof inspect>>;
+  try {
+    assert(Number.isSafeInteger(now) && now > 0 && database, UNAVAILABLE);
+    const found = [];
+    for (const path of await listSqliteFiles(database, "paid_live", "database")) {
+      const result = await paidLiveSnapshot(path, "database", db => inspect(db, live, feedOwner, now));
+      if (result) found.push(result);
+    }
+    assert(found.length === 1, UNAVAILABLE);
+    state = found[0]!;
+  } catch {
+    // Database errors can quote stored values. Never repeat them.
+    throw new Error(UNAVAILABLE);
+  }
+  if (state.refusal) throw new Error(state.refusal);
+  if (state.purchases.length &&
+      !(objects && await allPaidOrdersReleased(objects, policy.graph.durableScope, state.purchases, now)))
+    throw new Error("web2_live_paid_purchase_outstanding");
+  if (state.quoteOpen) throw new Error("web2_live_paid_quote_open");
+}

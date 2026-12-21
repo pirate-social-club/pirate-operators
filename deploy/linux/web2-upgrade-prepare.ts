@@ -6,7 +6,8 @@
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
 import assert from "node:assert/strict";
-import { requireLiveGraph, type Web2LiveOptIn } from "./web2-live-release.ts";
+import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-live-release.ts";
+import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import { requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
@@ -84,31 +85,6 @@ import {
 import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
 import { checkTelegramSelection, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import type { Web2UpgradeOperationConfiguration } from "./web2-upgrade-cli.ts";
-
-const PRODUCTION_BACKEND_CONFIG_KEYS = [
-  "bindingPolicy",
-  "bootstrap",
-  "canonicalIngress",
-  "controlDirectory",
-  "dns",
-  "installationId",
-  "keyAgent",
-  "keyAuthenticationFile",
-  "managedInputsFile",
-  "managedInputsTrust",
-  "media",
-  "rpcTransportUrl",
-  "schema",
-  "signingOrigin",
-  "trust",
-  "wizard",
-  "wizardDirectory",
-];
-
-const PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH = [
-  ...PRODUCTION_BACKEND_CONFIG_KEYS,
-  "speech",
-].sort();
 
 const RESERVED_OWNER_BINDING_NAMES = new Set([
   "COMMUNITY_NAME",
@@ -1898,12 +1874,9 @@ export async function prepareWeb2UpgradeCandidate(
     MAX_IN_MEMORY_JSON_BYTES,
   );
   const backendHasSpeech = Object.hasOwn(backendConfig, "speech");
-  const expectedBackendKeys = backendHasSpeech
-    ? PRODUCTION_BACKEND_CONFIG_KEYS_WITH_SPEECH.join(",")
-    : PRODUCTION_BACKEND_CONFIG_KEYS.join(",");
   insist(
     backendConfig.schema === "pirate.production-web2-bootstrap/1" &&
-      Object.keys(backendConfig).sort().join(",") === expectedBackendKeys &&
+      knownBackendConfigurationKeys(backendConfig) &&
       backendConfig.installationId === boot.installationId &&
       canonicalDigest(backendConfig.trust) === canonicalDigest(trust),
     "web2_prepare_backend_configuration_mismatch",
@@ -2794,7 +2767,7 @@ export async function prepareWeb2UpgradeCandidate(
     installationId: boot.installationId,
     origin: priorPolicy.origin,
     releaseId: approval.releaseId,
-    ...(cfg.candidate.live !== undefined ? { livePolicyDigest } : {}),
+    ...(cfg.candidate.live !== undefined || selectsPaidLive(priorPolicy.live) ? { livePolicyDigest } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     generation: {
       originalPlan: originalPlan.generation,
