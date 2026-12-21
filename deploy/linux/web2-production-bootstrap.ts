@@ -455,6 +455,12 @@ export async function createProductionWeb2BootstrapInputs(
       cache: configurationBytes,
       now: () => BigInt(Math.floor(Date.now() / 1000)), maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
       deployment: policyDocument(policy).deployment, registrar: policy.registrar, registrarRevision: BigInt(policy.registrarRevision) };
+    // The signed generation-one plan keeps its inclusion record after setup.
+    // Live publishing and every nested grant read must use safe authority even
+    // while the Wizard is open and using the same bootstrap inputs.
+    const liveChain = { ...chain, initialSetup: false };
+    const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
+    const authorityForRead = () => attachmentCallScope.getStore() ? liveChain : chain;
     const resolvePrivatePracticeRevision = async (draftForPending?: LinuxWeb2Draft) => {
       if (bindingPolicy.privatePractice) {
         return web2PrivatePracticeRevisionBinding(bindingPolicy.privatePractice);
@@ -475,7 +481,7 @@ export async function createProductionWeb2BootstrapInputs(
           privatePracticeActivationFile,
           privatePracticeTemplate: bindingPolicy.privatePracticeTemplate,
           draft: linuxWeb2DraftFrom(candidateDraft),
-          chain,
+          chain: authorityForRead(),
         });
         return pending?.revisionBinding;
       }
@@ -518,7 +524,6 @@ export async function createProductionWeb2BootstrapInputs(
         transactionHash: Hex;
       }>;
     }
-    const attachmentCallScope = new AsyncLocalStorage<AttachmentCallScope>();
     async function consumedOriginalUncached(value?: LinuxWeb2Draft, options?: { expectTemplateRevision?: boolean }) {
       const plan = await readOriginalPlan();
       let wizard: Pick<Journal, "schema" | "pending" | "installDraft" | "installPlan" | "enrollment">;
@@ -595,9 +600,10 @@ export async function createProductionWeb2BootstrapInputs(
         (options?.expectTemplateRevision && bindingPolicy.privatePracticeTemplate
           ? web2PrivatePracticeRevisionBinding(bindingPolicy.privatePracticeTemplate)
           : undefined);
+      const selectedChain = authorityForRead();
       const authority = await authenticateWeb2InstallEnrollment(
-        { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          initialSetup: chain.initialSetup && (!plan || (plan.generation === 1 && "includedBlock" in plan.enrollment)) },
+        { ...selectedChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
+          initialSetup: selectedChain.initialSetup && (!plan || (plan.generation === 1 && "includedBlock" in plan.enrollment)) },
         draft,
       );
       insist(authority.schema === "pirate.linux-web2-enrollment-evidence/1", "web2_publishing_registration_required", 409);
@@ -794,20 +800,19 @@ export async function createProductionWeb2BootstrapInputs(
       }
       return canonicalDigest(body);
     };
-    const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft, initialSetup = false) => {
+    const authenticateScopedEnrollment = async (draft: LinuxWeb2Draft) => {
       const scope = attachmentCallScope.getStore();
-      if (initialSetup && scope?.consumed && scope.draftCanonical === canonical(draft))
+      if (scope?.consumed && scope.draftCanonical === canonical(draft))
         return scope.consumed;
       const activePpRev = await resolvePrivatePracticeRevision();
       return authenticateWeb2InstallEnrollment(
-        { ...chain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}),
-          initialSetup: initialSetup && chain.initialSetup },
+        { ...liveChain, ...(activePpRev ? { privatePracticeRevision: activePpRev } : {}) },
         draft,
       );
     };
     const openReader = () => createWeb2PublishingSetup(cfg.wizardDirectory, {
       hostInstallationId: cfg.installationId, publisher: publisherProof,
-      publishing: { chain, grants, authenticateEnrollment: authenticateScopedEnrollment, resolvePrivatePracticeRevision },
+      publishing: { chain: liveChain, grants, authenticateEnrollment: authenticateScopedEnrollment, resolvePrivatePracticeRevision },
       now: () => Math.floor(Date.now() / 1000),
     });
     const pendingCutover = await renewalCutoverPin(bindingPolicy.bindingDirectory);

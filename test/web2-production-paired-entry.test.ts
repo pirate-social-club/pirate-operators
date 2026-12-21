@@ -574,7 +574,7 @@ test("production paired wizard drives consumed registration through managed atta
           schema: "pirate.linux-web2-install-plan/1", planId: scripted.planId,
           installationId: installed.installationId, generation: 1, durableScope, draft,
           releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest,
-          targetDigest, hostFingerprint, enrollment: await authenticateWeb2InstallEnrollment(authority, draft),
+          targetDigest, hostFingerprint, enrollment: await authenticateWeb2InstallEnrollment({ ...authority, initialSetup: true }, draft),
           registrationAuthority: {
             registrar: authority.registrar, registrarRevision: String(authority.registrarRevision),
             maxSafeBlockAgeSeconds: String(authority.maxSafeBlockAgeSeconds),
@@ -819,6 +819,25 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal(original.managedProfileGeneration, 1);
   const plan = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile);
   const finalPlan = verifyRecord(plan, installed.trust);
+  // The generation-one plan still records inclusion after registration settles.
+  // A live attachment must recheck the safe chain even in that original process.
+  assert("includedBlock" in finalPlan.enrollment);
+  const registeredAttachment = factory.communityStorage?.registeredAttachment;
+  assert(registeredAttachment);
+  assert.equal((await registeredAttachment()).digest, original.attachmentDigest);
+  const settledGrants = grantRequests;
+  await services.chain.holdSafe(0n);
+  try {
+    await assert.rejects(registeredAttachment(), /original_install_registration_not_safe/);
+    assert.equal(grantRequests, settledGrants);
+  } finally {
+    services.chain.releaseSafe();
+  }
+  const tagsBeforeRead = services.chain.blockTags.length;
+  assert.equal((await registeredAttachment()).digest, original.attachmentDigest);
+  const tags = services.chain.blockTags.slice(tagsBeforeRead);
+  assert(tags.includes("safe"));
+  assert(!tags.includes("latest"));
   const nativeOriginal = canonical({
     schema: "pirate.web2-native-application-original/1", trust: installed.trust,
     durableScope: finalPlan.durableScope, record: plan,
