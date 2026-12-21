@@ -48,17 +48,28 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
     insist(hashJson(plan.config) === r.configurationSha256, "managed_original_conflict", 409);
     await journal.registration(r, false); unchanged(); return plan.config;
   }
-  async function configuration(r: ManagedPublishingRegistration) {
+  async function configuration(r: ManagedPublishingRegistration, initialSetup = false) {
     await identity(r);
     const c = await readPinnedManagedCommunity(r, {
       expectedLearningRecords: managedPrivatePracticeTarget(config, r.scope.communityId),
+      initialSetup,
     });
     await journal.registration(r, false); unchanged(); return c;
   }
-  async function current(r: ManagedPublishingRegistration) {
+  async function current(r: ManagedPublishingRegistration, initialSetup = false) {
     insist(canonical(registration(r.admissionReference)) === canonical(r), "managed_original_conflict", 409);
-    const c = await configuration(r);
+    const c = await configuration(r, initialSetup);
     await journal.registration(r); requireOwnerGrantTime(r.grant); unchanged(); return c;
+  }
+  // Only the sole original may be prepared, attached and checked for
+  // readiness on inclusion. Prior windows, replacements and every spending
+  // boundary use current() with its safe default.
+  async function setup(r: ManagedPublishingRegistration) {
+    if (r.grant.earlySupersession) return current(r);
+    const other = await env.DB.withSession("first-primary").prepare(
+      "SELECT 1 FROM managed_publishing_registrations WHERE json_extract(record_json,'$.body.scope.communityId')=? AND admission_reference<>? LIMIT 1",
+    ).bind(r.scope.communityId, r.admissionReference).first();
+    return current(r, !other);
   }
   /** A retained prepare/reconcile is historical. Renewal needs the live observer
    * and one primary snapshot after it, including a positive registration row
@@ -217,14 +228,14 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
   }
   /** The community's one active attached original and the live configuration
    * that proved it, so a caller needing both reads the Directory once. */
-  async function attached(communityId: string) {
+  async function attached(communityId: string, health = false) {
     const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json FROM managed_publishing_registrations r
       JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
       WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND r.state='active' AND a.state='attached' LIMIT 101`)
       .bind(communityId).all<{ record_json: string }>();
     insist(rows.results.length === 1, "managed_attachment_unavailable", 403);
     const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(rows.results[0]!.record_json), registration = authenticatedManagedRegistration(signed, trust);
-    const configuration = await current(registration), observation = await journal.observation(registration, selectionFor(registration).selectionDigest);
+    const configuration = await (health ? setup : current)(registration), observation = await journal.observation(registration, selectionFor(registration).selectionDigest);
     insist(observation.state === "attached", "managed_attachment_unavailable", 503);
     return { registration, configuration, observation };
   }
@@ -297,9 +308,9 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
           insist(canonical(scope) === canonical(r.scope), "managed_scope_changed", 409);
           const retained = await journal.retainedSelection(r);
           if (retained) { await identity(r); return Response.json(retained, { headers: { "cache-control": "no-store" } }); }
-          await current(r);
+          await setup(r);
           const selection = await journal.prepare(r);
-          await current(r);
+          await setup(r);
           return Response.json(selection, { headers: { "cache-control": "no-store" } });
         }
         exact(body, ["selectionDigest"]); const digest = managedDigest(body.selectionDigest);
@@ -313,14 +324,14 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
         const past = await journal.observation(r, digest);
         if (past.state === "attached") { await identity(r); return Response.json(past, { headers: { "cache-control": "no-store" } }); }
         insist(!r.grant.earlySupersession, "managed_renewal_attach_required", 409);
-        await current(r);
+        await setup(r);
         if (past.state === "unknown") return Response.json(past, { headers: { "cache-control": "no-store" } });
         await journal.beginAttach(r, digest);
-        await current(r);
+        await setup(r);
         await claimOwnerWindow(env.DB, r.grant);
-        await current(r);
+        await setup(r);
         const observation = await journal.finishAttach(r, digest, Math.floor(Date.now() / 1000));
-        await current(r);
+        await setup(r);
         return Response.json(observation, { headers: { "cache-control": "no-store" } });
       } catch (error) {
         return Response.json({ error: error instanceof CommunityError ? error.code : "managed_service_unavailable" }, {

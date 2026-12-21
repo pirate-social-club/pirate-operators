@@ -201,6 +201,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       corruptRevert: false,
       omitLogs: false,
       changeBlockHash: false,
+      heldSafe: undefined as Hex | undefined,
       clock: initialTimestamp + 30,
       invalidPin: false,
       redirectPin: false,
@@ -261,10 +262,12 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       state.beforeSend = undefined;
       await before();
     }
+    if (state.heldSafe && parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "safe")
+      parsed.params[0] = state.heldSafe;
     const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body,
+      body: state.heldSafe ? JSON.stringify(parsed) : body,
     });
     let text = await response.text();
     // Remember what the node accepted before any simulated reply loss below.
@@ -280,8 +283,9 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     }
     if (state.omitLogs && parsed.method === "eth_getLogs")
       text = JSON.stringify({ ...JSON.parse(text), result: [] });
+    // Change only a numbered recheck, irrespective of which head was pinned.
     if (state.changeBlockHash && parsed.method === "eth_getBlockByNumber" &&
-        JSON.parse(body.toString()).params[0] !== "safe") {
+        /^0x[0-9a-f]+$/.test(JSON.parse(body.toString()).params[0])) {
       const upstream = JSON.parse(text);
       upstream.result.hash = "0x" + "d".repeat(64);
       text = JSON.stringify(upstream);

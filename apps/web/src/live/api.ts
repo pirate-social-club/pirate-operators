@@ -69,9 +69,11 @@ export async function get<T>(
       error?: string;
     };
     throw new Error(
-      error.error === "study_account_changed"
-        ? messages.study_account_changed
-        : "The community is temporarily unavailable. Please try again.",
+      error.error === "community_registration_confirming"
+        ? "The network is confirming this community’s registration. Try again shortly."
+        : error.error === "study_account_changed"
+          ? messages.study_account_changed
+          : "The community is temporarily unavailable. Please try again.",
     );
   }
   return response.json() as Promise<T>;

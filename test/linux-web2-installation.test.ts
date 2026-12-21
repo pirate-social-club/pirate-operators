@@ -153,8 +153,9 @@ test(
       ).status,
       "success",
     );
+    assert.ok("includedBlock" in original);
     const safe = await f.chain.client.getBlock({
-      blockNumber: BigInt(original.safeBlock),
+      blockNumber: BigInt(original.includedBlock),
     });
     f.setNow(safe.timestamp + 600n);
     assert.equal(

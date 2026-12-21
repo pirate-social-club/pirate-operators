@@ -1222,6 +1222,14 @@ export async function hostedWizardFixture(
       broadcasts: () => chain.effects.broadcasts - before,
       /** The next transaction is accepted but never reaches the chain. */
       dropNextBroadcast: () => chain.dropNextBroadcast(),
+      holdSafe: chain.holdSafe,
+      releaseSafe: chain.releaseSafe,
+      fork: async () => {
+        const snapshot = await chain.rpc("evm_snapshot");
+        return async () => assert.equal(await chain.rpc("evm_revert", [snapshot]), true);
+      },
+      registrationLedger: () => db.prepare("SELECT state, tx_hash FROM hosted_operations WHERE kind='registration'")
+        .first<{state: string; tx_hash: string}>(),
       preparationOriginal: () => db.prepare("SELECT id,request_hash,body FROM hosted_preparations").first<{
         id: string; request_hash: string; body: string;
       }>(),

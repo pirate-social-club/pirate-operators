@@ -113,6 +113,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
   const contents = new Map<string, Uint8Array>(),
     effects = { broadcasts: 0, catalogUploads: 0, pinAdds: 0 },
     rpcMethods: string[] = [];
+  let heldSafe: Hex | undefined;
   let unavailable = false,
     loseBroadcastAck = false,
     dropBroadcast = false,
@@ -152,10 +153,15 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
             broadcastTransactions.push(call.params[0]);
           }
         }
+        // Only change the RPC selector. All replies and receipts come from Anvil.
+        if (heldSafe) for (const call of Array.isArray(calls) ? calls : [calls]) {
+          if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
+            call.params![0] = heldSafe;
+        }
         const response = await fetch(direct, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body,
+          body: heldSafe ? JSON.stringify(calls) : body,
         });
         const bytes = Buffer.from(await response.arrayBuffer());
         // Record genuine acceptance before any simulated reply loss. An
@@ -421,6 +427,11 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       mine: (options: Parameters<typeof sends.mine>[1] = {}, expected?: readonly string[]) =>
         sends.mine(rpc, options, expected),
       broadcastTransactions,
+      holdSafe: async (number?: bigint) => {
+        heldSafe = number === undefined ? await rpc("eth_blockNumber") as Hex : `0x${number.toString(16)}`;
+        return BigInt(heldSafe);
+      },
+      releaseSafe: () => { heldSafe = undefined; },
       /** Accept the next transaction without sending it to the chain. */
       dropNextBroadcast: () => {
         dropBroadcast = true;

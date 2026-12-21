@@ -8,7 +8,7 @@ const REG = ["Recording your community", "Waiting for the network to confirm"];
 const FUNDED = [...REG, "Topping up network fees"];
 const ACTIVITIES = [
   "Transaction submitted",
-  "Waiting for safe block confirmation",
+  "Confirming the transaction on the network",
   "Turning on activities on your server",
 ];
 

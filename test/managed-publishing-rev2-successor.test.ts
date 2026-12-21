@@ -7,6 +7,28 @@ import {
   type ManagedPublishingConfiguration,
 } from "../packages/release/managed-publishing-admission.ts";
 
+test("an included first registration permits managed setup but cannot fund work before safe", async () => {
+  const f = await managedServicesFixture({ typedOwnerAuthorization: true });
+  try {
+    await f.chain.holdSafe(0n);
+    const prepared = await f.prepare();
+    assert.equal(prepared.status, 200, await prepared.clone().text());
+    assert.equal((await f.attach()).status, 200);
+    assert.equal((await f.ownerRequest()).status, 200);
+    const original = { operationId: "hold-included", requestHash: hashText("hold-included"), asset: "pin_adds" as const, requested: "1" };
+    await assert.rejects(f.admissionGate().reservationCondition(
+      f.registration.grant, original,
+    ), /managed_registration_not_safe/);
+    assert.equal(f.providerEffects().uploads, 0);
+    assert.equal(f.pinAdds(), 0);
+    f.chain.releaseSafe();
+    assert.ok(await f.admissionGate().reservationCondition(f.registration.grant, original));
+    assert.equal((await f.ownerRequest()).status, 200);
+  } finally {
+    await f.close();
+  }
+});
+
 test("pinned private-practice rev-2 successor passes real health, publishing, recognition and keeps rev-1 replay", async () => {
   const f = await managedServicesFixture({
     typedOwnerAuthorization: true,

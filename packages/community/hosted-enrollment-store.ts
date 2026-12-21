@@ -532,7 +532,7 @@ export async function claimDispatch(
   const c = activeCondition(e, now);
   const r = await db
     .prepare(
-      `UPDATE hosted_operations SET state='dispatched',attempts=attempts+1,last_dispatch=? WHERE id=? AND state IN('signed','dispatched') AND tx_hash=? AND attempts=? AND attempts<? AND (last_dispatch IS NULL OR last_dispatch<=?) AND ${c.clause}`,
+      `UPDATE hosted_operations SET state='dispatched',attempts=attempts+1,last_dispatch=? WHERE id=? AND state IN('signed','dispatched') AND receipt IS NULL AND tx_hash=? AND attempts=? AND attempts<? AND (last_dispatch IS NULL OR last_dispatch<=?) AND ${c.clause}`,
     )
     .bind(
       now,
@@ -546,6 +546,22 @@ export async function claimDispatch(
     .run();
   return r.meta.changes === 1;
 }
+// A receipt seen before safe is a durable observation, never a settlement.
+// Keep the full reservation, fence a concurrent resend, and fail closed if a
+// fork changes this original. Only settleOperation can debit the budget.
+export async function rememberRegistration(
+  db: D1Database,
+  op: HostedOperation,
+  receipt: string,
+) {
+  await db.prepare(
+    "UPDATE hosted_operations SET receipt=? WHERE id=? AND kind='registration' AND state='dispatched' AND tx_hash=? AND receipt IS NULL",
+  ).bind(receipt, op.id, op.tx_hash).run();
+  const saved = await getOperation(db, op.id);
+  insist(saved?.receipt === receipt && saved.tx_hash === op.tx_hash,
+    "hosted_settlement_conflict", 503);
+}
+
 export async function settleOperation(
   db: D1Database,
   p: HostedPolicy,
@@ -560,9 +576,9 @@ export async function settleOperation(
   const body = canonical(receipt);
   await db
     .prepare(
-      "UPDATE hosted_operations SET state=?,receipt=? WHERE id=? AND state='dispatched' AND tx_hash=?",
+      "UPDATE hosted_operations SET state=?,receipt=? WHERE id=? AND state='dispatched' AND tx_hash=? AND (receipt IS NULL OR receipt=?)",
     )
-    .bind(state, body, op.id, op.tx_hash)
+    .bind(state, body, op.id, op.tx_hash, body)
     .run();
   const saved = (await getOperation(db, op.id))!;
   insist(

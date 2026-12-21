@@ -174,12 +174,13 @@ export async function readWeb2Community(
   cache?: PublicIpfsCache,
   /** Where an earlier complete read ended; it only narrows the event search. */
   checkpoints?: Web2HistoryCheckpoints,
+  blockTag: "safe" | "latest" = "safe",
 ) {
   const p = validateWeb2Profile(profile),
     saved = checkpoints?.load(p);
   if (saved)
     try {
-      return await readDirectory(client, p, policy, send, cache, checkpoints, saved);
+      return await readDirectory(client, p, policy, blockTag, send, cache, checkpoints, saved);
     } catch (error) {
       // A refusal may only mean the chain replaced what was retained. Forget
       // it and let a search from the deployment block decide, so a checkpoint
@@ -193,7 +194,7 @@ export async function readWeb2Community(
         throw error;
       checkpoints!.discard(p);
     }
-  return readDirectory(client, p, policy, send, cache, checkpoints);
+  return readDirectory(client, p, policy, blockTag, send, cache, checkpoints);
 }
 
 const eventIdentity = (log: ConfigurationLog) =>
@@ -237,6 +238,7 @@ async function readDirectory(
   client: PublicClient,
   p: Web2DirectoryProfile,
   policy: Web2EligibilityPolicy,
+  blockTag: "safe" | "latest",
   send?: IpfsTransport,
   cache?: PublicIpfsCache,
   checkpoints?: Web2HistoryCheckpoints,
@@ -251,7 +253,7 @@ async function readDirectory(
   queryTime(startedAt);
   const [chainIdResult, safeResult] = await Promise.allSettled([
     client.getChainId(),
-    client.getBlock({ blockTag: "safe" }),
+    client.getBlock({ blockTag }),
   ]);
   if (chainIdResult.status === "rejected") throw chainIdResult.reason;
   insist(chainIdResult.value === p.chainId, "wrong_application_chain", 503);

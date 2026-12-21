@@ -257,7 +257,7 @@ export async function web2DirectoryFixture(
           state.blockTags.push(String(params?.[0]));
           if (fault === "safe-missing" && params?.[0] === "safe") return null;
           const number =
-            params?.[0] === "safe"
+            (params?.[0] === "safe" || params?.[0] === "latest")
               ? `0x${state.safe.toString(16)}`
               : params?.[0];
           if (typeof number !== "string" || BigInt(number) > state.safe + 100n)

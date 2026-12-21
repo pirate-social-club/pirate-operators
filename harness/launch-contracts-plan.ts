@@ -34,6 +34,8 @@ export interface LaunchContractInputs {
 }
 /** Reviewed separately for each step, so Dance can take fresh values. */
 export interface LaunchTerms {
+  /** Only zero-value setup operations may use inclusion. Bound by the reviewed terms digest. */
+  confirmation?: "included";
   schema: "pirate.launch-contract-terms/1";
   step: LaunchStep;
   rpcUrl: string;
@@ -161,6 +163,7 @@ export const requiredBalanceWei = (terms: LaunchTerms) => stepMaximumWei(terms) 
 
 export const readTerms = (path: string, sha256: string, step: LaunchStep) => reviewed(path, sha256, (value) => {
   exact(value, [
+    ...(value.confirmation === "included" ? ["confirmation"] : []),
     "schema", "step", "rpcUrl", "maxSafeAgeSeconds", "approvalWindowSeconds", "walletBalanceCapWei", "gas",
     "maxFeePerGasWei", "maxPriorityFeePerGasWei", "dataFeeReserveWei", "danceReserveWei", "reviewedTopUpWei",
   ]);
@@ -182,6 +185,7 @@ export const readTerms = (path: string, sha256: string, step: LaunchStep) => rev
   );
   const reserve = amount(value.danceReserveWei), topUp = amount(value.reviewedTopUpWei);
   insist(step === "learning" ? reserve > 0n && topUp === 0n : reserve === 0n, "launch_contract_terms_reserve");
+  insist(!value.confirmation || topUp === 0n, "launch_contract_terms_reserve");
   const terms = value as unknown as LaunchTerms;
   insist(requiredBalanceWei(terms) <= amount(value.walletBalanceCapWei), "launch_contract_budget_exceeds_cap");
   return terms;

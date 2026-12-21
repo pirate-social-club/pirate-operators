@@ -34,6 +34,29 @@ async function enrolled(
   );
   return { i, p, body: { ...p.auth, recipientProofs } };
 }
+test("setup inclusion never authorizes a funded transfer or settles a reservation until safe", async (t) => {
+  const f = await hostedFixture();
+  t.after(() => f.close());
+  f.state.heldSafe = `0x${(await f.local.getBlock()).number.toString(16)}`;
+  const { p, body } = await enrolled(f);
+  const status = await f.post("/status", p.auth);
+  assert.equal(status.status, 200);
+  assert.equal((status.body.operations as { state: string }[])[0]?.state, "consumed");
+  const [held] = await allOperations(f.db, p.e.id);
+  assert.equal(held?.state, "dispatched");
+  const refused = await f.post("/initial-topup", body);
+  assert.equal(refused.body.error, "safe_registration_required");
+  assert.equal(f.state.funderSignatures, 0);
+  assert.equal(f.state.sendCount, 1);
+  f.state.heldSafe = undefined;
+  assert.equal((await f.post("/status", p.auth)).status, 200);
+  const [confirmed] = await allOperations(f.db, p.e.id);
+  assert.equal(confirmed?.state, "consumed");
+  assert.equal(confirmed?.tx_hash, held.tx_hash);
+  assert.equal(confirmed?.receipt, held.receipt);
+  assert.equal(f.state.sendCount, 1);
+});
+
 test("initial topups meter exact receipt costs and permanently charge conservative bounds without duplicate transfers", async () => {
   const f = await hostedFixture();
   try {

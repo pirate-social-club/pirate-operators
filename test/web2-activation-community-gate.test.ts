@@ -24,6 +24,15 @@ import {
   type ChainState,
 } from "./fixtures/web2-activation-community.ts";
 
+test("a stalled safe head does not delay the contract community checks before approval", async (t) => {
+  const { open } = await host(t);
+  const chain = rpc({ stalledSafe: true });
+  const wizard = await open(chain);
+  await wizard.preflight();
+  assert.equal((await wizard.send("prepare", selection)).selection?.communityId, EXPECTED);
+  assert.deepEqual(chain.reads.sort(), [[LEARNING, SAFE], [DANCE, SAFE], [DANCE, SAFE]]);
+});
+
 const refusals: Array<[name: string, chain: Partial<ChainState>, code: string, status: number]> = [
   ["wrong Learning community", { learning: OTHER }, "web2_activation_learning_community_mismatch", 409],
   ["wrong Dance community", { dance: OTHER }, "web2_activation_dance_community_mismatch", 409],

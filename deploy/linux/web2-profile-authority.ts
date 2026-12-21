@@ -147,29 +147,32 @@ export interface Web2ChainAuthority {
   privatePracticeRevision?: Web2PrivatePracticeRevisionBinding;
   /** Optional chunking/retry bounds for cold-boot CommunityBound eth_getLogs scans. */
   logScan?: ChunkedLogScanOptions;
+  /** Maintenance and funding readers explicitly retain safe settlement. */
+  requireSafe?: boolean;
 }
-export interface Web2EnrollmentEvidence {
+// Only a safe read may produce a safeBlock. Already signed installations
+// retain their original fields. New setup records explicitly name inclusion.
+type InstallationAnchor =
+  | { includedBlock: string; includedBlockHash: Hex }
+  | { safeBlock: string; safeBlockHash: Hex };
+export type Web2EnrollmentEvidence = InstallationAnchor & {
   schema: "pirate.linux-web2-enrollment-evidence/1";
   transactionHash: Hex;
   registrationBlock: string;
   registrationBlockHash: Hex;
-  safeBlock: string;
-  safeBlockHash: Hex;
   observedAt: string;
   configurationRevision: number;
   configurationSha256: string;
 }
 /** Controller-authorized pre-registration installation authority. The genuine
  * enrollment document and its controller signature live in the draft; this
- * evidence records the verification outcome at one explicit safe block. */
-export interface Web2InstallationAuthorizationEvidence {
+ * evidence records the verification outcome at one explicit canonical block. */
+export type Web2InstallationAuthorizationEvidence = InstallationAnchor & {
   schema: "pirate.linux-web2-installation-authorization/1";
   enrollmentId: Hex;
   controller: Address;
   enrollmentSha256: string;
   expiresAt: string;
-  safeBlock: string;
-  safeBlockHash: Hex;
   observedAt: string;
   configurationRevision: number;
   configurationSha256: string;
@@ -305,6 +308,7 @@ export function readWeb2InstallationDirectory(
     chain.send,
     chain.cache,
     historyFor(chain.client),
+    chain.requireSafe ? "safe" : "latest",
   );
 }
 
@@ -332,23 +336,32 @@ export async function authenticateWeb2Enrollment(
   let receipt: Awaited<
     ReturnType<typeof authority.client.getTransactionReceipt>
   >;
-  let safeHeader: Awaited<ReturnType<typeof authority.client.getBlock>>;
+  let receiptHead: Awaited<ReturnType<typeof authority.client.getBlock>>;
   try {
-    [receipt, safeHeader] = await Promise.all([
+    [receipt, receiptHead] = await Promise.all([
       authority.client.getTransactionReceipt({ hash: expectedHash }),
-      authority.client.getBlock({ blockTag: "safe" }),
+      authority.client.getBlock({ blockTag: authority.requireSafe ? "safe" : "latest" }),
     ]);
   } catch {
     throw new CommunityError("original_install_transaction_unavailable", 503);
   }
   insist(
-    typeof safeHeader.number === "bigint" &&
-      safeHeader.number >= 0n &&
+    typeof receiptHead.number === "bigint" &&
+      receiptHead.number >= 0n &&
       typeof receipt.blockNumber === "bigint" &&
-      receipt.blockNumber <= safeHeader.number,
+      receipt.blockNumber <= receiptHead.number,
     "original_install_registration_not_safe",
     503,
   );
+  // A consumed hosted receipt names a specific inclusion. A reorg must not
+  // silently move it to a new block. Recovery only has a transaction locator.
+  const witness = object(original.receipt);
+  if (Object.hasOwn(witness, "blockHash") || Object.hasOwn(witness, "blockNumber"))
+    insist(
+      witness.blockHash === receipt.blockHash && witness.blockNumber === String(receipt.blockNumber),
+      "install_chain_reorganized",
+      503,
+    );
   let tx: Awaited<
     ReturnType<typeof canonicalReceiptTransaction>
   >["transaction"];
@@ -356,7 +369,7 @@ export async function authenticateWeb2Enrollment(
     ({ transaction: tx } = await canonicalReceiptTransaction(authority.client, {
       hash: expectedHash,
       receipt,
-      head: safeHeader.number,
+      head: receiptHead.number,
     }));
   } catch {
     throw new CommunityError("original_install_transaction_unavailable", 503);
@@ -402,7 +415,7 @@ export async function authenticateWeb2Enrollment(
     maxFeePerGas: tx.maxFeePerGas,
     maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
-  const observed = await observeWeb2Registration(authority.client, operation);
+  const observed = await observeWeb2Registration(authority.client, operation, authority.requireSafe ? "safe" : "latest");
   insist(
     observed.status === "consumed",
     "original_install_registration_not_safe",
@@ -545,15 +558,16 @@ export async function authenticateWeb2Enrollment(
     transactionHash: expectedHash,
     registrationBlock: String(observed.receipt.blockNumber),
     registrationBlockHash: observed.receipt.blockHash,
-    safeBlock: String(current.blockNumber),
-    safeBlockHash: current.blockHash,
+    ...(authority.requireSafe
+      ? { safeBlock: String(current.blockNumber), safeBlockHash: current.blockHash }
+      : { includedBlock: String(current.blockNumber), includedBlockHash: current.blockHash }),
     observedAt: String(now),
     configurationRevision: c.configurationRevision,
     configurationSha256: canonicalDigest(c),
   };
 }
 
-async function safeInstallBlock(
+async function installBlock(
   authority: Web2ChainAuthority,
   profile: ReturnType<typeof parseWeb2ProfileDocument>,
 ) {
@@ -562,7 +576,7 @@ async function safeInstallBlock(
     "wrong_application_chain",
     503,
   );
-  const block = await authority.client.getBlock({ blockTag: "safe" });
+  const block = await authority.client.getBlock({ blockTag: authority.requireSafe ? "safe" : "latest" });
   const now = authority.now();
   insist(
     block.number !== null &&
@@ -603,7 +617,7 @@ export async function authenticateWeb2InstallationAuthorization(
   return authorizeAt(
     authority,
     draft,
-    await safeInstallBlock(authority, profile),
+    await installBlock(authority, profile),
     acceptedAt,
   );
 }
@@ -611,7 +625,7 @@ export async function authenticateWeb2InstallationAuthorization(
 async function authorizeAt(
   authority: Web2ChainAuthority,
   draft: LinuxWeb2Draft,
-  block: Awaited<ReturnType<typeof safeInstallBlock>>,
+  block: Awaited<ReturnType<typeof installBlock>>,
   acceptedAt?: bigint,
 ): Promise<Web2InstallationAuthorizationEvidence> {
   insist(draft.authorization !== undefined, "registration_not_confirmed");
@@ -687,8 +701,9 @@ async function authorizeAt(
     controller,
     enrollmentSha256: canonicalDigest(enrollmentDocument(enrollment)),
     expiresAt: String(enrollment.expiresAt),
-    safeBlock: String(block.number),
-    safeBlockHash: block.hash,
+    ...(authority.requireSafe
+      ? { safeBlock: String(block.number), safeBlockHash: block.hash }
+      : { includedBlock: String(block.number), includedBlockHash: block.hash }),
     observedAt: String(now),
     configurationRevision: draft.configuration.configurationRevision,
     configurationSha256: canonicalDigest(draft.configuration),
@@ -845,7 +860,7 @@ export async function authenticateWeb2InstallEnrollment(
   insist(draft.authorization !== undefined, "registration_not_confirmed");
   const authority = ownWeb2ChainAuthority(input),
     profile = admittedProfile(authority, draft),
-    safe = await safeInstallBlock(authority, profile);
+    safe = await installBlock(authority, profile);
   if (!(await bindingPresent(authority.client, profile, safe.number)))
     return authorizeAt(authority, draft, safe, acceptedAt);
   const history = historyFor(authority.client);

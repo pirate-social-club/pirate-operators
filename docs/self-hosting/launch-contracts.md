@@ -1,6 +1,6 @@
 # Launch contract sends
 
-`harness/launch-contracts.ts` sends `LearningResultsV5`, proves it at a safe block, then sends `DanceVerdictsV2` and proves both. It works only on chain `6343` with the standard CREATE2 factory. Each step gets one review, one claim, one signature and one broadcast.
+`harness/launch-contracts.ts` sends `LearningResultsV5`, verifies its receipt and deployed code, then sends `DanceVerdictsV2` and proves both. It works only on chain `6343` with the standard CREATE2 factory. Each step gets one review, one claim, one signature and one broadcast.
 
 Nothing here approves a live run. Each send needs its own approval from an independent reviewer, recorded outside this tool. An operation digest is not an approval and cannot replace that review. The tool cannot tell who ran `review`, so a review digest made by the operator alone is not an approval either.
 
@@ -30,13 +30,15 @@ The file holds the community ID, not the community key. First confirm separately
 
 ### Terms, one file for each step
 
+By default each proof waits for the safe head. For zero-value setup with no top-up, include `"confirmation": "included"` in each step’s reviewed terms. The command uses the current head, checks the receipt’s block and the selected head again, and reports `included` instead of `safe`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
+
 Write Dance's terms after Learning is verified, with fresh values. They do not affect Learning's proof.
 
 | Field | Meaning |
 | --- | --- |
 | `schema`, `step` | `pirate.launch-contract-terms/1`, then `learning` or `dance` |
 | `rpcUrl` | HTTPS address with no path or `/rpc`. It is printed, so a login or query is refused |
-| `maxSafeAgeSeconds` | Highest age of the safe block, up to 900 |
+| `maxSafeAgeSeconds` | Highest age of the checked head, up to 900 |
 | `approvalWindowSeconds` | Life of one prepared operation, from 60 to 900. Both the review and the send must fit in it |
 | `walletBalanceCapWei` | Highest balance the deployer may hold during this step |
 | `gas`, `maxFeePerGasWei`, `maxPriorityFeePerGasWei` | Exact limits in the signed transaction |
@@ -85,7 +87,7 @@ LEARNING=(--step learning "${FIXED[@]}" --terms "$LEARNING_TERMS" --terms-sha256
    node harness/launch-contracts.ts --action send --approve "$REVIEW_DIGEST" "${LEARNING[@]}"
    ```
 
-5. Verify until the state is `verified`. `waiting` means that the block is not safe yet.
+5. Verify until the state is `verified`. `waiting` means that the selected head has yet to cover the receipt.
 
    ```bash
    node harness/launch-contracts.ts --action verify "${LEARNING[@]}"

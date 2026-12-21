@@ -752,6 +752,8 @@ export async function createWeb2ActivationSetup(
       },
       chain.send,
       chain.cache,
+      undefined,
+      "latest",
     );
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
@@ -824,6 +826,8 @@ export async function createWeb2ActivationSetup(
       },
       chain.send,
       chain.cache,
+      undefined,
+      "latest",
     );
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
@@ -1236,6 +1240,8 @@ export async function createWeb2ActivationSetup(
         },
         chain.send,
         chain.cache,
+        undefined,
+        "latest",
       );
       if (read.eligibility.status !== "available") {
         const error = new CommunityError(

@@ -42,7 +42,7 @@ const REGISTERING = ["Recording your community", "Waiting for the network to con
 const FUNDING = "Topping up network fees";
 const ACTIVATING_ACTIVITIES = [
   "Transaction submitted",
-  "Waiting for safe block confirmation",
+  "Confirming the transaction on the network",
   "Turning on activities on your server",
 ];
 

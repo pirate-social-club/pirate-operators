@@ -235,6 +235,8 @@ export async function createWeb2PublishingSetup(
         },
         chain.send,
         chain.cache,
+        undefined,
+        options?.renewal ? "safe" : "latest",
       );
       if (options?.renewal && activation)
         insist(
@@ -292,6 +294,7 @@ export async function createWeb2PublishingSetup(
       scope,
       selected,
       verification: {
+        setup: !options?.renewal,
         client: chain.client,
         currentConfiguration,
         now: input.now,

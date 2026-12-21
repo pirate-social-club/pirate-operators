@@ -269,7 +269,8 @@ async function verify(launch: LaunchContracts, step: LaunchStep, rpc: PilotRpc, 
     step, operationDigest: hashJson(operation), held, dispatch, attempted: !!(await stored(launch, `attempt-${step}`)),
   };
   if (result.state !== "verified") return { ...status, ...result };
-  const proven = { ...status, state: result.state, ...result.proof, safe: result.safe };
+  const anchor = launch.terms.confirmation === "included" ? { included: result.safe } : { safe: result.safe };
+  const proven = { ...status, state: result.state, ...result.proof, ...anchor };
   if (held) return proven;
   await keep(launch, `verified-${step}`, result.proof);
   return step === "dance" ? { ...proven, ...await saveResult(launch, result.proof) } : proven;

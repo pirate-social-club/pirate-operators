@@ -197,10 +197,13 @@ export async function readWeb2RenewalRegistration(
     409,
   );
   const receipt = object(registration.receipt);
+  const included = "includedBlock" in enrollment;
+  const anchorFields = included ? ["includedBlock", "includedBlockHash"] : ["safeBlock", "safeBlockHash"];
   const block = wei(receipt.blockNumber),
-    safe = wei(enrollment.safeBlock);
+    checked = wei(included ? enrollment.includedBlock : enrollment.safeBlock);
+  const hash = included ? enrollment.includedBlockHash : enrollment.safeBlockHash;
   sharedBytes32(receipt.blockHash);
-  sharedBytes32(enrollment.safeBlockHash);
+  sharedBytes32(hash);
   insist(
     wei(enrollment.observedAt) > 0n &&
       block >= BigInt(draft.enrollment.profile.deploymentBlock),
@@ -213,8 +216,7 @@ export async function readWeb2RenewalRegistration(
       "transactionHash",
       "registrationBlock",
       "registrationBlockHash",
-      "safeBlock",
-      "safeBlockHash",
+      ...anchorFields,
       "observedAt",
       "configurationRevision",
       "configurationSha256",
@@ -223,22 +225,21 @@ export async function readWeb2RenewalRegistration(
       enrollment.transactionHash === registration.transactionHash &&
         enrollment.registrationBlock === receipt.blockNumber &&
         enrollment.registrationBlockHash === receipt.blockHash &&
-        block <= safe &&
-        (block !== safe ||
-          enrollment.safeBlockHash === enrollment.registrationBlockHash),
+        block <= checked &&
+        (block !== checked ||
+          hash === enrollment.registrationBlockHash),
       unsettled,
       409,
     );
   } else {
-    // This safe block verified controller authority before registration.
+    // This block verified controller authority before registration.
     exact(object(enrollment), [
       "schema",
       "enrollmentId",
       "controller",
       "enrollmentSha256",
       "expiresAt",
-      "safeBlock",
-      "safeBlockHash",
+      ...anchorFields,
       "observedAt",
       "configurationRevision",
       "configurationSha256",
@@ -254,8 +255,8 @@ export async function readWeb2RenewalRegistration(
         enrollment.expiresAt ===
           String(object(draft.authorization.enrollment).expiresAt) &&
         wei(enrollment.observedAt) < wei(enrollment.expiresAt) &&
-        safe >= BigInt(draft.deployment.posts.deploymentBlock) &&
-        safe < block,
+        checked >= BigInt(draft.deployment.posts.deploymentBlock) &&
+        checked < block,
       unsettled,
       409,
     );

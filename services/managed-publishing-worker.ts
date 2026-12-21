@@ -194,7 +194,7 @@ export default {
         const community = request.headers.get("x-pirate-community"), grantDigest = request.headers.get("x-pirate-owner-grant");
         insist(community !== null && grantDigest !== null, "managed_scoped_health_required", 403);
         const { managedDigest, requireDedicatedManagedSigner } = await import("../packages/release/managed-publishing-admission.ts"),
-          { registration: r, configuration: current, observation } = await service.attached(managedDigest(community)),
+          { registration: r, configuration: current, observation } = await service.attached(managedDigest(community), true),
           signer = requireDedicatedManagedSigner(managedDigest(env.MODERATION_SIGNER_PRIVATE_KEY), r.deployment.rpcUrl);
         insist((request.headers.get("x-pirate-pin-custody") === "community" ||
           (typeof env.FILEBASE_IPFS_TOKEN === "string" && env.FILEBASE_IPFS_TOKEN.length > 0 && env.FILEBASE_IPFS_TOKEN.length <= 8192)) &&

@@ -78,7 +78,8 @@ test(
       evidence.configurationRevision,
       f.draft.configuration.configurationRevision,
     );
-    assert.ok(BigInt(evidence.safeBlock) > 0n);
+    assert.ok("includedBlock" in evidence);
+    assert.ok(BigInt(evidence.includedBlock) > 0n);
 
     // A wrong signer never authorizes, even over the genuine document.
     await assert.rejects(

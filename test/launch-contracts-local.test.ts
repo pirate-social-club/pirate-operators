@@ -40,7 +40,9 @@ async function freePort() {
   return port;
 }
 
-test("the command deploys and proves both real contracts on a local chain", { timeout: 120_000 }, async (t) => {
+for (const included of [false, true]) test(included
+  ? "stalled safe head allows both canonical setup deployments under reviewed inclusion terms"
+  : "the command deploys and proves both real contracts on a local chain", { timeout: 120_000 }, async (t) => {
   const url = `http://127.0.0.1:${await freePort()}`;
   const anvil = spawn("anvil", [
     "--host", "127.0.0.1", "--port", new URL(url).port, "--chain-id", "6343", "--silent",
@@ -130,6 +132,7 @@ test("the command deploys and proves both real contracts on a local chain", { ti
   });
   const planFile = await save("plan", "plan", plan);
   const terms = {
+    ...(included ? { confirmation: "included" } : {}),
     schema: "pirate.launch-contract-terms/1", rpcUrl: "https://local.example/", maxSafeAgeSeconds: 900, approvalWindowSeconds: 600,
     walletBalanceCapWei: "1000000000000000", gas: "12000000", maxFeePerGasWei: "2000000", maxPriorityFeePerGasWei: "0",
     dataFeeReserveWei: "1000", reviewedTopUpWei: "0",
@@ -154,16 +157,23 @@ test("the command deploys and proves both real contracts on a local chain", { ti
   const states: string[] = [];
   async function deployStep(step: "learning" | "dance", own: object) {
     const files = ["--step", step, ...inputs, ...await save(`terms-${step}`, "terms", { ...terms, step, ...own }), ...planFile];
-    await advance();
+    if (!included || step === "learning") await advance();
     const { operationDigest } = await run("prepare", files);
     const { reviewDigest } = await run("review", ["--operation", operationDigest, ...files]);
     const sent = await run("send", ["--approve", reviewDigest, ...files]);
     assert.equal(sent.state, "sent", JSON.stringify(sent));
     const receipt = await settled(sent.transactionHash);
     // The contract exists in the latest block, but that block is not safe yet.
-    assert.equal((await run("verify", files)).state, "waiting");
-    await advance();
+    if (!included) {
+      assert.equal((await run("verify", files)).state, "waiting");
+      await advance();
+    }
     const verified = await run("verify", files);
+    if (included) {
+      assert.equal(verified.safe, undefined);
+      assert.ok(BigInt(verified.included.number) > safe);
+      assert.equal(verified.blockHash, receipt.blockHash);
+    }
     states.push(verified.state);
     assert.equal(verified.state, "verified");
     return { verified, receipt };

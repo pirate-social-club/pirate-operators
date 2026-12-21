@@ -52,7 +52,7 @@ function matchesLearningResultsV5Template(code: Hex): boolean {
  * managed configuration. An admission hash alone is never independent evidence. */
 export async function readPinnedManagedCommunity(
   input: ManagedPublishingRegistration,
-  options?: { expectedLearningRecords?: Address },
+  options?: { expectedLearningRecords?: Address; initialSetup?: boolean },
 ) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
     plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
@@ -64,10 +64,13 @@ export async function readPinnedManagedCommunity(
     nonce: tx.nonce, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
   });
   insist(original.transactionHash === r.registrationOriginal.transactionHash, "managed_registration_original_changed", 409);
+  // Setup can attach the initial selection. Never share its checkpoint
+  // with recognition, reservations or any other settled service reader.
+  const tag = options?.initialSetup ? "latest" : "safe";
   const [observedResult, readResult] = await Promise.allSettled([
-    observeWeb2Registration(client, original),
+    observeWeb2Registration(client, original, tag),
     readWeb2Community(client, p, { now: () => BigInt(Math.floor(Date.now() / 1000)),
-      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes, directoryCheckpoints),
+      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) }, communityIpfsTransport(d), configurationBytes, options?.initialSetup ? undefined : directoryCheckpoints, tag),
   ]);
   if (observedResult.status === "rejected") throw observedResult.reason;
   insist(observedResult.value.status === "consumed", "managed_registration_not_safe", 503);
@@ -107,13 +110,16 @@ export async function readPinnedManagedCommunity(
   } else {
     insist(false, "managed_canonical_scope_changed", 409);
   }
-  const [code, safe] = await Promise.all([
+  const [code, head, inclusion] = await Promise.all([
     client.getCode({ address: d.posts.address, blockNumber: read.blockNumber }),
     client.getBlock({ blockNumber: read.blockNumber }),
+    options?.initialSetup ? client.getBlock({ blockNumber: observedResult.value.receipt.blockNumber }) : null,
   ]);
+  if (options?.initialSetup) insist(inclusion && inclusion.hash === observedResult.value.receipt.blockHash &&
+    inclusion.number <= read.blockNumber, "managed_original_conflict", 409);
   insist(code && keccak256(code) === d.posts.runtimeCodeHash && read.blockNumber >= BigInt(d.posts.deploymentBlock) &&
-    safe.hash === read.blockHash && safe.timestamp <= BigInt(Math.floor(Date.now() / 1000)) &&
-    BigInt(Math.floor(Date.now() / 1000)) - safe.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);
+    head.hash === read.blockHash && head.timestamp <= BigInt(Math.floor(Date.now() / 1000)) &&
+    BigInt(Math.floor(Date.now() / 1000)) - head.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);
   return c;
 }
 export interface SharedRecognitionConfiguration {

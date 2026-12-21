@@ -3376,6 +3376,7 @@ async function runWeb2StatePreservingUpgrade(
   const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
     {
       ...chain,
+      requireSafe: true,
       ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
     },
     originalPlan.draft,

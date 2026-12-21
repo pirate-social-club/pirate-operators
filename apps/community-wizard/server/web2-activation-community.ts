@@ -7,7 +7,7 @@ import {
 import { CommunityError, insist } from "../../../packages/community/common.ts";
 import {
   assertFreshBlock,
-  safeView,
+  setupView,
   type HostedPolicy,
 } from "../../../packages/community/hosted-enrollment.ts";
 import { address } from "../../../packages/community/manifest-core.ts";
@@ -72,8 +72,8 @@ export async function requireWeb2ActivationCommunity(input: {
   const clock = () => Number(now());
   let learningCommunity: string, danceCommunity: string, danceLearning: string;
   try {
-    // Checks the chain ID, the safe block's age and the Directory code.
-    const safe = await safeView(client, policy, clock);
+    // Checks the chain ID, the current block's age and the Directory code.
+    const safe = await setupView(client, policy, clock);
     const blockNumber = safe.number;
     const codes = await Promise.all([
       client.getCode({ address: learningRecords, blockNumber }),

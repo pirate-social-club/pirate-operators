@@ -4,7 +4,7 @@ Five operator commands for a managed Web2 launch on MegaETH testnet, chain 6343.
 
 | Command | Purpose |
 | --- | --- |
-| `harness/launch-safe-block.ts` | Check the safe-block age before an owner invitation |
+| `harness/launch-safe-block.ts` | Check the current block before an owner invitation or inspect the safe head |
 | `harness/launch-digest.ts` | Calculate canonical digests and `draftDigest` |
 | `harness/launch-terms.ts` | Compare the accepted launch terms with the files to be signed |
 | `harness/launch-registration-export.ts` | Export the original registration transaction |
@@ -25,15 +25,22 @@ Exit 0 is the only success. An error is one line, `{"error":"<code>"}`, on stand
 Check that the machine's clock is synchronized before the owner arrives. A slow clock makes a block look newer than it is. The command stops with `safe_clock_invalid` when the clock is behind the block, but it cannot detect a smaller error.
 
 ```bash
+node harness/launch-safe-block.ts setup --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts connect --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts prompt --rpc https://carrot.megaeth.com/rpc
 node harness/launch-safe-block.ts staging --rpc https://carrot.megaeth.com/rpc
 ```
 
-For attended setup, use `connect` before Connect wallet and again before Approvals 1 and 2. Run it after the other checks with the owner present. It waits for a higher safe block, then checks the chain and reads the block again. Use `prompt` immediately before Approvals 3 and 4 and site sign-in.
+For fresh setup on this release, use `setup` immediately before Connect wallet and before each setup approval. It checks chain 6343 and the current block without waiting for the safe tag to advance. The setup preflight bundle supports `rpc.confirmation` set to `included` for the same freshness check. Omitting that option retains the safe preflight.
+
+The Wizard checks the transaction, its receipt, the block hash and the current Directory state before continuing. A lost reply requires checking the original transaction. Never repeat a send to make confirmation faster. Setup can continue before final settlement. A public site can show that registration is confirming while the safe head catches up. Registration gas stays reserved until a later status or funding read settles it. Keep the original enrollment record for that check.
+
+Use `connect` and `prompt` for the separate safe checks required by earlier releases. Sign-in, budget settlement and name claims retain their own checks.
 
 | Last line | Exit | Next |
 | --- | --- | --- |
+| `setup_allowed` | 0 | Continue setup before `invite_before` after checking the enrollment margin |
+| `setup_held` | 2 | Wait for a fresh current block and run the read again |
 | `connect_allowed` | 0 | Invite Connect or Approval 1 or 2 before `invite_before`, after checking any enrollment margin |
 | `connect_held` | Still running | Invite nobody. It waits for another new block |
 | `prompt_allowed` | 0 | Invite before the `invite_before` time |
@@ -43,7 +50,7 @@ For attended setup, use `connect` before Connect wallet and again before Approva
 
 `connect` needs a new safe block under 150 seconds old. `prompt` uses the 600-second freshness limit. The service rechecks freshness when it handles the request. Check the remaining enrollment time after each wait. Require at least 900 seconds for Approval 1 and 600 seconds for Approval 2.
 
-For [fresh staging](enrollment-bootstrap.md#fresh-staging), run `staging` before each automated approval or sign-in. It accepts the current safe block through age 600 seconds. While the block is stale it repeats only the chain and block reads every five seconds. A wrong chain, a future block or a failed read stops the command. Check the saved operation before resuming an interrupted setup. This command never submits or repeats a transaction.
+For [fresh staging](enrollment-bootstrap.md#fresh-staging), use `setup` before each automated setup approval and `staging` for a safe check before sign-in. It accepts the current safe block through age 600 seconds. While the block is stale it repeats only the chain and block reads every five seconds. A wrong chain, a future block or a failed read stops the command. Check the saved operation before resuming an interrupted setup. This command never submits or repeats a transaction.
 
 ## Digests
 
@@ -186,7 +193,7 @@ A page reload always needs a new copy and a `recheck`. `digest_changed` is a sto
 | `configurationSha256` | Not zero | The canonical digest of the configuration below |
 | `originSha256` | Not zero | `printf %s "$ORIGIN" \| sha256sum`, with `0x` in front |
 | `commandId` | Not zero, and part of the rebuilt Dance call | Nothing that the owner or plan supplies. The host derives it from the other values. Record it |
-| `validFromSeconds` | Above zero | The safe-block time when the page prepared the batch |
+| `validFromSeconds` | Above zero | The checked block time when the page prepared the batch |
 | `expiresAtSeconds` | After the start | Exactly 315360000 seconds after `validFromSeconds` |
 
 The activated configuration is the registered one with two changes. Build it from the same projection that the registration export accepted, then digest it with `launch-digest.ts record`.
@@ -208,7 +215,7 @@ node harness/launch-approval4.ts after --batch "$SECOND_COPY" --batch-sha256 "$S
   --request-digest "$REQUEST_DIGEST"
 ```
 
-`result_unknown` does not mean that nothing was sent. For that code, `digest_changed` or any other error, do not invite the owner again. Ask the reviewer. A saved hash is not confirmation either. Confirm the transaction at a safe block, with directory revision 2 and both contracts admitted.
+`result_unknown` does not mean that nothing was sent. For that code, `digest_changed` or any other error, do not invite the owner again. Ask the reviewer. A saved hash is not confirmation either. The Wizard checks canonical inclusion, Directory revision 2 and both contract admissions. Confirm safe settlement separately before spending or publishing global results.
 
 ## Failures these commands are built to catch
 

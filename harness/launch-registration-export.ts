@@ -59,6 +59,8 @@ await report(async () => {
 
   const captured: Hex[] = [];
   const evidence = await authenticateWeb2Enrollment({
+    // This export attests to budget settlement after enrollment-origin closes.
+    requireSafe: true,
     client: megaethReadClient(undefined, deployment.rpcUrl),
     send: communityIpfsTransport(deployment, (request) => fetch(request, { redirect: "manual" })),
     now: () => BigInt(Math.floor(Date.now() / 1000)),
@@ -68,7 +70,7 @@ await report(async () => {
     registrarRevision: BigInt(policy.registrarRevision),
   }, draft, (raw) => { captured.push(raw); });
 
-  insist(captured.length === 1, "registration_export_unconfirmed", 503);
+  insist("safeBlock" in evidence && captured.length === 1, "registration_export_unconfirmed", 503);
   const rawTransaction = captured[0]!;
   // Repeat the format and hash limits that the registration issuer will apply.
   insist(/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(rawTransaction) && rawTransaction.length <= 65536 &&

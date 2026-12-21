@@ -2180,26 +2180,28 @@ async function communityFetchBusiness(
           "wrong_application_chain",
           503,
         );
-        const safe = await client.getBlock({ blockTag: "safe" }),
+        // A signed setup probe tests vacancy on this chain now. A stale
+        // unregistered snapshot must never override a current assignment.
+        const head = await client.getBlock({ blockTag: "latest" }),
           now = BigInt(Math.floor(Date.now() / 1000));
         insist(
-          typeof safe.number === "bigint" &&
-            typeof safe.hash === "string" &&
-            typeof safe.timestamp === "bigint" &&
-            safe.timestamp <= now &&
-            now - safe.timestamp <=
+          typeof head.number === "bigint" &&
+            typeof head.hash === "string" &&
+            typeof head.timestamp === "bigint" &&
+            head.timestamp <= now &&
+            now - head.timestamp <=
               BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
           "community_authority_unavailable",
           503,
         );
         const [code, unknown] = await Promise.all([
-          client.getCode({ address: profile.directory, blockNumber: safe.number! }),
+          client.getCode({ address: profile.directory, blockNumber: head.number! }),
           client.readContract({
             address: profile.directory,
             abi: directoryV3Abi,
             functionName: "getCommunity",
             args: [profile.communityId],
-            blockNumber: safe.number!,
+            blockNumber: head.number!,
           }).then(
             () => false,
             (cause: unknown) => {
@@ -2215,12 +2217,12 @@ async function communityFetchBusiness(
             },
           ),
         ]);
-        const recheck = await client.getBlock({ blockNumber: safe.number! });
+        const recheck = await client.getBlock({ blockNumber: head.number! });
         insist(
           unknown === true &&
             code !== undefined &&
             keccak256(code) === profile.directoryCodeHash &&
-            recheck.hash === safe.hash,
+            recheck.hash === head.hash,
           "community_authority_unavailable",
           503,
         );
@@ -2305,7 +2307,36 @@ async function communityFetchBusiness(
         },
       });
     }
-    const config = await configuration();
+    let config: CommunityConfig;
+    try {
+      config = await configuration();
+    } catch (error) {
+      // While the installation is only included, give the browser a reason
+      // to wait. Never expose a pending configuration or grant any capability.
+      if (web2 && env.NATIVE_APPLICATION_ORIGINAL_JSON && request.method === "GET" &&
+          ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"].includes(url.pathname)) {
+        const client = ports.publicReads?.client;
+        if (client) {
+          const observed = await readWeb2Community(
+            client, parseWeb2ProfileDocument(deployment.directoryProfile),
+            { now: () => BigInt(Math.floor(Date.now() / 1000)),
+              maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
+            communityIpfsTransport(deployment), configurationBytes, undefined, "latest",
+          ).catch(() => null);
+          if (observed?.eligibility.status === "available") {
+            const stable = await client.getBlock({ blockTag: "safe" }).catch(() => null);
+            if (!stable || stable.number == null ||
+                observed.configurationEvidence.log.blockNumber <= stable.number) throw error;
+            const original = await web2ApplicationOriginal(env);
+            const current = checkedConfiguration(observed.config);
+            if (current.controller === original.record.body.draft.configuration.controller &&
+                current.publisher === original.record.body.draft.configuration.publisher)
+              return reply({ error: "community_registration_confirming" }, 503);
+          }
+        }
+      }
+      throw error;
+    }
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);

@@ -207,6 +207,7 @@ export async function bindWeb2RegistrationTransaction(
 export async function observeWeb2Registration(
   client: PublicClient,
   original: OriginalWeb2DirectoryTransaction,
+  blockTag: "safe" | "latest" = "safe",
 ) {
   // Capture the saved expectation once; the binder synchronously reconstructs
   // and freezes the plan before its own first await. Never read original again.
@@ -245,10 +246,9 @@ export async function observeWeb2Registration(
       return { status: "pending" as const, original: operation };
     throw error;
   }
-  // Match the registry's safe-block convention, including its inclusive boundary.
-  // Missing/unsupported safe tags propagate refusal; never fall back to latest.
+  // Only setup opts into inclusion. A failed safe read never changes the selected tag.
   const [safe, block, code] = await Promise.all([
-    client.getBlock({ blockTag: "safe" }),
+    client.getBlock({ blockTag }),
     client.getBlock({ blockNumber: receipt.blockNumber }),
     client.getCode({ address: p.directory, blockNumber: receipt.blockNumber }),
   ]);

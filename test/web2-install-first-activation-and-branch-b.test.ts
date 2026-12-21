@@ -306,14 +306,15 @@ async function startAnvil(chainId = CHAIN_ID) {
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  // Proxy JSON-RPC so Anvil responds to blockTag "safe" with "latest" for every HTTP RPC client.
+  // Expose the same frozen safe head to the Wizard and every host RPC client.
+  let safeTag = "latest";
   const proxy = createHttpServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = Buffer.concat(chunks)
         .toString("utf8")
-        .replaceAll('"safe"', '"latest"');
+        .replaceAll('"safe"', JSON.stringify(safeTag));
       void fetch(rawRpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -339,6 +340,7 @@ async function startAnvil(chainId = CHAIN_ID) {
   return {
     rpcUrl,
     rpc,
+    freezeSafe(freeze: boolean) { safeTag = freeze ? "0x0" : "latest"; },
     async mineSync(blocks = 2) {
       for (let i = 0; i < blocks; i++) {
         await rpc("evm_mine", []);
@@ -1759,6 +1761,7 @@ for (const [quicknet, live, paid] of [
       },
       now: () => Math.floor(Date.now() / 1000),
     });
+    if (!quicknet) anvil.freezeSafe(true);
     await actPrep.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actPrep.snapshot()!;
     assert(preparedAct.prepared && preparedAct.batch && preparedAct.requestDigest);
@@ -1967,6 +1970,10 @@ for (const [quicknet, live, paid] of [
         `install-first activation-confirm must succeed, got ${confirmRes.status}: ${JSON.stringify(confirmRes.json)}`,
       );
       assert.equal(runtimeActivateCalls, 1);
+      if (!quicknet) {
+        assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, 0n);
+        anvil.freezeSafe(false);
+      }
 
       const ppActFile = join(
         admissionDir,

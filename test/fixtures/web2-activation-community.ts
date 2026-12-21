@@ -53,6 +53,7 @@ export const savedStorage = {
 } as unknown as CommunityMediaStorage;
 
 export interface ChainState {
+  stalledSafe?: boolean;
   learning: Hex;
   dance: Hex;
   link: Hex;
@@ -92,7 +93,7 @@ export function rpc(initial: Partial<ChainState> = {}) {
               number: SAFE,
               hash: fault === "reorg" && blockReads++ > 0 ? h("b") : h("a"),
               parentHash: h("9"),
-              timestamp: "0x" + (NOW - (fault === "stale" ? 601 : 5)).toString(16),
+              timestamp: "0x" + (NOW - (fault === "stale" || (state.stalledSafe && params[0] === "safe") ? 601 : 5)).toString(16),
               transactions: [],
             };
           assert.equal(method, "eth_call");
