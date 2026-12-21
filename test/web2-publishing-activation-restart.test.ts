@@ -877,6 +877,8 @@ export async function createInstallationHarness(
     pendingRegistration?: boolean;
     offline?: Awaited<ReturnType<typeof renewalInstallation>>;
     practice?: Web2PrivatePracticePolicySelection;
+    /** Let a first plan with activities be signed before safe, as a launch does. */
+    initialSetup?: boolean;
   } = {},
 ) {
   const { offline } = options;
@@ -1431,7 +1433,7 @@ export async function createInstallationHarness(
       lease,
       target,
       ingress,
-      chain: { ...auth.authority, initialSetup: !!options.application && !options.practice },
+      chain: { ...auth.authority, initialSetup: options.initialSetup ?? (!!options.application && !options.practice) },
       ...(options.practice
         ? { privatePracticeTemplate: options.practice }
         : {}),
@@ -1721,17 +1723,22 @@ test(
   },
 );
 
-for (const scenario of [3, 4, "recovery"] as const) test(
+for (const scenario of [3, 4, "recovery", "launch"] as const) test(
+  scenario === "launch"
+    ? "a launch plan without a registration passes Approvals 3 and 4 while safe stays behind the registration" :
   "Approval " + (scenario === "recovery" ? "3 restart recovers a dispatched registration" :
     scenario + " restart verifies actual application without publishing the included configuration"),
   { timeout: 110_000 },
   async (t) => {
-    const step = scenario === "recovery" ? 3 : scenario;
+    const launch = scenario === "launch";
+    const step = scenario === "recovery" || launch ? 3 : scenario;
     const app = await installationAuthorityFixture();
     t.after(app.close);
     const rpc = createPublicClient({ chain: app.chain.client.chain, transport: http(app.chain.deployment.rpcUrl), cacheTime: 0 });
     const practice = renewalPractice(app.draft, tmpdir());
-    if (step === 4) {
+    if (step === 4 || launch) {
+      // A launch deploys both contracts before the community is registered.
+      if (launch) assert.equal(await app.chain.rpc("evm_revert", [app.chain.beforeRegistration]), true);
       await app.chain.rpc("anvil_setNextBlockBaseFeePerGas", ["0x2540be400"]);
       await app.chain.rpc("evm_mine", []);
       await app.chain.rpc("anvil_setCode", [CANONICAL_CREATE2_FACTORY, CANONICAL_CREATE2_FACTORY_RUNTIME]);
@@ -1746,6 +1753,7 @@ for (const scenario of [3, 4, "recovery"] as const) test(
       assert(activation.source);
       practice.learning!.contract = activation.source.pin.learningRecords;
       practice.dance!.source = activation.source;
+      if (launch) app.chain.beforeRegistration = await app.chain.rpc("evm_snapshot");
     }
     const held = await app.chain.holdSafe(step === 3 ? 0n : undefined);
     const initial = await rpc.getBlock({ blockTag: "safe" });
@@ -1753,22 +1761,25 @@ for (const scenario of [3, 4, "recovery"] as const) test(
     const application = { ...app, authority: { ...app.authority, client: rpc,
       now: () => BigInt(Math.floor(Date.now() / 1000)) } };
     const h = await createInstallationHarness(t, {
-      application, practice: step === 4 ? practice : undefined,
-      ...(scenario === "recovery" ? {
-        pendingRegistration: true, approvalExpiresAt: Math.floor(Date.now() / 1000) + 1800,
+      application, practice: step === 4 || launch ? practice : undefined,
+      ...(launch ? { initialSetup: true } : {}),
+      ...(scenario === "recovery" || launch ? {
+        pendingRegistration: !launch, approvalExpiresAt: Math.floor(Date.now() / 1000) + 1800,
       } : {}),
     });
     t.after(() => h.firstService.shutdownService().catch(() => {}));
     let checkpoint: unknown = app.chain.beforeRegistration;
-    if (scenario === "recovery") {
+    if (scenario === "recovery" || launch) {
       checkpoint = await app.chain.rpc("evm_snapshot");
       const { rawTransaction, transactionHash } = app.chain.original;
       assert.equal(await app.chain.rpc("eth_sendRawTransaction", [rawTransaction]), transactionHash);
       await app.chain.rpc("evm_mine");
       assert.equal((await rpc.getTransactionReceipt({ hash: transactionHash })).status, "success");
-      assert.equal(h.draft.enrollment.operations[0]!.receipt, null);
+      if (launch) assert.deepEqual(h.draft.enrollment.operations, []);
+      else assert.equal(h.draft.enrollment.operations[0]!.receipt, null);
     }
     const originalPlan = JSON.parse(await readFile(join(h.planDir, "web2-original.json"), "utf8")).body;
+    if (launch) assert.equal(originalPlan.enrollment.schema, "pirate.linux-web2-installation-authorization/1");
     assert.equal("includedBlock" in originalPlan.enrollment, step === 3);
     assert.equal("safeBlock" in originalPlan.enrollment, step === 4);
     const publishing = await h.writeSignedActivation(1);
@@ -1801,15 +1812,26 @@ for (const scenario of [3, 4, "recovery"] as const) test(
       await checkProbe();
       const result = await h.firstService.activatePublishing!(h.selection, publishing);
       assert.equal(result.state, "running");
-    } else {
-      // Seed the previous Approval 3 receipt from this running test
-      // container. The step 3 case exercises that restart directly.
-      const prior = await h.docker.readState();
-      await writeFile(join(h.planDir, "web2-publishing-activation-applied.json"), canonical({
-        schema: "pirate.web2-publishing-activation-applied/1", ...h.selection,
-        activationDigest: publishing,
-        containers: [{ key: "application", id: prior.containerId, startedAt: prior.startedAt }],
-      }), { flag: "wx", mode: 0o600 });
+    }
+    if (launch) {
+      // A warm probe searches from the approval and fetches no document again.
+      app.chain.logSearches.length = app.chain.documentReads.length = 0;
+      assert.match(String((await (await probe()).json() as { proof?: string }).proof), /^0x[a-f0-9]{64}$/);
+      assert(app.chain.logSearches.length > 0);
+      assert(app.chain.logSearches.every(from => from >= BigInt(originalPlan.enrollment.includedBlock)));
+      assert.deepEqual(app.chain.documentReads, []);
+    }
+    if (step === 4 || launch) {
+      if (step === 4) {
+        // Seed the previous Approval 3 receipt from this running test
+        // container. The step 3 case exercises that restart directly.
+        const prior = await h.docker.readState();
+        await writeFile(join(h.planDir, "web2-publishing-activation-applied.json"), canonical({
+          schema: "pirate.web2-publishing-activation-applied/1", ...h.selection,
+          activationDigest: publishing,
+          containers: [{ key: "application", id: prior.containerId, startedAt: prior.startedAt }],
+        }), { flag: "wx", mode: 0o600 });
+      }
       const { sidecar, rev2Bytes } = await web2ActivationProposal(app.draft, {
         learningRecords: practice.learning!.contract, communityId: app.draft.enrollment.communityId,
         danceVerdicts: practice.dance!.source.domain.verifier,

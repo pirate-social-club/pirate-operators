@@ -113,7 +113,9 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
   const contents = new Map<string, Uint8Array>(),
     effects = { broadcasts: 0, catalogUploads: 0, pinAdds: 0 },
     rpcMethods: string[] = [],
-    blockTags: string[] = [];
+    blockTags: string[] = [],
+    logSearches: bigint[] = [],
+    documentReads: string[] = [];
   let heldSafe: Hex | undefined, safeUnavailable = false;
   let unavailable = false,
     loseBroadcastAck = false,
@@ -147,6 +149,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         let broadcast = false;
         for (const call of Array.isArray(calls) ? calls : [calls]) {
           rpcMethods.push(call.method);
+          if (call.method === "eth_getLogs")
+            logSearches.push(BigInt((call.params?.[0] as unknown as { fromBlock: Hex }).fromBlock));
           if (call.method === "eth_getBlockByNumber" && ["safe", "latest"].includes(String(call.params?.[0])))
             blockTags.push(String(call.params?.[0]));
           if (call.method === "eth_sendRawTransaction") {
@@ -195,6 +199,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         res.end(bytes);
         return;
       }
+      documentReads.push(req.url ?? "");
       const bytes = contents.get((req.url ?? "").slice("/ipfs/".length));
       res.writeHead(bytes ? 200 : 404);
       res.end(
@@ -428,6 +433,9 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       effects,
       rpcMethods,
       blockTags,
+      /** First block of each event search, and each document request. */
+      logSearches,
+      documentReads,
       original,
       beforeRegistration,
       enrolled,

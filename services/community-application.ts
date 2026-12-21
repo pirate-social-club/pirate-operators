@@ -99,6 +99,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
+import { configurationLogPages } from "../packages/community/directory-log-pages.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
@@ -505,6 +506,9 @@ function configuredMirrors(raw: string | undefined): readonly string[] {
 /** Verified public configuration documents for this warm isolate only; chain
  * reads and stored-row checks stay per request. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
+/** Documents read by a setup probe before safe. Each use checks their hash.
+ * They stay apart from the bytes that serve the public configuration. */
+const setupConfigurationBytes = memoryIpfsCache({ entries: 4, bytes: 256 * 1024 });
 /** Where this warm process last finished an authenticated Directory read. */
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
 
@@ -2182,27 +2186,40 @@ async function communityFetchBusiness(
           env.NATIVE_APPLICATION_UPGRADE_JSON) return;
       const plan = (await web2ApplicationOriginal(env)).record.body;
       if (plan.generation !== 1) return;
-      const registration = plan.enrollment;
-      let anchor = registration.schema === "pirate.linux-web2-enrollment-evidence/1"
-        ? { blockNumber: BigInt(registration.registrationBlock),
-            blockHash: registration.registrationBlockHash, transactionHash: registration.transactionHash }
-        : undefined;
-      if (!anchor) {
-        if (registration.schema !== "pirate.linux-web2-installation-authorization/1" ||
-            !recoverableWeb2Registration(plan.draft)) return;
-        const hash = plan.draft.enrollment.operations.find(op => op.kind === "registration")?.transactionHash;
-        if (hash) {
-          const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
-          insist(receipt && receipt.transactionHash === hash && receipt.status === "success",
-            "installation_readback_unavailable", 503);
-          anchor = { blockNumber: receipt.blockNumber, blockHash: receipt.blockHash, transactionHash: hash };
+      const registration = plan.enrollment, profile = parseWeb2ProfileDocument(deployment.directoryProfile);
+      const evidence = registration.schema === "pirate.linux-web2-enrollment-evidence/1";
+      if (!evidence && (registration.schema !== "pirate.linux-web2-installation-authorization/1" ||
+          !recoverableWeb2Registration(plan.draft))) return;
+      const hash = evidence ? registration.transactionHash
+        : plan.draft.enrollment.operations.find(op => op.kind === "registration")?.transactionHash;
+      // The anchor only narrows the search. The reader proves revision one again.
+      let anchor: { blockNumber: bigint; blockHash: Hex; transactionHash: Hex } | undefined;
+      if (hash) {
+        // Look up the present block. The network may have moved the registration.
+        const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
+        insist(receipt && receipt.transactionHash === hash && receipt.status === "success",
+          "installation_readback_unavailable", 503);
+        anchor = { blockNumber: receipt.blockNumber, blockHash: receipt.blockHash, transactionHash: hash };
+      } else {
+        // The owner approved this installation before the registration was sent.
+        const [height, approvedHash] = "includedBlock" in registration
+          ? [registration.includedBlock, registration.includedBlockHash]
+          : [registration.safeBlock, registration.safeBlockHash];
+        const [approvedAt, head] = await Promise.all([
+          client.getBlock({ blockNumber: BigInt(height) }).catch(() => null), client.getBlock({ blockTag: "latest" })]);
+        if (approvedAt?.hash === approvedHash && typeof head.number === "bigint") {
+          search: for await (const page of configurationLogPages(client, profile, BigInt(height), head.number))
+            for (const log of page) if (log.args.revision === 1n) {
+              anchor = { blockNumber: log.blockNumber, blockHash: log.blockHash, transactionHash: log.transactionHash };
+              break search;
+            }
         }
       }
       const observed = await readWeb2Community(
-        client, parseWeb2ProfileDocument(deployment.directoryProfile),
+        client, profile,
         { now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
-        communityIpfsTransport(deployment), undefined, undefined, "latest", anchor,
+        communityIpfsTransport(deployment), setupConfigurationBytes, undefined, "latest", anchor,
       );
       if (observed.eligibility.status !== "available") return;
       const { config, history, configurationEvidence: { log } } = observed;
