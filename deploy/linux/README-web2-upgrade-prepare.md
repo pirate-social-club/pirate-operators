@@ -132,6 +132,8 @@ Verify custody, node readiness and postage separately before cutover.
 The runner checks the private files before stopping the application.
 On subsequent upgrades omit `candidate.live` to keep the signed selection.
 This option cannot rotate an existing Live policy or enable a staged Bee client.
+An installation with paid Live leaves it out and inherits its selection; see
+[Upgrading an installation with paid Live](README-web2-upgrade.md#upgrading-an-installation-with-paid-live).
 
 ### Shortening the installed scheduler interval
 

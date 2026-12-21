@@ -374,7 +374,7 @@ export function LiveRewardOperator(props: {
                     </select>
                   </label>
                   <label class="flex flex-col gap-2">
-                    USDm incoming transaction
+                    Incoming prize token transaction
                     <input
                       required
                       class={field}

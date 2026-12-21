@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import { Button } from "../design-system.ts";
 import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
@@ -21,6 +21,8 @@ interface PayerProps {
   canReview: boolean;
   submitted: (tx?: string, sent?: boolean) => void;
   receipt: (outcome: "pending" | "mined" | "reverted", tx: string) => void;
+  onWalletAction?: () => void;
+  onWalletActive?: (active: boolean) => void;
   handle: string; terms: MountedFunding; client: LiveCheckout; payer: string;
   current: () => string;
 }
@@ -33,10 +35,22 @@ export function LivePayerReview(props: PayerProps) {
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal("");
   const lifetime = new AbortController();
-  onCleanup(() => lifetime.abort());
+  let reviewBusy = false;
+  let stepsActive = false;
+  const syncActive = () => { props.onWalletActive?.(reviewBusy || stepsActive); };
+  createEffect(busy, active => { reviewBusy = active; syncActive(); });
+  onCleanup(() => {
+    lifetime.abort();
+    reviewBusy = false;
+    stepsActive = false;
+    syncActive();
+  });
   const load = (signal: AbortSignal) => props.client.review(props.handle, props.terms, props.payer, signal);
   async function review() {
     if (busy() || !props.canReview || !props.canCheck) return;
+    props.onWalletAction?.();
+    reviewBusy = true;
+    syncActive();
     setBusy(true);
     setNotice("");
     try {
@@ -67,6 +81,7 @@ export function LivePayerReview(props: PayerProps) {
       </Show>
     }>
       {order => <WalletSteps open={props.open} canPay={props.canPay} canCheck={props.canCheck} submitted={props.submitted} receipt={props.receipt}
+        onWalletAction={props.onWalletAction} onWalletActive={active => { stepsActive = active; syncActive(); }}
         order={order} refresh={load} current={props.current} close={() => setReviewed(undefined)} />}
     </Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
@@ -100,7 +115,7 @@ const problems = {
   price_changed: priceChanged,
 };
 
-function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "submitted" | "receipt"> & {
+function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "submitted" | "receipt" | "onWalletAction" | "onWalletActive"> & {
   order: WalletOrder; current: () => string; refresh(signal: AbortSignal): Promise<WalletOrder>; close(): void;
 }) {
   const calls = sponsorReview(props.order.funding).view.requests!;
@@ -138,6 +153,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
     lifetime.abort();
     clearTimeout(refreshTimer);
     wallet?.cancel();
+    props.onWalletActive?.(false);
     document.removeEventListener("visibilitychange", visibility);
     window.removeEventListener("pagehide", stop);
     for (const [name, fn] of events) provider?.removeListener?.(name, fn);
@@ -146,6 +162,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
   async function act(action: "connect" | "check" | "approve" | "buy") {
     const spend = action === "approve" || action === "buy";
     if (busy() || (spend ? !props.canPay : !props.canCheck) || lifetime.signal.aborted) return;
+    props.onWalletAction?.();
     setBusy(true);
     setNotice("");
     setLast(undefined);
@@ -198,6 +215,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
     const view = last();
     return props.canPay && view?.state === "estimate" ? view : undefined;
   };
+  createEffect(() => busy() || last()?.state === "estimate", active => { props.onWalletActive?.(active); });
 
   return <section aria-label="Wallet order" class="grid min-w-0 gap-2 text-sm sm:gap-3">
     <div class="grid min-w-0 gap-1">

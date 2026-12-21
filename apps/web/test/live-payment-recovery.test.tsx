@@ -414,7 +414,7 @@ test("quote expiry keeps wallet receipt checks working for an open submitted rev
     () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
     {
       [confirmPath]: [
-        [200, { handle, chainId: 100, phase: "waiting" }],
+        ...Array<Reply>(6).fill([200, { handle, chainId: 100, phase: "waiting" }]),
         [200, { handle, chainId: 100, phase: "expired" }],
       ],
     },
@@ -779,4 +779,330 @@ test("released during Go live closes the camera, returns to setup with the relea
     if (previousMediaDevices) Object.defineProperty(navigator, "mediaDevices", previousMediaDevices);
     else Reflect.deleteProperty(navigator, "mediaDevices");
   }
+});
+
+test("automatic checks never disturb wallet use, cancel on wallet actions, and pause spending only on manual Verify", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const sends: unknown[] = [];
+  vi.stubGlobal("ethereum", {
+    async request({ method, params }: { method: string; params?: { data?: string }[] }) {
+      switch (method) {
+        case "eth_requestAccounts":
+        case "eth_accounts":
+          return [payer];
+        case "eth_chainId":
+          return "0x64";
+        case "eth_getCode":
+          return "0x";
+        case "eth_call":
+          return "0x" + word(total);
+        case "eth_estimateGas":
+        case "eth_gasPrice":
+          return "0x1";
+        case "eth_getBalance":
+          return "0x100";
+        case "eth_sendTransaction":
+          sends.push(params?.[0]);
+          return purchaseHash;
+        case "eth_getTransactionReceipt":
+          return null;
+        default:
+          throw new Error("unexpected wallet method " + method);
+      }
+    },
+  });
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
+    locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
+  }));
+
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+  };
+  const review = {
+    community, payer, owner, order, token, perChunk: String(per), total: String(total),
+    depth: 21, bucketDepth: 16, immutable: true,
+    approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
+    purchase: "0x5239af71" + word(BigInt(owner)) + word(per) + word(21n) + word(16n) + order.slice(2) + word(1n),
+  };
+  const confirms: { signal?: AbortSignal | null }[] = [];
+  let holdConfirm: Promise<void> | undefined;
+  let nextPhase: "waiting" | "ready" = "waiting";
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+    const key = (init.method ?? "GET") + " " + path;
+    if (key === "GET /api/public/live-payment/" + handle) return Response.json({ funding });
+    if (key === reviewPath) return Response.json({ handle, chainId: 100, funding: { ...funding, review } });
+    if (key === confirmPath) {
+      confirms.push({ signal: init.signal });
+      if (holdConfirm) await holdConfirm;
+      if (nextPhase === "ready") {
+        return Response.json({ handle, chainId: 100, phase: "ready", tx: purchaseHash, validUntilMs: Date.now() + 60_000 });
+      }
+      return Response.json({ handle, chainId: 100, phase: "waiting" });
+    }
+    throw new Error("unexpected request " + key);
+  });
+
+  location.hash = paymentRoute;
+  const root = document.body.appendChild(document.createElement("div"));
+  dispose = render(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    root,
+  );
+  const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  const click = async (label: string) => {
+    await appears(() => button(label)?.disabled === false, label);
+    button(label)!.click();
+    await advance();
+  };
+
+  // 1. Wallet action cancels a queued automatic check.
+  await click("Verify purchase");
+  expect(confirms).toHaveLength(1);
+  await advance(2_000);
+  await click("Review wallet order");
+  await appears(() => button("Connect wallet"), "review opened after queued poll cancelled");
+  await advance(20_000);
+  expect(confirms).toHaveLength(1);
+
+  // 2. An in-flight automatic check does not hide wallet buttons, is aborted on wallet action,
+  //    never leaves Verify stuck disabled, and ignores any late reply.
+  await click("Close review");
+  await click("Verify purchase");
+  expect(confirms).toHaveLength(2);
+  let releaseAuto!: () => void;
+  holdConfirm = new Promise<void>(resolve => { releaseAuto = resolve; });
+  nextPhase = "ready";
+  await advance(4_000);
+  expect(confirms).toHaveLength(3);
+  expect(confirms[2]!.signal?.aborted).toBe(false);
+  expect(button("Verify purchase")?.disabled).toBe(true);
+  expect(button("Review wallet order")?.disabled).toBe(false);
+
+  await click("Review wallet order");
+  expect(confirms[2]!.signal?.aborted).toBe(true);
+  expect(button("Verify purchase")?.disabled).toBe(false);
+  releaseAuto();
+  holdConfirm = undefined;
+  await advance(0);
+  expect(button("Open camera")).toBeUndefined();
+  expect(button("Connect wallet")?.disabled).toBe(false);
+
+  // 3. While an estimate is showing, manual Verify still pauses spending, does not start
+  //    automatic polling afterward, and Buy storage succeeds without interruption.
+  await click("Connect wallet");
+  await click("Check wallet");
+  await appears(() => button("Buy storage")?.disabled === false, "buy estimate showing");
+
+  let releaseManual!: () => void;
+  holdConfirm = new Promise<void>(resolve => { releaseManual = resolve; });
+  nextPhase = "waiting";
+  button("Verify purchase")!.click();
+  await advance();
+  expect(confirms).toHaveLength(4);
+  expect(button("Buy storage")).toBeUndefined();
+  releaseManual();
+  holdConfirm = undefined;
+  await advance();
+  await appears(() => button("Buy storage")?.disabled === false, "buy estimate restored after manual verify");
+
+  // No automatic poll runs while the estimate is showing.
+  await advance(20_000);
+  expect(confirms).toHaveLength(4);
+  await click("Buy storage");
+  await appears(() => root.textContent?.includes("Purchase sent. Check again after it confirms."), "buy completed cleanly");
+  expect(sends).toHaveLength(1);
+  expectNoSpendButtons(button);
+});
+
+test("repeat checks keep the last answer visible without flicker for unsubmitted and submitted purchases", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+  };
+  let holdConfirm: Promise<void> | undefined;
+  const replies: Record<string, unknown>[] = [
+    { handle, chainId: 100, phase: "waiting" },
+    { handle, chainId: 100, phase: "confirming", tx: purchaseHash, validUntilMs: Date.now() + 60_000 },
+    { handle, chainId: 100, phase: "preparing", tx: purchaseHash, validUntilMs: Date.now() + 60_000 },
+  ];
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+    const key = (init.method ?? "GET") + " " + path;
+    if (key === "GET /api/public/live-payment/" + handle) return Response.json({ funding });
+    if (key === confirmPath) {
+      if (holdConfirm) await holdConfirm;
+      return Response.json(replies.shift() ?? { handle, chainId: 100, phase: "preparing", tx: purchaseHash, validUntilMs: Date.now() + 60_000 });
+    }
+    throw new Error("unexpected request " + key);
+  });
+
+  location.hash = paymentRoute;
+  const root = document.body.appendChild(document.createElement("div"));
+  dispose = render(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    root,
+  );
+  const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  const statuses = () => [...root.querySelectorAll('section[aria-label="Storage payment"] [role="status"]')]
+    .map(el => el.textContent?.trim() ?? "");
+
+  await appears(() => button("Verify purchase")?.disabled === false, "verify ready");
+  button("Verify purchase")!.click();
+  await advance();
+  expect(statuses()).toEqual(["No purchase found yet. Already paid? Wait and check again."]);
+
+  // Hold automatic check #2 in flight: unsubmitted waiting text stays visible without flicker.
+  let release2!: () => void;
+  holdConfirm = new Promise<void>(resolve => { release2 = resolve; });
+  await advance(4_000);
+  expect(button("Verify purchase")?.disabled).toBe(true);
+  expect(statuses()).toEqual(["No purchase found yet. Already paid? Wait and check again."]);
+  release2();
+  holdConfirm = undefined;
+  await advance();
+  expect(statuses()).toEqual(["Confirming payment. Don’t pay again."]);
+
+  // Hold automatic check #3 in flight: confirming text stays visible without flicker.
+  let release3!: () => void;
+  holdConfirm = new Promise<void>(resolve => { release3 = resolve; });
+  await advance(4_000);
+  expect(button("Verify purchase")?.disabled).toBe(true);
+  expect(statuses()).toEqual(["Confirming payment. Don’t pay again."]);
+  expect(button("Review wallet order")).toBeUndefined();
+  release3();
+  holdConfirm = undefined;
+  await advance();
+  expect(statuses()).toEqual(["Preparing storage. Payment confirmed."]);
+
+  unmount();
+  vi.useRealTimers();
+
+  // Submitted purchase: repeat check keeps submitted waiting text visible while in flight.
+  const slot = await storageSlot(order, payer);
+  localStorage.setItem(slot, "buy:" + purchaseHash);
+  let releaseSub!: () => void;
+  let holdSub: Promise<void> | undefined;
+  let subCalls = 0;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const review = {
+    community, payer, owner, order, token, perChunk: String(per), total: String(total),
+    depth: 21, bucketDepth: 16, immutable: true,
+    approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
+    purchase: "0x5239af71" + word(BigInt(owner)) + word(per) + word(21n) + word(16n) + order.slice(2) + word(1n),
+  };
+  vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+    const key = (init.method ?? "GET") + " " + path;
+    if (key === "GET /api/public/live-payment/" + handle) return Response.json({ funding });
+    if (key === reviewPath) return Response.json({ handle, chainId: 100, funding: { ...funding, review } });
+    if (key === confirmPath) {
+      subCalls++;
+      if (holdSub) await holdSub;
+      return Response.json({ handle, chainId: 100, phase: "waiting" });
+    }
+    throw new Error("unexpected request " + key);
+  });
+  const root2 = document.body.appendChild(document.createElement("div"));
+  dispose = render(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    root2,
+  );
+  const button2 = (label: string) => [...root2.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  const statuses2 = () => [...root2.querySelectorAll('section[aria-label="Storage payment"] [role="status"]')]
+    .map(el => el.textContent?.trim() ?? "");
+
+  await appears(() => button2("Review wallet order")?.disabled === false, "review ready");
+  button2("Review wallet order")!.click();
+  await advance();
+  await appears(() => button2("Connect wallet"), "stored buy loaded");
+  button2("Verify purchase")!.click();
+  await advance();
+  const waitingSubmitted = "The purchase hasn’t been found yet. Don’t pay again. Check again shortly.";
+  expect(statuses2()).toEqual([waitingSubmitted]);
+
+  holdSub = new Promise<void>(resolve => { releaseSub = resolve; });
+  await advance(4_000);
+  expect(subCalls).toBe(2);
+  expect(button2("Verify purchase")?.disabled).toBe(true);
+  expect(statuses2()).toEqual([waitingSubmitted]);
+  expectNoSpendButtons(button2);
+  releaseSub();
+  holdSub = undefined;
+  await advance();
+  expect(statuses2()).toEqual([waitingSubmitted]);
+});
+
+test("spend buttons never return after a purchase is submitted, seen, or recorded regardless of reply order", async () => {
+  // 1. Seen via confirming -> waiting (missing) -> 503 -> expired never reopens review or spend buttons.
+  location.hash = paymentRoute;
+  const seenUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    {
+      [confirmPath]: [
+        [200, { handle, chainId: 100, phase: "confirming", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }],
+        [200, { handle, chainId: 100, phase: "waiting" }],
+        [503, {}],
+        [200, { handle, chainId: 100, phase: "expired" }],
+      ],
+    },
+  );
+  await seenUi.click("Verify purchase");
+  await appears(() => seenUi.statuses().includes("Confirming payment. Don’t pay again."), "seen via confirming");
+  expect(seenUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(seenUi.button);
+
+  await seenUi.click("Verify purchase");
+  await appears(
+    () => seenUi.statuses().includes("This purchase is no longer visible. Check the transaction. Don’t pay again."),
+    "missing after seen",
+  );
+  expect(seenUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(seenUi.button);
+
+  await seenUi.click("Verify purchase");
+  await appears(() => seenUi.text().includes("couldn’t check the purchase"), "503 after missing");
+  expect(seenUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(seenUi.button);
+
+  await seenUi.click("Verify purchase");
+  await advance();
+  expect(seenUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(seenUi.button);
+
+  unmount();
+  vi.useRealTimers();
+
+  // 2. Recorded via preparing -> 503 -> released never reopens review or spend buttons.
+  const preparingFunding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  };
+  location.hash = paymentRoute;
+  const recordedUi = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    {
+      ["GET /api/public/live-payment/" + handle]: [[200, { funding: preparingFunding }]],
+      [confirmPath]: [
+        [503, {}],
+        [200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }],
+      ],
+    },
+  );
+  await appears(() => recordedUi.statuses().includes("Purchase recorded. Don’t pay again."), "recorded loaded");
+  expect(recordedUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(recordedUi.button);
+
+  await recordedUi.click("Verify purchase");
+  await appears(() => recordedUi.text().includes("couldn’t check the purchase"), "503 on recorded");
+  expect(recordedUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(recordedUi.button);
+
+  await recordedUi.click("Verify purchase");
+  await appears(
+    () => recordedUi.statuses().includes("This storage no longer covers a full replay. The host can set up a new stream."),
+    "released after recorded",
+  );
+  expect(recordedUi.button("Review wallet order")).toBeUndefined();
+  expectNoSpendButtons(recordedUi.button);
 });

@@ -124,7 +124,7 @@ function validReadbackFor(
     recognitionDatabase: {
       id: "d1-rec-001",
       name: `${prefix}-recognition-db`,
-      migrationsApplied: [LAUNCH1_RECOGNITION_MIGRATION_NAME],
+      migrationsApplied: [LAUNCH1_RECOGNITION_MIGRATION_NAME, "0002_recognition_operations.sql"],
     },
     mediaBucket: {
       name: `${prefix}-media`,

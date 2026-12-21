@@ -4,8 +4,8 @@ import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuth
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
-import { signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
-import { originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
+import { ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
+import { lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
 import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import type { CanonicalAttemptObserver } from "../packages/recognition/canonical-community.ts";
@@ -131,20 +131,35 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // leaves this reservation queued for the next run under the same
         // operation. After it, only a failure to arm the deadline (before the
         // transport call) releases the journal; anything else stays unknown.
-        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt),async()=>{
+        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt,now()),async()=>{
           await verifyIntentAndAuthority();
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
         },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
         insist(call?.operation_id===start.operation_id,"recognition_original_journal_changed",409);
       }
+      const at=now(),again=lookupRepeat(call,at,r.catalog_revision);
+      if(again.kind==='waiting') return "catalog_pending";
+      insist(again.kind!=='exhausted',"recognition_original_unavailable",409);
+      if(again.kind==='due') {
+        stage='identification';
+        // The same operation, authorization and charges as the first send.
+        const operation=call.operation_id,before=canonical(call),repeat=s.repeat(id,call,again.attempts,at);
+        await (attempt?.original??ports.original).identify(p,call.operation_id,receipt=>s.received(id,operation,receipt,now()),async()=>{
+          await verifyIntentAndAuthority();
+          insist(canonical(await s.call(id))===before,"recognition_original_journal_changed",409);
+        },{dispatching:repeat.dispatching,release:repeat.release});
+        call=await s.call(id);
+        insist(call,"recognition_original_journal_changed",409);
+      }
       stage='journal_recovery';
       if(call.state==='unknown') {
         const recovered=await (attempt?.original??ports.original).recover(call.operation_id);
-        if(recovered) await s.received(id,call.operation_id,recovered);
+        if(recovered) await s.received(id,call.operation_id,recovered,now());
       }
       call=await s.call(id);
-      if(!call?.receipt_json) return "catalog_pending";
+      if(call?.state!=='received'||!call.receipt_json)
+        return (await s.snapshot(id,community))?.state==='held'?"held":"catalog_pending";
       stage='disposition';
       const matched=await originalDisposition(new RecognitionStore(ports.db,profile.namespace,now),p,JSON.parse(call.receipt_json));
       await verifyIntentAndAuthority();
@@ -306,11 +321,14 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         } else {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
         insist(r,"recognition_reservation_not_found",404);
         const state=await s.receiptState(p,r);
+        // An operator refusal names no recording: this song never gained one, and
+        // the same identity may later belong to another accepted song.
+        const recording=state===ORIGINAL_UNRESOLVED?{recordingId:null,recordingState:null}:{recordingId:r.recording_id,recordingState:r.recording_state};
         const before=canonical(r),issuedAt=Math.floor(now()/1000),
           purpose:ReservationReceipt['purpose']=action==='intent_bind'?'posting_bound':action==='intent_commit'?'publication_promoted':'accepted_intent',
           payload:ReservationReceipt={schema:'pirate.recognition-reservation-receipt/1',purpose,namespace:profile.namespace,profileSha256:profile.sha256,
             communityId:a.communityId,configurationRevision:a.configurationRevision,requestSha256:wireHash,intentSha256:hashJson(p),reservationId:id,
-            recordingId:r.recording_id,state,recordingState:r.recording_state,postingSha256:r.posting_json?hashJson(JSON.parse(r.posting_json)):null,
+            ...recording,state,postingSha256:r.posting_json?hashJson(JSON.parse(r.posting_json)):null,
             publicationSha256:r.publication_json?hashJson(JSON.parse(r.publication_json)):null,issuedAt,expiresAt:Math.min(issuedAt+60,auth.authorization.expiresAt)};
         stage='receipt_signing';
         const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));
@@ -336,8 +354,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       }
     },
     async recover() {
+      // The song at the gate comes first: every other one waits for it.
       const rows=await ports.db.withSession('first-primary').prepare(`SELECT reservation_id FROM shared_recognition_reservations WHERE namespace=?
-        AND state IN ('queued','identification_unknown','enrollment_pending') ORDER BY reservation_id LIMIT 20`).bind(profile.namespace).all<{reservation_id:string}>();
+        AND state IN ('queued','identification_unknown','enrollment_pending')
+        ORDER BY reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?) DESC,reservation_id LIMIT 20`)
+        .bind(profile.namespace,profile.namespace).all<{reservation_id:string}>();
       for(const r of rows.results) await ports.wake(r.reservation_id);
     },
   };

@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input } from "../design-system.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
@@ -24,6 +24,9 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
   </label>;
 }
 
+const checkEveryMs = 4_000, confirmationWindowMs = 5 * 60_000;
+const waitingAttempts = 6;
+
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
@@ -48,7 +51,23 @@ export function LiveOrder(props: {
   let stopped = false;
   let expires: ReturnType<typeof setTimeout> | undefined;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => { stopped = true; clearTimeout(expires); clearTimeout(quoteTimer); });
+  let nextCheck: ReturnType<typeof setTimeout> | undefined;
+  let checking: AbortController | undefined;
+  let checkingAutomatic = false;
+  let walletActive = false;
+  const stopChecking = (onlyAutomatic = false) => {
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
+    if (checking && (!onlyAutomatic || checkingAutomatic)) {
+      const active = checking;
+      checking = undefined;
+      checkingAutomatic = false;
+      active.abort();
+      if (!stopped) send({ type: "cancelled" });
+    }
+  };
+  createEffect(() => [props.handle, props.payer, props.community] as const, () => stopChecking());
+  onCleanup(() => { stopped = true; stopChecking(); clearTimeout(expires); clearTimeout(quoteTimer); });
 
   function watchQuote(deadline: number) {
     if (stopped) return;
@@ -72,23 +91,40 @@ export function LiveOrder(props: {
     setOrder("loading");
     void read();
   }
-  async function verify() {
+  async function verify(attempt = 1, deadline?: number, automatic = false) {
     const previous = view();
-    if (!previous || previous.checking) return;
+    if (stopped || !previous || previous.checking || (automatic && walletActive)) return;
+    clearTimeout(nextCheck);
+    nextCheck = undefined;
     clearTimeout(expires);
-    send({ type: "verify" });
+    const controller = new AbortController();
+    const { signal } = controller;
+    checking = controller;
+    checkingAutomatic = automatic;
+    send({ type: "verify", automatic });
     try {
-      const result = await props.client.confirm(props.handle, previous.recorded);
-      if (stopped) return;
+      const result = await props.client.confirm(props.handle, previous.recorded, signal);
+      if (stopped || signal.aborted) return;
       props.current();
+      if (checking === controller) { checking = undefined; checkingAutomatic = false; }
       send({ type: "verified", result });
       if (result.phase === "released") props.released?.();
       else if (result.validUntilMs) {
         expires = setTimeout(() => send({ type: "stale", result }),
           Math.max(0, result.validUntilMs - Date.now()));
       }
+      if (stopped || signal.aborted || walletActive) return;
+      if (result.phase === "waiting" && attempt < waitingAttempts) {
+        nextCheck = setTimeout(() => void verify(attempt + 1, deadline, true), checkEveryMs);
+      } else if (result.phase === "confirming" || result.phase === "preparing") {
+        // Both phases share one window, starting when the server sees the purchase.
+        const now = Date.now(), until = deadline ?? now + confirmationWindowMs;
+        if (now < until)
+          nextCheck = setTimeout(() => void verify(attempt + 1, until, true), Math.min(checkEveryMs, until - now));
+      }
     } catch (failure) {
-      if (stopped) return;
+      if (stopped || signal.aborted) return;
+      if (checking === controller) { checking = undefined; checkingAutomatic = false; }
       const status = failure instanceof CheckoutUnavailable ? failure.status : 0;
       const message = status === 401 || status === 403
         ? "Sign in again to verify this purchase."
@@ -135,6 +171,8 @@ export function LiveOrder(props: {
               <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
                 submitted={(tx, sent) => send({ type: "submitted", tx, sent })}
                 receipt={(outcome, tx) => send({ type: "receipt", outcome, tx })}
+                onWalletAction={() => stopChecking(true)}
+                onWalletActive={active => { walletActive = active; }}
                 open={!!view()?.open} canPay={!!view()?.canPay} canCheck={!!view()?.canCheck}
                 canReview={!!view()?.canReview}
                 client={props.client} current={props.current} />

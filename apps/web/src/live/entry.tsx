@@ -41,6 +41,7 @@ import {
   type CommunityFeed,
   type CommunitySessionView,
 } from "./api.ts";
+import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
 import { DancePublicationAvailable } from "../dance/publication-context.ts";
@@ -868,6 +869,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly avatarUrl?: string;
     readonly coverUrl?: string;
     readonly posts?: unknown;
+    readonly livePosts?: unknown;
   }
   function isValidFeedPosts(value: unknown): value is CommunityFeed["posts"] {
     return (
@@ -1015,11 +1017,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         throw new IdentityValidationError(
           "This is not the live community. Open its canonical address.",
         );
-      posts = {
-        schema: "pirate.community-feed/1",
-        communityId: config.communityId,
-        posts: community.posts,
-      };
+      posts = openingFeed(config.communityId, community.posts, community);
     } else {
       const rawFeed = await get<CommunityFeed>("/api/feed", opening() ? firstRead : undefined);
       if (
@@ -1033,11 +1031,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         throw new IdentityValidationError(
           "The published feed does not match this community.",
         );
-      posts = {
-        schema: "pirate.community-feed/1",
-        communityId: config.communityId,
-        posts: rawFeed.posts,
-      };
+      posts = openingFeed(config.communityId, rawFeed.posts, rawFeed);
     }
     if (gen !== bootGeneration) return;
     const switched =
@@ -1934,6 +1928,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           <LazyHomeFeed
             communityId={communityId}
             songs={feed()?.posts ?? []}
+            livePosts={feed()?.livePosts}
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}

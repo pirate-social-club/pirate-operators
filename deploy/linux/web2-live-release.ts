@@ -350,6 +350,11 @@ export function applyWeb2LiveToGraph(
 }
 
 export type Web2LiveOptIn = Extract<Web2LivePolicySelection, { enabled: true }>;
+export type Web2PaidLive = Extract<Web2LiveOptIn, { paidOwner: string }>;
+
+export function selectsPaidLive(live: Web2LivePolicySelection | undefined): live is Web2PaidLive {
+  return Boolean(live?.enabled) && Object.hasOwn(live!, "paidOwner");
+}
 
 export function liveUpgradeOrigins(prior: Web2RuntimeBindingPolicy, live: Web2LiveOptIn) {
   validateWeb2LivePolicy(live);
@@ -365,8 +370,10 @@ export function liveUpgradeOrigins(prior: Web2RuntimeBindingPolicy, live: Web2Li
 export function validateLiveTarget(
   policy: Pick<Web2RuntimeBindingPolicy, "generation" | "live" | "liveClient" | "graph" | "target">,
 ) {
-  if (policy.live?.enabled && Object.hasOwn(policy.live, "paidOwner")) {
-    assert(policy.generation === 1 && !policy.liveClient, "web2_live_paid_fresh_only");
+  if (selectsPaidLive(policy.live)) {
+    // A successor carries the selection forward only under a signed commitment.
+    assert((policy.generation === 1 || Object.hasOwn(policy.target, "livePolicyDigest")) && !policy.liveClient,
+      "web2_live_paid_fresh_only");
     const clock = policy.graph.maintenanceConfiguration as { intervalSeconds?: unknown } | undefined;
     assert(clock?.intervalSeconds === 60, "web2_live_paid_requires_60s");
     validateWeb2LivePolicy(policy.live);
@@ -386,10 +393,12 @@ export function validateLiveTarget(
 }
 
 /** An older Live installation may predate target commitments. Require its
- * signed, admitted release to prove the same selection before signing again. */
+ * signed, admitted release to prove the same selection before signing again.
+ * A paid commitment never stands alone: the installed release must match it. */
 export async function verifyLiveSigningPolicy(policy: Web2RuntimeBindingPolicy, trust: TrustAnchor) {
   validateLiveTarget(policy);
-  if (!policy.live?.enabled || policy.generation === 1 || policy.target.livePolicyDigest) return;
+  const paid = selectsPaidLive(policy.live);
+  if (!policy.live?.enabled || policy.generation === 1 || (policy.target.livePolicyDigest && !paid)) return;
   try {
     const admission = verifyRecord(
       await readPrivateJSON<SignedRecord<Web2HostAdmission>>(policy.currentAdmissionFile), trust,
@@ -398,13 +407,17 @@ export async function verifyLiveSigningPolicy(policy: Web2RuntimeBindingPolicy, 
       join(policy.bindingDirectory, "web2-launch.json"), 16 * 1024 ** 2,
     );
     const release = verifyRecord(launch.release, trust);
+    // The runner replaces the admission just before the launch record. After a
+    // crash between them the launch still holds the predecessor's release.
+    const promoting = paid && admission.generation === policy.generation &&
+      launch.minimumGeneration === policy.generation - 1;
     assert(admission.schema === "pirate.linux-web2-host-admission/1" &&
       admission.installationId === policy.installationId && admission.hostFingerprint === policy.hostFingerprint &&
       (admission.generation === policy.generation - 1 || admission.generation === policy.generation) &&
-      launch.schema === "pirate.linux-web2-launch/1" && launch.minimumGeneration === admission.generation &&
+      launch.schema === "pirate.linux-web2-launch/1" && (promoting || launch.minimumGeneration === admission.generation) &&
       launch.currentAdmissionFile === policy.currentAdmissionFile &&
       release.schema === "pirate.complete-linux-web2-release/1" &&
-      release.artifactDigest === admission.releaseArtifactDigest &&
+      (promoting || release.artifactDigest === admission.releaseArtifactDigest) &&
       release.graph.installationId === policy.installationId &&
       release.graph.durableScope === policy.graph.durableScope);
     requireLiveGraph(policy, release.graph);
@@ -416,9 +429,15 @@ export async function verifyLiveSigningPolicy(policy: Web2RuntimeBindingPolicy, 
 export function requireLiveContinuity(prior: Web2RuntimeBindingPolicy, next: Web2RuntimeBindingPolicy) {
   validateLiveTarget(prior);
   validateLiveTarget(next);
-  // A paid ledger currently has no registered successor migration profile.
-  for (const selection of [prior.live, next.live]) {
-    assert(!selection?.enabled || !Object.hasOwn(selection, "paidOwner"), "web2_live_paid_fresh_only");
+  // Stored purchases are keyed to one owner, host, writer and feed. Nothing can
+  // enter, leave or change paid Live; a successor only carries it forward.
+  if (selectsPaidLive(prior.live) || selectsPaidLive(next.live)) {
+    assert(selectsPaidLive(prior.live) && selectsPaidLive(next.live), "web2_live_paid_fresh_only");
+    assert(next.generation > prior.generation &&
+      profileDigest(next.live) === profileDigest(prior.live) &&
+      profileDigest(next.graph.allowedOrigins) === profileDigest(prior.graph.allowedOrigins),
+      "web2_live_selection_changed");
+    return;
   }
   if (!prior.live?.enabled && next.live?.enabled) {
     assert(next.target.livePolicyDigest &&
@@ -459,7 +478,7 @@ function sanitizePrivateFileError(error: unknown): Error {
   return new Error("web2_live_secret_file_unreadable");
 }
 
-async function readPrivateSecretText(path: string, maxBytes: number): Promise<string> {
+export async function readPrivateSecretText(path: string, maxBytes: number): Promise<string> {
   let handle: Awaited<ReturnType<typeof privateFile>>;
   try {
     handle = await privateFile(path, maxBytes);

@@ -15,23 +15,27 @@ type Purchase =
   | { kind: "seen" | "missing" | "recorded"; tx: string }
   | { kind: "released"; tx?: string };
 
-type Check =
-  | { kind: "idle" | "checking" | "stale" }
+type LastCheck =
+  | { kind: "idle" | "stale" }
   | { kind: "verified"; result: Observation }
   | { kind: "failed"; message: string };
 
+type InFlight = "manual" | "auto";
+
 export interface PaymentState {
   purchase: Purchase;
-  check: Check;
+  last: LastCheck;
+  inFlight?: InFlight;
   quote: "open" | "expired";
 }
 
 type Event =
   | { type: "submitted"; tx?: string; sent?: boolean }
   | { type: "receipt"; outcome: ReceiptOutcome; tx: string }
-  | { type: "verify" }
+  | { type: "verify"; automatic?: boolean }
   | { type: "verified"; result: Observation }
   | { type: "failed"; message: string }
+  | { type: "cancelled" }
   | { type: "quoteExpired" }
   | { type: "stale"; result: Observation };
 
@@ -42,7 +46,8 @@ export function initialPayment(view: { phase: string; purchaseHash?: string }): 
       : view.purchaseHash
         ? { kind: "recorded", tx: view.purchaseHash }
         : { kind: "none" },
-    check: { kind: "idle" },
+    last: { kind: "idle" },
+    inFlight: undefined,
     quote: view.phase === "expired" || view.phase === "released" ? "expired" : "open",
   };
 }
@@ -98,15 +103,22 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       }
       return state;
     case "verify":
-      return { ...state, check: { kind: "checking" } };
+      // Keep the last verified answer visible during repeat checks without flicker.
+      return {
+        ...state,
+        last: state.last.kind === "verified" ? state.last : { kind: "idle" },
+        inFlight: event.automatic ? "auto" : "manual",
+      };
+    case "cancelled":
+      return state.inFlight === undefined ? state : { ...state, inFlight: undefined };
     case "failed":
-      return { ...state, check: { kind: "failed", message: event.message } };
+      return { ...state, last: { kind: "failed", message: event.message }, inFlight: undefined };
     case "quoteExpired":
       return { ...state, quote: "expired" };
     case "stale":
       // A queued timer from an earlier check cannot invalidate a newer result.
-      return state.check.kind === "verified" && state.check.result === event.result
-        ? { ...state, check: { kind: "stale" } }
+      return state.last.kind === "verified" && state.last.result === event.result
+        ? { ...state, last: { kind: "stale" } }
         : state;
     case "verified": {
       const { result } = event;
@@ -131,7 +143,8 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       }
       return {
         purchase,
-        check: { kind: "verified", result },
+        last: { kind: "verified", result },
+        inFlight: undefined,
         quote: result.phase === "expired" || result.phase === "released" ? "expired" : state.quote,
       };
     }
@@ -147,11 +160,11 @@ const messages: Record<Observation["phase"], string> = {
   ready: "Storage is ready.",
 };
 
-export function paymentView({ purchase, check, quote }: PaymentState) {
-  const result = check.kind === "verified" ? check.result : undefined;
+export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
+  const result = last.kind === "verified" ? last.result : undefined;
   const open = quote === "open" && purchase.kind === "none";
-  const error = check.kind === "failed" ? check.message
-    : check.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
+  const error = last.kind === "failed" ? last.message
+    : last.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
   const message = () => {
     if (purchase.kind === "submitted") {
       if (purchase.display.source === "server") {
@@ -178,6 +191,8 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
     if (purchase.kind === "recorded") return "Purchase recorded. Don’t pay again.";
     return "";
   };
+  const checking = inFlight !== undefined;
+  const manualChecking = inFlight === "manual";
   const canCheckReceipt = purchase.kind === "submitted" && Boolean(purchase.tx) &&
     purchase.receipt !== "mined" && purchase.receipt !== "reverted";
   return {
@@ -185,10 +200,10 @@ export function paymentView({ purchase, check, quote }: PaymentState) {
     tx: purchase.kind === "none" ? undefined : purchase.tx,
     recorded: purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined,
     ready: result?.phase === "ready" ? result : undefined,
-    checking: check.kind === "checking",
+    checking,
     showReview: open || purchase.kind === "submitted",
-    canPay: open && check.kind !== "checking" && !error,
-    canCheck: ((open && !error) || canCheckReceipt) && check.kind !== "checking",
+    canPay: open && !manualChecking && !error,
+    canCheck: ((open && !error) || canCheckReceipt) && !manualChecking,
     canReview: open || (quote === "open" && canCheckReceipt),
     open,
   };

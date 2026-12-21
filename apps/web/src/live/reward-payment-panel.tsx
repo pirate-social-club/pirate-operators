@@ -1,6 +1,10 @@
 import { createSignal, For, Show } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
-import { dollars, signRewardPayment } from "./reward-wallet.ts";
+import {
+  dollars,
+  RewardWalletAccountError,
+  signRewardPayment,
+} from "./reward-wallet.ts";
 import type { RewardPayment } from "../../../../packages/rewards/contracts.ts";
 import type { RewardsData } from "./rewards-data.ts";
 export interface RewardSelection {
@@ -22,6 +26,7 @@ export function RewardPaymentPanel(props: {
     if (!selected) return;
     const { payment, action } = selected,
       attemptId = crypto.randomUUID();
+    let keepReview = false;
     try {
       const result = await (props.sign ?? signRewardPayment)(
         payment,
@@ -44,8 +49,11 @@ export function RewardPaymentPanel(props: {
             ? "Checking the account's payment proof."
             : "Wallet response is uncertain. Check the account proof, retry this guarded payment, or cancel its nonce through the wallet.",
       );
+    } catch (error) {
+      keepReview = error instanceof RewardWalletAccountError;
+      throw error;
     } finally {
-      props.onSelect(null);
+      if (!keepReview) props.onSelect(null);
     }
   }
   const active = (p: RewardPayment) =>
