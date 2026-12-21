@@ -11,7 +11,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
-import { canonical, CommunityError, insist } from "../../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import { web2PublishingActivationBody, web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
@@ -32,6 +32,7 @@ import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
+import { acceptImport, firstImport } from "./web2-attended-import.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
@@ -384,6 +385,17 @@ export async function createProductionWeb2BootstrapInputs(
       managedProfileGeneration?: number;
     }
     let managedLate: ManagedLate | undefined;
+    const checkCustody = (inputs: InstalledWeb2ManagedServiceInputs) => {
+      const registration = verifyRecord(inputs.registration, inputs.serviceTrust);
+      insist(registration.custody?.keyReference === custodyBinding.keyReference &&
+        registration.custody.generation === custodyBinding.generation &&
+        registration.custody.installationId === custodyBinding.installationId &&
+        typeof registration.custody.publisher === "string" &&
+        registration.custody.publisher.toLowerCase() === custodyBinding.publisher &&
+        canonical(policyDocument(parsePolicyDocument(inputs.publisherPolicy))) === canonical(policyDocument(policy)),
+        "managed_installed_custody_changed", 409);
+      return registration;
+    };
     const loadManaged = async (): Promise<ManagedLate> => {
       let record: SignedRecord<InstalledWeb2ManagedServiceInputs>;
       try { record = await managedRecord(); }
@@ -393,15 +405,7 @@ export async function createProductionWeb2BootstrapInputs(
       }
       const bytes = canonical(record);
       if (managedLate?.bytes === bytes) return managedLate;
-      const inputs = verifyRecord(record, cfg.managedInputsTrust),
-        registration = verifyRecord(inputs.registration, inputs.serviceTrust);
-      insist(registration.custody?.keyReference === custodyBinding.keyReference &&
-        registration.custody.generation === custodyBinding.generation &&
-        registration.custody.installationId === custodyBinding.installationId &&
-        typeof registration.custody.publisher === "string" &&
-        registration.custody.publisher.toLowerCase() === custodyBinding.publisher &&
-        canonical(policyDocument(parsePolicyDocument(inputs.publisherPolicy))) === canonical(policyDocument(policy)),
-        "managed_installed_custody_changed", 409);
+      const inputs = verifyRecord(record, cfg.managedInputsTrust), registration = checkCustody(inputs);
       const managed = await openManaged(record);
       managedLate = { bytes, grant: managed.managedGrant, registration,
         managedProfileHash: inputs.managedProfileHash, managedProfileGeneration: inputs.managedProfileGeneration };
@@ -626,7 +630,31 @@ export async function createProductionWeb2BootstrapInputs(
       return { ...loaded, plan: original.plan };
     };
     const grants: ManagedOwnerGrantPort = legacy?.managedGrant ?? {
-      prepare: (scope, draft) => requireExactOriginal(draft).then(({ grant }) => grant.prepare(scope)),
+      async prepare(scope, draft) {
+        // Only first-generation installation may import. Existing managed
+        // inputs, renewals and reconciliation keep the original read path.
+        if (policyCustody && bindingPolicy.generation === 1) {
+          const staged = await firstImport({
+            managedInputsFile: cfg.managedInputsFile, inputsTrust: cfg.managedInputsTrust,
+          }, cfg.installationId);
+          if (staged) {
+            const { request: { receiver }, r, body } = staged;
+            checkCustody(body);
+            insist(canonical(scope) === canonical(r.scope), "managed_scope_changed", 409);
+            const original = await consumedOriginal(draft);
+            insist(original.plan?.generation === 1 && canonicalDigest(original.plan) === receiver.planDigest &&
+              original.transactionHash.toLowerCase() === receiver.registrationHash &&
+              hashJson(original.draft.configuration) === r.configurationSha256 &&
+              canonical(original.draft.deployment) === canonical(r.deployment),
+              "web2_original_installation_changed", 409);
+            const actual = await publisherProof.selected();
+            insist(actual.custodyBindingDigest === r.custody.custodyBindingDigest, "managed_custody_changed", 409);
+            await acceptImport(staged, lease, channel.attestImport);
+          }
+        }
+        const { grant } = await requireExactOriginal(draft);
+        return grant.prepare(scope);
+      },
       attach: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.attach(digest)),
       reconcile: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.reconcile(digest)),
     };

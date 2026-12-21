@@ -44,6 +44,54 @@ Initialization requires empty fresh tables, tests native batch rollback on both 
 
 ## Delivery and Approval 3
 
+### One attended session on a fresh host
+
+Choose the delivery method before starting the key agent. The attended path requires a first-generation binding policy with `publisherCustody`, one consumed registration, one live Wizard session and a key agent configured for attended import. The operator still verifies the registration, disarm, provider, reviewed contract and signed packet. The browser never handles a credential or a signed packet. Use the direct browser Wizard. The optional desktop handoff driver still requires a stop receipt. For that driver or installations without this configuration, use stopped-host delivery below.
+
+Before the agent starts, generate a fresh 32-byte random value on the host. Encode it as base64url without padding or a newline. Keep the 43-byte file in the agent's private key directory outside captured roots. Run this once as the service user with `CREDENTIAL_FILE` set to a vacant absolute path and `RELEASE` to the verified release root.
+
+```sh
+"$RELEASE/toolchain/node" --input-type=module - "$CREDENTIAL_FILE" <<'JS'
+import { randomBytes } from "node:crypto";
+import { open } from "node:fs/promises";
+const f = await open(process.argv[2], "wx", 0o600);
+try {
+  await f.writeFile(randomBytes(32).toString("base64url"));
+  await f.sync();
+} finally { await f.close(); }
+JS
+```
+
+Add a fourth entry in the persistent agent's `keys` list. Set `ref` to `service-auth`, `generation` to `1`, `path` to that absolute file and `bytes` to `43`. Include `attended` with `managedInputsFile` and `inputsTrust` copied from the verified service's `managedInputsFile` and `managedInputsTrust`. Omitting `attended` would create an ordinary active key. Check this configuration before starting the agent. The key stays unavailable to the service until it verifies the initial handoff.
+
+Keep the original tunnel, agent and paired Wizard running. After confirming the consumed registration and disarm, provide the service issuer only the credential reference, generation and file SHA-256 with a `0x` prefix. Keep the private bytes on the host. Complete the package, deployment, initialization and seal above. Transfer the original packet privately.
+
+Create a private receiver file matching `AttendedReceiver` in `deploy/linux/web2-attended-import.ts`. Use schema `pirate.attended-managed-import/1`, the host `installationId`, `managedInputsFile` and `inputsTrust` from the host above, and the approved registration's `credential` object and `registrationHash` transaction hash. Set `planDigest` to the 64 hexadecimal characters of the verified original host plan digest and `sealDigest` to the operator's seal result. Review the full file against independent host records and the operator's release before approving its `hashJson` as `RECEIVER_COMMITMENT`. Never copy a stopped-service attestation into this file.
+
+Run the private receiver command on the host with absolute paths and the approved digests. It stages the signed packet without attaching a grant or releasing the credential.
+
+```sh
+"$RELEASE/toolchain/node" --import "$RELEASE/toolchain/node_modules/tsx/dist/loader.mjs" \
+  "$RELEASE/source/deploy/linux/web2-managed-delivery-cli.ts" \
+  --action stage-attended --config "$RECEIVER" --commitment "$RECEIVER_COMMITMENT" \
+  --packet "$PACKET" --seal-digest "$SEAL_DIGEST"
+```
+
+In the original Wizard, review the roles and prepare publishing for the approved owner. This action checks the consumed registration and selected scope against the host plan and signed service inputs. It admits only the matching packet through the existing agent. When the Wizard shows the owner request, collect the delivery receipt on the host.
+
+```sh
+"$RELEASE/toolchain/node" --import "$RELEASE/toolchain/node_modules/tsx/dist/loader.mjs" \
+  "$RELEASE/source/deploy/linux/web2-managed-delivery-cli.ts" \
+  --action read-attended --config "$RECEIVER" --commitment "$RECEIVER_COMMITMENT" \
+  --packet "$PACKET" --seal-digest "$SEAL_DIGEST"
+```
+
+This local command compares the retained files with the approved packet. Only the agent verifies the proof when the service asks to use the role. Confirm that the Wizard shows the matching owner request. Verify the response against the original packet, service record and credential. On this path `handbackDigest` is the reviewed attended receiver commitment. It makes no assertion about process exit. Preserve the response privately as `delivery.json` in the operator state directory. Keep the local request and proof alongside the installed inputs for the life of the agent. Proceed to owner approval below.
+
+An interrupted stage may be checked with the identical command and original approval. If the Wizard lost the reply, inspect its original selection and any receipt first. A mismatch, pending effect, unexpected link or changed session requires reconciliation. Keep the old records intact. Never switch delivery methods, rotate the key or repeat a signature to work around an uncertain result.
+
+### Stopped-host delivery
+
 Stop the verified service and agent and check exit, released leases and settled effects. Prepare the reviewed host handback JSON with `schema` set to `pirate.managed-install-handback/1`, `installationId`, `serviceStopped`, `agentStopped` and `leaseReleased` set to true after observation, and `evidenceDigest` pinning the stop evidence. The receiver checks this operator attestation. It does not stop processes.
 
 Transfer the packet to the host. Stage the exact installation credential separately in the approved private channel without a trailing newline. Set the receiver config per `Recipient` in `harness/managed-install-host.ts`. Pin the installation, trusted input issuer, `stopped`, `handbackFile`, `handbackDigest` from `hashJson` of that file's object, the registered credential reference, generation and digest in `credential`, private `source` and the exact agent `credentialFile` and service `managedInputsFile` destinations. Set `RECEIVER_COMMITMENT` to the reviewed receiver object's `hashJson`.
@@ -63,6 +111,8 @@ An interruption can leave a temporary name linked to a destination. If a link re
 
 Preserve the successful JSON output privately as `delivery.json` in the operator state directory. Recheck both files, configure the exact fourth agent role and start the agent before restarting its dependent service.
 
+### Owner approval and attachment
+
 Use the Wizard to request the owner's native Approval 3. Only the Wizard attaches the grant. On uncertain replies reconcile the same selection there. Bring back the original host-signed `web2-publishing-activation.json` and matching `web2-publishing-activation-applied.json` from the verified running generation into the operator state directory. Verify the running container IDs and start times independently. The CLI checks the signed selection, plan and receipt plus the primary D1 attachment. It never repeats consent.
 
 ```sh
@@ -80,4 +130,4 @@ The writer requires Linux and `/usr/bin/flock` on a filesystem supporting exclus
 
 Preserve the package, encrypted state, journal and original commitment. Use a fresh authorized operator session for the same target and action. After any possible deployment dispatch, use `recover` for live readback only. A matching saved receipt keeps its original bytes and digest. An absent intent after uncertain dispatch, incomplete readback, conflicting records or either legacy lock path (`install-lock.json` or `deploy-intent.lock`) requires separate reconciliation. Leave every entry intact. Never infer ownership from a PID or elapsed time.
 
-Repeat `init` only against the original database pair and initialization evidence. Repeat `seal` with the approved signer path. An existing valid packet is reused. Delivery remains local to the stopped host under the same handback and exact-file checks above. Reconcile uncertain attachment in the Wizard. Renewal of operator access grants no new approval.
+Repeat `init` only against the original database pair and initialization evidence. Repeat `seal` with the approved signer path. An existing valid packet is reused. Use the original delivery method and preserve its distinct handoff evidence. Reconcile uncertain attachment in the Wizard. Renewal of operator access grants no new approval.

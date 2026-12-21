@@ -35,6 +35,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
+import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.ts";
 import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
 import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
 import type { RegisteredPlanPolicy } from "./web2-plan-signing.ts";
@@ -47,6 +48,7 @@ export interface Web2HostAgentKeyEntry {
   generation: number;
   path: string;
   bytes: number;
+  attended?: AttendedGate;
 }
 
 export interface Web2HostAgentSystemdConfig {
@@ -523,7 +525,7 @@ export async function resolveWeb2HostAgentConfig(
   const seenRefs = new Set<string>();
   const validatedKeys: Web2HostAgentKeyEntry[] = [];
   for (const entry of cfg.keys) {
-    exactKeys(entry, ["ref", "generation", "path", "bytes"], "web2_agent_keys_invalid");
+    exactKeys(entry, ["ref", "generation", "path", "bytes", ...(Object.hasOwn(entry, "attended") ? ["attended"] : [])], "web2_agent_keys_invalid");
     assert(
       typeof entry.ref === "string" &&
         entry.ref.length > 0 &&
@@ -545,7 +547,19 @@ export async function resolveWeb2HostAgentConfig(
     assert(!forbiddenIds.has(id.key) && !forbiddenPaths.has(id.real), "web2_agent_key_alias_refused");
     forbiddenIds.add(id.key);
     forbiddenPaths.add(id.real);
-    validatedKeys.push({ ref: entry.ref, generation: entry.generation, path: keyPath, bytes: entry.bytes });
+    if (Object.hasOwn(entry, "attended")) {
+      assert(entry.attended && policy.publisherCustody && entry.ref === "service-auth" &&
+        entry.generation === 1 && entry.bytes === 43, "web2_agent_keys_invalid");
+      await validateAttendedGate(entry.attended);
+      // The signed public inputs belong in service state. Only the role
+      // bytes above must live outside all captured service roots.
+      await assertDisjointFromRoots(entry.attended.managedInputsFile, [
+        controlDirectory, agentDirectory, web2SigningDirectory, ...forbiddenPaths,
+        ...cfg.keys.map(other => absPath(other.path)),
+      ]);
+    }
+    validatedKeys.push({ ref: entry.ref, generation: entry.generation, path: keyPath, bytes: entry.bytes,
+      ...(entry.attended ? { attended: entry.attended } : {}) });
   }
   if (policy.publisherCustody) {
     assert(

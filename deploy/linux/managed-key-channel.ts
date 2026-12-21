@@ -1,3 +1,4 @@
+import {verifyAttendedRole, type AttendedGate} from "./web2-attended-import.ts";
 import {keccak256, type Hex} from "viem";
 import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-signing.ts";
 import assert from "node:assert/strict";
@@ -130,7 +131,7 @@ export async function createManagedKeyClient(input:{socket:string; installationI
   const key=Buffer.from(input.authenticationKey);const expected=await lstat(input.socket);
   assert(expected.isSocket() && expected.uid===process.getuid!() && !(expected.mode&0o077));
   let disposed=false;
-  async function call(action:"key"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
+  async function call(action:"key"|"attest-import"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
     assert(!disposed);await input.lease.assertHeld();
     const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
@@ -153,6 +154,7 @@ export async function createManagedKeyClient(input:{socket:string; installationI
   }
   return {
     withSecret,
+    attestImport:(approval:Hex):Promise<string>=>call("attest-import","service-auth",1,approval),
     async withKey<T>(ref:string,generation:number,action:(key:Uint8Array)=>Promise<T>) {
       return withSecret(ref,generation,async key=>{assert(key.length===32);return action(key);});
     },
@@ -181,7 +183,7 @@ export async function createManagedKeyClient(input:{socket:string; installationI
  * bootstrap owner outside every backup root. No environment/key lookup. */
 export async function startManagedKeyAgent(input:{
   socket:string;directory:string;installationId:string;authenticationKey:Uint8Array;lease:OperationLease;
-  keys:ReadonlyArray<{ref:string;generation:number;path:string;bytes:number}>;signingKeyFile:string;trust:TrustAnchor;
+  keys:ReadonlyArray<{ref:string;generation:number;path:string;bytes:number;attended?:AttendedGate}>;signingKeyFile:string;trust:TrustAnchor;
   permittedProfileDigests:ReadonlySet<string>;
   /** Independent installed admission for Web2 issuer records. Absent refuses
    * every Web2 record; admission never lives in mutable backend JSON. */
@@ -234,12 +236,25 @@ export async function startManagedKeyAgent(input:{
     assert(nonces.size<10000,"key_agent_session_limit");nonces.add(r.nonce);
     await createJSON(input.directory,"used-"+hash(r.nonce),{installationId:r.installationId,nonce:r.nonce,expiresAt:r.expiresAt});
     let value:unknown;
-    if(r.action==="key") {
+    if(r.action==="key"||r.action==="attest-import") {
       const selected=input.keys.find(x=>x.ref===r.ref && x.generation===r.generation);assert(selected,"key_ref_denied");
       assert(Number.isSafeInteger(selected.bytes) && selected.bytes>0 && selected.bytes<=8192);
+      if(r.action==="attest-import") {
+        assert(selected.attended&&r.ref==="service-auth"&&r.generation===1&&typeof r.body==="string"&&
+          /^0x[0-9a-f]{64}$/.test(r.body),"key_ref_denied");
+      }
       const file=await privateFile(selected.path,8192);
-      const bytes=await file.readFile();await file.close();
-      try {assert(bytes.length===selected.bytes);value=bytes.toString("base64url");} finally {bytes.fill(0);}
+      const bytes=await file.readFile().finally(()=>file.close());
+      try {
+        assert(bytes.length===selected.bytes);
+        if(r.action==="attest-import") {
+          value=await verifyAttendedRole(selected.attended!,input.installationId,bytes,r.body);
+        } else {
+          if(selected.attended)await verifyAttendedRole(selected.attended,input.installationId,bytes);
+          value=bytes.toString("base64url");
+        }
+        await input.lease.assertHeld();
+      } finally {bytes.fill(0);}
     } else if(r.action==="sign-profile") {
       assert(r.ref==="profile" && r.body.installationId===input.installationId &&
         r.body.generation===r.generation && input.permittedProfileDigests.has(canonicalDigest(r.body.profile)),"profile_signing_denied");
