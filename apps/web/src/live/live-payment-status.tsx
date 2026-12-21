@@ -32,9 +32,8 @@ const messages = {
   ready: "Storage is ready.",
 };
 
-const checkAttempts = 6, checkEveryMs = 4_000;
-const unfinished = (phase: Observation["phase"]) =>
-  phase === "waiting" || phase === "confirming" || phase === "preparing";
+const checkEveryMs = 4_000, confirmationWindowMs = 4 * 60_000;
+const waitingAttempts = 6;
 
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
@@ -80,7 +79,7 @@ export function LiveOrder(props: {
     } finally { if (!stopped) setBusy(false); }
   }
   onSettled(() => { void read(); });
-  async function verify(attempt = 1) {
+  async function verify(attempt = 1, deadline?: number) {
     if (stopped || busy()) return;
     clearTimeout(nextCheck);
     clearTimeout(expires);
@@ -104,8 +103,15 @@ export function LiveOrder(props: {
           setError("Verify the purchase again to refresh the storage check.");
         }, Math.max(0, checked.validUntilMs - Date.now()));
       }
-      if (!signal.aborted && unfinished(checked.phase) && attempt < checkAttempts)
-        nextCheck = setTimeout(() => void verify(attempt + 1), checkEveryMs);
+      if (signal.aborted) return;
+      if (checked.phase === "waiting" && attempt < waitingAttempts) {
+        nextCheck = setTimeout(() => void verify(attempt + 1, deadline), checkEveryMs);
+      } else if (checked.phase === "confirming" || checked.phase === "preparing") {
+        // Both phases share one window, starting when the server sees the purchase.
+        const now = Date.now(), until = deadline ?? now + confirmationWindowMs;
+        if (now < until)
+          nextCheck = setTimeout(() => void verify(attempt + 1, until), Math.min(checkEveryMs, until - now));
+      }
     } catch {
       if (!signal.aborted) setError("Couldn’t verify this purchase. Only the host or payer can check it.");
     } finally { if (!stopped) setBusy(false); }

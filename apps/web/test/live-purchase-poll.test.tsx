@@ -92,19 +92,19 @@ test("one press follows a purchase to ready without offering payment again", asy
   expect(page.ready).not.toHaveBeenCalled();
 });
 
-test("an unfinished purchase is read six times in total for each press", async () => {
-  const page = await order("preparing");
+test("an unseen purchase is read six times in total for each press", async () => {
+  const page = await order("waiting");
   await page.verify();
   await page.pass(50_000);
   expect(page.reads.map(read => read.call)).toEqual(Array(6).fill(confirmation));
-  expect(page.text()).toMatch(/Preparing storage/);
+  expect(page.text()).toMatch(/No purchase found yet/);
   await page.verify();
   await page.pass(50_000);
   expect(page.reads).toHaveLength(12);
 });
 
 test("a press between reads replaces the pending one", async () => {
-  const page = await order("confirming");
+  const page = await order("waiting");
   await page.verify();
   await page.pass(3_000);
   await page.verify();
@@ -207,4 +207,31 @@ test("a release stops polling and refreshes the host once without reopening chec
   expect(page.text()).toMatch(/no longer covers a full replay/);
   expect(page.button("Open camera")).toBeUndefined();
   expect(page.button("Review wallet order")).toBeUndefined();
+});
+
+test("a purchase first seen on read six gets four minutes to become ready", async () => {
+  const waiting = Array<"waiting">(5).fill("waiting");
+  const confirming = Array<"confirming">(58).fill("confirming");
+  const page = await order(...waiting, ...confirming, "preparing", "ready");
+  await page.verify();
+  await page.pass(20_000);
+  expect(page.text()).toMatch(/Confirming payment/);
+  await page.pass(232_000);
+  expect(page.text()).toMatch(/Preparing storage/);
+  await page.pass(4_000);
+  expect(page.button("Open camera")).toBeDefined();
+  await page.pass(60_000);
+  expect(page.reads).toHaveLength(65);
+});
+
+test("preparation shares the confirmation deadline, including the last check", async () => {
+  const page = await order("confirming", "preparing");
+  await page.verify();
+  await page.pass(239_999);
+  expect(page.reads).toHaveLength(60);
+  await page.pass(1);
+  expect(page.reads).toHaveLength(61);
+  await page.pass(90_000);
+  expect(page.reads).toHaveLength(61);
+  expect(page.button("Verify purchase")?.disabled).toBe(false);
 });
