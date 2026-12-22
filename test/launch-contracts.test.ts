@@ -410,6 +410,27 @@ test("the signer signs only the reviewed unsigned hash, once", async (t) => {
   await assert.rejects(signer.signTransaction(tx), refused("launch_contract_signer_request"));
 });
 
+test("the signer opens the reviewed Infisical site and refuses any other form before a login", async (t) => {
+  const f = await setup(t), infisicalUrl = "https://eu.infisical.com";
+  Object.assign(f.inputs, { infisicalUrl });
+  assert.equal((await run(f, "send", await approve(f, await f.files(), "learning"))).state, "sent");
+  assert.deepEqual(f.signer.requests, [{ site: infisicalUrl, ...f.inputs.signerKey }]);
+
+  const bad = ["http://eu.infisical.com", "https://user:pass@eu.infisical.com", "https://eu.infisical.com/",
+    "https://eu.infisical.com/api", "https://eu.infisical.com?x=1", "https://eu.infisical.com#x", "HTTPS://eu.infisical.com",
+    "eu.infisical.com", "", null, 1];
+  const opens = f.signer.opens, rpc = () => assert.fail("no chain read is allowed");
+  for (const [index, value] of bad.entries()) {
+    await assert.rejects(f.openStore({
+      key: f.inputs.signerKey, infisicalUrl: value as string, rpcUrl: f.terms.learning.rpcUrl, unsignedHash: f.inputs.genesisHash,
+    }), refused("launch_contract_signer_site"));
+    Object.assign(f.inputs, { infisicalUrl: value });
+    const { learning } = await f.files(`bad-${index}`);
+    await assert.rejects(run(f, "prepare", learning, { ...f.ports, rpc }), refused("launch_contract_signer_site"));
+  }
+  assert.equal(f.signer.opens, opens);
+});
+
 test("two sends started together broadcast once, also from two reviews", async (t) => {
   const f = await setup(t), review = await prepared(f, await f.files(), "learning");
   const one = await reviewed(f, review);

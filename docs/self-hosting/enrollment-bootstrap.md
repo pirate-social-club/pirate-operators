@@ -39,8 +39,9 @@ by `verifyManagedDependencies` and still needs that preserved installation.
 Its files and digest are not rewritten. A fresh install cannot replace it, and
 new plans no longer select it. Preserve the original stack directories.
 
-Use the existing default `cf` login for the selected account and staging
-Infisical access for the existing state password under `/runner`. Disable
+Use an Infisical login that can read the existing state password and
+Cloudflare token under `/runner`. The command does not use a `cf` login. See the
+[token permissions](cloudflare-token-permissions.md). Disable
 core dumps and terminal recording. Set a private `TMPDIR` and keep all
 requests, output and state outside Git. Never supply credentials in a
 request, endpoint or command argument.
@@ -63,7 +64,9 @@ An ordinary request can add a [reviewed registrar revision](#reviewed-registrar-
 | `directory` | Absolute canonical path to a new empty operator-owned directory at mode 0700. Keep the request outside it. |
 | `prefix` | Fresh `pirate-` stack and Worker name. D1 uses the same name with `-hosted-db` appended. |
 | `accountId` | Reviewed account ID in lowercase hexadecimal. |
-| `projectId` | Staging Infisical project UUID. |
+| `projectId` | Infisical project UUID. |
+| `infisicalUrl` | Optional. Plain HTTPS origin of the Infisical site. The default is `https://app.infisical.com`. |
+| `infisicalEnvironment` | Optional. Lowercase environment slug. The default is `staging`. |
 | `registrarReference` | Existing key name for the later registration command. Bootstrap records this reference without reading its value. |
 | `policy` | Exact reviewed `pirate.hosted-enrollment-policy/1` document, with decimal strings for the deployment block and registrar revision. |
 | `rpcUrl` | Reviewed public HTTPS endpoint for MegaETH testnet 6343. |

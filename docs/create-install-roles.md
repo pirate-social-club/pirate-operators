@@ -13,7 +13,7 @@ Run `harness/create-install-roles.ts` once on the operator machine before prepar
 
 ## Before creating keys
 
-Use a reviewed checkout with the root and Wizard dependencies available from their matching lockfiles. Use the operator's verified CLI profile on `https://app.infisical.com`. The command fixes the environment to `staging`, as does the bootstrap launcher. Confirm the intended project and folder, list, create and read permissions, and whether a policy can hold new names for approval. A pending request could be approved later.
+Use a reviewed checkout with the root and Wizard dependencies available from their matching lockfiles. Use the operator's verified CLI profile on the plan's Infisical site. The plan selects the site and environment. Without those fields they are `https://app.infisical.com` and `staging`. The bootstrap launcher takes both from its own deployment plan, and they must agree. Confirm the intended project and folder, list, create and read permissions, and whether a policy can hold new names for approval. A pending request could be approved later.
 
 The [Infisical Create reference](https://infisical.com/docs/api-reference/endpoints/secrets/create) documents `POST /api/v4/secrets/{secretName}`. It takes `projectId`, `environment`, `secretPath`, `type` and `secretValue`. A successful creation returns HTTP 200 with `secret.secretKey` and a numeric `secret.version`. The [v4 response schema](https://github.com/Infisical/infisical/blob/e8e46f64f1e4303546ece90dc64a781667319040/backend/src/server/routes/v4/secret-router.ts#L492-L552) also allows an approval response. The command refuses that response. It requires the requested name and version 1, then independently checks the stored value and version through the SDK.
 
@@ -24,6 +24,8 @@ The role command does not supply a helper for decoding signing keys. Before crea
 ## Prepare the plan
 
 Save a private `0600` file at the absolute path `ROLE_PLAN`. Replace the placeholders with the reviewed IDs. The prefix and the two project IDs must agree with the later deployment plan. Use a new prefix, new secret names and two distinct issuer IDs. All four locations must be in the first project's existing `/services/<prefix>/bootstrap` folder or its subfolders. The automation project must be different. No role goes there.
+
+To use another Infisical site or environment, add `siteUrl` and `environment` to the plan. `siteUrl` must be a plain HTTPS origin such as `https://eu.infisical.com`, without a trailing slash, path, query, fragment or credentials. `environment` is the lowercase slug, such as `production`. Both are part of the approved digest. A plan without them keeps its earlier digest.
 
 ```json
 {

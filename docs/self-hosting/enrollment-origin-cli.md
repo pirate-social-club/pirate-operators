@@ -24,9 +24,10 @@ registrar revision and no funder binding. A previous custom staging wrapper,
 a missing stack or an exhausted registrar needs separate provisioning.
 Never copy an earlier community's approval or change the D1 history.
 
-Use the existing default `cf` login for the reviewed account and the
-Infisical CLI login for staging. The operator reads the state protection
-reference from `/runner`. Only a new arm reads the registrar reference from
+Use the Infisical CLI login for the site and environment in the request.
+The command reads the state protection reference and the Cloudflare token
+from `/runner`. It does not use a `cf` login. See the
+[token permissions](cloudflare-token-permissions.md). Only a new arm reads the registrar reference from
 `/services/hosted-enrollment`. The command checks the signer against the
 policy. Keep all credentials, account data and receipts outside Git. Disable
 core dumps and terminal recording. Use a private canonical directory for
@@ -38,7 +39,7 @@ Prepare a private, operator-owned JSON request with these four fields.
 | --- | --- |
 | `deployment` | Absolute path of the installed stock package directory containing `alchemy.run.ts` and `.alchemy/state`. |
 | `journal` | Absolute path of a separate empty directory with mode 0700. Reuse this path on every subsequent invocation. |
-| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. |
+| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. Optional `infisicalUrl` (a plain HTTPS origin) and `infisicalEnvironment` (a lowercase slug) default to `https://app.infisical.com` and `staging`. A value given here is part of the review digest. The bootstrap receipt includes them when its request did. |
 | `selection` | Object with `hostInstallationId`, `trust`, `hostPolicy` and `preparation` as described below. |
 
 Use the host provisioning installation ID and its independently trusted

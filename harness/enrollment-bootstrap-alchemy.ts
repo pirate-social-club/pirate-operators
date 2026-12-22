@@ -1,5 +1,5 @@
 // Single-use operator process. Mirrors enrollment-origin-alchemy's SDK and
-// custody boundaries. Only the state password is read from staging.
+// custody boundaries. Only the state password and runner token are read.
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -7,6 +7,7 @@ import { isDeepStrictEqual as same } from "node:util";
 import { createPublicClient, http } from "viem";
 import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import { canonical, CommunityError, hashJson, hashText, insist, object } from "../packages/community/common.ts";
+import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { managedCustody } from "./enrollment-origin-alchemy.ts";
@@ -145,7 +146,8 @@ export async function nativeTransport(
   const { accountId, projectId, prefix } = scope;
   const clean = operatorEnvironment(process.env);
   insist(clean.PATH && clean.TMPDIR, "operator_environment_required");
-  const custody = await (ports?.openCustody ?? managedCustody)(projectId, clean);
+  const custody = await (ports?.openCustody ?? managedCustody)(projectId, clean,
+    infisicalTarget(scope.infisicalUrl, scope.infisicalEnvironment));
   const access = await runnerCloudflareToken(
     { projectId, accountId, env: clean, custody },
     ports,

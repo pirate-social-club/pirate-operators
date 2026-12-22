@@ -8,6 +8,7 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
+import { infisicalEnvironment, infisicalUrl } from "../packages/community/infisical-target.ts";
 import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
 import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunityPackage } from "./managed-package.ts";
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
@@ -24,6 +25,9 @@ export interface Scope {
   registrarReference: string;
   prefix: string;
   rpcUrl: string;
+  /** Present only when the request names them. */
+  infisicalUrl?: string;
+  infisicalEnvironment?: string;
 }
 export interface BootstrapTransport {
   state: string;
@@ -34,13 +38,18 @@ export interface BootstrapTransport {
   originAbsent(origin: string): Promise<void>;
   create(deployment: string, pkg: StockPackage, authorize: (snapshot: unknown, output: OutputGuards) => Promise<void>): Promise<void>;
   origin(deployment: string, target: Omit<OriginPorts["target"], "prefix"> &
-    Pick<Scope, "projectId" | "registrarReference">): Promise<Pick<OriginPorts, "inspect" | "query">>;
+    Pick<Scope, "projectId" | "registrarReference" | "infisicalUrl" | "infisicalEnvironment">): Promise<Pick<OriginPorts, "inspect" | "query">>;
 }
 
 function parse(input: unknown) {
   const v = object(input);
   const staging = v.profile === "fresh-staging";
-  exact(v, [...(staging ? ["profile"] : []), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway",
+  // An absent field stays absent, so the plan ID of an earlier request is unchanged.
+  const infisical = {
+    ...("infisicalUrl" in v ? { infisicalUrl: infisicalUrl(v.infisicalUrl) } : {}),
+    ...("infisicalEnvironment" in v ? { infisicalEnvironment: infisicalEnvironment(v.infisicalEnvironment) } : {}),
+  };
+  exact(v, [...(staging ? ["profile"] : []), ...Object.keys(infisical), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway",
     ...(staging ? [] : reviewedNames(v))]);
   const directory = text(v.directory), prefix = text(v.prefix);
   const accountId = text(v.accountId), projectId = text(v.projectId), registrarReference = text(v.registrarReference);
@@ -68,7 +77,7 @@ function parse(input: unknown) {
       !url.search && !url.hash && raw.length <= 2048, "bootstrap_endpoint_invalid");
   }
   insist(configurationGateway.endsWith("/"), "bootstrap_gateway_invalid");
-  const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl };
+  const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl, ...infisical };
   const identity = managedFreshStackIdentity({ prefix, packageProfile: "hosted-enrollment",
     planId: hashJson({ request: v, stage: "managed" }), state: { stack: prefix, store: "pirate-encrypted-local" } });
   return { scope, policy, identity, configurationGateway, staging, reviewed };

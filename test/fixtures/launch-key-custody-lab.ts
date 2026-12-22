@@ -56,7 +56,7 @@ async function temporaryTree(t: TestContext) {
 }
 
 /** "private" makes a new folder for this test and removes it afterwards. */
-export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs") {
+export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs", target?: { siteUrl: string; environment: string }) {
   const files = await privateFiles(t), parent = files.path("memory");
   if (place === "private") await mkdir(parent, { mode: 0o700 });
   const folder = join(place === "private" ? parent : "/dev/shm", "pirate-launch-signing"), keyFile = join(folder, "key.der");
@@ -66,7 +66,7 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
 
   const service = disposableIssuer("synthetic-service"), inputs = disposableIssuer("synthetic-inputs");
   const at = (secretName: string) => ({ secretPath: bootstrap, secretName });
-  const plan = { schema: "pirate.install-role-plan/2", prefix: "pirate-synthetic", projectId: project, automationProjectId: automation,
+  const plan = { schema: "pirate.install-role-plan/2", prefix: "pirate-synthetic", projectId: project, automationProjectId: automation, ...target,
     roles: { managedInputs: { ...at("MANAGED_INPUTS_KEY"), keyId: inputs.trust.keyId },
       serviceIssuer: { ...at("SERVICE_ISSUER_KEY"), keyId: service.trust.keyId },
       moderationSigner: at("MODERATION_KEY"), recognitionSigner: at("RECOGNITION_KEY") } };
@@ -84,7 +84,7 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
   let count = 0;
   async function prepare(command: string, args: string[], stored: Partial<typeof keys> = {}, limits?: Lab["limits"]) {
     const store = await files.save(`store-${++count}.json`, Object.fromEntries(Object.entries({ ...keys, ...stored })
-      .map(([name, value]) => [JSON.stringify([project, "staging", bootstrap, name]), value])));
+      .map(([name, value]) => [JSON.stringify([project, target?.environment ?? "staging", bootstrap, name]), value])));
     return { store, env: command === "seal" ? machineEnv : loginEnv,
       argv: [join(tree, "test/fixtures/launch-key-custody-driver.ts"),
         JSON.stringify({ store, parent: place === "private" ? parent : null, limits }), command, ...pins, ...args] };
@@ -109,17 +109,18 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
   }
 
   /** Case 1 for seal. The stand-in leaves its own child running. */
-  async function sealSucceeds() {
-    const success = await sealArgs("success"), result = await run("seal", success.args);
+  async function sealSucceeds(stated: string[] = []) {
+    const success = await sealArgs("success"), result = await run("seal", [...success.args, ...stated]);
     assert.equal(result.stderr, "");
     assert.equal(result.stdout, receipt("seal", "managedInputs", sealDigest));
     const { pids, env, ...seen } = JSON.parse(await readFile(success.log, "utf8"));
     assert.deepEqual(seen, { action: "seal", commitment: success.commitment, project: automation, signer: keyFile,
+      site: target?.siteUrl ?? "https://app.infisical.com", environment: target?.environment ?? "staging",
       keySha256: sha256(inputs.der), fileMode: 0o600, folderMode: 0o700 });
     assert.deepEqual(env, ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET", "PATH"]);
     for (const pid of pids) assert.equal(await running(pid), false);
     assert(await missing(folder));
-    assert.deepEqual(await opened(result.store), openedWithLogin);
+    assert.deepEqual(await opened(result.store), { ...openedWithLogin, ...(target ? { site: target.siteUrl } : {}) });
   }
 
   /** Case 4. SIGHUP is what a closed terminal sends. No real terminal is used. */

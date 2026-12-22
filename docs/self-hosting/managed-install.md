@@ -46,7 +46,7 @@ For a fresh deploy the launcher must have distinct create-capable account author
 node "$CLI" --action deploy --config "$CONFIG" --commitment "$COMMITMENT"
 ```
 
-For each subsequent cloud operation use the existing-resource launcher with `PIRATE_M4_SCOPE` set to `existing-only`, `PIRATE_M4_TOKEN_ID` matching `cloudTokenId`, the matching account and injected token, `PIRATE_M4_DEADLINE_MS`, `PIRATE_M4_OPERATION` equal to the action and `PIRATE_M4_TARGET_DIGEST` equal to `hashJson({accountId,prefix,profileHash,packageDir,bindingDigest,operation})`.
+For each subsequent cloud operation use the existing-resource launcher with `PIRATE_M4_SCOPE` set to `existing-only`, `PIRATE_M4_TOKEN_ID` matching `cloudTokenId`, the matching account and injected token, `PIRATE_M4_DEADLINE_MS`, `PIRATE_M4_OPERATION` equal to the action and `PIRATE_M4_TARGET_DIGEST` equal to `hashJson({accountId,prefix,profileHash,packageDir,bindingDigest,operation})`. For `recognition-resolve` and `recognition-adopt` it also includes `reservation` and `evidence`. See [recognition recovery](recognition-recovery.md).
 
 After an uncertain dispatch use `recover` with the same config and commitment. It reads encrypted Alchemy state and serving resources. A repeated verified deploy reports `replayed` from disk. Use recover for fresh readback. Never recreate a partial stack, edit an intent or clear conflicting state. If readback is incomplete, retain the original state, compare provider resources with the reviewed plan and hold for a separately reviewed repair.
 

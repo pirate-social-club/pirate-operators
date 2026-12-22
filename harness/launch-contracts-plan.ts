@@ -6,6 +6,7 @@ import { hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { amount, bytes32, CommunityError, exact, insist, integer, object, text } from "../packages/community/common.ts";
 import { danceCapturePolicyRuntime, danceVerdictsAbi, danceVerdictsBuild } from "../packages/dance-chain/v2/abi.ts";
+import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { learningResultsV5Abi, learningResultsV5Build } from "../packages/protocol/generated/learning-results-v5.ts";
 import type { SecretLocator } from "./launch-deploy.ts";
 import {
@@ -26,6 +27,8 @@ export interface LaunchContractInputs {
   saltVersion: number;
   sender: Address;
   signerKey: SecretLocator;
+  /** The Infisical site that holds the signer key. Omitted means the default site. */
+  infisicalUrl?: string;
   stateDirectory: string;
   directory: PinnedContract;
   posts: PinnedContract;
@@ -101,18 +104,20 @@ function address(value: unknown): Address {
   insist(typeof value === "string" && /^0x[0-9a-f]{40}$/.test(value) && BigInt(value) > 0n, "launch_contract_address");
   return value as Address;
 }
-async function reviewed<T>(path: string, sha256: string, check: (value: Record<string, unknown>) => T): Promise<T> {
+async function reviewed<T>(path: string, sha256: string, check: (value: Record<string, unknown>) => T | Promise<T>): Promise<T> {
   insist(isAbsolute(path) && rawDigest(sha256), "launch_contract_usage");
   const body = await fixed("launch_contract_file_unreadable", () => readPrivateText(path));
   insist(hash(body) === sha256, "launch_contract_file_digest");
   return fixed("launch_contract_file_invalid", () => check(object(JSON.parse(body))));
 }
 
-export const readInputs = (path: string, sha256: string) => reviewed(path, sha256, (value) => {
+export const readInputs = (path: string, sha256: string) => reviewed(path, sha256, async (value) => {
   exact(value, [
     "schema", "chainId", "sourceCommit", "runtimeTemplates", "genesisHash", "communityId", "saltVersion", "sender",
     "signerKey", "stateDirectory", "directory", "posts", "capturePolicy", "feeOracle",
+    ...("infisicalUrl" in value ? ["infisicalUrl"] : []),
   ]);
+  await fixed("launch_contract_signer_site", () => infisicalTarget(value.infisicalUrl));
   insist(value.schema === "pirate.launch-contract-inputs/2", "launch_contract_inputs_schema");
   insist(value.chainId === MEGAETH_TESTNET_CHAIN_ID, "launch_contract_chain_refused");
   insist(/^[0-9a-f]{40}$/.test(text(value.sourceCommit)), "launch_contract_source_commit");

@@ -164,14 +164,16 @@ export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmat
   insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
 }
 
-export function cloud(config: InstallConfig, action: string): InstallPorts {
+/** `reviewed` is the exact pair of a recovery action that changes something. The
+ * launcher put it in the target digest, so this process must derive the same one. */
+export function cloud(config: InstallConfig, action: string, reviewed?: { reservation: string; evidence: string }): InstallPorts {
   let deadline = 0;
   const active = () => insist(Date.now() < deadline, "install_authority_expired", 409);
   async function login(loaded: LoadedManagedWeb2Package, planDigest?: string) {
     const create = action === "deploy";
     const accountId = required("CLOUDFLARE_ACCOUNT_ID");
     const target = {accountId, prefix: loaded.profile.prefix, profileHash: loaded.profileHash,
-      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action};
+      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action, ...reviewed};
     const now = Date.now();
     const identity = create ? config.bootstrapTokenId : config.cloudTokenId;
     insist(accountId === config.accountId && [config.cloudTokenId, config.bootstrapTokenId].every(id =>

@@ -10,11 +10,13 @@ import { hashJson } from "../packages/community/common.ts";
 const install = "pirate-v1-123456789abc";
 const rehearsal = "pirate-v1-126bd51b6c6e";
 const project = "11111111-2222-3333-4444-555555555555";
-const source = "59d553ea-3f63-42e1-8a52-ba00c64ae8ed";
+const source = "22222222-3333-4444-5555-666666666666";
+const site = ["--infisical-url", "https://app.infisical.com"], environment = ["--infisical-environment", "staging"];
 const digest = "a".repeat(64);
 const config = (name: string) => ({ installationId: name, purpose: "test" });
 const options = (name: string) => ["--config", "/input/config", "--commitment", hashJson(config(name)), "--project", project];
-const inputs = options(install);
+const from = ["--login-project", source];
+const inputs = [...options(install), ...from];
 const pins = ["--role-plan", "/input/plan", "--role-plan-digest", "0x" + "b".repeat(64),
   "--identities", "/input/identities", "--identities-sha256", digest];
 const login: NodeJS.ProcessEnv = {
@@ -94,20 +96,21 @@ function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scrat
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-function checkRoute(route: string, scratch: boolean) {
-  const name = route === "rehearsal-seal" || scratch ? rehearsal : install;
+function checkRoute(route: string, scratch: boolean, name = route === "rehearsal-seal" || scratch ? rehearsal : install,
+  target: string[] = [], siteUrl = site[1]!, slug = environment[1]!) {
   const seal = route === "seal";
   const extra = seal ? pins : route === "rehearsal-seal" ? ["--signer", "/input/signer"] : [];
-  const result = probe(["--installation", name, route, ...extra, ...options(name)], login, "", scratch);
+  const result = probe(["--installation", name, route, ...from, ...target, ...extra, ...options(name)], login, "", scratch);
   assert.equal(result.status, 17, result.stderr);
   assert.equal(result.stdout, "child-output");
   assert.equal(result.stderr, "child-error");
   assert.deepEqual(result.events, [
-    { site: "https://app.infisical.com", env: login },
-    ...keys.map(secretName => ({ projectId: source, environment: "staging",
+    { site: siteUrl, env: login },
+    ...keys.map(secretName => ({ projectId: source, environment: slug,
       secretPath: "/services/" + name + "-publish/bootstrap", secretName })),
     { command: seal ? "launch-key-custody.ts" : "managed-machine.ts", pid: result.pid,
-      args: [...(seal ? ["seal"] : ["--action", route === "rehearsal-seal" ? "seal" : route]), ...result.argv.slice(3)],
+      args: [...(seal ? ["seal"] : ["--action", route === "rehearsal-seal" ? "seal" : route]), ...result.argv.slice(5 + target.length),
+        site[0], siteUrl, environment[0], slug],
       env: seal ? login : { PATH: "/usr/bin:/bin", TMPDIR: login.TMPDIR } },
   ]);
 }
@@ -116,6 +119,13 @@ for (const route of ["init", "attach", "health", "rehearsal-seal", "seal"]) {
   test(route + " reads the two fixed names once and preserves PID, arguments, streams and status",
     () => checkRoute(route, false));
 }
+
+test("another project, installation, site and environment are read and forwarded exactly once", () => {
+  for (const route of ["health", "seal"])
+    checkRoute(route, false, "pirate-example-community", ["--infisical-environment", "production", "--infisical-url", "https://eu.infisical.com"],
+      "https://eu.infisical.com", "production");
+  checkRoute("init", false, "pirate-x", ["--infisical-environment", "production"], site[1], "production");
+});
 
 function refused(args: string[], error: string, env: NodeJS.ProcessEnv = login, fault = "", count = 0, scratch = false) {
   const result = probe(args, env, fault, scratch);
@@ -126,10 +136,10 @@ function refused(args: string[], error: string, env: NodeJS.ProcessEnv = login, 
 }
 
 const start = ["--installation", install], init = [...start, "init"];
-const direct = ["--installation", rehearsal, "rehearsal-seal", ...options(rehearsal), "--signer", "/input/signer"];
+const direct = ["--installation", rehearsal, "rehearsal-seal", ...from, ...options(rehearsal), "--signer", "/input/signer"];
 test("scratch parent uses the sibling reader and the stock tree without the launch wrapper", () => {
   for (const route of ["init", "rehearsal-seal"]) checkRoute(route, true);
-  refused(["--installation", rehearsal, "seal", ...pins, ...options(rehearsal)],
+  refused(["--installation", rehearsal, "seal", ...from, ...pins, ...options(rehearsal)],
     "managed_login_checkout_refused", login, "", 0, true);
   refused(direct, "managed_login_checkout_refused", login, "link", 0, true);
 });
@@ -144,14 +154,14 @@ test("a different installation in the config refuses before login even with the 
 });
 
 test("a changed commitment or a non-private config refuses before login", () => {
-  refused([...init, ...options(rehearsal)], "managed_login_commitment_mismatch");
+  refused([...init, ...from, ...options(rehearsal)], "managed_login_commitment_mismatch");
   refused([...init, ...inputs], "managed_login_config_refused", login, "public");
 });
 
 test("malformed names, paths, routes, missing or extra options refuse before login", () => {
   for (const args of [
-    [], ...[install + "\n", install + "/", install + "0", install.slice(0, -1), install.toUpperCase(),
-      install + "-publish", "pirate-v1-123456789abg"].map(name => ["--installation", name, "init", ...inputs]),
+    [], ...[install + "\n", install + "/", install.toUpperCase(), install + "-publish", install + "-", "pirate-", "pirate--x",
+      "other-v1-123456789abc", "pirate-../x", "pirate-" + "a".repeat(41)].map(name => ["--installation", name, "init", ...inputs]),
     ["--name", install, "init", ...inputs], [...start, "recover", ...inputs], [...start, "constructor", ...inputs],
     [...start, "/program", ...inputs], [...init, ...inputs, "--signer", "/file"],
     [...init, "--config", "relative", ...inputs.slice(2)], [...init, "--config", "/replace", ...inputs],
@@ -161,6 +171,34 @@ test("malformed names, paths, routes, missing or extra options refuse before log
     [...init, "--config=/file", ...inputs.slice(2), "--"],
     [...start, "seal", ...inputs], [...start, "seal", ...inputs, ...pins, "--signer", "/other"], direct.slice(0, -2),
   ]) refused(args, "managed_login_arguments_refused");
+});
+
+test("a missing or malformed login project, site or environment refuses before login", () => {
+  const base = [...init, ...options(install)];
+  for (const args of [
+    base, ...["", "other", source + "\n", source.slice(0, -1), "../" + source, "ABCDEF00-3333-4444-5555-666666666666"]
+      .map(value => [...base, "--login-project", value]),
+    [...base, ...from, ...from], [...base, ...from, ...site, ...site], [...base, ...from, "--infisical-url"],
+    ...["", "http://eu.infisical.com", "https://user:pass@eu.infisical.com", "https://eu.infisical.com/", "https://eu.infisical.com/api",
+      "https://eu.infisical.com?x=1", "https://eu.infisical.com#x"].map(value => [...base, ...from, "--infisical-url", value]),
+    ...["", "Production", "prod/other", "prod\n", "prod-"].map(value => [...base, ...from, "--infisical-environment", value]),
+  ]) refused(args, "managed_login_arguments_refused");
+});
+
+test("the project that holds the login must differ from the project it opens", () => {
+  const letters = "abcdef00-3333-4444-5555-666666666666";
+  const base = [...init, ...options(install).slice(0, 4)];
+  for (const [opened, holder] of [[project, project], [letters, letters], [letters.toUpperCase(), letters]] as const)
+    for (const order of [["--project", opened, "--login-project", holder], ["--login-project", holder, "--project", opened]])
+      refused([...base, ...order], "managed_login_project_reused");
+  refused([...start, "seal", ...options(install), ...pins, "--login-project", project], "managed_login_project_reused");
+  refused(["--installation", rehearsal, "rehearsal-seal", ...options(rehearsal), "--signer", "/input/signer",
+    "--login-project", project], "managed_login_project_reused");
+});
+
+test("a well formed name of another installation refuses before login", () => {
+  for (const name of [install + "0", install.slice(0, -1), "pirate-v1-123456789abg", "pirate-other"])
+    refused(["--installation", name, "init", ...inputs], "managed_login_installation_mismatch", login, "installation");
 });
 
 test("an inherited machine login, even empty, or foreign environment refuses before login", () => {
