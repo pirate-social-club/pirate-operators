@@ -505,7 +505,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       await until(() => entered.done);
       await settle();
       check(
-        root.textContent?.includes("cannot safely save your release"),
+        root.textContent?.includes("can’t save your song"),
         "native unsupported state missing",
       );
       check(

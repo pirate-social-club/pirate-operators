@@ -56,7 +56,7 @@ test("a community that posts songs and videos but no text offers those without c
     const composer = page.getByRole("main", { name: "Create a post", exact: true });
     await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toBeVisible();
     await expect(composer.getByRole("button", { name: "Post a video", exact: true })).toBeVisible();
-    await expect(page.getByText(/Posting isn.t available right now/)).toHaveCount(0);
+    await expect(page.getByText("Not available here.")).toHaveCount(0);
     await composer.getByLabel("Choose a song file").setInputFiles({
       name: "harbor.mp3", mimeType: "audio/mpeg", buffer: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
     });

@@ -742,7 +742,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
         (b) => b.textContent?.trim() === "Claim",
       ),
     ).toBeUndefined();
-    expect(host.textContent).not.toContain("Claiming failed");
+    expect(host.textContent).not.toContain("Couldn’t confirm the claim");
     expect(host.textContent).not.toContain("Failed to fetch");
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
       "Your wallet could not be refreshed. Check your connection and try again.",

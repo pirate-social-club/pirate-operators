@@ -290,7 +290,7 @@ test("a payment link does not say the post is unavailable while it loads", async
   await open(`/#/live-payment/${"a".repeat(64)}`, { session: "pending" });
   await vi.waitFor(() => expect(server.release).toBeDefined(), { timeout: 30_000 });
   await turn(200);
-  expect(text()).not.toContain("Post unavailable");
+  expect(text()).not.toContain("This isn’t here");
   expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
 });
 

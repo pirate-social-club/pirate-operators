@@ -106,7 +106,7 @@ export const MissingOriginal = {
     findButton(root, "Preview recording")!.click();
     await until(
       root,
-      () => root.textContent?.includes("The preview isn’t available") === true,
+      () => root.textContent?.includes("Couldn’t load the preview.") === true,
     );
     if (root.querySelector("video"))
       throw new globalThis.Error("Missing original produced a preview");
