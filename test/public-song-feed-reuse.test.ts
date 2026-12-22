@@ -114,6 +114,27 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
     await refreshed();
   });
 
+  await t.test("songs refreshed shortly before a tick are proved again by it and last until the next", async () => {
+    now += 20_000;
+    await feed();
+    await refreshed(); // A visitor's refresh, 14 s before the tick.
+    now += 14_000;
+    env.PUBLIC_RESULTS_RENEW = true;
+    const tick = await feed();
+    await refreshed();
+    env.PUBLIC_RESULTS_RENEW = undefined;
+    assert.deepEqual([tick.status, tick.text], [200, plain.text]);
+    assert.ok(tick.chainReads > 0, "a fresh answer is not passed over");
+    // The next tick is a minute away and its check may take almost half of one.
+    f.chain.unavailable(true);
+    now += 89_000;
+    assert.equal((await feed()).text, plain.text);
+    await refreshed();
+    f.chain.unavailable(false);
+    await feed();
+    await refreshed();
+  });
+
   await t.test("a changed configuration is taken over by the refresh", async () => {
     await f.chain.nextRevision();
     now += 20_000;

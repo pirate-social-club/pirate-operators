@@ -104,14 +104,16 @@ export class PublicResultStore {
   }
 
   /** The scheduler's check: also of an answer that is still fresh, and after a
-   * running one, which may have left out what it found young enough. */
-  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<void> {
+   * running one, which may have left out what it found young enough. One check
+   * per tick: a failed one is not tried again before the next. */
+  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
     const since = this.now();
-    while (this.checks(key) || !this.free(key)) {
-      if (this.now() - since > RENEW_WAIT_MS) return;
+    while ((this.checks(key) || !this.free(key)) && this.now() - since <= RENEW_WAIT_MS)
       await this.wait(POLL_MS);
-    }
     await this.refresh(key, verify);
+    const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (!entry) throw new CommunityError("public_result_busy", 503);
+    return entry.value as T;
   }
 
   /** Verifies again unless a check is running. Never rejects. */

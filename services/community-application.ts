@@ -2524,6 +2524,7 @@ async function communityFetchBusiness(
           communityId: context.communityId,
           configuration,
           reads: publicReads,
+          renew: env.PUBLIC_RESULTS_RENEW === true,
           background: env.LIVE_WAIT_UNTIL ?? (() => {}),
         });
       config = songs?.config ?? (await configuration());

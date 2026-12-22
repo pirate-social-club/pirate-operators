@@ -246,6 +246,18 @@ export class CommunityPrivateDance {
     reuse?: PublicClipReuse,
   ) {
     this.media.reuse = reuse;
+    try {
+      return await this.answer(request, context, headers, reuse);
+    } finally {
+      this.media.reuse = undefined;
+    }
+  }
+  private async answer(
+    request: Request,
+    context: AuthContext,
+    headers: Headers,
+    reuse?: PublicClipReuse,
+  ) {
     await this.current?.();
     insist(
       context.communityId === this.communityId,

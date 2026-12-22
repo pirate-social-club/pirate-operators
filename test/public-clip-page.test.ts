@@ -18,6 +18,7 @@ function page(clips: number) {
   const rows = Array.from({ length: clips }, (_, at) => ({ id: `clip-${at}`, purpose: "public-feed" })),
     seen = { proved: [] as string[], most: 0, mostPages: 0, checks: 0 },
     failing = new Map<string, Error>(),
+    slow = new Map<string, number>(),
     all = (results: unknown[]) => ({ all: async () => ({ results }) }),
     db = {
       prepare: () => ({
@@ -45,6 +46,7 @@ function page(clips: number) {
             seen.most = Math.max(seen.most, ++active);
             await settle();
             await gate;
+            now += slow.get(id) ?? 0;
             active--;
             const failure = failing.get(id);
             if (failure) throw failure;
@@ -62,6 +64,7 @@ function page(clips: number) {
   return {
     seen,
     failing,
+    slow,
     pass: (ms: number) => { now += ms; },
     /** How many clips are shown, and how many were proved for it. */
     async ask(options: { limit?: number; renew?: boolean } = {}) {
@@ -117,6 +120,19 @@ test("a clip left out before a tick is proved by that tick and lasts until the n
   assert.equal((await f.ask({ renew: true })).proved, 0);
   f.pass(60_000 + 25_000 - 1);
   assert.equal(await f.answersAtOnce(), true);
+});
+
+test("a clip left out as young is not shown past its 90 s when another one took long", async () => {
+  const f = page(2);
+  f.failing.set("clip-1", Object.assign(new Error("The request timed out."), { name: "TimeoutError" }));
+  assert.equal((await f.ask()).shown, 1);
+  f.failing.clear();
+  f.slow.set("clip-1", 50_000);
+  f.pass(44_000);
+  // Clip 0 is 44 s old, so only clip 1 is proved, and clip 0 is 94 s old by then.
+  assert.deepEqual(await f.ask(), { shown: 1, proved: 1 });
+  f.slow.clear();
+  assert.equal((await f.ask()).shown, 2);
 });
 
 test("a tick checks once, also when that check fails", async () => {

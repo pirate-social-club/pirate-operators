@@ -2,7 +2,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import { publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
-import { PublicResultStore } from "./public-result-store.ts";
+import { PublicResultStore, type PublicCheck } from "./public-result-store.ts";
 import { retireOtherConfigurations, settledSongs, localSongs } from "./public-result-local.ts";
 
 /** One per process, shared by its requests and its scheduler tick. */
@@ -35,29 +35,29 @@ export async function publicSongFeed(input: {
   configuration: () => Promise<CommunityConfig>;
   reads: PublicReadPorts;
   background: (refresh: Promise<unknown>) => void;
+  /** The scheduler asks, and proves the songs again even if they are fresh. */
+  renew?: boolean;
 }) {
   const { store, db, communityId, reads } = input,
     key = `songs:${communityId}`;
   const held = store.peek<SongFeed>(key);
   if (held && held.songs !== (await localSongs(db, communityId))) store.drop(key);
-  const feed = await store
-    .read<SongFeed>(
-      key,
-      async (check) => {
-        const config = await input.configuration();
-        retireOtherConfigurations(store, config, check.startedAt);
-        const { value: posts, songs, settled } = await settledSongs(db, communityId, () =>
-          // Covers are the community's own data and are added on every call.
-          watched(() => publicSongViews(db, config, { ...reads, artwork: undefined })),
-        );
-        if (!settled) check.incomplete();
-        return { config, posts, songs };
-      },
-      input.background,
-    )
-    .catch((error: unknown) => {
-      throw reported(error);
-    });
+  const prove = async (check: PublicCheck): Promise<SongFeed> => {
+    const config = await input.configuration();
+    retireOtherConfigurations(store, config, check.startedAt);
+    const { value: posts, songs, settled } = await settledSongs(db, communityId, () =>
+      // Covers are the community's own data and are added on every call.
+      watched(() => publicSongViews(db, config, { ...reads, artwork: undefined })),
+    );
+    if (!settled) check.incomplete();
+    return { config, posts, songs };
+  };
+  const feed = await (input.renew
+    ? store.renew(key, prove)
+    : store.read(key, prove, input.background)
+  ).catch((error: unknown) => {
+    throw reported(error);
+  });
   // A feed without pictures is still a feed.
   const covers = feed.posts.length
     ? await reads.artwork?.posts().catch(() => undefined)

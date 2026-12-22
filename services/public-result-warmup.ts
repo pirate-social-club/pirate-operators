@@ -8,7 +8,9 @@ export async function warmDuring(
 ) {
   let warming: Promise<void> | undefined;
   const start = () => {
-    warming ??= warm().finally(() => { warming = undefined; });
+    warming ??= warm()
+      .catch(() => {}) // Never the tick's failure.
+      .finally(() => { warming = undefined; });
   };
   start();
   const timer = setInterval(start, every);
