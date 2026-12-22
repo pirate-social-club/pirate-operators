@@ -1008,12 +1008,13 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
 
    The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 30 minutes. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
 
-2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`.
+2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`. The command prints nothing while it works.
 
    ```sh
    PORT='<port from the administrator>'
    SSH_DESTINATION='<you@your-server>'
-   ssh -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
+   ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
+     -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
    ```
 
 3. The owner opens `http://127.0.0.1:<port>`, pastes the code into “Private operator pairing code” and chooses Connect. The Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
@@ -1160,7 +1161,7 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
 1. The operator runs `setup` and checks that at least 10 minutes remain. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
 2. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
-3. When the page shows “Turn on publishing” with a “Review limits” button, the owner stops there. The operator closes registration at once.
+3. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
 
    ```sh
    node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
@@ -1171,7 +1172,7 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
 An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
 
-The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. The tab, tunnel and computer stay on, so turn off sleep. Tell the owner the state every 15 minutes.
+The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
 
@@ -1483,13 +1484,13 @@ DELIVERY=(--config "$WORK/receiver.json" --commitment "$RECEIVER_COMMITMENT" --p
 release_run web2-managed-delivery-cli.ts --action stage-attended "${DELIVERY[@]}"
 ```
 
-It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to choose “Review limits”.
+It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. Then they choose “Review limits”.
 
 ## Step 10. Publishing, activation and the permanent site
 
 ### Approval 3, “Turn on publishing”
 
-1. The owner chooses “Review limits” in the same tab. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
+1. The owner chooses “Review limits” in the same browser. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
 2. When the page shows dates and limits, and before the owner approves, the administrator collects the receipt.
 
    ```sh
@@ -1700,7 +1701,9 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
 | An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
-| The tab, tunnel or setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
+| The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “You can leave now”, do this at once and tell the operator |
+| “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
+| The setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
 | The key agent stopped | systemd starts it again after 5 seconds, and the running service finds it by itself. Check `systemctl is-active "$AGENT_UNIT"`, then choose “Try again”. Do not restart the setup service for it |
 | The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |

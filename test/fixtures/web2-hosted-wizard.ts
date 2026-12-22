@@ -110,6 +110,8 @@ export async function hostedWizardFixture(
     invalidDeployment?: boolean;
     publishing?: boolean;
     ordinaryPublishing?: boolean;
+    /** The host's check of the operator's delivery. Absent where none is needed. */
+    publishingDelivery?: Web2SetupInputs["publishingDelivery"];
     settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
@@ -760,6 +762,7 @@ export async function hostedWizardFixture(
       ...(options.signingPreflightTransport ? {} : { checkSigningOrigin: options.checkSigningOrigin ?? (async () => {}) }),
       notice,
       hostInstallationId:hostInstallationId,
+      ...(options.publishingDelivery ? { publishingDelivery: options.publishingDelivery } : {}),
       ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),
       ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,...(options.ordinaryPublishing ? {} : {initialSetup:true}),send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),

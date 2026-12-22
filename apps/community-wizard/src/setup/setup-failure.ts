@@ -172,6 +172,9 @@ export function shouldPollWeb2State(input: {
   return Boolean(input.viewBusy && !input.failureKind);
 }
 
+/** How often the page checks whether publishing has been delivered. */
+export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
+
 /** True when an approved install plan is durably saved and its apply has not
  * yet been confirmed running, so Try again can observe once and finish the
  * same approved plan without another wallet signature or transaction. */

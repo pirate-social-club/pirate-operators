@@ -7,7 +7,7 @@ import {
   StoragePage,
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
-import { StatusPage, WaitPage } from "./setup-states.tsx";
+import { PublishingGapPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // One story per page of Paper's recovery row, in order.
@@ -130,6 +130,10 @@ export const Stopped: Story = { name: "stopped", render: () => <StatusPage kind=
 export const ConnectionLost: Story = {
   name: "connection-lost",
   render: () => <StatusPage kind="connection-lost" />,
+};
+export const PublishingGapReconnecting: Story = {
+  name: "publishing-gap-reconnecting",
+  render: () => <PublishingGapPage reconnecting />,
 };
 export const SessionEnded: Story = {
   name: "session-ended",
