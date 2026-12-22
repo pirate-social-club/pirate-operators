@@ -1,5 +1,5 @@
 import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts";
-import { guardedRewardCall } from "../../../../packages/rewards/guard-call.ts";
+import { checkRewardPayment } from "../../../../packages/rewards/guard-call.ts";
 import type { WalletSendIntentV1, WalletSendQuoteV1 } from "./contracts.ts";
 import { rewardWalletIdentity } from "./hosted-send.ts";
 
@@ -77,7 +77,7 @@ export function validateSendIntent(
     p.amountAtomic !== q.amountAtomic
   )
     throw Error("The prepared Send changed. Check its status.");
-  guardedRewardCall(p, "pay");
+  checkRewardPayment(p, "pay");
   return intent;
 }
 export function sameSendIntent(

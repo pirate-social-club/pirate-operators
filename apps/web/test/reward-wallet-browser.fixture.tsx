@@ -169,7 +169,7 @@ const adapter: WalletSendAdapterV1 = {
         state: "prepared",
         transactionHash: null,
         preparedAt: Date.now(),
-        guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+        guardNonce: ((0x5053n << 240n) | 17n).toString(),
         everDispatched: false,
         latestAttemptId: null,
         attempts: [],

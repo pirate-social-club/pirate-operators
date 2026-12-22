@@ -14,24 +14,24 @@ import {
   type Hex,
 } from "viem";
 import { compile } from "../harness/compile.ts";
+import { guardedRewardCall } from "../packages/rewards/guard-call.ts";
 import {
-  guardedRewardCall,
-  REWARD_EXECUTE_MODE,
-} from "../packages/rewards/guard-call.ts";
-import {
+  payOnceAbi,
+  payOnceId,
   paymentGuardNonce,
-  mossGuardAbi,
-  MOSS_GUARD_PROXY_HASH,
-  MOSS_GUARD_IMPLEMENTATION_HASH,
-} from "../packages/rewards/moss-guard.ts";
+} from "../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
+
+// ERC-7821 mode for a list of calls in one transaction.
+const EXECUTE_MODE =
+  "0x0100000000000000000000000000000000000000000000000000000000000000";
 
 const abi = parseAbi([
-  "function getNonce(uint192) view returns(uint256)",
-  "function invalidateNonce(uint256)",
   "function execute(bytes32,bytes)",
   "function supportsExecutionMode(bytes32) view returns(bool)",
   "function mint(address,uint256)",
-  "function transfer(address,uint256) returns(bool)",
+  "function approve(address,uint256) returns(bool)",
+  "function allowance(address,address) view returns(uint256)",
   "function balanceOf(address) view returns(uint256)",
   "function blockRecipient(address,bool)",
 ]);
@@ -41,7 +41,12 @@ const sender = "0x1000000000000000000000000000000000000001",
   program = `0x${"ab".repeat(32)}`;
 const nonce = (id: string) => paymentGuardNonce(program, sender, id);
 
-test("guard calldata agrees with independent ABI encoding, with a separate stable payment nonce namespace", () => {
+const pin = {
+  address: "0x1000000000000000000000000000000000000005",
+  runtimeHash: `0x${"11".repeat(32)}`,
+} as const;
+
+test("payment calls agree with independent ABI encoding, never target the sender, and refuse old or impossible payments", () => {
   const token = "0x1000000000000000000000000000000000000004",
     guardNonce = nonce("payment_001");
   const payment = {
@@ -51,55 +56,98 @@ test("guard calldata agrees with independent ABI encoding, with a separate stabl
     amountAtomic: "180000",
     guardNonce,
   };
-  const guard = encodeFunctionData({
-    abi,
-    functionName: "invalidateNonce",
-    args: [BigInt(guardNonce)],
-  });
-  const transfer = encodeFunctionData({
-    abi,
-    functionName: "transfer",
-    args: [recipient, 180000n],
-  });
-  for (const action of ["pay", "cancel"] as const) {
-    const calls: (readonly [Hex, bigint, Hex])[] = [[sender, 0n, guard]];
-    if (action === "pay") calls.push([token, 0n, transfer]);
-    const expected = encodeFunctionData({
-      abi,
-      functionName: "execute",
-      args: [
-        REWARD_EXECUTE_MODE,
-        encodeAbiParameters(parseAbiParameters("(address,uint256,bytes)[]"), [
-          calls,
-        ]),
-      ],
-    });
-    assert.deepEqual(guardedRewardCall(payment, action), {
-      address: sender,
-      data: expected,
-    });
-  }
-  assert.equal(BigInt(guardNonce) >> 240n, 0x5052n);
-  assert.equal(BigInt(guardNonce) % (1n << 64n), 0n);
+  const id = `0x${BigInt(guardNonce).toString(16).padStart(64, "0")}` as Hex;
+  const pay = guardedRewardCall(payment, "pay", pin),
+    cancel = guardedRewardCall(payment, "cancel", pin);
+  assert.deepEqual(pay, [
+    {
+      address: token,
+      data: encodeFunctionData({
+        abi,
+        functionName: "approve",
+        args: [pin.address, 180000n],
+      }),
+    },
+    {
+      address: pin.address,
+      data: encodeFunctionData({
+        abi: payOnceAbi,
+        functionName: "pay",
+        args: [id, token, recipient, 180000n],
+      }),
+    },
+  ]);
+  assert.deepEqual(cancel, [
+    {
+      address: pin.address,
+      data: encodeFunctionData({
+        abi: payOnceAbi,
+        functionName: "cancel",
+        args: [id],
+      }),
+    },
+  ]);
+  // The wallet probe used these selectors.
+  assert.equal(pay[1].data.slice(0, 10), "0x76bbf425");
+  assert.equal(cancel[0].data.slice(0, 10), "0xc4d252f5");
+  assert.ok([...pay, ...cancel].every((call) => call.address !== sender));
+
+  assert.equal(BigInt(guardNonce) >> 240n, 0x5053n);
   assert.equal(nonce("payment_001"), guardNonce);
   assert.notEqual(nonce("payment_002"), guardNonce);
   assert.notEqual(
     paymentGuardNonce(`0x${"cd".repeat(32)}`, sender, "payment_001"),
     guardNonce,
   );
-  for (const bad of [
-    "0",
-    "1",
-    (BigInt(guardNonce) + 1n).toString(),
-    (1n << 256n).toString(),
+  assert.notEqual(
+    paymentGuardNonce(program, sender, "payment_001", pin.address),
+    paymentGuardNonce(program, sender, "payment_001", token),
+  );
+  const old = (((0x5052n << 176n) | 17n) << 64n).toString();
+  for (const action of ["pay", "cancel"] as const) {
+    assert.throws(
+      () => guardedRewardCall({ ...payment, guardNonce: old }, action, pin),
+      /prepared before the wallet changed/,
+    );
+    for (const bad of ["0", "1", "", "0x5053", (1n << 256n).toString()])
+      assert.throws(
+        () => guardedRewardCall({ ...payment, guardNonce: bad }, action, pin),
+        /invalid_reward_guard_namespace/,
+      );
+    for (const missing of [
+      { ...pin, address: `0x${"00".repeat(20)}` },
+      { ...pin, runtimeHash: `0x${"00".repeat(32)}` },
+    ])
+      assert.throws(
+        () => guardedRewardCall(payment, action, missing),
+        /not available in this release/,
+      );
+  }
+  for (const changed of [
+    { amountAtomic: "0" },
+    { amountAtomic: (2n ** 256n - 1n).toString() },
+    { recipient: sender },
+    { recipient: token },
+    { recipient: pin.address },
+    { token: sender },
+    { token: pin.address },
   ])
-    assert.throws(() =>
-      guardedRewardCall({ ...payment, guardNonce: bad }, "pay"),
+    assert.throws(
+      () => guardedRewardCall({ ...payment, ...changed }, "pay", pin),
+      /invalid_reward_guard_payment/,
     );
 });
 
+// This fails until both constants in pay-once.ts are filled. Do not release before it passes.
+test("the pinned PayOnce code is the code that this source compiles to", () => {
+  const { runtime } = compile().PayOnce;
+  assert.ok(runtime);
+  assert.equal(PAY_ONCE.runtimeHash, keccak256(runtime));
+  assert.notEqual(BigInt(PAY_ONCE.address), 0n);
+});
+
 test(
-  "captured deployed MOSS account bytecode: retries pay once, nonce cancellation wins safely, token reverts roll the guard back",
+  "captured deployed MOSS account bytecode runs both calls or neither: retries pay once, cancellation wins safely, and a failed payment keeps no record or allowance",
   { timeout: 60000 },
   async () => {
     const fixture = JSON.parse(
@@ -108,10 +156,13 @@ test(
         "utf8",
       ),
     );
-    assert.equal(keccak256(fixture.proxyCode), MOSS_GUARD_PROXY_HASH);
+    assert.equal(
+      keccak256(fixture.proxyCode),
+      "0xa9e8dc499fc1935a3e282246159972f7a6913d6dfbb7f47ea03dfd7e1ea227f5",
+    );
     assert.equal(
       keccak256(fixture.implementationCode),
-      MOSS_GUARD_IMPLEMENTATION_HASH,
+      "0x4719607f0c71dddc599099914a4cc35be615f364926438caf3b634a3e7e17895",
     );
     // Entirely offline. No fork URL, credential, funded key, or external transport is accepted.
     const url = "http://127.0.0.1:19867";
@@ -175,10 +226,24 @@ test(
         await rpc("anvil_impersonateAccount", [address]);
         await rpc("anvil_setBalance", [address, "0x56bc75e2d63100000"]);
       }
-      const artifact = compile().TestPaymentToken;
-      const deployed = await send(deployer, undefined, artifact.bytecode),
-        token = deployed.contractAddress!;
+      const artifacts = compile();
+      const deployed = await send(
+          deployer,
+          undefined,
+          artifacts.TestPaymentToken.bytecode,
+        ),
+        token = deployed.contractAddress!.toLowerCase() as Hex;
       assert.equal(deployed.status, "success");
+      const contract = await send(
+          deployer,
+          undefined,
+          artifacts.PayOnce.bytecode,
+        ),
+        payOnce = contract.contractAddress!.toLowerCase() as Hex;
+      assert.equal(contract.status, "success");
+      const code = await client.getCode({ address: payOnce });
+      assert.equal(code, artifacts.PayOnce.runtime);
+      const local = { address: payOnce, runtimeHash: keccak256(code!) };
       const data = (
         functionName: "mint" | "blockRecipient",
         args: readonly [Hex, bigint] | readonly [Hex, boolean],
@@ -192,7 +257,7 @@ test(
           address: sender,
           abi,
           functionName: "supportsExecutionMode",
-          args: [REWARD_EXECUTE_MODE],
+          args: [EXECUTE_MODE],
         }),
         true,
       );
@@ -204,9 +269,33 @@ test(
         guardNonce: nonce(id),
       });
       const run = (id: string, action: "pay" | "cancel") => {
-        const call = guardedRewardCall(make(id), action);
-        return send(sender, call.address, call.data);
+        // How the wallet turns its list into one transaction is only simulated here.
+        const calls = guardedRewardCall(make(id), action, local).map(
+          (call) => [call.address, 0n, call.data] as const,
+        );
+        return send(
+          sender,
+          sender,
+          encodeFunctionData({
+            abi,
+            functionName: "execute",
+            args: [
+              EXECUTE_MODE,
+              encodeAbiParameters(
+                parseAbiParameters("(address,uint256,bytes)[]"),
+                [calls],
+              ),
+            ],
+          }),
+        );
       };
+      const allowance = () =>
+        client.readContract({
+          address: token,
+          abi,
+          functionName: "allowance",
+          args: [sender, payOnce],
+        });
       const balance = () =>
         client.readContract({
           address: token,
@@ -214,64 +303,74 @@ test(
           functionName: "balanceOf",
           args: [recipient],
         });
-      const sequence = (id: string) =>
+      const record = (id: string) =>
         client.readContract({
-          address: sender,
-          abi,
-          functionName: "getNonce",
-          args: [BigInt(nonce(id)) >> 64n],
+          address: payOnce,
+          abi: payOnceAbi,
+          functionName: "records",
+          args: [sender, payOnceId(nonce(id))],
         });
       const paidReceipt = await run("payment_001", "pay");
       assert.equal(paidReceipt.status, "success");
-      const guardLog = paidReceipt.logs.find(
-        (log) => log.address.toLowerCase() === sender,
+      const paidLog = paidReceipt.logs.find(
+        (log) => log.address.toLowerCase() === payOnce,
       )!;
-      assert.equal(
-        decodeEventLog({
-          abi: mossGuardAbi,
-          eventName: "NonceInvalidated",
-          data: guardLog.data,
-          topics: guardLog.topics,
-        }).args.nonce,
-        BigInt(nonce("payment_001")),
+      const paid = decodeEventLog({
+        abi: payOnceAbi,
+        eventName: "Paid",
+        data: paidLog.data,
+        topics: paidLog.topics,
+      }).args;
+      // The payer is the account itself, not a relay or the account's proxy.
+      assert.equal(paid.payer.toLowerCase(), sender);
+      assert.equal(paid.id, payOnceId(nonce("payment_001")));
+      assert.equal(paid.recipient.toLowerCase(), recipient);
+      assert.equal(paid.token.toLowerCase(), token);
+      assert.equal(paid.amount, 180000n);
+      const tokenLogs = paidReceipt.logs.filter(
+        (log) => log.address.toLowerCase() === token,
       );
-      assert.ok(
-        guardLog.logIndex! <
-          paidReceipt.logs.find(
-            (log) => log.address.toLowerCase() === token.toLowerCase(),
-          )!.logIndex!,
-      );
+      assert.ok(paidLog.logIndex! < tokenLogs.at(-1)!.logIndex!);
+      const firstRecord = (paidReceipt.blockNumber << 8n) | 1n;
+      assert.equal(await record("payment_001"), firstRecord);
+      assert.equal(await allowance(), 0n);
       assert.equal((await run("payment_001", "pay")).status, "reverted");
       assert.equal((await run("payment_001", "cancel")).status, "reverted");
       assert.equal(await balance(), 180000n);
+      assert.equal(await record("payment_001"), firstRecord);
+      // The refused retry approved again. That approval was undone with it.
+      assert.equal(await allowance(), 0n);
+
+      const cancelled = await run("payment_002", "cancel");
+      assert.equal(cancelled.status, "success");
       assert.equal(
-        await sequence("payment_001"),
-        BigInt(nonce("payment_001")) + 1n,
+        await record("payment_002"),
+        (cancelled.blockNumber << 8n) | 2n,
       );
-      assert.equal((await run("payment_002", "cancel")).status, "success");
       assert.equal((await run("payment_002", "pay")).status, "reverted");
       assert.equal(await balance(), 180000n);
+
       await send(deployer, token, data("blockRecipient", [recipient, true]));
       assert.equal((await run("payment_003", "pay")).status, "reverted");
-      assert.equal(await sequence("payment_003"), BigInt(nonce("payment_003")));
+      assert.equal(await record("payment_003"), 0n);
+      assert.equal(await allowance(), 0n);
       await send(deployer, token, data("blockRecipient", [recipient, false]));
       assert.equal((await run("payment_003", "pay")).status, "success");
       assert.equal(await balance(), 360000n);
-      assert.equal(
-        (
-          await send(
-            deployer,
-            sender,
-            encodeFunctionData({
-              abi,
-              functionName: "invalidateNonce",
-              args: [BigInt(nonce("payment_004"))],
-            }),
-          )
-        ).status,
-        "reverted",
+
+      // Another account using the same ID leaves this account's record alone.
+      const elsewhere = await send(
+        deployer,
+        payOnce,
+        encodeFunctionData({
+          abi: payOnceAbi,
+          functionName: "cancel",
+          args: [payOnceId(nonce("payment_004"))],
+        }),
       );
-      assert.equal(await sequence("payment_004"), BigInt(nonce("payment_004")));
+      assert.equal(elsewhere.status, "success");
+      assert.equal(await record("payment_004"), 0n);
+      assert.equal((await run("payment_004", "pay")).status, "success");
     } finally {
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => {

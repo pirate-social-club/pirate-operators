@@ -16,14 +16,14 @@ qualification executes these exact deployed runtime bytes instead.
 
 The offline test loads both runtimes into a disposable Anvil chain and gives
 an invented local account the proxy delegation. Local impersonation exercises
-the authorized self-call, not MOSS browser approval or relay signing. No fork,
-public write, or new deployed payment contract is involved. The encoder is
+the authorized self-call, not MOSS browser approval or relay signing. PayOnce is
+deployed only to that local chain. No fork or public write is involved. The encoder is
 also compared with independently constructed ABI calldata.
 
 Recompute each runtime digest with viem's `keccak256` over the corresponding
 hex bytes. Re-fetch it with `eth_getCode(address, hex(blockNumber))` against the
 recorded RPC, and verify `eth_getBlockByNumber` returns the recorded block hash.
-The root test suite checks both digests against the adapter pins. A different
+The root test suite checks both digests. A different
 proxy, implementation or account override must fail closed until separately
 reviewed and qualified.
 
@@ -34,7 +34,8 @@ Its SHA-256 was
 `7c258d107f4881b01e8335ca6f4756c95d0d0441b052a0d979252aaad96accaf`.
 The request validator checks address/ABI/calldata/value types, and the ordinary
 call handler preserves raw calldata and opens approval. Those paths contained
-no self-target exclusion. No hosted bundle code is imported or executed by
+no self-target exclusion then. MOSS has refused such calls since December 2026,
+so prize payments no longer use them. No hosted bundle code is imported or executed by
 Pirate. This source read does not qualify the approval screen or relay.
 
 Primary interface references are

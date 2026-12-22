@@ -397,7 +397,7 @@ const sendIntent = (): WalletSendIntentV1 => ({
     state: "prepared",
     transactionHash: null,
     preparedAt: Date.now(),
-    guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+    guardNonce: ((0x5053n << 240n) | 17n).toString(),
     everDispatched: false,
     latestAttemptId: null,
     attempts: [],
@@ -446,10 +446,7 @@ test("guarded Send recovery retains immutable nonce/recipient/amount/fee; quote 
       } as WalletSendIntentV1),
     );
   const replacement = structuredClone(recovered);
-  replacement.payment.guardNonce = (
-    ((0x5052n << 176n) | 18n) <<
-    64n
-  ).toString();
+  replacement.payment.guardNonce = ((0x5053n << 240n) | 18n).toString();
   assert.throws(() => sameSendIntent(view, current, replacement));
   replacement.payment.guardNonce = current.payment.guardNonce;
   replacement.quote.fee.reserveAtomic = "1999";

@@ -15,7 +15,7 @@ import { RewardStore } from "../packages/rewards/store.ts";
 import { RewardOffers } from "../packages/rewards/offers.ts";
 import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
-import { MOSS_GUARD_IMPLEMENTATION } from "../packages/rewards/moss-guard.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 
 export const rewardTestProfile: RewardsProfile = {
   schema: "pirate.manual-rewards/1",
@@ -186,7 +186,14 @@ export async function manualRewardsFixture(
         blockHash: rewardHash(999),
         blockNumber: "101",
         logIndex: 1,
-        implementation: MOSS_GUARD_IMPLEMENTATION,
+        contract: PAY_ONCE.address,
+        paid: rows.length
+          ? {
+              token: payment.token,
+              recipient: payment.recipient,
+              amountAtomic: payment.amountAtomic,
+            }
+          : null,
         transfers: rows,
       };
       guards.set(payment.guardNonce, proof);

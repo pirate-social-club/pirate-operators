@@ -67,7 +67,7 @@ import {
   megapotPurchase,
   megapotWinnings,
 } from "../packages/rewards/megapot.ts";
-import { MOSS_GUARD_IMPLEMENTATION } from "../packages/rewards/moss-guard.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
 import {
   STUDY_V5_RESULT_SCHEMA,
@@ -1661,7 +1661,12 @@ test(
             blockHash: rec.blockHash,
             blockNumber: rec.blockNumber,
             logIndex: 0,
-            implementation: MOSS_GUARD_IMPLEMENTATION,
+            contract: PAY_ONCE.address,
+            paid: {
+              token: tokenAddress.toLowerCase(),
+              recipient: rec.recipient.toLowerCase(),
+              amountAtomic: rec.amountAtomic,
+            },
             transfers: [
               {
                 chainId: 6343,

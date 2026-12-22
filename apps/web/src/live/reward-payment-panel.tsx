@@ -44,10 +44,10 @@ export function RewardPaymentPanel(props: {
       });
       setNotice(
         result.outcome === "cancelled"
-          ? "Wallet approval declined. Review this same payment to retry, or cancel its nonce through the wallet."
+          ? "Wallet approval declined. Review this same payment to retry, or cancel it through the wallet."
           : result.outcome === "approved"
-            ? "Checking the account's payment proof."
-            : "Wallet response is uncertain. Check the account proof, retry this guarded payment, or cancel its nonce through the wallet.",
+            ? "Checking the payment on chain."
+            : "Wallet response is uncertain. Check this payment, retry it, or cancel it through the wallet.",
       );
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
@@ -94,16 +94,16 @@ export function RewardPaymentPanel(props: {
               </Type>
               <Type as="p">
                 {selected().action === "pay"
-                  ? "Approve the account batch containing the payment guard and this exact transfer. Repeating this same guarded payment can pay only once."
-                  : "Approve the account batch that invalidates this payment's nonce. Its unpaid credits return to the queue only after the on-chain proof is checked."}
+                  ? "The wallet asks to allow this exact amount and to pay it. This payment can pay only once, even if you repeat it."
+                  : "This stops the payment for good. Its unpaid credits return to the queue after the cancellation is confirmed on chain."}
               </Type>
               <details>
-                <summary>Account call details</summary>
+                <summary>Payment details</summary>
                 <Type as="p" class="break-all">
                   Payment: {selected().payment.paymentId}
                 </Type>
                 <Type as="p" class="break-all">
-                  Frozen nonce: {selected().payment.guardNonce}
+                  On-chain ID: {selected().payment.guardNonce}
                 </Type>
               </details>
               <Button
