@@ -97,14 +97,14 @@ const published = (v: Row) => {
 };
 
 /**
- * The state each approval needs. The checks keep the enrollment that was armed,
+ * The state each approval needs. The checks keep the enrollment that was offered,
  * the plan seen before the installation approval, the registration seen before
  * delivery and the terms compared before the publishing approval. `now` is never
  * earlier than the host's own clock.
  */
 function setupChecks(launch: LaunchPlan) {
   let shown: { approval: Approval; controller: string; now: number } | undefined;
-  let armed: { approval: string; roles: string } | undefined;
+  let offered: { approval: string; roles: string } | undefined;
   let plan: string | undefined;
   let registration: string | undefined;
   let terms: string | undefined;
@@ -127,36 +127,40 @@ function setupChecks(launch: LaunchPlan) {
   return {
     connected,
     /**
-     * Armed for exactly the enrollment the owner would approve. Passing only
-     * permits the reviewer to consider inviting Approval 1.
+     * The signers are compared and the gas suffices. Approval 1 does not need the
+     * registrar, which stays closed. Passing only permits the reviewer to
+     * consider inviting Approval 1.
      */
-    armed(v: Row, now: number, enrollmentId: string, gasWei: string) {
+    prepared(v: Row, now: number, gasWei: string) {
       const refused = connected(v, now);
       if (refused) return refused;
-      if (enrollmentId !== shown!.approval.enrollmentId) return "identity_mismatch";
       if (BigInt(gasWei) < RECORDED_GAS_WEI) return "gas_too_low";
       if (shown!.approval.expiresAt - now < BEFORE_APPROVAL_1) return "approval_time_short";
-      armed = { approval: digest(shown!.approval), roles: digest(roles(v)) };
+      offered = { approval: digest(shown!.approval), roles: digest(roles(v)) };
       return null;
     },
     /**
      * The same enrollment is approved and planned, with nothing installed or
-     * registered. Passing only permits the reviewer to consider inviting Approval 2.
+     * registered. The operator has armed exactly this one, and the page has read
+     * that registration is open. Passing only permits the reviewer to consider inviting Approval 2.
      */
-    install(v: Row, now: number) {
+    install(v: Row, now: number, enrollmentId: string) {
       const refused = enrollmentRefusal(v, launch);
       if (refused) return refused;
       if (v.busy !== false || v.enrollmentStep !== "install" || v.controllerAuthorized !== true || !v.installPlan ||
           v.installationApproved !== false || operationsOf(v).length > 0 ||
           v.observation !== null || v.publishing !== null || !activationIdle(v)) return NOT_HERE;
       const approval = approvalOf(v);
-      if (!approval || digest(approval) !== armed?.approval || digest(roles(v)) !== armed.roles ||
+      if (!approval || digest(approval) !== offered?.approval || digest(roles(v)) !== offered.roles ||
+          enrollmentId !== approval.enrollmentId ||
           v.installPlan.installationId !== launch.installationId ||
           v.installPlan.planId !== "web2-" + approval.enrollmentId.slice(2)) return "identity_mismatch";
       shown = { approval, controller: v.selection.controller, now };
       // The host clears its own flag once the approval is signed, so compare the time itself.
       if (v.approvalExpired || approval.expiresAt <= now) return "approval_expired";
       if (approval.expiresAt - now < BEFORE_APPROVAL_2) return "approval_time_short";
+      if (v.registrationService === "outdated") return "registration_service_outdated";
+      if (v.registrationService !== "open") return "registration_closed";
       plan = approvedPlan(v);
       return null;
     },
@@ -189,7 +193,7 @@ function setupChecks(launch: LaunchPlan) {
       return settled(v) ?? (registered(v) && published(v) && a?.live === true && a.confirmedOnChain === true && !a.pending
         ? sameTerms(v) : "setup_not_finished");
     },
-    /** For the operator's arming, signer comparison and balance read. The host's publisher is already the planned one. */
+    /** For the operator's signer comparison, balance read and later arming. The host's publisher is already the planned one. */
     enrollment: (): Row => shown ? { enrollmentId: shown.approval.enrollmentId, controller: shown.controller,
       publisher: launch.publisher, ...timeLeft() } : {},
     /** Shows the operator what was left at the check. The answer tool counts it again. */
@@ -289,10 +293,12 @@ export async function runLaunchSitting(options: {
   async function approvals() {
     await confirm("connected", (a) => a.ownerConnected === true, () => setupState(setup.connected));
     await confirm("prepared",
-      (a) => allTrue(a, "enrollmentArmed", "signersCompared") && ENROLLMENT_ID.test(String(a.enrollmentId)) &&
+      // Arming now would leave registration open while the owner decides.
+      (a) => a.signersCompared === true && !("enrollmentArmed" in a) &&
         typeof a.gasBalanceWei === "string" && /^[0-9]{1,30}$/.test(a.gasBalanceWei),
-      (a) => setupState((v, now) => setup.armed(v, now, a.enrollmentId, a.gasBalanceWei)), setup.enrollment);
-    await confirm("before-install", (a) => a.enrollmentStillArmed === true, () => setupState(setup.install), setup.timeLeft);
+      (a) => setupState((v, now) => setup.prepared(v, now, a.gasBalanceWei)), setup.enrollment);
+    await confirm("before-install", (a) => a.enrollmentArmed === true && ENROLLMENT_ID.test(String(a.enrollmentId)),
+      (a) => setupState((v, now) => setup.install(v, now, a.enrollmentId)), setup.timeLeft);
     // The services may stop only after this check has seen the registration and the tab is locked.
     // The owner may step away from here, so this asks about the window and not the owner.
     await confirm("before-delivery", (a) => allTrue(a, "windowLeftOpen", "enrollmentClosed"), async () => {

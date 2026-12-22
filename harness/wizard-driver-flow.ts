@@ -17,6 +17,9 @@ import type { NotificationPayload } from "./wizard-driver-notify.ts";
 import { activationIdle, driverHandoffs, verifiedDomain } from "./wizard-driver-handoff.ts";
 import type { DriverScope } from "./wizard-driver-post.ts";
 
+/** What the page shows in place of the second approval until arming. */
+const REGISTRATION_CLOSED = "Waiting for registration to open";
+
 export type PublishingCheckpoint = (stillReserved: () => boolean) => Promise<void>;
 
 export interface DriverBrowserSession {
@@ -488,11 +491,17 @@ export async function runWizardDriverFlow(
       input.mode === "fresh" && !view.installationApproved &&
       view.installPlan &&
       view.observation?.state !== "running" &&
-      heading === "Install on this server"
+      (heading === "Install on this server" || heading === REGISTRATION_CLOSED)
     ) {
       if (!opened.has("register_community")) return block("enrollment", "identity_mismatch");
       try { await handoffs.arm(view); }
       catch { return block("enrollment", "handoff_unverified"); }
+      // The page offers the approval once it has read that registration is open.
+      if (heading === REGISTRATION_CLOSED) {
+        const next = await waitForHeadingChange(REGISTRATION_CLOSED);
+        if (next !== "Install on this server")
+          return block("enrollment", checkHazardState(view, next, false) ?? "step_timeout");
+      }
       markProgress("approve_install");
       const gateErr = await waitNativeGate(
         "approve_install",

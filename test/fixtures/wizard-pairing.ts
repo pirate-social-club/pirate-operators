@@ -414,6 +414,8 @@ export async function createPairedWizardHarness(
       counts.hostedStatus += 1;
       return Response.json(statusPayload());
     }
+    if (pathname === "/readiness")
+      return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: body.enrollmentId, registration: "open" });
     assert.fail(`unexpected hosted path: ${pathname}`);
   };
 

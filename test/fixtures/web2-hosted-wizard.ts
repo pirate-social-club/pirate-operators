@@ -287,6 +287,11 @@ export async function hostedWizardFixture(
       pollingInterval: 20,
     });
     let retainedInstallSummary: LinuxWeb2PlanSummary | undefined;
+    let registrarClosed = false;
+    // The deployed Worker's refusal without its registrar key.
+    const registrarUsable = () => {
+      if (registrarClosed) throw new CommunityError("hosted_effect_key_unavailable", 503);
+    };
     const runtime: HostedRuntime = {
       db,
       policy,
@@ -294,7 +299,11 @@ export async function hostedWizardFixture(
       now: () => Math.floor(Date.now() / 1000),
       registrar: {
         address: policy.registrar,
-        signTransaction: (tx) => web2Controller.signTransaction(tx),
+        async assertCanSign() { registrarUsable(); },
+        async signTransaction(tx) {
+          registrarUsable();
+          return web2Controller.signTransaction(tx);
+        },
       },
       funder: {
         address: policy.funder,
@@ -1155,6 +1164,9 @@ export async function hostedWizardFixture(
       installationAttempts:()=>installationAttempts,
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
+      /** Removes the registrar's key, as disarming does, and returns it. */
+      closeRegistrar:()=>{registrarClosed=true;},
+      openRegistrar:()=>{registrarClosed=false;},
       /** Wraps each request to the hosted service; `forward` delivers it. */
       interceptHosted:(hook: typeof interceptHosted)=>{interceptHosted=hook;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},

@@ -80,6 +80,19 @@ A prepared payment that was never opened does not block the upgrade. Cancel it
 afterwards with “Cancel prepared payment” and prepare it again. PayOnce payments
 never block. After a refusal that follows the stop, run `--action rollback`.
 
+### Upgrading the Wizard and the enrollment service
+
+Upgrade the enrollment Worker first, then the Wizard. The Wizard asks the Worker's
+`/readiness` before it offers approval 2. On a Worker without it, the page shows
+“The registration service needs an update”, the Wizard logs
+`hosted_readiness_unsupported`, and nothing is sent. Setup goes on by itself once
+the Worker is upgraded.
+
+The Worker's other replies are unchanged, so a Wizard without this check keeps
+working on the new Worker, also with a registration in progress. It offers
+approval 2 without checking that registration is open. For a Wizard from before
+`a2307612`, see [the exception](../../docs/self-hosting/enrollment-origin-cli.md).
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)

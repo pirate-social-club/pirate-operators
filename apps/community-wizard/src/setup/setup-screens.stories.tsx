@@ -68,6 +68,14 @@ export const Installing: Story = {
   name: "installing",
   render: () => <WaitPage kind="installing" />,
 };
+export const RegistrationClosed: Story = {
+  name: "registration-closed",
+  render: () => <WaitPage kind="registration-closed" />,
+};
+export const RegistrationOutdated: Story = {
+  name: "registration-outdated",
+  render: () => <WaitPage kind="registration-outdated" />,
+};
 export const Registering: Story = {
   name: "registering",
   render: () => <WaitPage kind="registering" />,

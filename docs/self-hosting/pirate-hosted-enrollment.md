@@ -10,6 +10,9 @@ online authority, not cold custody. Operators retain their controller/publisher.
 The service accepts bounded POST JSON only. `/prepare` takes an invite token,
 exact Web2 Directory profile document, configuration/4, immutable IPFS URI and
 pilot notice hash. It returns a fixed enrollment ID, expiry and EIP-712 request.
+`/readiness` takes only that ID and says whether the registrar can sign now,
+`open` or `closed`. It needs no signature, signs nothing and grants nothing. Each caller address
+gets 240 answers a minute from one Worker isolate, then `rate_limited`.
 `/redeem` takes that ID and the controller signature. `/status` takes the same
 proof and reconciles the original registration. `/initial-topup` additionally
 requires each distinct recipient's signature over the same exact enrollment.
