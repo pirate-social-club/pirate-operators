@@ -73,8 +73,7 @@ export interface PostedSongProps {
  * pending card does, so closing it while the song is still being processed
  * leaves that card in the feed to carry the song from there.
  *
- * Paper draws processing, published, failed and waiting for review. The
- * states it does not draw (naming an original song, blocked, ended) keep the
+ * Paper draws processing, published and failed. The states it does not draw (naming an original song, blocked, ended) keep the
  * pending card's own wording and controls inside this page.
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
@@ -90,17 +89,11 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       status === "uploading" ||
       status === "published" ||
       status === "processing_failed" ||
+      // Never reached here: a held song is reported as failed. Nothing was
+      // published, so it reads the same if it ever arrives.
       status === "manual_review"
     );
   });
-
-  const reviewDetail = () => {
-    const current = view();
-    return current.status === "manual_review" &&
-      current.reasonCode === "moderation_unavailable"
-      ? "Automatic checks aren't available right now, so a moderator will check this song."
-      : "A moderator will check this song.";
-  };
 
   const reconcilingDetail = () => {
     const current = view();
@@ -181,7 +174,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             "status",
           )}
         </Match>
-        <Match when={view().status === "processing_failed"}>
+        <Match when={view().status === "processing_failed" || view().status === "manual_review"}>
           {state(
             <IconWarningCircle
               aria-hidden="true"
@@ -190,17 +183,6 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             "Couldn't process this song",
             audioRefusalMessage(view()) ?? "Nothing was published.",
             "alert",
-          )}
-        </Match>
-        <Match when={view().status === "manual_review"}>
-          {state(
-            <IconClock
-              aria-hidden="true"
-              class="size-14 text-muted-foreground"
-            />,
-            "Waiting for review",
-            reviewDetail(),
-            "status",
           )}
         </Match>
         <Match

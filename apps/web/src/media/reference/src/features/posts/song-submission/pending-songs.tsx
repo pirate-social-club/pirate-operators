@@ -121,15 +121,10 @@ function attention(
         tone: "status",
       };
     case "manual_review":
-      // Review is a decision waiting to be made, not the server working: say
-      // so, so the author does not read it as a stuck upload. Which of the
-      // two reasons applies is the server's word, and nothing more is known.
+      // Never reached here: a held song is reported as failed.
       return {
-        text:
-          view.reasonCode === "moderation_unavailable"
-            ? "This song is waiting for review because automatic checks aren't available right now."
-            : "This song is waiting for a moderator's review before it can be published.",
-        tone: "status",
+        text: "This song couldn't be processed and wasn't published.",
+        tone: "alert",
       };
     case "action_required":
       return {
@@ -161,8 +156,7 @@ function attention(
 /**
  * The author's own songs that the server has accepted and not yet published,
  * shown at the top of the feed where the song will be. Each says which stage
- * the server is on. A wait for a moderator is worded differently from
- * processing, because it is a different kind of wait.
+ * the server is on.
  */
 export function PendingSongs(props: PendingSongsProps): JSX.Element {
   return (

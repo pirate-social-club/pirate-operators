@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus uncertain reconciliation, review, and post-reload recovery states.",
+          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus uncertain reconciliation and post-reload recovery states.",
       },
     },
   },
@@ -115,22 +115,6 @@ export const AfterReloadConfirming: Story = {
           submissionId: baseItem.submissionId,
           resumable: false,
           reasonCode: null,
-        },
-      }}
-    />
-  ),
-};
-
-export const ManualReview: Story = {
-  render: () => (
-    <PostedSongScreen
-      item={{
-        ...baseItem,
-        view: {
-          status: "manual_review",
-          submissionId: baseItem.submissionId,
-          reasonCode: "review_required",
-          reviewRef: "review-1",
         },
       }}
     />

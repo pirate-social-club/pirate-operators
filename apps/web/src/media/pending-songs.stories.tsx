@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Feed cards for submitted songs in progress, uncertain reconciliation, review, failure, published, and post-reload restored states.",
+          "Feed cards for submitted songs in progress, uncertain reconciliation, failure, published, and post-reload restored states.",
       },
     },
   },
@@ -94,24 +94,6 @@ export const ReconcilingUncertain: Story = {
             submissionId: baseItem.submissionId,
             resumable: true,
             reasonCode: "catalog_pending",
-          },
-        },
-      ]}
-    />
-  ),
-};
-
-export const ManualReview: Story = {
-  render: () => (
-    <PendingList
-      items={[
-        {
-          ...baseItem,
-          view: {
-            status: "manual_review",
-            submissionId: baseItem.submissionId,
-            reasonCode: "review_required",
-            reviewRef: "review-1",
           },
         },
       ]}
