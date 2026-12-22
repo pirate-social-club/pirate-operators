@@ -298,9 +298,9 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   });
   const attempts = await Promise.all([compete(), compete()]);
   assert.deepEqual(attempts.map(x => x.code).sort(), [0, 1]);
-  const imported = attempts.find(x => x.code === 0)!;
-  const receipt = JSON.parse(imported.output);
-  assert.deepEqual(imported.errors.trim().split("\n").map(line => JSON.parse(line).part),
+  const winner = attempts.find(x => x.code === 0)!;
+  const receipt = JSON.parse(winner.output);
+  assert.deepEqual(winner.errors.trim().split("\n").map(line => JSON.parse(line).part),
     ["hash_files", "hash_layers", "read_archive", "write_tree", "check_stage", "sync_stage", "check_tree"]);
   assert.equal(receipt.shipmentSha256, shipmentSha256);
   assert.equal(receipt.imageId, inspect.Id);
