@@ -175,7 +175,6 @@ export function CommunityAppShell(props: {
       onHomeClick={() => go("/#/")}
       onNavigate={navigateItem}
       onNavigateCommunity={go}
-      communityState={{ kind: "hidden" }}
       communities={knownCommunities()}
       currentPath={
         props.view === "community" || props.view === "song"
@@ -284,7 +283,6 @@ export function CommunityAppShell(props: {
                 <SheetTitle>Navigation</SheetTitle>
               </SheetHeader>
               <NavigationDrawer
-                state={{ kind: "hidden" }}
                 communities={knownCommunities()}
                 storeComingSoon={props.storeComingSoon}
                 scope={{
@@ -303,7 +301,6 @@ export function CommunityAppShell(props: {
                     : undefined
                 }
                 onNavigate={go}
-                onRetry={() => {}}
               />
             </SheetContent>
           </Sheet>

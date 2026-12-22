@@ -45,7 +45,6 @@ export const Sidebar: Story = {
           if (item) navigate(item.href);
         }}
         navigationScope={scope}
-        communityState={{ kind: "hidden" }}
         communities={[community]}
         currentPath={path()}
         onNavigateCommunity={navigate}
@@ -115,11 +114,9 @@ export const CommunityDrawer: Story = {
     return (
       <div class="max-w-xs bg-sidebar p-4 text-sidebar-foreground">
         <NavigationDrawer
-          state={{ kind: "hidden" }}
           scope={scope}
           communities={[community]}
           currentPath={path()}
-          onRetry={fn()}
           onNavigate={navigate}
         />
       </div>
