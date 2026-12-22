@@ -1008,7 +1008,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(`${site.origin}/#/community`);
       await expect.poll(() => waiting(paths)).toBe(3);
       await go(page, "#/settings");
-      await expect.poll(() => waiting(paths)).toBe(0);
+      // Soon: left alone, a browser may drop them by itself much later.
+      await expect.poll(() => waiting(paths), { timeout: 1_500 }).toBe(0);
 
       // Nor does its list go on.
       silent.add("/api/media/feed");
