@@ -17,6 +17,7 @@ import {
 export type {
   CommunityClientConfig,
   CommunityFeed,
+  CommunityLivePosts,
   CommunitySessionView,
   CommunityUploadView,
   CommunityJobView,
