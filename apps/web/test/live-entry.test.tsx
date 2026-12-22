@@ -3,6 +3,8 @@
 //  1. A live host who can post has no way to choose Live.
 //  2. Live is offered inside the song form, or to someone who is not the host.
 //  3. The broadcast sits inside the composer, so a composer refusal stops it.
+//  4. A session check that fails for a passing reason signs the member out and
+//     stops the camera, or a real refusal does not.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { browser } from "./support/song-post.tsx";
 
@@ -12,7 +14,13 @@ const id = "0x" + "1".repeat(64);
 const author = "0x" + "3".repeat(64);
 const CONFIG = "/.well-known/pirate-client.json";
 
-let server: { liveHost: boolean; publisher: boolean; sessionReads: number };
+let server: {
+  liveHost: boolean;
+  publisher: boolean;
+  sessionReads: number;
+  /** How the next session reads fail, if they do. */
+  session?: number | "offline";
+};
 let host: HTMLElement;
 let dispose: (() => void) | undefined;
 
@@ -20,6 +28,8 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   if (url.pathname === "/api/session") {
     server.sessionReads++;
+    if (server.session === "offline") throw new TypeError("Failed to fetch");
+    if (server.session) return Response.json({ error: "refused" }, { status: server.session });
     return Response.json({ authenticated: true, authorId: author, mossAddress: "0x" + "4".repeat(40),
       csrf: "c", creator: null, pendingConnection: null, publicResults: "on",
       publisher: server.publisher, liveHost: server.liveHost });
@@ -98,6 +108,40 @@ test("a live host picks Live from New post, and the composer cannot take the bro
   await until(() => server.sessionReads > before);
   await new Promise((resolve) => setTimeout(resolve, 100));
   expect(broadcast()).toBe(shown);
+});
+
+/** The browser restores the page, and the app reads the session again. */
+async function recheck() {
+  const before = server.sessionReads;
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await until(() => server.sessionReads > before);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+async function live() {
+  await open();
+  (await until(() => button("Live"))).click();
+  return await until(broadcast);
+}
+
+test("a session check that cannot be made keeps the host signed in and broadcasting; a 401 signs out", async () => {
+  const shown = await live();
+  for (const failure of [500, 503, "offline"] as const) {
+    server.session = failure;
+    await recheck();
+    expect(broadcast()).toBe(shown);
+    expect(button("Sign in")).toBeUndefined();
+  }
+  server.session = 401;
+  await recheck();
+  await until(() => !broadcast());
+  await until(() => button("Sign in"));
+});
+
+test("a 403 session check is not kept", async () => {
+  await live();
+  server.session = 403;
+  await recheck();
+  await until(() => !broadcast());
 });
 
 test("someone who is not the live host is offered no Live", async () => {

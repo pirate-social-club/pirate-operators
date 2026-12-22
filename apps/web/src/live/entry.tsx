@@ -818,18 +818,26 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  async function refreshSession() {
+  /** `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
     let confirmedAnonymous = false;
+    // A read that could not be made says nothing about who is signed in.
+    let unread = false;
     try {
       const result = await get<CommunitySessionView>("/api/session", opening() ? firstRead : undefined);
       if (result?.authenticated === true) next = result;
     } catch (failure) {
-      confirmedAnonymous = failure instanceof CommunityRequestError && failure.status === 401;
+      const status = failure instanceof CommunityRequestError ? failure.status : 0;
+      confirmedAnonymous = status === 401;
+      unread = status !== 401 && status !== 403;
     }
     if (request !== sessionRead) return;
+    // The member stays as they were, so a draft or a camera is not torn down.
+    // The server still checks every request made with the session we hold.
+    if (keep && unread && before) return;
     const ready = next !== null || confirmedAnonymous;
     if (!ready) {
       const pending = pendingLearning;
@@ -1186,7 +1194,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
-    await refreshSession();
+    await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
   }
