@@ -70,6 +70,7 @@ import {
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
+  waitForFirstPublicAddress,
   waitForPublishingCapabilities,
   type CommunityIngressWaitObservation,
   type PublicIngress,
@@ -1144,12 +1145,13 @@ export async function createWeb2Installation(
     current: () => Promise<void>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
+    const probe = await installationProbe(body);
     try {
       await waitForCommunityIngress(
         ingress,
         body.draft.enrollment.communityId,
         current,
-        await installationProbe(body),
+        probe,
         { observe: (obs) => { ingressWait = obs; } },
       );
     } finally {
@@ -1160,6 +1162,7 @@ export async function createWeb2Installation(
           { mode: 0o600 },
         ).catch(() => {});
     }
+    return probe;
   }
   const service: Web2InstalledService = {
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
@@ -1321,9 +1324,13 @@ export async function createWeb2Installation(
         await current();
         if (neverStarted) await checkVacancy?.(body, true);
         await controller.start(AbortSignal.timeout(120000), current);
-        await waitForUpstreamReadiness(body, current);
+        const probe = await waitForUpstreamReadiness(body, current);
         await current();
         await ensurePublicIngress(current);
+        // A running reply lets the Wizard register in this same request.
+        // An address that stays unavailable gets the ordinary observation.
+        if (neverStarted && !selected.activeUpgrade)
+          await waitForFirstPublicAddress(ingress, body.draft.enrollment.communityId, probe);
         return observation(owned, scope);
       }),
     checkPublishingActivation: (selection, verificationScope) =>
