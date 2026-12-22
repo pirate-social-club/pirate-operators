@@ -3,7 +3,9 @@
 // answer older than 90 s, one that outlives a local removal, and one that
 // differs between readers.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { LIVE_BROADCAST_VERSION } from "../packages/community/live.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -51,6 +53,51 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
         [200, plain.text, 0, null],
       );
     }
+    assert.equal(refreshes.length, 0);
+  });
+
+  await t.test("a broadcast that starts or is taken down shows in the very next answer", async () => {
+    const live = async () =>
+      ((JSON.parse((await feed()).text) as { livePosts: { postId: string }[] }).livePosts).map((post) => post.postId);
+    await db.batch(
+      (await readFile(new URL("../apps/community-wizard/infra/migrations/0026_live_broadcast_admission.sql", import.meta.url), "utf8"))
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .map((sql) => sql.trim())
+        .filter(Boolean)
+        .map((sql) => db.prepare(sql)),
+    );
+    assert.deepEqual(await live(), []);
+    const { communityId } = f.application.configuration(),
+      startedAtMs = Date.now(),
+      postId = `0x${"ab".repeat(32)}`,
+      broadcast = {
+        schema: LIVE_BROADCAST_VERSION,
+        id: "fixture-broadcast",
+        setupId: "fixture-setup",
+        communityId,
+        accountId: "fixture-host",
+        postId,
+        slug: "fixture-live",
+        title: "Live while the songs are kept",
+        state: "live",
+        startedAtMs,
+        replayUntilMs: startedAtMs + 3_600_000,
+      };
+    await db
+      .prepare(
+        `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,
+          broadcast_json,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,'live',?,?,?)`,
+      )
+      .bind(communityId, broadcast.id, broadcast.setupId, broadcast.accountId, postId, broadcast.slug,
+        JSON.stringify(broadcast), startedAtMs, startedAtMs)
+      .run();
+    const answer = await feed();
+    assert.equal(answer.chainReads, 0, "the songs still come from the store");
+    assert.equal(answer.posts, 1);
+    assert.deepEqual(await live(), [postId]);
+    await db.prepare("UPDATE live_broadcasts SET admission_state='unpublished'").run();
+    assert.deepEqual(await live(), []);
     assert.equal(refreshes.length, 0);
   });
 
