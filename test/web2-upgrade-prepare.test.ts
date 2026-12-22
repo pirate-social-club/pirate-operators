@@ -3384,6 +3384,31 @@ describe("Web2 owner upgrade approval", () => {
       refusal("release_record_invalid"));
   });
 
+  it("says in one line that the upgrade turns on Telegram, and refuses any other Telegram change", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { prior, priorRelease, nextRelease, priorPlan, nextPlan, describeNext } = await comparison(fx);
+    const stateRoot = prior.target.stateRoot + "/data/telegram";
+    const telegram = { schema: "pirate.web2-telegram-policy/1" as const, enabled: true as const, mode: "wizard-managed" as const, stateRoot };
+    const added = describeNext((n) => { n.telegram = telegram; });
+    assert.deepEqual(added.changes.filter((row) => row.label === "Telegram"), [{ label: "Telegram", text: "Turns on the Telegram bot" }]);
+    assert(added.details.some((row) => row.label === "Telegram data folder" && row.text === stateRoot));
+    assert.equal(textOf(describeNext(), "Telegram"), undefined);
+    for (const change of [{ stateRoot: "/run/telegram" }, { stateRoot: prior.target.stateRoot + "/native" }, { mode: "static" }, { enabled: false }, { apiOrigin: "https://other.example.test" }])
+      assert.throws(() => describeNext((n) => { n.telegram = { ...telegram, ...change }; }), refusal("unexplained_change", "telegram"), JSON.stringify(change));
+    // A bot that is there already stays as it is. Removing or moving it is refused.
+    let unchanged: any;
+    describeNext((n) => { unchanged = structuredClone(n); });
+    const withBot = (after: object | undefined) => {
+      const next = structuredClone(unchanged);
+      if (after) next.telegram = after;
+      return describeUpgrade({ prior: { ...prior, telegram }, next, priorRelease, nextRelease, priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan });
+    };
+    assert.equal(textOf(withBot(telegram), "Telegram"), undefined);
+    assert.throws(() => withBot(undefined), refusal("unexplained_change", "telegram"));
+    assert.throws(() => withBot({ ...telegram, stateRoot: "/srv/other" }), refusal("unexplained_change", "telegram"));
+  });
+
   it("describes the one permitted clock change only under its complete record", async (t) => {
     const clock = { version: 1, scope: DURABLE_SCOPE, name: "maintenance", intervalSeconds: 300, retryDelaySeconds: 30, leaseMs: 120_000 };
     const fx = await createSyntheticFixture({ priorMaintenance: clock });

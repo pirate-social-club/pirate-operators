@@ -314,6 +314,12 @@ export function describeUpgrade(input: {
       extra.push(...rows.main);
       details.push(...rows.details);
       if (!rows.main.length) add("Practice", `${count(rows.details.length, "technical setting")} changed, listed under Details.`);
+    } else if (key === "telegram" && !prior.telegram?.enabled && same(next.telegram, {
+      schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot: next.target.stateRoot + "/data/telegram",
+    })) {
+      // Only this exact addition. The owner connects a bot later, in the Wizard.
+      add("Telegram", "Turns on the Telegram bot");
+      details.push({ label: "Telegram data folder", text: words(next.target.stateRoot + "/data/telegram", "telegram.stateRoot") });
     } else unexplained(key);
   }
 
