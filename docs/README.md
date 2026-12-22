@@ -8,6 +8,9 @@ Spaces are deferred beyond the MVP; Nostr is not product scope. Historical docum
 
 Start here. When another document conflicts with these, the release plan wins.
 
+- [From a bare server to a working community site](BARE-SERVER-GUIDE.md) — operator guide for a fresh Linux installation, from prerequisites and the four approvals to the first song, Live and Rewards.
+- [Reference for the bare server guide](BARE-SERVER-REFERENCE.md) — file formats, commands and server recipes that the guide links to.
+- [Builder notes for the bare server guide](BARE-SERVER-BUILDER.md) — release building, packaging, open gaps and reused servers. An operator does not need it.
 - [Web2 release and optional HNS delivery plan](self-hosting/checkpoint-1-pilot-delivery-20261114.md) — authoritative scope, checkpoints, service responsibilities, funding policy, storage limits, and acceptance boundaries.
 - [Hosted Wizard contract](web2-onboarding-linux-wizard.md) — current operator onboarding behavior and remaining implementation joins.
 - [Linux Web2 first-song installation](self-hosting/linux-web2-first-song.md) — native Linux installation profile and host evidence.
@@ -18,6 +21,14 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Shared contracts on chain 6343](self-hosting/shared-contracts.md) — versioned record of the Directory, Posts, capture policy and fee oracle, with the live checks still required.
 - [Journal values and evidence digests](self-hosting/journal-values.md) — how to make `epoch` and `restoreAnchorSha256`, prove them against the empty databases and make the two evidence digests.
 - [Cloudflare API token permissions](self-hosting/cloudflare-token-permissions.md) — least-privilege permissions of the three installation tokens with their source calls; live verification is pending.
+- [Fresh managed publishing and recognition](self-hosting/managed-install.md) — cloud package, deployment and both delivery methods for one installation.
+- [Managed Workers, once per release](self-hosting/managed-worker-prebundle.md) — the Worker file that the release builder makes.
+- [Launch check commands](self-hosting/launch-commands.md) — safe-block, terms, registration export, digest and Approval 4 checks.
+- [Launch contract sends](self-hosting/launch-contracts.md) — the Learning and Dance contracts.
+- [Fresh Linux Web2 release shipment](self-hosting/web2-release-shipment.md) — packing, checking and importing a release.
+- [Attended launch window](self-hosting/wizard-operator-launch.md) — desktop tool for stopped-host delivery only.
+- [Disarmed enrollment service](self-hosting/enrollment-bootstrap.md) — creating the registration service without a registrar key.
+- [Following one hosted registration](self-hosting/enrollment-origin-cli.md) — arming, observing and closing registration.
 - [Recognition recovery](self-hosting/recognition-recovery.md) — what a stalled song check repairs by itself, how it raises an alert, what an operator may resolve or adopt, and what stays closed.
 - [Pirate-hosted enrollment](self-hosting/pirate-hosted-enrollment.md) — invited enrollment and capped initial-gas service.
 - [Paired Web2 operator signing](self-hosting/web2-operator-signing.md) — controller/owner signing and publishing review boundary.
