@@ -204,8 +204,9 @@ export async function reserveSubmission(
   return saved;
 }
 
-// An owner may hold five unfinished uploads from the last day. Older ones stay,
-// and still resume and seal, but no longer block a new one.
+// An owner may hold five unfinished uploads from the last day. Older ones no
+// longer block a new one. They still resume and seal until they are a week old,
+// when services/unfinished-upload-cleanup.ts may remove them.
 const UNFINISHED_OWNER_UPLOAD_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**

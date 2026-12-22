@@ -57,6 +57,16 @@ export function communityAuthorityKey(context: CommunityHostContext | null) {
   }
 }
 
+/** The server is still busy with the last upload, or is clearing it away. */
+const UPLOAD_BUSY = new Set([
+  "upload_in_progress",
+  "stem_upload_in_progress",
+  "upload_not_complete",
+  "master_upload_required",
+]);
+const UPLOAD_EXPIRED =
+  "Your earlier upload has expired. Your song is still saved here. Choose Next to upload it again.";
+
 /** Construct once per authenticated application authority, under a Solid owner.
  * Route views borrow it; neither their cleanup nor draft pause stops job reads. */
 export function createCommunityComposerRuntime(
@@ -108,6 +118,7 @@ export function createCommunityComposerRuntime(
     let storage: ReturnType<typeof createBrowserSongStorage> | undefined;
     const jobs = new Map<string, ReturnType<typeof bindCommunitySongJob>>();
     let latest: CommunitySongDraft | null = null;
+    let uploadExpired = false;
     const refreshed = new Set<string>();
     const invalidate = (
       reason = "Reconnect your private community profile before continuing.",
@@ -134,6 +145,14 @@ export function createCommunityComposerRuntime(
     const http = communityHttp(owner, send);
     const receive = (next: CommunitySongDraft | null) => {
       if (!active()) return;
+      // Only an upload the server has deleted is taken off a saved song.
+      if (
+        latest?.submissionId &&
+        next &&
+        !next.submissionId &&
+        next.requestId === latest.requestId
+      )
+        uploadExpired = true;
       latest = next;
       setRecord(next);
       if (next) {
@@ -282,9 +301,12 @@ export function createCommunityComposerRuntime(
             failure instanceof CommunityPortError &&
               failure.code === "release_processing_unavailable"
               ? "Posting is unavailable right now. Your song is saved. Try again."
-              : failure instanceof Error
-                ? failure.message
-                : "The saved release could not be confirmed.",
+              : failure instanceof CommunityPortError &&
+                  UPLOAD_BUSY.has(failure.code)
+                ? "Still finishing the last upload. Try again in a few minutes."
+                : failure instanceof Error
+                  ? failure.message
+                  : "The saved release could not be confirmed.",
           );
         throw failure;
       } finally {
@@ -295,8 +317,10 @@ export function createCommunityComposerRuntime(
     const reconcile = async () => {
       if (!active() || !controller || main) return;
       await run(async () => {
+        uploadExpired = false;
         const draft = await controller!.restore();
         owner.assert();
+        if (uploadExpired) setError(UPLOAD_EXPIRED);
         if (draft?.jobId) {
           const job = bind(draft);
           let view: SongSubmissionView | null;
