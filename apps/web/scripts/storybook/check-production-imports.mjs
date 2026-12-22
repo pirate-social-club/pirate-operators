@@ -16,6 +16,8 @@ const supportPaths = [
   "src/test-support/activity-frame-geometry.ts",
   "src/shell/community-shell-story-client.ts",
   "src/telegram/guest-trial-fixtures.ts",
+  // A stand-in song service and saved storage under the real composer host.
+  "src/media/community-song.fixtures.ts",
   "src/wallet/wallet-story-fixtures.ts",
   "src/wallet/reward-operator-story-fixtures.ts",
   "test/dance-story-fixtures.tsx",
