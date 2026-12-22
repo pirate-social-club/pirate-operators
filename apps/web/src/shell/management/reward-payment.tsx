@@ -11,6 +11,7 @@ import {
   createMediaQuery,
 } from "../../design-system.ts";
 import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
+import { PrizeMoney, type PrizeMoneyProps } from "./account-pages.tsx";
 import { CopyValue } from "./copy-value.tsx";
 import { taskCopy, type RewardAccounts, type RewardOutcome, type RewardTask } from "./reward-tasks.ts";
 import { RewardRows } from "./rewards-section.tsx";
@@ -24,10 +25,16 @@ export interface RewardPaymentProps {
   readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
   /** Looks again for a payment that may be out. */
   readonly onCheck?: (task: RewardTask) => Promise<RewardOutcome>;
-  /** Winners only, and only where a second send cannot pay twice. */
+  /**
+   * Winners only. Wire this only where a second send cannot pay twice, such as
+   * a payout the contract pays once; otherwise leave it out and no
+   * "Send again" is drawn.
+   */
   readonly onResend?: (task: RewardTask) => Promise<RewardOutcome>;
   /** Winners only: withdraws a payment that was declined or has not cleared. */
   readonly onCancel?: (task: RewardTask) => Promise<void>;
+  /** The balance and transaction check on the prize money screen. */
+  readonly prizeMoney?: Pick<PrizeMoneyProps, "balance" | "onCheckTransaction">;
   readonly onClose: () => void;
 }
 
@@ -51,6 +58,9 @@ export function RewardPayment(props: RewardPaymentProps) {
   const [addFrom, setAddFrom] = createSignal<"not_enough" | "done">("not_enough");
   const copy = () => taskCopy(props.task);
   const winners = () => props.task.kind === "winners";
+  const unfinished = () => props.task.kind === "winners" && !!props.task.unfinished;
+  /** A payment already set up can be withdrawn instead of approved. */
+  const withdrawable = () => declined() || unfinished();
   // Signal writes are batched, so plain flags stop a second press.
   let sent = false;
   let working = false;
@@ -104,21 +114,15 @@ export function RewardPayment(props: RewardPaymentProps) {
       props.onClose();
     });
 
+  const addsPrizeMoney = () => addFrom() === "done" || props.task.kind === "winners";
   const adding = () => {
-    if (addFrom() === "done" || props.task.kind === "winners")
-      return {
-        title: "Prize money",
-        line: "Send prize money to this address.",
-        label: "Payout account",
-        value: props.accounts.payoutAccount,
-      };
+    if (addsPrizeMoney()) return { title: "Prize money", line: "", value: "" };
     return {
       title: props.task.kind === "tickets" ? "Add USDC" : "Add funds",
       line:
         props.task.kind === "tickets"
           ? "Send USDC on Base to the ticket wallet."
           : "Send a little ETH on Base to the ticket wallet.",
-      label: "Ticket wallet",
       value: props.accounts.ticketWallet,
     };
   };
@@ -174,10 +178,17 @@ export function RewardPayment(props: RewardPaymentProps) {
               : copy().checkingDetail,
         })}
       </Match>
+      <Match when={step() === "add" && addsPrizeMoney()}>
+        <PrizeMoney
+          {...props.prizeMoney}
+          accounts={props.accounts}
+          onDone={() => (addFrom() === "done" ? props.onClose() : goBack())}
+        />
+      </Match>
       <Match when={step() === "add"}>
         <div class="flex flex-col gap-5">
           <p class="text-muted-foreground">{adding().line}</p>
-          <CopyValue label={adding().label} value={adding().value} />
+          <CopyValue label="Ticket wallet" value={adding().value} />
         </div>
       </Match>
     </Switch>
@@ -200,7 +211,7 @@ export function RewardPayment(props: RewardPaymentProps) {
             <p role="status" class="text-center text-sm text-warning">You declined. Nothing was sent.</p>
           </Show>
           <Button class="w-full" onClick={() => void pay()}>{copy().action}</Button>
-          <Show when={declined()}>
+          <Show when={withdrawable()}>
             {cancelButton()}
             <Show when={winners() && props.onCancel}>
               <p class="text-center text-sm text-muted-foreground">

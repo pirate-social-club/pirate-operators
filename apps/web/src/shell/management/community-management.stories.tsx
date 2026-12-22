@@ -5,7 +5,15 @@ import { CommunityManagement } from "./community-management.tsx";
 import type { CommunitySettings } from "./community-settings.ts";
 import type { ManagementSection } from "./management-shell.tsx";
 import type { RewardOutcome } from "./reward-tasks.ts";
-import { ACCOUNTS, DANCES, PAST, SETTINGS, SONGS, tasks as taskFixtures } from "./community-management.fixtures.ts";
+import {
+  ACCOUNTS,
+  DANCES,
+  MONEY_TASKS,
+  PAST,
+  SETTINGS,
+  SONGS,
+  tasks as taskFixtures,
+} from "./community-management.fixtures.ts";
 
 // Paper Screens/Community/Management (C84-0) and Flows/Rewards/Manage (a1JRE).
 type ListState = "ready" | "loading" | "failed" | "empty";
@@ -17,6 +25,12 @@ interface FixtureProps {
   verdict?: "saved" | "failed" | "already_reviewed";
   outcome?: RewardOutcome;
   oneAtATime?: boolean;
+  /** Money to look after blocks the payments. */
+  money?: boolean;
+  /** How answering for an outside payment ends. */
+  answer?: "short" | "unrecorded";
+  /** A payment was set up and never approved. */
+  unfinished?: boolean;
   /** Some recordings behind the queue have been removed. */
   someGone?: boolean;
   onPay?: (id: string) => void;
@@ -30,11 +44,19 @@ function ManagementFixture(props: FixtureProps) {
     queue: props.queue ?? "ready",
     rewards: props.rewards ?? "ready",
     oneAtATime: props.oneAtATime,
+    money: props.money,
+    unfinished: props.unfinished,
   }));
+  const startingTasks = () => {
+    if (start.money) return [];
+    const all = taskFixtures(start.oneAtATime);
+    if (!start.unfinished) return all;
+    return all.flatMap((task) => (task.kind === "winners" ? [{ ...task, unfinished: true }] : []));
+  };
   const [section, setSection] = createSignal<ManagementSection | null>(start.section);
   const [queue, setQueue] = createSignal<ListState>(start.queue);
   const [rewards, setRewards] = createSignal<ListState>(start.rewards);
-  const [tasks, setTasks] = createSignal(taskFixtures(start.oneAtATime));
+  const [tasks, setTasks] = createSignal(untrack(startingTasks));
   const [dances, setDances] = createSignal(DANCES);
   const [settings, setSettings] = createSignal<CommunitySettings>(SETTINGS);
   const change = async (next: (current: CommunitySettings) => Partial<CommunitySettings>) => {
@@ -84,6 +106,17 @@ function ManagementFixture(props: FixtureProps) {
         onRetry: () => setRewards("ready"),
       }}
       testMoney
+      money={
+        start.money
+          ? {
+              tasks: MONEY_TASKS,
+              balance: "$40",
+              onCheckTransaction: async (transaction) =>
+                transaction.includes("missing") ? null : { added: "$50", balance: "$90" },
+              onAnswer: async (_id, forWinner) => (forWinner ? (props.answer ?? "unrecorded") : "cleared"),
+            }
+          : undefined
+      }
       payments={{
         accounts: ACCOUNTS,
         onPay: (task) => {
@@ -94,7 +127,11 @@ function ManagementFixture(props: FixtureProps) {
         },
         onCheck: async () => "uncertain",
         onResend: async () => "uncertain",
-        onCancel: async () => {},
+        onCancel: async (task) => {
+          setTasks((items) =>
+            items.map((item) => (item.id === task.id ? { ...item, unfinished: false } : item)),
+          );
+        },
       }}
       renderDance={() => <div class="size-full bg-muted" />}
       renderReference={() => <div class="size-full bg-card" />}
@@ -273,6 +310,78 @@ export const PaymentUncertain: Story = {
     await userEvent.click(await page.findByRole("button", { name: "Check again" }));
     await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
     await expect(args.onPay).toHaveBeenCalledOnce();
+  },
+};
+
+export const MoneyToDo: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add gas/ }));
+    await expect(
+      await page.findByText("Send test ETH on MegaETH testnet to the payout account."),
+    ).toBeVisible();
+  },
+};
+
+export const AddPrizeMoney: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add prize money/ }));
+    await expect(await page.findByText("Test USDm on MegaETH testnet")).toBeVisible();
+    await userEvent.type(page.getByRole("textbox"), "0x7b3e9c41d2a8");
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
+    await expect(await page.findByRole("heading", { name: "Added $50" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Add gas/ })).toBeVisible();
+  },
+};
+
+export const PrizeMoneyNotFound: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add prize money/ }));
+    await userEvent.type(await page.findByRole("textbox"), "0xmissing");
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Not found. It can take 10 minutes");
+  },
+};
+
+export const CheckPayment: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Check a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Yes" }));
+    await expect(await page.findByRole("heading", { name: "Don’t pay this person again" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Add gas/ })).toBeVisible();
+  },
+};
+
+export const CheckPaymentNeedsMoney: Story = {
+  args: { money: true, answer: "short" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Check a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Yes" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Add prize money first.");
+    await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
+    await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+  },
+};
+
+export const FinishPayment: Story = {
+  args: { unfinished: true },
+  play: async ({ canvasElement, args }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await expect(await page.findByRole("button", { name: "Approve in wallet" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Cancel payment" }));
+    await expect(await page.findByRole("button", { name: /Pay winners/ })).toBeVisible();
+    await expect(args.onPay).not.toHaveBeenCalled();
   },
 };
 

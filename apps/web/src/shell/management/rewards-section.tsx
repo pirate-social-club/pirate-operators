@@ -7,7 +7,9 @@ import { ErrorState } from "../../ui/error-state.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { PageActions } from "./page-actions.tsx";
 import {
+  accountCopy,
   taskCopy,
+  type AccountTask,
   type PastDrawing,
   type RewardRow,
   type RewardSong,
@@ -101,14 +103,18 @@ export interface RewardsHomeProps {
   readonly onRetry?: () => void;
   /** "Closes 18:00", "Picking winners" or "Result is late". */
   readonly drawing: string;
+  /** Money to look after. Shown first: an unknown transfer blocks the rest. */
+  readonly accountTasks?: readonly AccountTask[];
   readonly tasks: readonly RewardTask[];
   readonly songs: readonly RewardSong[];
   readonly past: readonly PastDrawing[];
+  readonly onAccountTask?: (task: AccountTask) => void;
   readonly onTask: (task: RewardTask) => void;
   readonly onSong: (song: RewardSong) => void;
 }
 
 export function RewardsHome(props: RewardsHomeProps) {
+  const toDo = () => (props.accountTasks?.length ?? 0) + props.tasks.length;
   return (
     <Switch>
       <Match when={props.state === "loading"}>
@@ -123,7 +129,7 @@ export function RewardsHome(props: RewardsHomeProps) {
           primaryAction={{ label: "Try again", onClick: () => props.onRetry?.() }}
         />
       </Match>
-      <Match when={!props.tasks.length && !props.songs.length}>
+      <Match when={!toDo() && !props.songs.length}>
         <ErrorState page tone="calm" title="No rewards yet" description="Boost a song to start one." />
       </Match>
       <Match when={true}>
@@ -131,8 +137,17 @@ export function RewardsHome(props: RewardsHomeProps) {
           <h2 class="font-semibold">Today’s drawing</h2>
           <span class="text-muted-foreground">{props.drawing}</span>
         </div>
-        <Show when={props.tasks.length}>
+        <Show when={toDo()}>
           <Group label="To do">
+            <For each={props.accountTasks ?? []}>
+              {(task) => (
+                <Row
+                  title={accountCopy(task).title}
+                  detail={accountCopy(task).detail}
+                  onClick={() => props.onAccountTask?.(task)}
+                />
+              )}
+            </For>
             <For each={props.tasks}>
               {(task) => (
                 <Row

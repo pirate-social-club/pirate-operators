@@ -1,7 +1,7 @@
 // The Management stories' data, as Paper draws it.
 import type { CommunitySettings } from "./community-settings.ts";
 import type { QueuedDance } from "./dance-queue.tsx";
-import type { PastDrawing, RewardAccounts, RewardSong, RewardTask } from "./reward-tasks.ts";
+import type { AccountTask, PastDrawing, RewardAccounts, RewardSong, RewardTask } from "./reward-tasks.ts";
 
 const RULES = {
   rules:
@@ -19,7 +19,16 @@ export const DANCES: readonly QueuedDance[] = [
 export const ACCOUNTS: RewardAccounts = {
   ticketWallet: "0x5e7c2a91f04b8d3e6a15c9f2b7d048e3a1c691bd",
   payoutAccount: "0x12a7f3c9d04b8e6a15c2f7b09d3e8a4c6b1fc4f1",
+  payoutGas: "test ETH",
+  payoutToken: "Test USDm",
+  payoutNetwork: "MegaETH testnet",
 };
+
+export const MONEY_TASKS: readonly AccountTask[] = [
+  { id: "outside-payment", kind: "payment_check", amount: "$20", to: "0x9a27…3f2e" },
+  { id: "prize-money", kind: "prize_money", balance: "$40" },
+  { id: "gas", kind: "gas" },
+];
 
 const TICKET_WALLET = "Ticket wallet · 0x5e…91bd";
 const PAYOUT_ACCOUNT = "Payout account · 0x12…c4f1";

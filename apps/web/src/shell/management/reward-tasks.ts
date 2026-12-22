@@ -47,6 +47,8 @@ export type RewardTask =
       readonly winners: readonly RewardWinner[];
       /** Each ready person is paid on their own, when one payment cannot cover them. */
       readonly oneAtATime?: boolean;
+      /** Set up earlier and never approved. It blocks every other payment. */
+      readonly unfinished?: boolean;
     });
 
 /**
@@ -56,10 +58,35 @@ export type RewardTask =
  */
 export type RewardOutcome = "done" | "cancelled" | "wrong_account" | "not_enough" | "uncertain";
 
-/** The two accounts money is sent to. */
+/** The two accounts money is sent to, and what the payout account takes. */
 export interface RewardAccounts {
   readonly ticketWallet: string;
   readonly payoutAccount: string;
+  /** "test ETH", "Test USDm" and "MegaETH testnet": someone has to send these. */
+  readonly payoutGas: string;
+  readonly payoutToken: string;
+  readonly payoutNetwork: string;
+}
+
+/** Money the owner has to look after, listed above the payments. */
+export type AccountTask =
+  | { readonly id: string; readonly kind: "payment_check"; readonly amount: string; readonly to: string }
+  | { readonly id: string; readonly kind: "prize_money"; readonly balance: string }
+  | { readonly id: string; readonly kind: "gas" };
+
+export function accountCopy(task: AccountTask) {
+  switch (task.kind) {
+    case "payment_check":
+      return {
+        title: "Check a payment",
+        detail: `${task.amount} left the payout account`,
+        header: "Check a payment",
+      };
+    case "prize_money":
+      return { title: "Add prize money", detail: `${task.balance} in the account`, header: "Prize money" };
+    case "gas":
+      return { title: "Add gas", detail: "Payout account is low", header: "Gas" };
+  }
 }
 
 const count = (value: number, one: string, many: string) =>
@@ -103,8 +130,8 @@ export function taskCopy(task: RewardTask) {
     case "winners": {
       const paid = people(ready(task.winners));
       return {
-        title: "Pay winners",
-        detail: `${paid} · ${task.amount}`,
+        title: task.unfinished ? "Finish a payment" : "Pay winners",
+        detail: task.unfinished ? `${task.amount} to ${paid}` : `${paid} · ${task.amount}`,
         action: "Approve in wallet",
         header: "Pay",
         sending: `Sending ${task.amount}`,

@@ -2,7 +2,7 @@
 import { createSignal, Show } from "solid-js";
 import { IconButton, IconCheck, IconCopy } from "../../design-system.ts";
 
-export function CopyValue(props: { readonly label: string; readonly value: string }) {
+export function CopyValue(props: { readonly label?: string; readonly value: string }) {
   const [copied, setCopied] = createSignal(false);
   async function copy() {
     try {
@@ -14,7 +14,9 @@ export function CopyValue(props: { readonly label: string; readonly value: strin
   }
   return (
     <div class="flex flex-col gap-2 text-start">
-      <span class="text-sm font-medium text-muted-foreground">{props.label}</span>
+      <Show when={props.label}>
+        {(label) => <span class="text-sm font-medium text-muted-foreground">{label()}</span>}
+      </Show>
       <div class="flex items-center gap-3 rounded-xl border border-border-soft px-4 py-3">
         <span class="min-w-0 flex-1 break-all font-mono text-sm">{props.value}</span>
         <IconButton
