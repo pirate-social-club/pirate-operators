@@ -70,7 +70,7 @@ function storyPort(
     song: async () => {
       if (state === "loading") return new Promise(() => {});
       if (state === "error")
-        throw new globalThis.Error("Karaoke couldn't be loaded for this song.");
+        throw new globalThis.Error("fixture load failure");
       return state === "empty" ? { lines: [], segments: [] } : song;
     },
     attempt: async () => {
@@ -183,7 +183,7 @@ export const CouldntStart: Story = {
     ).toBeVisible();
     await expect(
       await canvas.findByText(
-        "Karaoke didn't start",
+        "That didn’t work. Try again.",
         {},
         { timeout: 15_000 },
       ),
@@ -203,7 +203,7 @@ export const CouldntStart: Story = {
 export const StartUnconfirmed: Story = {
   render: () => (
     <ActivityStatusShell
-      title="Couldn't check if Karaoke started"
+      title="Couldn’t confirm it"
       tone="uncertain"
       error
       asMain
@@ -218,10 +218,10 @@ export const StartUnconfirmed: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.getByRole("heading", { name: "Couldn't check if Karaoke started" }),
+      canvas.getByRole("heading", { name: "Couldn’t confirm it" }),
     ).toBeVisible();
     await expect(canvas.getByRole("alert")).toHaveTextContent(
-      "Couldn't check if Karaoke started",
+      "Couldn’t confirm it",
     );
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
   },
@@ -239,7 +239,7 @@ export const StartUnconfirmedRecovery: Story = {
     await expect(
       await canvas.findByRole(
         "heading",
-        { name: "Couldn't check if Karaoke started" },
+        { name: "Couldn’t confirm it" },
         { timeout: 15_000 },
       ),
     ).toBeVisible();
@@ -251,7 +251,7 @@ export const StartUnconfirmedRecovery: Story = {
     await expect(
       await canvas.findByRole(
         "heading",
-        { name: "Couldn't check if Karaoke started" },
+        { name: "Couldn’t confirm it" },
         { timeout: 15_000 },
       ),
     ).toBeVisible();

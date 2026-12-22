@@ -171,7 +171,7 @@ test("an answer that could not be sent while offline leaves the card to try agai
   await vi.waitFor(() => expect(opens).toBe(1));
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your answer could not be saved. Try again.",
+      "Couldn’t save. Try again.",
     ),
   );
   expect(host.textContent).not.toContain("Couldn’t load your result");
@@ -260,7 +260,7 @@ test("an answer whose reservation reply was lost, with nothing sent, can be trie
   await vi.waitFor(() => expect(opens).toBe(1));
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your answer could not be saved. Try again.",
+      "Couldn’t save. Try again.",
     ),
   );
   expect(host.textContent).not.toContain("Couldn’t load your result");

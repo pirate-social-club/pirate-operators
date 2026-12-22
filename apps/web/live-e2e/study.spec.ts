@@ -151,7 +151,7 @@ test("the account menu downloads saved Study history after exit and reports expi
     .getByRole("button", { name: "Download private history", exact: true })
     .click();
   await expect(page.getByRole("alert")).toHaveText(
-    "This private history has expired.",
+    "This history has expired.",
   );
   expect(state.counts.starts).toBe(1);
   expect(state.counts.enrollmentSubmissions).toBe(1);

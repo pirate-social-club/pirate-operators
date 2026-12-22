@@ -58,7 +58,7 @@ export const CouldNotPublish: Story = {
 export const CheckFailed: Story = {
   args: {
     publication: { state: "pending" },
-    error: "Couldn't check right now.",
+    error: "Couldn’t load your result.",
   },
   play: async (context) => {
     await offersCheck("Your result is saved but not published yet.", true)(
@@ -66,6 +66,6 @@ export const CheckFailed: Story = {
     );
     await expect(
       within(context.canvasElement).getByRole("alert"),
-    ).toHaveTextContent("Couldn't check right now.");
+    ).toHaveTextContent("Couldn’t load your result.");
   },
 };

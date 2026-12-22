@@ -87,13 +87,13 @@ async function expectRecordingOutcomeUnknownWarning(
   canvasElement: HTMLElement,
 ) {
   await expect(
-    await canvas.findByRole("heading", { name: "Couldn't get your result" }),
+    await canvas.findByRole("heading", { name: "Couldn’t load your result" }),
   ).toBeInTheDocument();
   await expect(
     canvas.getByText("This lesson ended. Start a new one."),
   ).toBeInTheDocument();
   await expect(canvas.getByRole("alert")).toHaveTextContent(
-    "Couldn't get your result",
+    "Couldn’t load your result",
   );
   await expectLearningActivityFrameGeometry(canvasElement);
 }
@@ -223,7 +223,7 @@ export const RecordingOutcomeUnknown: Story = {
       await canvas.findByRole("button", { name: "Record" }),
     ).toBeEnabled();
     await expect(
-      canvas.queryByRole("heading", { name: "Couldn't get your result" }),
+      canvas.queryByRole("heading", { name: "Couldn’t load your result" }),
     ).toBeNull();
     await canvas.findByText("Yo no sé por qué te fuiste tan temprano");
   },

@@ -210,11 +210,11 @@ test("a blocking start failure stays visible while media is still loading", asyn
     undefined,
     undefined,
     lyricLines,
-    "Karaoke didn't start",
+    "That didn’t work. Try again.",
   );
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Karaoke didn't start",
+      "That didn’t work. Try again.",
     ),
   );
   expect(button(host, "Try again")).toBeDefined();
@@ -243,7 +243,7 @@ test("centers a direct playback retry and pauses scoring when the browser refuse
   setStatus("active");
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Couldn't play audio",
+      "Couldn’t play audio",
     ),
   );
   expect(host.textContent).not.toContain("Meet me by the old harbor");

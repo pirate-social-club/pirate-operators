@@ -10,7 +10,7 @@ import {
 } from "./account-fixture.ts";
 import { expectInsideLearningActivityColumn, expectLearningActivityFrame, learningActivityMetrics } from "../test/activity-frame-playwright.ts";
 
-const unavailable = { name: "Karaoke unavailable", level: 1, exact: true } as const;
+const unavailable = { name: "Couldn’t load Karaoke", level: 1, exact: true } as const;
 const overlay = (page: Page) => page.locator(".live-karaoke-overlay");
 
 async function failureMain(page: Page) {
@@ -21,7 +21,7 @@ async function failureMain(page: Page) {
   await expect(main).toBeVisible();
   await expectLearningActivityFrame(main);
   await expect(main.getByRole("heading", unavailable)).toBeVisible();
-  await expect(main.getByRole("alert")).toHaveText("Karaoke unavailable");
+  await expect(main.getByRole("alert")).toHaveText("Couldn’t load Karaoke");
   await expect(
     main.getByText(/scorable lyrics|could not complete/),
   ).toHaveCount(0);

@@ -215,7 +215,7 @@ test("refused speech and re-record have no fabricated miss, streak or reward", (
         lesson: initial,
       }),
     {
-      message: "You have reached your daily speech practice limit. Try again tomorrow.",
+      message: "Practice is used up today. Try again tomorrow.",
     },
   );
   const ungraded = {
@@ -513,7 +513,7 @@ test("an offline reservation that sent no audio stays retryable and completes la
   );
   assert.equal(refused?.details, undefined);
   assert.equal(refused?.status, undefined);
-  assert.equal(refused?.message, "Your answer could not be saved. Try again.");
+  assert.equal(refused?.message, "Couldn’t save. Try again.");
   assert.deepEqual([opens, uploads], [1, 0]);
   online = true;
   const result = await port.submitAttempt(input(initial));
@@ -615,7 +615,7 @@ test("a reservation whose answer was lost, read back as ready with no audio sent
   );
   assert.equal(refused?.details, undefined);
   assert.equal(refused?.status, undefined);
-  assert.equal(refused?.message, "Your answer could not be saved. Try again.");
+  assert.equal(refused?.message, "Couldn’t save. Try again.");
   assert.deepEqual([opens, uploads], [1, 0]);
   // A re-read of the lesson by the same adapter does not turn it into a hold.
   const reread = await port.loadLesson("song");
@@ -649,7 +649,7 @@ test("a reservation whose answer was lost is still held when the read-back shows
     () => null,
     (error: { message?: string }) => error,
   );
-  assert.notEqual(first?.message, "Your answer could not be saved. Try again.");
+  assert.notEqual(first?.message, "Couldn’t save. Try again.");
   const reread = await port.loadLesson("song");
   assert.equal(reread.spoken_submission?.state, "provider_outcome_unknown");
   await assert.rejects(port.submitAttempt(input(initial)), {

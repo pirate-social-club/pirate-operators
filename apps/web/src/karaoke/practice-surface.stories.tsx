@@ -322,7 +322,7 @@ export const PlaybackRefused: Story = {
       await canvas.findByRole("button", { name: "Try again" }),
     ).toBeInTheDocument();
     await expect(canvas.getByRole("alert")).toHaveTextContent(
-      "Couldn't play audio",
+      "Couldn’t play audio",
     );
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
   },
@@ -361,12 +361,12 @@ export const ResultUnavailable: Story = {
   args: {
     ...PausedPrimed.args,
     singingStatus: "active",
-    centeredStatus: { title: "Couldn't get your result", tone: "retryable", error: true },
+    centeredStatus: { title: "Couldn’t load your result", tone: "retryable", error: true },
     centeredStatusAction: { label: "Check again", onClick: fn() },
   },
   play: async ({ canvasElement, args }) => {
     const canvas = within(canvasElement);
-    await expect(canvas.getByRole("alert")).toHaveTextContent("Couldn't get your result");
+    await expect(canvas.getByRole("alert")).toHaveTextContent("Couldn’t load your result");
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
     await userEvent.click(canvas.getByRole("button", { name: "Check again" }));
     await expect(args.centeredStatusAction?.onClick).toHaveBeenCalledOnce();
