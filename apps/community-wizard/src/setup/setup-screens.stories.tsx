@@ -9,7 +9,7 @@ import {
   StoragePage,
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
-import { StatusPage, WaitPage } from "./setup-states.tsx";
+import { PublishingGapPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // Setup with activity activation enabled. All four approvals belong to the same installation.
@@ -71,6 +71,10 @@ export const Installing: Story = {
 export const Registering: Story = {
   name: "registering",
   render: () => <WaitPage kind="registering" />,
+};
+export const PublishingGap: Story = {
+  name: "publishing-gap",
+  render: () => <PublishingGapPage />,
 };
 export const PublishApprove: Story = {
   name: "publish-approve",

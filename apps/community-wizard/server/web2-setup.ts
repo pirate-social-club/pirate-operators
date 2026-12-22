@@ -159,6 +159,10 @@ export interface Web2WizardView {
     custodyBindingDigest: `0x${string}`;
   } | null;
   publishing: Web2PublishingView;
+  /** Whether the operator has delivered publishing to this host. For display
+   * only: preparing publishing still makes every check. Absent where publishing
+   * needs no separate delivery. */
+  publishingDelivery?: "waiting" | "ready";
   /** Optional post-enrollment Study, Karaoke, and Dance activation state.
    * Null when the host policy has no privatePracticeTemplate. */
   activation: Web2ActivationView | null;
@@ -248,6 +252,9 @@ export interface Web2SetupInputs {
   checkSigningOrigin?: (input: { signingOrigin: string; openerOrigin: string }) => Promise<void>;
   publisherProof?: PublisherProofSigner;
   publishing?: Web2PublishingInputs;
+  /** Read-only check of the operator's delivery. It throws for a delivery that
+   * cannot be authenticated. */
+  publishingDelivery?(): Promise<"waiting" | "ready">;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
   preassignedCommunityKey?: Hex;
   /** Optional on-chain check refusing an already-registered pre-assigned ID. */
@@ -695,11 +702,28 @@ export async function createWeb2Setup(
       return false;
     }
   }
+  let delivery: "waiting" | "ready" = "waiting";
+  let deliveryRefusal: string | undefined;
+  /** Runs before each state read, until publishing has been prepared. */
+  async function refreshPublishingDelivery() {
+    if (!input.publishingDelivery || publishing.snapshot() !== null) return;
+    try {
+      delivery = await input.publishingDelivery();
+      deliveryRefusal = undefined;
+    } catch (error) {
+      delivery = "waiting";
+      const code = error instanceof CommunityError ? error.code : "publishing_delivery_unreadable";
+      // The page reads often. Log each reason once.
+      if (code !== deliveryRefusal) console.error(JSON.stringify({ event: "publishing_delivery_refused", code }));
+      deliveryRefusal = code;
+    }
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
       : null;
+    const publishingView = publishing.snapshot(nowSeconds);
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
@@ -707,7 +731,10 @@ export async function createWeb2Setup(
       busy,
       signingOrigin,
       serverPublisher,
-      publishing: publishing.snapshot(nowSeconds),
+      publishing: publishingView,
+      ...(input.publishingDelivery
+        ? { publishingDelivery: publishingView === null ? delivery : ("ready" as const) }
+        : {}),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
@@ -1759,6 +1786,7 @@ export async function createWeb2Setup(
   };
   return {
     snapshot,
+    refreshPublishingDelivery,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

@@ -57,6 +57,7 @@ import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setu
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+  PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
   isRecoverableSavedInstallView,
@@ -74,7 +75,7 @@ import {
   shouldExpireSessionLocally,
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
-import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -1184,6 +1185,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         approve: () => Promise<Web2Snapshot>;
         expired?: boolean;
       }
+    | { page: "publishing-gap" }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
   const stage = (): Stage => {
@@ -1379,6 +1381,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       };
     if (topups.some((op) => op.state === "dispatched"))
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
+    // Registration is recorded and nothing is pending, so the owner may leave.
+    if (!publishing && v.publishingDelivery === "waiting") return { page: "publishing-gap" };
     if (!publishing) {
       const controller = v.selection!.controller;
       return {
@@ -1507,6 +1511,68 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     stage().page !== "live" &&
     !recoveringEffect() &&
     (!speechKey.accepted() || speechKey.pending() !== null);
+  // While the owner is away, only read state: on a timer, and at once when the
+  // tab is shown again. One lost read keeps the page and tries again.
+  const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
+  const [reconnecting, setReconnecting] = createSignal(false);
+  const shownPage = () =>
+    snapshot() && continuation() && !storageDetour() && !speechDetour() && !speechNeedsRepair()
+      ? stage()
+      : undefined;
+  const publishingGapShown = createMemo(() => !failure() && shownPage()?.page === "publishing-gap");
+  createEffect(publishingGapShown, (shown) => {
+    if (!shown) return;
+    setSawPublishingGap(true);
+    setReconnecting(false);
+    let latest = 0;
+    let reading = false;
+    const read = async () => {
+      if (busy()) return;
+      const turn = ++latest;
+      reading = true;
+      try {
+        const next = await api.state();
+        if (turn !== latest || busy()) return;
+        setReconnecting(false);
+        setSnapshot(next);
+      } catch (e) {
+        if (turn !== latest || busy()) return;
+        if (isWeb2SessionEnded(e)) setFailure({ kind: "session-ended" });
+        else setReconnecting(true);
+      } finally {
+        if (turn === latest) reading = false;
+      }
+    };
+    const timer = window.setInterval(() => {
+      if (!reading) void read();
+    }, PUBLISHING_DELIVERY_POLL_MS);
+    // A read from before the computer slept may never answer, so do not wait for it.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void read();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      latest += 1;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  });
+  // The tab title changes only when publishing became ready on this page, and
+  // changes back once approval 3 is done.
+  const publishingBecameReady = createMemo(() => {
+    const f = failure();
+    if (!sawPublishingGap() || (f && f.kind !== "approval")) return false;
+    const page = shownPage();
+    return view()?.publishingDelivery === "ready" && page?.page === "approve" && page.kind === "publish";
+  });
+  createEffect(publishingBecameReady, (ready) => {
+    if (!ready) return;
+    const title = document.title;
+    document.title = "Ready for approval 3";
+    return () => {
+      document.title = title;
+    };
+  });
   // Steps that need no decision run once per stage. Try again forgets the
   // attempt so the stage can run again.
   createEffect(
@@ -1870,6 +1936,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 total={view()?.activation ? 4 : 3}
               />
             )}
+          </Match>
+          <Match when={stage().page === "publishing-gap"}>
+            <PublishingGapPage reconnecting={reconnecting()} />
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}

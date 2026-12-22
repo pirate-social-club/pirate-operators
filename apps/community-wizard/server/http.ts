@@ -125,6 +125,7 @@ export function createWizardServer(
       if (req.method === "GET" && path === "/api/web2/state") {
         if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
         await integrations.authorizeWeb2!(req, "read");
+        await integrations.web2.refreshPublishingDelivery?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
