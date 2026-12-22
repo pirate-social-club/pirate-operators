@@ -37,7 +37,7 @@ test("a name without an IPNS key may get the site's own key, whatever else it po
   for (const [contenthash, content] of [[null, "none"], ["0x", "none"], ["0xe30101701220" + "11".repeat(32), "other"]] as const) {
     const { read, urls } = reader(contenthash as Hex | null);
     assert.deepEqual(await hostEnsName(request, read), { state: "ready", ensName: "community-test.eth", content,
-      config: { rpcUrl: DEFAULT_ENS_RPC_URL, keyLabel: "pirate-a-community-example", allowCreate: true } });
+      config: { rpcUrl: DEFAULT_ENS_RPC_URL, keyLabel: "pirate-a-community-example", allowCreate: true, ens: "community-test.eth" } });
     assert(urls.length > 0 && urls.every(url => url.startsWith(DEFAULT_ENS_RPC_URL)));
   }
   assert.notEqual(siteKeyLabel("a-community-example"), siteKeyLabel("b-community-example"));
@@ -50,7 +50,7 @@ test("an existing IPNS key stops setup until the choices name exactly that key, 
     { state: "key_differs", ensName: "community-test.eth", ipns: key(7) });
   const named = await hostEnsName({ ...request, ensKey: { label: "my-listener", ipns: key(7) }, ensRpcUrl: "https://ens-rpc.example" }, read);
   assert.deepEqual(named, { state: "ready", ensName: "community-test.eth", content: "ipns",
-    config: { rpcUrl: "https://ens-rpc.example", keyLabel: "my-listener", expectedIpns: key(7), allowCreate: false } });
+    config: { rpcUrl: "https://ens-rpc.example", keyLabel: "my-listener", expectedIpns: key(7), allowCreate: false, ens: "community-test.eth" } });
   // A key named for a name that has no record yet is still never replaced.
   const unset = await hostEnsName({ ...request, ensKey: { label: "my-listener", ipns: key(7) } }, reader(null).read);
   assert(unset.state === "ready" && !unset.config.allowCreate && unset.config.expectedIpns === key(7));

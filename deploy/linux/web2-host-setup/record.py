@@ -25,6 +25,10 @@ class Record:
         self.units = {"web": f"pirate-web2-{self.id}.service", "agent": f"pirate-web2-agent-{self.id}.service"}
         self.done, self.lock = {}, threading.Lock()
 
+    def ens_choice(self):
+        """Joins the fixed choices only when the policy is prepared."""
+        return {k: self.c[k] for k in ("ensName", "ensKey", "ensRpcUrl") if k in self.c} or None
+
     def directory(self, path, private=True, mode=None):
         """Private folders belong to the service account, all others to root."""
         path, mode = Path(path), mode or (0o700 if private else 0o755)

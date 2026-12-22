@@ -40,6 +40,7 @@ export async function hostEnsName(
     keyLabel: ensKey?.label ?? siteKeyLabel(request.installationId),
     ...(ensKey ? { expectedIpns: ensKey.ipns } : {}),
     allowCreate: !ensKey,
+    ens: ensName,
   });
   let content: EnsContent;
   try {

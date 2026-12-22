@@ -105,6 +105,33 @@ class ComposeSteps(Record):
                       "--config-digest", self.done["verify"]["imageId"], installed=True)
         return receipt
 
+    def ens(self):
+        """Read where the ENS name points, pack its page and sign both. This is
+        repeated until the policy is prepared, because the name can change."""
+        chosen = self.ens_choice()
+        if chosen is None:
+            require("prepare" not in self.done or "ens" not in self.done, "inputs_changed_after_prepare")
+            self.done.pop("ens", None)
+            return
+        if "prepare" in self.done:
+            require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")
+            return
+        print(json.dumps({"step": "ens"}), flush=True)
+        made = self.node("web2-host-compose-cli.ts", "--action", "ens", "--request", self.request("ens", {
+            "installationId": self.id, "hostname": self.c["hostname"], **chosen, "identities": str(self.root / "public/identities.json"),
+            "release": str(self.release), "bootstrap": str(self.inbox / "bootstrap-body.json"), "issuerDir": str(self.keys / "issuer"),
+            "directory": str(self.directory(self.keys / "ens"))}), installed=True)
+        if made["state"] == "rpc_unavailable":
+            raise Stop("ens_name_unread", ensName=made["ensName"], reason=made["reason"],
+                       next="Run setup again, or remove ensName from the choices file.")
+        if made["state"] != "ready":
+            raise Stop("ens_" + made["state"], ensName=made["ensName"], ipns=made["ipns"],
+                       next="This name already uses an IPNS key. Name that key as ensKey in the choices file, or remove ensName.")
+        self.save("ens", {"chosen": chosen, **made})
+
+    def admission_file(self):
+        return self.c.get("ensMirrorAdmissionFile") or self.done.get("ens", {}).get("admissionFile")
+
     def admission(self):
         """The digest of the exact ENS admission file. The host signs it and the
         reviewer approves it, so another file with a valid signature is refused."""
@@ -113,7 +140,7 @@ class ComposeSteps(Record):
             saved = json.loads((Path(self.done["prepare"]["host"]) / "provision.json").read_bytes())
             return saved["bindingPolicyBody"]["ensMirrorAdmissionSha256"]
         try:
-            fd = os.open(self.c["ensMirrorAdmissionFile"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(self.admission_file(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
             raise Stop("host_setup_ens_mirror_admission_missing")
         except OSError:
@@ -126,8 +153,11 @@ class ComposeSteps(Record):
 
     def compose(self):
         facts = self.facts()
-        if "ensMirrorAdmissionFile" in self.c:
+        if self.admission_file():
+            facts["ensMirrorAdmissionFile"] = self.admission_file()
             facts["ensMirrorAdmissionSha256"] = self.admission()
+        if "ens" in self.done:
+            facts["ensMirrorRootCid"] = self.done["ens"]["rootCid"]
         services = self.root / "requests" / "services.json"
         self.write(services, self.services(), owned=True)
         pin = self.c["services"]["sha256"]
