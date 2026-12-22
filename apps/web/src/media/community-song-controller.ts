@@ -9,6 +9,7 @@ import type { SongUploadProgress } from "./reference/src/features/posts/post-com
 export type { SongUploadProgress };
 import {
   CATALOG_RELEASE_POLICY,
+  SONG_BYTES,
   requiresDeclaredRating,
   fileHash,
   mp3Issue,
@@ -22,10 +23,16 @@ import {
 } from "./community-http.ts";
 import {
   createScopedBrowserStorage,
+  decodeStoredFile,
+  encodeStoredFile,
+  isStoredFileBytes,
   ReleaseChanged,
+  UnsupportedFileWrite,
   type ScopedStorage,
+  type StoredFileBytes,
   type BrowserStoragePlatform,
 } from "./community-browser-storage.ts";
+import { MAX_ARTWORK_BYTES } from "../../../../packages/community/artwork-image.ts";
 
 import {
   savedCover,
@@ -86,11 +93,36 @@ export interface CommunitySongDraft {
   pending: SongCommand | null;
   job?: CommunityJobView;
 }
+type StoredSongCover = Omit<SavedCover, "file"> & {
+  file: File | StoredFileBytes | null;
+};
+type StoredSongDraft = Omit<CommunitySongDraft, "files" | "cover"> & {
+  files: {
+    audio: File | StoredFileBytes;
+    instrumental: File | StoredFileBytes;
+    vocals: File | StoredFileBytes;
+  };
+  cover?: StoredSongCover;
+};
+
+const boundedSongFile = (value: File | StoredFileBytes, maxBytes: number) =>
+  value instanceof File
+    ? Number.isSafeInteger(value.size) && value.size > 0 && value.size <= maxBytes
+    : isStoredFileBytes(value, maxBytes);
+
+const validStoredCover = (cover: StoredSongCover | undefined) =>
+  !cover ||
+  (cover.file === null
+    ? cover.sha256 === null
+    : boundedSongFile(cover.file, MAX_ARTWORK_BYTES) &&
+      typeof cover.sha256 === "string");
+
 export function createBrowserSongStorage(
   owner: CommunityOwner,
   platform?: BrowserStoragePlatform,
-) {
-  const store = createScopedBrowserStorage<CommunitySongDraft>({
+): ScopedStorage<CommunitySongDraft> {
+  let useBytes = false;
+  const store = createScopedBrowserStorage<StoredSongDraft>({
     accountId: owner.accountId,
     communityId: owner.communityId,
     kind: "song",
@@ -104,8 +136,8 @@ export function createBrowserSongStorage(
           draft.files.audio,
           draft.files.instrumental,
           draft.files.vocals,
-        ].every((file) => file instanceof File) ||
-        !validCover(draft.cover)
+        ].every((file) => boundedSongFile(file, SONG_BYTES)) ||
+        !validStoredCover(draft.cover)
       )
         throw new Error("Saved release File/authority is unavailable.");
     },
@@ -117,14 +149,110 @@ export function createBrowserSongStorage(
       ? "This release changed in another tab. Reload to continue."
       : message);
   }
+  const decodeDraft = (draft: StoredSongDraft): CommunitySongDraft => {
+    const { cover, ...rest } = draft;
+    const audio = draft.files.audio;
+    const instrumental = draft.files.instrumental;
+    const vocals = draft.files.vocals;
+    const coverFile = cover?.file;
+    if (
+      !(audio instanceof File) ||
+      !(instrumental instanceof File) ||
+      !(vocals instanceof File) ||
+      (coverFile !== undefined && coverFile !== null && !(coverFile instanceof File))
+    ) {
+      useBytes = true;
+    }
+    return {
+      ...rest,
+      files: {
+        audio: decodeStoredFile(audio),
+        instrumental: decodeStoredFile(instrumental),
+        vocals: decodeStoredFile(vocals),
+      },
+      ...(cover
+        ? {
+            cover: {
+              ...cover,
+              file:
+                cover.file === null
+                  ? null
+                  : decodeStoredFile(cover.file),
+            },
+          }
+        : {}),
+    };
+  };
+  const encodeDraft = async (
+    draft: CommunitySongDraft,
+  ): Promise<StoredSongDraft> => {
+    const [audio, instrumental, vocals, coverFile] = await Promise.all([
+      encodeStoredFile(draft.files.audio),
+      encodeStoredFile(draft.files.instrumental),
+      encodeStoredFile(draft.files.vocals),
+      draft.cover?.file ? encodeStoredFile(draft.cover.file) : Promise.resolve(null),
+    ]);
+    return {
+      ...draft,
+      files: { audio, instrumental, vocals },
+      ...(draft.cover
+        ? {
+            cover: {
+              ...draft.cover,
+              file: draft.cover.file ? coverFile : null,
+            },
+          }
+        : {}),
+    };
+  };
   return {
-    ...store,
-    load: () => store.load().catch(failure =>
-      storageError(failure, "Couldn’t check your saved release. Check browser storage and try again.")),
-    save: (value: CommunitySongDraft) => store.save(value).catch(failure =>
-      storageError(failure, "Couldn’t save this release in your browser. Check available storage and try again.")),
-    remove: () => store.remove().catch(failure =>
-      storageError(failure, "Couldn’t remove the saved release. Try again.")),
+    exclusive: store.exclusive,
+    load: () =>
+      store
+        .load()
+        .then((value) => (value ? decodeDraft(value) : null))
+        .catch((failure) =>
+          storageError(
+            failure,
+            "Couldn’t check your saved release. Check browser storage and try again.",
+          ),
+        ),
+    save: async (value: CommunitySongDraft) => {
+      try {
+        if (
+          ![
+            value.files.audio,
+            value.files.instrumental,
+            value.files.vocals,
+          ].every((file) => boundedSongFile(file, SONG_BYTES)) ||
+          !validCover(value.cover) ||
+          (value.cover?.file && !boundedSongFile(value.cover.file, MAX_ARTWORK_BYTES))
+        ) {
+          throw new Error("Saved release File/authority is unavailable.");
+        }
+        if (!useBytes) {
+          try {
+            await store.save(value);
+            return;
+          } catch (error) {
+            if (!(error instanceof UnsupportedFileWrite)) throw error;
+          }
+        }
+        await store.save(await encodeDraft(value));
+        useBytes = true;
+      } catch (failure) {
+        storageError(
+          failure,
+          "Couldn’t save this release in your browser. Check available storage and try again.",
+        );
+      }
+    },
+    remove: () =>
+      store
+        .remove()
+        .catch((failure) =>
+          storageError(failure, "Couldn’t remove the saved release. Try again."),
+        ),
   };
 }
 const id = (value: unknown): value is string =>
