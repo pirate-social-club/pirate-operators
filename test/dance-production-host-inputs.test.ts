@@ -2,6 +2,7 @@ import { createPrivatePracticeDance } from "../services/community-private-dance.
 import { communityMediaRender } from "../packages/community-media/processor-transport.ts";
 import { danceCommunityApi } from "../services/dance-community-api.ts";
 import { CommunityError } from "../packages/community/common.ts";
+import { publicSongViews } from "../services/community-public.ts";
 import { loopback } from "./fixtures/publication-app-http.ts";
 import { DanceSource3Bindings, DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL } from "../services/dance-source3-bindings.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
@@ -82,7 +83,7 @@ import { postsAbi } from "../packages/community/post-chain.ts";
 import { validatePost, type PostManifest } from "../packages/community/post-manifest.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
-import { createDanceSelectedCatalogue, type DanceSelectedSong } from "../services/dance-selected-catalogue.ts";
+import { createDanceSelectedCatalogue, type DanceReferenceAccess, type DanceSelectedSong } from "../services/dance-selected-catalogue.ts";
 import { danceOfferId } from "../packages/dance-chain/wire.ts";
 import { type DanceCapture } from "../packages/dance/contracts.ts";
 /** Explicit fixture projections/RPC, never production seed data or chain proof. */
@@ -190,7 +191,8 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
       "100", dh(500), dh(501), 0);
   db.sqlite.prepare("INSERT INTO chain_scan_state VALUES(6343,?,'101',?)").run(source.pin.posts, dh(500));
   const safe = { number: 100n, hash: dh(500), timestamp: BigInt(Math.floor(Date.now()/1000)), transactions: [] };
-  const faults = { latestBlock: 101n, codeChanged: false, revision: 1n, referenceEpoch: 1n, referenceActive: true, afterReceipt: null as (() => void) | null };
+  const faults = { latestBlock: 101n, codeChanged: false, revision: 1n, referenceEpoch: 1n, referenceActive: true, afterReceipt: null as (() => void) | null,
+    receiptReads: 0, reorged: new Map<bigint, Hex>(), duringReference: null as (() => Promise<void>) | null };
   const event = { communityId: source.domain.communityId, postId: post.postId, authorId: post.authorId,
     kind: 0, revision: 1n, configurationRevision: 1n, manifestSha256: manifest.sha256, manifestURI: manifest.uri };
   const log = { address: source.pin.posts, blockNumber: 100n, blockHash: dh(500), transactionHash: dh(501),
@@ -202,13 +204,14 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
   const client = { getChainId: async () => 6343, getBlockNumber: async () => faults.latestBlock,
     getCode: async () => faults.codeChanged ? "0x6001" : f.code,
     getBlock: async ({ blockNumber }: { blockNumber?: bigint }) =>
-      blockNumber === 101n ? { ...safe, number: 101n, hash: dh(502) } : safe,
+      blockNumber !== undefined && blockNumber > 100n
+        ? { ...safe, number: blockNumber, hash: faults.reorged.get(blockNumber) ?? dh(401 + Number(blockNumber)) } : safe,
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
-      assert.equal(fromBlock, 101n);
-      assert.equal(toBlock, 101n);
+      assert.ok(fromBlock > 100n && fromBlock <= toBlock);
       return [];
     },
     getTransactionReceipt: async () => {
+      faults.receiptReads++;
       const receipt = { status: "success", transactionHash: dh(501), blockHash: dh(500), blockNumber: 100n, logs: [log] };
       const after = faults.afterReceipt; faults.afterReceipt = null; after?.();
       return receipt;
@@ -232,9 +235,8 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
   const usedDb = engine?.db ?? db.asD1();
   const accounts = engine ? createDanceAccountFacts({ db: usedDb, source, config }) : f.accountFacts;
   const calls: { resourceId: string; accountId: string }[] = [];
-  const catalogue = createDanceSelectedCatalogue({ db: usedDb, source, config, accounts,
-    reads: { client, profile: { address: source.pin.posts, runtimeCodeHash: source.pin.postsRuntimeHash, deploymentBlock: 1n } },
-    referenceAccess: async request => {
+  const reads = { client, profile: { address: source.pin.posts, runtimeCodeHash: source.pin.postsRuntimeHash, deploymentBlock: 1n } };
+  const referenceAccess: DanceReferenceAccess = async request => {
       calls.push(request);
       assert.equal(request.mediaEpoch, 0);
       assert.equal(request.target.songKey, key); assert.equal(request.target.songRevision, 1);
@@ -243,12 +245,14 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
       assert.equal(request.interval.durationSamples, selected.durationSamples);
       const active = db.sqlite.prepare("SELECT * FROM host_fixture_reference WHERE resource_id=?").get(request.resourceId);
       assert.equal(active?.active, 1);
+      await faults.duringReference?.();
       const now = Date.now(), leaseMs = options.referenceLeaseMs ?? 60_000;
       return { url: config.app.origin + "/api/media/" + request.resourceId + "/playback",
         renewAt: now + leaseMs / 2, expiresAt: now + leaseMs,
         fence: { sql: "EXISTS(SELECT 1 FROM host_fixture_reference WHERE resource_id=? AND revision=? AND active=1)",
           values: [request.resourceId, Number(active!.revision)] } };
-    } });
+    };
+  const catalogue = createDanceSelectedCatalogue({ db: usedDb, source, config, accounts, reads, referenceAccess });
   const selection = { songKey: key, referenceId: null, offerId: null };
   function updateSelected(use: (s: DanceSelectedSong) => void) {
     const row = db.sqlite.prepare("SELECT body_json FROM dance_host_selections WHERE song_key=? AND reference_id='' AND offer_id=''").get(key)!;
@@ -264,7 +268,7 @@ async function catalogueSimulation(options: { d1?: boolean; referenceLeaseMs?: n
         captureId: "capture-original", captureHash: dh(700), acceptedAtMs: now } };
   }
   return { ...f, catalogue, key, post, selected, selection, faults, calls, updateSelected, captured,
-    engine, client, usedDb, store: new DanceStore(usedDb) };
+    engine, client, reads, referenceAccess, usedDb, store: new DanceStore(usedDb) };
 }
 
 test("real selected snapshot + canonical post reader produces exact capture, public guide and retained post mapping", async () => {
@@ -345,6 +349,28 @@ test("explicit original reference resource + canonical epoch and lease fence, ne
     await assert.rejects(f.catalogue.reference("actor", t), /reference_changed/);
     f.faults.referenceEpoch = 1n;
     await assert.rejects(f.catalogue.reference("actor", { ...t, reference: { ...t.reference, revision: 2 } }));
+  } finally { f.close(); }
+});
+test("selected catalogue lists every choice while the song index advances between and during its rows", async () => {
+  const f = await catalogueSimulation();
+  try {
+    const s = structuredClone(f.selected);
+    s.reference = { id: dh(600), revision: 1, epoch: 1, segmentId: dh(602),
+      segmentLayoutSha256: dh(603), resourceId: "reference-original" };
+    f.db.sqlite.prepare("INSERT INTO dance_host_selections VALUES(?,?,?,'',1,?)")
+      .run(f.source.domain.communityId, f.key, s.reference.id, JSON.stringify(s));
+    f.db.sqlite.prepare("INSERT INTO host_fixture_reference VALUES('reference-original',1,1)").run();
+    // One block lands after the first row's proof, so the second row's own
+    // proof advances the index. A feed read then advances it once more.
+    f.faults.afterReceipt = () => { f.faults.latestBlock = 102n; };
+    f.faults.duringReference = async () => {
+      f.faults.latestBlock = 103n;
+      await publicSongViews(f.usedDb, f.config, f.reads);
+    };
+    const { page } = await f.catalogue.list(f.source.domain.communityId, "actor", f.key, null);
+    assert.deepEqual(page.choices.map(c => [c.reference?.id ?? null, c.playback]),
+      [[null, "unavailable"], [s.reference.id, "ready"]]);
+    assert.equal(f.db.sqlite.prepare("SELECT next_block FROM chain_scan_state").get()!.next_block, "103");
   } finally { f.close(); }
 });
 test("frozen actual offerInput SHA256/source/window is fenced; no fake score/reward or no-offer substitution", async () => {
@@ -537,10 +563,13 @@ function publicPermissionTrap(db: D1Database) {
     },
   });
 }
-async function privateCatalogueFixture() {
+async function privateCatalogueFixture(
+  prepare?: NonNullable<Parameters<typeof catalogueSimulation>[0]>["prepare"],
+) {
   const f = await catalogueSimulation({
     d1: true,
-    prepare(f) {
+    prepare(f, selected, key) {
+      prepare?.(f, selected, key);
       f.db.sqlite
         .prepare(
           "UPDATE dance_host_context SET revision=revision+1,body_json=? WHERE community_id=?",
@@ -561,6 +590,7 @@ async function privateCatalogueFixture() {
         deploymentBlock: 1n,
       },
     },
+    referenceAccess: f.referenceAccess,
     policy,
   });
   const actor = {
@@ -781,6 +811,130 @@ test("normal private Dance HTTP reserves and reloads capture with exact plain se
     assert.equal(await f.usedDb.prepare("SELECT count(*) AS n FROM dance_captures").first("n"), 2);
     assert.equal(await countConsents(), 1);
   }finally{await http?.close();await f.engine?.dispose();f.close();}
+});
+
+// Any public read moves the shared song index, so a busy community advances it
+// several times inside one catalogue or capture request.
+test("Dance catalogue and capture HTTP tolerate public feed reads that advance the song index, and still refuse a changed song or index", async () => {
+  const routines = [dh(1001), dh(1002)];
+  const f = await privateCatalogueFixture((model, selected, key) => {
+    model.db.sqlite.exec(readFileSync(new URL("../packages/community-media/schema.sql", import.meta.url), "utf8"));
+    model.db.sqlite.prepare("INSERT INTO host_fixture_reference VALUES('reference-original',1,1)").run();
+    for (const id of routines) {
+      const routine = { ...structuredClone(selected), reference: { id, revision: 1, epoch: 1,
+        segmentId: dh(602), segmentLayoutSha256: dh(603), resourceId: "reference-original" } };
+      model.db.sqlite.prepare("INSERT INTO dance_host_selections VALUES(?,?,?,'',1,?)")
+        .run(model.source.domain.communityId, key, id, JSON.stringify(routine));
+    }
+  });
+  let http: Awaited<ReturnType<typeof loopback>> | undefined;
+  try {
+    const token = "f3".repeat(32), csrf = "moving-index-csrf",
+      context = { communityId: f.config.communityId, origin: f.config.app.origin };
+    await f.usedDb.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,?,?,?)")
+      .bind(hashText(token), context.communityId, context.origin, f.actor.accountId, f.actor.bindingId, csrf, Date.now() + 600000).run();
+    http = await loopback(async request => {
+      try {
+        return await danceCommunityApi(request, { db: f.db, privateV2: f.catalogue }, context, new Headers())
+          ?? new Response("not_found", { status: 404 });
+      } catch (e) {
+        return Response.json({ error: e instanceof CommunityError ? e.code : "unknown" },
+          { status: e instanceof CommunityError ? e.status : 503 });
+      }
+    }, context.origin);
+    const headers = { cookie: "__Host-community_session=" + token, origin: context.origin,
+      "x-csrf-token": csrf, "x-dance-account": f.actor.accountId, "content-type": "application/json" };
+    const list = () => fetch(http!.origin + "/api/dance/catalogue?songKey=" + f.key, { headers });
+    const capture = (commandId: string) => fetch(http!.origin + "/api/dance/captures", {
+      method: "POST", headers, body: JSON.stringify({ version: "pirate.dance-capture-request/2", commandId,
+        target: { ...f.target, reference: { id: routines[0], revision: 1 } }, publication: { kind: "private" },
+        consent: { accepted: true, version: f.policy.consent.version, termsHash: f.policy.consent.termsHash,
+          publicityPolicyHash: f.policy.consent.publicityPolicyHash } }) });
+    const cursor = () => f.usedDb.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state")
+      .first<{ next_block: string; checkpoint_hash: string | null }>();
+    const captures = () => f.usedDb.prepare("SELECT count(*) AS n FROM dance_captures").first("n");
+    const feed = async () => { assert.equal((await publicSongViews(f.usedDb, f.config, f.reads)).length, 1); };
+    const advance = async (blocks = 1n) => { f.faults.latestBlock += blocks; await feed(); };
+    const listsEveryChoice = async () => {
+      const response = await list();
+      assert.equal(response.status, 200, await response.clone().text());
+      const { choices } = await response.json() as {
+        choices: { reference: { id: string } | null; playback: string; title: string }[] };
+      assert.deepEqual(choices.map(c => [c.reference?.id ?? null, c.playback, c.title]), [
+        [routines[1], "ready", f.post.title], [routines[0], "ready", f.post.title], [null, "unavailable", f.post.title]]);
+    };
+
+    // Blocks mined during the page, with no other reader. One page proves its song once.
+    f.faults.duringReference = async () => { f.faults.latestBlock++; };
+    f.faults.receiptReads = 0;
+    await listsEveryChoice();
+    assert.equal(f.faults.receiptReads, 1);
+
+    // A feed read advances the index inside each routine. The second jump takes
+    // the cursor from three digits to four, where text order would reverse.
+    const jumps = [1n, 900n];
+    f.faults.duringReference = () => advance(jumps.shift());
+    const before = Number((await cursor())!.next_block);
+    await listsEveryChoice();
+    assert.equal(jumps.length, 0);
+    assert.ok(before < 1000 && Number((await cursor())!.next_block) > 1000);
+
+    // The same feed read lands between a capture's publication proof and each of its fences.
+    f.faults.duringReference = () => advance();
+    const accepted = await capture("moving-index-capture");
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    assert.equal(await captures(), 1);
+
+    // The index moves forward first, then the song or the index itself changes.
+    const rollBack = async (next: string) => {
+      await f.usedDb.prepare("UPDATE chain_scan_state SET next_block=?,checkpoint_hash=?").bind(next, dh(500)).run();
+    };
+    const run = (sql: string) => async () => { await f.usedDb.prepare(sql).run(); };
+    for (const [name, change] of [
+      ["quarantine", run("UPDATE public_post_revisions SET quarantined=1")],
+      ["newer-revision", run(`INSERT INTO public_post_revisions SELECT community_id,post_id,2,author_id,configuration_revision,
+        manifest_uri,manifest_sha256,manifest_json,'101',block_hash,transaction_hash,log_index,0 FROM public_post_revisions`)],
+      ["replaced-block", run("UPDATE public_post_revisions SET block_hash='" + dh(902) + "'")],
+      ["cursor-missing", run("DELETE FROM chain_scan_state")],
+      ["cursor-without-checkpoint", run("UPDATE chain_scan_state SET checkpoint_hash=NULL")],
+      ["cursor-behind", () => rollBack("101")],
+      ["cursor-behind-by-digits", () => rollBack("99")],
+    ] as const) {
+      await feed();
+      const post = (await f.usedDb.prepare("SELECT block_hash FROM public_post_revisions WHERE revision=1").first<{ block_hash: string }>())!;
+      for (const [kind, attempt] of [["catalogue", list], ["capture", () => capture("refused-" + name)]] as const) {
+        let saved = await cursor();
+        f.faults.duringReference = async () => {
+          f.faults.duringReference = null;
+          await advance();
+          saved = await cursor();
+          await change();
+        };
+        const refused = await attempt();
+        assert.equal(refused.status, 409, kind + " " + name);
+        assert.equal((await refused.json() as { error: string }).error, "dance_fence_changed", kind + " " + name);
+        await f.usedDb.batch([
+          f.usedDb.prepare("DELETE FROM public_post_revisions WHERE revision>?").bind(1),
+          f.usedDb.prepare("UPDATE public_post_revisions SET quarantined=0,block_hash=?").bind(post.block_hash),
+          f.usedDb.prepare("INSERT OR REPLACE INTO chain_scan_state VALUES(6343,?,?,?)")
+            .bind(f.source.pin.posts, saved!.next_block, saved!.checkpoint_hash),
+        ]);
+      }
+    }
+    assert.equal(await captures(), 1);
+    f.faults.duringReference = null;
+    await listsEveryChoice();
+
+    // After a reorg of its checkpoint block the indexer cannot move forward at
+    // all, so forward progress never carries a proof onto a different chain.
+    const reorged = (await cursor())!;
+    f.faults.reorged.set(BigInt(reorged.next_block) - 1n, dh(903) as Hex);
+    f.faults.latestBlock++;
+    const refused = await list();
+    assert.equal(refused.status, 503);
+    assert.deepEqual(await refused.json(), { error: "public_index_checkpoint_changed" });
+    assert.deepEqual(await cursor(), reorged);
+  } finally { await http?.close(); await f.engine?.dispose(); f.close(); }
 });
 
 test("normal private Dance HTTP uses existing media upload, queued renderer and private R2 playback",async()=>{
