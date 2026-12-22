@@ -51,7 +51,7 @@ test(
   "signed-out playback of a public clip opens and closes on one authority read each, and refuses it in an outage",
   { timeout: 120_000 },
   async (t) => {
-    const { f, ids } = await publishedClips(2);
+    const { f, ids, renewPolicy } = await publishedClips(2);
     t.after(f.close);
     await f.application.fetch("/api/media/feed"); // Bring the song index up first.
     // Runs `change` once the clip's bytes have been read, which is after its
@@ -125,7 +125,16 @@ test(
         [changed.status, JSON.parse(text(changed.bytes)).error],
         [409, "dance_private_configuration_changed"],
       );
-      assert.equal((await play()).status, 200, "the next request opens on the new configuration");
+      const later = await play();
+      assert.deepEqual(
+        [later.status, JSON.parse(text(later.bytes)).error],
+        [503, "dance_private_policy_changed"],
+        "no clip is served under a policy of the old configuration",
+      );
+      renewPolicy();
+      const renewed = await play();
+      assert.equal(renewed.status, 200, "the matching policy opens the new configuration");
+      assert.deepEqual(renewed.bytes, whole.bytes);
     });
   },
 );

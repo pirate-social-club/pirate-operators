@@ -68,23 +68,29 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
       rubricText: "Private practice take.",
       mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
     };
-    Object.assign(env, {
-      DANCE_PRIVATE_V2_INPUTS: {
-        policy,
-        renderer: { fetch: async () => assert.fail("a feed read never renders") },
-      },
-      COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
-        schema: "pirate.community-private-practice/1",
-        communityId: config.communityId,
-        installationId: deployment.directoryProfile.installationId,
-        deploymentDigest: hashJson(deployment),
-        activities: {
-          study: null,
-          karaoke: null,
-          dance: { kind: "private-v2", policyHash: hashJson(policy) },
+    // The policy belongs to one configuration revision. After another one, the
+    // product refuses public video until the matching policy is installed.
+    const installPolicy = (configurationRevision: number) => {
+      const current = { ...policy, configurationRevision };
+      Object.assign(env, {
+        DANCE_PRIVATE_V2_INPUTS: {
+          policy: current,
+          renderer: { fetch: async () => assert.fail("a feed read never renders") },
         },
-      }),
-    });
+        COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
+          schema: "pirate.community-private-practice/1",
+          communityId: config.communityId,
+          installationId: deployment.directoryProfile.installationId,
+          deploymentDigest: hashJson(deployment),
+          activities: {
+            study: null,
+            karaoke: null,
+            dance: { kind: "private-v2", policyHash: hashJson(current) },
+          },
+        }),
+      });
+    };
+    installPolicy(config.configurationRevision);
 
     const row = await db
       .prepare("SELECT post_id,account_id,author_id FROM media_submissions LIMIT 1")
@@ -216,7 +222,11 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
     }
     // The clips need one more confirmed block before a reader accepts them.
     await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
-    return { f, ids };
+    return {
+      f,
+      ids,
+      renewPolicy: () => installPolicy(f.application.configuration().configurationRevision),
+    };
   } catch (error) {
     await f.close();
     throw error;
