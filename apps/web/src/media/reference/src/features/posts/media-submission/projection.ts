@@ -1,3 +1,9 @@
+/** Finished server steps, as the server counts them. */
+export interface SongPublishProgress {
+  readonly completed: number;
+  readonly total: number;
+}
+
 export type SongSubmissionView =
   | { readonly status: "editing" }
   | {
@@ -7,6 +13,7 @@ export type SongSubmissionView =
       readonly resumable?: boolean;
       /** Server-reported reason code when reconciling/paused, if any. */
       readonly reasonCode?: string | null;
+      readonly progress?: SongPublishProgress;
     }
   | {
       readonly status: "uploading";
@@ -27,6 +34,7 @@ export type SongSubmissionView =
       readonly reasonCode?:
         | "publication_fee_exceeds_cap"
         | "publication_publisher_balance_low";
+      readonly progress?: SongPublishProgress;
     }
   | {
       readonly status: "action_required";

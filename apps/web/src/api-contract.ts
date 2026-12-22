@@ -149,6 +149,8 @@ export interface CommunityJobView {
   postId: string;
   phase: string;
   catalog?: {state:"pending"|"complete";stage:string};
+  /** Finished steps of this job. Absent once it has stopped. */
+  progress?: { completed: number; total: number };
   errorCode: string | null;
   resumable: boolean;
 }
