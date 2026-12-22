@@ -1683,6 +1683,7 @@ export function createSwarmLiveTransport(
     hostCapture?: HostCapture;
     recovery?: { source: number; closing: number; intent?: ClosingIntent };
   };
+  const invalidDeadline = "live_replay_deadline_invalid";
   function recoveredBroadcast(value: unknown): Recoverable | null {
     if (!value || typeof value !== "object") return null;
     const broadcast = value as LiveBroadcastView;
@@ -1694,6 +1695,8 @@ export function createSwarmLiveTransport(
       broadcast.mediaTransport !== "swarm"
     )
       return null;
+    if (!Number.isSafeInteger(broadcast.replayUntilMs) || broadcast.replayUntilMs <= 0 ||
+        broadcast.replayUntilMs > 8_640_000_000_000_000) throw new CommunityError(invalidDeadline, 503);
     return broadcast;
   }
   // Record the immutable replay boundary before any recovery write. The one
@@ -1959,13 +1962,18 @@ export function createSwarmLiveTransport(
   // removal of its stored files. This needs only the clock: an unreadable node,
   // a conflicting slot or an unusable recording must not keep it pending. The
   // recovery record stays as evidence; without replayPending nothing acts on it.
+  // Match the JS check in recoveredBroadcast. SQLite extracts false and true
+  // as 0 and 1, so a range check alone would accept a boolean deadline.
+  const deadline = "json_extract(broadcast_json,'$.replayUntilMs')";
+  const validDeadline = `COALESCE(json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
+    AND ${deadline} BETWEEN 1 AND 8640000000000000 AND ${deadline}=CAST(${deadline} AS INTEGER),0)`;
   async function settleExpiredReplays() {
     const now = Date.now();
     const lost = await db.prepare(
       `UPDATE live_broadcasts SET broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.replayLostAtMs',?),
          revision=revision+1, updated_at_ms=?
        WHERE admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
-         AND json_extract(broadcast_json,'$.replayUntilMs')<=?
+         AND ${validDeadline} AND ${deadline}<=?
        RETURNING broadcast_id AS broadcastId, json_extract(broadcast_json,'$.replayUntilMs') AS replayUntilMs,
          json_extract(broadcast_json,'$.recovery.intent.resends') AS resends,
          json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') AS stoppedAtMs`,
@@ -2062,8 +2070,9 @@ export function createSwarmLiveTransport(
       db.prepare(
         `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?,
            final_confirmed_at_ms=?, next_sequence=MAX(next_sequence,?), final_error=NULL, updated_at_ms=?
-         WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,
-      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args),
+         WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL
+           AND EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
+      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args, ...args, revision),
       db.prepare(
         `UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayPending','$.recovery'),
            revision=revision+1, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND revision=?
@@ -2086,7 +2095,7 @@ export function createSwarmLiveTransport(
                 updated_at_ms,community_id,broadcast_id FROM live_broadcasts
          WHERE (admission_state IN ('preparing','live')
             OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
-              AND (json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') IS NULL
+              AND (NOT ${validDeadline} OR json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') IS NULL
                 OR COALESCE(json_extract(broadcast_json,'$.recovery.intent.nextAtMs'),0)<=?)))
            AND ((admission_state='ended'),updated_at_ms,community_id,broadcast_id) > (?,?,?,?)
          ORDER BY ended,updated_at_ms,community_id,broadcast_id LIMIT 25`,
@@ -2102,7 +2111,8 @@ export function createSwarmLiveTransport(
         let broadcast: Recoverable | null;
         try {
           broadcast = recoveredBroadcast(JSON.parse(row.broadcast_json));
-        } catch {
+        } catch (error) {
+          if (error instanceof CommunityError && error.code === invalidDeadline) rejected ??= error;
           continue;
         }
         if (!broadcast || ("paidAdmission" in broadcast) !== ("paidOwner" in config)) continue;

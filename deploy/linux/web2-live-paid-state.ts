@@ -38,8 +38,11 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       WHERE e.status IN ('pending','uploading') AND p.final_sequence IS NULL
         AND COALESCE(b.admission_state,'')<>'unpublished'`))
     return refuse(UNSETTLED);
-  // Recovery confirms a pending replay, or records it as lost at its deadline.
-  const replays = db.prepare(`SELECT json_extract(broadcast_json,'$.replayUntilMs') AS until FROM live_broadcasts
+  // Older releases leave expired replays pending. A stopped service cannot
+  // run recovery between upgrade checks. Leave the database unchanged here.
+  const replays = db.prepare(`SELECT CASE WHEN admission_state='ended'
+      AND json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
+      THEN json_extract(broadcast_json,'$.replayUntilMs') END AS until FROM live_broadcasts
     WHERE COALESCE(json_extract(broadcast_json,'$.replayPending'),0)<>0`).all().map(row => row.until);
   if (replays.length) {
     // Never repeat a stored value that is not a valid time.
@@ -47,7 +50,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
       typeof until === "number" && Number.isSafeInteger(until) && until > 0 && until <= 8_640_000_000_000_000);
     if (!valid) return refuse(UNSETTLED);
     const until = replays.reduce((latest, next) => Math.max(latest, next), 0);
-    return refuse(`${UNSETTLED}: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
+    if (until > now) return refuse(`${UNSETTLED}: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
   }
   const unused = `FROM live_paid_orders o WHERE NOT EXISTS (SELECT 1 FROM live_broadcasts b
     WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;

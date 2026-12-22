@@ -1857,6 +1857,38 @@ for (const stuck of ["a newer skipped playlist holds a feed slot","every read fa
   });
 }
 
+test("paid replay deadline: malformed times permit neither sending nor settlement",async t=>{
+  const {f,forward,pending}=await interruptedClose(t,"before upload");
+  forward();
+  for(const value of [null,0,-1,0.5,true,false,"1",9e15]){
+    await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayUntilMs',json(?)) "+
+      "WHERE community_id=? AND broadcast_id=?").bind(JSON.stringify(value),...f.scope).run();
+    await assert.rejects(f.worker().recover(),errorCode("live_replay_deadline_invalid"));
+    assert.equal(await pending(),true);
+    assert.equal(f.bee.wire.length,1);
+  }
+});
+
+test("paid replay deadline: a stale recovery cannot finalize the publication after a competing revision",async t=>{
+  const {f,forward,pending,finished}=await interruptedClose(t,"before upload");
+  let changed=false;
+  f.bee.control.beforeFeedAck=async()=>{
+    await f.db.prepare("UPDATE live_broadcasts SET revision=revision+1 WHERE community_id=? AND broadcast_id=?")
+      .bind(...f.scope).run();
+    changed=true;
+  };
+  forward();
+  await f.worker().recover();
+  assert.equal(changed,true);
+  assert.equal(await pending(),true);
+  const row=await f.db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{final_sequence:number|null}>();
+  assert.equal(row?.final_sequence,null);
+  await f.worker().recover();
+  await finished();
+  assert.equal(f.bee.wire.length,2);
+});
+
 // The deadline can pass between the checks and the send of one recovery turn.
 for (const send of ["first send","resend"] as const) {
   test("paid replay deadline: a "+send+" is not made once the deadline has passed",async t=>{

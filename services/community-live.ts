@@ -551,15 +551,15 @@ function publicBroadcast(row: StoredLiveBroadcast, reportUrl?: string): PublicLi
     ...publicReport(reportUrl),
     interrupted: hostView(row).interrupted, endReason: row.endReason, replayPending: row.replayPending };
 }
-export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs">, nowMs: number) {
-  return broadcast.state === "ended" && nowMs >= broadcast.replayUntilMs;
+export function publicExpiryReply(broadcast: Pick<StoredLiveBroadcast, "state" | "replayUntilMs" | "replayLostAtMs">, nowMs: number) {
+  return broadcast.state === "ended" && (broadcast.replayLostAtMs !== undefined || nowMs >= broadcast.replayUntilMs);
 }
 
 /** Why nobody may read this file of a visible broadcast now, if so. */
 function publicFileRefusal(broadcast: StoredLiveBroadcast, path: string, nowMs: number) {
-  if (broadcast.replayPending) return new CommunityError("live_replay_pending", 503);
   if (!PUBLIC_FILE_NAME.test(path)) return new CommunityError("invalid_request", 400);
   if (publicExpiryReply(broadcast, nowMs)) return new CommunityError("live_replay_expired", 410);
+  if (broadcast.replayPending) return new CommunityError("live_replay_pending", 503);
   return null;
 }
 function publicFileHeaders(path: string) {

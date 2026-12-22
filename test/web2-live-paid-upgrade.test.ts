@@ -261,6 +261,22 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
   }
 });
 
+test("an upgrade accepts expired pending rows from older releases without changing them", async t => {
+  const f = await database(t);
+  for (const until of [now - 1, now]) f.broadcast(String(until), "ended", { replayPending: true, replayUntilMs: until }, null);
+  const rows = () => f.db.prepare("SELECT broadcast_json FROM live_broadcasts ORDER BY setup_id").all();
+  const before = rows();
+  await f.check();
+  assert.deepEqual(rows(), before);
+  for (const [i, bad] of [null, -1, 0, 0.5, true, false, String(now), 9e15].entries()) {
+    f.broadcast("invalid-" + i, "ended", { replayPending: true, replayUntilMs: bad }, null);
+    await assert.rejects(f.check(), /web2_live_paid_replay_unsettled/);
+    f.db.exec("DELETE FROM live_broadcasts WHERE setup_id LIKE 'invalid-%'");
+  }
+  f.event(String(now), "uploading");
+  await assert.rejects(f.check(), /web2_live_paid_replay_unsettled/);
+});
+
 test("an upgrade refused for a replay says until when", async t => {
   const f = await database(t);
   const message = () => f.check().then(() => assert.fail("the upgrade was allowed"), (error: Error) => error.message);
