@@ -69,7 +69,7 @@ test("one press follows a purchase to ready without offering payment again", asy
   await page.pass(60_000);
   expect(page.reads).toHaveLength(0);
   await page.verify();
-  expect(page.text()).toMatch(/No purchase found yet/);
+  expect(page.text()).toMatch(/No payment found yet/);
   await page.pass(2_000);
   expect(page.reads).toHaveLength(1);
   await page.pass(2_000);
@@ -97,7 +97,7 @@ test("an unseen purchase is read six times in total for each press", async () =>
   await page.verify();
   await page.pass(50_000);
   expect(page.reads.map(read => read.call)).toEqual(Array(6).fill(confirmation));
-  expect(page.text()).toMatch(/No purchase found yet/);
+  expect(page.text()).toMatch(/No payment found yet/);
   await page.verify();
   await page.pass(50_000);
   expect(page.reads).toHaveLength(12);
@@ -204,7 +204,7 @@ test("a release stops polling and refreshes the host once without reopening chec
   await page.pass(50_000);
   expect(page.reads).toHaveLength(2);
   expect(page.released).toHaveBeenCalledOnce();
-  expect(page.text()).toMatch(/no longer covers a full replay/);
+  expect(page.text()).toMatch(/no longer covers a replay/);
   expect(page.button("Open camera")).toBeUndefined();
   expect(page.button("Review wallet order")).toBeUndefined();
 });

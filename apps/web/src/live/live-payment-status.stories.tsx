@@ -404,7 +404,7 @@ export const ReleasedOrder: StoryObj<typeof meta> = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByText(amountDisplay)).toBeVisible();
     await expect(
-      await canvas.findByText("This storage no longer covers a full replay. The host can set up a new stream."),
+      await canvas.findByText("This storage no longer covers a replay. The host can set up a new stream."),
     ).toBeVisible();
     await expect(canvas.queryByText(/Purchase recorded/)).toBeNull();
     await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(

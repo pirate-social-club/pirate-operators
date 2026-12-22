@@ -316,7 +316,7 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
   await expect(page.getByText("The purchase hasn’t been found yet. Don’t pay again. Check again shortly.")).toBeVisible();
-  await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
+  await expect(page.getByText(/no longer visible|No payment found/)).toHaveCount(0);
   await expect(page.getByText(payer, {exact: true})).toBeVisible();
   await expect(page.getByRole("link", {name:"Approval transaction"})).toBeVisible();
   await page.evaluate(() => {
@@ -333,7 +333,7 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await button(page, "Verify purchase").click();
   await expect(button(page, "Verify purchase")).toBeEnabled();
   await expect(page.getByText("The quote has expired. Check your purchase before paying again.")).toBeVisible();
-  await expect(page.getByText(/no longer visible|No purchase found/)).toHaveCount(0);
+  await expect(page.getByText(/no longer visible|No payment found/)).toHaveCount(0);
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(button(page, "Review wallet order")).toHaveCount(0);
@@ -431,7 +431,7 @@ test("a private expiry closes the wallet review even when the public page is sti
   await expect(button(page, "Approve xBZZ")).toBeVisible();
   state.expired = true;
   await button(page, "Verify purchase").click();
-  await expect(page.getByText(/quote has expired/)).toBeVisible();
+  await expect(page.getByText(/price expired/)).toBeVisible();
   await expect(button(page, "Approve xBZZ")).toHaveCount(0);
   await expect(button(page, "Review wallet order")).toHaveCount(0);
   expect(sends()).toEqual([]);
@@ -466,7 +466,7 @@ for (const role of ["payer", "other"] as const) {
     state.drift = true;
     await visit(page, role, payment);
     await button(page, "Review wallet order").click();
-    await expect(page.getByText(/Couldn’t verify this order/)).toBeVisible();
+    await expect(page.getByText(/Couldn’t check this order/)).toBeVisible();
     await expect(button(page, "Connect wallet")).toHaveCount(0);
     await expect(page.locator("body")).not.toContainText(review.purchase);
     expect(calls).toEqual([]);
@@ -498,7 +498,7 @@ test("a pending purchase stays visible across expiry, verification errors and re
   }), {times: 1});
   await check.click();
   await expect(page.getByText(/no longer visible/)).toBeVisible();
-  await expect(page.getByText(/No purchase found/)).toHaveCount(0);
+  await expect(page.getByText(/No payment found/)).toHaveCount(0);
   await expect(pay).toHaveCount(0);
   for (const failure of [401, 403, 404, 503, "timeout", "malformed"]) {
     await page.route(url, route => failure === "timeout" ? route.abort("timedout")

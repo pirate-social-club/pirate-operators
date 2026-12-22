@@ -137,7 +137,7 @@ function PaidLiveHost(props: HostProps) {
   }
   onSettled(() => { void run(() => recover(true)); });
   function renew() {
-    setReleaseNotice("Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.");
+    setReleaseNotice("Your storage no longer covers a replay. Your payment is still recorded.");
     void perform(() => recover());
   }
 

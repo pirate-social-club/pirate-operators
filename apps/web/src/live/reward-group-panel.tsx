@@ -31,8 +31,8 @@ const FRESH_MS = 90000;
 type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
 const refusals: Record<string, string> = {
-  drawing_balance_low: "Add gas funds to the drawing account, then try again.",
-  drawing_fee_ceiling: "Network fees are high. Try again later.",
+  drawing_balance_low: "Add money for fees, then try again.",
+  drawing_fee_ceiling: "Fees are high. Try again later.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
   reward_window_invalid:

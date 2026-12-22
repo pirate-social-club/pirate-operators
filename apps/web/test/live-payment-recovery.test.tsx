@@ -510,7 +510,7 @@ test("quote expiry keeps wallet receipt checks working for an open submitted rev
     { ["GET /api/public/live-payment/" + handle]: [[200, { funding: expiredFunding }]] },
   );
   await appears(() => expiredReloadUi.button("Verify purchase"), "verify available on expired reload");
-  expect(expiredReloadUi.statuses()).toEqual(["The quote has expired. Check any pending payment."]);
+  expect(expiredReloadUi.statuses()).toEqual(["This price expired. Check any pending payment."]);
   expect(expiredReloadUi.button("Review wallet order")).toBeUndefined();
   expect(expiredReloadUi.button("Connect wallet")).toBeUndefined();
   expectNoSpendButtons(expiredReloadUi.button);
@@ -590,7 +590,7 @@ test("a paid host moves past checking for an existing stream on initial mount an
 });
 
 test("a released order shows the released message on load and after verify without starting a refresh timer", async () => {
-  const releasedCopy = "This storage no longer covers a full replay. The host can set up a new stream.";
+  const releasedCopy = "This storage no longer covers a replay. The host can set up a new stream.";
   const publicFunding = (phase: "preparing" | "released") => ({
     method: "contract",
     network: "Gnosis",
@@ -649,7 +649,7 @@ test("a released order on the paid host preserves the browser streaming warning 
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
   const nextSetup = { id: "22222222-2222-4222-8222-222222222222", communityId: community, title: "Next stream", createdAtMs: 2 };
   const captureWarning = "This browser may not stream video. Check the device you’ll stream from before paying.";
-  const releaseCopy = "Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.";
+  const releaseCopy = "Your storage no longer covers a replay. Your payment is still recorded.";
   const publicFunding = {
     method: "contract",
     network: "Gnosis",
@@ -745,7 +745,7 @@ test("setup check probes bitrateMode constant and latencyMode realtime, and unpa
 
 test("released during Go live closes the camera, returns to setup with the released notice, and keeps other confirm errors retryable", async () => {
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
-  const releaseCopy = "Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.";
+  const releaseCopy = "Your storage no longer covers a replay. Your payment is still recorded.";
   const publicFunding = {
     method: "contract",
     network: "Gnosis",
@@ -1003,14 +1003,14 @@ test("repeat checks keep the last answer visible without flicker for unsubmitted
   await appears(() => button("Verify purchase")?.disabled === false, "verify ready");
   button("Verify purchase")!.click();
   await advance();
-  expect(statuses()).toEqual(["No purchase found yet. Already paid? Wait and check again."]);
+  expect(statuses()).toEqual(["No payment found yet. If you paid, check again."]);
 
   // Hold automatic check #2 in flight: unsubmitted waiting text stays visible without flicker.
   let release2!: () => void;
   holdConfirm = new Promise<void>(resolve => { release2 = resolve; });
   await advance(4_000);
   expect(button("Verify purchase")?.disabled).toBe(true);
-  expect(statuses()).toEqual(["No purchase found yet. Already paid? Wait and check again."]);
+  expect(statuses()).toEqual(["No payment found yet. If you paid, check again."]);
   release2();
   holdConfirm = undefined;
   await advance();
@@ -1153,7 +1153,7 @@ test("spend buttons never return after a purchase is submitted, seen, or recorde
 
   await recordedUi.click("Verify purchase");
   await appears(
-    () => recordedUi.statuses().includes("This storage no longer covers a full replay. The host can set up a new stream."),
+    () => recordedUi.statuses().includes("This storage no longer covers a replay. The host can set up a new stream."),
     "released after recorded",
   );
   expect(recordedUi.button("Review wallet order")).toBeUndefined();

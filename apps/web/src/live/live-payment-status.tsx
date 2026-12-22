@@ -219,7 +219,7 @@ export function LivePaymentPage(props: {
       setReserved(true);
     } catch (error) {
       if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
-        : "Couldn’t reserve this invitation. Check with the host before trying again.");
+        : "Couldn’t reserve. Ask the host before trying again.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <section class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">

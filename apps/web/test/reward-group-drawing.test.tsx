@@ -482,7 +482,7 @@ test("the gas refusal identifies the drawing account and preserves the next step
   s.write = () => ({ status: 503, body: { error: "drawing_balance_low" } });
   p.click("Open drawing");
   await settle();
-  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("gas funds to the drawing account");
+  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("Add money for fees");
   expect(p.buttons()).toEqual(["Open drawing"]);
   expect(s.writes).toHaveLength(1);
 });

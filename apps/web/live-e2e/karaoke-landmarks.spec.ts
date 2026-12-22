@@ -23,7 +23,7 @@ async function failureMain(page: Page) {
   await expect(main.getByRole("heading", unavailable)).toBeVisible();
   await expect(main.getByRole("alert")).toHaveText("Couldn’t load Karaoke");
   await expect(
-    main.getByText(/scorable lyrics|could not complete/),
+    main.getByText(/scorable lyrics|could not complete|That didn’t work/),
   ).toHaveCount(0);
 
   // Inspect semantic ancestors of this failure main, not a document-wide main

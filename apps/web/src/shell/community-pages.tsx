@@ -100,7 +100,7 @@ function KaraokeDraw(props: { cutoffAt: number }) {
   onCleanup(() => window.clearTimeout(timer));
   return (
     <section aria-label="Karaoke draw" class="flex flex-col gap-2 pt-2 text-sm" aria-live="polite">
-      <Show when={!closed()} fallback={<p>Entry closed. You can still sing for practice.</p>}>
+      <Show when={!closed()} fallback={<p>Entry closed. You can still sing.</p>}>
         <h3 class="font-semibold">One shared chance per song per draw</h3>
         <p>
           Finish a recorded Karaoke performance while entry is open.

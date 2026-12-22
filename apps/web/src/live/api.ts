@@ -146,9 +146,9 @@ const messages: Record<string, string> = {
   karaoke_authorization_required: "Sign out, then sign in again to continue.",
   public_results_unavailable: "Not available here.",
   reward_unmatched_outgoing:
-    "Review the unmatched outgoing transfer before preparing another payment.",
+    "Check the unmatched payment first.",
   reward_audit_catching_up:
-    "Wallet history is still being checked. Refresh the audit, then continue.",
+    "Still checking payments. Refresh, then continue.",
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
   reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,
@@ -157,7 +157,7 @@ const messages: Record<string, string> = {
     "The verified payout reserve does not cover this payment yet.",
   reward_cost_matches_payment:
     "This transfer belongs to a payment. Reconcile the payment instead of recording a cost.",
-  megapot_drawing_pending: "The drawing has not settled. Keep it pending.",
+  megapot_drawing_pending: "The drawing isn’t finished.",
   megapot_collection_receipt_required:
     "Record the actual winnings collection transaction before crediting this win.",
   reward_sources_not_qualified:

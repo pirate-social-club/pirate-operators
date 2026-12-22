@@ -365,7 +365,7 @@ for (const mode of ["open", "reconcile"] as const)
     expect(api.counts().attempts).toBe(1);
     expect(api.counts().uploads).toBe(mode === "reconcile" ? 1 : 0);
     expect(api.starts).toEqual([]);
-    expect(app.host.textContent).not.toContain("still being checked");
+    expect(app.host.textContent).not.toContain("Still working. Try again in a moment.");
     await vi.waitFor(() => expect(api.readBody).toHaveBeenCalledOnce());
     api.finish();
     await api.consumed;

@@ -322,7 +322,7 @@ test("a refused cover can be replaced or taken away, and the release goes on", a
     s.service.refuse = () => Response.json({ error: "artwork_type_unsupported" }, { status: 415 });
     await assert.rejects(
       s.open().prepare(release({ cover: cover(1) })),
-      /That cover art wasn’t accepted\. Replace or remove it\./,
+      /That image didn’t work\. Choose another\./,
     );
     const requestId = s.saved()?.requestId;
     s.service.refuse = undefined;

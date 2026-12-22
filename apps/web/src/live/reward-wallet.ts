@@ -44,7 +44,7 @@ async function wallet() {
 export class RewardWalletAccountError extends Error {
   constructor(expected: string) {
     super(
-      `Wrong wallet account. Open the From account ${expected} to continue.`,
+      `Open account ${expected} in your wallet.`,
     );
   }
 }
@@ -64,7 +64,7 @@ export async function connectRewardWallet(
     ? moss.connect({ address: hint })
     : moss.connect());
   if (account.network !== "testnet")
-    throw Error("Wrong wallet network. This payment uses the MegaETH test network.");
+    throw Error("Switch your wallet to the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
     throw new RewardWalletAccountError(expected);
   return moss;
@@ -97,7 +97,7 @@ export async function signRewardPayment(
       "review_required",
     ].includes(payment.state)
   )
-    throw Error("This payment is not ready for signing.");
+    throw Error("Not ready to sign yet.");
   const calls = guardedRewardCall(payment, action);
   if (
     options &&
@@ -127,7 +127,7 @@ export async function signRewardPayment(
     dispatched.amountAtomic !== payment.amountAtomic ||
     dispatched.guardNonce !== payment.guardNonce
   )
-    throw Error("The prepared payment changed. Check its status.");
+    throw Error("The payment changed. Check its status.");
   // The account can change while the server records the attempt. Record a
   // definite error for that attempt if we cannot verify the sender again.
   try {

@@ -10,7 +10,7 @@ import { LivePaymentPage } from "../src/live/live-payment-status.tsx";
 
 const community = "0x" + "c".repeat(64), payer = "0x" + "2".repeat(40);
 const purchase = "0x" + "6".repeat(64), handle = "7".repeat(64);
-const released = /no longer covers a full replay/;
+const released = /no longer covers a replay/;
 let dispose: (() => void) | undefined;
 afterEach(() => {
   dispose?.();

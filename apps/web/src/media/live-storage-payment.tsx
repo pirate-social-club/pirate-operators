@@ -27,8 +27,7 @@ interface PayerProps {
   current: () => string;
 }
 
-const priceChanged = "The storage price changed after this order was reserved, so it can’t be paid. " +
-  "When this quote expires, start again with a new invitation.";
+const priceChanged = "The price changed, so this can’t be paid. When this quote ends, start again with a new invitation.";
 
 export function LivePayerReview(props: PayerProps) {
   const [reviewed, setReviewed] = createSignal<WalletOrder>();
@@ -69,9 +68,9 @@ export function LivePayerReview(props: PayerProps) {
       }
     } catch (error) {
       if (!lifetime.signal.aborted)
-        setNotice(stillSettling(error) ? "Swarm prices are still updating. Your order hasn’t changed. Review it again shortly."
+        setNotice(stillSettling(error) ? "Prices are updating. Your order hasn’t changed."
           : error instanceof CheckoutUnavailable && error.code === "live_quote_changed" ? priceChanged
-          : "Couldn’t verify this order. Sign in as the payer and check the payment.");
+          : "Couldn’t check this order. Only the payer or host can.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }
   return <div class="grid min-w-0 gap-3">
@@ -97,21 +96,21 @@ const selectedWallet = () => (window as Window & {ethereum?: DirectWallet}).ethe
 const problems = {
   unavailable: "Couldn’t verify the wallet or order. Check the payment status before trying again.",
   rejected: "Wallet request declined.",
-  chain: "Select Gnosis (chain 100) in your wallet.",
+  chain: "Switch your wallet to Gnosis.",
   account: "Select the payer address shown above in your wallet.",
   not_eoa: "Use the direct wallet that reserved this order.",
   token_balance: "The payer needs more xBZZ to buy storage.",
   gas_balance: "The payer needs more xDAI for network fees.",
-  allowance: "The current allowance differs from the exact amount. Review it in your wallet.",
+  allowance: "Check the allowance in your wallet.",
   approval_failed: "Approval failed. Check your wallet before trying again.",
   busy: "A wallet check is already running.",
   check_required: "Check the wallet again for an updated estimate.",
   cancelled: "Wallet review stopped. Check any pending requests in your wallet.",
   hidden: "Return to this page and check again.",
   stale: "The session changed. Reopen the order to review it.",
-  expired: "This quote has expired. Check any pending payment before reserving again.",
-  changed: "Order details changed. Close this review and verify the purchase.",
-  settling: "Swarm prices are updating. Nothing was sent to your wallet. Check again in a few seconds.",
+  expired: "This price expired. Check any pending payment.",
+  changed: "The order changed. Close and check it again.",
+  settling: "Prices are updating. Nothing was sent to your wallet.",
   price_changed: priceChanged,
 };
 

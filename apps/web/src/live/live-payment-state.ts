@@ -152,11 +152,11 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
 }
 
 const messages: Record<Observation["phase"], string> = {
-  waiting: "No purchase found yet. Already paid? Wait and check again.",
-  expired: "The quote has expired. Check any pending payment.",
+  waiting: "No payment found yet. If you paid, check again.",
+  expired: "This price expired. Check any pending payment.",
   confirming: "Confirming payment. Don’t pay again.",
   preparing: "Preparing storage. Payment confirmed.",
-  released: "This storage no longer covers a full replay. The host can set up a new stream.",
+  released: "This storage no longer covers a replay. The host can set up a new stream.",
   ready: "Storage is ready.",
 };
 

@@ -295,8 +295,8 @@ export function DanceReviewPage(props: {
         setNotice(
           error.code === "dance_offer_closed"
             ? error.keptPrivately === true
-              ? "Offer closed. Your dance was not submitted and stays private."
-              : "Offer closed. Not submitted."
+              ? "Offer closed. Your dance wasn’t submitted."
+              : "Offer closed. Your dance wasn’t submitted."
             : error.keptPrivately === true
               ? "Session finished. Your dance was not submitted and stays private."
               : "This recording session has finished.",
@@ -414,8 +414,8 @@ export function DanceReviewPage(props: {
           setNotice(
             error.code === "dance_offer_closed"
               ? error.keptPrivately === true
-                ? "Offer closed. Your dance was not submitted and stays private."
-                : "Offer closed. Not submitted."
+                ? "Offer closed. Your dance wasn’t submitted."
+                : "Offer closed. Your dance wasn’t submitted."
               : error.keptPrivately === true
                 ? "Session finished. Your dance was not submitted and stays private."
                 : "This recording session has finished.",

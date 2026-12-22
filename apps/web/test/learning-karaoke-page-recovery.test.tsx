@@ -295,7 +295,7 @@ test("a new take consumes the actual flat operator ticket without replacing its 
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
   expect(service.ticket).toHaveBeenCalledOnce();
-  expect(host.textContent).not.toContain("could not be prepared");
+  expect(host.textContent).not.toContain("Couldn’t use the microphone");
 });
 
 test("a scoring-failure retry re-arms playback on the same take and element", async () => {
