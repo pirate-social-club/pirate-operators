@@ -14,12 +14,17 @@ async function pairedWizard() {
   const directory = await mkdtemp(join(tmpdir(), "pirate-wizard-identity-"));
   const inputs = await wizardInputs();
   async function open() {
-    // Only the unrelated, empty vaults and pairing channel are simulated.
+    // Only the unrelated vaults and pairing channel are simulated. Storage
+    // already has an accepted key, so its step needs no provider call.
+    const check = { pinCount: 0, responseSha256: "a".repeat(64), checkedAt: 1 };
+    const stored = {
+      status: async () => ({ generation: 1, savedAt: 1, check, observation: { outcome: "ok", checkedAt: 1 } }),
+    };
     const empty = { status: async () => null };
     const web2 = await createWeb2Setup(directory, {
       ...inputs,
       dns: await createWeb2DnsSetup({ directory }),
-      mediaStorage: empty as Web2SetupInputs["mediaStorage"],
+      mediaStorage: stored as unknown as Web2SetupInputs["mediaStorage"],
       speechCredential: empty as Web2SetupInputs["speechCredential"],
     });
     const server = createWizardServer(
@@ -103,6 +108,7 @@ test("paired name step saves only approved community images and removes them acr
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
     await page.screenshot({ path: info.outputPath("consent.png") });
     await button("Continue").click();
+    await button("Save").click();
     await expect(button("Add domain")).toBeVisible();
     const saved = runtime.web2.snapshot().identity!;
     expect(saved.images?.avatar).toBeTruthy();
@@ -150,6 +156,7 @@ test("paired name step saves only approved community images and removes them acr
     await runtime.close();
     runtime = await open();
     await visit();
+    await button("Name").click();
     await expect(field).toHaveValue(saved.name);
     await expect(button("Change avatar").locator("img")).toHaveJSProperty("naturalWidth", 256);
     await expect(page.locator("[data-cover-preview]")).toHaveJSProperty("naturalWidth", 1200);
@@ -162,6 +169,7 @@ test("paired name step saves only approved community images and removes them acr
     await button("Remove cover").click();
     await consent.check();
     await button("Continue").click();
+    await button("Save").click();
     await button("Add domain").click();
     await page.getByLabel("Domain").fill("community.example");
     await button("Continue").click();
@@ -173,6 +181,7 @@ test("paired name step saves only approved community images and removes them acr
     await button("Remove avatar").click();
     await expect(consent).toHaveCount(0);
     await button("Continue").click();
+    await button("Save").click();
     await expect(page.getByRole("heading", { name: "Addresses" })).toBeVisible();
     await page.reload();
     await button("Name").click();
@@ -289,7 +298,7 @@ test("a failed canvas export explains the problem and a noisy JPEG can be retrie
     expect(width).toBeLessThan(1200);
     await page.getByRole("checkbox", { name: /public/i }).check();
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("button", { name: "Add domain" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Connect storage" })).toBeVisible();
     const cover = runtime.web2.snapshot().identity!.images!.cover!;
     expect(cover.length).toBeLessThanOrEqual(81920);
     expect(cover).not.toBe(jpeg);

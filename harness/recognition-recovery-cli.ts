@@ -11,7 +11,8 @@ import { managedDigest } from "../packages/release/managed-publishing-admission.
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { cloud } from "./managed-install-cloud.ts";
 import type { InstallConfig } from "./managed-install.ts";
-import { loadManagedWeb2Package, verifyManagedWeb2DeploymentReadback, type LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
+import { loadManagedWeb2Package, originalDeployReceipt, originalReadback, requireSameDeployment, verifyManagedWeb2DeploymentReadback,
+  type LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
 
 type Installation = { profile: { namespace: string; sha256: string }; journal: LoadedManagedWeb2Package["recognition"]["journal"] };
 type Reviewed = { reservation?: string; evidence?: string };
@@ -52,7 +53,11 @@ const openInstalled: OpenInstallation = async (config, action, reviewed) => {
   const loaded = await loadManagedWeb2Package(config.packageDir, managedDigest(config.profileHash));
   // The same read-only identity, version, bundle and binding checks as health.
   const live = await cloud(config, action, reviewed).inspect(loaded);
-  verifyManagedWeb2DeploymentReadback(loaded, live.readback);
+  // An updated Worker counts only when its verified receipt continues the original deploy receipt.
+  const receipt = live.workerUpdate && await originalDeployReceipt(config.stateDir, loaded);
+  const readback = originalReadback(live.readback, live.workerUpdate, receipt);
+  verifyManagedWeb2DeploymentReadback(loaded, readback);
+  if (receipt) requireSameDeployment(receipt, readback);
   return { db: live.recognitionDb, installation: loaded.recognition };
 };
 /** The command itself. Tests replace only the installed service and network. */

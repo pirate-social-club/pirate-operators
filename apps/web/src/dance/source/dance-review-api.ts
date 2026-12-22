@@ -209,9 +209,7 @@ export function danceResultPresentation(result: DanceResult): {
             detail:
               e.finality !== "safe"
                 ? "Your review is awaiting confirmation."
-                : r.publicationChoice
-                  ? "Your dance did not pass review. Your video was not posted publicly."
-                  : "You can return to the song to record another attempt.",
+                : "Your dance didn't pass. The result is public, your video isn't.",
           };
     if (r.localDenied || r.state === "withdrawal_pending")
       return {

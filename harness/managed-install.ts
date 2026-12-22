@@ -7,11 +7,12 @@ import { bytes32, canonical, hashJson, insist } from "../packages/community/comm
 import { parsePlan, parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
 import { managedDigest, ManagedPublishingJournal, selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import { ownerBudgetCeiling, ownerBudgetKey, ownerLimitsDigest, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { loadManagedWeb2Package, withInstallationState,
+import { loadManagedWeb2Package, originalReadback, requireSameDeployment, withInstallationState,
   validateManagedWeb2Plan, verifyManagedWeb2DeploymentReadback, verifyManagedWeb2ProvisionedReadiness,
   type LoadedManagedWeb2Package, type ManagedHttpTransport, type ManagedWeb2DeploymentReadback,
   type ManagedWeb2PlanSummary, type ServicesInitializedReceipt } from "./managed-web2-operations.ts";
 import { observeApproval, remember, seal } from "./managed-install-host.ts";
+import type { VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 export interface InstallConfig {
   packageDir: string;
@@ -43,6 +44,8 @@ export interface InstallPorts {
   deploy(loaded: LoadedManagedWeb2Package, plan: ManagedWeb2PlanSummary): Promise<void>;
   inspect(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation): Promise<{
     readback: ManagedWeb2DeploymentReadback; publishingDb: D1Database; recognitionDb: D1Database;
+    /** Present only when a verified script-only update serves instead of the original versions. */
+    workerUpdate?: VerifiedWorkerUpdate;
   }>;
   transport?: ManagedHttpTransport;
 }
@@ -212,10 +215,11 @@ export async function runInstallation(action: string, config: InstallConfig, exp
     // The first health receipt ends setup. Every later inspection needs safe.
     const confirmation = has("publishing-ready") ? undefined : config.confirmation;
     const inspect = async () => {
-      const live = await ports.inspect(loaded, confirmation), rb = live.readback;
+      const live = await ports.inspect(loaded, confirmation);
+      const rb = originalReadback(live.readback, live.workerUpdate, receipt);
       verifyManagedWeb2DeploymentReadback(loaded, rb);
       insist(rb.queues && rb.publishingDatabase.id !== rb.recognitionDatabase.id, "install_readback_incomplete", 409);
-      return live;
+      return { ...live, readback: rb };
     };
     const options = { packageDir, expectedProfileHash: profileHash, stateDir, plan,
       readbackDeployment: async () => (await inspect()).readback };
@@ -239,8 +243,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       return { ...result, replayed: true as const };
     }
     const { readback, publishingDb, recognitionDb } = await inspect();
-    for (const k of ["publishingWorker", "recognitionWorker", "publishingDatabase", "recognitionDatabase", "mediaBucket"] as const)
-      insist(canonical(receipt[k]) === canonical(readback[k]), "install_deployment_changed", 409);
+    requireSameDeployment(receipt, readback);
     if (action === "recover") return result;
     const binding = { commitment, deployment: hashJson(receipt), inventory: config.custody.inventoryDigest,
       rollback: ["managed_publishing_installation", "shared_recognition_installation"] };

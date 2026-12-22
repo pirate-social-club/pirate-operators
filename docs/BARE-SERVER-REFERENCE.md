@@ -1701,6 +1701,8 @@ node harness/launch-digest.ts record --file "$STATE_DIR/catalog-custody.json" --
 | `bindingDigest` | `custody.bindingDigest` in `CONFIG`. |
 | `operation` | The action, for example `attach`. |
 
+After a script-only Worker update, export `PIRATE_MANAGED_WORKER_UPDATE_STATE` and `PIRATE_MANAGED_WORKER_UPDATE_RECEIPT` for the launcher and add two keys with the same values: `workerUpdateState`, the state folder, and `workerUpdateReceipt`, the receipt digest that the update printed. Without an update, set neither variable and neither key. The publishing automation token has no zone permission, so leave `zoneIds` empty in the update target; the receipt then records `no zone checked`.
+
 ### Receiver file
 
 The operator writes one private receiver file with exactly these fields. Take the installation ID, inputs path, trust record and plan digest from independent host records, not from the packet. Hashes are lowercase.

@@ -8,9 +8,13 @@ import type { openInfisicalCli } from "./launch-deploy.ts";
 
 const readerDirectory = new URL("./", import.meta.url);
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/;
-// The publishing prefix is this name with "-publish" added, and stock packages
-// allow 48 characters after "pirate-". The prefix itself is not an installation.
-const installation = /^pirate-(?=[a-z0-9-]{1,40}(?![\s\S]))[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/;
+// The host setup makes this name from the hostname, with "-" for each dot, so it
+// need not start with "pirate-" and may hold "--". It is at most 47 characters.
+// A name that ends in "-publish" is a publishing prefix, not an installation.
+const installation = /^(?=[a-z0-9-]{1,47}(?![\s\S]))[a-z0-9]+(?:-+[a-z0-9]+)*(?![\s\S])/;
+// The same form as in stock packages. The machine login is saved under it.
+const publishingPrefix = /^pirate-[a-z0-9-]{1,48}(?![\s\S])/;
+const writerSuffix = "-recognition";
 const loginNames = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
 const machine = ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"] as const;
@@ -25,10 +29,21 @@ const routes = {
   init: [direct, ["--action", "init"], config],
   attach: [direct, ["--action", "attach"], config],
   health: [direct, ["--action", "health"], config],
+  recover: [direct, ["--action", "recover"], config],
   "rehearsal-seal": [direct, ["--action", "seal"], [...config, "signer"]],
   seal: ["launch-key-custody.ts", ["seal"],
     [...config, "role-plan", "role-plan-digest", "identities", "identities-sha256"]],
 } as const;
+
+/** The one recognition writer in the approved config names the prefix. */
+function configPrefix(input: { custody?: { writers?: unknown } }): string | undefined {
+  const writers = input.custody?.writers;
+  if (!Array.isArray(writers) || writers.length !== 1) return;
+  const writer: unknown = writers[0];
+  if (typeof writer !== "string" || !writer.endsWith(writerSuffix)) return;
+  const prefix = writer.slice(0, -writerSuffix.length);
+  return publishingPrefix.test(prefix) ? prefix : undefined;
+}
 
 async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const [flag, install, route, ...values] = argv;
@@ -70,6 +85,7 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const command = fileURLToPath(new URL("../harness/" + script, readerDirectory));
   let open: typeof openInfisicalCli;
   let target: InfisicalTarget;
+  let prefix: string | undefined;
   try {
     if (!process.execve || await realpath(reader) !== fileURLToPath(reader) || await realpath(command) !== command)
       return "managed_login_checkout_refused";
@@ -82,6 +98,9 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
     if (!input) return "managed_login_config_refused";
     if (input.installationId !== install) return "managed_login_installation_mismatch";
     if (hashJson(input) !== commitment) return "managed_login_commitment_mismatch";
+    // Read only after the commitment matches, so the caller cannot choose it.
+    prefix = configPrefix(input);
+    if (!prefix) return "managed_login_prefix_refused";
     open = (await import(reader.href)).openInfisicalCli;
   } catch { return "managed_login_checkout_refused"; }
 
@@ -95,7 +114,7 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   }
   try {
     const read = await open(siteUrl, login);
-    const secretPath = "/services/" + install + "-publish/bootstrap";
+    const secretPath = "/services/" + prefix + "/bootstrap";
     for (const secretName of machine) {
       const value = await read({ projectId, environment, secretPath, secretName });
       if (!value || value.length > 16384 || value.trim() !== value || /[\x00-\x1f]/.test(value)) return "managed_login_unavailable";

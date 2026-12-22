@@ -44,6 +44,7 @@ import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
 import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";
 import {
   canonicalDigest,
+  evidenceId,
   readPrivateJSON,
   signRecord,
   verifyRecord,
@@ -2793,6 +2794,7 @@ test(
     });
     await actSetup.act("activation-prepare", {}, ctx.draftRegistered);
     const preparedAct = actSetup.snapshot()!;
+    const beforeActivation = (await ctx.client.getBlock()).number;
     const publishTxHash = await ctx.controllerWallet.sendTransaction({
       to: preparedAct.batch!.calls[0].address,
       data: preparedAct.batch!.calls[0].data,
@@ -2826,6 +2828,111 @@ test(
     assert.equal(validSidecar.confirmedOnChain, true);
     assert.equal(validSidecar.activationPending, true);
     assert.equal(validSidecar.live, false);
+
+    await t.test("the Approval 4 check accepts its own confirmed transaction before safe reaches it", async () => {
+      // The registration is safe and only the activation is not.
+      assert(ctx.regReceipt.blockNumber <= beforeActivation);
+      anvil.freezeSafe(beforeActivation);
+      const dockerState = join(work, "fake-docker-state.json");
+      const absent = await readFile(dockerState, "utf8");
+      const containerId = "c".repeat(64);
+      const containerRecord = join(dockerResources, evidenceId("application") + ".json");
+      // The same call again reverts, in a block that is also ahead of safe.
+      const revertedTxHash = await ctx.controllerWallet.sendTransaction({
+        to: preparedAct.batch!.calls[0].address,
+        data: preparedAct.batch!.calls[0].data,
+        value: 0n,
+        gas: 3_000_000n,
+      });
+      const reverted = await ctx.client.waitForTransactionReceipt({ hash: revertedTxHash });
+      assert.equal(reverted.status, "reverted");
+      assert(reverted.blockNumber > beforeActivation);
+      let replacedBlock = false;
+      const client: typeof ctx.client = {
+        ...ctx.client,
+        getTransactionReceipt: async (args) => {
+          const receipt = await ctx.client.getTransactionReceipt(args);
+          return replacedBlock && args.hash === publishTxHash.toLowerCase()
+            ? { ...receipt, blockHash: ("0x" + "8".repeat(64)) as Hex }
+            : receipt;
+        },
+      };
+      const service = await createWeb2BootstrapInstallation(
+        {
+          bootstrap: bootstrap.signed,
+          trust,
+          policy: signedPolicy,
+          lease,
+          chain: { ...ctx.chain, client },
+          now: Date.now,
+          signRelease: async (body) => signRecord(body, trust, pkcs8),
+          signApplicationRelease: async (body) => signRecord(body, trust, pkcs8),
+          signAdmission: async (body) => signRecord(body, trust, pkcs8),
+          signProfile: async (body) => signRecord(body, trust, pkcs8),
+        },
+        wizardDir,
+      );
+      const startIntent = join(bindDir, "web2-start-intent.json");
+      const refused = (error: unknown) =>
+        error instanceof CommunityError &&
+        error.code === "install_current_authority_changed" &&
+        error.status === 409;
+      try {
+        const { planId, planDigest } = await service.port.prepare(ctx.draftRegistered);
+        // A started application, so the check also reads the installation.
+        await writeFile(startIntent, canonical({ planId, planDigest }) + "\n", { mode: 0o600 });
+        await writeFile(containerRecord, canonical({ id: containerId, key: "application" }) + "\n", { mode: 0o600 });
+        await writeFile(dockerState, JSON.stringify({
+          exists: true, running: true, containerId, starts: 1, stops: 0,
+        }));
+        const check = () => service.port.checkPrivatePracticeActivation!({ planId, planDigest });
+
+        await check();
+        assert.equal((await ctx.client.getBlock({ blockTag: "safe" })).number, beforeActivation);
+
+        // Without that proof the check stays at safe, where revision one is current.
+        await rm(sidecarPath);
+        await assert.rejects(check, refused, "no saved transaction");
+        for (const [label, changed] of [
+          ["another transaction ahead of safe", { transactionHash: danceTxHash.toLowerCase() }],
+          ["another community's activation", { communityId: "0x" + "7".repeat(64) }],
+          ["another configuration", { configurationSha256: "0x" + "1".repeat(64) }],
+          ["reverted transaction", { transactionHash: revertedTxHash.toLowerCase() }],
+          ["transaction no longer on the chain", { transactionHash: "0x" + "9".repeat(64) }],
+          ["wrong learning contract", { learningRecords: "0x000000000000000000000000000000000000beef" }],
+        ] as const) {
+          await writeFile(sidecarPath, canonical({ ...validSidecar, ...changed }) + "\n", { mode: 0o600 });
+          await assert.rejects(check, refused, label);
+        }
+        await writeFile(sidecarPath, validSidecarText, { mode: 0o600 });
+        replacedBlock = true;
+        await assert.rejects(check, refused, "transaction moved to a replaced block");
+        replacedBlock = false;
+
+        // An activation never vouches for its registration.
+        anvil.freezeSafe(ctx.regReceipt.blockNumber - 1n);
+        await assert.rejects(check, (error: unknown) =>
+          error instanceof CommunityError &&
+          error.code === "original_install_registration_not_safe" &&
+          error.status === 503, "registration not settled");
+        anvil.freezeSafe(beforeActivation);
+
+        // Once safe covers the activation, the same saved transaction still
+        // passes, and the installation still refuses without it.
+        anvil.freezeSafe(false);
+        await check();
+        await rm(sidecarPath);
+        await assert.rejects(check, refused, "settled without a saved transaction");
+      } finally {
+        anvil.freezeSafe(false);
+        await service.shutdownService();
+        await writeFile(sidecarPath, validSidecarText, { mode: 0o600 });
+        await writeFile(dockerState, absent);
+        await rm(containerRecord, { force: true });
+        await rm(startIntent, { force: true });
+        await rm(join(bindDir, "web2-original.json"), { force: true });
+      }
+    });
 
     // Positive checks.
     const verified = await readConfirmedPendingPrivatePracticeActivation({

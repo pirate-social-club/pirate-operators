@@ -113,6 +113,8 @@ test(
     );
     assert.equal(caps.study, true);
     assert.equal(caps.studyRuntime, "private-v5");
+    // Settings would link to /learning/v4/privacy, which a Web2 community does not serve.
+    assert.equal("learningPolicy" in caps, false);
     const owner = await f.login(),
       other = await f.login("other");
     assert.equal(owner.challenge.kind, undefined);

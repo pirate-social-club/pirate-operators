@@ -76,6 +76,7 @@ import {
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
 import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -96,7 +97,7 @@ import "./setup/setup.css";
 /** Installed Community setup. The pages are the kit-built components shown in
  * Storybook (src/setup); this file only decides which page the authoritative
  * server snapshot calls for and sends the same actions as before. Before
- * enrollment the operator navigates name, addresses, storage and wallet.
+ * enrollment the operator navigates name, storage, addresses, speech and wallet.
  * After it, each page follows from the snapshot: an approval when a signature
  * is due, a wait while the server works, and steps that need no decision run
  * once on their own. A failed step stops on "Setup stopped" with Try again,
@@ -525,12 +526,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const activeScreen = (): Screen => {
     const chosen = screen();
     if (chosen) return chosen;
-    const v = view();
-    if (!v?.dns?.selection) return "name";
-    if (v.dns.control !== "verified") return "records";
-    if (!storageReady() || pending()) return "storage";
-    if (!speechKey.accepted() || speechKey.pending()) return "speech";
-    return "wallet";
+    return openingScreen({
+      name: Boolean(communityName()),
+      storage: storageReady() && !pending(),
+      // A renamed community returns to Addresses, which saves the new name.
+      domain: dnsVerified()
+        ? dns()?.selection?.name === communityName() ? "verified" : "none"
+        : dns()?.selection ? "unverified" : "none",
+      speech: speechKey.accepted() && !speechKey.pending(),
+    });
   };
   createEffect(
     () => ({
@@ -565,7 +569,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setDnsNotice(undefined);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
-      if (next === "wallet" || next === "storage" || next === "speech") next = "addresses";
+      if (next === "wallet" || next === "speech") next = "addresses";
     }
     setAddressError(undefined);
     setToken("");
@@ -578,8 +582,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   }
   const rail: Record<Exclude<SetupStep, "approve">, Screen> = {
     name: "name",
-    addresses: "addresses",
     storage: "storage",
+    addresses: "addresses",
     speech: "speech",
   };
   const nav = {
@@ -660,12 +664,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   async function leaveAddresses() {
     // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
-    if (supportedDraft()) return go("storage");
+    const next = speechKey.accepted() ? "wallet" : "speech";
+    if (supportedDraft()) return go(next);
     if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
       if (!(await perform(() => send("dns-select", { name: communityName(), hostname: selection.hostname }))))
         return;
-    go("storage");
+    go(next);
   }
 
   // Media storage --------------------------------------------------------
@@ -674,7 +679,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setStorageError(undefined);
     setStorageCheckError(undefined);
     if (continuation()) setStorageDetour(false);
-    else go(speechKey.accepted() ? "wallet" : "speech");
+    else
+      go(
+        afterStorage({
+          address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
+          speech: speechKey.accepted(),
+        }),
+      );
   };
   function openStorageDetour() {
     if (busy() || view()?.busy) return;
@@ -1075,6 +1086,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       signingPreflight() !== "ready" ||
       signingPreflightOrigin() !== currentOrigin
     ) return;
+    // The key can be declined after its step, by a check in another window.
+    if (!storageReady()) return go("storage");
     const draft = supportedDraft();
     if (addressDraft() ? !draft : !dnsVerified()) {
       const displacedByDomain = Boolean(addressDraft() && dnsVerified());
@@ -1770,7 +1783,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       setStorageError(undefined);
                       setStorageDetour(false);
                     } else {
-                      go("addresses");
+                      go("name");
                     }
                   }}
                   onContinue={() => void saveStorage()}
@@ -1792,7 +1805,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       : () => {
                           speechKey.clear();
                           if (speechDetour()) setSpeechDetour(false);
-                          else go("storage");
+                          else go("addresses");
                         }
                   }
                   onCheckSaved={
@@ -1811,7 +1824,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   previousName={communityName()}
                   busy={busy() || Boolean(view()?.busy)}
                   onSave={async (identity) => {
-                    if (await perform(() => send("identity-save", { ...identity }))) go("addresses");
+                    if (await perform(() => send("identity-save", { ...identity }))) go("storage");
                   }}
                 />
               </Match>

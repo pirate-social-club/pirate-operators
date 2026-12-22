@@ -375,7 +375,7 @@ export async function runWizardDriverFlow(
         await browser.fillField("Community name", input.communityName);
         const reply = await browser.clickButtonAndWaitAction("Continue", "identity-save", stepTimeoutMs);
         if (!reply.ok) return block("name", "setup_stopped");
-        if (!(await waitForHeadingChange("Name your community", ["Addresses", "Domains"])))
+        if (!(await waitForHeadingChange("Name your community", ["Connect storage", "Addresses", "Domains"])))
           return block(lastStep ?? "classify", "step_timeout");
         continue;
       }
@@ -433,7 +433,8 @@ export async function runWizardDriverFlow(
         if ((nextRes.snapshot.view as ViewObj).mediaStorage?.state !== "saved") {
           return block("storage", "storage_rejected");
         }
-        if (!(await waitForHeadingChange("Connect storage", ["Connect speech", "Connect your wallet"])))
+        if (!(await waitForHeadingChange("Connect storage",
+          ["Addresses", "Domains", "Connect speech", "Connect your wallet"])))
           return block(lastStep ?? "classify", "step_timeout");
         continue;
       }

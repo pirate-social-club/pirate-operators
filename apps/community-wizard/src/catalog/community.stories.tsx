@@ -9,6 +9,21 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+export const StorageBeforeEns: Story = {
+  render: () => <CommunityPreview start="name" />,
+  play: async ({ canvasElement }) => {
+    const screen = within(canvasElement);
+    const click = async (name: string) => userEvent.click(await screen.findByRole("button", { name }));
+    await click("Continue");
+    await expect(await screen.findByRole("heading", { name: "Connect storage" })).toBeVisible();
+    await expect(screen.queryByRole("button", { name: /skip/i })).toBeNull();
+    await click("Save");
+    await click("Add ENS name");
+    await click("Continue");
+    await expect(await screen.findByText(/^ipns:\/\//)).toBeVisible();
+  },
+};
+
 export const RecoverDns: Story = {
   render: () => <CommunityPreview start="domains" />,
   play: async ({ canvasElement }) => {

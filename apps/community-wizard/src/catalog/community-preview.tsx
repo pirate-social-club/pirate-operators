@@ -10,12 +10,12 @@ import { bot, BotPreview, KeyPreview } from "./service-pages.tsx";
 import { ReserveName, UsernameChoice, VerifyUsernames } from "./usernames.tsx";
 import { isDomain, type Screen } from "./screens.ts";
 
-const steps: RailStep[] = ["name", "addresses", "usernames", "storage", "speech", "telegram", "approve"];
+const steps: RailStep[] = ["name", "storage", "addresses", "usernames", "speech", "telegram", "approve"];
 const destination: Record<RailStep, Screen> = {
   name: "name",
+  storage: "storage",
   addresses: "domains",
   usernames: "usernames",
-  storage: "storage",
   speech: "speech",
   telegram: "telegram",
   approve: "connect-wallet",
@@ -50,7 +50,7 @@ export function CommunityPreview(props: { start: Screen }) {
   const pricing = () => go("username-pricing");
   const edit = () => go("edit-first-year-prices");
   const usernames = () => go("usernames");
-  const storage = () => go("storage");
+  const speech = () => go("speech");
   const telegram = () => go("telegram");
   const wallet = () => go("connect-wallet");
   const community = () => [
@@ -93,7 +93,7 @@ export function CommunityPreview(props: { start: Screen }) {
               setName(v);
               setEmpty(false);
             }}
-            onContinue={() => (name().trim() ? go("domains") : setEmpty(true))}
+            onContinue={() => (name().trim() ? go("storage") : setEmpty(true))}
           />
         );
       case "usernames":
@@ -106,7 +106,7 @@ export function CommunityPreview(props: { start: Screen }) {
             add={() => go("handshake-home")}
             skip={() => {
               setSkipNames(true);
-              storage();
+              speech();
             }}
             next={(value) => {
               setEnding(value);
@@ -133,7 +133,7 @@ export function CommunityPreview(props: { start: Screen }) {
             }}
             renew={() => go("edit-renewal")}
             reserve={() => go("reserve-usernames")}
-            next={storage}
+            next={speech}
           />
         );
       case "edit-first-year-prices":
@@ -207,7 +207,7 @@ export function CommunityPreview(props: { start: Screen }) {
         return (
           <LaunchTelegram
             state={key}
-            back={() => go("speech")}
+            back={speech}
             finish={(skip) => {
               setSkipBot(skip);
               wallet();

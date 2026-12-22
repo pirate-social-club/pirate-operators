@@ -1050,9 +1050,11 @@ Only when setup was started in the foreground of a private terminal: type `pair`
 
 The owner does this in the browser, except where another role is named.
 
-1. On “Name your community”, enter the public name. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path.
-2. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
-3. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
+1. On “Name your community”, enter the public name.
+2. In “Connect storage”, paste the Filebase token and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
+3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path.
+4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
+5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
    ```sh
    HOSTNAME_NAME='<your hostname>'
@@ -1061,13 +1063,12 @@ The owner does this in the browser, except where another role is named.
 
    In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
 
-4. Once both records resolve, choose Check. Afterwards remove only the TXT record.
-5. In “Connect storage”, paste the Filebase token and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
-6. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
+7. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
 
-7. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to seven days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
+8. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to seven days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
 
    ```sh
    read -rs COOKIE

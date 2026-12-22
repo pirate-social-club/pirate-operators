@@ -22,6 +22,7 @@ import {
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { managedFreshStackIdentity } from "./managed-package.ts";
+import { isVerifiedUpdate, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 import {
   provisionManagedWeb2Journals as provision,
   sanitizeErrorCode,
@@ -354,6 +355,33 @@ export function verifyManagedWeb2DeploymentReadback(
   }
 }
 
+const DEPLOYED = ["publishingWorker", "recognitionWorker", "publishingDatabase", "recognitionDatabase", "mediaBucket"] as const;
+
+/** The live install is the one named by its original deploy receipt. */
+export function requireSameDeployment(receipt: DeploymentVerifiedReceipt, readback: ManagedWeb2DeploymentReadback): void {
+  for (const k of DEPLOYED) insist(canonical(receipt[k]) === canonical(readback[k]), "install_deployment_changed", 409);
+}
+
+/** The readback in terms of the original deployment. Without an update it is
+ * returned unchanged. With one, each Worker must be exactly the original of the
+ * deploy receipt followed by the version and bundle that the verified update
+ * receipt names. Only those two values are translated. Every other value stays
+ * live, so the strict comparisons that follow still see any other change. */
+export function originalReadback(readback: ManagedWeb2DeploymentReadback, update: VerifiedWorkerUpdate | undefined,
+  receipt: DeploymentVerifiedReceipt | undefined): ManagedWeb2DeploymentReadback {
+  if (update === undefined) return readback;
+  insist(isVerifiedUpdate(update), "install_worker_update_unverified", 409);
+  insist(receipt, "install_deploy_receipt_required", 409);
+  const original = (key: "publishingWorker" | "recognitionWorker", role: "publish" | "recognition") => {
+    const live = readback[key], { versionId, bundleSha256 } = receipt[key], { installed, live: updated } = update.workers[role];
+    insist(versionId === installed.version && bundleSha256 === "0x" + installed.sha256 &&
+      live.versionId === updated.version && live.bundleSha256 === "0x" + updated.sha256, "install_worker_update_mismatch", 409);
+    return { ...live, versionId, bundleSha256 };
+  };
+  return { ...readback, publishingWorker: original("publishingWorker", "publish"),
+    recognitionWorker: original("recognitionWorker", "recognition") };
+}
+
 interface Recovery {
   readonly packageDir: string;
   readonly expectedProfileHash: Hex;
@@ -393,6 +421,14 @@ async function deploymentState(stateDir: string, loaded: LoadedManagedWeb2Packag
     verifyManagedWeb2DeploymentReadback(loaded, receipt);
   }
   return { intentPath, receiptPath, intent, receipt };
+}
+
+/** The original deploy receipt of a finished deployment, checked against its
+ * intent and package. Reads only and takes no lock. */
+export async function originalDeployReceipt(stateDir: string, loaded: LoadedManagedWeb2Package): Promise<DeploymentVerifiedReceipt> {
+  const { intent, receipt } = await deploymentState(stateDir, loaded);
+  insist(intent?.phase === "verified" && receipt, "install_deploy_receipt_required", 409);
+  return receipt;
 }
 
 async function finalize(state: Awaited<ReturnType<typeof deploymentState>>, intent: ManagedWeb2DeployIntent,

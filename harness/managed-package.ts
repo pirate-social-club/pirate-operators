@@ -4,7 +4,7 @@ import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
 import { ownedModuleGraph } from "./owned-module-graph.ts";
-import { lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, basename } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -239,6 +239,11 @@ export async function managedPackage(
   };
   return { profile, profileHash: hashJson(profile), bytes };
 }
+/** copyFile keeps the mode of the source, which depends on the umask of the checkout. */
+async function copyMigration(source: string, target: string) {
+  await copyFile(source, target);
+  await chmod(target, 0o600);
+}
 export async function writeManagedPackage(
   directory: string,
   bytes: Uint8Array,
@@ -269,7 +274,7 @@ export async function writeManagedPackage(
   await writeFile(join(cwd, "alchemy.run.ts"), source, { mode: 0o600 });
   await writeFile(join(cwd, "worker/worker.mjs"), bytes, { mode: 0o600 });
   for (const name of migrations)
-    await copyFile(
+    await copyMigration(
       `apps/managed-moderation/migrations/${name}`,
       join(cwd, "migrations", name),
     );
@@ -453,10 +458,10 @@ export async function writeManagedWeb2ServicesPackage(directory: string, pkg: Aw
   const cwd = await writeManagedPackage(directory, pkg.bytes, pkg.profile.migrations, await freshWriterDependencies(pkg.dependencyInput, dependencies));
   await privateDirectory(join(cwd, "recognition-migrations"));
   await writeFile(join(cwd, "worker/recognition.mjs"), pkg.recognitionBytes, { mode: 0o600 });
-  await copyFile("packages/release/schema/managed-publishing-admission.sql", join(cwd, "migrations", pkg.profile.admissionMigrationName));
-  await copyFile("packages/release/schema/managed-publishing-admission-window-rotation.sql", join(cwd, "migrations", pkg.profile.admissionWindowRotationMigrationName));
-  await copyFile("packages/recognition/schema.sql", join(cwd, "recognition-migrations", pkg.profile.recognitionMigrationName));
-  await copyFile("packages/recognition/operations-schema.sql", join(cwd, "recognition-migrations", pkg.profile.recognitionOperationsMigrationName));
+  await copyMigration("packages/release/schema/managed-publishing-admission.sql", join(cwd, "migrations", pkg.profile.admissionMigrationName));
+  await copyMigration("packages/release/schema/managed-publishing-admission-window-rotation.sql", join(cwd, "migrations", pkg.profile.admissionWindowRotationMigrationName));
+  await copyMigration("packages/recognition/schema.sql", join(cwd, "recognition-migrations", pkg.profile.recognitionMigrationName));
+  await copyMigration("packages/recognition/operations-schema.sql", join(cwd, "recognition-migrations", pkg.profile.recognitionOperationsMigrationName));
   if (pkg.profile.operatorSigning) await writeSigningAssets(cwd, pkg.profile.operatorSigning, pkg.signingAssets);
   await writeFile(join(cwd, "managed-web2-package.json"), canonical(pkg.profile), { mode: 0o600 });
   return cwd;

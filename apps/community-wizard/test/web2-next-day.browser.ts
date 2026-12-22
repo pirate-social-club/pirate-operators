@@ -16,8 +16,11 @@ test("the original paired browser can check yesterday's TXT record once after re
     const pairingSecret = randomBytes(32);
     let published = "";
     delete f.inputs.hostedOrigin;
-    // Storage comes after DNS. Expose an empty vault without a provider call.
-    f.inputs.mediaStorage = { status: async () => null } as typeof f.inputs.mediaStorage;
+    // Storage comes before DNS. Expose an accepted key without a provider call.
+    const check = { pinCount: 0, responseSha256: "a".repeat(64), checkedAt: 1 };
+    f.inputs.mediaStorage = {
+      status: async () => ({ generation: 1, savedAt: 1, check, observation: { outcome: "ok", checkedAt: 1 } }),
+    } as unknown as typeof f.inputs.mediaStorage;
     f.inputs.dns = await createWeb2DnsSetup({
       directory: f.directory,
       now: clock.now,
@@ -68,6 +71,7 @@ test("the original paired browser can check yesterday's TXT record once after re
     await expect(page.getByLabel("Community name")).toBeVisible();
     await page.getByLabel("Community name").fill("Sound club");
     await button("Continue").click();
+    await button("Save").click();
     await button("Add domain").click();
     await page.getByLabel("Domain").fill("audio.example");
     await button("Continue").click();

@@ -6,7 +6,7 @@ import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fi
 import { setupLayoutProblems } from "./setup-layout.ts";
 
 // Required community ElevenLabs speech key step (pirate-web2-wizard-speech-key-required-20261207):
-// setup requires a verified active speech credential after Filebase storage
+// setup requires a verified active speech credential after Filebase storage and the address
 // before reaching Connect your wallet, preserves requestId recovery across
 // reload without re-entering the key, keeps replacements safe on decline, and
 // ends the session on 401.
@@ -29,6 +29,13 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(heading("Name your community")).toBeVisible();
     await page.getByLabel("Community name").fill(f.communityName);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    // Storage has no embedded speech section; saving Filebase advances to Addresses.
+    await expect(heading("Connect storage")).toBeVisible();
+    await expect(page.getByLabel("ElevenLabs key")).toHaveCount(0);
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
     await page.getByRole("button", { name: "Add domain", exact: true }).click();
     await page.getByLabel("Domain").fill(f.communityHostname);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
@@ -39,17 +46,10 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
-    // Storage has no embedded speech section; saving Filebase advances to Speech.
-    await expect(heading("Connect storage")).toBeVisible();
-    await expect(page.getByLabel("ElevenLabs key")).toHaveCount(0);
-    f.filebase.accepted.set("token-alpha", 3);
-    await page.getByLabel("Filebase key").fill("token-alpha");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-
     // Required Speech step: five steps in nav, Speech is current, masked required input.
     await expect(heading("Connect speech")).toBeVisible();
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Addresses$/, /^Storage$/, /^4Speech$/, /^5Approve$/]);
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Addresses$/, /^4Speech$/, /^5Approve$/]);
     const key = page.getByLabel("ElevenLabs key");
     await expect(key).toHaveAttribute("type", "password");
     await expect(key).toHaveAttribute("required", "");
@@ -192,8 +192,8 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     // Navigating back and returning drops any abandoned draft.
     await page.getByLabel("ElevenLabs key").fill("sk_fixture_speech_abandoned");
     await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(heading("Connect storage")).toBeVisible();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading("Addresses")).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(heading("Connect your wallet")).toBeVisible();
     await steps.getByRole("button", { name: "Speech", exact: true }).click();
     await expect(page.getByLabel("ElevenLabs key")).toHaveValue("");

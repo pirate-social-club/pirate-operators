@@ -23,6 +23,7 @@ import {
   type OperatorFlowOptions,
 } from "../harness/wizard-operator-pair-flow.ts";
 import {
+  ADDRESSES,
   fakeWizard,
   host,
   KEYS,
@@ -255,7 +256,7 @@ test("initial funding for either role is refused before any setup action", async
 
 test("initial funding that appears midway stops setup before the next write", async (t) => {
   for (const [label, change] of FUNDED) {
-    for (const [screen, writes] of [[NAME, 1], [1, 2], [RECORDS, 3], [STORAGE, 4], [SPEECH, 5], [WALLET, 6]] as const) {
+    for (const [screen, writes] of [[NAME, 1], [STORAGE, 2], [ADDRESSES, 3], [RECORDS, 4], [SPEECH, 5], [WALLET, 6]] as const) {
       const wizard = fakeWizard({ arrive: { [screen]: (w) => Object.assign(w.view, change) } });
       const { reason } = await drive(t, wizard);
       assert.equal(reason, "funding_required", `${label} at screen ${screen}`);
@@ -276,8 +277,8 @@ async function stoppedAt(t: TestContext, screen: number) {
 
 test("a run stopped after any saved step resumes from that step without repeating a later write", async (t) => {
   for (const [screen, remaining] of [
-    [1, POSTS.slice(1)], // Only the name was saved. The page offers no way on except saving it again.
-    [RECORDS, POSTS.slice(3)], [4, POSTS.slice(4)], [STORAGE, POSTS.slice(4)], [SPEECH, POSTS.slice(5)],
+    [STORAGE, POSTS.slice(2)], [ADDRESSES, POSTS.slice(3)], [RECORDS, POSTS.slice(4)],
+    [RECORDS + 1, POSTS.slice(5)], [SPEECH, POSTS.slice(5)],
     [WALLET, POSTS.slice(6)],
   ] as const) {
     const { left, directory } = await stoppedAt(t, screen);
@@ -305,7 +306,7 @@ test("a resume after a failed domain check waits past the alert left on the page
 });
 
 test("a saved setup is refused without the stopped run's own matching record", async (t) => {
-  const { left, directory } = await stoppedAt(t, STORAGE);
+  const { left, directory } = await stoppedAt(t, RECORDS);
   const setup = () => ({ ...left, view: structuredClone(left.view) });
   const refused = async (wizard: Fake, expected: string, change = {}, flow: Partial<OperatorFlowOptions> = { resumeDirectory: directory }) => {
     const { reason } = await drive(t, wizard, change, flow);
@@ -319,7 +320,7 @@ test("a saved setup is refused without the stopped run's own matching record", a
   assert.deepEqual(await refused(fakeWizard({ host: setup() }), "handoff_unverified", {}, { resumeDirectory: empty }), []);
 
   for (const [label, change] of [
-    ["a key nobody sent through this tool", { mediaStorage: { state: "saved" } }],
+    ["a key nobody sent through this tool", { speechCredential: { state: "saved" } }],
     ["another publisher", { serverPublisher: { address: "0x" + "3".repeat(40) } }],
     ["another policy", { policy: { chainId: 6343, controllerInitialWei: "0", publisherInitialWei: "0", registrarRevision: "10" } }],
     ["another name", { identity: { name: "Other" } }],
@@ -399,9 +400,11 @@ test("a host that changes during setup receives no further key", async (t) => {
     // Funding stays zero here, so only the host identity check can refuse it.
     [{ policy: { chainId: 6343, controllerInitialWei: "0", publisherInitialWei: "0", registrarRevision: "10" } }, "identity_mismatch"],
   ] as const) {
-    const wizard = fakeWizard({ arrive: { [STORAGE]: (w) => Object.assign(w.view, change) } });
-    assert.equal((await drive(t, wizard)).reason, expected, JSON.stringify(change));
-    assert(!wizard.delivered.includes("POST /api/web2/storage-save"), JSON.stringify(change));
+    for (const [screen, save] of [[STORAGE, "storage-save"], [SPEECH, "speech-save"]] as const) {
+      const wizard = fakeWizard({ arrive: { [screen]: (w) => Object.assign(w.view, change) } });
+      assert.equal((await drive(t, wizard)).reason, expected, JSON.stringify(change));
+      assert(!wizard.delivered.includes("POST /api/web2/" + save), JSON.stringify(change));
+    }
   }
 });
 
@@ -411,7 +414,7 @@ test("a failed state read stops setup before the next key", async (t) => {
     [{ schema: "pirate.web2-wizard-view/2" }, "connection_lost"], [{ available: false }, "connection_lost"],
   ] as const) {
     // At the first screen this is also what a rejected pairing code looks like.
-    for (const [screen, writes] of [[NAME, 1], [STORAGE, 4]] as const) {
+    for (const [screen, writes] of [[NAME, 1], [STORAGE, 2], [SPEECH, 5]] as const) {
       const wizard = fakeWizard({ arrive: { [screen]: (w) => Object.assign(w.state, change) } });
       assert.equal((await drive(t, wizard)).reason, expected, JSON.stringify(change));
       assert.deepEqual(wizard.delivered, posted(POSTS.slice(0, writes)));
@@ -444,9 +447,9 @@ test("a domain challenge or server address that changes around the check is refu
     otherChallenge,
     (w: Fake) => Object.assign(w.view.dns, { serverIpv4: "203.0.113.11", routingAddresses: ["203.0.113.11"] }),
   ]) {
-    const after = fakeWizard({ arrive: { 4: change } });
+    const after = fakeWizard({ arrive: { [RECORDS + 1]: change } });
     assert.equal((await drive(t, after)).reason, "dns_not_verified");
-    assert(!after.delivered.includes("POST /api/web2/storage-save"));
+    assert(!after.delivered.includes("POST /api/web2/speech-save"));
   }
 });
 

@@ -73,20 +73,10 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await page.goto(f.origin + "/?setup=linux-web2");
     const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
     await expect(heading("Name your community")).toBeVisible();
-    // DNS verification comes first; storage appears once control is proven,
-    // before enrollment preparation.
+    // Storage follows the name, before any domain and enrollment preparation.
     await expect(page.getByLabel("Filebase key")).toHaveCount(0);
 
     await page.getByLabel("Community name").fill(f.communityName);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await page.getByRole("button", { name: "Add domain", exact: true }).click();
-    await page.getByLabel("Domain").fill(f.communityHostname);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(heading("Connect your domain")).toBeVisible();
-    const challenge = (await f.state()).dns!.challenge!;
-    f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
-    await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
 
     // The storage step: the key field is masked and empty.
@@ -123,10 +113,10 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     }).toEqual({ generation: 1, busy: false });
 
     // After a refresh the retained request id recovers the same generation
-    // without any new probe or re-entry, and setup moves on to Speech.
+    // without any new probe or re-entry, and setup moves on to Addresses.
     const probesBefore = f.filebase.calls.length;
     await page.reload();
-    await expect(heading("Connect speech")).toBeVisible();
+    await expect(heading("Addresses")).toBeVisible();
     expect(f.filebase.calls.length).toBe(probesBefore);
     expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(1);
     const state = await f.state();
@@ -145,7 +135,7 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await loseSaveReply();
     const probesBeforeReplacement = f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length;
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(heading("Connect speech")).toBeVisible();
+    await expect(heading("Addresses")).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
     expect(f.filebase.calls.filter((c) => c.path.includes("/pin/ls")).length).toBe(probesBeforeReplacement + 1);
 
@@ -155,6 +145,8 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
+    // No domain was selected at any point.
+    expect((await f.state()).dns?.selection).toBeNull();
     expect(await f.preparationCount()).toBe(0);
   } finally {
     process.chdir(previous);

@@ -73,7 +73,26 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Not passed",
       detail:
-        "Your dance did not pass review. Your video was not posted publicly.",
+        "Your dance didn't pass. The result is public, your video isn't.",
+    },
+  );
+
+  // Without a publication choice the verdict is just as public.
+  const { publicationChoice: _choice, ...failedWithoutChoice } = failed.review;
+  assert.equal("publicationChoice" in failedWithoutChoice, false);
+  assert.doesNotThrow(() =>
+    assertDanceReview(failedWithoutChoice, failed.scope, failed.capture),
+  );
+  assert.deepEqual(
+    danceResultPresentation({
+      kind: "review",
+      state: failedWithoutChoice.state,
+      review: failedWithoutChoice,
+    }),
+    {
+      title: "Not passed",
+      detail:
+        "Your dance didn't pass. The result is public, your video isn't.",
     },
   );
 

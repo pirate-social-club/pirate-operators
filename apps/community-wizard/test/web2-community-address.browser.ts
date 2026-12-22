@@ -101,6 +101,9 @@ async function runner(
   await page.goto(local + "/?setup=linux-web2");
   await page.getByLabel("Community name").fill("Sound club");
   await button(page, "Continue").click();
+  // Storage comes before the address, for every kind of address.
+  await expect(page.getByRole("heading", { name: "Connect storage" })).toBeVisible();
+  await button(page, "Save").click();
   await expect(page.getByRole("heading", { name: kinds.length ? "Domains" : "Addresses" })).toBeVisible();
   return {
     ...f,
@@ -152,7 +155,6 @@ for (const kind of ["ens", "hns"] as const) {
       await expect(page.getByText("Connected")).toHaveCount(0);
       await expect(page.getByText("Not verified yet")).toBeVisible();
       await button(page, "Continue").click();
-      await button(page, "Save").click();
       const revision = f.web2.snapshot().revision;
       f.state.invalidName = ens;
       f.state.dropAllocation = !ens;
@@ -200,7 +202,6 @@ test("DNS-only setup still requires proof and omits communityAddress", async ({ 
   await button(page, "Check").click();
   await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   const revision = f.web2.snapshot().revision;
   await button(page, "Connect wallet").click();
   await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
@@ -242,7 +243,6 @@ test("explicitly removing the verified domain allows a named choice and a lost r
   await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
   await expect(page.getByText("audio.example")).toHaveCount(0);
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   const revision = f.web2.snapshot().revision;
   f.state.dropAllocation = true;
   await page.route(
@@ -281,7 +281,6 @@ test("a rejected allocation never enables approval, and an expired proof needs a
   await page.getByLabel("ENS name").fill("sound.eth");
   await button(page, "Continue").click();
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   f.state.wrongAllocation = true;
   await button(page, "Connect wallet").click();
   await expect(page.getByText(/couldn’t authenticate the reserved HTTPS address/)).toBeVisible();
@@ -309,7 +308,6 @@ test("a conflicting reservation allows a different name without repeating the or
   await page.getByLabel("ENS name").fill("taken.eth");
   await button(page, "Continue").click();
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   f.state.reserved = true;
   await button(page, "Connect wallet").click();
   await expect(page.getByRole("alert")).toContainText("already reserved");
@@ -327,7 +325,6 @@ test("a verified domain in another tab displaces a stale ENS draft before reserv
   await page.getByLabel("ENS name").fill("sound.eth");
   await button(page, "Continue").click();
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   await f.web2.send("dns-select", { name: "Sound club", hostname: "audio.example" });
   await f.web2.send("dns-check", {});
   await button(page, "Connect wallet").click();
@@ -336,7 +333,6 @@ test("a verified domain in another tab displaces a stale ENS draft before reserv
   expect(f.attempts).toHaveLength(0);
   expect(f.preparations).toHaveLength(0);
   await button(page, "Continue").click();
-  await button(page, "Save").click();
   await button(page, "Connect wallet").click();
   await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
   expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
@@ -351,7 +347,6 @@ test("a held signing preflight across other-tab domain verification still surfac
   await button(page, "Add ENS name").click();
   await page.getByLabel("ENS name").fill("sound.eth");
   await button(page, "Continue").click();
-  await button(page, "Continue").click();
   let probeEntered!: () => void;
   const probeStarted = new Promise<void>((resolve) => {
     probeEntered = resolve;
@@ -365,7 +360,7 @@ test("a held signing preflight across other-tab domain verification still surfac
     await probeHeld;
   });
   try {
-    await button(page, "Save").click();
+    await button(page, "Continue").click();
     await probeStarted;
     await expect(button(page, "Connect wallet")).toHaveCount(0);
     await f.web2.send("dns-select", { name: "Sound club", hostname: "audio.example" });
@@ -389,7 +384,6 @@ test("a held signing preflight across other-tab domain verification still surfac
     expect(f.attempts).toHaveLength(0);
     expect(f.preparations).toHaveLength(0);
     await button(page, "Continue").click();
-    await button(page, "Save").click();
     await button(page, "Connect wallet").click();
     await expect(page.getByRole("heading", { name: "Register your community" })).toBeVisible();
     expect(f.web2.snapshot().selection?.origin).toBe("https://audio.example");
