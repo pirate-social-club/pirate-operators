@@ -667,17 +667,23 @@ async function hiddenViewer(engine: "hls" | "native", windowStart = 0) {
   const ui = engine === "hls" ? await watch() : await watchNativeHls();
   const video = ui.video()!;
   const playback = { time: 92, paused: false };
+  let edge = 100;
   const seek = vi.fn((target: number) => { playback.time = target; });
   Object.defineProperties(video, {
     currentTime: { get: () => playback.time, set: seek },
     paused: { get: () => playback.paused },
-    seekable: { get: () => ({ length: 1, start: () => windowStart, end: () => 100 }) },
+    seekable: { get: () => ({ length: 1, start: () => windowStart, end: () => edge }) },
   });
-  if (engine === "hls") {
-    Object.assign(players[0]!, {
-      latestLevelDetails: { live: true, edge: 100 }, liveSyncPosition: 88, maxLatency: 20,
-    });
-  }
+  // The broadcast goes on while the page is hidden.
+  const moveEdge = (next: number, player = players.at(-1)) => {
+    edge = next;
+    if (engine === "hls") {
+      Object.assign(player!, {
+        latestLevelDetails: { live: true, edge: next }, liveSyncPosition: next - 12, maxLatency: 20,
+      });
+    }
+  };
+  moveEdge(100);
   const show = (next: DocumentVisibilityState) => {
     visibility = next;
     document.dispatchEvent(new Event("visibilitychange"));
@@ -686,8 +692,10 @@ async function hiddenViewer(engine: "hls" | "native", windowStart = 0) {
   ui.play.mockClear();
   return {
     ui,
+    video,
     seek,
     playback,
+    moveEdge,
     pause: () => {
       playback.paused = true;
       video.dispatchEvent(new Event("pause"));
@@ -704,9 +712,11 @@ test.each([
   ["hls", "close to live"], ["native", "close to live"],
   ["hls", "far behind"], ["native", "far behind"],
   ["hls", "paused while hidden"], ["native", "paused while hidden"],
+  ["hls", "paused while hidden near the edge"], ["native", "paused while hidden near the edge"],
   ["hls", "paused just before hiding"], ["native", "paused just before hiding"],
   ["hls", "paused by the viewer"], ["native", "paused by the viewer"],
   ["hls", "replay"], ["native", "replay"],
+  ["hls", "ended while hidden"], ["native", "ended while hidden"],
 ] as const)("returning to view with %s playback %s", async (engine, mode) => {
   const viewer = await hiddenViewer(engine);
   if (mode === "far behind") viewer.playback.time = 60;
@@ -724,13 +734,81 @@ test.each([
     await advance(5_000);
   }
   viewer.hide();
-  if (mode === "paused while hidden" || mode === "replay") viewer.pause();
+  if (["paused while hidden", "paused while hidden near the edge", "replay", "ended while hidden"].includes(mode)) {
+    viewer.pause();
+  }
   await advance(30_000);
+  if (mode === "paused while hidden" || mode === "paused just before hiding") viewer.moveEdge(130);
+  if (mode === "ended while hidden") {
+    // Frozen timers: the page has not read the ending yet, and the finished
+    // recording is now far longer than the viewer's position.
+    viewer.ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    viewer.moveEdge(600);
+  }
   await viewer.return();
 
-  const rejoins = mode === "far behind" || mode === "paused while hidden" || mode === "paused just before hiding";
-  expect(viewer.seek.mock.calls).toEqual(rejoins ? [[88]] : []);
-  expect(viewer.ui.play).toHaveBeenCalledTimes(rejoins ? 1 : 0);
+  // Forward only: a viewer already past the rejoin point resumes where they are.
+  const moved = mode === "far behind" ? [[88]]
+    : mode === "paused while hidden" || mode === "paused just before hiding" ? [[118]]
+    : [];
+  const resumed = !["close to live", "paused by the viewer", "replay"].includes(mode);
+  expect(viewer.seek.mock.calls).toEqual(moved);
+  expect(viewer.ui.play).toHaveBeenCalledTimes(resumed ? 1 : 0);
+});
+
+test.each(["hls", "native"] as const)("%s playback still rejoins when the read on return fails", async engine => {
+  const viewer = await hiddenViewer(engine);
+  viewer.playback.time = 60;
+  viewer.hide();
+  vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[88]]);
+});
+
+test.each(["hls", "native"] as const)("%s playback stays put when the viewer pauses during the read on return", async engine => {
+  const viewer = await hiddenViewer(engine);
+  viewer.playback.time = 60;
+  viewer.hide();
+  let answer!: () => void;
+  const answered = new Promise<void>(resolve => { answer = resolve; });
+  const read = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    await answered;
+    return read(...args);
+  });
+  await viewer.return();
+  viewer.pause();
+  answer();
+  await advance();
+  expect(viewer.seek).not.toHaveBeenCalled();
+});
+
+test("an automatic player rebuild keeps the viewer's pause", async () => {
+  const viewer = await hiddenViewer("hls");
+  viewer.pause();
+  await advance(5_000);
+  fail(players[0]!, "manifestLoadError", true);
+  await advance(750);
+  expect(players).toHaveLength(2);
+  viewer.moveEdge(130);
+  viewer.hide();
+  await viewer.return();
+  expect(viewer.seek).not.toHaveBeenCalled();
+  expect(viewer.ui.play).not.toHaveBeenCalled();
+});
+
+test("a viewer's pause does not carry over to the next post", async () => {
+  const viewer = await hiddenViewer("hls");
+  viewer.pause();
+  await advance(5_000);
+  if (!("showPost" in viewer.ui)) throw new Error("the hls viewer can change posts");
+  viewer.ui.showPost(secondPost);
+  await advance(2_000);
+  expect(players).toHaveLength(2);
+  viewer.moveEdge(130);
+  viewer.hide();
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[118]]);
 });
 
 test("returning to view resumes hls.js playback that has no sync position without seeking", async () => {

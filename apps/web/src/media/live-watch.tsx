@@ -64,6 +64,10 @@ export function LiveWatchPage(props: {
     setState("unavailable");
   };
 
+  const readCurrent = () => props.slug
+    ? readPublicLivePostBySlug(props.slug)
+    : readPublicLiveBroadcast(props.postId!);
+
   const readBroadcast = async (explicit = false) => {
     if (reading) {
       if (explicit) retryRequested = true;
@@ -71,9 +75,7 @@ export function LiveWatchPage(props: {
     }
     reading = true;
     try {
-      const current = props.slug
-        ? await readPublicLivePostBySlug(props.slug)
-        : await readPublicLiveBroadcast(props.postId!);
+      const current = await readCurrent();
       if (disposed) return;
       retryRequested = false;
       const previousPostId = broadcast()?.postId;
@@ -82,6 +84,7 @@ export function LiveWatchPage(props: {
         nextAutoReattachAtMs = 0;
         attachAttempt = 0;
         focusRetryOnUnavailable = false;
+        viewerPaused = false;
       }
       setBroadcast(current);
       const nextState =
@@ -116,6 +119,7 @@ export function LiveWatchPage(props: {
     playbackFailures = 0;
     nextAutoReattachAtMs = 0;
     focusRetryOnUnavailable = true;
+    viewerPaused = false;
     setState("loading");
     void readBroadcast(true);
   };
@@ -157,6 +161,43 @@ export function LiveWatchPage(props: {
       });
     }
   };
+  const farBehind = (media: HTMLVideoElement) => {
+    if (hls) {
+      const details = hls.latestLevelDetails;
+      return !!details && details.edge - media.currentTime > hls.maxLatency;
+    }
+    const seekable = media.seekable;
+    return !seekable || seekable.length === 0 ||
+      seekable.end(seekable.length - 1) - media.currentTime >= 20;
+  };
+  // Never backwards: a viewer already past the rejoin point stays where they are.
+  const moveTowardLive = (media: HTMLVideoElement) => {
+    if (hls) {
+      const sync = hls.liveSyncPosition;
+      if (sync != null && Number.isFinite(sync) && sync > media.currentTime) media.currentTime = sync;
+      return;
+    }
+    const seekable = media.seekable;
+    if (!seekable || seekable.length === 0) {
+      media.load();
+      void media.play().catch(() => undefined);
+      return;
+    }
+    const last = seekable.length - 1;
+    // Stop short of the end: playback at the very edge runs dry.
+    const target = Math.max(seekable.start(last), seekable.end(last) - 12);
+    if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
+  };
+  // Timers are throttled or frozen while a page is hidden, so the broadcast may
+  // have ended since the last read. Ask again before moving: a finished
+  // recording must not be skipped to its last seconds.
+  const rejoinLive = async (media: HTMLVideoElement, player: Hls | undefined) => {
+    const current = await readCurrent().catch(() => broadcast());
+    if (current?.state !== "live" || current.postId !== attachedPostId) return;
+    if (disposed || video !== media || hls !== player || viewerPaused || media.ended ||
+        document.visibilityState !== "visible") return;
+    moveTowardLive(media);
+  };
   // A phone stops or stalls a live picture while the page is hidden. Rejoin on
   // return, unless the viewer paused it.
   const onVisibilityChange = () => {
@@ -167,24 +208,10 @@ export function LiveWatchPage(props: {
       return;
     }
     if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || video.ended) return;
-    if (hls) {
-      const details = hls.latestLevelDetails;
-      if (!video.paused && !(details && details.edge - video.currentTime > hls.maxLatency)) return;
-      const sync = hls.liveSyncPosition;
-      if (sync != null && Number.isFinite(sync)) video.currentTime = sync;
-    } else {
-      const seekable = video.seekable;
-      if (seekable && seekable.length > 0) {
-        const last = seekable.length - 1;
-        const end = seekable.end(last);
-        if (!video.paused && end - video.currentTime < 20) return;
-        // Stop short of the end: playback at the very edge runs dry.
-        if (Number.isFinite(end)) video.currentTime = Math.max(seekable.start(last), end - 12);
-      } else {
-        video.load();
-      }
-    }
+    if (!video.paused && !farBehind(video)) return;
+    // Resume where the viewer is at once, and move only after a fresh read.
     void video.play().catch(() => undefined);
+    void rejoinLive(video, hls);
   };
   const clearPlayer = () => {
     document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -202,7 +229,6 @@ export function LiveWatchPage(props: {
     clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
-    viewerPaused = false;
     document.addEventListener("visibilitychange", onVisibilityChange);
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
