@@ -1354,7 +1354,9 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
     /** What `docker image save` writes on a classic daemon. */
     async function writeExport(
       path: string,
-      change: { layer?: Buffer; config?: Record<string, unknown>; tags?: string[] } = {},
+      change: {
+        layer?: Buffer; config?: Record<string, unknown>; image?: Record<string, unknown>; tags?: string[];
+      } = {},
     ) {
       const dir = await mkdtemp(join(dirname(path), "save-"));
       const layer = change.layer ?? LAYER;
@@ -1363,6 +1365,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         os: "linux",
         config: { ...runtime, OnBuild: null, Labels: {}, ...change.config },
         rootfs: { type: "layers", diff_ids: ["sha256:" + sha256(layer)] },
+        ...change.image,
       });
       const manifest = JSON.stringify({
         schemaVersion: 2,
@@ -1430,6 +1433,8 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
           ? JSON.stringify({
               Id: INDEX_DIGEST,
               Descriptor: { mediaType: "application/vnd.oci.image.index.v1+json", digest: INDEX_DIGEST, size: 856 },
+              Os: "linux",
+              Architecture: "amd64",
               Config: runtime,
               RootFS: { Type: "layers", Layers: ["sha256:" + sha256(LAYER)] },
               ...inspect,
@@ -1462,7 +1467,25 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         }));
         return cli(["--qualify-classic-export", request]);
       };
-      return { fx, steps, build, outDir, qualify };
+      const pack = async (
+        name: string, manifestBytes: Buffer, image: { imageTar: string; imageSha256: string },
+      ) => {
+        const packFile = join(fx.root, "pack.json");
+        await writePrivate(packFile, JSON.stringify({
+          result: outDir,
+          primary: fx.config.pairedOutputs.primaryOutputDirectory,
+          paired: fx.config.pairedOutputs.pairedOutputDirectory,
+          output: join(fx.root, name),
+          sourceHead: fx.config.build.head,
+          sourceTree: fx.config.build.tree,
+          manifestSha256: sha256(manifestBytes),
+          receiverSha256: sha256(await readFile(join(process.cwd(), "deploy/linux", RECEIVER))),
+          imageTar: image.imageTar,
+          imageSha256: image.imageSha256,
+        }));
+        return packWeb2ReleaseShipment(packFile);
+      };
+      return { fx, steps, build, outDir, qualify, pack };
     }
     function t_mock(stream: NodeJS.WriteStream, sink: (text: string) => void) {
       const original = stream.write;
@@ -1485,28 +1508,12 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       assert.equal(record.manifest.oci.imageId, null);
 
       const image = await writeExport(join(s.fx.root, "image.tar"));
-      const packFile = join(s.fx.root, "pack.json");
-      const pack = async (name: string, manifestBytes: Buffer) => {
-        await writePrivate(packFile, JSON.stringify({
-          result: s.outDir,
-          primary: s.fx.config.pairedOutputs.primaryOutputDirectory,
-          paired: s.fx.config.pairedOutputs.pairedOutputDirectory,
-          output: join(s.fx.root, name),
-          sourceHead: s.fx.config.build.head,
-          sourceTree: s.fx.config.build.tree,
-          manifestSha256: sha256(manifestBytes),
-          receiverSha256: sha256(await readFile(join(process.cwd(), "deploy/linux", RECEIVER))),
-          imageTar: image.imageTar,
-          imageSha256: image.imageSha256,
-        }));
-        return packWeb2ReleaseShipment(packFile);
-      };
       // Neither the record nor the manifest inside it can be packed.
       for (const forged of [record, record.manifest,
         { ...record.manifest, oci: { ...record.manifest.oci, imageId: INDEX_DIGEST } }]) {
         const bytes = Buffer.from(JSON.stringify(forged));
         await writePrivate(join(s.outDir, MANIFEST), bytes);
-        await assert.rejects(pack("early", bytes));
+        await assert.rejects(s.pack("early", bytes, image));
         await rm(join(s.outDir, MANIFEST));
       }
 
@@ -1529,7 +1536,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       assert.equal((await lstat(join(s.outDir, MANIFEST))).mode & 0o777, 0o600);
       assert.deepEqual(await s.qualify(image), refused("web2_classic_export_already_qualified"));
 
-      const shipped = await pack("shipment", await readFile(join(s.outDir, MANIFEST)));
+      const shipped = await s.pack("shipment", await readFile(join(s.outDir, MANIFEST)), image);
       assert.equal(shipped.imageId, image.imageId);
       const inbox = join(s.fx.root, "shipment");
       const verified = await execFileAsync("/usr/bin/python3",
@@ -1558,6 +1565,130 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       assert.equal((await s.qualify(good)).status, 0);
     });
 
+    it("packs only the exact export that was qualified", async (t) => {
+      const s = await setup(t);
+      await s.build();
+      const good = await writeExport(join(s.fx.root, "image.tar"));
+      assert.equal((await s.qualify(good)).status, 0);
+      const bytes = await readFile(join(s.outDir, MANIFEST));
+
+      // Same config, so same image ID. Other layer bytes, and no index.json to make the receiver hash them.
+      const dir = await mkdtemp(join(s.fx.root, "swap-"));
+      await execFileAsync("/usr/bin/tar", ["-xf", good.imageTar, "-C", dir]);
+      await writePrivate(join(dir, pinned(sha256(LAYER))), Buffer.alloc(1024, 9));
+      const swapped = join(s.fx.root, "swapped.tar");
+      await execFileAsync("/usr/bin/tar", ["--format=gnu", "-cf", swapped, "-C", dir, "manifest.json", "blobs"]);
+      const padded = join(s.fx.root, "padded.tar");
+      await writePrivate(padded, Buffer.concat([await readFile(good.imageTar), Buffer.alloc(512)]));
+      for (const imageTar of [swapped, padded]) {
+        await chmod(imageTar, 0o600);
+        const other = { imageTar, imageSha256: sha256(await readFile(imageTar)) };
+        await assert.rejects(s.pack("other", bytes, other), { message: "image_export_mismatch" }, imageTar);
+        await assert.rejects(lstat(join(s.fx.root, "other")), { code: "ENOENT" });
+      }
+
+      // A manifest that names a classic export without a usable digest is refused too.
+      const manifest = JSON.parse(bytes.toString("utf8"));
+      const { imageSha256: _, ...unpinned } = manifest.oci.classicExport;
+      for (const classicExport of [
+        null, unpinned, ...[null, 7, "", [good.imageSha256], good.imageSha256.toUpperCase(), "0".repeat(64)]
+          .map((imageSha256) => ({ ...unpinned, imageSha256 })),
+      ]) {
+        const forged = Buffer.from(JSON.stringify({ ...manifest, oci: { ...manifest.oci, classicExport } }));
+        await writePrivate(join(s.outDir, MANIFEST), forged);
+        await assert.rejects(s.pack("other", forged, good), { message: "image_export_mismatch" }, JSON.stringify(classicExport));
+      }
+      await writePrivate(join(s.outDir, MANIFEST), bytes);
+      assert.equal((await s.pack("shipment", bytes, good)).imageId, good.imageId);
+    });
+
+    // One changed config key at a time, in the export only and then in the built image only.
+    for (const [key, value] of Object.entries({
+      StopTimeout: 0,
+      ArgsEscaped: true,
+      Hostname: "other",
+      NetworkDisabled: true,
+      Healthcheck: { Test: ["NONE"] },
+      Shell: ["/bin/sh", "-c"],
+      Volumes: { "/data": {} },
+      ExposedPorts: { "80/tcp": {} },
+      OnBuild: ["RUN true"],
+      StopSignal: "SIGKILL",
+      // Docker matches keys without regard to case, and may add settings later.
+      stopTimeout: 1,
+      FutureSetting: null,
+    })) {
+      it(`refuses an export where only ${key} differs`, async (t) => {
+        const mismatch = refused("web2_classic_export_config_mismatch");
+        const s = await setup(t);
+        await s.build();
+        const changed = await writeExport(join(s.fx.root, "changed.tar"), { config: { [key]: value } });
+        assert.deepEqual(await s.qualify(changed), mismatch, "export");
+
+        const b = await setup(t, {}, CONTAINERD_DOCKER_INFO, { Config: { ...runtime, [key]: value } });
+        await b.build();
+        assert.deepEqual(await b.qualify(await writeExport(join(b.fx.root, "plain.tar"))), mismatch, "built image");
+        await assert.rejects(lstat(join(b.outDir, MANIFEST)), { code: "ENOENT" });
+      });
+    }
+
+    // The export parser already refuses any export that is not linux/amd64, with its own code.
+    for (const [key, inspectKey, value, exportCode] of [
+      ["os", "Os", "windows", "oci_binding_launch_mismatch"],
+      ["architecture", "Architecture", "arm64", "oci_binding_launch_mismatch"],
+      ["variant", "Variant", "v3", "web2_classic_export_platform_mismatch"],
+      ["os.version", "OsVersion", "10.0.20348.1", "web2_classic_export_platform_mismatch"],
+      ["os.features", "OsFeatures", ["win32k"], "web2_classic_export_platform_mismatch"],
+    ] as const) {
+      it(`refuses an export where only ${key} differs`, async (t) => {
+        const b = await setup(t, {}, CONTAINERD_DOCKER_INFO, { [inspectKey]: value });
+        await b.build();
+        assert.deepEqual(await b.qualify(await writeExport(join(b.fx.root, "plain.tar"))),
+          refused("web2_classic_export_platform_mismatch"), "built image");
+        await assert.rejects(lstat(join(b.outDir, MANIFEST)), { code: "ENOENT" });
+
+        const s = await setup(t);
+        await s.build();
+        const changed = await writeExport(join(s.fx.root, "changed.tar"), { image: { [key]: value } });
+        assert.deepEqual(await s.qualify(changed), refused(exportCode), "export");
+      });
+    }
+
+    it("refuses platform fields that are malformed or spelled in another case", async (t) => {
+      const s = await setup(t);
+      await s.build();
+      for (const [n, image] of [
+        { variant: 3 }, { "os.features": "win32k" }, { "os.features": [1] },
+        { OS: "windows" }, { Variant: "v3" }, { Config: { User: "0:0" } }, { RootFS: {} },
+      ].entries()) {
+        assert.deepEqual(await s.qualify(await writeExport(join(s.fx.root, `odd-${n}.tar`), { image })),
+          refused("web2_classic_export_platform_mismatch"), JSON.stringify(image));
+      }
+    });
+
+    it("accepts equal settings and treats absent and default values alike", async (t) => {
+      const same = await setup(t, {}, CONTAINERD_DOCKER_INFO, {
+        Variant: "v3", OsVersion: "", Config: { ...runtime, StopTimeout: 30, Shell: ["/bin/sh"] },
+      });
+      await same.build();
+      const equal = await same.qualify(await writeExport(join(same.fx.root, "same.tar"), {
+        image: { variant: "v3" }, config: { StopTimeout: 30, Shell: ["/bin/sh"] },
+      }));
+      assert.equal(equal.status, 0, equal.stderr);
+
+      const s = await setup(t);
+      await s.build();
+      const defaults = await s.qualify(await writeExport(join(s.fx.root, "defaults.tar"), {
+        image: { variant: "", "os.version": "", "os.features": [] },
+        config: {
+          Hostname: "", Domainname: "", AttachStdin: false, AttachStdout: false, AttachStderr: false,
+          Tty: false, OpenStdin: false, StdinOnce: false, ArgsEscaped: false, Image: "", WorkingDir: "",
+          StopSignal: "", StopTimeout: null, Healthcheck: null, Shell: [], Volumes: {}, ExposedPorts: null,
+        },
+      }));
+      assert.equal(defaults.status, 0, defaults.stderr);
+    });
+
     it("is refused outside a known containerd engine and never contacts Docker for a recipe", async (t) => {
       for (const [oci, info, code, steps] of [
         [{}, CLASSIC_DOCKER_INFO, "web2_release_build_oci_external_export_unneeded", ["info"]],
@@ -1579,6 +1710,10 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         { Descriptor: { mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:" + "0".repeat(64) } },
         { RootFS: undefined },
         { RootFS: { Type: "layers", Layers: [] } },
+        { Os: undefined },
+        { Architecture: "" },
+        { Variant: 2 },
+        { OsFeatures: "win32k" },
       ]) {
         const s = await setup(t, {}, CONTAINERD_DOCKER_INFO, inspect);
         await assert.rejects(s.build(), { message: "web2_release_build_oci_inspect_mismatch" });

@@ -49,6 +49,12 @@ async function bootstrap(cfg: Inputs, m: Web2ReleaseBuildManifest): Promise<Web2
   assert(oci.mode === "build-and-smoke" && oci.executed === true && oci.caSmokePassed === true &&
     oci.qualification === "OCI_BUILD_AND_CA_SMOKE_PASSED" &&
     oci.imageId && /^sha256:[0-9a-f]{64}$/.test(oci.imageId));
+  // The receiver hashes layers only when the tar has an index.json. Ship only the qualified bytes.
+  if (Object.hasOwn(oci, "classicExport")) {
+    const qualified: unknown = oci.classicExport?.imageSha256;
+    assert(typeof qualified === "string" && rawDigest(qualified) && cfg.imageSha256 === qualified,
+      "image_export_mismatch");
+  }
   assert.equal(hash(renderWeb2ImageRecipe(oci)), oci.dockerfileSha256);
   assert(pair.normalizedBuildInputsIdentical === true && rawDigest(pair.normalizedBuildInputsDigest) &&
     pair.primaryOperationId !== pair.pairedOperationId && pair.archiveBytesIdentical === true &&

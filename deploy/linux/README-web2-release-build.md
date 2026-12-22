@@ -64,13 +64,15 @@ Next, produce a classic export of the same image by a method your operator appro
 node deploy/linux/web2-release-build-cli.ts --qualify-classic-export /absolute/path/to/request.json
 ```
 
-This never contacts Docker. It hashes every layer and compares the layers and all container settings with the image that was built and tested. If they match, it writes `release-build-manifest.json` with the config digest as `imageId`, and packing continues as usual with the same `image.tar`. The smoke check ran on the containerd copy. It is not repeated on the export.
+This never contacts Docker. It hashes every layer and compares the layers, the platform and the whole container configuration with the image that was built and tested. If they match, it writes `release-build-manifest.json` with the config digest as `imageId`, and packing continues as usual with the same `image.tar`. The packer refuses any other file, even one with the same image ID. The smoke check ran on the containerd copy. It is not repeated on the export.
 
 | Error | Meaning |
 | --- | --- |
 | `web2_classic_export_record_mismatch` | `recordSha256` is not the digest of the record. |
 | `web2_classic_export_layers_mismatch` | The export contains other files than the tested image. |
-| `web2_classic_export_config_mismatch` | A container setting differs, such as the user, command or environment. |
+| `web2_classic_export_platform_mismatch` | The operating system, architecture, variant, OS version or OS features differ. |
+| `web2_classic_export_config_mismatch` | A container setting differs, such as the user, command or stop timeout, or the export has a setting this tool does not know. |
+| `web2_classic_export_record_invalid` | The record is incomplete or was written by an older version of this tool. Build again. |
 | `web2_classic_export_already_qualified` | The manifest exists. It is never replaced. |
 | `oci_tar_*` | The export is not in the required format or does not match `imageSha256`. |
 

@@ -96,7 +96,17 @@ export interface BuildOnlyImage {
   /** An OCI index or manifest digest. Never an image ID for a shipment. */
   digest: string;
   rootFsLayers: string[];
+  /** Digest of the whole image config object, without settings at their default. */
   runtimeDigest: string;
+  platform: ImagePlatform;
+}
+
+export interface ImagePlatform {
+  os: string;
+  architecture: string;
+  variant: string;
+  "os.version": string;
+  "os.features": string[];
 }
 
 export interface Web2ReleaseBuildConfiguration {
@@ -737,24 +747,57 @@ async function requireImageStore(
   );
 }
 
-/** Digest of every image setting that changes how a container runs. Docker
- * omits empty settings in some places and writes null or {} in others. */
+/** Docker's own container settings with the values that mean "not set". Docker
+ * omits these in some places and writes null, "" or {} in others. */
+const CONFIG_DEFAULTS: Record<string, string> = {
+  ...Object.fromEntries(
+    ["User", "WorkingDir", "StopSignal", "Hostname", "Domainname", "Image", "MacAddress"]
+      .map((key) => [key, '""']),
+  ),
+  ...Object.fromEntries(
+    [
+      "AttachStdin", "AttachStdout", "AttachStderr", "Tty", "OpenStdin", "StdinOnce",
+      "NetworkDisabled", "ArgsEscaped",
+    ].map((key) => [key, "false"]),
+  ),
+  ...Object.fromEntries(["Entrypoint", "Cmd", "Env", "Shell", "OnBuild"].map((key) => [key, "[]"])),
+  ...Object.fromEntries(["Volumes", "ExposedPorts", "Labels"].map((key) => [key, "{}"])),
+  Healthcheck: "null",
+  StopTimeout: "null",
+};
+
+/** Digest of the whole image config object. Only a known setting at its exact
+ * default is left out. Any other key counts, whatever its value. */
 export function imageRuntimeDigest(config: unknown): string {
-  const row = object(config);
   return canonicalDigest(
     Object.fromEntries(
-      [
-        "User", "Entrypoint", "Cmd", "Env", "WorkingDir", "Volumes", "ExposedPorts",
-        "Healthcheck", "StopSignal", "Shell", "OnBuild", "Labels",
-      ].map((key) => {
-        const value = row[key] ?? null;
-        const empty =
-          value === "" ||
-          (value !== null && typeof value === "object" && Object.keys(value).length === 0);
-        return [key, empty ? null : value];
-      }),
+      Object.entries(object(config)).filter(
+        ([key, value]) =>
+          !Object.hasOwn(CONFIG_DEFAULTS, key) ||
+          (value !== null && JSON.stringify(value) !== CONFIG_DEFAULTS[key]),
+      ),
     ),
   );
+}
+
+/** Platform under the OCI field names. Absent, null and empty optional fields
+ * are the same. Returns undefined if any field is malformed. */
+export function imagePlatform(row: Record<string, unknown>): ImagePlatform | undefined {
+  const { os, architecture } = row;
+  const variant = row.variant ?? "";
+  const version = row["os.version"] ?? "";
+  const features = row["os.features"] ?? [];
+  if (
+    typeof os !== "string" || os === "" ||
+    typeof architecture !== "string" || architecture === "" ||
+    typeof variant !== "string" ||
+    typeof version !== "string" ||
+    !Array.isArray(features) ||
+    !features.every((feature) => typeof feature === "string")
+  ) {
+    return undefined;
+  }
+  return { os, architecture, variant, "os.version": version, "os.features": features };
 }
 
 function buildOnlyImage(inspected: Record<string, unknown>, digest: string): BuildOnlyImage {
@@ -762,16 +805,24 @@ function buildOnlyImage(inspected: Record<string, unknown>, digest: string): Bui
   const descriptor = inspected.Descriptor as { digest?: unknown } | null | undefined;
   const rootfs = inspected.RootFS as { Type?: unknown; Layers?: unknown } | null | undefined;
   const layers = rootfs?.Layers;
+  const platform = imagePlatform({
+    os: inspected.Os,
+    architecture: inspected.Architecture,
+    variant: inspected.Variant,
+    "os.version": inspected.OsVersion,
+    "os.features": inspected.OsFeatures,
+  });
   insist(
     descriptor?.digest === digest &&
       rootfs?.Type === "layers" &&
       Array.isArray(layers) &&
       layers.length > 0 &&
-      layers.every((layer) => typeof layer === "string" && /^sha256:[a-f0-9]{64}$/.test(layer)),
+      layers.every((layer) => typeof layer === "string" && /^sha256:[a-f0-9]{64}$/.test(layer)) &&
+      platform !== undefined,
     code,
     409,
   );
-  return { digest, rootFsLayers: layers, runtimeDigest: imageRuntimeDigest(inspected.Config) };
+  return { digest, rootFsLayers: layers, runtimeDigest: imageRuntimeDigest(inspected.Config), platform };
 }
 
 async function runOciBuildAndSmoke(input: {
