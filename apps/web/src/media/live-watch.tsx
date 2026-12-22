@@ -47,6 +47,7 @@ export function LiveWatchPage(props: {
   let nextAutoReattachAtMs = 0;
   let focusRetryOnUnavailable = false;
   let viewerPaused = false;
+  let pausedAtMs = Number.NEGATIVE_INFINITY;
   let attachedPostId = "";
   let disposed = false;
   let reading = false;
@@ -156,7 +157,37 @@ export function LiveWatchPage(props: {
       });
     }
   };
+  // A phone stops or stalls a live picture while the page is hidden. Rejoin on
+  // return, unless the viewer paused it.
+  const onVisibilityChange = () => {
+    if (disposed || !video) return;
+    if (document.visibilityState === "hidden") {
+      // A phone can send "pause" just before it hides the page.
+      if (performance.now() - pausedAtMs <= 1_000) viewerPaused = false;
+      return;
+    }
+    if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || video.ended) return;
+    if (hls) {
+      const details = hls.latestLevelDetails;
+      if (!video.paused && !(details && details.edge - video.currentTime > hls.maxLatency)) return;
+      const sync = hls.liveSyncPosition;
+      if (sync != null && Number.isFinite(sync)) video.currentTime = sync;
+    } else {
+      const seekable = video.seekable;
+      if (seekable && seekable.length > 0) {
+        const last = seekable.length - 1;
+        const end = seekable.end(last);
+        if (!video.paused && end - video.currentTime < 20) return;
+        // Stop short of the end: playback at the very edge runs dry.
+        if (Number.isFinite(end)) video.currentTime = Math.max(seekable.start(last), end - 12);
+      } else {
+        video.load();
+      }
+    }
+    void video.play().catch(() => undefined);
+  };
   const clearPlayer = () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     if (video && "cancelVideoFrameCallback" in video && frameCallback)
       video.cancelVideoFrameCallback(frameCallback);
     frameCallback = 0;
@@ -171,6 +202,8 @@ export function LiveWatchPage(props: {
     clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
+    viewerPaused = false;
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
       const player = new Hls({
@@ -294,35 +327,17 @@ export function LiveWatchPage(props: {
     }
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       const media = video;
-      viewerPaused = false;
       const onLoadedData = () => measureFrame();
       const onNativeError = () => {
         if (disposed || video !== media) return;
         publishMeasurements({ playbackError: "nativeHlsError" });
         notePlaybackFailure();
       };
-      const onVisibilityChange = () => {
-        if (disposed || video !== media || document.visibilityState !== "visible") return;
-        if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || media.ended) return;
-        const seekable = media.seekable;
-        if (seekable && seekable.length > 0) {
-          const edge = seekable.end(seekable.length - 1);
-          if (Number.isFinite(edge) && edge > media.currentTime) {
-            media.currentTime = edge;
-          }
-        } else {
-          media.src = source;
-          media.load();
-        }
-        void media.play().catch(() => undefined);
-      };
       media.addEventListener("loadeddata", onLoadedData, { once: true });
       media.addEventListener("error", onNativeError);
-      document.addEventListener("visibilitychange", onVisibilityChange);
       clearNative = () => {
         media.removeEventListener("loadeddata", onLoadedData);
         media.removeEventListener("error", onNativeError);
-        document.removeEventListener("visibilitychange", onVisibilityChange);
       };
       media.src = source;
       void media.play().catch(() => undefined);
@@ -490,7 +505,9 @@ export function LiveWatchPage(props: {
                 );
                 element.addEventListener("pause", () => {
                   startupPlayback = false;
-                  if (document.visibilityState !== "hidden") viewerPaused = true;
+                  if (document.visibilityState === "hidden") return;
+                  viewerPaused = true;
+                  pausedAtMs = performance.now();
                 });
                 element.addEventListener("play", () => { viewerPaused = false; });
                 element.addEventListener("playing", () => {

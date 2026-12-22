@@ -56,6 +56,7 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   players.length = 0;
+  delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   document.body.replaceChildren();
   delete (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements;
   vi.unstubAllGlobals();
@@ -633,7 +634,7 @@ test("native HLS rejoins the live edge when returning to view, while respecting 
     document.dispatchEvent(new Event("visibilitychange"));
     await advance();
 
-    expect(currentTime).toBe(seekableEdge);
+    expect(currentTime).toBe(seekableEdge - 12);
     expect(ui.play).toHaveBeenCalledTimes(1);
 
     // Now the viewer explicitly pauses while visible; returning to visible must respect it.
@@ -641,6 +642,7 @@ test("native HLS rejoins the live edge when returning to view, while respecting 
     currentTime = 20;
     video.dispatchEvent(new Event("pause"));
     ui.play.mockClear();
+    await advance(5_000);
 
     visibility = "hidden";
     document.dispatchEvent(new Event("visibilitychange"));
@@ -653,4 +655,112 @@ test("native HLS rejoins the live edge when returning to view, while respecting 
   } finally {
     delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   }
+});
+
+// A phone stops or stalls a live picture while the page is hidden. Returning must
+// rejoin it, but must not move a viewer who is already close to live, restart one
+// who paused it, or move a replay. Some phones send "pause" just before the page
+// hides, and that pause is not the viewer's. Playing at the very end runs dry.
+async function hiddenViewer(engine: "hls" | "native", windowStart = 0) {
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  const ui = engine === "hls" ? await watch() : await watchNativeHls();
+  const video = ui.video()!;
+  const playback = { time: 92, paused: false };
+  const seek = vi.fn((target: number) => { playback.time = target; });
+  Object.defineProperties(video, {
+    currentTime: { get: () => playback.time, set: seek },
+    paused: { get: () => playback.paused },
+    seekable: { get: () => ({ length: 1, start: () => windowStart, end: () => 100 }) },
+  });
+  if (engine === "hls") {
+    Object.assign(players[0]!, {
+      latestLevelDetails: { live: true, edge: 100 }, liveSyncPosition: 88, maxLatency: 20,
+    });
+  }
+  const show = (next: DocumentVisibilityState) => {
+    visibility = next;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  video.dispatchEvent(new Event("playing"));
+  ui.play.mockClear();
+  return {
+    ui,
+    seek,
+    playback,
+    pause: () => {
+      playback.paused = true;
+      video.dispatchEvent(new Event("pause"));
+    },
+    hide: () => show("hidden"),
+    return: async () => {
+      show("visible");
+      await advance();
+    },
+  };
+}
+
+test.each([
+  ["hls", "close to live"], ["native", "close to live"],
+  ["hls", "far behind"], ["native", "far behind"],
+  ["hls", "paused while hidden"], ["native", "paused while hidden"],
+  ["hls", "paused just before hiding"], ["native", "paused just before hiding"],
+  ["hls", "paused by the viewer"], ["native", "paused by the viewer"],
+  ["hls", "replay"], ["native", "replay"],
+] as const)("returning to view with %s playback %s", async (engine, mode) => {
+  const viewer = await hiddenViewer(engine);
+  if (mode === "far behind") viewer.playback.time = 60;
+  if (mode === "replay") {
+    viewer.ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    expect(viewer.ui.attribute("data-live-broadcast-state")).toBe("ended");
+  }
+  if (mode === "paused just before hiding") {
+    viewer.pause();
+    await advance(500);
+  }
+  if (mode === "paused by the viewer") {
+    viewer.pause();
+    await advance(5_000);
+  }
+  viewer.hide();
+  if (mode === "paused while hidden" || mode === "replay") viewer.pause();
+  await advance(30_000);
+  await viewer.return();
+
+  const rejoins = mode === "far behind" || mode === "paused while hidden" || mode === "paused just before hiding";
+  expect(viewer.seek.mock.calls).toEqual(rejoins ? [[88]] : []);
+  expect(viewer.ui.play).toHaveBeenCalledTimes(rejoins ? 1 : 0);
+});
+
+test("returning to view resumes hls.js playback that has no sync position without seeking", async () => {
+  const viewer = await hiddenViewer("hls");
+  Object.assign(players[0]!, { liveSyncPosition: null });
+  viewer.hide();
+  viewer.pause();
+  await viewer.return();
+  expect(viewer.seek).not.toHaveBeenCalled();
+  expect(viewer.ui.play).toHaveBeenCalledTimes(1);
+});
+
+test("returning to view never seeks native playback before the start of the seekable range", async () => {
+  const viewer = await hiddenViewer("native", 95);
+  viewer.hide();
+  viewer.pause();
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[95]]);
+  expect(viewer.ui.play).toHaveBeenCalledTimes(1);
+});
+
+test.each(["hls", "native"] as const)("clearing the %s player removes its return-to-view listener", async engine => {
+  const add = vi.spyOn(document, "addEventListener");
+  const remove = vi.spyOn(document, "removeEventListener");
+  const viewer = await hiddenViewer(engine);
+  const listeners = (calls: ReadonlyArray<readonly unknown[]>) =>
+    calls.filter(([type]) => type === "visibilitychange").map(([, listener]) => listener);
+  expect(listeners(add.mock.calls)).not.toHaveLength(0);
+  viewer.ui.serve({ state: "ended", replayUntilMs: 1 });
+  await advance(2_000);
+  expect(viewer.ui.attribute("data-live-watch-state")).toBe("expired");
+  for (const listener of listeners(add.mock.calls)) expect(listeners(remove.mock.calls)).toContain(listener);
 });
