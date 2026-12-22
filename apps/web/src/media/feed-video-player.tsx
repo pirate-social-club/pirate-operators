@@ -69,7 +69,10 @@ export function FeedVideoPlayer(props: Props) {
   }
 
   createEffect(() => props.isMuted, muted => { video.muted = muted; });
-  createEffect(() => props.videoUrl, url => {
+  createEffect(() => props.videoUrl, (url, before) => {
+    // A list that is read again brings the same video in a new object. Only one
+    // that failed is loaded again.
+    if (url === before && !untrack(failed)) return;
     cancel();
     ready = false;
     setLoading(true);

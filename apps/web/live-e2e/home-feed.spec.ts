@@ -936,6 +936,18 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
         // One is new and one is gone. The one on screen stays and plays on.
         const element = await post(page, 2).locator("video").elementHandle();
+        // Neither asked for again nor started over: it only ever plays on.
+        await element!.evaluate((video) => {
+          for (const kind of ["emptied", "loadstart"])
+            video.addEventListener(kind, () => {
+              (video as HTMLElement).dataset.startedOver = kind;
+            });
+        });
+        const asked = () =>
+          site.requests.filter(
+            (path) => path === `/api/media/${VIDEOS[1]!.id}/playback`,
+          ).length;
+        const before = asked();
         site.pages[0] = [VIDEOS[3]!, VIDEOS[0]!, VIDEOS[1]!];
         answer();
         await expect(post(page, 4)).toBeAttached();
@@ -943,6 +955,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
         await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
         expect(await element!.evaluate((video) => video.isConnected)).toBe(true);
         await plays(page, 2).toBe(true);
+        expect(
+          await element!.evaluate(
+            (video) => (video as HTMLElement).dataset.startedOver ?? "",
+          ),
+        ).toBe("");
+        expect(asked()).toBe(before);
       });
     }
 
