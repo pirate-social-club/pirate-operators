@@ -250,6 +250,8 @@ import {
   type CommunityPrivateDance,
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
+import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
