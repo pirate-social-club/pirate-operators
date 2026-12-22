@@ -104,6 +104,10 @@ export const RecordsUnavailable: Story = {
   name: "04c-records-unavailable",
   render: () => <HandshakeRecordsPage name={hns} onBack={back} result="unavailable" />,
 };
+export const RecordsUnchecked: Story = {
+  name: "04c-records-cannot-check",
+  render: () => <HandshakeRecordsPage name={hns} onBack={back} records={hnsRecords} result="unavailable" />,
+};
 export const Publish: Story = {
   name: "05-publish",
   render: () => <NamesStatusPage {...status} names={live} />,

@@ -234,7 +234,8 @@ export interface NameRecordsPageProps {
   /** Omit when the server has no value to show. */
   records?: readonly NameRecord[];
   /** The last check: nothing found yet, a different value, or no answer.
-   * unavailable: this server has no way to check the name yet. */
+   * unavailable: this server has no way to check the name yet. Any records
+   * are still shown, because the owner can save them now. */
   result?: "missing" | "mismatch" | "failed" | "unavailable";
   checking?: boolean;
   onBack?: () => void;
@@ -248,13 +249,11 @@ function RecordsBody(
 ) {
   return (
     <>
+      <Show when={props.records}>{(records) => <Records records={records()} />}</Show>
       <Show when={props.result === "unavailable"}>
         <p class="text-base leading-6" role="status">
           This server can’t check {props.name} yet.
         </p>
-      </Show>
-      <Show when={props.result !== "unavailable" && props.records}>
-        {(records) => <Records records={records()} />}
       </Show>
       <Show
         when={props.result !== "unavailable" && props.onCheck}
@@ -308,9 +307,11 @@ export function HandshakeRecordsPage(
     return {
       title: `Connect ${props.name}`,
       line:
-        props.result === "unavailable"
+        !props.records
           ? undefined
-          : "Save both records in your Handshake DNS settings, then check them here.",
+          : props.onCheck && props.result !== "unavailable"
+            ? "Save both records in your Handshake DNS settings, then check them here."
+            : "Save both records in your Handshake DNS settings.",
     };
   };
   return (
@@ -338,11 +339,13 @@ export function EnsRecordPage(props: NameRecordsPageProps) {
     <SetupShell>
       <SetupHeading
         line={
-          props.result === "unavailable"
+          !props.records
             ? undefined
-            : props.onCheck
-              ? "Set its Content record in the ENS app, then check it here."
-              : "Set its Content record in the ENS app. You can check it here after you publish."
+            : props.result === "unavailable"
+              ? "Set its Content record in the ENS app."
+              : props.onCheck
+                ? "Set its Content record in the ENS app, then check it here."
+                : "Set its Content record in the ENS app. You can check it here after you publish."
         }
         onBack={props.onBack}
         title={`Connect ${props.name}`}
