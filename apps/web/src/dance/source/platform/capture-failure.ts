@@ -51,7 +51,7 @@ export function videoAdmissionProblem(facts: {
   readonly maxDurationSeconds: number;
 }): string | null {
   const unsupported =
-    "That video’s format isn’t supported. Choose an MP4 or MOV recorded on a phone.";
+    "Unsupported video format. Use an H.264 MP4 or MOV.";
   if (
     !facts.hasVideo ||
     (facts.container !== "video/mp4" &&
@@ -75,7 +75,7 @@ export function videoAdmissionProblem(facts: {
   }
   // Match api-next's video-ingest-policy-v1; the server still verifies the file.
   if (Math.max(facts.width, facts.height) > 1_920) {
-    return "Choose a video no wider or taller than 1920 pixels.";
+    return "Video is too large. Choose 1080p or smaller (up to 1920 px).";
   }
   // The sealed probe uses avg_frame_rate rounded to whole millihertz, not a
   // peak instantaneous rate or the camera's advertised capture rate.

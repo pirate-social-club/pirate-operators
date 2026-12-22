@@ -15,7 +15,25 @@ interface HostProps {
 
 export function LiveBroadcastMount(props: HostProps) {
   if (props.host.livePaid === true) return <PaidLiveHost {...props} />;
-  return <LiveBroadcastFlow onClose={props.onClose} ports={browserLivePorts(props.csrf)} />;
+  return <UnpaidLiveHost {...props} />;
+}
+
+function UnpaidLiveHost(props: HostProps) {
+  const lifetime = new AbortController();
+  const [captureNotice, setCaptureNotice] = createSignal("");
+  onCleanup(() => lifetime.abort());
+  void checkBrowserStreamingSupport().then((supported) => {
+    if (!lifetime.signal.aborted && !supported) {
+      setCaptureNotice("This browser may not stream video. Try another browser.");
+    }
+  });
+  return (
+    <LiveBroadcastFlow
+      onClose={props.onClose}
+      ports={browserLivePorts(props.csrf)}
+      setupNotice={captureNotice()}
+    />
+  );
 }
 
 type Reservation = { setup: LiveSetupView; handle?: string };
@@ -33,13 +51,13 @@ async function checkBrowserStreamingSupport(): Promise<boolean> {
   }
   try {
     const videoConfigs: VideoEncoderConfig[] = [
-      { codec: "avc1.42e01e", width: 640, height: 480 },
-      { codec: "avc1.42e01f", width: 1280, height: 720 },
-      { codec: "avc1.42e028", width: 1920, height: 1080 },
+      { codec: "avc1.42e01e", width: 640, height: 480, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
+      { codec: "avc1.42e01f", width: 1280, height: 720, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
+      { codec: "avc1.42e028", width: 1920, height: 1080, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
     ];
     const audioConfigs: AudioEncoderConfig[] = [
-      { codec: "opus", numberOfChannels: 1, sampleRate: 48_000 },
-      { codec: "opus", numberOfChannels: 2, sampleRate: 48_000 },
+      { codec: "opus", numberOfChannels: 1, sampleRate: 48_000, bitrate: 96_000 },
+      { codec: "opus", numberOfChannels: 2, sampleRate: 48_000, bitrate: 96_000 },
     ];
     const [videoResults, audioResults] = await Promise.all([
       Promise.all(videoConfigs.map(config => VideoEncoder.isConfigSupported(config).catch(() => ({ supported: false })))),

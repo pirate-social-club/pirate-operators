@@ -690,6 +690,59 @@ test("a released order on the paid host preserves the browser streaming warning 
   expect(ui.text()).toContain(captureWarning);
 });
 
+test("setup check probes bitrateMode constant and latencyMode realtime, and unpaid hosts show the setup warning too", async () => {
+  const probedConfigs: VideoEncoderConfig[] = [];
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("VideoEncoder", Object.assign(function VideoEncoder() {}, {
+    isConfigSupported: async (config: VideoEncoderConfig) => {
+      probedConfigs.push(config);
+      // Accept bare configs, reject constant + realtime (mimics a stricter encoder).
+      const strict = config.bitrateMode === "constant" && config.latencyMode === "realtime";
+      return { supported: !strict, config };
+    },
+  }));
+  vi.stubGlobal("AudioEncoder", Object.assign(function AudioEncoder() {}, {
+    isConfigSupported: async (config: AudioEncoderConfig) => ({ supported: true, config }),
+  }));
+  const previousMediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: {
+      getUserMedia: vi.fn(async () => ({
+        getTracks: () => [],
+        getVideoTracks: () => [],
+        getAudioTracks: () => [],
+      })),
+    },
+  });
+  try {
+    // Paid host sees the warning because setup probes constant + realtime.
+    const paid = mountView(
+      () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+      { "GET /api/live/reserved-setup": [[200, { setupId: null }]] },
+    );
+    await appears(
+      () => paid.text().includes("This browser may not stream video."),
+      "paid host sees warning when constant+realtime unsupported",
+    );
+    expect(probedConfigs.length).toBeGreaterThan(0);
+    expect(probedConfigs.every((c) => c.bitrateMode === "constant" && c.latencyMode === "realtime")).toBe(true);
+
+    // Unpaid host gets the same setup warning without importing live-capture.ts.
+    const unpaid = mountView(
+      () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer }} onClose={() => {}} />,
+      { "GET /api/live/active": [[200, { active: null }]] },
+    );
+    await appears(
+      () => unpaid.text().includes("This browser may not stream video."),
+      "unpaid host sees setup warning",
+    );
+  } finally {
+    if (previousMediaDevices) Object.defineProperty(navigator, "mediaDevices", previousMediaDevices);
+    else delete (navigator as unknown as { mediaDevices?: unknown }).mediaDevices;
+  }
+});
+
 test("released during Go live closes the camera, returns to setup with the released notice, and keeps other confirm errors retryable", async () => {
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
   const releaseCopy = "Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.";

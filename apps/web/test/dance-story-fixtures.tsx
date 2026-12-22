@@ -68,7 +68,7 @@ const takeFailure = (mode: TakeFailureMode): Error =>
         : mode === "take_unusable"
           ? new VideoCaptureError(
               "invalid_media",
-              "That video’s format isn’t supported. Choose an MP4 or MOV recorded on a phone.",
+              "Unsupported video format. Use an H.264 MP4 or MOV.",
             )
           : new DOMException("browser text", "QuotaExceededError");
 const takeFails = (mode: DanceStoryMode): mode is TakeFailureMode =>

@@ -71,6 +71,8 @@ export interface LiveBroadcastFlowProps {
   readonly purchaseLink?: () => JSX.Element;
   /** An interrupted paid host can only resume the original post. */
   readonly resumeHost?: ActiveLiveHost;
+  /** Setup-time advisory shown before Go live, such as browser streaming support. */
+  readonly setupNotice?: string;
 }
 
 function requestId() {
@@ -597,6 +599,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <FormNote tone="warning">{message}</FormNote>
     </div>
   );
+  const setupAdvisory = () =>
+    phase() === "preview" && props.setupNotice ? props.setupNotice : "";
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"
@@ -745,12 +749,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           {micButton(true)}
         </div>
       </header>
-      <Show when={error()}>
-        {(message) => (
-          <div class="absolute inset-x-4 top-32 z-20 rounded-xl bg-background px-4 py-3">
-            {warning(message())}
-          </div>
-        )}
+      <Show when={error() || setupAdvisory()}>
+        <div class="absolute inset-x-4 top-32 z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
+          <Show when={setupAdvisory()}>
+            {(message) => (
+              <div role="status" class="grid gap-2">
+                <FormNote tone="warning">{message()}</FormNote>
+              </div>
+            )}
+          </Show>
+          <Show when={error()}>{(message) => warning(message())}</Show>
+        </div>
       </Show>
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         <Show when={!broadcast()} fallback={broadcastControls(true)}>
@@ -778,6 +787,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         {closeButton()}
         <Type as="h2" variant="h2">Live</Type>
       </header>
+      <Show when={setupAdvisory()}>
+        {(message) => (
+          <div role="status" class="grid gap-2">
+            <FormNote tone="warning">{message()}</FormNote>
+          </div>
+        )}
+      </Show>
       <Show when={error()}>{(message) => warning(message())}</Show>
       <Show
         when={!broadcast()}
