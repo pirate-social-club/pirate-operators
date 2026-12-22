@@ -39,7 +39,7 @@ import {
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
 import type { Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
-import { ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
+import { ENS_BLOCKED, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
 import { EnsPage, EnsRow, type EnsPublishState } from "./setup/ens-pages.tsx";
 import {
   AddDomainPage,
@@ -2182,6 +2182,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     </Show>
                     <Show when={view()?.ensMirror && !ensPage()}>
                       <p class="text-sm leading-5 text-muted-foreground">No ENS name.</p>
+                    </Show>
+                    <Show when={view()?.ensMirrorDown}>
+                      <p class="text-sm leading-5 text-muted-foreground">{ENS_BLOCKED["not-set-up"]}</p>
                     </Show>
                     <Show when={ensPage()}>
                       {(ens) => (

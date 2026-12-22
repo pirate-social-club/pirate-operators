@@ -10,8 +10,7 @@
 // tests prove the page. The host key and its signature are real.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,19 +19,15 @@ import { promisify } from "node:util";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
-import { sha256 } from "multiformats/hashes/sha2";
-import { hash } from "../deploy/linux/backend-state.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
-import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
-import { h } from "./fixtures/web2-directory.ts";
+import { ensHost as host, hostname, installationId, communityId, sourceHead } from "./fixtures/web2-host-ens.ts";
 
 const run = promisify(execFile);
 const program = fileURLToPath(new URL("../deploy/linux/web2-host-setup-cli.py", import.meta.url));
 const ipns = CID.createV1(0x72, identity.digest(Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(7)]))).toString(base36);
-const hostname = "a.community.example", installationId = "a-community-example", ensName = "community-test.eth";
-const sourceHead = "a".repeat(40), communityId = h("b");
+const ensName = "community-test.eth";
 
 async function root(t: TestContext) {
   const base = await mkdtemp(join(tmpdir(), "ens-name-"));
@@ -76,42 +71,12 @@ except m.Stop as stop: print(json.dumps(stop.report))`, file);
     assert.deepEqual(await load({ ensName, ensRpcUrl }), { error: "download_url_invalid" }, String(ensRpcUrl));
 });
 
-/** Takes the real packer's options and gives its answer. It logs each run. */
-const PACKER = `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-const at = name => process.argv[process.argv.indexOf("--" + name) + 1];
-appendFileSync(new URL("../packed.log", import.meta.url), at("expected-community-id") + "\\n");
-mkdirSync(at("out-dir"), { mode: 0o700 }); mkdirSync(at("out-dir") + "/car");
-writeFileSync(at("out-dir") + "/car/site.car", "invented archive");
-console.log(JSON.stringify({ schema: "pirate.listener-pack/1", canonicalOrigin: at("canonical-origin"), expectedCommunityId: at("expected-community-id"),
-  version: at("version"), sourceCommit: at("source-commit"), inventorySha256: at("inventory-sha256"),
-  rootCid: "ROOT", carSha256: "CAR", releaseManifestSha256: "${"d".repeat(64)}" }));
-`;
-
-async function host(t: TestContext) {
-  const base = await root(t), at = (path: string) => join(base, path);
-  await mkdir(at("release/listener"), { recursive: true });
-  for (const name of ["keys", "keys/ens", "state"]) await mkdir(at(name), { mode: 0o700 });
-  const rootCid = CID.createV1(0x70, await sha256.digest(new TextEncoder().encode("invented archive"))).toString();
-  const packer = PACKER.replace('"ROOT"', JSON.stringify(rootCid))
-    .replace('"CAR"', JSON.stringify(createHash("sha256").update("invented archive").digest("hex")));
-  const inventory = JSON.stringify({ schema: "pirate.listener-bundle/1", version: "1.0.0", sourceCommit: sourceHead });
-  await writeFile(at("release/listener/pack-listener.mjs"), packer);
-  await writeFile(at("release/listener/inventory.json"), inventory);
-  const { trust } = await initWeb2HostIssuer({ issuerDir: at("keys/issuer"), keyId: "host", excludeRoots: [at("state")] });
-  const bootstrap = (files: Record<string, string>) => writeFile(at("bootstrap.json"), JSON.stringify({ sourceHead, files }), { mode: 0o600 });
-  const files = { "listener/inventory.json": hash(inventory), "listener/pack-listener.mjs": hash(packer) };
-  await bootstrap(files);
-  const request = { installationId, hostname, ensName, communityId, release: at("release"), bootstrap: at("bootstrap.json"),
-    issuerDir: at("keys/issuer"), directory: at("keys/ens") };
-  const packed = () => readFile(at("release/packed.log"), "utf8").then(text => text.trim().split("\n").length, () => 0);
-  return { at, trust, rootCid, packer, files, bootstrap, request, packed };
-}
 const points = (content: { kind: "none" } | { kind: "ipns"; ipns: string }) =>
   (request: Parameters<typeof hostEnsName>[0]) => hostEnsName(request, async () => content);
 
 test("one page is packed and signed for the chosen name, and a later run finds it again", async t => {
   const f = await host(t), free = points({ kind: "none" });
-  const made = await prepareHostEns(f.request, free);
+  const made = await prepareHostEns({ ...f.request, ensName }, free);
   assert(made.state === "ready");
   assert.deepEqual({ ...made, admissionFile: "" }, { state: "ready", ensName, content: "none", admissionFile: "", rootCid: f.rootCid });
   const signed = await readSignedWeb2EnsMirrorAdmission({ admissionFile: made.admissionFile, optional: false, trust: f.trust, installationId,

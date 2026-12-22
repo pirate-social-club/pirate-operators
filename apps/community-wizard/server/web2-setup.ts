@@ -238,6 +238,8 @@ export interface Web2WizardView {
   /** Optional additive ENS listener mirror state for verified ordinary Web2
    * communities. Null when no signed ENS mirror admission is configured. */
   ensMirror: Web2EnsMirrorView | null;
+  /** The signed policy names an ENS admission that this server cannot use. */
+  ensMirrorDown?: true;
   /** The Handshake name of the signed policy. Null when it has none, absent
    * where the community uses a hosted address. */
   handshake?: Web2HandshakeView | null;
@@ -315,6 +317,7 @@ export interface Web2SetupInputs {
   telegram?: Web2TelegramSetup;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
+  ensMirrorDown?: boolean;
   /** From the signed policy, never from the browser. */
   handshake?: Web2HandshakeRecords | null;
   dns?: Web2DnsSetup;
@@ -863,6 +866,7 @@ export async function createWeb2Setup(
         input.ensMirror && ensMirrorCache
           ? input.ensMirror.syncView(ensMirrorCache, ensMirrorSelection())
           : ensMirrorCache,
+      ...(input.ensMirrorDown ? { ensMirrorDown: true as const } : {}),
       ...(input.handshake === undefined ? {} : { handshake: handshakeView(input.handshake) }),
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
