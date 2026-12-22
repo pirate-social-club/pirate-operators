@@ -10,6 +10,7 @@ import { insist } from "../../packages/community/common.ts";
 import type { OperationLease } from "./backend-state.ts";
 import {
   endAbandonedDanceRenderers,
+  ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
   openInstalledCommunityDanceRenderer,
 } from "./community-dance-renderer-bootstrap.ts";
 import {
@@ -137,10 +138,11 @@ export function installedWeb2UpgradeDanceRenderer(input: {
   return async (policy) => {
     const { serviceConfigurationFile, installationId, trust, lease } = input;
     const runtime = await readInstalledWeb2Runtime(serviceConfigurationFile, installationId, trust);
-    return openInstalledCommunityDanceRenderer(runtime.wizardDirectory, {
-      policy,
-      trust,
-      lease,
-    });
+    return openInstalledCommunityDanceRenderer(
+      runtime.wizardDirectory,
+      { policy, trust, lease },
+      {},
+      { attempts: ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS },
+    );
   };
 }

@@ -43,6 +43,37 @@ export function parseFfmpegVersionLine(
   return { raw, major, minor };
 }
 
+const PROBE_TIMEOUT_MS = 5_000;
+
+/** The renderer did not start in time, which a cold disk can cause. The same
+ * start may succeed once the files it read are cached. */
+export class DanceRendererSlowStart extends Error {}
+
+async function probeTool(
+  path: string,
+  args: string[],
+  maxBuffer: number,
+  refusal: string,
+): Promise<string> {
+  try {
+    const { stdout } = await exec(path, args, {
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer,
+      killSignal: "SIGKILL",
+    });
+    return stdout;
+  } catch (error) {
+    // Node sets `killed` only when it ended the tool at the time limit.
+    if ((error as { killed?: boolean }).killed === true)
+      throw new DanceRendererSlowStart(
+        `dance_renderer_probe_timeout:${[path, ...args].join(" ")}:${PROBE_TIMEOUT_MS}ms`,
+      );
+    throw new Error(
+      `${refusal}:${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /** Verifies that pinned ffmpeg and ffprobe (6.1.x, identical version strings,
  * with libx264 and aac encoders) are installed on the host. Fails closed. */
 export async function verifyPinnedFfmpegTools(options?: {
@@ -52,30 +83,18 @@ export async function verifyPinnedFfmpegTools(options?: {
   const ffmpegPath = options?.ffmpegPath ?? "ffmpeg";
   const ffprobePath = options?.ffprobePath ?? "ffprobe";
 
-  let ffmpegStdout: string;
-  try {
-    ({ stdout: ffmpegStdout } = await exec(ffmpegPath, ["-version"], {
-      timeout: 5_000,
-      maxBuffer: 256 * 1024,
-      killSignal: "SIGKILL",
-    }));
-  } catch (error) {
-    throw new Error(
-      `dance_renderer_ffmpeg_missing:${ffmpegPath}:${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  let ffprobeStdout: string;
-  try {
-    ({ stdout: ffprobeStdout } = await exec(ffprobePath, ["-version"], {
-      timeout: 5_000,
-      maxBuffer: 256 * 1024,
-      killSignal: "SIGKILL",
-    }));
-  } catch (error) {
-    throw new Error(
-      `dance_renderer_ffprobe_missing:${ffprobePath}:${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  const ffmpegStdout = await probeTool(
+    ffmpegPath,
+    ["-version"],
+    256 * 1024,
+    `dance_renderer_ffmpeg_missing:${ffmpegPath}`,
+  );
+  const ffprobeStdout = await probeTool(
+    ffprobePath,
+    ["-version"],
+    256 * 1024,
+    `dance_renderer_ffprobe_missing:${ffprobePath}`,
+  );
 
   const parsedFfmpeg = parseFfmpegVersionLine(ffmpegStdout, "ffmpeg");
   const parsedFfprobe = parseFfmpegVersionLine(ffprobeStdout, "ffprobe");
@@ -99,22 +118,12 @@ export async function verifyPinnedFfmpegTools(options?: {
     );
   }
 
-  let encodersStdout: string;
-  try {
-    ({ stdout: encodersStdout } = await exec(
-      ffmpegPath,
-      ["-hide_banner", "-encoders"],
-      {
-        timeout: 5_000,
-        maxBuffer: 512 * 1024,
-        killSignal: "SIGKILL",
-      },
-    ));
-  } catch (error) {
-    throw new Error(
-      `dance_renderer_ffmpeg_encoders_unreadable:${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  const encodersStdout = await probeTool(
+    ffmpegPath,
+    ["-hide_banner", "-encoders"],
+    512 * 1024,
+    "dance_renderer_ffmpeg_encoders_unreadable",
+  );
 
   for (const encoder of REQUIRED_FFMPEG_ENCODERS) {
     const pattern = new RegExp(`^\\s*[A-Z.]{6}\\s+${encoder}\\b`, "m");
