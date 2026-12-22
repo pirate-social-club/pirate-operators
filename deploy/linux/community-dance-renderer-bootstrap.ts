@@ -20,6 +20,7 @@ import { communityDanceRendererSocket } from "./community-release-path.ts";
 import { verifyRecord } from "./installed-records.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import {
+  DanceRendererSlowStart,
   purgeDirectoryContents,
   verifyPinnedFfmpegTools,
   type PinnedFfmpegObservation,
@@ -172,13 +173,16 @@ async function danceRenderersOf(socket: string) {
  * installation's lease: every renderer for this socket is then abandoned,
  * including one the dead supervisor had restarted. Signals nothing until every
  * running renderer is known to be this installation's or another's. */
-export async function endAbandonedDanceRenderers(readbackKeyFile: string) {
+export async function endAbandonedDanceRenderers(
+  readbackKeyFile: string,
+  waitMs = 5_000,
+) {
   const socket = communityDanceRendererSocket(readbackKeyFile);
   for (let attempt = 0; ; attempt++) {
     const { pids, uncertain } = await danceRenderersOf(socket);
     if (pids.length === 0 && !uncertain) return;
     insist(
-      attempt < 50,
+      attempt < waitMs / 100,
       uncertain
         ? "community_dance_renderer_ownership_uncertain"
         : "community_dance_renderer_abandoned",
@@ -198,7 +202,7 @@ async function pollRendererHealth(
   let lastError: unknown;
   while (Date.now() < deadline) {
     if (!isChildAlive()) {
-      throw new Error("community_dance_renderer_exited_before_ready");
+      throw new DanceRendererSlowStart("community_dance_renderer_exited_before_ready");
     }
     try {
       const socketPath = await verifyCommunityDanceRendererSocket(readbackKeyFile);
@@ -223,7 +227,7 @@ async function pollRendererHealth(
     }
     await delay(50, undefined, { ref: false });
   }
-  throw new Error(
+  throw new DanceRendererSlowStart(
     `community_dance_renderer_ready_timeout:${lastError instanceof Error ? lastError.message : String(lastError)}`,
   );
 }
@@ -384,12 +388,26 @@ export async function superviseCommunityDanceRenderer(options: {
   };
 }
 
+/** For a command that nothing starts again. A start has four time limits: 5 s
+ * for each of three tool probes, and 15 s for the renderer to be ready. Five
+ * attempts let a cold disk miss each of them once. */
+export const ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS = 5;
+
+export interface DanceRendererStart {
+  attempts?: number;
+  signal?: AbortSignal;
+}
+
 /** Opens and supervises the host-side community-dance-renderer process bound
- * to the installation's private community-dance-renderer.sock Unix socket. */
+ * to the installation's private community-dance-renderer.sock Unix socket.
+ * Makes one attempt unless told otherwise. Only a slow start, or a renderer
+ * that ended before it was ready, is tried again: the renderer repeats the
+ * probes, so it can end on one that its supervisor has just passed. */
 export async function openInstalledCommunityDanceRenderer(
   stateRoot: string,
   binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
   danceRenderer: CommunityPackageDanceRenderer = {},
+  start: DanceRendererStart = {},
 ): Promise<SupervisedDanceRenderer> {
   const policy = verifyRecord(binding.policy, binding.trust);
   const { installationId } = policy;
@@ -403,10 +421,41 @@ export async function openInstalledCommunityDanceRenderer(
     "community_dance_renderer_policy_required",
     409,
   );
-  await endAbandonedDanceRenderers(policy.graph.readbackKeyFile);
-  return superviseCommunityDanceRenderer({
-    stateRoot,
-    readbackKeyFile: policy.graph.readbackKeyFile,
-    ...danceRenderer,
-  });
+  const attempts = start.attempts ?? 1;
+  for (let attempt = 1; ; attempt++) {
+    // A renderer that a failed attempt killed can stay blocked on the same slow
+    // disk well after the signal. Nothing else may start until it is gone.
+    await endAbandonedDanceRenderers(
+      policy.graph.readbackKeyFile,
+      attempt === 1 ? 5_000 : 30_000,
+    );
+    try {
+      return await superviseCommunityDanceRenderer({
+        stateRoot,
+        readbackKeyFile: policy.graph.readbackKeyFile,
+        ...danceRenderer,
+      });
+    } catch (error) {
+      if (
+        !(error instanceof DanceRendererSlowStart) ||
+        attempts <= 1 ||
+        start.signal?.aborted
+      )
+        throw error;
+      if (attempt >= attempts)
+        throw new Error(
+          `community_dance_renderer_start_attempts_exhausted:${attempts}:${error.message}`,
+          { cause: error },
+        );
+      process.stderr.write(
+        JSON.stringify({
+          event: "community-dance-renderer-start-retrying",
+          attempt,
+          attempts,
+          reason: error.message,
+          at: Date.now(),
+        }) + "\n",
+      );
+    }
+  }
 }

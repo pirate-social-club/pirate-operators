@@ -807,9 +807,7 @@ export function DanceReviewPage(props: {
           <Show when={ready()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
-                <span>Post if it passes
-                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
-                  </span>
+                <span>Post if it passes</span>
                 <button
                   type="button"
                   role="switch"
@@ -851,9 +849,7 @@ export function DanceReviewPage(props: {
                   Boolean(pendingReview().receipt.showPubliclyIfPassed);
                 return (
                   <label class="flex items-center justify-between gap-3 rounded-xl border border-border bg-background/95 p-3 text-sm text-foreground">
-                    <span>Post if it passes
-                    <span class="mt-1 block text-xs">Anyone can see the video on IPFS. The blockchain record is permanent and copies can remain after removal.</span>
-                  </span>
+                    <span>Post if it passes</span>
                     <button
                       type="button"
                       role="switch"

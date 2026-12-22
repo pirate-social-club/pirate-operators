@@ -35,7 +35,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
       case "quote-retry": return "Couldn't check availability. Try again or edit the handle.";
       case "checking": return "Checking…";
       case "getting": return confirming()
-        ? "Still confirming your handle on testnet…" : "Available.";
+        ? "Still confirming your handle…" : "Available.";
       case "available": return "Available.";
       case "taken": return "That handle is taken. Try another.";
       case "invalid": return props.state.invalid === "hyphens"

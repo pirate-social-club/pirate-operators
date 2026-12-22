@@ -3,7 +3,7 @@ import { render } from "@solidjs/web";
 import { test, expect, vi } from "vitest";
 import { PrivateDanceReviewStory } from "./dance-private-review-story-fixtures.tsx";
 
-test("private review starts off and explains permanent public copies before opt-in", async () => {
+test("private review starts off and offers posting without a publishing disclaimer", async () => {
   vi.stubGlobal("matchMedia", () => ({
     matches: false,
     addEventListener() {},
@@ -20,8 +20,8 @@ test("private review starts off and explains permanent public copies before opt-
     await vi.waitFor(() =>
       expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
     );
-    expect(host.textContent).toMatch(/IPFS/);
-    expect(host.textContent).toMatch(/copies/i);
+    // The public and permanent disclosure is on the Terms page.
+    expect(toggle()!.closest("label")!.textContent!.trim()).toBe("Post if it passes");
     toggle()!.click();
     await vi.waitFor(() =>
       expect(toggle()?.getAttribute("aria-checked")).toBe("true"),
