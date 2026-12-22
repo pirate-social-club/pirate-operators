@@ -181,7 +181,7 @@ export function createCommunityComposerRuntime(
       });
     } catch {
       setFault(
-        "This browser cannot safely save your release. Open it in a supported browser.",
+        "This browser can’t save your song. Open it in another browser.",
       );
     }
     const requireController = () => {
@@ -243,7 +243,7 @@ export function createCommunityComposerRuntime(
               if (!active()) return;
               void options.refreshFeed().catch(() => {
                 if (active())
-                  setError("Published feed refresh is unavailable.");
+                  setError("Published. Couldn’t refresh the feed.");
               });
             });
           }
@@ -299,7 +299,25 @@ export function createCommunityComposerRuntime(
       return handover;
     };
     let main: Promise<unknown> | null = null;
-    const run = async <T>(work: () => Promise<T>) => {
+    /** What a failed step says beside the button that tries it again. */
+    const explain = (failure: unknown) => {
+      if (failure instanceof SongFormError || failure instanceof CoverError)
+        return failure.message;
+      if (fault()) return fault();
+      const code = failure instanceof CommunityPortError ? failure.code : "";
+      if (code === "upload_in_progress" || code === "stem_upload_in_progress")
+        return "Still finishing the last upload. Try again in a few minutes.";
+      if (code === "unfinished_upload_limit")
+        return "You have too many unfinished songs.";
+      if (!latest) return "Couldn’t upload. Try again.";
+      // The job is known; only this look at it failed.
+      if (latest.jobId) return "Couldn’t check your song. Try again.";
+      if (latest.pending === "seal")
+        return "Couldn’t confirm your song. Your song is saved.";
+      return "Couldn’t upload. Your files are saved.";
+    };
+    /** `quiet` is for a read the author did not ask for. */
+    const run = async <T>(work: () => Promise<T>, quiet?: () => boolean) => {
       owner.assert();
       if (main) throw new Error("A release step is already in progress.");
       stopped = false;
@@ -311,17 +329,7 @@ export function createCommunityComposerRuntime(
         return await result;
       } catch (failure) {
         if (stopped) throw new ReleaseStopped();
-        if (active())
-          setError(
-            failure instanceof CommunityPortError &&
-              failure.code === "release_processing_unavailable"
-              ? "The release service is temporarily unavailable. Your recording is saved. Try this step again."
-              : failure instanceof SongFormError || failure instanceof CoverError
-                ? failure.message
-                : fault() ?? (record()
-                    ? "Couldn’t confirm this step. Continue with the same saved release."
-                    : "Couldn’t check the release. Try again."),
-          );
+        if (active() && !quiet?.()) setError(explain(failure));
         throw failure;
       } finally {
         if (main === result) main = null;
@@ -330,15 +338,19 @@ export function createCommunityComposerRuntime(
     };
     const reconcile = async () => {
       if (!active() || !controller || main) return;
-      await run(async () => {
-        const draft = await controller!.restore();
-        owner.assert();
-        if (draft?.jobId) {
-          const job = bind(draft),
-            view = await job.source.refresh();
-          if (view) adopt(draft, view);
-        }
-      });
+      await run(
+        async () => {
+          const draft = await controller!.restore();
+          owner.assert();
+          if (draft?.jobId) {
+            const job = bind(draft),
+              view = await job.source.refresh();
+            if (view) adopt(draft, view);
+          }
+        },
+        // A song not sent for publishing yet is simply "not posted".
+        () => !!latest && !latest.jobId && latest.pending !== "seal",
+      );
     };
     const viewClosed = () => {
       viewEpoch++;
@@ -495,13 +507,18 @@ export function createCommunityComposerRuntime(
             if (active()) observer.resume(owner.accountId);
           }
         }),
+      /** Start again, or post another: drop the saved copy. Only a published
+       * song empties the form; otherwise what was filled in stays. */
       closeSaved: () =>
         run(async () => {
           const c = requireController(),
-            id = latest?.submissionId;
+            id = latest?.submissionId,
+            sent = !!latest?.jobId,
+            published = latest?.job?.phase === "published";
           removing = true;
           try {
-            await c.close();
+            if (sent) await c.close();
+            else await c.discard();
           } finally {
             removing = false;
           }
@@ -511,8 +528,10 @@ export function createCommunityComposerRuntime(
             jobs.delete(id);
           }
           setSelectedId(undefined);
-          setSong({});
-          setLyrics("");
+          if (published) {
+            setSong({});
+            setLyrics("");
+          }
           setDraftVersion((value) => value + 1);
         }),
       stopUpload: () => {

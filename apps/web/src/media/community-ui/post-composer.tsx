@@ -22,8 +22,18 @@ import { defaultComposerCopy } from "../reference/src/features/posts/post-compos
 import type { PostComposerProps } from "../reference/src/features/posts/post-composer/types.ts";
 import { createPhoneLayout } from "../reference/src/features/shell/composing-surface.tsx";
 
+/** A song saved in this browser, as the form's footer needs to know it. */
+export type SavedSong =
+  /** Never sent for publishing: it can be posted, or started again. */
+  | { readonly kind: "unposted"; readonly startAgain: () => void }
+  /** Sent, or possibly sent, and not yet seen: it can only be checked. */
+  | { readonly kind: "unconfirmed" }
+  /** The job ended and its own screen is not showing. */
+  | { readonly kind: "finished"; readonly published: boolean; readonly startAgain: () => void };
+
 export interface CommunitySongComposerProps extends PostComposerProps {
   release: CommunityReleaseUI;
+  saved?: SavedSong;
 }
 
 export function CommunitySongComposer(props: CommunitySongComposerProps) {
@@ -138,28 +148,16 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         </Show>
       }
     >
-      <div class="flex w-full flex-col gap-3 md:flex-row md:items-center md:justify-end">
-        <Show when={props.release.issue()}>
-          {(issue) => <FormNote tone="warning">{issue()}</FormNote>}
-        </Show>
-        <Show when={props.submit?.error}>
-          {(message) => (
-            <div class="flex items-center justify-center gap-2" role="alert">
-              <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-destructive-text" />
-              <Type as="p" variant="caption">{message()}</Type>
-            </div>
-          )}
-        </Show>
-        <Button
-          class={phone() ? "h-12 w-full" : "min-w-40"}
-          disabled={!complete() || !props.release.authorized() || props.submit?.disabled === true}
-          loading={props.submit?.loading === true}
-          onClick={() => props.submit?.onSubmit?.()}
-          size="lg"
-        >
-          {props.submit?.label ?? "Post"}
-        </Button>
-      </div>
+      <SongActions
+        phone={phone()}
+        saved={props.saved}
+        issue={props.release.issue()}
+        error={props.submit?.error ?? undefined}
+        label={props.submit?.label ?? "Post"}
+        loading={props.submit?.loading === true}
+        disabled={!complete() || !props.release.authorized() || props.submit?.disabled === true}
+        onPost={() => props.submit?.onSubmit?.()}
+      />
     </Show>
   );
 
@@ -197,5 +195,96 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         </div>
       </div>
     </Show>
+  );
+}
+
+/** The footer: what happened to the last attempt, then what can be done. */
+function SongActions(props: {
+  phone: boolean;
+  saved?: SavedSong;
+  issue: string;
+  error?: string;
+  label: string;
+  loading: boolean;
+  disabled: boolean;
+  onPost: () => void;
+}) {
+  const kind = () => props.saved?.kind;
+  const failed = () => Boolean(props.error) && !props.loading;
+  // A line that is news, not a fault. Nothing is said while a read is running.
+  const note = () => {
+    if (props.loading || props.error) return undefined;
+    const saved = props.saved;
+    if (saved?.kind === "unposted") return "Not posted yet.";
+    if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
+    if (saved?.kind === "finished") return saved.published ? "Published." : "Nothing was published.";
+    return undefined;
+  };
+  const primary = () => {
+    if (kind() === "unconfirmed") return "Check again";
+    if (kind() === "unposted" && failed()) return "Try again";
+    return props.label;
+  };
+  const startAgain = () => {
+    const saved = props.saved;
+    return saved && saved.kind !== "unconfirmed" ? saved.startAgain : undefined;
+  };
+  return (
+    <div class="flex w-full flex-col gap-3 md:items-end">
+      <Show when={props.issue}>
+        <FormNote tone="warning">{props.issue}</FormNote>
+      </Show>
+      <Show when={props.error}>
+        {(message) => (
+          <div class="flex items-center justify-center gap-2" role="alert">
+            <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-destructive-text" />
+            <Type as="p" variant="caption">{message()}</Type>
+          </div>
+        )}
+      </Show>
+      <Show when={note()}>
+        {(line) => (
+          <Type as="p" role="status" variant="caption" class="text-center text-muted-foreground">
+            {line()}
+          </Type>
+        )}
+      </Show>
+      <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row-reverse md:gap-3">
+        <Show
+          when={kind() !== "finished"}
+          fallback={
+            <Button
+              class={props.phone ? "h-12 w-full" : "min-w-40"}
+              disabled={props.loading}
+              onClick={() => startAgain()?.()}
+              size="lg"
+            >
+              {props.saved?.kind === "finished" && props.saved.published ? "Post another song" : "Start again"}
+            </Button>
+          }
+        >
+          <Button
+            class={props.phone ? "h-12 w-full" : "min-w-40"}
+            disabled={props.disabled}
+            loading={props.loading}
+            onClick={() => props.onPost()}
+            size="lg"
+          >
+            {primary()}
+          </Button>
+          <Show when={startAgain()}>
+            <Button
+              class={props.phone ? "h-12 w-full" : undefined}
+              disabled={props.loading}
+              onClick={() => startAgain()?.()}
+              size="lg"
+              variant="ghost"
+            >
+              Start again
+            </Button>
+          </Show>
+        </Show>
+      </div>
+    </div>
   );
 }

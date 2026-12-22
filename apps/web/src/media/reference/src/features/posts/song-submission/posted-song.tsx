@@ -8,7 +8,6 @@ import {
   FormNote,
   IconButton,
   IconCheckCircle,
-  IconClock,
   IconWarningCircle,
   IconX,
   Spinner,
@@ -61,6 +60,8 @@ export interface PostedSongProps {
   readonly onResume?: (submissionId: string) => void;
   readonly resuming?: boolean;
   readonly resumeError?: string | null;
+  /** Drops the saved copy of a finished song, to post again or post another. */
+  readonly onStartAgain?: () => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -94,14 +95,6 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       status === "manual_review"
     );
   });
-
-  const reconcilingDetail = () => {
-    const current = view();
-    return current.status === "reconciling" &&
-      current.reasonCode === "catalog_pending"
-      ? "Catalog confirmation is still pending. You can leave this page or check status now."
-      : "A publishing step has not confirmed yet. You can leave this page or check status now.";
-  };
 
   const header = () => (
     <header
@@ -180,7 +173,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               aria-hidden="true"
               class="size-14 text-destructive-text"
             />,
-            "Couldn't process this song",
+            "Couldn’t process this song",
             audioRefusalMessage(view()) ?? "Nothing was published.",
             "alert",
           )}
@@ -196,16 +189,13 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
             role="status"
           >
-            <IconClock
-              aria-hidden="true"
-              class="size-14 text-muted-foreground"
-            />
+            <IconWarningCircle aria-hidden="true" class="size-14 text-warning" />
             <div class="flex flex-col items-center gap-1">
               <Type as="h3" variant="h3">
-                Waiting for confirmation
+                Couldn’t confirm your song
               </Type>
               <Type class="text-muted-foreground" variant="body">
-                {reconcilingDetail()}
+                Your song is saved.
               </Type>
             </div>
             <Show when={props.resumeError}>
@@ -268,35 +258,64 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     </Show>
   );
 
+  const wide = () => (phone() ? "h-12 w-full" : "min-w-40");
   const action = () => {
     const current = view();
     if (current.status === "published") {
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
-        <a
-          class={cn(
-            buttonVariants({ size: "lg" }),
-            phone() ? "h-12 w-full" : "min-w-40",
-          )}
-          href={current.postHref}
-          rel="external"
-        >
-          View song
-        </a>
+        <>
+          <a
+            class={cn(buttonVariants({ size: "lg" }), wide())}
+            href={current.postHref}
+            rel="external"
+          >
+            View song
+          </a>
+          <Show when={props.onStartAgain}>
+            <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
+              Post another song
+            </Button>
+          </Show>
+        </>
       );
     }
     if (current.status === "processing_failed" && current.retryable) {
       return (
-        <Button
-          class={phone() ? "h-12 w-full" : "min-w-40"}
-          disabled={props.item.rerunning}
-          loading={props.item.rerunning}
-          onClick={() => props.onRetry(props.item.submissionId)}
-          size="lg"
-          type="button"
-        >
-          Try again
+        <>
+          <Button
+            class={wide()}
+            disabled={props.item.rerunning}
+            loading={props.item.rerunning}
+            onClick={() => props.onRetry(props.item.submissionId)}
+            size="lg"
+            type="button"
+          >
+            Try again
+          </Button>
+          <Show when={props.onStartAgain}>
+            <Button
+              class={wide()}
+              disabled={props.item.rerunning}
+              onClick={() => props.onStartAgain?.()}
+              size="lg"
+              type="button"
+              variant="ghost"
+            >
+              Start again
+            </Button>
+          </Show>
+        </>
+      );
+    }
+    if (
+      (current.status === "processing_failed" || current.status === "manual_review") &&
+      props.onStartAgain
+    ) {
+      return (
+        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button">
+          Start again
         </Button>
       );
     }
@@ -307,15 +326,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     ) {
       return (
         <Button
-          class={phone() ? "h-12 w-full" : "min-w-40"}
+          class={wide()}
           disabled={props.resuming === true || props.item.rerunning}
           loading={props.resuming === true || props.item.rerunning}
           onClick={() => props.onResume?.(props.item.submissionId)}
           size="lg"
           type="button"
-          variant="outline"
         >
-          Check and resume
+          Check again
         </Button>
       );
     }
@@ -337,7 +355,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               {body()}
             </div>
             <Show when={action()}>
-              {(button) => <div class="flex justify-center">{button()}</div>}
+              {(button) => <div class="flex flex-col items-center gap-2">{button()}</div>}
             </Show>
           </Card>
         }
@@ -349,7 +367,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           </div>
           <Show when={action()}>
             {(button) => (
-              <footer class="sticky bottom-0 z-20 -mx-4 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
+              <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
                 {button()}
               </footer>
             )}

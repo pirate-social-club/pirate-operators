@@ -3,7 +3,10 @@ import {
   CommunityPostComposer,
   type SongComposerPort,
 } from "./community-post-composer.tsx";
-import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
+import {
+  CommunitySongComposer,
+  type SavedSong,
+} from "./community-ui/post-composer.tsx";
 import { Button } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
@@ -134,7 +137,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                   error
                   headingLevel="h1"
                   tone="blocked"
-                  title="Can’t continue this release"
+                  title="Can’t continue this song"
                   description={runtime.fault()!}
                 />
               </div>
@@ -272,6 +275,32 @@ function CommunityHostView(
       };
     },
   };
+  /** The saved copy, when the job has ended one way or the other. */
+  const finished = () => {
+    const saved = r.record();
+    return (
+      !!saved?.job &&
+      ["held", "failed", "published"].includes(saved.job.phase) &&
+      !saved.pending &&
+      capability().allowed
+    );
+  };
+  const startAgain = () => {
+    void r.closeSaved().catch(() => {});
+  };
+  /** Where the saved copy stands, for the form's footer. */
+  const saved = (): SavedSong | undefined => {
+    const draft = r.record();
+    if (!draft) return undefined;
+    if (finished())
+      return {
+        kind: "finished",
+        published: draft.job!.phase === "published",
+        startAgain,
+      };
+    if (draft.jobId || draft.pending === "seal") return { kind: "unconfirmed" };
+    return { kind: "unposted", startAgain };
+  };
   const port: SongComposerPort = {
     owner: r.observer,
     get capability() {
@@ -282,7 +311,7 @@ function CommunityHostView(
       chose = true;
       if (r.record()) {
         r.setError(
-          "Continue the saved release before choosing another recording.",
+          "Finish your saved song, or start again.",
         );
         return;
       }
@@ -332,9 +361,12 @@ function CommunityHostView(
     },
     resuming: () => r.busy(),
     resumeError: () => r.error(),
+    startAgain: (submissionId) =>
+      finished() && r.record()?.submissionId === submissionId ? startAgain : undefined,
     render: (events) => (
       <CommunitySongComposer
         {...composer}
+        saved={saved()}
         onClose={events.close}
         release={{
           authorized: () => capability().allowed,
@@ -372,23 +404,6 @@ function CommunityHostView(
     }
     if (current) props.onOpenChange(open);
   };
-  const showingPostedSong = () => {
-    const id = r.selectedId();
-    return Boolean(
-      id && r.items().some((item) => item.submissionId === id),
-    );
-  };
-  const showFallbackResume = () =>
-    !showingPostedSong() &&
-    r.record()?.job?.phase === "uncertain" &&
-    r.record()?.job?.resumable === true;
-  const showStartAnother = () =>
-    Boolean(
-      r.record()?.job &&
-        ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-        !r.record()?.pending &&
-        capability().allowed,
-    );
   // A draft comes back on the song form, not on the New post picker. Choosing a
   // recording here must not remount the form, so only a copy restored from the
   // browser moves the view afterwards.
@@ -471,33 +486,6 @@ function CommunityHostView(
           onClose={() => setLiveOpen(false)}
           csrf={liveCsrf}
         />
-      </Show>
-      <Show when={!liveOpen() && (showFallbackResume() || showStartAnother())}>
-        <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
-          <Show when={showFallbackResume()}>
-            <Button
-              disabled={r.busy()}
-              variant="outline"
-              onClick={() => {
-                const id = r.record()?.submissionId;
-                if (id) void r.resume(id).catch(() => {});
-              }}
-            >
-              Check and resume
-            </Button>
-          </Show>
-          <Show when={showStartAnother()}>
-            <Button
-              disabled={r.busy()}
-              variant="outline"
-              onClick={() => {
-                void r.closeSaved().catch(() => {});
-              }}
-            >
-              Start another release
-            </Button>
-          </Show>
-        </div>
       </Show>
     </>
   );

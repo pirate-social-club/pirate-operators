@@ -45,6 +45,8 @@ export interface SongComposerPort {
   readonly resume?: (submissionId: string) => void;
   readonly resuming?: () => boolean;
   readonly resumeError?: () => string | null;
+  /** How to clear a finished song's saved copy, when that is possible. */
+  readonly startAgain?: (submissionId: string) => (() => void) | undefined;
   readonly chooseFile: (file: File) => void;
   readonly unresolved: () => boolean;
   /** Owned backend-specific composition; defaults to the preserved reference. */
@@ -184,7 +186,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
       setSubmittedSongId(receipt.submissionId);
     } catch (failure) {
       if (current() && !(failure instanceof ReleaseStopped))
-        setSongError("The song could not be submitted safely.");
+        setSongError("Couldn’t post your song.");
     } finally {
       posting = false;
       if (current()) setSongBusy(false);
@@ -296,6 +298,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
           onResume={props.song?.resume}
           resuming={props.song?.resuming?.()}
           resumeError={props.song?.resumeError?.()}
+          onStartAgain={props.song?.startAgain?.(item().submissionId)}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}
           onDismiss={(id) => {

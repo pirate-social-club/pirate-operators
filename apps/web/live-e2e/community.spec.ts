@@ -413,7 +413,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     );
   }
   await expect(
-    page.getByRole("button", { name: "Start another release", exact: true }),
+    page.getByRole("button", { name: "Start again", exact: true }),
   ).toHaveCount(0);
   const writesBeforeReload = state.events.filter(
     (event) => event.method !== "GET",
@@ -466,11 +466,11 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="reconciling"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Start another release", exact: true }),
+    page.getByRole("button", { name: "Start again", exact: true }),
   ).toHaveCount(0);
   expect(state.counts.resumes).toBe(0);
   await page
-    .getByRole("button", { name: "Check and resume", exact: true })
+    .getByRole("button", { name: "Check again", exact: true })
     .click();
   await expect.poll(() => state.counts.resumes).toBe(1);
   await expect
@@ -493,7 +493,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     "fixture_held",
   );
   await expect(
-    page.getByRole("button", { name: "Check and resume", exact: true }),
+    page.getByRole("button", { name: "Check again", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "View song", exact: true }),
@@ -505,7 +505,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).toBeVisible();
   await expect(
     page.getByRole("heading", {
-      name: "Couldn't process this song",
+      name: "Couldn’t process this song",
       exact: true,
     }),
   ).toBeVisible();
@@ -513,12 +513,12 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     "fixture_rejected",
   );
   await expect(
-    page.getByRole("button", { name: "Check and resume", exact: true }),
+    page.getByRole("button", { name: "Check again", exact: true }),
   ).toHaveCount(0);
   expect(state.reservations()).toBe(1);
   expect(state.counts.resumes).toBe(1);
   await page
-    .getByRole("button", { name: "Start another release", exact: true })
+    .getByRole("button", { name: "Start again", exact: true })
     .click();
   await expect(page.locator("#song-track-title")).toBeEditable();
   expect(await retainedRelease(page, state.accountId)).toBeNull();
@@ -590,7 +590,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
       ?.manifest.title,
   ).toBe(next!.body.title);
   await page
-    .getByRole("button", { name: "Start another release", exact: true })
+    .getByRole("button", { name: "Post another song", exact: true })
     .click();
   await expect(page.locator("#song-track-title")).toBeEditable();
   await expect(page.getByText(/regist/i)).toHaveCount(0);

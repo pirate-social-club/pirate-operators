@@ -83,7 +83,7 @@ export function browser() {
 }
 
 export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list";
-type Fault = "drop" | "lose" | number;
+type Fault = "drop" | "lose" | number | { error: string };
 
 export function service() {
   interface Upload {
@@ -183,6 +183,7 @@ export function service() {
       throw new TypeError("Failed to fetch");
     }
     if (typeof fault === "number") return Response.json({ error: "refused" }, { status: fault });
+    if (typeof fault === "object") return Response.json(fault, { status: 409 });
     if (method === "PUT" && at) {
       const upload = uploads.find((row) => path.includes(`/${row.submissionId}/`));
       if (upload?.leased.has(at))

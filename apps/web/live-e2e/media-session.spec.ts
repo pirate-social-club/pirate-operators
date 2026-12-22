@@ -280,14 +280,14 @@ for (const width of [1440, 390])
         }
         await page.getByRole("button", { name: "Post", exact: true }).click();
         if (status === "save refused") {
-          await expect(page.getByText(/Couldn’t save this release in your browser/)).toBeVisible();
+          await expect(page.getByText(/Couldn’t save this song in your browser/)).toBeVisible();
           expect(reservations).toHaveLength(0);
           expect(errors).toEqual([]);
           return;
         }
         await expect.poll(() => reservations.length).toBe(1);
         if (status === "invalid reservation") {
-          await expect(page.getByText("Couldn’t confirm this step. Continue with the same saved release.")).toBeVisible();
+          await expect(page.getByText("Couldn’t upload. Your files are saved.")).toBeVisible();
           await expect(page.locator("body")).not.toContainText("Reservation reply identity");
           expect((await retained(page, accountId)).accountId).toBe(accountId);
           expect(errors).toEqual([]);
@@ -295,7 +295,7 @@ for (const width of [1440, 390])
         }
         await expect(
           page.getByText(
-            "The release service is temporarily unavailable. Your recording is saved. Try this step again.",
+            "Couldn’t upload. Your files are saved.",
             { exact: true },
           ),
         ).toHaveCount(1);

@@ -260,12 +260,12 @@ test("uncertain catalog_pending and external_result_uncertain use neutral waitin
   try {
     await submitSong(page, srv.origin);
 
-    // 1. catalog_pending in PostedSong: neutral waiting copy, single optional Check and resume
-    await expect(page.getByRole("heading", { name: "Waiting for confirmation" })).toBeVisible();
-    await expect(page.getByText("Catalog confirmation is still pending.")).toBeVisible();
+    // 1. catalog_pending in PostedSong: neutral waiting copy, single optional Check again
+    await expect(page.getByRole("heading", { name: "Couldn’t confirm your song" })).toBeVisible();
+    await expect(page.getByText("Your song is saved.")).toBeVisible();
     await expect(page.getByText("Processing paused")).toHaveCount(0);
     await expect(page.getByText("Nothing was duplicated")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Check and resume" })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Check again" })).toHaveCount(1);
 
     // Close to feed -> PendingSongs shows neutral status and protects unresolved job from Dismiss
     await page.locator("[data-posted-song-close]").click();
@@ -278,12 +278,12 @@ test("uncertain catalog_pending and external_result_uncertain use neutral waitin
     await expect(card).toContainText("Waiting for publishing confirmation.", { timeout: 6000 });
     await expect(card.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
     await page.locator("[data-pending-song-open-status]").click();
-    await expect(page.getByText("A publishing step has not confirmed yet.")).toBeVisible();
+    await expect(page.getByText("Your song is saved.")).toBeVisible();
     await expect(page.getByText("Processing paused")).toHaveCount(0);
 
     // 3. Later catalog_confirm catalog_pending -> automatic transition to published with ZERO manual /resume POSTs
     state.jobErrorCode = "catalog_pending";
-    await expect(page.getByText("Catalog confirmation is still pending.")).toBeVisible({ timeout: 6000 });
+    await expect(page.getByText("Your song is saved.")).toBeVisible({ timeout: 6000 });
     state.jobPhase = "published";
     state.jobErrorCode = null;
     state.publishedInFeed = true;
@@ -294,7 +294,7 @@ test("uncertain catalog_pending and external_result_uncertain use neutral waitin
   }
 });
 
-test("optional Check and resume button invokes POST /resume once and returns to processing", async ({
+test("optional Check again button invokes POST /resume once and returns to processing", async ({
   page,
 }) => {
   const state = {
@@ -306,7 +306,7 @@ test("optional Check and resume button invokes POST /resume once and returns to 
   const srv = await startSongStatusFixture(state);
   try {
     await submitSong(page, srv.origin);
-    const resumeBtn = page.locator('[data-posted-song] button:has-text("Check and resume")');
+    const resumeBtn = page.locator('[data-posted-song] button:has-text("Check again")');
     await expect(resumeBtn).toHaveCount(1);
     await resumeBtn.click();
     await expect(page.getByRole("heading", { name: "Processing your song" })).toBeVisible({ timeout: 5000 });

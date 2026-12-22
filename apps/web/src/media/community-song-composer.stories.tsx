@@ -207,7 +207,7 @@ export const UploadFailed: Story = {
   render: () => (
     <ComposerPreview
       prefilled
-      submitError="The release service is temporarily unavailable. Your recording is saved. Try this step again."
+      submitError="Couldn’t upload. Your files are saved."
     />
   ),
 };

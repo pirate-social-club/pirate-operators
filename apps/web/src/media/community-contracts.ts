@@ -113,8 +113,8 @@ export function songCapability(context: CommunityHostContext) {
       ),
     reason:
       policy === SINGLE_CURATED_RELEASE
-        ? "This curated release accepts no new submission."
-        : "Song release requires the authorized publisher and an available release service.",
+        ? "This community takes no new songs."
+        : "Posting songs isn’t available right now.",
   };
 }
 export async function fileHash(file: Blob) {
@@ -131,6 +131,6 @@ export function mp3Issue(file: File): string | null {
     file.size > SONG_BYTES ||
     !file.name.toLowerCase().endsWith(".mp3") ||
     (file.type && file.type !== "audio/mpeg")
-    ? "Choose an MP3 of up to 25 MiB."
+    ? "Choose an MP3, up to 25 MB."
     : null;
 }

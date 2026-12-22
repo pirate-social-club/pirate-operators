@@ -159,7 +159,7 @@ export function createBrowserSongStorage(
   // lock may be upload or validation failures and need their own handling.
   function storageError(failure: unknown, message: string): never {
     throw new SongFormError(failure instanceof ReleaseChanged
-      ? "This release changed in another tab. Reload to continue."
+      ? "This song changed in another tab. Reload to continue."
       : message);
   }
   const decodeDraft = (draft: StoredSongDraft): CommunitySongDraft => {
@@ -227,7 +227,7 @@ export function createBrowserSongStorage(
         .catch((failure) =>
           storageError(
             failure,
-            "Couldn’t check your saved release. Check browser storage and try again.",
+            "Couldn’t check your saved song. Check browser storage and try again.",
           ),
         ),
     save: async (value: CommunitySongDraft) => {
@@ -256,7 +256,7 @@ export function createBrowserSongStorage(
       } catch (failure) {
         storageError(
           failure,
-          "Couldn’t save this release in your browser. Check available storage and try again.",
+          "Couldn’t save this song in your browser. Check free space and try again.",
         );
       }
     },
@@ -264,7 +264,7 @@ export function createBrowserSongStorage(
       store
         .remove()
         .catch((failure) =>
-          storageError(failure, "Couldn’t remove the saved release. Try again."),
+          storageError(failure, "Couldn’t remove the saved song. Try again."),
         ),
   };
 }
@@ -393,13 +393,13 @@ export class CommunitySongController {
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
       input.lyrics.split(/\r?\n/).filter((line) => line.trim()).length > 2000
     )
-      throw new SongFormError("Check the title, lyrics and language.");
+      throw new SongFormError("Check the title and lyrics.");
     const policy = this.owner.current.capabilities.policyVersion;
     let terms: { revision: 1; allowsDerivatives: boolean } | undefined;
     if (policy === CATALOG_RELEASE_POLICY) {
       if (typeof input.allowsDerivatives !== "boolean")
         throw new SongFormError(
-          "Choose whether derivative use is allowed before reserving this release.",
+          "This song’s reuse setting is missing. Start again.",
         );
       terms = { revision: 1, allowsDerivatives: input.allowsDerivatives };
     }
@@ -671,7 +671,7 @@ export class CommunitySongController {
   /** Save the song in this browser, or check the form against the saved copy. */
   private async saveInput(input?: SongReleaseInput) {
     if (!this.record) {
-      if (!input) throw new SongFormError("Choose the recording and stems first.");
+      if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
       const captured = await this.capture(input);
       const cover = await savedCover(undefined, input.cover);
       this.assertActive();
@@ -695,7 +695,7 @@ export class CommunitySongController {
         next.hashes.vocals !== this.record.hashes.vocals
       )
         throw new SongFormError(
-          "Finish the saved release before choosing another recording or policy.",
+          "Finish your saved song, or start again.",
         );
       const cover = await savedCover(this.record.cover, input.cover);
       if (cover !== this.record.cover && !this.record.jobId)
@@ -900,6 +900,19 @@ export class CommunitySongController {
       refresh: (signal) => this.observe(signal),
       retry: (signal) => this.resume(signal),
     };
+  }
+  /** Give up a saved song that was never sent to be published. */
+  discard() {
+    return this.exclusive(async () => {
+      if (!this.record) return;
+      // A publish request whose reply was lost may still post the song.
+      if (this.record.jobId || this.record.pending === "seal")
+        throw new SongFormError("This song was already sent. Check it again.");
+      await this.store.remove();
+      this.record = null;
+      if (this.owner.active() && this.operationGeneration === this.generation)
+        this.changed(null);
+    });
   }
   close() {
     return this.exclusive(async () => {
