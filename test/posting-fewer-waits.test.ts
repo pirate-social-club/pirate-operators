@@ -6,11 +6,12 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { verifyOwnerTypedAuthorization } from "../packages/community/owner-authorization-verifier.ts";
 import type { SignedOwnerAuthorization } from "../packages/community/owner-authorization-typed-data.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
-import { leaseJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
+import { leaseJob, loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { isHostTimeout, markHostTimeout, recognitionFailureCode } from "../packages/recognition/failure-diagnostics.ts";
 import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
+import type { RecognitionWake } from "../packages/recognition/wake.ts";
 import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-grant.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
@@ -71,6 +72,12 @@ test("a question that hangs is asked once more with a new signature; any answer,
   assert.notEqual(asked[0]!.payload.nonce, asked[1]!.payload.nonce);
   assert.deepEqual(lines.map(({ waitedMs, ...line }) => (assert.ok(Number(waitedMs) >= 100), line)),
     [{ event: "recognition_host_timeout", action: "read", attempt: 1, repeated: true, limitMs: 10000 }]);
+
+  // Headers at once, the body never: silence in the middle of an answer.
+  start(1); reply = async (request, n) => n > 1 ? answer(request) :
+    new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }), { headers: { "content-type": "application/json" } });
+  assert.equal((await client.read(song.jobId)).intent.jobId, song.jobId);
+  assert.deepEqual(lines.map((line) => [line.attempt, line.repeated]), [[1, true]]);
 
   start(2); reply = silent;
   const lost = await client.read(song.jobId).then(() => null, (error: unknown) => error);
@@ -155,6 +162,61 @@ test("only a community's silence shortens the wait before the next try", { timeo
   failure = new CommunityError("recognition_pairing_changed", 403);
   await run(1);
   assert.deepEqual(waits, [5, 15, 60, 60, 60, 60]);
+});
+
+test("a community silent for three minutes costs queue messages, not the song", { timeout: 240000 }, async (t) => {
+  for (const silentFrom of ["queued", "enrollment_pending"]) await t.test(silentFrom, async (t) => {
+    const f = await reservationFixture({ diagnostics: () => {} });
+    t.after(f.dispose);
+    const song = await submit(f), { f: app } = song.app;
+    assert.equal(await song.app.deliver(song.jobId), "ack");
+    // The deployed consumer: one message at a time, dropped after its third
+    // retry, no dead letter queue. Seconds here are the queue's, not the clock's.
+    let queue: { body: RecognitionWake; attempts: number; at: number }[] = [], dropped = 0, second = 0;
+    let silence: { from: number; to: number } | undefined, resumed: number | undefined;
+    const absorb = () => {
+      f.wakes.length = 0;
+      for (const { wake, delaySeconds } of f.sends.splice(0)) queue.push({ body: wake, attempts: 1, at: second + delaySeconds });
+    };
+    const state = async () => (await rows(f.db, "shared_recognition_reservations"))[0]!.state;
+    let phase = "";
+    for (; second <= 900 && phase !== "published"; second += 5) {
+      if (!silence && await state() === silentFrom) {
+        silence = { from: second, to: second + 180 };
+        f.communityOverrides.set(song.intent.communityId, { currentConfiguration: async () => {
+          throw markHostTimeout(new DOMException("no answer", "TimeoutError"));
+        } } as unknown as CanonicalCommunity);
+      }
+      const silent = silence !== undefined && second < silence.to;
+      if (silence && !silent) f.communityOverrides.delete(song.intent.communityId);
+      if (second % 60 === 0) await f.recoverShared();
+      absorb();
+      const due = queue.filter((message) => message.at <= second);
+      queue = queue.filter((message) => message.at > second);
+      for (const { body, attempts } of due) await f.runShared("", { body, attempts,
+        ack: () => { if (silence && !silent) resumed ??= second; },
+        retry: (options?: QueueRetryOptions) => {
+          if (attempts > 3) dropped++;
+          // Two unanswered questions of ten seconds each come before the delay.
+          else queue.push({ body, attempts: attempts + 1, at: second + 20 + (options?.delaySeconds ?? 60) });
+        } });
+      absorb();
+      if (silence && !silent) {
+        app.posts.mine();
+        await song.app.deliver(song.jobId);
+        phase = (await loadJob(app.community.db, song.jobId)).phase;
+      }
+    }
+    assert.ok(silence, "the song never reached the state under test");
+    assert.ok(dropped > 0, "the silence outlasts a message's four deliveries");
+    assert.equal(phase, "published");
+    assert.ok(resumed !== undefined && resumed - silence.to <= 60, "work goes on within a minute of the first answer");
+    assert.equal(f.counts.uploads, 1);
+    assert.equal(app.posts.broadcasts(), 1);
+    const key = ownerBudgetKey(app.grant, "recognition_requests");
+    assert.deepEqual((await rows(app.community.db, "spending_reservations")).filter((row) => row.asset === key.asset && row.scope === key.scope)
+      .map((row) => [row.status, row.actual]), [["settled", "1"]]);
+  });
 });
 
 test("the owner proof asks for chain and safe block together and still refuses a wrong chain before it checks a signature", async () => {

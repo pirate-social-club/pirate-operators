@@ -28,7 +28,10 @@ export function recognitionWake(value: unknown): RecognitionWake {
 }
 
 /** Seconds until a run is tried again when a community merely did not answer in
- * time. `attempts` counts deliveries of this message, starting at one. */
+ * time. `attempts` counts deliveries of this message, starting at one. The queue
+ * delivers a message four times and then drops it. A longer outage loses nothing:
+ * a message only wakes work that is stored, and the minute cron sends a new one
+ * for every song and recording still waiting. */
 export function hostTimeoutRetryDelay(attempts: number): number {
   return attempts === 1 ? 5 : attempts === 2 ? 15 : 60;
 }
