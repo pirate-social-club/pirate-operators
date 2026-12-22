@@ -356,6 +356,36 @@ export async function projectVideoRoutine(
   });
 }
 
+/** The contract accepts only the present configuration revision. A hide signed
+ * for another one is bound to fail, so it is neither sent nor paid for. The row
+ * keeps erasePending, and the log names it once. */
+async function requireCurrentHide(
+  service: CommunityMedia,
+  record: MediaRecord,
+  posting: PostingPorts,
+) {
+  const journal = record.videoPost!;
+  const { publication } = JSON.parse(journal.hide!.request_json) as {
+    publication: { configurationRevision: number };
+  };
+  if (publication.configurationRevision === posting.config.configurationRevision)
+    return;
+  if (!journal.hideOutdated) {
+    await service.ports.repository.save(record, {
+      videoPost: { ...journal, hideOutdated: true },
+    });
+    console.warn(
+      JSON.stringify({
+        event: "public_video_removal_unfinished",
+        code: "video_hide_outdated",
+        mediaId: record.id,
+        postId: journal.postId,
+      }),
+    );
+  }
+  insist(false, "video_hide_outdated", 409);
+}
+
 /** Withdrawal immediately closes local access. Never broadcast an unseen
  * creation to remove it. Observe any in-flight transaction before hiding. */
 export async function removeVideo(
@@ -420,6 +450,7 @@ export async function removeVideo(
       record = await repository.save(record, { videoPost: journal });
     }
     await finishHideRetirement(record, posting);
+    await requireCurrentHide(service, record, posting);
     try {
       const sent = await dispatch(service, record, posting, () => {
         // The retry marker may commit even if its reply is lost. Only a

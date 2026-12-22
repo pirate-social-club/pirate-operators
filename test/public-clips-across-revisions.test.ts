@@ -10,7 +10,8 @@
 // - a clip that can be watched cannot be removed by its author or the community owner;
 // - a stranger or a former community owner removes one;
 // - a removed clip is still shown because a later step of the removal failed;
-// - that later step is never tried again, or its retry touches any other clip.
+// - that later step is never tried again, or its retry touches any other clip;
+// - a hide signed for the old revision, which the contract refuses, is sent or paid for.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, type Hex } from "viem";
@@ -321,6 +322,56 @@ test("a removal that failed is finished by the schedule after a new revision, an
   for (const { videoPost } of [untouched[0], untouched[1]])
     assert.equal((await onChain(videoPost.postId)).revision, 1n);
   assert.deepEqual(await feed(clips), [200, [watched]]);
+});
+
+test("a hide signed before a new revision is never sent again and is named once", { timeout: 180_000 }, async (t) => {
+  const clips = await publishedClips(1),
+    { f, ids, owner: author } = clips,
+    id = ids[0]!,
+    { env, db } = f.application;
+  t.after(f.close);
+  env.COMMUNITY_PIN_SERVICE = {
+    async fetch(request: Request) {
+      const body = new Uint8Array(await request.arrayBuffer()),
+        length = new DataView(body.buffer).getUint32(0),
+        { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+    },
+  } as unknown as Fetcher;
+  // The hide is signed and its transaction is lost on the way.
+  f.chain.dropNextBroadcast();
+  assert.equal((await withdraw(author, id)).status, 200);
+  const signed = await recordOf(clips, id);
+  assert.equal(signed.erasePending, true);
+  assert.ok(signed.videoPost.hide);
+  assert.equal(signed.videoPost.hideOutdated, undefined);
+
+  await f.chain.nextRevision();
+  // Also the case in which the code knows that it never sent the hide.
+  const { hide } = signed.videoPost;
+  await db
+    .prepare("UPDATE community_media SET body=? WHERE id=?")
+    .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id)
+    .run();
+  const fees = async () =>
+    (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results;
+  const sent = f.chain.effects.broadcasts,
+    paid = await fees(),
+    warn = t.mock.method(console, "warn", () => {});
+  for (let tick = 0; tick < 2; tick++) await assert.rejects(communityScheduled(env));
+  const named = warn.mock.calls
+    .map((call) => String(call.arguments[0]))
+    .filter((line) => line.includes("public_video_removal_unfinished"));
+  assert.equal(f.chain.effects.broadcasts, sent, "no transaction is sent");
+  assert.deepEqual(await fees(), paid, "no fee is held or paid");
+  assert.equal(named.length, 1);
+  assert.equal(JSON.parse(named[0]!).mediaId, id);
+  const after = await recordOf(clips, id);
+  assert.equal(after.erasePending, true);
+  assert.equal(after.videoPost.hideOutdated, true);
+  assert.equal(after.videoPost.hide.prepared_json, hide.prepared_json);
+  assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
+  assert.deepEqual(await errorOf(await play(clips, id)), removed);
 });
 
 test("after the community changes hands the former owner removes nothing, the new one does", { timeout: 180_000 }, async (t) => {
