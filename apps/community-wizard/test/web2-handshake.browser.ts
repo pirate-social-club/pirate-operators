@@ -107,7 +107,8 @@ test("Status gives both Handshake records to copy and only the server's own redi
       ["A", "club.hns-test", "203.0.113.10"],
       ["TLSA", "_443._tcp.club.hns-test", `3 1 1 ${SPKI}`],
     ] as const) {
-      const card = page.getByRole("region", { name: `${type} record` });
+      // Exact, because "TLSA record" also contains "A record".
+      const card = page.getByRole("region", { name: `${type} record`, exact: true });
       for (const [label, expected] of [["name", at], ["value", value]] as const) {
         await card.getByRole("button", { name: `Copy ${label}`, exact: true }).click();
         await expect(card.getByRole("button", { name: `${label} copied` })).toBeVisible();
