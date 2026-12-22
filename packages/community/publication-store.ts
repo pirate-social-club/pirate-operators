@@ -35,6 +35,21 @@ export function jobSteps(
     ? unregisteredPublicationSteps
     : publicationSteps;
 }
+/** Finished steps of a job's own sequence. A paused job counts from the step it
+ * will continue, so its progress never drops back. Null once it has stopped. */
+export function jobProgress(
+  job: Pick<PublicationJob, "authority_json" | "phase" | "progress_json">,
+): { completed: number; total: number } | null {
+  const steps = jobSteps(job),
+    total = steps.length;
+  if (job.phase === "published") return { completed: total, total };
+  const at =
+    job.phase === "uncertain"
+      ? object(JSON.parse(job.progress_json)).resumePhase
+      : job.phase;
+  const completed = steps.findIndex((step) => step === at);
+  return completed < 0 ? null : { completed, total };
+}
 export interface PublicationJob {
   job_id: string;
   submission_id: string;

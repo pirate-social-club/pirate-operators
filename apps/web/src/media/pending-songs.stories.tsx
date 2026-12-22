@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Feed cards for submitted songs in progress, uncertain reconciliation, review, failure, published, and post-reload restored states.",
+          "Feed cards for submitted songs in progress, paused on the server, review, failure, published, and post-reload restored states.",
       },
     },
   },
@@ -58,6 +58,7 @@ export const Processing: Story = {
             status: "processing",
             submissionId: baseItem.submissionId,
             phase: "analysis",
+            progress: { completed: 1, total: 6 },
           },
         },
       ]}
@@ -76,6 +77,7 @@ export const ProcessingSlow: Story = {
             status: "processing",
             submissionId: baseItem.submissionId,
             phase: "publish",
+            progress: { completed: 4, total: 6 },
           },
         },
       ]}
@@ -83,7 +85,7 @@ export const ProcessingSlow: Story = {
   ),
 };
 
-export const ReconcilingUncertain: Story = {
+export const PausedOnServer: Story = {
   render: () => (
     <PendingList
       items={[
@@ -94,6 +96,7 @@ export const ReconcilingUncertain: Story = {
             submissionId: baseItem.submissionId,
             resumable: true,
             reasonCode: "catalog_pending",
+            progress: { completed: 5, total: 6 },
           },
         },
       ]}
