@@ -22,6 +22,7 @@ import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import {
   SongDetailScreen,
   type SongDetailActivity,
+  type SongEarnActivity,
 } from "./song-detail-screen.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -234,6 +235,76 @@ export function CommunityPages(props: CommunityPagesProps) {
         ]
       : []),
   ];
+  const songActivities = () =>
+    cardPost() ? detailActivities(cardPost()!.id) : [];
+  const songOffers = () =>
+    props.session && props.rewards && cardPost()
+      ? (props.offers?.offers.filter(
+          (offer) => offer.postId === cardPost()!.id,
+        ) ?? [])
+      : [];
+  // Only the Karaoke draw names the activity it pays. Label nothing else.
+  const songEarn = (): SongEarnActivity[] =>
+    props.rewards
+      ? songActivities().map(({ id, label, href, onClick }) => ({
+          kind: id,
+          label,
+          href,
+          onClick,
+          rewards:
+            id === "karaoke" &&
+            songOffers().some(
+              (offer) =>
+                offer.mode === "quicknet-6343" && offer.cutoffAt > Date.now(),
+            )
+              ? [{ label: "Lottery", kind: "lottery" as const }]
+              : [],
+        }))
+      : [];
+  const rewardDetails = () => (
+    <>
+      <Show when={cardPost() && props.session && props.rewards && props.offers}>
+        <For each={songOffers()}>
+          {(offer) => offer.mode === "quicknet-6343" ? (
+            <Show when={props.karaoke !== false}>
+              <KaraokeDraw cutoffAt={offer.cutoffAt} />
+            </Show>
+          ) : (
+            <details>
+              <summary>
+                {offer.ticketCount === 1
+                  ? "Share today's Megapot ticket"
+                  : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
+              </summary>
+              <p>
+                Practice rewards have no cash value in this pilot.
+                Complete an eligible song activity in the entry
+                window to qualify. One entry per account.
+              </p>
+              <p>
+                Complete your activity between{" "}
+                {new Date(offer.opensAt).toLocaleString()} and{" "}
+                {new Date(offer.cutoffAt).toLocaleString()}.
+                Winnings are shared equally among qualifying
+                accounts. There may be no prize. Any remainder stays
+                with the operator.
+              </p>
+              <p>
+                Winning shares appear in your wallet. Scan your palm
+                to claim; payments are approved daily. If nobody
+                qualifies, winnings stay with the operator.
+              </p>
+            </details>
+          )}
+        </For>
+      </Show>
+      <Show when={cardPost() && props.session && props.rewards}>
+        <a class={buttonVariants({ variant: "secondary", class: "mt-3 md:hidden" })} href="/wallet">
+          Wallet
+        </a>
+      </Show>
+    </>
+  );
   return (
     <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
       <Show when={props.view === "telegram"}>
@@ -387,7 +458,9 @@ export function CommunityPages(props: CommunityPagesProps) {
           language={post()?.manifest.language}
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
-          activities={cardPost() ? detailActivities(cardPost()!.id) : []}
+          activities={songActivities()}
+          earnActivities={songEarn()}
+          earnDetails={rewardDetails()}
           menuActions={
             cardPost()
               ? [
@@ -462,50 +535,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                   );
                 }}
               </Show>
-              <Show when={cardPost() && props.session && props.rewards && props.offers}>
-                <For
-                  each={props.offers?.offers.filter(
-                    (offer) => offer.postId === cardPost()!.id,
-                  )}
-                >
-                  {(offer) => offer.mode === "quicknet-6343" ? (
-                    <Show when={props.karaoke !== false}>
-                      <KaraokeDraw cutoffAt={offer.cutoffAt} />
-                    </Show>
-                  ) : (
-                    <details>
-                      <summary>
-                        {offer.ticketCount === 1
-                          ? "Share today's Megapot ticket"
-                          : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
-                      </summary>
-                      <p>
-                        Practice rewards have no cash value in this pilot.
-                        Complete an eligible song activity in the entry
-                        window to qualify. One entry per account.
-                      </p>
-                      <p>
-                        Complete your activity between{" "}
-                        {new Date(offer.opensAt).toLocaleString()} and{" "}
-                        {new Date(offer.cutoffAt).toLocaleString()}.
-                        Winnings are shared equally among qualifying
-                        accounts. There may be no prize. Any remainder stays
-                        with the operator.
-                      </p>
-                      <p>
-                        Winning shares appear in your wallet. Scan your palm
-                        to claim; payments are approved daily. If nobody
-                        qualifies, winnings stay with the operator.
-                      </p>
-                    </details>
-                  )}
-                </For>
-              </Show>
-              <Show when={cardPost() && props.session && props.rewards}>
-                <a class={buttonVariants({ variant: "secondary", class: "md:hidden" })} href="/wallet">
-                  Wallet
-                </a>
-              </Show>
+              <Show when={songEarn().length === 0}>{rewardDetails()}</Show>
             </>
           }
         />

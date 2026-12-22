@@ -308,7 +308,26 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await page.route(origin + "/api/karaoke/posts/" + postId + "/instrumental", (route) =>
     route.fulfill({ contentType: "audio/wav", body: silentBacking() }));
   await page.goto(origin + "/#song-" + postId);
+  // The song page offers one rewards button. Activities, draw terms and Wallet
+  // open from it, and never sit loose under the player.
+  const rewards = page.getByRole("article")
+    .getByRole("group", { name: "Post actions" })
+    .getByRole("button", { name: "Rewards, 2 activities", exact: true });
+  await expect(rewards).toHaveText("2");
+  const activities = page.getByRole("navigation", { name: "Song activities" });
   const draw = page.getByRole("region", { name: "Karaoke draw" });
+  await expect(activities).toHaveCount(0);
+  await expect(draw).toHaveCount(0);
+  await expect(page.getByRole("article").getByRole("link", { name: "Wallet", exact: true })).toHaveCount(0);
+  await rewards.click();
+  const sheet = page.getByRole("dialog", { name: "Rewards" });
+  await expect(sheet).toBeVisible();
+  await expect(activities.getByRole("link")).toHaveCount(2);
+  await expect(activities.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
+  // Only Karaoke enters this draw, so Study must not claim a reward.
+  await expect(activities.getByText("Lottery", { exact: true })).toHaveCount(1);
+  await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toContainText("Lottery");
+  await expect(sheet.getByText("Each activity pays its own rewards.")).toHaveCount(0);
   await expect(draw).toHaveCount(1);
   await expect(draw).toContainText("One shared chance per song per draw");
   await expect(draw).toContainText("Finish a recorded Karaoke performance while entry is open.");
@@ -321,9 +340,9 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await expect(draw).toContainText("no cash value");
   await expect(draw).not.toContainText(/Megapot|ticket|prize|deadline|30 days|[0-9]:[0-9]/i);
   await expect(draw.getByRole("button")).toHaveCount(0);
-  const sing = page.getByRole("navigation", { name: "Song activities" }).getByRole("link", { name: "Karaoke" });
+  const sing = activities.getByRole("link", { name: "Karaoke", exact: true });
   await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
-  const wallet = page.getByRole("article").getByRole("link", { name: "Wallet", exact: true });
+  const wallet = sheet.getByRole("link", { name: "Wallet", exact: true });
   if (phase === "closed") {
     await page.clock.fastForward(61000);
     await expect(draw).toContainText("Entry closed");
@@ -352,6 +371,9 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     const offersRead = page.waitForResponse(origin + "/api/rewards/offers");
     await page.goto(origin + "/#song-" + postId);
     await offersRead;
+    await rewards.click();
+    await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toBeVisible();
+    await expect(activities.getByText("Lottery", { exact: true })).toHaveCount(0);
     await expect(draw).toHaveCount(0);
     await expect(wallet).toHaveAttribute("href", "/wallet");
     await wallet.click();
