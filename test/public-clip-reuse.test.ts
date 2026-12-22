@@ -140,7 +140,7 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     store.keys.length = 0;
     for (const headers of [{}, { cookie: member.cookie }] as Record<string, string>[])
       assert.notEqual((await play(second, headers)).status, 200);
-    assert.deepEqual(store.keys, []);
+    assert.equal(store.keys.length, 0);
     assert.deepEqual(listed((await feed()).text), [first]);
     await refreshed();
     assert.ok(!store.keys.some((key) => key.includes(second)));
@@ -221,7 +221,7 @@ test("a clip removed by its author or the community owner leaves the kept answer
       for (const headers of [{}, { cookie: author.cookie }, { cookie: controller.cookie }] as Record<string, string>[]) {
         const page = await ask("/api/media/feed", headers);
         assert.deepEqual([page.status, listed(page.text)], [200, [...left]]);
-        for (const more of [{}, { "if-none-match": etag }, { range: "bytes=2-5", "if-range": etag }]) {
+        for (const more of [{}, { "if-none-match": etag }, { range: "bytes=2-5", "if-range": etag }] as Record<string, string>[]) {
           const gone = await ask(`/api/media/${id}/playback`, { ...headers, ...more });
           assert.deepEqual(
             [gone.status, JSON.parse(gone.text), gone.chainReads],

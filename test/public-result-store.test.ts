@@ -31,7 +31,7 @@ function setup() {
     },
   };
 }
-const settle = () => new Promise((resolve) => setImmediate(resolve));
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("a verified answer is used without another check for 15 s", async () => {
   const f = setup();
