@@ -5,6 +5,7 @@ import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { shipmentRoot } from "./fixtures/web2-shipment-root.ts";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -34,35 +35,6 @@ function cleanup(dir: string) {
   chmodSync(dir, 0o700);
   for (const file of readdirSync(dir)) cleanup(join(dir, file));
   rmSync(dir, { recursive: true });
-}
-
-function shipmentRoot() {
-  let parent = tmpdir();
-  // Root shards isolate each file in a process. As in the fresh-host test,
-  // keep the checkout readable and use one identity for packing and both importers.
-  if (process.getuid!() === 0) {
-    const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
-    const checkout = lstatSync(dirname(import.meta.dirname));
-    const account = [caller, checkout].find(({ uid, gid }) =>
-      Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
-    ) ?? { uid: 65534, gid: 65534 };
-    process.setgroups!([]);
-    process.setgid!(account.gid);
-    process.setuid!(account.uid);
-    assert.equal(process.getuid!(), account.uid);
-    assert.equal(process.getgid!(), account.gid);
-    // The hosted shard owns a private, dotted mktemp directory. Create a
-    // private sibling without changing permissions on either parent.
-    if (parent.includes(".") && process.env.TEST_SHARD &&
-        process.env.PIRATE_TEST_RUN_PARENT?.startsWith("/run/pirate-root-tests.")) {
-      parent = dirname(parent);
-    }
-  }
-  assert(process.getuid!() > 0 && process.getgid!() > 0);
-  assert.equal(process.geteuid!(), process.getuid!());
-  assert.equal(process.getegid!(), process.getgid!());
-  assert.match(parent, /^\/[A-Za-z0-9_/-]*$/, "shipment requires a dot-free temporary parent");
-  return mkdtempSync(join(parent, "s-"));
 }
 
 test("paired shipment reaches the signed installed verifier without a checkout", async (t) => {

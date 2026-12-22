@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,6 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { shipmentRoot } from "./fixtures/web2-shipment-root.ts";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
@@ -82,9 +83,13 @@ async function makeTreeWritableForCleanup(root: string) {
   await walk(root);
 }
 
+// Root CI isolates each test file in its own process. Use one ordinary owner
+// for packing and verification, including the receiver's private inbox.
+const scratch = process.getuid?.() === 0 ? shipmentRoot() : undefined;
+if (scratch) after(() => rm(scratch, { recursive: true, force: true }));
+
 async function createSyntheticReleaseBuildFixture() {
-  const baseTmp = process.env.TMPDIR || tmpdir();
-  const root = await mkdtemp(join(baseTmp, "web2-release-build-test-"));
+  const root = await mkdtemp(join(scratch ?? tmpdir(), "web2-release-build-test-"));
   await chmod(root, 0o700);
 
   const sourceRoot = join(root, "checkout");
