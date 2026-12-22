@@ -26,6 +26,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  // copied as bytes (never checkout symlinks), and covered by release.files.
  toolchainModules:Array<{source:string;output:string;sha256:string;executable?:boolean}>;
  wizardFiles:Array<{source:string;path:string;sha256:string}>;
+ listenerFiles?:Array<{source:string;path:string;sha256:string}>;
  actorModules:Array<{source:string;output:string}>;
  migrationPlan:Array<{name:string;sha256:string;sql:string;statements:string[]}>;
  web2Schema?:Web2SchemaPlan;
@@ -139,6 +140,9 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  for(const row of input.wizardFiles){
   const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("wizard/"+row.path,body);
+ }
+ for(const row of input.listenerFiles??[]){
+  const body=await readFile(row.source);assert.equal(sha(body),row.sha256);await write("listener/"+row.path,body);
  }
  const assets:Record<string,unknown>={},mime:Record<string,string>={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8",".json":"application/json",".svg":"image/svg+xml",".mp3":"audio/mpeg",".png":"image/png",".webp":"image/webp",".woff2":"font/woff2"};
  for(const [name,expected] of Object.entries(owning.assets)){
