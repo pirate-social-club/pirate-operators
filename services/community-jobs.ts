@@ -698,7 +698,11 @@ async function runLeasedJob(
           409,
         );
       },
-    }).catch(() => null);
+    }).catch(async () =>
+      // The step may have committed and then failed only to read its phase
+      // back. Its next step still needs a wake, so read the phase once more.
+      committedTransition ? (await loadJob(ports.db, id)).phase : null,
+    );
     if (next !== null && committedTransition) phase = next;
     else {
       // Leave the lyrics to their own delivery, as if this was never tried. A

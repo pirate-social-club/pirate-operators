@@ -57,27 +57,29 @@ test("posting a song stays within its chain read budget", { timeout: 180000 }, a
   const pins = of("pin_audio", "pin_lyrics", "pin_manifest");
   assert.deepEqual(pins.map((d) => `${d.step} -> ${d.next}`), ["pin_audio -> pin_manifest", "pin_manifest -> publication"],
     "the lyrics are validated once, beside the audio");
-  assert.ok(calls(pins) <= 1250, `three pins made ${calls(pins)} RPC calls`);
+  assert.ok(calls(pins) <= 950, `three pins made ${calls(pins)} RPC calls`);
 
   const [send, ...rechecks] = of("publication");
-  assert.ok(send && send.calls.length <= 460, `the broadcast delivery made ${send?.calls.length} RPC calls`);
-  for (const d of rechecks) assert.ok(d.calls.length <= 50, `a posting recheck made ${d.calls.length} RPC calls`);
+  assert.ok(send && send.calls.length <= 320, `the broadcast delivery made ${send?.calls.length} RPC calls`);
+  for (const d of rechecks) assert.ok(d.calls.length <= 45, `a posting recheck made ${d.calls.length} RPC calls`);
 
   // Host side of the reservation, with the callbacks it causes.
   const reserve = of("catalog_reserve"), ready = reserve.at(-1)!;
   assert.ok(reserve.length >= 2);
-  assert.ok(reserve[0]!.calls.length <= 340, `the first reservation made ${reserve[0]!.calls.length} RPC calls`);
-  assert.ok(ready.calls.length <= 400, `the ready reservation made ${ready.calls.length} RPC calls`);
+  assert.ok(reserve[0]!.calls.length <= 210, `the first reservation made ${reserve[0]!.calls.length} RPC calls`);
+  assert.ok(ready.calls.length <= 290, `the ready reservation made ${ready.calls.length} RPC calls`);
   for (const d of reserve.slice(1, -1)) assert.ok(d.calls.length <= 225, `a pending reservation made ${d.calls.length} RPC calls`);
 
   // The last thing before the one send is a complete Directory read.
   const sent = send.calls.indexOf("eth_sendRawTransaction");
   assert.ok(sent > 0);
   assert.equal(send.calls.lastIndexOf("eth_sendRawTransaction"), sent);
-  // An unchanged head may skip the event search, so it is left out of both.
+  // An unchanged head may skip the event search, so it is left out of both. The
+  // installed host resumes from its checkpoint, which adds one block read that
+  // the fixture's own read does not make.
   const reads = (methods: string[]) => methods.filter((m) => m !== "eth_getLogs");
-  const expected = reads(directoryRead);
-  assert.deepEqual(reads(send.calls.slice(0, sent)).slice(-expected.length).sort(), [...expected].sort());
+  const expected = [...reads(directoryRead), "eth_getBlockByNumber"];
+  assert.deepEqual(reads(send.calls.slice(0, sent)).slice(-expected.length).sort(), expected.sort());
 
   // The host downloads the three files once, before it signs, and not while pinning.
   const files = (await f.operations(song.jobId)).filter((o) => o.step.startsWith("pin_"))

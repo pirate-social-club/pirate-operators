@@ -208,14 +208,26 @@ test("a grant with one add left pins one file, holds the song and never pins the
 });
 
 /** Runs one queue delivery that opened with a Directory read. `changed` makes
- * the lyrics operation stop matching what this delivery validated. */
-async function openedDelivery(h: Awaited<ReturnType<typeof harness>>, changed = false) {
+ * the lyrics operation stop matching what this delivery validated. The first
+ * read of the job at revision `loseReadAt` fails after that revision is saved. */
+async function openedDelivery(h: Awaited<ReturnType<typeof harness>>, changed = false, loseReadAt?: number) {
   const wakes: Array<{ jobId: string; revision?: number }> = [];
   const real = h.f.ports.db;
   const recheck = /step='pin_lyrics'\s+AND status='confirmed'/;
   const session = (inner: D1DatabaseSession) => new Proxy(inner, {
     get(target, key) {
-      if (key === "prepare") return (sql: string) => target.prepare(changed && recheck.test(sql) ? sql + " AND 0" : sql);
+      if (key === "prepare") return (sql: string) => {
+        const statement = target.prepare(changed && recheck.test(sql) ? sql + " AND 0" : sql);
+        if (sql !== "SELECT * FROM publication_jobs WHERE job_id=?") return statement;
+        return { bind: (...values: unknown[]) => ({ first: async () => {
+          const row = await statement.bind(...values).first<{ revision: number }>();
+          if (loseReadAt !== undefined && row?.revision === loseReadAt) {
+            loseReadAt = undefined;
+            throw new Error("fixture lost the read");
+          }
+          return row;
+        } }) };
+      };
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -261,6 +273,19 @@ test("lyrics that no longer match what the delivery validated get a step of thei
     const after = await loadJob(h.f.community.db, h.jobId);
     assert.deepEqual([after.phase, after.lease_token], ["pin_lyrics", null]);
     assert.deepEqual(wakes, [{ jobId: h.jobId, revision: after.revision }]);
+    await h.until("published");
+    assert.equal(h.adds.length, 3);
+  } finally { await h.dispose(); }
+});
+
+test("a lost read after the lyrics step is saved still wakes the manifest", async () => {
+  const h = await harness();
+  try {
+    await h.until("pin_audio");
+    const { revision } = await loadJob(h.f.community.db, h.jobId);
+    const { phase, wakes } = await openedDelivery(h, false, revision + 2);
+    assert.equal(phase, "pin_manifest");
+    assert.deepEqual(wakes, [{ jobId: h.jobId, revision: revision + 2 }]);
     await h.until("published");
     assert.equal(h.adds.length, 3);
   } finally { await h.dispose(); }
