@@ -32,6 +32,12 @@ interface FixtureProps {
   answer?: "short" | "unrecorded";
   /** A payment was set up and never approved. */
   unfinished?: boolean;
+  /** A payment that may be out. */
+  checking?: boolean;
+  /** Another task's payment is still open. */
+  blocked?: boolean;
+  /** Checking and cancelling never answer, to hold the screen while one is out. */
+  slow?: boolean;
   /** Some recordings behind the queue have been removed. */
   someGone?: boolean;
   onPay?: (id: string) => void;
@@ -47,12 +53,18 @@ function ManagementFixture(props: FixtureProps) {
     oneAtATime: props.oneAtATime,
     money: props.money,
     unfinished: props.unfinished,
+    checking: props.checking,
+    blocked: props.blocked,
   }));
   const startingTasks = () => {
     if (start.money) return [];
     const all = taskFixtures(start.oneAtATime);
-    if (!start.unfinished) return all;
-    return all.flatMap((task) => (task.kind === "winners" ? [{ ...task, open: {} }] : []));
+    if (!start.unfinished && !start.checking && !start.blocked) return all;
+    return all.flatMap((task) => {
+      if (task.kind !== "winners") return [];
+      if (start.blocked) return [{ ...task, id: "yesterday", amount: "$40", open: { declined: true } }, task];
+      return [{ ...task, ...(start.checking ? { checking: true } : { open: {} }) }];
+    });
   };
   const [section, setSection] = createSignal<ManagementSection | null>(start.section);
   const [queue, setQueue] = createSignal<ListState>(start.queue);
@@ -126,9 +138,10 @@ function ManagementFixture(props: FixtureProps) {
           if (outcome === "done") setTasks((items) => items.filter((item) => item.id !== task.id));
           return Promise.resolve(outcome);
         },
-        onCheck: async () => "uncertain",
+        onCheck: async () => (props.slow ? new Promise<never>(() => {}) : "uncertain"),
         onResend: async () => "uncertain",
         onCancel: async (task) => {
+          if (props.slow) await new Promise(() => {});
           setTasks((items) =>
             items.map((item) => (item.id === task.id ? { ...item, open: undefined } : item)),
           );
@@ -384,6 +397,104 @@ export const FinishPayment: Story = {
     await userEvent.click(page.getByRole("button", { name: "Cancel payment" }));
     await expect(await page.findByRole("button", { name: /Pay winners/ })).toBeVisible();
     await expect(args.onPay).not.toHaveBeenCalled();
+  },
+};
+
+/** A dialog is left by its X, a phone page by Back. */
+async function closePayment(page: ReturnType<typeof whole>) {
+  await userEvent.click(page.queryByRole("button", { name: "Close" }) ?? page.getAllByRole("button", { name: "Back" }).at(-1)!);
+}
+
+/** A declined payment for one person keeps that person the only one on offer. */
+export const OneAtATimeUnfinished: Story = {
+  args: { oneAtATime: true, outcome: "cancelled" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("You declined. Nothing was sent.")).toBeVisible();
+    await closePayment(page);
+    await expect(await page.findByRole("button", { name: "Finish" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pay wavemaker.pirate" })).toBeDisabled();
+  },
+};
+
+export const OneAtATimeUnclear: Story = {
+  args: { oneAtATime: true, outcome: "uncertain" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
+    await closePayment(page);
+    await expect(await page.findByRole("button", { name: "Check" })).toBeVisible();
+  },
+};
+
+export const PaymentBlocked: Story = {
+  args: { blocked: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await expect(await page.findByText("Finish the other payment first.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review $60" })).toBeDisabled();
+  },
+};
+
+export const StillChecking: Story = {
+  args: { checking: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(await page.findByText("Still checking.")).toBeVisible();
+  },
+};
+
+export const CheckingNow: Story = {
+  args: { checking: true, slow: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(await page.findByRole("button", { name: "Checking" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Send again" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeDisabled();
+  },
+};
+
+export const Cancelling: Story = {
+  args: { unfinished: true, slow: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Cancel payment" }));
+    await expect(await page.findByRole("button", { name: "Approve in wallet" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeDisabled();
+  },
+};
+
+export const OpenPaymentWrongAccount: Story = {
+  args: { unfinished: true, outcome: "wrong_account" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("button", { name: "Try again" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
+  },
+};
+
+export const OpenPaymentNotEnough: Story = {
+  args: { unfinished: true, outcome: "not_enough" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("button", { name: "Add prize money" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
   },
 };
 
