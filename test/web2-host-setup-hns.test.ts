@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
+import { renderPublicIngress } from "../deploy/linux/public-ingress.ts";
+import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
+import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
+import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
+
+const run = promisify(execFile);
+const program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
+const serverIpv4 = "203.0.113.10";
+
+async function root(t: TestContext, ...names: string[]) {
+  const path = await mkdtemp(join(tmpdir(), "setup-"));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  for (const name of names) await mkdir(join(path, name), { recursive: true, mode: 0o700 });
+  return path;
+}
+
+/** Run `code` with the shipped setup program loaded as `m`. */
+async function python(code: string, ...args: string[]) {
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+${code}`, program, ...args]);
+  return JSON.parse(stdout);
+}
+
+test("the choices accept one optional Handshake name and refuse anything else", async t => {
+  const base = await root(t), file = join(base, "choices.json");
+  const chosen = { schema: "pirate.web2-host-setup/1", hostname: "community.example", serverIpv4, features: [],
+    shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) } };
+  const load = async (change: object) => {
+    await writeFile(file, JSON.stringify({ ...chosen, ...change }));
+    return python(`
+try: print(json.dumps(m.load_choices(sys.argv[2])))
+except m.Stop as stop: print(json.dumps(stop.report))`, file);
+  };
+  const plain = await load({});
+  assert(!("error" in plain) && !("hnsHostname" in plain));
+  for (const hnsHostname of ["club.18p", "club.77c", "club.c22"])
+    assert.deepEqual(await load({ hnsHostname }), { ...plain, hnsHostname });
+  for (const hnsHostname of [null, 7, "", "club", "a.club.18p", "Club.18p", "club.18p.", ".18p", "club.18p\n", " club.18p", "club.18p:443",
+    "https://club.18p", "club.18p/", "club.18p?x", "user@club.18p", "*.18p", "-club.18p", "club-.18p", "ab--c.18p", "192.0.2.1", "club.77",
+    "club.0x7", "club.0xff", "::1", "[::1]", "club.localhost", "clüb.18p", "x".repeat(64) + ".18p", "community.example"])
+    assert.deepEqual(await load({ hnsHostname }), { error: "choices_hns_hostname_invalid" }, String(hnsHostname));
+});
+
+test("setup records, requests and shows the name only when it was chosen", async t => {
+  const base = await root(t);
+  const steps = async (chosen: object, low: boolean) => {
+    await rm(join(base, "state"), { recursive: true, force: true });
+    return python(`
+class Checked(m.Setup):
+    def node(self, script, *args, **options): return json.loads(Path(args[3]).read_text())
+    def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data if type(data) is bytes else data.encode())
+    def directory(self, path, *args, **options): made.append(Path(path).name); return Path(path)
+class Machine(m.Host):
+    setup = keys = library = tmpfiles = Path(sys.argv[2]); roots = ()
+    def root(self, *args): pass
+    def port_free(self, port): return True
+    def low_ports_restricted(self): return sys.argv[4] == "true"
+made, c = [], {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "u",
+     "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, **json.loads(sys.argv[3])}
+s = Checked(Machine(), c)
+s.recorded()
+s.place({"release": sys.argv[2] + "/release/r", "plans": sys.argv[2] + "/state/plans"})
+s.done = {"verify": {"plans": str(s.state / "plans")}, "engine": {"daemonId": "e"}, "measure": {"network": "n", "config": {}},
+          "caddy": "c", "tools": "t", "identities": {"redirect": {"tls": {"hnsHostname": "club.18p"}, "records": ["r"]}}}
+try: s.clear(); clear = "ok"
+except m.Stop as stop: clear = stop.report
+s.folders()
+print(json.dumps({"fixed": s.fixed, "made": made, "request": s.identities(), "facts": s.facts(), "clear": clear}))`,
+    base, JSON.stringify(chosen), String(low));
+  };
+  const plain = await steps({}, true);
+  assert(!/hns|redirect/i.test(JSON.stringify(plain)));
+  const named = await steps({ hnsHostname: "club.18p" }, false);
+  assert.equal(named.fixed.hnsHostname, "club.18p");
+  assert.deepEqual(named.made.filter((name: string) => !plain.made.includes(name)), ["redirect"]);
+  assert.deepEqual(named.request.redirect, { directory: join(base, "a-example/redirect"), hnsHostname: "club.18p", serverIpv4 });
+  assert.deepEqual(named.facts.redirect, { hnsHostname: "club.18p" });
+  assert.equal(named.clear, "ok");
+  // The shared listener gives Caddy no capability, so ports 80 and 443 must be open to it.
+  assert.deepEqual((await steps({ hnsHostname: "club.18p" }, true)).clear, { error: "hns_unprivileged_ports_required" });
+});
+
+test("the permanent unit gets the low port capability only for a Handshake name or a restricted host", async t => {
+  const base = await root(t), system = join(base, "system");
+  const settings = async (chosen: object, low: boolean) => {
+    await rm(system, { recursive: true, force: true });
+    await mkdir(system);
+    const calls = await python(`
+class Checked(m.Setup):
+    def write(self, path, data, *args, **options): path.write_bytes(data if type(data) is bytes else data.encode())
+    def directory(self, path, *args, **options): path.mkdir(exist_ok=True); return path
+    def agent(self, action): calls.append(action)
+class Machine(m.Host):
+    setup = keys = library = tmpfiles = Path(sys.argv[2]); system = Path(sys.argv[2]) / "system"; roots = ()
+    def root(self, argv, **options): calls.append(argv[1:])
+    def low_ports_restricted(self): return sys.argv[4] == "true"
+calls = []
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "u",
+     "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, **json.loads(sys.argv[3])})
+s.state = Path("/srv/state")
+import hashlib
+def unit(name):
+    path = Path(sys.argv[2]) / name; path.write_text("[Service]\\nUser=u\\n")
+    return {"unitName": name, "emittedUnitPath": str(path), "unitSha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+s.done = {"agent_unit": unit(s.units["agent"]), "provisioned": unit(s.units["web"])}
+s.install_units()
+print(json.dumps(calls))`, base, JSON.stringify(chosen), String(low));
+    assert.equal(calls.at(-1), "verify-unit");
+    const [folder] = (await readdir(system)).filter(name => name.endsWith(".d"));
+    assert.deepEqual(await readdir(join(system, folder!)), ["site.conf"]);
+    assert.equal(await readFile(join(system, folder!.slice(0, -2)), "utf8"), "[Service]\nUser=u\n");
+    return readFile(join(system, folder!, "site.conf"), "utf8");
+  };
+  const plain = "[Service]\nEnvironment=HOME=/srv/state\n";
+  const capable = plain + "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n";
+  assert.equal(await settings({}, false), plain);
+  assert.equal(await settings({}, true), capable);
+  assert.equal(await settings({ hnsHostname: "club.18p" }, false), capable);
+  assert.equal(await settings({ hnsHostname: "club.18p" }, true), capable);
+});
+
+test("the redirect leaf names exactly one host for thirty years and its records match its key", async t => {
+  const base = await root(t, "redirect", "partial");
+  const made = await createRedirectLeaf(join(base, "redirect"), "club.77c");
+  const pem = await readFile(made.tlsCertFile), cert = new X509Certificate(pem);
+  assert.equal(cert.subjectAltName, "DNS:club.77c");
+  assert(!cert.ca && cert.verify(cert.publicKey));
+  const years = (Date.parse(cert.validTo) - Date.now()) / (365 * 86_400_000);
+  assert(years > 29.9 && years < 30.1, String(years));
+  for (const file of [made.tlsCertFile, made.tlsKeyFile]) assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  assert.equal(made.tlsCertSha256, createHash("sha256").update(pem).digest("hex"));
+  // Independently of the program: OpenSSL extracts the key and Node only hashes it.
+  const { stdout: spkiPem } = await run("openssl", ["x509", "-in", made.tlsCertFile, "-noout", "-pubkey"]);
+  const spki = createHash("sha256").update(Buffer.from(spkiPem.replace(/-----[^-]+-----|\s/g, ""), "base64")).digest("hex");
+  assert.deepEqual(made.allowedSpkiSha256, [spki]);
+  assert.deepEqual(redirectRecords(made, serverIpv4), [
+    "club.77c. A 203.0.113.10", "_443._tcp.club.77c. TLSA 3 1 1 " + spki]);
+
+  // Repeating reports the same leaf. Setup never replaces a published key.
+  assert.deepEqual(await createRedirectLeaf(join(base, "redirect"), "club.77c"), made);
+  assert.deepEqual((await readdir(join(base, "redirect"))).sort(), ["leaf.key", "leaf.pem"]);
+  await assert.rejects(createRedirectLeaf(join(base, "redirect"), "club.c22"));
+  // A key whose certificate never appeared was never reported, so it can go.
+  await writeFile(join(base, "partial/leaf.key"), "partial", { mode: 0o600 });
+  await writeFile(join(base, "partial/leaf.pem.new"), "partial", { mode: 0o600 });
+  const again = await createRedirectLeaf(join(base, "partial"), "club.77c");
+  assert.notDeepEqual(again.allowedSpkiSha256, made.allowedSpkiSha256);
+  assert.deepEqual((await readdir(join(base, "partial"))).sort(), ["leaf.key", "leaf.pem"]);
+  await writeFile(made.tlsKeyFile, await readFile(again.tlsKeyFile));
+  await assert.rejects(createRedirectLeaf(join(base, "redirect"), "club.77c"), /key_mismatch/);
+  await mkdir(join(base, "bad"), { mode: 0o700 });
+  await assert.rejects(createRedirectLeaf(join(base, "bad"), "192.0.2.1"));
+  assert.deepEqual(await readdir(join(base, "bad")), []);
+});
+
+test("a chosen name composes into the signed ingress, and without one nothing changes", async t => {
+  const base = await root(t, "public", "state/inputs", "state/plans", "keys/roles", "keys/redirect", "bin");
+  const at = (path: string) => join(base, path), request = at("request.json");
+  await writeFile(request, JSON.stringify({ record: at("public"), inputs: at("state/inputs"), roles: at("keys/roles"), hostname: "community.example",
+    communityKey: h("a"), redirect: { directory: at("keys/redirect"), hnsHostname: "club.18p", serverIpv4 } }), { mode: 0o600 });
+  const { identities, redirect } = await runHostCompose("identities", request) as {
+    identities: Awaited<ReturnType<typeof createHostIdentities>>; redirect: { tls: NonNullable<HostFacts["redirect"]>; records: string[] } };
+  assert.deepEqual(redirect.records, redirectRecords(redirect.tls, serverIpv4));
+  for (const name of ["docker", "caddy", "ca"]) await writeFile(join(base, "bin", name), name);
+  const facts: HostFacts = {
+    schema: "pirate.web2-host-facts/1", installationId: "community-example", hostname: "community.example", serverIpv4,
+    serviceUser: "pirate", features: [],
+    paths: { state: at("state"), plans: at("state/plans"), keys: at("keys"), runtime: "/run/pirate-test", issuer: at("keys/issuer"),
+      signed: at("keys/signed"), systemd: "/etc/systemd/system", canonicalCa: at("bin/ca"), caddy: at("bin/caddy"),
+      docker: at("bin/docker"), dockerSocket: "/run/docker.sock", tools: at("tools") },
+    ports: { front: 8789, inner: 8790, upstream: 31443 }, units: { web: "web.service", agent: "agent.service" },
+    containerName: "pirate-a", network: "n".repeat(64), daemonId: "ENGINE", containerConfig: { User: "1000:1000" },
+  };
+  const services = await hostServicesFixture(identities.communityId, []);
+  const bootstrap = { root: at("release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), imageId: "sha256:" + "3".repeat(64),
+    files: Object.fromEntries(["application.mjs", "source/services/community-application.ts"].map(name => [name, "4".repeat(64)])),
+    artifactDigest: h("1"), sourceDigest: h("2") } as unknown as Web2BootstrapRelease;
+  const now = Date.now();
+  const compose = (change: Partial<HostFacts>) => composeHost({ facts: { ...facts, ...change }, services, identities, bootstrap, now,
+    issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
+  const plain = await compose({}), named = await compose({ redirect: redirect.tls });
+  const ingress = named.provision.bindingPolicyBody.ingress!;
+  assert.deepEqual(ingress.hnsRedirect, redirect.tls);
+  assert.match(renderPublicIngress(ingress), /https:\/\/club\.18p \{[^]*redir https:\/\/community\.example\/ 302/);
+  delete ingress.hnsRedirect;
+  assert.deepEqual(named, plain);
+  // Composition is strict: only a restart tolerates a damaged leaf.
+  await writeFile(redirect.tls.tlsCertFile, "damaged");
+  await assert.rejects(compose({ redirect: redirect.tls }), /hns_tls_cert_changed/);
+});

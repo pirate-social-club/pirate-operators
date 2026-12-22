@@ -39,6 +39,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
+import { inspectOptionalNames, isNameRecordPhase, type BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 import {
@@ -419,6 +420,7 @@ async function loadBootstrapChain(configurationFile: string) {
     schema?: string; installationId?: string; controlDirectory?: string;
     bootstrap?: SignedRecord<Web2BootstrapRelease>; trust?: TrustAnchor;
     bindingPolicy?: SignedRecord<Web2RuntimeBindingPolicy>; rpcTransportUrl?: string; wizardDirectory?: string;
+    ensMirrorAdmissionFile?: string;
   }>(backendFile, "bootstrap", "service-secrets/backend.json", 16 * 1024 ** 2);
 
   if (backend.schema !== "pirate.production-web2-bootstrap/1" || !backend.bootstrap || !backend.trust || !backend.bindingPolicy || typeof backend.controlDirectory !== "string") {
@@ -562,6 +564,7 @@ async function inspectLeasesAndProcesses(
 
   const operationLeases = [];
   const publicIngressProcesses = [];
+  const nameRecords: BootNameRecords[] = [];
   for (const entry of controlEntries) {
     if (!entry.isDirectory() || !entry.name.startsWith("service-boot-")) continue;
     const bootDir = join(controlDirectory, entry.name);
@@ -569,11 +572,15 @@ async function inspectLeasesAndProcesses(
     const opRaw = await readOptionalPrivateJson<Record<string, unknown>>(
       join(bootDir, "active-operation.json"), "leases", "active-operation.json",
     );
+    const names: BootNameRecords = { holderAlive: false, disabled: [] };
+    nameRecords.push(names);
     if (opRaw) {
+      const holder = await inspectLifetime(opRaw.holder);
+      names.holderAlive = holder?.lifetime === "alive";
       operationLeases.push({
         operationId: sanitizeId(opRaw.operationId),
         installationIdMatch: opRaw.installationId === installationId,
-        holder: await inspectLifetime(opRaw.holder),
+        holder,
       });
     }
     for (const ev of await readdir(bootDir, { withFileTypes: true })) {
@@ -581,10 +588,11 @@ async function inspectLeasesAndProcesses(
       const evRaw = await readOptionalPrivateJson<Record<string, unknown>>(join(bootDir, ev.name), "leases", "boot-evidence");
       if (evRaw?.phase === "public-ingress-process") {
         const facts = evRaw.facts as Record<string, unknown> | undefined;
-        publicIngressProcesses.push({
-          phase: "public-ingress-process" as const,
-          holder: await inspectLifetime(facts?.identity ?? facts?.holder),
-        });
+        const holder = await inspectLifetime(facts?.identity ?? facts?.holder);
+        if (holder?.lifetime === "alive") names.redirectServed = facts?.hnsHostname !== undefined;
+        publicIngressProcesses.push({ phase: "public-ingress-process" as const, holder });
+      } else if (isNameRecordPhase(evRaw?.phase)) {
+        names.disabled.push({ phase: evRaw.phase, sequence: evRaw.sequence, facts: evRaw.facts });
       }
     }
   }
@@ -644,6 +652,7 @@ async function inspectLeasesAndProcesses(
     hostWriters,
     publicIngressProcesses,
     nativeProcesses,
+    nameRecords,
   };
 }
 
@@ -1349,7 +1358,8 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   const { originalPlan, admissionBody, pubActBody, ppActBody } = await loadSignedHostRecords(
     config.trust, runtime.installationId, policy, nowMs, explanations,
   );
-  const leases = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
+  const { nameRecords, ...leases } = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
+  const names = inspectOptionalNames(policy, backend.ensMirrorAdmissionFile, nameRecords, explanations);
   const hostJournals = await inspectHostJournals(policy, runtime.wizardDirectory, explanations);
   const { pinJournal, pinWindows, fundedPinStates } = await inspectPinJournal(
     runtime.wizardDirectory, runtime.installationId, nowSec, explanations, options.afterSnapshotCopyHook,
@@ -1483,6 +1493,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
       },
     },
     leases,
+    names,
     journals: { ...hostJournals, pinJournal },
     ownerWindow: {
       activationGrant: {

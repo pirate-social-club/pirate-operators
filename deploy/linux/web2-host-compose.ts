@@ -14,10 +14,12 @@ import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authorit
 import { quicknetRelayOrigin, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import { hash } from "./backend-state.ts";
+import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
+import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { TEN_YEAR_OWNER_WINDOW_MS, type Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -50,11 +52,17 @@ export interface HostFacts {
   /** `Config` of the measured container that never started. */
   containerConfig: Json;
   drawing?: { drawingKeyFile: string; drawingWallet: string };
+  ensMirrorAdmissionFile?: string;
+  /** SHA-256 of that file, measured just before composition. */
+  ensMirrorAdmissionSha256?: string;
+  /** The optional Handshake name that redirects to this site. */
+  redirect?: HnsRedirectTls;
 }
 export interface HostIssuer { issuerDigest: string; trust: { keyId: string; spki: string } }
 export interface HostFiles {
   provision: Web2HostProvisionConfig; temporaryAgent: Web2HostAgentConfig; agent: Web2HostAgentConfig;
   lifetimes: Json; preflight: Json; applicationProfile: Json; funding: Funding;
+  ensMirror?: HostEnsMirror;
 }
 /** Accounts that someone else must fund. Setup only reads their balances. */
 export interface Funding { rpcUrl: string; accounts: { name: string; address: string; minimumWei: string }[] }
@@ -83,7 +91,7 @@ const fileDigest = async (path: string) => hash(await readFile(path));
 export function hostServices(input: unknown, features: readonly Feature[]) {
   const row = fields(input, ["schema", "chainRpcUrl", "signing", "managedInputsTrust", "enrollment", "deployment",
     "signingKeyId", "moderationSigner", "recognition", "controller", "publishingWindow", "communityId", "funding"],
-    ["learning", "dance", "live", "rewards"]);
+    ["learning", "dance", "live", "rewards", "mirrors"]);
   insist(row.schema === "pirate.web2-host-services/1", "host_setup_services_schema_invalid");
   const has = (name: Feature) => features.includes(name);
   insist(new Set(features).size === features.length && features.every(name => HOST_FEATURES.includes(name)),
@@ -114,6 +122,7 @@ export function hostServices(input: unknown, features: readonly Feature[]) {
     signing: { origin: endpoint(signing.origin).origin, closure: word(signing.closureSha256, "host_setup_closure_invalid") },
     trust: { keyId: word(trust.keyId, "host_setup_trust_invalid"), spki: word(trust.spki, "host_setup_trust_invalid") },
     recognition: recognitionProfile(row.recognition),
+    mirrors: row.mirrors === undefined ? undefined : hostMirrors(row.mirrors),
     controller: address(row.controller),
     moderationSigner: address(row.moderationSigner),
     signingKeyId: word(row.signingKeyId, "host_setup_signing_key_id_invalid"),
@@ -280,6 +289,9 @@ export async function composeHost(input: {
     origins.push("https://bridge.very.org", "https://verify.very.org", quicknetRelayOrigin, rewards.rpcUrl);
   }
 
+  const ensMirror = await hostEnsMirror({ mirrors: services.mirrors, admissionFile: facts.ensMirrorAdmissionFile,
+    admissionSha256: facts.ensMirrorAdmissionSha256,
+    trust: issuer.trust, installationId, origin, communityId: identities.communityId });
   const release_ = { sourceHead: bootstrap.sourceHead, sourceTree: bootstrap.sourceTree, artifactDigest: bootstrap.artifactDigest,
     sourceDigest: bootstrap.sourceDigest, imageId: bootstrap.imageId };
   const applicationSource = "services/community-application.ts";
@@ -297,6 +309,7 @@ export async function composeHost(input: {
     executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
     tls: { kind: "public-acme", directory: "https://acme-v02.api.letsencrypt.org/directory" },
+    ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
   });
   const machineId = (await readFile("/etc/machine-id", "utf8")).trim();
   insist(/^[a-f0-9]{32}$/.test(machineId), "host_setup_machine_id_invalid");
@@ -317,6 +330,7 @@ export async function composeHost(input: {
       applicationBindings: [
         { name: "APPLICATION_PROFILE_HASH", text: hashJson(applicationProfile) },
         { name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(services.recognition) },
+        ...(ensMirror ? [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(ensMirror.mirrors) }] : []),
       ],
       allowedOrigins: [...new Set(origins.map(value => endpoint(value).origin))],
       queueConfiguration: { name: "community-jobs", version: 1, scope, batchSize: 10, defaultDelaySeconds: 0, leaseMs: 30000,
@@ -327,6 +341,7 @@ export async function composeHost(input: {
     target: await hostTarget(facts, bootstrap),
     ...(practice.learning || practice.dance ? { privatePracticeTemplate: practice } : {}),
     ...(live ? { live } : {}),
+    ...(ensMirror?.admissionSha256 ? { ensMirrorAdmissionSha256: ensMirror.admissionSha256 } : {}),
   } as unknown as Web2RuntimeBindingPolicy;
   // The same checks run again after signing. Failing here costs no signature.
   await validateWeb2PolicyFeatures(binding, { ...bootstrap, root: paths.tools });
@@ -356,6 +371,7 @@ export async function composeHost(input: {
       serverCertFile: input_("server.crt"), serverKeyFile: input_("server.key"),
     },
     runtime: { frontPort: ports.front, innerPort: ports.inner },
+    ...(ensMirror?.admissionFile ? { ensMirrorAdmissionFile: ensMirror.admissionFile } : {}),
     wizard: {
       notice: services.notice, policy,
       deployment: { ...deployment, rpcUrl: services.rpcUrl },
@@ -384,7 +400,7 @@ export async function composeHost(input: {
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");
   return {
-    provision, applicationProfile, lifetimes,
+    provision, applicationProfile, lifetimes, ...(ensMirror ? { ensMirror } : {}),
     funding: { rpcUrl: services.rpcUrl, accounts: [
       { name: "publisher", address: publisher, minimumWei: services.publisherMinimumWei },
       ...(drawing ? [{ name: "drawing", address: drawing.drawingWallet, minimumWei: services.drawingMinimumWei! }] : []),

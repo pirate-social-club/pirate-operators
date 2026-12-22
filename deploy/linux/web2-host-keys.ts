@@ -4,15 +4,18 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdtemp, open, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { bytes32 } from "../../packages/community/common.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
+import { entranceTlsaOwner } from "../../packages/community-names/hns-entrance-records.ts";
 import { hash, privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
+import { spkiSha256OfCertificate, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { readPrivateJSON } from "./installed-records.ts";
+import { requireRedirectName, verifyRedirectLeaf } from "./shared-ingress.ts";
 
 const run = promisify(execFile);
 const RECORD = "identities.json";
@@ -185,6 +188,49 @@ export async function createDrawingSender(directory: string, stateRoots: readonl
     await syncDirectory(directory);
   }
   return { drawingKeyFile: file, drawingWallet: await keyAddress(file) };
+}
+
+/** The self-signed certificate for one Handshake name. Its TLSA record pins the
+ * key and not an expiry, so it lasts 30 years. The certificate appears last. A
+ * key without one was never reported and is replaced. A finished pair is
+ * checked and reported again. */
+export async function createRedirectLeaf(directory: string, hostname: string): Promise<HnsRedirectTls> {
+  const hnsHostname = requireRedirectName(hostname);
+  await privateDirectory(directory);
+  const tlsCertFile = join(directory, "leaf.pem"), tlsKeyFile = join(directory, "leaf.key");
+  if (!(await present(tlsCertFile))) {
+    const work = await mkdtemp("/dev/shm/web2-redirect-"), pending = tlsCertFile + ".new";
+    const openssl = (...args: string[]) =>
+      run("/usr/bin/openssl", args, { cwd: work, env: { PATH: "/usr/bin:/bin" }, timeout: 60_000 });
+    try {
+      // The name can be longer than a common name allows, so only the SAN has it.
+      await openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256",
+        "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/O=handshake-redirect");
+      await writeFile(join(work, "ext"), ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
+        "extendedKeyUsage=serverAuth", `subjectAltName=DNS:${hnsHostname}`, ""].join("\n"));
+      await openssl("x509", "-req", "-days", "10950", "-sha256", "-signkey", "leaf.key",
+        "-set_serial", "0x" + randomBytes(16).toString("hex"), "-extfile", "ext", "-in", "leaf.csr", "-out", "leaf.pem");
+      for (const path of [pending, tlsKeyFile]) await rm(path, { force: true });
+      await put(tlsKeyFile, await readFile(join(work, "leaf.key")));
+      await put(pending, await readFile(join(work, "leaf.pem")));
+      await syncDirectory(directory);
+      await rename(pending, tlsCertFile);
+      await syncDirectory(directory);
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  }
+  const pem = await readFile(tlsCertFile);
+  const leaf = { hnsHostname, tlsCertFile, tlsKeyFile, tlsCertSha256: hash(pem),
+    allowedSpkiSha256: [spkiSha256OfCertificate(new X509Certificate(pem))] };
+  await verifyRedirectLeaf(leaf);
+  return leaf;
+}
+
+/** What the operator publishes in the Handshake zone. Everything is public. */
+export function redirectRecords(leaf: HnsRedirectTls, serverIpv4: string) {
+  return [`${leaf.hnsHostname}. A ${serverIpv4}`,
+    ...leaf.allowedSpkiSha256.map(spki => `${entranceTlsaOwner(leaf.hnsHostname)} TLSA 3 1 1 ${spki}`)];
 }
 
 /** The publishing credential. Only its digest is shown, for the service issuer. */

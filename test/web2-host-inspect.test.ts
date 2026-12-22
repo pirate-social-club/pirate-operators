@@ -150,6 +150,8 @@ interface HostFixtureOptions {
   leaveUncheckpointedWal?: boolean;
   extraQueuePending?: boolean;
   publisherCustody?: unknown;
+  /** Fields of the signed policy that select a second name. */
+  names?: { hnsRedirect?: object; ensMirrorAdmissionSha256?: string };
   /** The first plan was signed on inclusion, before its block was safe. */
   enrolledOnInclusion?: boolean;
 }
@@ -298,7 +300,8 @@ async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
       stateRoot,
       hostWriters: [selfProc],
     },
-    ingress: { origin: "https://community.example.test" },
+    ingress: { origin: "https://community.example.test", ...(opts.names?.hnsRedirect ? { hnsRedirect: opts.names.hnsRedirect } : {}) },
+    ...(opts.names?.ensMirrorAdmissionSha256 ? { ensMirrorAdmissionSha256: opts.names.ensMirrorAdmissionSha256 } : {}),
     currentAdmissionFile,
     bindingDirectory: bindingDir,
     nativeRuntimeDirectory: join(root, "native-runtime"),
@@ -2263,4 +2266,62 @@ test("inspection reports a block recorded on inclusion separately, never as safe
   } finally {
     await fx.cleanup();
   }
+});
+
+// Ways the report could mislead about a name that is switched off:
+// 1. It stays silent, or blames a record of an earlier boot or ingress.
+// 2. It calls a name enabled although nothing is running.
+// 3. It prints a path or a secret from a damaged record.
+test("the report says which optional name is off, why, and only for the service that runs now", async () => {
+  const plain = await createInstalledHostFixture();
+  try {
+    const report = await inspectWeb2Host({ configurationFile: plain.configFile, now: () => plain.nowMs });
+    assert.deepEqual(report.names, { hnsRedirect: null, ensMirror: null });
+  } finally { await rm(plain.root, { recursive: true, force: true }); }
+
+  const fx = await createInstalledHostFixture({ names: { hnsRedirect: { hnsHostname: "club.18p" }, ensMirrorAdmissionSha256: "a".repeat(64) } });
+  try {
+    const control = join(fx.root, "control"), boot = join(control, "service-boot-abc123");
+    const alive = await processIdentity(process.pid), dead = { ...alive!, hostStartTicks: "1" };
+    const put = (name: string, phase: string, sequence: number, facts: object, directory = boot) =>
+      writePrivateJson(join(directory, name), { operationId: "web2-service-op-1", phase, sequence, facts });
+    const names = async () => {
+      const report = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+      return { ...report.names, codes: report.explanations.filter(row => row.stage === "names").map(row => row.code),
+        text: JSON.stringify(report) };
+    };
+    const enabled = { status: "enabled", reason: null };
+    // An earlier boot had a fault. Its process is gone.
+    const old = join(control, "service-boot-old");
+    await mkdir(old, { mode: 0o700 });
+    await writePrivateJson(join(old, "active-operation.json"), { operationId: "old", installationId: "x", holder: dead });
+    await put("a.json", "public-ingress-redirect-disabled", 1, { reason: "ENOENT" }, old);
+    await put("b.json", "ens-mirror-disabled", 2, { reason: "ENOENT" }, old);
+    await put("ingress-evidence.json", "public-ingress-process", 1, { identity: alive, hnsHostname: "club.18p" });
+    let seen = await names();
+    assert.deepEqual([seen.hnsRedirect, seen.ensMirror, seen.codes], [{ hnsHostname: "club.18p", ...enabled }, enabled, []]);
+
+    // This boot left both out. The second record of the ingress is the later one.
+    await put("r1.json", "public-ingress-redirect-disabled", 10, { reason: "shared_ingress_unprivileged_port_start" });
+    await put("r2.json", "public-ingress-redirect-disabled", 9, { reason: "ENOENT" });
+    await put("e1.json", "ens-mirror-disabled", 3, { reason: "web2_ens_mirror_admission_digest_mismatch" });
+    await put("ingress-evidence.json", "public-ingress-process", 11, { identity: alive });
+    seen = await names();
+    assert.deepEqual([seen.hnsRedirect, seen.ensMirror, seen.codes], [
+      { hnsHostname: "club.18p", status: "disabled", reason: "shared_ingress_unprivileged_port_start" },
+      { status: "disabled", reason: "web2_ens_mirror_admission_digest_mismatch" }, ["hns_redirect_disabled", "ens_mirror_disabled"]]);
+
+    // The same service started its ingress again, now with the redirect.
+    await put("ingress-evidence.json", "public-ingress-process", 12, { identity: alive, hnsHostname: "club.18p" });
+    assert.deepEqual((await names()).hnsRedirect, { hnsHostname: "club.18p", ...enabled });
+
+    await put("ingress-evidence.json", "public-ingress-process", 13, { identity: alive });
+    await put("r1.json", "public-ingress-redirect-disabled", 10, { reason: "/private/leaf.key never-emit" });
+    seen = await names();
+    assert.equal(seen.hnsRedirect?.reason, "redacted_unrecognized_reason");
+    assert(!seen.text.includes("never-emit"));
+
+    await put("ingress-evidence.json", "public-ingress-process", 13, { identity: dead });
+    assert.deepEqual((await names()).hnsRedirect, { hnsHostname: "club.18p", status: "not_running", reason: null });
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
 });

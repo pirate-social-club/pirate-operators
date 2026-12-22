@@ -12,7 +12,9 @@ import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
-import { createDrawingSender, createHostIdentities, createServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
+import {
+  createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, redirectRecords, type HostIdentities,
+} from "./web2-host-keys.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -71,6 +73,8 @@ async function compose(request: ComposeRequest) {
     installationId: facts.installationId, origin: policy.origin, serverIpv4: facts.serverIpv4, features: facts.features,
     communityId: identities.communityId, addresses: identities.addresses,
     ...(facts.drawing ? { drawingWallet: facts.drawing.drawingWallet } : {}),
+    ...(files.ensMirror ? { ensMirror: files.ensMirror } : {}),
+    ...(facts.redirect ? { hnsRecords: redirectRecords(facts.redirect, facts.serverIpv4) } : {}),
     sourceHead: bootstrap.sourceHead, artifactDigest: bootstrap.artifactDigest, imageId: bootstrap.imageId,
     issuerDigest: request.issuer.issuerDigest, registrar: files.agent.registrationAuthority.registrar,
     funding: files.funding.accounts, signingOrigin: files.provision.signingOrigin, allowedOrigins: policy.graph.allowedOrigins,
@@ -101,11 +105,14 @@ async function fundingStatus({ rpcUrl, accounts }: Funding) {
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {
   assert(requestFile.startsWith("/"), "host_setup_arguments_invalid");
   if (action === "identities") {
-    const { drawing, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
-      { drawing?: { directory: string; stateRoots: string[] } }>(requestFile);
+    const { drawing, redirect, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
+      { drawing?: { directory: string; stateRoots: string[] };
+        redirect?: { directory: string; hnsHostname: string; serverIpv4: string } }>(requestFile);
     if (drawing) await drawingRelease(); // Before any key exists.
     const identities = await createHostIdentities(request);
-    return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}) };
+    const tls = redirect && await createRedirectLeaf(redirect.directory, redirect.hnsHostname);
+    return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}),
+      ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));

@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -17,7 +18,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { createServer as createHttpsServer } from "node:https";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { registerHooks } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -51,6 +52,7 @@ import {
   type Web2RuntimeBindingInputs,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import {
   createWeb2BootstrapInstallation,
@@ -590,7 +592,8 @@ async function createAuthorizedWeb2Draft(origin: string, rpcUrl: string) {
   return { draft, configuration };
 }
 
-async function createServiceHarness(t: TestContext) {
+/** With `shared`, the pinned real Caddy serves a named site beside a redirect. */
+async function createServiceHarness(t: TestContext, shared?: { hnsHostname: string }) {
   const rpc = await startFixtureRpcServer();
   t.after(rpc.close);
 
@@ -660,14 +663,18 @@ async function createServiceHarness(t: TestContext) {
   const frontPort = await availablePort();
   let innerPort = await availablePort();
   while (innerPort === frontPort) innerPort = await availablePort();
-  const origin = `https://127.0.0.1:${publicHttpsPort}`;
+  const origin = `https://${shared ? "community.test" : "127.0.0.1"}:${publicHttpsPort}`;
 
   const cert = await createSelfSignedCert(sandbox, "tls");
-  await writeFile(
-    join(ingressDataDir, "pki", "authorities", "local", "root.crt"),
-    cert.cert,
-    { mode: 0o600 },
-  );
+  const siteRootFile = join(ingressDataDir, "pki", "authorities", "local", "root.crt");
+  // The real Caddy makes its own local authority.
+  if (!shared) await writeFile(siteRootFile, cert.cert, { mode: 0o600 });
+  let hnsRedirect: Awaited<ReturnType<typeof sharedLeaf>> | undefined;
+  if (shared) {
+    const leafRoot = await realpath(await mkdtemp(join(tempRoot, "pirate-svc-leaf-")));
+    t.after(() => rm(leafRoot, { recursive: true, force: true }));
+    hnsRedirect = await sharedLeaf(leafRoot, "DNS:" + shared.hnsHostname, shared.hnsHostname);
+  }
 
   const { draft, configuration } = await createAuthorizedWeb2Draft(origin, rpc.url);
 
@@ -767,7 +774,8 @@ process.on("SIGINT", stop);
 `,
     { mode: 0o700 },
   );
-  const fakeCaddyResolved = await realpath(fakeCaddyPath);
+  assert(!shared || process.env.PIRATE_CADDY_BINARY, "pinned_Caddy_required");
+  const fakeCaddyResolved = await realpath(shared ? process.env.PIRATE_CADDY_BINARY! : fakeCaddyPath);
   const fakeCaddySha256 = sha(await readFile(fakeCaddyResolved));
 
   const releaseFixture = await createWeb2ReleaseFixture({
@@ -965,6 +973,7 @@ if (cmd[0] === "info") {
     tls: { kind: "local-fixture-ca" },
     httpPort: publicHttpPort,
     httpsPort: publicHttpsPort,
+    ...(hnsRedirect ? { hnsRedirect } : {}),
   };
 
   const target = {
@@ -1034,6 +1043,8 @@ if (cmd[0] === "info") {
   let capturedPort: LinuxWeb2Installation | undefined;
   let cutoverHook: ((wizardDirectory: string) => Promise<void>) | undefined;
   let backendLoadHook: (() => Promise<void>) | undefined;
+  let ensMirrorOptions: Web2BootstrapInputs["communityEnsMirror"];
+  let wizardEnsMirror: Parameters<Web2BootstrapInputs["createWizard"]>[0]["ensMirror"];
 
   const makeBindingInputs = async (bindingPolicy = signedPolicy): Promise<{
     binding: Web2RuntimeBindingInputs;
@@ -1068,8 +1079,10 @@ if (cmd[0] === "info") {
     return {
       binding,
       ...(resumeRenewalCutover ? { resumeRenewalCutover } : {}),
+      ...(ensMirrorOptions ? { communityEnsMirror: ensMirrorOptions } : {}),
       closeControl,
-      createWizard: async ({ installation }): Promise<PairedOperatorRuntime> => {
+      createWizard: async ({ installation, ensMirror }): Promise<PairedOperatorRuntime> => {
+        wizardEnsMirror = ensMirror;
         capturedPort = installation;
         const server = createHttpServer((_req, res) => {
           res.writeHead(200, { "content-type": "application/json" });
@@ -1236,6 +1249,27 @@ export function installedExecutionPaths(release) {
     },
     signedPolicy,
     saveBackendPolicy,
+    origin,
+    siteCertificate: cert.cert,
+    siteRootFile,
+    hnsRedirect,
+    /** What the running service recorded in its own boot folder. */
+    async bootRecords(phase: string) {
+      const lock = JSON.parse(await readFile(join(controlDir, "active-web2-service.json"), "utf8"));
+      const rows = [];
+      for (const name of await readdir(controlDir)) {
+        if (!name.startsWith("service-boot-")) continue;
+        for (const file of await readdir(join(controlDir, name))) {
+          const row = JSON.parse(await readFile(join(controlDir, name, file), "utf8"));
+          if (row.phase === phase && row.operationId === lock.operationId) rows.push(row.facts);
+        }
+      }
+      return rows;
+    },
+    setEnsMirror: (options: typeof ensMirrorOptions) => {
+      ensMirrorOptions = options;
+    },
+    wizardEnsMirror: () => wizardEnsMirror,
     setBackendLoadHook: (hook: (() => Promise<void>) | undefined) => {
       backendLoadHook = hook;
     },
@@ -1707,5 +1741,224 @@ test(
       h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile),
     );
     await session.shutdownService();
+  },
+);
+
+// Ways the optional mirror could hurt the site or publish what nobody approved:
+// 1. A missing, exposed or swapped admission stops the whole service.
+// 2. Damaged or exposed mirror state stops the whole service.
+// 3. The service reports a fault but the overdue renewal still publishes.
+// 4. The Wizard opens the refused mirror a second time.
+// 5. A fault stays silent, or the mirror does not return after the repair.
+test(
+  "a faulty ENS admission or mirror state switches off only the mirror and the installed site still answers",
+  { timeout: 180000 },
+  async (t) => {
+    const h = await createServiceHarness(t);
+    const { communityId } = h.draft.enrollment;
+    const { installationId } = h.signedPolicy.body;
+    const folder = join(dirname(h.configurationFile), "ens");
+    await mkdir(folder, { mode: 0o700 });
+    const admissionFile = join(folder, "admission.json");
+    const rootCid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    const ipns = "k51qzi5uqu5dgjzqhjs5bljlzxk4xmj5qbpu8rlpt9lfqmvs9aqlwmgczp8ry0";
+    const receipt = {
+      schema: "pirate.listener-offline-check/1", canonicalOrigin: h.origin, expectedCommunityId: communityId,
+      sourceCommit: "c".repeat(40), rootCid, carSha256: "d".repeat(64), releaseManifestSha256: "e".repeat(64),
+    };
+    const record = (keyLabel: string) => JSON.stringify(h.releaseFixture.sign({
+      schema: "pirate.web2-ens-mirror-admission/1", installationId, canonicalOrigin: h.origin, receipt,
+      carFile: join(folder, "site.car"),
+      ensConfig: { rpcUrl: "https://ens-rpc.example", keyLabel, expectedIpns: ipns, allowCreate: false },
+    })) + "\n";
+    const approved = record("approved-listener"), swapped = record("another-listener");
+    await writeFile(admissionFile, approved, { mode: 0o600 });
+
+    // A publication that is two days old, so every healthy start must renew it.
+    const stateDir = join(h.wizardDir, "ens-mirror"), journal = join(stateDir, "web2-ens-mirror-original.json");
+    await mkdir(stateDir, { mode: 0o700 });
+    await writeFile(join(stateDir, "filebase-ipns.token"), "invented-token", { mode: 0o600 });
+    const overdue = JSON.stringify({
+      schema: "pirate.web2-ens-mirror-original/1", revision: 1, communityId, canonicalOrigin: h.origin, ens: "site.eth",
+      published: { ipns, rootCid, carSha256: receipt.carSha256, sourceCommit: receipt.sourceCommit,
+        publishedAt: Math.floor(Date.now() / 1000) - 2 * 86_400, ttlSeconds: 604_800 },
+      check: null,
+    });
+    let published = 0, ticked: ((outcome: string) => void) | undefined;
+    const refuse = async () => assert.fail("nothing here confirms a publication");
+    h.setEnsMirror({
+      admissionFile, canonicalIngress: { port: 443, caFile: "/unused" },
+      provider: { publishEnsListener: refuse, checkEnsContent: refuse,
+        async republishEnsListener() { published++; return { ipns, rootCid }; } },
+      clientBootstrapTransport: async () => Response.json({ schema: "pirate.community-client-config/1",
+        canonicalOrigin: h.origin, communityId, mirrors: [rootCid] }),
+      renewal: { onTick: (result) => ticked?.(result.outcome) },
+    });
+    await h.saveBackendPolicy(h.releaseFixture.sign({
+      ...h.signedPolicy.body, ensMirrorAdmissionSha256: sha(approved),
+      graph: { ...h.signedPolicy.body.graph,
+        applicationBindings: [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) }] },
+    }));
+
+    const notices: Record<string, unknown>[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    t.mock.method(process.stderr, "write", ((chunk: unknown, ...rest: never[]) => {
+      if (typeof chunk === "string" && chunk.includes('"event":"ens_mirror_')) {
+        notices.push(JSON.parse(chunk));
+        return true;
+      }
+      return write(chunk as string, ...rest);
+    }) as typeof process.stderr.write);
+
+    /** A visitor's own request through the public HTTPS listener. */
+    const visit = () => new Promise<number>((resolve, reject) => {
+      const call = httpsRequest(h.origin + "/?nonce=0x" + "1".repeat(64), { ca: h.siteCertificate, agent: false }, (reply) => {
+        reply.resume();
+        reply.on("end", () => resolve(reply.statusCode!));
+      });
+      call.on("error", reject);
+      call.end();
+    });
+    const launch = () => h.withRuntimeEnv(() => h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile));
+
+    const first = await launch();
+    let open: typeof first | undefined = first;
+    t.after(() => open?.shutdownService());
+    const summary = await h.getPort()!.prepare(h.draft);
+    h.setActivePlanMeta({
+      planId: summary.planId, generation: summary.binding.generation, durableScope: summary.binding.durableScope,
+      releaseArtifactDigest: summary.binding.releaseArtifactDigest, releaseSourceDigest: summary.binding.releaseSourceDigest,
+      targetDigest: h.targetDigestValue, hostFingerprint: h.hostFingerprint,
+    });
+    assert.equal((await h.getPort()!.apply({ planId: summary.planId, planDigest: summary.planDigest })).state, "running");
+    await first.shutdownService();
+    open = undefined;
+
+    const restart = async (label: string, reason: string | null, damage: () => Promise<unknown>) => {
+      await rm(admissionFile, { force: true });
+      await writeFile(admissionFile, approved, { mode: 0o600 });
+      await rm(journal, { force: true, recursive: true });
+      await writeFile(journal, overdue, { mode: 0o600 });
+      await chmod(stateDir, 0o700);
+      await damage();
+      notices.length = published = 0;
+      const tick = new Promise<string>((resolve) => { ticked = resolve; });
+      open = await launch();
+      assert.equal(await visit(), 200, label);
+      if (reason === null) {
+        assert.equal(await tick, "renewed", label);
+        assert.equal(published, 1, label);
+        assert(h.wizardEnsMirror(), label);
+        assert.deepEqual(notices, [], label);
+      } else {
+        // The healthy renewal starts at once, so this wait would show one.
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        assert.equal(published, 0, label);
+        if (reason === "web2_ens_mirror_original_missing") {
+          assert.deepEqual(notices, [{ level: "info", event: "ens_mirror_state_created", reason,
+            action: "confirm_publication_in_wizard" }], label);
+        } else {
+          assert.equal(h.wizardEnsMirror(), null, label);
+          assert.deepEqual(notices, [{ level: "error", event: "ens_mirror_disabled", reason,
+            action: "continue_without_ens_mirror" }], label);
+          assert.deepEqual(await h.bootRecords("ens-mirror-disabled"), [{ reason }], label);
+        }
+      }
+      await open.shutdownService();
+      open = undefined;
+      t.diagnostic(`${label}: site 200, ENS ${reason ?? "renewed"}`);
+    };
+
+    await restart("healthy", null, async () => {});
+    await restart("swapped admission", "web2_ens_mirror_admission_digest_mismatch", () => writeFile(admissionFile, swapped));
+    await restart("missing admission", "ENOENT", () => rm(admissionFile));
+    await restart("admission mode 0644", "backend_private_file_required", () => chmod(admissionFile, 0o644));
+    await restart("damaged admission", "web2_ens_mirror_admission_digest_mismatch", () => writeFile(admissionFile, "{"));
+    await restart("damaged state", "web2_ens_mirror_original_changed", () => writeFile(journal, "{"));
+    assert.equal(await readFile(journal, "utf8"), "{", "the damaged state stays for the operator");
+    await restart("state mode 0644", "web2_ens_mirror_original_unreadable", () => chmod(journal, 0o644));
+    await restart("state is a folder", "web2_ens_mirror_original_unreadable", async () => {
+      await rm(journal);
+      await mkdir(journal);
+    });
+    await restart("state folder mode 0755", "backend_private_directory_required", () => chmod(stateDir, 0o755));
+    await restart("missing state", "web2_ens_mirror_original_missing", () => rm(journal));
+    assert.equal((await lstat(journal)).mode & 0o777, 0o600);
+    await restart("repaired", null, async () => {});
+  },
+);
+
+// Every start checks the whole signed policy again before the ingress starts.
+// 1. One of those checks still requires a sound redirect leaf and stops the site.
+// 2. The site answers, but nobody learns that the second name is gone.
+// 3. The name does not come back after the repair without a new approval.
+test(
+  "a faulty redirect certificate costs only that name through a complete service start",
+  { timeout: 180000 },
+  async (t) => {
+    const h = await createServiceHarness(t, { hnsHostname: "club.18p" });
+    const leaf = h.hnsRedirect!, name = leaf.hnsHostname, port = Number(new URL(h.origin).port);
+    const cert = await readFile(leaf.tlsCertFile), key = await readFile(leaf.tlsKeyFile);
+    const notices: Record<string, unknown>[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    t.mock.method(process.stderr, "write", ((chunk: unknown, ...rest: never[]) => {
+      if (typeof chunk === "string" && chunk.includes('"event":"hns_redirect_')) notices.push(JSON.parse(chunk));
+      return write(chunk as string, ...rest);
+    }) as typeof process.stderr.write);
+    const visit = (servername: string, ca: Buffer, path: string) => new Promise<number>((resolve, reject) => {
+      const call = httpsRequest({ hostname: "127.0.0.1", port, servername, ca, path, agent: false,
+        headers: { Host: `${servername}:${port}` } }, (reply) => {
+        reply.resume();
+        reply.on("end", () => resolve(reply.statusCode!));
+      });
+      call.on("error", reject);
+      call.end();
+    });
+    let open: Awaited<ReturnType<typeof h.serviceMod.launchWeb2LocalInstallation>> | undefined;
+    t.after(() => open?.shutdownService());
+    const start = async () => {
+      open = await h.withRuntimeEnv(() => h.serviceMod.launchWeb2LocalInstallation(h.config, h.configurationFile));
+    };
+    const stop = async () => {
+      await open!.shutdownService();
+      open = undefined;
+    };
+    await start();
+    const summary = await h.getPort()!.prepare(h.draft);
+    h.setActivePlanMeta({
+      planId: summary.planId, generation: summary.binding.generation, durableScope: summary.binding.durableScope,
+      releaseArtifactDigest: summary.binding.releaseArtifactDigest, releaseSourceDigest: summary.binding.releaseSourceDigest,
+      targetDigest: h.targetDigestValue, hostFingerprint: h.hostFingerprint,
+    });
+    assert.equal((await h.getPort()!.apply({ planId: summary.planId, planDigest: summary.planDigest })).state, "running");
+    await stop();
+
+    const restart = async (label: string, reason: string | null, damage: () => Promise<unknown>) => {
+      for (const [file, bytes] of [[leaf.tlsCertFile, cert], [leaf.tlsKeyFile, key]] as const) {
+        await writeFile(file, bytes, { mode: 0o600 });
+        await chmod(file, 0o600);
+      }
+      await damage();
+      notices.length = 0;
+      await start();
+      assert.equal(await visit("community.test", await readFile(h.siteRootFile), "/?nonce=0x" + "1".repeat(64)), 200, label);
+      const records = await h.bootRecords("public-ingress-redirect-disabled");
+      if (reason === null) {
+        assert.equal(await visit(name, cert, "/"), 302, label);
+        assert.deepEqual([notices, records], [[], []], label);
+      } else {
+        await assert.rejects(visit(name, cert, "/"), /alert|ECONNRESET/i, label);
+        assert.deepEqual(notices, [{ level: "error", event: "hns_redirect_disabled", hnsHostname: name, reason,
+          action: "continue_without_redirect" }], label);
+        assert.deepEqual(records, [{ hnsHostname: name, reason }], label);
+      }
+      await stop();
+      t.diagnostic(`${label}: site 200, redirect ${reason ?? "302"}`);
+    };
+    await restart("healthy", null, async () => {});
+    await restart("damaged certificate", "hns_tls_cert_changed", () => writeFile(leaf.tlsCertFile, "damaged"));
+    await restart("missing key", "ENOENT", () => rm(leaf.tlsKeyFile));
+    await restart("exposed key", "backend_private_file_required", () => chmod(leaf.tlsKeyFile, 0o644));
+    await restart("repaired", null, async () => {});
   },
 );

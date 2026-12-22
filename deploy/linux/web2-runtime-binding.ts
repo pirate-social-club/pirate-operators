@@ -152,6 +152,9 @@ export interface Web2RuntimeBindingPolicy {
   liveClient?: Web2BeeSelection;
   /** Optional opt-in same-origin `.pirate` names claim proxy policy. */
   pirateNames?: Web2PirateNamesPolicySelection;
+  /** Optional SHA-256 of the exact ENS mirror admission file. A file with other
+   * bytes is refused by provisioning and switches the mirror off at a start. */
+  ensMirrorAdmissionSha256?: string;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -328,14 +331,17 @@ export function requireQuicknetPublisher(
 
 /** Refuse a signed host policy whose opt-in features this release cannot run.
  * An in-place upgrade checks this before stopping the running generation, so
- * its control service cannot refuse the same policy afterwards. */
+ * its control service cannot refuse the same policy afterwards. Only a start of
+ * an installed policy passes "restart", because a faulty redirect leaf must
+ * not stop the site then. */
 export async function validateWeb2PolicyFeatures(
   policy: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
   archivePlan?: Buffer,
+  redirectLeaf: "required" | "restart" = "required",
 ) {
   if (policy.ingress && Object.hasOwn(policy.ingress, "hnsRedirect")) {
-    await verifySharedBinding(publicIngressFrom(policy.ingress), policy);
+    await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
   }
   policyMaintenance(policy);
   validateLiveTarget(policy);
@@ -644,7 +650,7 @@ export async function createWeb2RuntimeBinder(
   );
   assert(!policy.graph.secretBindings.some(x=>ownerBindingNames.includes(x.name)) &&
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
-  await validateWeb2PolicyFeatures(policy, bootstrap);
+  await validateWeb2PolicyFeatures(policy, bootstrap, undefined, "restart");
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");

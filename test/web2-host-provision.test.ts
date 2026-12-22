@@ -619,8 +619,85 @@ test("shared ingress is proved before signing and bound through the installed ba
     ...cfg, canonicalIngress: { ...cfg.canonicalIngress, port: 8443 },
   }), /shared_ingress_binding_changed/);
   await writeFile(h.tlsCertFile, await readFile((await sharedLeaf(f.privateRoot)).tlsCertFile));
-  await assert.rejects(validateProductionWeb2BootstrapConfiguration(cfg), /hns_tls_cert_changed/);
+  // Preparing refuses a leaf that a restart of the installed site only reports.
+  const other = structuredClone(f.config);
+  other.directories.provisionStateDirectory += "-again";
+  await f.writeConfig(other);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /hns_tls_cert_changed/);
+  const report = t.mock.method(process.stderr, "write", () => true);
+  assert.deepEqual((await validateProductionWeb2BootstrapConfiguration(cfg)).bindingPolicy, bindingPolicy);
+  await rm(tlsDir, { recursive: true });
+  assert.deepEqual((await validateProductionWeb2BootstrapConfiguration(cfg)).bindingPolicy, bindingPolicy);
+  const reasons = report.mock.calls.map(call => JSON.parse(String(call.arguments[0])).reason);
+  report.mock.restore();
+  assert.deepEqual(reasons, ["hns_tls_cert_changed", "ENOENT"]);
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration({ ...cfg, wizardDirectory: tlsDir }), /shared_ingress_tls_exposed/);
   t.diagnostic("Validated shared ingress target " + digest);
+});
+
+test("the commitment names the exact ENS admission beside a shared HNS redirect, and a swapped file is refused before signing", async (t) => {
+  const f = await createProvisionFixture(t), policy = f.config.bindingPolicyBody;
+  const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi", folder = join(f.root, "ens");
+  await mkdir(folder, { mode: 0o700 });
+  const file = join(folder, "admission.json");
+  const record = (keyLabel: string) => JSON.stringify(signRecord({
+    schema: "pirate.web2-ens-mirror-admission/1", installationId: f.config.installationId, canonicalOrigin: policy.origin,
+    receipt: { schema: "pirate.listener-offline-check/1", canonicalOrigin: policy.origin, expectedCommunityId: "0x" + "1".repeat(64),
+      sourceCommit: "c".repeat(40), rootCid: cid, carSha256: "d".repeat(64), releaseManifestSha256: "e".repeat(64) },
+    carFile: join(folder, "site.car"),
+    ensConfig: { rpcUrl: "https://ens-rpc.example", keyLabel, allowCreate: true },
+  }, f.issuer.trust, f.issuer.privateKey));
+  const approved = record("approved-listener"), swapped = record("another-listener");
+  const put = async (text: string, mode = 0o600) => {
+    await rm(file, { force: true });
+    await writeFile(file, text, { mode });
+    await chmod(file, mode);
+  };
+  f.config.tls.canonicalIngressPort = 443;
+  policy.ingress = { ...policy.ingress, httpPort: 80, httpsPort: 443, hnsRedirect: await sharedLeaf(f.root),
+    tls: { kind: "public-acme", directory: "https://acme.example/directory" } };
+  f.config.ensMirrorAdmissionFile = file;
+  const state = f.config.directories.provisionStateDirectory;
+  const refused = async (reason: string) => {
+    await f.writeConfig();
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), { message: reason });
+    await assert.rejects(lstat(state), { code: "ENOENT" });
+  };
+  await put(approved);
+  await refused("web2_provision_ens_mirror_admission_digest_required");
+  policy.ensMirrorAdmissionSha256 = SHA(approved);
+  await put(swapped);
+  await refused("web2_provision_ens_mirror_admission_changed");
+
+  await put(approved);
+  await f.writeConfig();
+  const attemptId = "both-names";
+  const { commitmentDigest } = await runWeb2HostProvision(f.configPath, "prepare", { attemptId }) as { commitmentDigest: string };
+  const provision = (sign = true) => runWeb2HostProvision(f.configPath, "provision", { attemptId,
+    collectSignature: async req => sign ? signRecord(req.body, f.issuer.trust, f.issuer.privateKey) : assert.fail("signed too early") });
+  for (const [damage, reason] of [[() => put(swapped), "changed"], [() => rm(file), "invalid"], [() => put(approved, 0o644), "invalid"]] as const) {
+    await damage();
+    await assert.rejects(provision(false), { message: "web2_provision_ens_mirror_admission_" + reason });
+  }
+  // Naming the other file in the policy is another commitment.
+  await put(swapped);
+  await f.writeConfig({ ...f.config, bindingPolicyBody: { ...policy, ensMirrorAdmissionSha256: SHA(swapped) } });
+  await assert.rejects(provision(false), /web2_provision_prior_commitment_mismatch/);
+
+  await put(approved);
+  await f.writeConfig();
+  const { receipt } = await provision() as { receipt: { commitmentDigest: string } };
+  assert.equal(receipt.commitmentDigest, commitmentDigest);
+  const backend = await readPrivateJSON<unknown>(join(f.config.directories.serviceDirectory, "service-secrets", "backend.json"));
+  // The start's own check accepts every later fault, also beside the redirect.
+  for (const damage of [() => put(approved), () => put(swapped), () => put(approved, 0o644), () => rm(file),
+    () => symlink(join(folder, "nowhere"), file)]) {
+    await damage();
+    const { cfg, bindingPolicy } = await validateProductionWeb2BootstrapConfiguration(backend);
+    assert.equal(cfg.ensMirrorAdmissionFile, file);
+    assert.equal(bindingPolicy.ensMirrorAdmissionSha256, SHA(approved));
+    assert.deepEqual(bindingPolicy.ingress.hnsRedirect, policy.ingress.hnsRedirect);
+  }
 });
 
 test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {

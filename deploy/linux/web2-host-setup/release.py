@@ -145,6 +145,8 @@ class ReleaseSteps(Record):
         require(not os.path.lexists(self.release), "release_already_installed", path=str(self.release))
         for port in (80, 443, *self.c["ports"].values()):
             require(self.h.port_free(port), "port_in_use", port=port)
+        # With a Handshake name, the release gives Caddy no capability.
+        require("hnsHostname" not in self.c or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
 
@@ -154,7 +156,8 @@ class ReleaseSteps(Record):
                      "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer"):
             self.directory(self.state / name)
         self.directory(self.release.parent)
-        for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing"):
+        for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",
+                     *(["redirect"] if "hnsHostname" in self.c else [])):
             self.directory(self.keys / name)
         self.write(self.state / "inputs/ingress-ca.pem", b"".join(Path(p).read_bytes() for p in self.h.roots), owned=True)
         entry = self.h.tmpfiles / f"pirate-web2-{self.id}.conf"

@@ -14,12 +14,12 @@ import {
   type Web2EnsMirrorConfig,
   type Web2EnsMirrorSetup,
 } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
-import { exact, insist, object, text } from "../../packages/community/common.ts";
+import { CommunityError, exact, insist, object, text } from "../../packages/community/common.ts";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
+import { hash, privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
 import { filebaseIpnsCredential } from "./filebase-ipns-credential.ts";
 import {
-  readPrivateJSON,
+  readPrivateBytes,
   verifyRecord,
   type SignedRecord,
   type TrustAnchor,
@@ -107,18 +107,29 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
   trust: TrustAnchor;
   installationId: string;
   canonicalOrigin: string;
+  /** SHA-256 of the exact file bytes that the host's signed policy names. */
+  expectedSha256?: string;
 }): Promise<Web2EnsMirrorAdmission | null> {
-  let signed: SignedRecord<unknown>;
+  let bytes: Buffer;
   try {
-    signed = await readPrivateJSON<SignedRecord<unknown>>(
-      input.admissionFile,
-      MAX_ADMISSION_BYTES,
-    );
+    bytes = await readPrivateBytes(input.admissionFile, MAX_ADMISSION_BYTES);
   } catch (error) {
     if (input.optional && (error as NodeJS.ErrnoException).code === "ENOENT") {
       return null;
     }
     throw error;
+  }
+  // A valid record that this host signed for another purpose is still refused.
+  insist(
+    input.expectedSha256 === undefined || hash(bytes) === input.expectedSha256,
+    "web2_ens_mirror_admission_digest_mismatch",
+    409,
+  );
+  let signed: SignedRecord<unknown>;
+  try {
+    signed = JSON.parse(bytes.toString("utf8")) as SignedRecord<unknown>;
+  } catch {
+    throw new CommunityError("web2_ens_mirror_admission_unreadable", 409);
   }
   const verified = verifyRecord(signed, input.trust);
   return validateWeb2EnsMirrorAdmission(verified, {
@@ -130,12 +141,22 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all
  * existing mirrors from priorPolicy.graph (and any active runtime mirrors if
  * supplied) and appends the checked immutable rootCid through
- * deriveWeb2SuccessorInputs without mutating signed releases. */
+ * deriveWeb2SuccessorInputs without mutating signed releases. A prior policy
+ * that names its admission file needs the digest of the new file, because the
+ * inherited one would switch the mirror off. */
 export function deriveWeb2EnsMirrorSuccessorInputs(
   baseInputs: Omit<Parameters<typeof deriveWeb2SuccessorInputs>[0], "mirrors">,
   admission: Web2EnsMirrorAdmission,
   activeMirrors: readonly string[] = [],
+  admissionSha256?: string,
 ) {
+  insist(
+    admissionSha256 === undefined
+      ? baseInputs.priorPolicy.ensMirrorAdmissionSha256 === undefined
+      : /^[a-f0-9]{64}$/.test(admissionSha256),
+    "web2_ens_mirror_admission_digest_required",
+    409,
+  );
   const verified = validateWeb2EnsMirrorAdmission(admission, {
     installationId: baseInputs.priorPolicy.installationId,
     canonicalOrigin: baseInputs.priorPolicy.origin,
@@ -154,10 +175,13 @@ export function deriveWeb2EnsMirrorSuccessorInputs(
     [existingMirrors, activeMirrors],
     verified.receipt.rootCid,
   );
-  return deriveWeb2SuccessorInputs({
+  const derived = deriveWeb2SuccessorInputs({
     ...baseInputs,
     mirrors,
   });
+  if (admissionSha256 !== undefined)
+    derived.successorPolicyBody.ensMirrorAdmissionSha256 = admissionSha256;
+  return derived;
 }
 
 function createCanonicalClientBootstrapTransport(input: {
@@ -242,13 +266,18 @@ export async function openProductionWeb2EnsMirror(input: {
   renewal?: EnsMirrorRenewalSchedulerOptions;
 }): Promise<Web2EnsMirrorSetup | undefined> {
   await input.lease.assertHeld();
-  const explicit = input.admissionFile !== undefined;
+  // The signed policy outranks the unsigned path. Removing the path does not
+  // make a named admission optional.
+  const expectedSha256 = input.bindingPolicy.ensMirrorAdmissionSha256;
+  const explicit =
+    input.admissionFile !== undefined || expectedSha256 !== undefined;
   const admissionFile =
     input.admissionFile ??
     join(input.wizardDirectory, DEFAULT_ENS_MIRROR_ADMISSION_FILENAME);
   const admission = await readSignedWeb2EnsMirrorAdmission({
     admissionFile,
     optional: !explicit,
+    expectedSha256,
     trust: input.trust,
     installationId: input.installationId,
     canonicalOrigin: input.bindingPolicy.origin,
@@ -298,10 +327,13 @@ export async function openProductionWeb2EnsMirror(input: {
     },
     ensConfig: admission.ensConfig,
     mirrorAdmission,
+    onEmptyState: () => reportEnsMirror("info", "ens_mirror_state_created",
+      "web2_ens_mirror_original_missing", "confirm_publication_in_wizard"),
     async verifyAdmission() {
       const current = await readSignedWeb2EnsMirrorAdmission({
         admissionFile,
         optional: false,
+        expectedSha256,
         trust: input.trust,
         installationId: input.installationId,
         canonicalOrigin: input.bindingPolicy.origin,
@@ -332,6 +364,40 @@ export async function openProductionWeb2EnsMirror(input: {
   });
 }
 
+/** One line for the service journal. A fault's text can contain a path, so only
+ * a fixed code is reported. */
+function reportEnsMirror(level: string, event: string, reason: string, action: string) {
+  process.stderr.write(JSON.stringify({ level, event, reason, action }) + "\n");
+}
+
+function ensMirrorFaultReason(error: unknown): string {
+  const { message, code } = error as { message?: unknown; code?: unknown };
+  // Assertion messages carry extra lines after their code.
+  const named = typeof message === "string"
+    ? /^[a-z][a-z0-9]*_[a-z0-9_]+(?=[:\s]|$)/.exec(message)?.[0] : undefined;
+  return named ?? (typeof code === "string" && /^[A-Z][A-Z0-9_]+$/.test(code)
+    ? code : "ens_mirror_unavailable");
+}
+
+/** The mirror is additive. A fault in its admission or its own state switches
+ * only the mirror off: nothing is published, and the site still starts. A lost
+ * lease is not such a fault, so it still stops the caller. */
+export async function openWeb2EnsMirrorOrDisable(
+  input: Parameters<typeof openProductionWeb2EnsMirror>[0],
+): Promise<Web2EnsMirrorSetup | undefined> {
+  try {
+    return await openProductionWeb2EnsMirror(input);
+  } catch (error) {
+    await input.lease.assertHeld();
+    const reason = ensMirrorFaultReason(error);
+    reportEnsMirror("error", "ens_mirror_disabled", reason, "continue_without_ens_mirror");
+    // Kept for the host inspection. The mirror never stops the site, so a
+    // record that cannot be written is left to the journal line above.
+    await input.lease.record("ens-mirror-disabled", { reason }).catch(() => input.lease.assertHeld());
+    return undefined;
+  }
+}
+
 export interface CommunityPackageEnsMirror {
   admissionFile?: string;
   canonicalIngress: { port: number; caFile: string };
@@ -356,7 +422,7 @@ export async function openInstalledCommunityEnsMirror(
     "web2_ens_mirror_admission_pin_mismatch",
     403,
   );
-  const setup = await openProductionWeb2EnsMirror({
+  const setup = await openWeb2EnsMirrorOrDisable({
     wizardDirectory,
     ...(options.admissionFile ? { admissionFile: options.admissionFile } : {}),
     trust: binding.trust,

@@ -146,7 +146,7 @@ These rules hold for every operator command below.
 - Input files are regular files with one link and mode `0600`, in folders with mode `0700`, given by absolute path without links.
 - A name that ends in `_SHA256` is the plain `sha256sum` of the file with the same name. Take it from the review record, not from the copy you are about to use.
 - A `canonicalDigest` is another value, printed by `harness/launch-digest.ts record`, with `0x` in front.
-- Exit code 0 is the only success. An error is one line, `{"error":"<code>"}`.
+- Exit code 0 is the only success. Most commands print one JSON line, `{"error":"<code>"}`, on stderr or stdout; `harness/launch-contracts.ts` and `harness/megaeth/deploy-community-activation.ts` print a bare text code (for example `launch_contract_usage`), and `harness/managed-registration-cli.ts` prints `{"ok":false,"error":"<code>"}`.
 - Send output to a private folder of its own. Never send it into a `stateDir`, because the shell empties the file before the command starts.
 
 Most names in the commands are explained where they first appear. These are not, so set them when you reach their step. Give files by absolute path in your private folder. A file that a command writes must not exist yet.
@@ -301,7 +301,7 @@ TERMS_ARGS=(--terms "$STEP_TERMS" --terms-sha256 "$STEP_TERMS_SHA256")
 node harness/launch-contracts.ts --action stock-command "${FIXED[@]}" "${TERMS_ARGS[@]}"
 ```
 
-Run the command that this prints. It is a dry run and saves `stock-plan.json` in `stateDirectory`. The reviewer approves the SHA-256 of that file, `STOCK_PLAN_SHA256`. The one plan serves both steps. Then run these four with `STEP` as `learning`. `prepare` prints `OPERATION_DIGEST`. The reviewer runs `review` and approves the `REVIEW_DIGEST` it prints.
+This prints a JSON object; run the command in its `invocation` field. It is a dry run and saves `stock-plan.json` in `stateDirectory`. The reviewer approves the SHA-256 of that file, `STOCK_PLAN_SHA256`. The one plan serves both steps. Then run these four with `STEP` as `learning`. `prepare` prints `OPERATION_DIGEST`. The reviewer runs `review` and approves the `REVIEW_DIGEST` it prints.
 
 ```sh
 STEP_ARGS=(--step "$STEP" "${FIXED[@]}" "${TERMS_ARGS[@]}" --plan "$STOCK_PLAN" --plan-sha256 "$STOCK_PLAN_SHA256")
@@ -373,6 +373,51 @@ Write `choices.json` beside the program. Leave out the activities you do not wan
 ```
 
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
+
+A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
+
+| Optional field | Meaning |
+| --- | --- |
+| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. Choose it before the first run, and [open the low ports](#open-the-low-ports-for-a-handshake-name) first. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
+
+### Open the low ports for a Handshake name
+
+Only with `hnsHostname`. The release takes every capability away from Caddy when it serves two names, so ordinary accounts must be allowed to listen on ports 80 and 443. Ubuntu normally reserves every port below 1024. Setup never changes this itself. It stops with `hns_unprivileged_ports_required` before it makes any key.
+
+The floor of 80 is host-wide, which is acceptable on a server used for this site alone. It covers the whole network namespace, not one program. Every account on the server, and every container that uses the host network, can then listen on any free port from 80 up. SSH on port 22 stays reserved. The administrator first looks for other accounts, containers and existing settings.
+
+```sh
+getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }'
+if command -v docker >/dev/null; then sudo docker ps --format '{{.Names}} {{.Networks}}'; fi
+grep -rs ip_unprivileged_port_start /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d || echo no_existing_setting
+cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+```
+
+If another tenant or an unknown service is there, stop and use another server. A current value of 80 or lower is already enough. Never raise it. The next block writes one file only when the value is above 80, and keeps the old value for the way back.
+
+```sh
+FLOOR_FILE=/etc/sysctl.d/60-pirate-hns-ports.conf
+FLOOR="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
+if [ "$FLOOR" -gt 80 ]; then
+  printf '%s\n' "$FLOOR" > "$HOME/port-floor-before"
+  printf 'net.ipv4.ip_unprivileged_port_start = 80\n' | sudo tee "$FLOOR_FILE"
+  sudo sysctl -p "$FLOOR_FILE"
+else
+  echo floor_already_low_enough
+fi
+cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+```
+
+The last line must be 80 or lower. Read it again after [the reboot check](#check-a-reboot), because a later file in `/etc/sysctl.d` can override this one. If the value is above 80 after a reboot, the site still starts and only the Handshake name is off. The host inspection then shows `names.hnsRedirect` as `disabled` with the reason `shared_ingress_unprivileged_port_start`. Set the floor again and restart the service. That needs no new approval.
+
+To undo it, remove the file and put the old value back. The Handshake name is then off from the next start of the service.
+
+```sh
+sudo rm /etc/sysctl.d/60-pirate-hns-ports.conf
+sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$(cat "$HOME/port-floor-before")"
+```
+
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
@@ -464,12 +509,15 @@ Each state password is a new random text of at least 32 characters. If one is lo
 
 ### Recognition catalog
 
-Create this in the ACRCloud console for this site alone.
+The `service_operator`, who holds the ACRCloud account, creates a new project and an empty bucket in the ACRCloud console for this installation alone. Do this before [the catalog capture](#journal-values-and-catalog-evidence).
 
 1. Use an account in the region of `https://api-v2.acrcloud.com` or `https://us-api-v2.acrcloud.com`. That address is `catalogOrigin`.
 2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`.
 3. Create one project for audio identification in the same account and region, with that bucket and no other. Its number is `projectId` and its host is `identifyHost`. Wait until the console shows the project, bucket and index as ready.
 4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload files, under the names in the table above.
+5. Before the capture, confirm in the console that the bucket holds 0 tracks. The reviewer confirms that no existing installation uses this pair of `projectId` and `bucketId`.
+
+Keep only the public values in the launch record: `projectId`, `bucketId`, `identifyHost` and `catalogOrigin`, and later `accessKeySha256`, which [a command calculates in memory](#journal-values-and-catalog-evidence). Never write the access key itself to a file on disk.
 
 ACRCloud cannot show every outside writer to a catalog, so the product alone cannot prove that nobody else writes to it. Use a dedicated project for each site, and have the reviewer sign the list of people and systems that hold access.
 
@@ -701,6 +749,8 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 }
 ```
 
+These commands need no `TMPDIR`. Without one, `enrollment-bootstrap.ts` makes a private `0700` folder in `/tmp` and removes it at the end. If you do set `TMPDIR`, use a private `0700` folder outside any Git repository. On `fead22cc` you must set it (`mkdir -m 0700 -p "$WORK/tmp" && export TMPDIR="$WORK/tmp"`), because that release refuses with `operator_environment_required` when it is unset.
+
 ```sh
 node harness/launch-safe-block.ts prompt --rpc "$RPC"
 node harness/enrollment-bootstrap.ts plan "$BOOTSTRAP_REQUEST"
@@ -744,7 +794,7 @@ Do not copy the published value without the independent one, because then the ch
   "moderationSigner": "<moderationSigner address from role-identities.json>",
   "recognition": "<the recognition profile object from step 4>",
   "controller": "<controller wallet address>",
-  "publishingWindow": { "validFrom": 1800000000, "expiresAt": 2115360000 },
+  "publishingWindow": { "validFrom": 1797900000, "expiresAt": 2113260000 },
   "funding": { "publisherMinimumWei": "10000000000000000" },
   "learning": {
     "contract": "<Learning address from launch-contracts-result.json>",
@@ -764,12 +814,14 @@ Do not copy the published value without the independent one, because then the ch
       "publicityText": "The recording stays private.",
       "admission": "admitted"
     },
-    "ownerWindow": { "validFromSeconds": 1800000000, "expiresAtSeconds": 2115360000 }
+    "ownerWindow": { "validFromSeconds": 1797900000, "expiresAtSeconds": 2113260000 }
   }
 }
 ```
 
-Where the example shows a text for `policy`, `recognition` or `source`, put the object itself. Use `inputs-trust.json` for `managedInputsTrust`, not the service issuer’s record. `validFrom` is a time in seconds that has passed, and `expiresAt` is exactly `315360000` later. Use the same two dates in the terms below and in `ownerWindow`. The consent text must contain the publicity text word for word. The sample texts only show the form, so the owner writes the real ones. For Live, add the section in [Prepare Live](BARE-SERVER-REFERENCE.md#prepare-live). For Rewards, add the one in [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards).
+Where the example shows a text for `policy`, `recognition` or `source`, put the object itself. Use `inputs-trust.json` for `managedInputsTrust`, not the service issuer’s record. `validFrom` is a time in seconds that must be in the past when you run the command, or it is refused. `date +%s` prints the current time, so take 60 less than that. `expiresAt` is exactly `315360000` later. Use the same two dates in the terms below and in `ownerWindow`. The consent text must contain the publicity text word for word. The sample texts only show the form, so the owner writes the real ones. For Live, add the section in [Prepare Live](BARE-SERVER-REFERENCE.md#prepare-live). For Rewards, add the one in [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards).
+
+For an ENS mirror, add `"mirrors": ["<rootCid of the listener receipt>"]`. It takes 1 to 16 CIDs without `ipfs://`, and it must include that `rootCid` when `ensMirrorAdmissionFile` is set.
 
 Write the publishing terms now too, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
 
@@ -780,8 +832,8 @@ Write the publishing terms now too, as `TERMS`, and have the owner and reviewer 
     "songs": 10, "pinAdds": 100, "pinBytes": "1073741824",
     "recognitionRequests": 50, "postFeeWei": "10000000000000000"
   },
-  "validFrom": 1800000000,
-  "expiresAt": 2115360000,
+  "validFrom": 1797900000,
+  "expiresAt": 2113260000,
   "requestCap": 25,
   "quotas": { "service": 1000, "community": 1000 }
 }
@@ -821,7 +873,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 }
 ```
 
-Those are two more fields of the same object in `choices.json`. Change nothing else there, because setup refuses changed choices.
+Those are two more fields of the same object in `choices.json`. For an ENS mirror, add `ensMirrorAdmissionFile` too. Change nothing else there, because setup refuses changed choices.
 
 Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
 
@@ -1025,7 +1077,7 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
    Run `plan` only after `prompt_allowed`, because it needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
 
-3. The operator arms once.
+3. The operator arms once. As in step 4, `arm-service` and `disarm` need `TMPDIR` only on `fead22cc`, where they refuse with `operator_environment_required` without it.
 
    ```sh
    node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
@@ -1084,7 +1136,7 @@ node harness/launch-registration-export.ts --confirmation included \
   --output "$REGISTRATION_ORIGINAL"
 ```
 
-The output is a new `.json` file. `rpcOrigin` must be your chain endpoint. `registration_export_observation_changed` can mean that the Wizard has not recorded the registration yet. Wait a minute, make a new copy and try again, up to five times. On `586a9e81` leave out `--confirmation included`.
+The output is a new `.json` file. Run this export before approval 4 changes the on-chain configuration; once approval 4 has activated, it refuses with `install_current_authority_changed`. `rpcOrigin` must be your chain endpoint. `registration_export_observation_changed` can mean that the Wizard has not recorded the registration yet. Wait a minute, make a new copy and try again, up to five times. On `586a9e81` leave out `--confirmation included`.
 
 ### Sign the registration
 
@@ -1216,7 +1268,9 @@ write_config "0x$(printf '0%.0s' {1..64})" > "$CONFIG"
 
 ### Prove that nobody else writes to the catalog
 
-`OTHER_CATALOGS` is a file with `{"otherCatalogs": []}`. If another site in the same Cloudflare account has a recognition Worker, list it as `{"worker", "projectId", "bucketId"}`, and the reviewer confirms it.
+First confirm again that the `service_operator` created the project and bucket for this installation alone, as in [Recognition catalog](#recognition-catalog), and that the bucket still holds 0 tracks. Its pair of `projectId` and `bucketId` must not appear in `OTHER_CATALOGS`. If it does, stop and create a new project and bucket.
+
+`OTHER_CATALOGS` is a file with `{"otherCatalogs": []}`. If another site in the same Cloudflare account has a recognition Worker, list it as `{"worker", "projectId", "bucketId"}`, and the reviewer confirms it. If `launch-evidence-capture.ts inventory` finds an unlisted Worker holding the catalog token or an unexpected producer or consumer on this installation’s queue, it refuses with `journal_values_other_writer`, writes no output file, and does not name which Worker or queue caused the refusal.
 
 ```sh
 write_custody() {
@@ -1535,7 +1589,7 @@ These times come from one run in an isolated Ubuntu 24.04 virtual machine on 22 
 | Wait | Time in the virtual machine | Act when |
 | --- | --- | --- |
 | Clean reboot until the page answers | 19 seconds | After 5 minutes, read the journal |
-| Crash of the service until the page answers | 6 seconds once and 28 seconds once. systemd waits 5 of them. The reason for the longer time is not known | After 5 minutes |
+| Crash of the service until the page answers | 6 seconds once and 28 seconds once. systemd waits 5 of them. The reason for the longer time is not known. Six more crashes on `fead22cc` recovered in 5.6 to 6.1 seconds. | After 5 minutes |
 | Crash of the key agent until it runs again | 6 seconds. The service stayed active | After 5 minutes |
 | Forced reset until the page answers | At most 11 seconds | After 5 minutes |
 

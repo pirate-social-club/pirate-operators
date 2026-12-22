@@ -7,17 +7,21 @@
 | No redirect in the signed policy | Preserve the original ingress object, target digest and Caddyfile bytes. The standalone entrance remains separate. |
 | Added, removed or edited redirect after signing | Reject the record or the changed installation target. Never read a second redirect policy from the environment. |
 | Missing field, unknown option, alias, loop, wildcard, IP literal, invalid DNS label, wrong public port or Caddy substitution | Reject before rendering or signing. Only the Web2 origin supplies the destination. |
-| Public HTTP or HTTPS moved from 80 or 443, incompatible unprivileged port threshold, or either listener missing | Reject the selection or fail startup. Confirm both TCP listeners belong to the child. |
+| Public HTTP or HTTPS moved from 80 or 443, or either listener missing | Reject the selection, or start Web2 without the redirect. Confirm both TCP listeners belong to the child. |
+| Unprivileged port floor above 80 | Setup refuses a new selection with `hns_unprivileged_ports_required`. At a start, report `hns_redirect_disabled` and start Web2 alone with the unit's `CAP_NET_BIND_SERVICE`. Never change the floor. |
+| Caddy exits early, or anything else fails after it began with both names | Prove that the child is gone, then start Web2 without the redirect exactly once. A refused authority check or uncertain custody starts nothing. |
 | Redirect directory equals, contains or sits inside a protected path, including through an alias | Reject before signing and recheck the available roots at boot. |
 | Valid mixed-case Host or wrong authority | Accept DNS case differences only. Preserve the exact port and SNI checks. Only Web2 upgrades from HTTP. |
 | Path traversal, path alias, symlink, hard link, exposed private key permissions or container access to the redirect key | Refuse the unsafe selection. Keep private material out of retained configuration and evidence. |
-| Wrong certificate file digest, CA, expired or premature leaf, inadequate remaining life, extra name, wrong SAN, wrong SPKI or mismatched key | Refuse before signing and before starting Caddy. A second SPKI cannot authorize different certificate bytes. |
+| Wrong certificate file digest, CA, expired or premature leaf, inadequate remaining life, extra name, wrong SAN, wrong SPKI or mismatched key | Refuse before signing. At a start, never serve it: report `hns_redirect_disabled` and start Web2 without the redirect. A second SPKI cannot authorize different certificate bytes. |
+| Missing, unreadable, exposed or damaged leaf, key or redirect directory at a start, or a failed redirect readback | Report `hns_redirect_disabled` and start Web2 without the redirect. Keep the signed configuration file. Try the redirect again at the next start. |
 | Proof changes during startup, lost authority, different retained configuration, binary or upstream trust | Refuse before spawn. Preserve the original file and lease journal. Existing child cleanup rules apply after spawn. |
 | Unknown, absent or IP SNI, IP Host, mismatched SNI and Host in either direction | Refuse at handshake or HTTP. Neither a redirect nor an application response is acceptable. |
 | Cleartext Handshake request or TLS 1.2 with Handshake SNI | No redirect and no application access. Do not automate certificates for the redirect name. |
 | Handshake request carrying path, query, credentials, cookies, forwarded headers or a private route | Serve only a no-store 302 to the literal Web2 root. No cookie, input echo or upstream request. |
 | Web2 private route, forged forwarding headers or untrusted upstream | Preserve the private route refusal, header filtering, exact Host and verified loopback HTTPS. Never fall back to the redirect. |
-| Restart, occupied port or uncertain child ownership | Reprove the same inputs, reuse persistent Web2 state and start at most one owned ingress child. Never start a separate redirect as recovery. |
+| Port 80 or 443 held by another program | Report `ingress_port_in_use`, not a fault of the name. Web2 alone is tried once and needs the same port. |
+| Restart or uncertain child ownership | Reprove the same inputs, reuse persistent Web2 state and start at most one owned ingress child. Never start a separate redirect as recovery. |
 | Expiry or rotation while running | Require external monitoring and a reviewed cutover. Startup validation cannot enforce live expiry or authorize pin replacement. |
 
 ## Selection and authority
@@ -47,8 +51,11 @@ Public startup requires the non-root service UID and
 `net.ipv4.ip_unprivileged_port_start <= 80` in its network namespace.
 Check with `cat /proc/sys/net/ipv4/ip_unprivileged_port_start`. Confirm
 `getcap "$PIRATE_CADDY_BINARY"` succeeds with no output for the exact
-executable. The launcher checks process capabilities after spawn. It does
-not inspect file attributes or change any privileges or sysctls.
+executable. The service can hold `CAP_NET_BIND_SERVICE` for a start without the
+redirect. The launcher starts the shared Caddy through `/usr/bin/setpriv`,
+which clears the inheritable and ambient sets, and then checks that `CapInh`,
+`CapPrm`, `CapEff` and `CapAmb` are all zero. It does not inspect file
+attributes or change any sysctl.
 Lowering the threshold affects every process in that namespace. Review
 namespace isolation before admitting the host. Loopback fixtures keep their
 private CA and leased ports.
@@ -116,15 +123,19 @@ HTTPS. DNS case differences are accepted. An explicit port must match the
 listener. The manual site requires TLS 1.3 and strict SNI agreement. Startup
 probes the leaf and redirect over loopback and checks both TCP listeners
 against the child's socket descriptors in procfs. Public startup also checks
-the child UID and zero permitted and effective capabilities. Child exit
-cancels the probe. Public reachability still needs independent verification.
+the child UID. Child exit cancels the probe. The start with the redirect and
+the start of Web2 alone each have 30 seconds. Public reachability still needs independent verification.
 
 ## Renewal and rollback plan
 
 Keep Web2 ACME storage persistent. Monitor the served Web2 chain, manual
 leaf expiry, DNSSEC signatures, delegation and TLSA separately. Alert early
 enough for approval, propagation, a restart and rollback before the one-hour
-startup cutoff. An expired manual leaf can block both sites on restart.
+startup cutoff. An expired or damaged manual leaf disables only the redirect at
+the next start. Web2 starts from a second retained file,
+`<configurationFile>.web2-only-<selection digest>`, and the service journal gets
+one JSON line with `"event":"hns_redirect_disabled"` and a fixed reason. Alert on
+that line. The host inspection shows the same under `names.hnsRedirect`. Upgrade preparation still refuses a faulty leaf before any stop.
 There is no running expiry watchdog, automatic Handshake renewal, hot reload
 or supported in-place pin change in this slice.
 
@@ -166,6 +177,9 @@ candidate is adapted offline into `adapted-public.json`. The test runs its
 port-80 routes on a leased loopback port. Provisioning uses a disposable
 signed backend and a stub executable. Keep fixture directories private and
 dispose of them after collecting the non-secret evidence.
+
+One test starts on ports 80 and 443 in a private network namespace, with a port
+floor of 80 and of 1024. It is skipped where a user cannot create one.
 
 Still verify the actual non-root unit in an isolated network namespace.
 Confirm one child owns TCP ports 80 and 443 and that only Web2 requests

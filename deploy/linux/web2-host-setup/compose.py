@@ -3,9 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 
 from web2_host_setup_base import ID, Stop, require
 from web2_host_setup_record import Record
+
+ADMISSION_LIMIT = 131072  # As the service reads it.
 
 
 class ComposeSteps(Record):
@@ -31,6 +34,8 @@ class ComposeSteps(Record):
                "hostname": self.c["hostname"], **key}
         if self.c["drawingSender"]:
             row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
+        if "hnsHostname" in self.c:
+            row["redirect"] = {"directory": str(self.keys / "redirect"), "hnsHostname": self.c["hnsHostname"], "serverIpv4": self.c["serverIpv4"]}
         return self.node("web2-host-compose-cli.ts", "--action", "identities", "--request", self.request("identities", row))
 
     def measure(self):
@@ -76,6 +81,10 @@ class ComposeSteps(Record):
         }
         if self.c["drawingSender"]:
             facts["drawing"] = self.done["identities"]["drawing"]
+        if "ensMirrorAdmissionFile" in self.c:
+            facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
+        if "hnsHostname" in self.c:
+            facts["redirect"] = self.done["identities"]["redirect"]["tls"]
         return facts
 
     def layout(self):
@@ -96,8 +105,29 @@ class ComposeSteps(Record):
                       "--config-digest", self.done["verify"]["imageId"], installed=True)
         return receipt
 
+    def admission(self):
+        """The digest of the exact ENS admission file. The host signs it and the
+        reviewer approves it, so another file with a valid signature is refused."""
+        if "provisioned" in self.done:
+            # A later fault in the file switches off the mirror, never this program.
+            saved = json.loads((Path(self.done["prepare"]["host"]) / "provision.json").read_bytes())
+            return saved["bindingPolicyBody"]["ensMirrorAdmissionSha256"]
+        try:
+            fd = os.open(self.c["ensMirrorAdmissionFile"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            raise Stop("host_setup_ens_mirror_admission_missing")
+        except OSError:
+            raise Stop("host_setup_ens_mirror_admission_unreadable")
+        with open(fd, "rb") as f:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "host_setup_ens_mirror_admission_unreadable")
+            data = f.read(ADMISSION_LIMIT + 1)
+        require(len(data) <= ADMISSION_LIMIT, "host_setup_ens_mirror_admission_unreadable")
+        return hashlib.sha256(data).hexdigest()
+
     def compose(self):
         facts = self.facts()
+        if "ensMirrorAdmissionFile" in self.c:
+            facts["ensMirrorAdmissionSha256"] = self.admission()
         services = self.root / "requests" / "services.json"
         self.write(services, self.services(), owned=True)
         pin = self.c["services"]["sha256"]

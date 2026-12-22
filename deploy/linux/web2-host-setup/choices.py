@@ -35,11 +35,17 @@ def load_choices(path):
     except (OSError, ValueError):
         raise Stop("choices_unreadable")
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
-               ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports"))
+               ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
+                "ensMirrorAdmissionFile", "hnsHostname"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
             and re.fullmatch(rf"{label}(?:\.{label})+", c["hostname"]), "choices_hostname_invalid")
+    if "hnsHostname" in c:
+        # Two labels. The last one is never a number, so no program can read an address.
+        name = c["hnsHostname"]
+        require(type(name) is str and name != c["hostname"] and re.fullmatch(rf"{label}\.(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z]){label}", name)
+                and not name.endswith(".localhost") and all(part[2:4] != "--" for part in name.split(".")), "choices_hns_hostname_invalid")
     try:
         socket.inet_pton(socket.AF_INET, c["serverIpv4"])
     except (OSError, TypeError):
@@ -71,6 +77,8 @@ def load_choices(path):
             and c["serviceUser"] != "root", "choices_service_user_invalid")
     if "caddy" in c:
         absolute(c["caddy"])
+    if "ensMirrorAdmissionFile" in c:
+        require(len(absolute(c["ensMirrorAdmissionFile"])) <= 1024, "choices_path_invalid")
     ports = {"front": 8789, "inner": 8790, "upstream": 29443, **closed(c.get("ports", {}), (), ("front", "inner", "upstream"))}
     require(all(type(n) is int and 1024 <= n <= 65535 for n in ports.values()) and len(set(ports.values())) == 3,
             "choices_ports_invalid")

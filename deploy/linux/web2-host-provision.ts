@@ -41,6 +41,7 @@ import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-chan
 import { publicIngressFrom } from "./public-ingress.ts";
 import { verifySharedBinding } from "./shared-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
+import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import { requireQuicknetPublisher, verifyPaidLiveRelease, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
@@ -958,6 +959,31 @@ async function preflight(
   await verifyPaidLiveRelease(cfg.bindingPolicyBody, cfg.bootstrapBody);
   if (cfg.bindingPolicyBody.liveClient?.shipmentSha256)
     await verifyBeeShipment(cfg.bootstrapBody, cfg.bindingPolicyBody.liveClient.shipmentSha256);
+
+  // The commitment covers the signed policy, and the policy names the exact
+  // bytes of the admission. A commitment from before this field had no digest,
+  // and only such a host can repeat its own run without one.
+  const admissionSha256 = cfg.bindingPolicyBody.ensMirrorAdmissionSha256;
+  assert(
+    admissionSha256 === undefined
+      ? cfg.ensMirrorAdmissionFile === undefined ||
+        await readOptionalPrivateJSON(join(absPath(cfg.directories.provisionStateDirectory), "commitment.json")) !== null
+      : cfg.ensMirrorAdmissionFile !== undefined && HEX64.test(admissionSha256),
+    "web2_provision_ens_mirror_admission_digest_required",
+  );
+  // Status only reads, so a fault in the file cannot hide the rest of it.
+  if (cfg.ensMirrorAdmissionFile !== undefined && createDirs) {
+    try {
+      await readSignedWeb2EnsMirrorAdmission({
+        admissionFile: absPath(cfg.ensMirrorAdmissionFile), optional: false, expectedSha256: admissionSha256,
+        trust: cfg.trust, installationId: cfg.installationId, canonicalOrigin: cfg.bindingPolicyBody.origin,
+      });
+    } catch (error) {
+      const changed = error instanceof Error && error.message === "web2_ens_mirror_admission_digest_mismatch";
+      throw new Error(changed ? "web2_provision_ens_mirror_admission_changed"
+        : "web2_provision_ens_mirror_admission_invalid", { cause: error });
+    }
+  }
 
   // 1. Issuer digest vs prior commitment
   const issuerDigest = canonicalPublicKeyIdentity(cfg.trust);
