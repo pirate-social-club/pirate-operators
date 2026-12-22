@@ -32,18 +32,18 @@ const wireOf = async (request: Request) => JSON.parse(await request.clone().text
 /** Cuts the next `cut` question limits short; every other limit keeps its real
  * length, so an answer from the real site is never late because of the test. */
 function shortLimits(t: TestContext) {
-  const real = AbortSignal.timeout.bind(AbortSignal), limits: number[] = [], lines: Record<string, unknown>[] = [], state = { cut: 0 };
+  const real = AbortSignal.timeout.bind(AbortSignal), limits: number[] = [], lines: Record<string, unknown>[] = [], state = { cut: 0, scale: 1 };
   const awake = setInterval(() => {}, 1000);
   t.after(() => clearInterval(awake));
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
     if (ms !== 10000 && ms !== 30000) return real(ms);
     limits.push(ms);
-    return real(state.cut-- > 0 ? 150 : ms);
+    return real(state.cut-- > 0 ? 150 : ms / state.scale);
   });
   t.mock.method(console, "error", (line: string) => {
     if (line.includes("recognition_host_timeout")) lines.push(JSON.parse(line));
   });
-  return { limits, lines, cut: (next: number) => { state.cut = next; } };
+  return { limits, lines, cut: (next: number) => { state.cut = next; }, scale: (by: number) => { state.scale = by; } };
 }
 function site(f: ReservationFixture, transport: (request: Request) => Promise<Response>) {
   const { f: app } = f.apps[0]!, ports = app.ports.catalog!;
@@ -84,7 +84,7 @@ test("a question that hangs is asked once more with a new signature; any answer,
   assert.equal(asked.length, 2);
   assert.equal(isHostTimeout(lost), true);
   assert.equal(recognitionFailureCode(lost), "deadline_exceeded");
-  assert.deepEqual(lines.map((line) => line.repeated), [true, false]);
+  assert.deepEqual(lines.map((line) => [line.repeated, line.limitMs]), [[true, 10000], [false, 30000]]);
 
   start(0); reply = async () => Response.json({ error: "refused" }, { status: 403 });
   const refused = await client.read(song.jobId).then(() => null, (error: unknown) => error);
@@ -147,6 +147,29 @@ test("an abandoned authorization and its repeat reserve and settle one request, 
   });
 });
 
+test("a slow but healthy site, twenty seconds an answer, gets through on the second try and reserves once", { timeout: 180000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(f.dispose);
+  const song = await submit(f), { f: app } = f.apps[0]!, operation = originalOperationId(reservationId(song.intent)), work: Promise<Response>[] = [];
+  // One tenth of the real time: limits of one and three seconds, answers after two.
+  const { limits, lines, scale } = shortLimits(t);
+  scale(10);
+  const { client, answer } = site(f, async (request) => {
+    const own = new Request(request.url, { method: "POST", headers: request.headers, body: await request.clone().text() });
+    const response = answer(own).then(async (value) => { await new Promise((resolve) => setTimeout(resolve, 2000)); return value; });
+    work.push(response);
+    return Promise.race([response, silent(request)]);
+  });
+  const window = await client.authorize(song.intent, operation);
+  assert.ok(window.expiresAt > window.validFrom);
+  assert.deepEqual(limits, [10000, 30000]);
+  assert.deepEqual(lines.map((line) => [line.action, line.repeated]), [["authorize", true]]);
+  assert.deepEqual((await Promise.all(work)).map((response) => response.status), [200, 200], "the site finishes both");
+  const key = ownerBudgetKey(app.grant, "recognition_requests");
+  assert.deepEqual((await rows(app.community.db, "spending_reservations")).filter((row) => row.asset === key.asset && row.scope === key.scope)
+    .map((row) => [row.reservation_id, row.amount]), [[operation, "1"]]);
+});
+
 test("a chain read that hangs at the site, before or after it reserves, leaves one reservation once it goes on", { timeout: 180000 }, async (t) => {
   for (const hangingRead of [1, 2]) await t.test(hangingRead === 1 ? "opening read" : "closing read", async (t) => {
     const f = await reservationFixture();
@@ -196,14 +219,15 @@ test("only a community's silence shortens the wait before the next try", { timeo
   assert.deepEqual(waits, [5, 15, 60, 60, 60, 60]);
 });
 
-test("a community silent for three minutes costs queue messages, not the song", { timeout: 240000 }, async (t) => {
-  for (const silentFrom of ["queued", "enrollment_pending"]) await t.test(silentFrom, async (t) => {
+test("a community silent for three or four minutes costs queue messages at most, not the song", { timeout: 300000 }, async (t) => {
+  for (const [silentFrom, seconds] of [["queued", 180], ["queued", 240], ["enrollment_pending", 240]] as const) await t.test(`${silentFrom}, ${seconds} s`, async (t) => {
     const f = await reservationFixture({ diagnostics: () => {} });
     t.after(f.dispose);
     const song = await submit(f), { f: app } = song.app;
     assert.equal(await song.app.deliver(song.jobId), "ack");
-    // The deployed consumer: one message at a time, dropped after its third
-    // retry, no dead letter queue. Seconds here are the queue's, not the clock's.
+    // The deployed queue drops a message after its third retry; there is no dead
+    // letter queue. Seconds here are the queue's, not the clock's. Deliveries do
+    // not wait for each other here, so messages are used up as fast as possible.
     let queue: { body: RecognitionWake; attempts: number; at: number }[] = [], dropped = 0, second = 0;
     let silence: { from: number; to: number } | undefined, resumed: number | undefined;
     const absorb = () => {
@@ -214,7 +238,7 @@ test("a community silent for three minutes costs queue messages, not the song", 
     let phase = "";
     for (; second <= 900 && phase !== "published"; second += 5) {
       if (!silence && await state() === silentFrom) {
-        silence = { from: second, to: second + 180 };
+        silence = { from: second, to: second + seconds };
         f.communityOverrides.set(song.intent.communityId, { currentConfiguration: async () => {
           throw markHostTimeout(new DOMException("no answer", "TimeoutError"));
         } } as unknown as CanonicalCommunity);
@@ -229,8 +253,8 @@ test("a community silent for three minutes costs queue messages, not the song", 
         ack: () => { if (silence && !silent) resumed ??= second; },
         retry: (options?: QueueRetryOptions) => {
           if (attempts > 3) dropped++;
-          // Two unanswered questions of ten seconds each come before the delay.
-          else queue.push({ body, attempts: attempts + 1, at: second + 20 + (options?.delaySeconds ?? 60) });
+          // Two unanswered questions, of ten and thirty seconds, come before the delay.
+          else queue.push({ body, attempts: attempts + 1, at: second + 40 + (options?.delaySeconds ?? 60) });
         } });
       absorb();
       if (silence && !silent) {
@@ -240,7 +264,7 @@ test("a community silent for three minutes costs queue messages, not the song", 
       }
     }
     assert.ok(silence, "the song never reached the state under test");
-    assert.ok(dropped > 0, "the silence outlasts a message's four deliveries");
+    if (seconds === 240) assert.ok(dropped > 0, "the silence outlasts a message's four deliveries");
     assert.equal(phase, "published");
     assert.ok(resumed !== undefined && resumed - silence.to <= 60, "work goes on within a minute of the first answer");
     assert.equal(f.counts.uploads, 1);

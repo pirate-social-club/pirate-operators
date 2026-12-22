@@ -133,8 +133,9 @@ async function snapshot(
   };
 }
 /** Most questions are answered within a few seconds. One that hangs is dropped
- * and asked once more, with a new signature. `ready` waits for further services
- * and `audio` carries a whole file, so both keep the long limit and one try. */
+ * and asked once more, with a new signature and the long limit, so a community
+ * that is slow rather than silent still gets through. `ready` waits for further
+ * services and `audio` carries a whole file: one try with the long limit. */
 const QUESTION_LIMIT_MS = 10_000;
 const LONG_QUESTION_LIMIT_MS = 30_000;
 const LONG_QUESTIONS: ReadonlySet<CanonicalAction> = new Set(["ready", "audio"]);
@@ -192,11 +193,11 @@ export function canonicalCommunityClient(
       signal?: AbortSignal,
     ) => {
       const config = await currentConfig(),
-        once = LONG_QUESTIONS.has(action),
-        limitMs = once ? LONG_QUESTION_LIMIT_MS : QUESTION_LIMIT_MS;
+        once = LONG_QUESTIONS.has(action);
       let answer: Awaited<ReturnType<typeof ask>> | undefined;
       for (let attempt = 1; !answer; attempt++) {
-        const limit = AbortSignal.timeout(limitMs), started = Date.now();
+        const limitMs = once || attempt > 1 ? LONG_QUESTION_LIMIT_MS : QUESTION_LIMIT_MS,
+          limit = AbortSignal.timeout(limitMs), started = Date.now();
         try {
           answer = await ask(config, action, body, AbortSignal.any([limit, ...(signal ? [signal] : [])]));
         } catch (error) {
