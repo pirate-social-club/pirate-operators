@@ -3,16 +3,20 @@ import { lstatSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+// Hosted shards run as root in a checkout under the runner's private home.
+// Use the original caller or checkout owner so child processes can read it.
+export function checkoutAccount() {
+  const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+  const checkout = lstatSync(dirname(dirname(import.meta.dirname)));
+  return [caller, checkout].find(({ uid, gid }) =>
+    Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
+  ) ?? { uid: 65534, gid: 65534 };
+}
+
 export function shipmentRoot() {
   let parent = tmpdir();
-  // Root shards isolate each file in a process. As in the fresh-host test,
-  // keep the checkout readable and use one identity for packing and both importers.
   if (process.getuid!() === 0) {
-    const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
-    const checkout = lstatSync(dirname(dirname(import.meta.dirname)));
-    const account = [caller, checkout].find(({ uid, gid }) =>
-      Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
-    ) ?? { uid: 65534, gid: 65534 };
+    const account = checkoutAccount();
     process.setgroups!([]);
     process.setgid!(account.gid);
     process.setuid!(account.uid);

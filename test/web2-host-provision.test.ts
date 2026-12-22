@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
+import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
@@ -59,10 +60,8 @@ import {
   runWeb2HostProvisionCli,
 } from "../deploy/linux/web2-host-provision-cli.ts";
 
-// Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
-// execute each test file as uid=0. Drop privileges permanently to a real non-root
-// fixture identity (65534/nobody) before any fixtures run so production's non-root
-// systemd guard stays unweakened and every test runs genuinely as non-root.
+// Drop privileges for the whole test worker before creating any fixtures.
+// The setup subprocess also needs to read the checkout under the runner's home.
 let fixtureTempParent: string | undefined;
 if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
   assert(
@@ -71,9 +70,10 @@ if (process.platform === "linux" && typeof process.getuid === "function" && proc
       typeof process.setuid === "function",
     "expected POSIX privilege drop primitives in root test worker",
   );
+  const { uid, gid } = checkoutAccount();
   process.setgroups([]);
-  process.setgid(65534);
-  process.setuid(65534);
+  process.setgid(gid);
+  process.setuid(uid);
   assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
   assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
   const droppedUser = userInfo().username;
