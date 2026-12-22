@@ -935,12 +935,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Reads of the feed overlap. One that began before the one on show is the
   // older, and would bring back what that replaced.
   let feedReads = 0,
-    feedShown = 0;
+    feedShown = 0,
+    feedReadsOpen = 0,
+    feedDueAt = 0;
+  // Set while the songs are out of sight, so whoever comes back to them does
+  // not wait for them to be due.
+  let feedLeft = false;
+  /** What is on show is read again once it is this old. */
+  const FEED_FRESH_MS = 15_000;
+  async function readFeed(): Promise<CommunityFeed> {
+    feedReadsOpen++;
+    try {
+      return await get<CommunityFeed>("/api/feed");
+    } finally {
+      feedReadsOpen--;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+  }
   function showFeed(read: number, next: CommunityFeed): CommunityFeed {
     const before = feed();
     if (before?.communityId === next.communityId && read < feedShown)
       return before;
     feedShown = read;
+    feedDueAt = performance.now() + FEED_FRESH_MS;
     const shown = renewFeed(before, next);
     setFeed(shown);
     return shown;
@@ -1295,23 +1312,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // connection routes stay on the server for the deferred integration.
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   void refresh({ clearStatusOnSuccess: true });
-  let feedRefreshInFlight = false;
   const feedRefreshTimer = setInterval(() => {
+    if (walletPage || !boot() || !feed()) return;
     if (
-      walletPage || opening() || learningRoute() || feedRefreshInFlight || document.visibilityState === "hidden" ||
-      !boot() || !feed() || !["home", "community", "songs"].includes(view())
+      opening() || learningRoute() || document.visibilityState === "hidden" ||
+      !["home", "community", "songs"].includes(view())
+    ) {
+      feedLeft = true;
+      return;
+    }
+    if (
+      feedReadsOpen > 0 ||
+      (!feedLeft && (bootPending() || performance.now() < feedDueAt))
     ) return;
-    feedRefreshInFlight = true;
+    feedLeft = false;
     const read = ++feedReads;
-    void get<CommunityFeed>("/api/feed").then((posts) => {
+    void readFeed().then((posts) => {
       if (
         posts.schema === "pirate.community-feed/1" &&
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined).finally(() => {
-      feedRefreshInFlight = false;
-    });
+    }).catch(() => undefined);
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -1572,8 +1594,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
+              // Never joins a poll: one that is open may predate the post.
               const read = ++feedReads;
-              const posts = await get<CommunityFeed>("/api/feed");
+              const posts = await readFeed();
               if (!owner.active()) return;
               if (
                 posts.schema !== "pirate.community-feed/1" ||

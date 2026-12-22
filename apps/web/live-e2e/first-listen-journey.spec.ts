@@ -839,6 +839,24 @@ test("switching tracks A -> B -> A plays A again and playback survives detail wi
   }
 });
 
+test("an open page reads its songs again only once they are 15 seconds old", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const reads = () => srv.requests.filter((p) => p === "/api/feed").length;
+  try {
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(10_000);
+    expect(reads()).toBe(0);
+    await page.clock.runFor(6_000);
+    await expect.poll(reads).toBe(1);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("a song keeps playing under its own controls while the feed is read again", async ({
   page,
 }) => {
@@ -867,6 +885,7 @@ test("a song keeps playing under its own controls while the feed is read again",
       route.fulfill({ body: makeWav(30), contentType: "audio/wav" }),
     );
 
+    await page.clock.install();
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
     await page
       .getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })
@@ -883,13 +902,17 @@ test("a song keeps playing under its own controls while the feed is read again",
       name: `Pause ${LONG_TITLE}`,
       exact: true,
     });
-    const start = reads;
-    await expect.poll(() => reads).toBeGreaterThan(start + 1);
+    for (let n = 0; n < 2; n++) {
+      const start = reads;
+      await page.clock.fastForward(15_000);
+      await expect.poll(() => reads).toBeGreaterThan(start);
+    }
     const before = await time();
     expect(before).toBeGreaterThan(0);
     await expect(pause).toBeVisible();
 
     posted = true;
+    await page.clock.fastForward(15_000);
     await expect(
       page.getByRole("button", { name: "Play Second song", exact: true }),
     ).toBeVisible();
@@ -940,6 +963,11 @@ test("songs read before the ones on show never replace them", async ({
     page.evaluate((next) => {
       location.hash = next;
     }, hash);
+  /** Away for long enough that coming back reads the songs again. */
+  const leave = async () => {
+    await go("#/publish");
+    await page.clock.runFor(1_100);
+  };
   const second = page.getByRole("button", {
     name: "Play Second song",
     exact: true,
@@ -990,9 +1018,12 @@ test("songs read before the ones on show never replace them", async ({
 
     // A poll that began first answers after the page was loaded again.
     const oldPoll = (poll = read(1));
+    await page.clock.install();
     await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.fastForward(15_000);
     await oldPoll.started.opened;
-    await go("#/publish");
+    await leave();
     const newLoad = (reload = read(2));
     newLoad.answer.open();
     await retry.click();
@@ -1002,13 +1033,14 @@ test("songs read before the ones on show never replace them", async ({
     const seen = polls;
     oldPoll.answer.open();
     // The next poll begins only once that one is done with.
+    await page.clock.fastForward(15_000);
     await expect.poll(() => polls).toBeGreaterThan(seen);
     await expect(second).toBeVisible();
 
     // The page was loaded again first, and answers after a poll.
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.locator("[data-community-post]")).toHaveCount(1);
-    await go("#/publish");
+    await leave();
     const oldLoad = (reload = read(1, "Renamed"));
     await retry.click();
     await oldLoad.started.opened;
@@ -1023,7 +1055,7 @@ test("songs read before the ones on show never replace them", async ({
     await expect(second).toBeVisible();
 
     // Another community always takes over, whatever was polled meanwhile.
-    await go("#/publish");
+    await leave();
     communityId = "0x" + "9".repeat(64);
     const move = (reload = read(1, "Elsewhere"));
     await retry.click();
@@ -1035,6 +1067,9 @@ test("songs read before the ones on show never replace them", async ({
     const last = polls;
     // Leave a real feed response pending across the community switch and teardown.
     poll = finalPoll;
+    // Leaving and coming back reads again, though this load is still open.
+    await leave();
+    await go("#/");
     await expect.poll(() => polls).toBeGreaterThan(last);
     await finalPoll.started.opened;
     move.answer.open();
