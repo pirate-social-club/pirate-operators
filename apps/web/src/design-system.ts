@@ -71,6 +71,7 @@ export {
   IconPlaylist,
   IconPlus,
   IconShareNetwork,
+  IconShield,
   IconStop,
   IconTrash,
   IconUploadSimple,
