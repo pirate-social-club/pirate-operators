@@ -371,7 +371,7 @@ export function CommunityPages(props: CommunityPagesProps) {
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}
-              onSignIn={props.onSignIn}
+              onSignIn={props.canSignIn ? props.onSignIn : undefined}
               onRetry={props.onRefresh}
             />
           )}

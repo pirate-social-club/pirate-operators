@@ -114,11 +114,12 @@ export function StatusGlyph(props: {
           aria-hidden="true"
           data-status-glyph="waiting"
           class={cn(
-            "inline-flex size-10 shrink-0 items-center justify-center",
+            "inline-flex shrink-0 items-center justify-center",
+            props.size === "page" ? "size-14" : "size-10",
             props.class,
           )}
         >
-          <Spinner class="size-10" decorative />
+          <Spinner class={props.size === "page" ? "size-14" : "size-10"} decorative />
         </span>
       </Match>
       <Match when={props.kind === "uncertain"}>

@@ -28,7 +28,7 @@ import type { MediaDanceIntent } from "../../../../packages/community-media/cont
 export type { CommunityHostContext } from "./community-contracts.ts";
 
 export interface ComposerUnavailableState {
-  readonly tone: "blocked" | "retryable";
+  readonly tone: "blocked" | "retryable" | "calm";
   readonly title: string;
   readonly description: string;
   readonly actionLabel?: string;
@@ -98,11 +98,11 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                   <div class="mx-auto max-w-xl px-5 py-8">
                     <ErrorState
                       page
-                      error
+                      error={failure().tone !== "calm"}
                       headingLevel="h1"
                       tone={failure().tone}
                       title={failure().title}
-                      description={failure().description}
+                      description={failure().description || undefined}
                       primaryAction={
                         failure().actionLabel && failure().onAction
                           ? {

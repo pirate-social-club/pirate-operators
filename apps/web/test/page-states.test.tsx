@@ -59,12 +59,12 @@ test("no songs yet is calm and still leads somewhere", async () => {
   expect(navigate).toHaveBeenCalledWith("/");
 });
 
-test("signed out has an amber mark and a Sign in that signs in", async () => {
+test("signed out is calm, not a fault, and its Sign in signs in", async () => {
   const onSignIn = vi.fn();
   const host = await mount(() => (
     <YourSongsPage songs={[]} state="signed-out" navigate={() => {}} onSignIn={onSignIn} />
   ));
-  expect(mark(host)).toBe("recoverable");
+  expect(mark(host)).toBe("calm");
   button(host, "Sign in")!.click();
   expect(onSignIn).toHaveBeenCalledTimes(1);
 });

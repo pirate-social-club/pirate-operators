@@ -55,6 +55,7 @@ export {
   IconDotsThree,
   IconFileText,
   IconFire,
+  IconGearSix,
   IconGift,
   IconHouse,
   IconImage,

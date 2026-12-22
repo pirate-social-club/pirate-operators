@@ -10,6 +10,8 @@ import {
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 import { CommunityProfileEditor } from "./editor.tsx";
+import { SignedOut } from "../../ui/page-states.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -105,29 +107,26 @@ export function CommunityAccountSettings(
           when={owner()}
           fallback={
             <div class="flex flex-col gap-4 py-4">
-              <Type class="text-muted-foreground">
-                {props.integration.state().view.kind === "anonymous"
-                  ? "Sign in to manage your profile."
-                  : props.integration.state().view.kind === "unavailable"
-                    ? "Your account could not be checked."
-                    : "Checking your account…"}
-              </Type>
-              <div class="flex flex-wrap items-center gap-3">
-                <Show
-                  when={
-                    props.integration.state().view.kind === "anonymous" &&
+              <Show when={props.integration.state().view.kind === "anonymous"}>
+                {/* The app asks first; here the account stopped being signed in. */}
+                <SignedOut
+                  page="settings"
+                  ended
+                  busy={pending()}
+                  onSignIn={
                     props.canSignIn
+                      ? () => void run(props.signIn, "Sign in could not be completed.")
+                      : undefined
                   }
-                >
-                  <Button
-                    disabled={pending()}
-                    onClick={() =>
-                      void run(props.signIn, "Sign in could not be completed.")
-                    }
-                  >
-                    Sign in
-                  </Button>
-                </Show>
+                />
+              </Show>
+              <Show when={props.integration.state().view.kind === "loading"}>
+                <ListSkeleton label="Checking your account" rows={4} />
+              </Show>
+              <Show when={props.integration.state().view.kind === "unavailable"}>
+                <Type class="text-muted-foreground">Your account could not be checked.</Type>
+              </Show>
+              <div class="flex flex-wrap items-center gap-3">
                 <Show
                   when={props.integration.state().view.kind === "unavailable"}
                 >

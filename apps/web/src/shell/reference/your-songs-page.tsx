@@ -27,6 +27,7 @@ import {
   cn,
 } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { SignedOut } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 
 export type SongRewardKind = "lottery" | "usdc" | "token";
@@ -309,11 +310,11 @@ export function YourSongsPage(props: YourSongsPageProps) {
           <ListSkeleton label="Loading your songs" rows={5} />
         </Show>
         <Show when={props.state === "signed-out"}>
-          <ErrorState
-            page
-            tone="recoverable"
-            title="Sign in to see your songs"
-            primaryAction={{ label: "Sign in", onClick: () => props.onSignIn?.() }}
+          {/* Compact, so the community's songs below stay in view. */}
+          <SignedOut
+            page="songs"
+            compact={Boolean(props.trending?.length)}
+            onSignIn={props.onSignIn ? () => props.onSignIn?.() : undefined}
           />
         </Show>
         <Show when={props.state === "not-yet-available"}>
