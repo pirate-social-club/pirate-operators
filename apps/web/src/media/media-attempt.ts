@@ -1,3 +1,4 @@
+import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaDanceIntent,
   MediaIntent,
@@ -546,7 +547,7 @@ export class MediaAttemptController {
       await this.reconcile(active);
       const record = this.require();
       if (record.rejection)
-        throw new Error("This video wasn’t accepted. Start over explicitly.");
+        throw new ShownError("This video wasn’t accepted. Start over explicitly.");
       if (record.status?.state === "uploading")
         await this.execute("upload", active);
       else if (record.status?.state === "failed" && record.status.canRetry)

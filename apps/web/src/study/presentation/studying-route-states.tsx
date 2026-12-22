@@ -74,9 +74,11 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
           <Type as="h1" class="text-xl" variant="h4">
             {props.title}
           </Type>
-          <Type as="p" class="mt-3 text-muted-foreground" variant="body">
-            {props.description}
-          </Type>
+          <Show when={props.description}>
+            <Type as="p" class="mt-3 text-muted-foreground" variant="body">
+              {props.description}
+            </Type>
+          </Show>
         </div>
       </div>
     </LearningActivityFrame>

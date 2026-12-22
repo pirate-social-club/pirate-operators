@@ -10,6 +10,7 @@ import type {
   CommunityUploadView,
   CommunityJobView,
 } from "../api-contract.ts";
+import { ShownError } from "../ui/readable-error.ts";
 export type {
   CommunityClientConfig,
   CommunityFeed,
@@ -19,7 +20,7 @@ export type {
 };
 
 /** Status is available at headers; callers must not wait for an auth error body. */
-export class CommunityRequestError extends Error {
+export class CommunityRequestError extends ShownError {
   readonly status: number;
   readonly code: string | undefined;
   constructor(message: string, status: number, code?: string) {
@@ -118,7 +119,7 @@ export async function putAudio(path: string, file: File, csrf: string) {
   });
   const value = (await response.json()) as { error?: string };
   if (!response.ok)
-    throw new Error(
+    throw new ShownError(
       messages[value.error ?? ""] ??
         "The upload could not complete. Continue with your saved recording.",
     );

@@ -64,7 +64,7 @@ export function CouldNotLoad(props: {
 export function CouldNotRefresh(props: { busy?: boolean; onRetry(): void }) {
   return (
     <div
-      class="fixed inset-x-3 bottom-20 z-30 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card py-2 ps-4 pe-2 text-foreground md:bottom-6"
+      class="fixed inset-x-3 bottom-[calc(env(safe-area-inset-bottom)+5.25rem)] z-30 mx-auto flex max-w-md items-center gap-3 rounded-xl border border-border-soft bg-card py-2 ps-4 pe-2 text-foreground md:bottom-6"
       data-refresh-notice
     >
       <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-warning" />

@@ -1,4 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db; imports only.
+import { Show } from "solid-js";
 import { Button, IconButton, IconCaretLeft, Spinner, Type } from "../design-system.ts";
 import { ActivityProgressHeader } from "../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../ui/activity-footer.tsx";
@@ -61,7 +62,9 @@ export function KaraokeRouteLoadFailureState(props: KaraokeRouteLoadFailureState
         <div class="flex w-full max-w-[350px] flex-col items-center text-center">
           <ErrorGhost />
           <Type as="h1" class="mt-5 text-xl" variant="h4">{props.title}</Type>
-          <Type as="p" class="mt-3 text-muted-foreground" variant="body">{props.description}</Type>
+          <Show when={props.description}>
+            <Type as="p" class="mt-3 text-muted-foreground" variant="body">{props.description}</Type>
+          </Show>
         </div>
       </div>
     </LearningActivityFrame>

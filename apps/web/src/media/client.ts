@@ -1,3 +1,4 @@
+import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaCapability,
   MediaFeedPage,
@@ -27,7 +28,7 @@ export interface MediaClient {
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
-export class MediaHttpError extends Error {
+export class MediaHttpError extends ShownError {
   readonly status: number;
   readonly code: string;
   constructor(status: number, code: string) {

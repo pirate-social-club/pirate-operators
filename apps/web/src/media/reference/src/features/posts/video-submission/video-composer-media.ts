@@ -1,3 +1,4 @@
+import { ShownError } from "../../../../../../ui/readable-error.ts";
 import {
   VIDEO_DURATION_TIMEOUT_MS,
   withVideoPreparationDeadline,
@@ -285,7 +286,7 @@ export class VideoComposerMedia {
         }
       }
     } catch {
-      throw new Error(
+      throw new ShownError(
         "This song won’t play. Try again or choose another song.",
       );
     }
@@ -299,7 +300,7 @@ export class VideoComposerMedia {
     try {
       source = await this.options.prepareGuideSource(guide.songPostId, signal);
     } catch {
-      throw new Error(
+      throw new ShownError(
         "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
       );
     }
@@ -312,7 +313,7 @@ export class VideoComposerMedia {
       audio = this.createGuide(source.url);
     } catch {
       source.release();
-      throw new Error(
+      throw new ShownError(
         "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
       );
     }
@@ -338,7 +339,7 @@ export class VideoComposerMedia {
           reject(
             signal.aborted
               ? aborted()
-              : new Error(
+              : new ShownError(
                   "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
                 ),
           );
@@ -528,7 +529,7 @@ export class VideoComposerMedia {
     this.session = null;
     this.stopGuide();
     if (!current)
-      throw new Error("The recording couldn’t finish. Record again.");
+      throw new ShownError("The recording couldn’t finish. Record again.");
     let cancelled = false;
     const cancel = () => {
       if (cancelled) return;

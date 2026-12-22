@@ -1,5 +1,5 @@
 import type { CommunityJoinView } from "../api-contract.ts";
-import { readableError } from "../ui/readable-error.ts";
+import { readableError, ShownError } from "../ui/readable-error.ts";
 
 export interface MemberOwner {
   /** Local generation identity only. Never sent as ownership authority. */
@@ -14,7 +14,7 @@ export interface MembershipState {
   readonly joinUncertain: boolean;
   readonly error: string | null;
 }
-export class MemberActionError extends Error {
+export class MemberActionError extends ShownError {
   readonly code: string;
   constructor(code: string, message: string) { super(message); this.code = code; }
 }
@@ -39,7 +39,7 @@ const integer = (value: unknown): value is number =>
 
 function base(value: unknown, schema: string): asserts value is Record<string, unknown> {
   if (!record(value) || value.schema !== schema || !text(value.ownerScope) ||
-    !integer(value.revision)) throw Error("The community response could not be verified.");
+    !integer(value.revision)) throw new ShownError("The community response could not be verified.");
 }
 export function decodeJoin(value: unknown): CommunityJoinView {
   base(value, "pirate.community-join/1");
@@ -50,7 +50,7 @@ export function decodeJoin(value: unknown): CommunityJoinView {
     (value.state === "blocked" &&
       ["admission_refused", "policy_unavailable", "service_unavailable"].includes(String(value.reason)) &&
       text(value.correction));
-  if (!valid) throw Error("The membership response could not be verified.");
+  if (!valid) throw new ShownError("The membership response could not be verified.");
   return value as unknown as CommunityJoinView;
 }
 /** One small owner-scoped controller. Server intent/journal owns durability.
@@ -142,7 +142,7 @@ export function createCommunityMembership(options: {
       options.authLost("scope_changed");
       throw new MemberActionError("sign_in", "The owner scope changed. Sign in again before continuing.");
     }
-    if (value.revision < joinRevision) throw Error("The community returned an older revision. Check again.");
+    if (value.revision < joinRevision) throw new ShownError("The community returned an older revision. Check again.");
     ownerScope = value.ownerScope;
     joinRevision = value.revision;
   }
@@ -154,7 +154,7 @@ export function createCommunityMembership(options: {
     const value = decodeJoin(await request("/api/community/join", guard));
     guard(); acceptScope(value);
     if (state.join?.state === "accepted" && value.state !== "accepted")
-      throw Error("Membership could not be reconciled. Check again.");
+      throw new ShownError("Membership could not be reconciled. Check again.");
     joinReadAt = value.state === "unknown" ? now() + value.retryAfterMs : 0;
     update({ join: value, joinUncertain: value.state === "unknown" });
   }

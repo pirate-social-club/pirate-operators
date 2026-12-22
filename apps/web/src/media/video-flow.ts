@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
 import type { MediaClient } from "./client.ts";
+import { ShownError } from "../ui/readable-error.ts";
 import {
   MEDIA_VERSION,
   type MediaDanceIntent,
@@ -117,7 +118,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       signal,
     );
     if (response.song_post_id !== input.body.song_post_id)
-      throw new Error("The song couldn’t be confirmed. Nothing was uploaded.");
+      throw new ShownError("The song couldn’t be confirmed. Nothing was uploaded.");
     if (response.state !== "ready") return response;
     const interval = input.body.interval;
     const policy = {
@@ -331,7 +332,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             clipProblemFor(context) ||
             context.takeAlignment === "unaligned"
           )
-            throw new Error("Choose a different part of the song.");
+            throw new ShownError("Choose a different part of the song.");
           const resolved = await owner.ports.resolveSong(selection, signal);
           if (
             resolved.version !== "pirate.video-song-resolution/1" ||
@@ -339,7 +340,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             resolved.audioRevision !== selection.audioRevision ||
             resolved.song.communityId !== owner.communityId
           )
-            throw new Error(
+            throw new ShownError(
               "The song changed. Choose it again before recording.",
             );
           await controller.begin({

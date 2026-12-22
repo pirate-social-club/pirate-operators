@@ -1,4 +1,5 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
+import { ShownError } from "../ui/readable-error.ts";
 /** Owned same-origin operator transport. No central API, auth or persona port. */
 export interface LearningRequestEvidence {
   readonly stage: "before_dispatch" | "endpoint_refusal" | "response_uncertain";
@@ -26,7 +27,7 @@ export function ticketRefusedBeforeReservation(
       ].includes(code))
   );
 }
-export class LearningServiceError extends Error {
+export class LearningServiceError extends ShownError {
   readonly status: number;
   readonly code: string;
   readonly evidence?: Readonly<LearningRequestEvidence>;

@@ -1,3 +1,4 @@
+import { ShownError } from "../../../../../../ui/readable-error.ts";
 export type VideoCaptureFailure =
   | "capability_unavailable"
   | "camera_denied"
@@ -8,7 +9,7 @@ export type VideoCaptureFailure =
   | "startup_timeout"
   /** The page was hidden while a take depended on page-driven frames. */
   | "interrupted";
-export class VideoCaptureError extends Error {
+export class VideoCaptureError extends ShownError {
   readonly reason: VideoCaptureFailure;
   constructor(reason: VideoCaptureFailure, message: string) {
     super(message);

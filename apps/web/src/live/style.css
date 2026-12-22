@@ -69,6 +69,14 @@ button:disabled {
   }
 }
 
+/* The "Couldn’t refresh" notice floats over the page. On a phone it sits above the
+   bottom bars; on a wider screen, leave room to scroll what it covers. */
+@media (min-width: 768px) {
+  body:has([data-refresh-notice]) #app-content {
+    padding-bottom: 5rem;
+  }
+}
+
 /* Karaoke takes the whole viewport while a song is sung. */
 .live-karaoke-overlay {
   position: fixed;
