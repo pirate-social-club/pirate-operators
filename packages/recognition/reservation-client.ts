@@ -6,9 +6,10 @@ import { verifyReservation, type ReservationReceipt } from "./reservation-receip
 export interface ReservationClientPorts {
   profile:RecognitionProfile; publisher:PrivateKeyAccount;
   /** `effect` proves current authority again rather than reusing a proof. It
-   * marks the last check before a request that may change the reservation, and
-   * the check before any reply is accepted. */
-  current(intent:AcceptedIntent,purpose?:"observe"|"effect"):Promise<void>;
+   * marks the check before any reply is accepted. `send` marks the last check
+   * before a request that may change the reservation, and also needs a new
+   * proof unless the transport makes one itself directly before it sends. */
+  current(intent:AcceptedIntent,purpose?:"observe"|"send"|"effect"):Promise<void>;
   /** Lease, exact operation and local journal checked at the actual transport boundary. */
   beforeSend(intent:AcceptedIntent):Promise<void>;
   transport?:(request:Request)=>Promise<Response>;
@@ -24,7 +25,7 @@ export function reservationClient(ports:ReservationClientPorts) {
       communityId:p.communityId as `0x${string}`,communityOrigin:p.communityOrigin,serviceOrigin:profile.origin,
       configurationRevision:p.configurationRevision,nonce:nonce?bytes32(nonce):hashJson({nonce:token()}),issuedAt,expiresAt:issuedAt+120,
     },{jobId:p.jobId,...(posting?{posting}:{})});
-    await ports.current(p,action==='intent_status'?"observe":"effect");await ports.beforeSend(p);
+    await ports.current(p,action==='intent_status'?"observe":"send");await ports.beforeSend(p);
     const response=await (ports.transport??fetch)(new Request(profile.origin+path,{method:'POST',redirect:'manual',
       signal:AbortSignal.timeout(30000),headers:{'content-type':'application/json'},body:canonical(wire)}));
     insist(response.ok,"recognition_catalog_pending",503);

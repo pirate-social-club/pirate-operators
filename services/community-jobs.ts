@@ -3,8 +3,10 @@ import { parseTransaction } from "viem";
 import {
   firstSongDriver,
   resumeFirstSongAdmission,
+  type DeliveryOpening,
   type FirstSongDriverPorts,
 } from "./first-song-driver.ts";
+import { enterDelivery } from "./running-deliveries.ts";
 import {
   preparedOperation,
   publicationStep,
@@ -211,6 +213,17 @@ function wrapPublicationStepDb(
   return wrap(db);
 }
 
+async function lyricsStillConfirmed(db: D1Database, jobId: string, pin: ValidatedPin) {
+  return !!(await db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT operation_id FROM external_operations WHERE job_id=? AND step='pin_lyrics'
+       AND status='confirmed' AND operation_id=? AND result_json=? AND provider_id=?`,
+    )
+    .bind(jobId, pin.operation_id, pin.result_json, pin.provider_id)
+    .first());
+}
+
 interface JobRun {
   readonly times: StageTimes;
   job: PublicationJob | null;
@@ -218,13 +231,23 @@ interface JobRun {
   savedAt: number | null;
   code: string | null;
   nextWakeSeconds: number | null;
+  /** Ends the claim that callbacks about this job may open on. */
+  leave: (() => void) | null;
+}
+/** A pin this delivery validated, exactly as its operation records it. */
+interface ValidatedPin {
+  operation_id: string;
+  result_json: string;
+  provider_id: string;
 }
 
+/** `opening` is the Directory read a Web2 delivery made for this message. */
 export async function runCommunityJob(
   ports: FirstSongDriverPorts,
   jobs: PublicationWakeQueue,
   id: string,
   expectedRevision?: number,
+  opening?: DeliveryOpening,
 ) {
   // Real elapsed time, whatever clock the job itself is given.
   const run: JobRun = {
@@ -233,15 +256,17 @@ export async function runCommunityJob(
     savedAt: null,
     code: null,
     nextWakeSeconds: null,
+    leave: null,
   };
   let outcome = "threw";
   try {
-    outcome = await runLeasedJob(ports, jobs, id, expectedRevision, run);
+    outcome = await runLeasedJob(ports, jobs, id, expectedRevision, run, opening);
     return outcome;
   } catch (error) {
     run.code = timingCode(error);
     throw error;
   } finally {
+    run.leave?.();
     const { job, times } = run;
     // A wake that lost the race did no work and is not a step.
     if (job) {
@@ -281,6 +306,7 @@ async function runLeasedJob(
   id: string,
   expectedRevision: number | undefined,
   run: JobRun,
+  opening: DeliveryOpening | undefined,
 ): Promise<string> {
   insist(/^[A-Za-z0-9:_-]{1,128}$/.test(id), "invalid_job_identity", 400);
   const fencedRevision =
@@ -346,7 +372,7 @@ async function runLeasedJob(
       insist(false, "job_not_reconcilable", 409);
     }
   }
-  const original = firstSongDriver(ports);
+  const original = firstSongDriver(ports, opening);
   const timed = <T>(call: string, step: string, work: () => Promise<T>) =>
     run.times.measure(`${step}.${call}`, work);
   const baseDriver: PublicationDriver = {
@@ -372,6 +398,7 @@ async function runLeasedJob(
   let pinStatusOnly = false;
   let pinChecks = 0;
   let pinCheckRecorded: PinStatusCheck | null = null;
+  let validatedLyrics: ValidatedPin | null = null;
   function requireOriginal(operation: ExternalOperation) {
     insist(
       receiptBinding === undefined ||
@@ -467,6 +494,14 @@ async function runLeasedJob(
     request(job, step) {
       leasedJob = job;
       run.job ??= job;
+      if (opening && job.lease_token) {
+        run.leave?.();
+        run.leave = enterDelivery({
+          jobId: job.job_id,
+          lease: job.lease_token,
+          configuration: opening.configuration,
+        });
+      }
       // Use the leased row, including when another delivery already resumed
       // the phase. A queue message cannot supply the operation binding.
       if (step === "publication") {
@@ -584,6 +619,18 @@ async function runLeasedJob(
       requireOriginalPin(operation, job);
       await baseDriver.validate(operation, result, job);
       if (
+        opening &&
+        operation.step === "pin_lyrics" &&
+        job?.phase === "pin_audio" &&
+        result.kind === "confirmed"
+      ) {
+        validatedLyrics = {
+          operation_id: operation.operation_id,
+          result_json: canonical(result.value),
+          provider_id: result.providerId,
+        };
+      }
+      if (
         pinStatusOnly &&
         job &&
         operation.step === "pin_audio" &&
@@ -611,12 +658,64 @@ async function runLeasedJob(
       }
     },
   };
-  const stepDb = wrapPublicationStepDb(ports.db, fencedRevision, () => {
-    committedTransition = true;
-  });
-  const phase = await Effect.runPromise(
-    publicationStep(stepDb, id, trackedDriver, ports.clock),
-  );
+  const takeStep = (revision: number | undefined, driver: PublicationDriver) => {
+    committedTransition = false;
+    const stepDb = wrapPublicationStepDb(ports.db, revision, () => {
+      committedTransition = true;
+    });
+    return Effect.runPromise(publicationStep(stepDb, id, driver, ports.clock));
+  };
+  let phase = await takeStep(fencedRevision, trackedDriver);
+  const audioJob = leasedJob as PublicationJob | null;
+  const lyrics = validatedLyrics as ValidatedPin | null;
+  if (
+    audioJob &&
+    lyrics &&
+    committedTransition &&
+    phase === "pin_lyrics" &&
+    (ports.clock?.now() ?? Date.now()) < audioJob.lease_until &&
+    (await lyricsStillConfirmed(ports.db, id, lyrics).catch(() => false))
+  ) {
+    // This delivery validated these lyrics a moment ago, so moving past them
+    // needs no second proof or download. The step may only accept that exact
+    // result. It takes its own lease, and reads the sealed job again.
+    const refuse = async (): Promise<never> => {
+      throw new CommunityError("pin_operation_changed", 409);
+    };
+    const next = await takeStep(audioJob.revision + 1, {
+      ...trackedDriver,
+      companions: () => [],
+      prepare: refuse,
+      execute: refuse,
+      reconcile: refuse,
+      async validate(operation) {
+        insist(
+          operation.status === "confirmed" &&
+            operation.operation_id === lyrics.operation_id &&
+            operation.result_json === lyrics.result_json &&
+            operation.provider_id === lyrics.provider_id,
+          "pin_operation_changed",
+          409,
+        );
+      },
+    }).catch(() => null);
+    if (next !== null && committedTransition) phase = next;
+    else {
+      // Leave the lyrics to their own delivery, as if this was never tried. A
+      // lease this attempt still holds would make that delivery find it busy.
+      const held = leasedJob as PublicationJob | null;
+      if (held && held.lease_token !== audioJob.lease_token) {
+        await ports.db
+          .prepare(
+            "UPDATE publication_jobs SET lease_token=NULL,lease_until=0 WHERE job_id=? AND revision=? AND lease_token=?",
+          )
+          .bind(id, held.revision, held.lease_token)
+          .run();
+      }
+      leasedJob = audioJob;
+      committedTransition = true;
+    }
+  }
   if (!leasedJob || !committedTransition) {
     return phase;
   }

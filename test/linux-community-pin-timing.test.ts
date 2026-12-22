@@ -628,7 +628,7 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   );
   assert.equal(uncertain.status, 202);
   assert.equal(h.getAdds(), 1, "provider committed exactly one add before lost reply");
-  assert.equal(h.counts.pinnerConfig, 5, "opening + authorizePurchase + beforePurchase + ownerVerification + closing");
+  assert.equal(h.counts.pinnerConfig, 3, "opening + the one proof directly before the add + closing");
   assert.equal(h.counts.canonicalCalls, 4, "read + audio (once) + ready (once) + pre-add read");
   assert.equal(h.counts.workerStatusCalls, 1);
   assert.equal(h.counts.canonicalHostConfig, 8, "each of the 4 canonical calls opens and closes with a live read");

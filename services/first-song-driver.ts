@@ -1,4 +1,6 @@
-import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/community/owner-authorization.ts";
+import { requireAuthorizedOwner, requireOwnerIdentity, type OwnerAuthorization } from "../packages/community/owner-authorization.ts";
+import type { ReservationCondition } from "../packages/community/budgets.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import { catalogOwner } from "../packages/community/owner-policy.ts";
@@ -9,6 +11,7 @@ import {
   canonicalPublication,
   readCanonicalIntent,
   sharedIntentAuthority,
+  type IntentAuthority,
 } from "../packages/recognition/canonical-intent.ts";
 import { requireExecutionProfile } from "../packages/community/publication-profile.ts";
 import { requireStems } from "../packages/community/stems.ts";
@@ -33,6 +36,7 @@ import {
   releasePin,
   releaseRegistration,
   validateReleaseResult,
+  validateRetainedPin,
   type ReleasePorts,
 } from "../packages/community/publication-release.ts";
 import {
@@ -187,17 +191,62 @@ export async function verifyMinedCatalogConfirmWithinOwnerWindow(input: {
     403,
   );
 }
+/** Limits a new owner reservation to the window both owner records allow. */
+export function ownerSpendingCondition(
+  owner: { validFrom: number; expiresAt: number },
+  grant: { validFrom: number; expiresAt: number },
+): ReservationCondition {
+  return {
+    clause: "unixepoch()>=? AND unixepoch()<?",
+    binds: [Math.max(owner.validFrom, grant.validFrom), Math.min(owner.expiresAt, grant.expiresAt)],
+    code: "owner_authorization_outside_window",
+  };
+}
+/** What one queue delivery read from the Directory before it started. */
+export interface DeliveryOpening {
+  readonly configuration: CommunityConfig;
+}
+/** The delivery's opening proof: its own Directory read and one check of the
+ * owner's signature against it. Steps that only observe, plan or sign locally
+ * may rest on it. It lives in this driver, so it ends with the delivery.
+ *
+ * It is offered only where every effect still ends in a live Directory read of
+ * its own. That needs the authorization that is checked on chain, and a
+ * broadcast that proves it. Other jobs prove authority as often as before. */
+function openingAuthority(ports: FirstSongDriverPorts, opening: DeliveryOpening | undefined) {
+  const verification = ports.ownerVerification, grant = ports.release.ownerGrant;
+  if (!opening || !verification || !grant || !ports.posting.beforeBroadcast) return null;
+  const config = opening.configuration;
+  const record = ownerAuthorizationRecord(ports.ownerAuthorization);
+  if (record.authorization.schema !== "pirate.owner-publishing-authorization/2" ||
+    canonical(config) !== canonical(ports.managed.configuration)) return null;
+  let owner: Promise<OwnerAuthorization> | undefined;
+  return {
+    config,
+    async prove(): Promise<IntentAuthority> {
+      const attempt = owner ??= requireOwnerIdentity(record, config, grant.ownerWallet,
+        { ...verification, currentConfiguration: async () => config });
+      // A failure is reported to whoever asked and never remembered.
+      attempt.catch(() => { if (owner === attempt) owner = undefined; });
+      return { config, ownerRecord: canonical(record), owner: await attempt };
+    },
+  };
+}
 export function firstSongDriver(
   ports: FirstSongDriverPorts,
+  opening?: DeliveryOpening,
 ): PublicationDriver {
-  // One leased step reads the Directory once for its catalog intent; the last
-  // check before each reservation request that may change state reads it again.
+  let openingView: ReturnType<typeof openingAuthority> | undefined;
+  const opened = () => openingView === undefined ? (openingView = openingAuthority(ports, opening)) : openingView;
+  // One leased step proves authority at most once for its catalog intent; the
+  // last check before each reservation request that may change state is new.
   let catalogAttempt: { lease: string | null | undefined; operation: string; ports: CatalogPublicationPorts } | undefined;
-  const catalogStep = (operation: ExternalOperation, job: PublicationJob | undefined) => {
+  const catalogStep = async (operation: ExternalOperation, job: PublicationJob | undefined) => {
     insist(ports.catalog, "recognition_runtime_unconfigured", 503);
     const lease = job?.lease_token;
     if (!lease || catalogAttempt?.lease !== lease || catalogAttempt.operation !== operation.operation_id)
-      catalogAttempt = { lease, operation: operation.operation_id, ports: sharedIntentAuthority(ports.catalog) };
+      catalogAttempt = { lease, operation: operation.operation_id,
+        ports: sharedIntentAuthority(ports.catalog, await opened()?.prove()) };
     return catalogPublication(ports.catalog, operation, lease, catalogAttempt.ports);
   };
   // Reads that only decide whether a leased step may begin are made once per
@@ -218,8 +267,26 @@ export function firstSongDriver(
     };
   };
   const servicesReady = onceUnderLease(() => ports.checkServices());
-  const ownerReady = onceUnderLease(() => authorizeOwner());
-  const sharesReadiness = (step: PublicationStep) => step.startsWith("pin_") || step.startsWith("catalog_");
+  const ownerOnce = onceUnderLease(() => authorizeOwner());
+  const ownerReady = (job: PublicationJob | undefined) => opened() ? ownerForPlanning() : ownerOnce(job);
+  const sharesReadiness = (step: PublicationStep) => step.startsWith("pin_") || step.startsWith("catalog_") ||
+    (step === "publication" && !!opened());
+  /** For steps that send nothing themselves. The clock is read every time. */
+  async function ownerForPlanning() {
+    const held = opened();
+    if (!held) return authorizeOwner();
+    const { owner } = await held.prove(), now = ports.ownerVerification!.now();
+    insist(now >= owner.validFrom && now < owner.expiresAt, "owner_authorization_outside_window", 403);
+    return owner;
+  }
+  /** Building and checking a posting rests on the opening read. Its broadcast
+   * is preceded by beforeBroadcast, which never does. */
+  function plannedPosting(): PostingPorts {
+    const held = opened(), grant = ports.release.ownerGrant;
+    if (!held || !grant) return ports.posting;
+    return { ...ports.posting, currentConfiguration: async () => held.config,
+      ownerReservationCondition: async () => ownerSpendingCondition((await ownerForPlanning())!, grant) };
+  }
   async function authorizeOwner() {
     if (!ports.release.ownerGrant) return;
     return requireAuthorizedOwner(ports.ownerAuthorization, ports.managed.configuration,
@@ -321,7 +388,8 @@ export function firstSongDriver(
       if (step !== "admission")
         await requireStems(ports.db, ports.media, input.row.submission_id);
       if(ports.release.ownerGrant) {
-        const original=await requireOwnerIdentity(ports.ownerAuthorization,ports.managed.configuration,ports.release.ownerGrant.ownerWallet,ports.ownerVerification);
+        const original=(await opened()?.prove())?.owner ??
+          await requireOwnerIdentity(ports.ownerAuthorization,ports.managed.configuration,ports.release.ownerGrant.ownerWallet,ports.ownerVerification);
         insist(Math.floor(input.createdAt/1000)>=original.validFrom&&Math.floor(input.createdAt/1000)<original.expiresAt,"publication_original_owner_window_changed",403);
       }
       return requestValue(
@@ -356,8 +424,8 @@ export function firstSongDriver(
       }
       if (operation.step === "publication") {
         await mediaPublic(job, input);
-        await authorizeOwner();
-        return preparePosting(operation, ports.posting);
+        await ownerForPlanning();
+        return preparePosting(operation, plannedPosting());
       }
       return {
         replay: {
@@ -379,7 +447,10 @@ export function firstSongDriver(
       if (!settledAfterExpiry) {
         if (sharesReadiness(operation.step)) await servicesReady(job);
         else await ports.checkServices();
-        await authorizeOwner();
+        // Catalog requests and the broadcast are proved where they are sent.
+        // Anything else leaves this host next, so it is proved here.
+        if (operation.step.startsWith("catalog_") || operation.step === "publication") await ownerForPlanning();
+        else await authorizeOwner();
       }
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
@@ -398,9 +469,12 @@ export function firstSongDriver(
         );
       if (operation.step === "publication") {
         await mediaPublic(job, input);
-        const owner=await authorizeOwner();
+        const owner=await ownerForPlanning();
         const beforeBroadcast=async()=>{
-          await ports.posting.beforeBroadcast?.(operation);
+          // A new proof on every path, after the last remote work and with only
+          // local lease and nonce checks between it and the send.
+          if(ports.posting.beforeBroadcast)await ports.posting.beforeBroadcast(operation);
+          else await authorizeOwner();
           if(!owner)return;
           insist(job?.lease_token,"publication_lease_lost",409);
           const held=await ports.db.withSession("first-primary").prepare(`SELECT e.request_hash,e.prepared_json FROM external_operations e
@@ -413,10 +487,9 @@ export function firstSongDriver(
         };
         if (catalogOwner(ports.managed.configuration.policies.admission)) {
           insist(ports.catalog,"recognition_runtime_unconfigured",503);
-          return executePosting(operation,{...ports.posting,beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogPublication(ports.catalog!,operation,job?.lease_token)).bind(); await authorizeOwner();}});
+          return executePosting(operation,{...plannedPosting(),beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogStep(operation,job)).bind();}});
         }
-        await authorizeOwner();
-        return executePosting(operation, {...ports.posting,beforeBroadcast,catalogBeforeBroadcast:async()=>{await authorizeOwner();}});
+        return executePosting(operation, {...plannedPosting(),beforeBroadcast});
       }
       return confirmed(
         await releasePin(
@@ -479,6 +552,10 @@ export function firstSongDriver(
         );
       if (operation.step === "publication")
         return validatePosting(operation, ports.posting, result);
+      // A registered song still reads its files back here: its registration
+      // names them on another chain before any posting is prepared.
+      if (ports.release.ownerGrant && operation.step !== "registration")
+        return validateRetainedPin(input, ports.release, operation.step, result);
       return validateReleaseResult(
         input,
         ports.release,

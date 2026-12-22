@@ -7,6 +7,7 @@ import {
   bytes32,
 } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   localCanonicalCommunity,
   type CanonicalSnapshot,
@@ -27,19 +28,22 @@ import {
 import { reservationClient } from "../packages/recognition/reservation-client.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 
-/** Reverse service protocol. Only the current pinned managed signers may call
- * it. Browser cookies and owner signatures are not service authority. */
 /** The reader derives the owner window from the owner record it verifies
  * itself, so the snapshot leaves without the host's copy of it. */
 function wireSnapshot({ ownerWindow: _ownerWindow, ...snapshot }: CanonicalSnapshot) {
   return snapshot;
 }
+/** Reverse service protocol. Only the current pinned managed signers may call
+ * it. Browser cookies and owner signatures are not service authority.
+ * `opening` is the configuration the caller read for this request, or for the
+ * running delivery it serves. The closing read below is always a new one. */
 export async function communityCanonicalFetch(
   request: Request,
   ports: CatalogPublicationPorts,
   sourceRole: "managed" | "community-pinner" = "managed",
+  opening?: CommunityConfig,
 ) {
-  const config = await ports.currentConfiguration(),
+  const config = opening ?? (await ports.currentConfiguration()),
     url = new URL(request.url);
   insist(
     url.origin === config.app.origin &&
@@ -182,6 +186,7 @@ export async function communityCanonicalFetch(
       result = await readyEvidence(intent());
       break;
   }
+  // Nothing leaves on the opening read alone.
   insist(
     canonical(await ports.currentConfiguration()) === canonical(config),
     "canonical_authority_changed",
