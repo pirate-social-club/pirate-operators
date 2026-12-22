@@ -411,7 +411,8 @@ test("bootstrap launcher claims one approved deploy across two secret projects",
     };
     await assert.rejects(launchBootstrapDeploy(approved, f.ports), { code: "bootstrap_outcome_unknown" });
     const outcome = await record(lost, "bootstrap-outcome");
-    assert.deepEqual([outcome.state, outcome.childExited, outcome.stockCode], ["unknown", false, "install_recover_by_readback"]);
+    assert.deepEqual([outcome.state, outcome.childExited, outcome.stockCode, outcome.refusal],
+      ["unknown", false, "install_recover_by_readback", "child_killed"]);
     await assert.rejects(launchBootstrapDeploy(approved, f.ports), { code: "bootstrap_already_claimed" });
     assert.equal(f.seen.dispatched.length, 1);
   });

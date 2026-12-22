@@ -259,6 +259,24 @@ function stockCode(stderr: string) {
   } catch { return null; }
 }
 
+export type RefusalReason = "child_killed" | "nonzero_exit" | "stderr_not_empty" |
+  "stdout_not_single_json_line" | "receipt_mismatch";
+
+/** Null only for the exact receipt. Otherwise the first structural check that
+ * failed, as a fixed code that never includes any child output. */
+export function refusalReason(child: ChildResult, commitment: Hex): RefusalReason | null {
+  if (!child.exited) return "child_killed";
+  if (!child.ok) return "nonzero_exit";
+  if (child.stderr) return "stderr_not_empty";
+  let value: unknown;
+  try { value = JSON.parse(child.stdout); } catch { return "stdout_not_single_json_line"; }
+  try {
+    const receipt = object(value);
+    exact(receipt, ["action", "commitment"]);
+    return receipt.action === "deploy" && receipt.commitment === commitment ? null : "receipt_mismatch";
+  } catch { return "receipt_mismatch"; }
+}
+
 export async function launchBootstrapDeploy(request: BootstrapRequest, ports: BootstrapPorts) {
   const { plan, loaded } = await reviewed(request);
   const { target, commitment, planDigest } = plan;
@@ -300,17 +318,11 @@ export async function launchBootstrapDeploy(request: BootstrapRequest, ports: Bo
     const remaining = deadline - ports.now();
     insist(remaining > 0, codes.unknown);
     const child = await ports.dispatch(plan.config, commitment, env, remaining + CHILD_GRACE_MS);
-    let verified = false;
-    if (child.ok && child.exited && !child.stderr) {
-      try {
-        const receipt = object(JSON.parse(child.stdout));
-        exact(receipt, ["action", "commitment"]);
-        verified = receipt.action === "deploy" && receipt.commitment === commitment;
-      } catch { /* Recorded below as unknown. */ }
-    }
+    const refusal = refusalReason(child, commitment), verified = refusal === null;
     await createJSON(target.stateDir, OUTCOME, {
       schema: "pirate.managed-bootstrap-outcome/1", approval: request.approval, commitment,
       state: verified ? "verified" : "unknown", childExited: child.exited, stockCode: stockCode(child.stderr),
+      ...(refusal ? { refusal } : {}),
       // The stock journal writes this before it can create anything.
       deployIntentPresent: await exists(join(target.stateDir, "deploy-intent.json")), recordedAt: ports.now(),
     });

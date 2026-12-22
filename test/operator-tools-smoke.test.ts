@@ -81,6 +81,7 @@ const lazyPackages: Record<string, Record<string, string[]>> = {
   "harness/managed-install-stack.ts": {
     "alchemy/lib/Alchemist/index.js": ["importStack", "plan", "apply", "layer", "State"],
     "effect/dist/Effect.js": ["gen", "provide", "flatten", "scoped", "runPromise"],
+    "effect/dist/Logger.js": ["layer", "make"],
     "alchemy/lib/State/index.js": ["State"],
   },
 };
