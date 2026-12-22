@@ -31,7 +31,7 @@ const walletEn = {
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
     "Your palm scan could not be used to claim yet. Try verifying again.",
-  amountHeldSupport: "Your amount stays held; contact support.",
+  amountHeldSupport: "Your amount stays held.",
 } as const;
 
 export type WalletStatusKey = keyof typeof walletEn;
@@ -62,7 +62,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
     "لا يمكن استخدام مسح راحة يدك للمطالبة بالمكافأة بعد. حاول التحقّق مرة أخرى.",
-  amountHeldSupport: "يبقى مبلغك محفوظًا؛ تواصل مع الدعم.",
+  amountHeldSupport: "يبقى مبلغك محفوظًا.",
 };
 
 export function walletStatusCatalog(

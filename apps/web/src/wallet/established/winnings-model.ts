@@ -50,7 +50,7 @@ export function winningViews(
           ...base,
           status: "Held",
           detail:
-            "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+            "This palm scan is linked to another reward account. Your amount stays held.",
           canClaim: false,
         },
       ];

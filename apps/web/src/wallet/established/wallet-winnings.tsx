@@ -104,7 +104,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       }
       if (step.kind === "support") {
         setNotice(
-          "This amount stays held for you, but it cannot be claimed with your current verification. Contact support.",
+          "This amount stays held for you, but it cannot be claimed with your current verification.",
         );
       }
       if (step.kind === "unavailable")
