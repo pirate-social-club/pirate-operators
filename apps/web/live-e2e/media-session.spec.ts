@@ -163,6 +163,8 @@ for (const width of [1440, 390])
             study: false,
             policyVersion: OWNER_RELEASE_POLICY,
           });
+        if (path === "/api/live/posts")
+          return json({ schema: "pirate.community-live-posts/1", communityId, livePosts: [] });
         if (path === "/api/feed") {
           if (signed && !failedPublicRead) {
             failedPublicRead = true;

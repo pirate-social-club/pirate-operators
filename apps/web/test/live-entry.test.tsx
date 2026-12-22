@@ -45,6 +45,8 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
       apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
   if (url.pathname === "/api/public/community") return Response.json({ communityId: id, name: "Harbor Collective", posts: [] });
+  if (url.pathname === "/api/live/posts")
+    return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts: [] });
   if (url.pathname === "/api/feed") return Response.json({ schema: "pirate.community-feed/1", communityId: id, posts: [] });
   if (url.pathname === "/api/capabilities") await server.capabilities;
   if (url.pathname === "/api/capabilities")

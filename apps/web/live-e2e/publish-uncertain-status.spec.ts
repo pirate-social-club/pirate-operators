@@ -127,6 +127,8 @@ async function startSongStatusFixture(state: {
         profiles: [],
       });
     }
+    if (p === "/api/live/posts")
+      return json(res, 200, { schema: "pirate.community-live-posts/1", communityId: COMMUNITY_ID, livePosts: [] });
     if (p === "/api/feed") {
       return json(res, 200, {
         schema: "pirate.community-feed/1",

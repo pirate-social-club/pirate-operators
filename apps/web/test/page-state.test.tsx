@@ -51,6 +51,8 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     if (server.community === "broken") return fail(500, "community_storage_unreadable");
     if (server.community === "not-open") return fail(503, "community_registration_confirming");
   }
+  if (url.pathname === "/api/live/posts")
+    return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts: [] });
   if (url.pathname === CONFIG)
     return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
       apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
