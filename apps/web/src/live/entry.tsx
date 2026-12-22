@@ -1434,9 +1434,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         videoPublishing(),
     );
   type HostSession = CommunitySessionView & { livePaid?: true };
-  const hostOnly = createMemo<HostSession | null>((prior) => {
+  // The broadcast is mounted here, never inside the composer, so nothing the
+  // composer refuses or reloads can stop the camera. A host who can also post
+  // chooses it from New post; one who cannot gets it straight away.
+  const [liveChosen, setLiveChosen] = createSignal(false);
+  createEffect(
+    () => view() === "publish",
+    (publishing) => {
+      if (!publishing) setLiveChosen(false);
+    },
+  );
+  const broadcastHost = createMemo<HostSession | null>((prior) => {
     const next: HostSession | null = session();
-    if (!next?.liveHost || settling() || view() !== "publish" || canOpenComposer()) return null;
+    if (!next?.liveHost || settling() || view() !== "publish" || (canOpenComposer() && !liveChosen())) return null;
     // An unchanged read must not interrupt the camera. Changed authority must
     // dispose the old checkout, including its wallet listeners and pending reads.
     return prior && prior.csrf === next.csrf && prior.authorId === next.authorId &&
@@ -1822,7 +1832,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
-    if (event.persisted && boot() && hostOnly()) void refreshSession();
+    if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
   window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
@@ -2386,7 +2396,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               pendingSongCount={composerRuntime.count()}
               composer={() => (
                 <Show
-                  when={hostOnly()}
+                  when={broadcastHost()}
                   keyed
                   fallback={
                     <Show
@@ -2447,6 +2457,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                           <LazyComposerHost
                             open={view() === "publish"}
                             scope={ready().scope}
+                            onLive={() => setLiveChosen(true)}
                             unavailable={composerUnavailable}
                             videoEnabled={videoPublishing()}
                             initialVideo={composerInitialVideo()}
@@ -2471,7 +2482,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   >
                     <LazyLiveBroadcastMount
                       host={host}
-                      onClose={() => navigateInApp("/#/community")}
+                      onClose={() => liveChosen() ? setLiveChosen(false) : navigateInApp("/#/community")}
                       csrf={() => session()?.csrf ?? ""}
                     />
                   </DeferredFeatureBoundary>}

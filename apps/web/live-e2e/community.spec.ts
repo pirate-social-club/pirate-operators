@@ -23,7 +23,7 @@ import {
 } from "./community-controls.ts";
 
 test("Web2 owner can open the composer with membership disabled and no join or name requests", async ({page}) => {
-  const state = await serve(page, true, false, true, "strict-origin", {membership: false, joined: false});
+  const state = await serve(page, true, false, true, "strict-origin", {membership: false, joined: false, liveHost: false});
   await page.goto(origin + "/#/join");
   await expect(page.getByRole("heading", {name: "Browser Fixture Community"})).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -366,7 +366,7 @@ test("a signed-in learner sees no creator setup or release controls, even on the
 test("saved binary and release intent survive an interrupted upload and reload; held/rejected jobs cannot publish", async ({
   page,
 }) => {
-  const state = await serve(page, true, false, true);
+  const state = await serve(page, true, false, true, "strict-origin", { liveHost: false });
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", {
     name: "Create a post",
@@ -826,6 +826,7 @@ test("mobile community, library, post and composer use the accepted route chrome
 }) => {
   await serve(page, true, false, true, "strict-origin", {
     songs: true,
+    liveHost: false,
   });
   for (const width of [320, 390, 767]) {
     await page.setViewportSize({ width, height: 844 });

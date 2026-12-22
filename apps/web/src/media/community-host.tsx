@@ -7,7 +7,6 @@ import {
   CommunitySongComposer,
   type SavedSong,
 } from "./community-ui/post-composer.tsx";
-import { Button } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
@@ -17,7 +16,6 @@ import {
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
 import { mediaClient } from "./client.ts";
-import { LiveBroadcastMount } from "../live/live-broadcast-mount.tsx";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
 import { createCommunityVideoPorts } from "./community-video-ports.ts";
@@ -49,6 +47,8 @@ interface ViewProps {
     readonly danceIntent?: MediaDanceIntent;
   };
   onMediaPosted?: () => void;
+  /** The live host chose to go live. The owner mounts the broadcast. */
+  onLive?: () => void;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
   /** Route-level bootstrap or profile failure when the community host is unavailable. */
@@ -389,11 +389,6 @@ function CommunityHostView(
       />
     ),
   };
-  const [liveOpen, setLiveOpen] = createSignal(false);
-  const liveCsrf = () => {
-    owner.assert();
-    return owner.current.session.csrf;
-  };
   // Only the community's designated host sees Live; the service enforces it.
   const liveHost = () => r.active() && owner.current.session.liveHost === true;
   const close = (open: boolean) => {
@@ -404,6 +399,9 @@ function CommunityHostView(
     }
     if (current) props.onOpenChange(open);
   };
+  // Start again and Post another stay on the form they were pressed on; opening
+  // the composer afresh goes back to New post when nothing is filled in.
+  const openedAt = untrack(() => r.draftVersion());
   // A draft comes back on the song form, not on the New post picker. Choosing a
   // recording here must not remount the form, so only a copy restored from the
   // browser moves the view afterwards.
@@ -437,56 +435,32 @@ function CommunityHostView(
         }).ports
       : undefined);
   return (
-    <>
-      <Show
-        when={liveOpen()}
-        fallback={
-          <>
-            <Show when={liveHost()}>
-              <div class="mb-4 flex justify-end">
-                <Button
-                  onClick={() => setLiveOpen(true)}
-                  type="button"
-                  variant="outline"
-                >
-                  Live
-                </Button>
-              </div>
-            </Show>
-      <CommunityPostComposer
-        open={props.open}
-        onOpenChange={close}
-        community={context.community}
-        accountId={owner.accountId}
-        client={client}
-        song={port}
-        video={video}
-        initialMode={
-          video && props.initialVideo
-            ? "video"
-            : video && !onSong() && !r.draftVersion()
-              ? "text"
-              : "song"
-        }
-        initialVideo={props.initialVideo}
-        isCurrent={lease.active}
-        initialSongSubmissionId={r.selectedId()}
-        draftVersion={r.draftVersion()}
-        onCloseRefused={() => {
-          const current = lease.active();
-          lease.close();
-          if (current) props.onOpenChange(false);
-        }}
-      />
-          </>
-        }
-      >
-        <LiveBroadcastMount
-          host={owner.current.session}
-          onClose={() => setLiveOpen(false)}
-          csrf={liveCsrf}
-        />
-      </Show>
-    </>
+    <CommunityPostComposer
+      open={props.open}
+      onOpenChange={close}
+      community={context.community}
+      accountId={owner.accountId}
+      client={client}
+      song={port}
+      video={video}
+      onLive={liveHost() ? props.onLive : undefined}
+      initialMode={
+        video && props.initialVideo
+          ? "video"
+          // A live host picks what to post before any form.
+          : (video || (props.onLive && liveHost())) && !onSong() && r.draftVersion() === openedAt
+            ? "text"
+            : "song"
+      }
+      initialVideo={props.initialVideo}
+      isCurrent={lease.active}
+      initialSongSubmissionId={r.selectedId()}
+      draftVersion={r.draftVersion()}
+      onCloseRefused={() => {
+        const current = lease.active();
+        lease.close();
+        if (current) props.onOpenChange(false);
+      }}
+    />
   );
 }

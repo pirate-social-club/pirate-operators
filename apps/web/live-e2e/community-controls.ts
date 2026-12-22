@@ -13,7 +13,12 @@ export async function chooseRelease(
     new URL("./fixtures/owner-ui-silence.mp3", import.meta.url),
   );
   const file = { name: filename, mimeType: "audio/mpeg", buffer };
-  await page.locator('input[aria-label="Upload audio"]').setInputFiles(file);
+  const audio = page.locator('input[aria-label="Upload audio"]');
+  const picker = page.locator('input[aria-label="Choose a song file"]');
+  await expect(audio.or(picker).first()).toBeAttached();
+  // A live host starts on New post; choosing a song there opens the form.
+  if (await picker.count()) await picker.setInputFiles(file);
+  await audio.setInputFiles(file);
   await page
     .locator("#song-stem-instrumental")
     .setInputFiles({ ...file, name: "Instrumental-" + filename });

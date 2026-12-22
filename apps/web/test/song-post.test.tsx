@@ -454,3 +454,25 @@ test("a check that fails says so beside its button, without repeating the screen
   expect(page.button("Check again")).toBeDefined();
   expect(server.publishes()).toBe(1);
 });
+
+test("after Post another song the form stays, and the next visit starts at New post", async () => {
+  const server = service(), store = browser();
+  const page = tab(server, store, { video: true });
+  tabs.push(page);
+  const chooser = () => page.host.querySelector<HTMLInputElement>('input[aria-label="Choose a song file"]');
+  await until(chooser, "the New post picker");
+  Object.defineProperty(chooser()!, "files", { configurable: true, value: [mp3("from-picker")] });
+  chooser()!.dispatchEvent(new Event("change", { bubbles: true }));
+  await until(() => page.title() === "from-picker", "the song form");
+  await until(() => page.button("Add instrumental"), "the form to be ready");
+  page.type("song-lyrics", "Fixture lyrics");
+  page.choose("Upload instrumental", mp3("instrumental"));
+  page.choose("Upload vocals", mp3("vocals"));
+  server.state.phase = "published";
+  await page.tap("Post");
+  await page.tap("Post another song");
+  await until(() => page.title() === "", "the empty form");
+  expect(chooser()).toBeNull();
+  await page.reopen();
+  await until(chooser, "the picker again");
+});

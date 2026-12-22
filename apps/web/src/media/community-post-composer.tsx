@@ -64,6 +64,8 @@ export interface CommunityPostComposerProps {
   readonly accountId: string;
   readonly client: MediaClient;
   readonly video?: VideoComposerPorts;
+  /** Opens the broadcast, which its owner mounts outside this composer. */
+  readonly onLive?: () => void;
   readonly text?: TextComposerPort;
   readonly song?: SongComposerPort;
   readonly onMediaReady?: (media: ReadyMedia) => void;
@@ -223,11 +225,12 @@ function ComposerSession(props: CommunityPostComposerProps) {
                   unavailable={
                     !props.accountId
                       ? "Choose your active community profile before posting."
-                      : !textAllowed() && !songOrVideo()
+                      : !textAllowed() && !songOrVideo() && !props.onLive
                         ? "Posting isn’t available right now."
                         : undefined
                   }
-                  textUnavailable={!textAllowed() && songOrVideo()}
+                  textUnavailable={!textAllowed() && (songOrVideo() || Boolean(props.onLive))}
+                  onLive={props.onLive}
                   onSong={
                     props.song?.capability.allowed
                       ? (file) => {

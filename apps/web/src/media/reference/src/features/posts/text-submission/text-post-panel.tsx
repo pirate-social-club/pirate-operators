@@ -6,6 +6,7 @@ import {
   Button,
   Card,
   FormNote,
+  IconBroadcast,
   IconButton,
   IconMusicNote,
   IconVideoCamera,
@@ -37,6 +38,8 @@ export interface TextPostPanelProps {
   /** Absent when the surface cannot start that kind of post. */
   readonly onSong?: (file: File) => void;
   readonly onVideo?: () => void;
+  /** Present only for the community's live host. */
+  readonly onLive?: () => void;
   /** Why posting is unavailable, such as no profile for this community. */
   readonly unavailable?: string;
   /** This community takes songs or videos but no text: offer only those. */
@@ -109,6 +112,19 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
         variant="outline"
       >
         Video
+      </Button>
+    </Show>
+  );
+  const liveEntry = () => (
+    <Show when={props.onLive}>
+      <Button
+        class="min-w-0 px-3"
+        leadingIcon={<IconBroadcast class="size-5" />}
+        onClick={() => props.onLive?.()}
+        type="button"
+        variant="outline"
+      >
+        Live
       </Button>
     </Show>
   );
@@ -202,6 +218,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
               <div class="flex flex-wrap items-center gap-2 border-t border-border-soft pt-4">
                 {songEntry()}
                 {videoEntry()}
+                {liveEntry()}
                 <Show when={!props.textUnavailable}>
                   <Button
                     class="ms-auto min-w-24"
@@ -241,6 +258,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
           >
             {songEntry()}
             {videoEntry()}
+            {liveEntry()}
           </div>
           <Show when={!props.textUnavailable}>
             <footer

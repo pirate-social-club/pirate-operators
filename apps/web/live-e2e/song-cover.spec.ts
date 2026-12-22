@@ -83,6 +83,8 @@ async function composer(page: Page) {
   const state = await serveCommunity(page, true, false, true, "strict-origin", {
     loseMasterAck: false,
     contentSecurityPolicy,
+    // A live host would start on New post instead of the song form.
+    liveHost: false,
   });
   await page.goto(origin + "/#/publish");
   await expect(page.getByRole("button", { name: "Add cover art", exact: true })).toBeVisible();
