@@ -227,3 +227,24 @@ Nothing automatically prunes backup or preserved-successor archives. Every upgra
 4. One preserved successor snapshot under `<maintenance>/restore-preserved/<restoreId>/` if `--action restore-backup` is ever executed (roughly the size of post-upgrade `stateRoots.database`).
 
 After a completed upgrade has soaked and been verified, the operator may archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
+
+## Owner approval page
+
+The owner approves an upgrade on a page of the same Wizard they used for setup. After the first preparation pass, the upgrade command runs the new release's own page as the service account:
+
+```sh
+<newRelease>/toolchain/node --import <newRelease>/toolchain/node_modules/tsx/dist/loader.mjs \
+  <newRelease>/source/deploy/linux/web2-upgrade-approval-cli.ts --action serve --config /abs/private/page.json
+```
+
+The configuration has mode `0600` and the schema `pirate.web2-upgrade-approval-page/1`. It names the first pass's configuration (`prepareFile`) and its SHA-256 (`prepareSha256`), the SHA-256 of the release approver's public key (`expectedTrustPublicKeySha256`, supplied by the operator), the `planDigest`, the SHA-256 of `signing-request.json` (`requestSha256`) and of `review-diff.json` (`reviewSha256`), a private `directory`, two free ports (`frontPort`, `innerPort`) and optionally how the server is reached (`ssh`). The Wizard's own ports are still in use by the live service.
+
+Both actions first prepare the upgrade again in a temporary folder inside `directory` and refuse if the plan, request or review differs. This reads both build archives in full, so keep them on the server until the upgrade has started. The temporary folder is removed afterwards, also after a refusal. Only a killed process can leave a `check-*` folder behind. It holds no secret and can be deleted. `directory` must be separate from every folder of the installation.
+
+The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 30 minutes.
+
+The command exits 0 when the approval is saved, 2 when it was closed first and 1 when it refused. Then `--action verify` with the same configuration checks the saved approval against the installed records, the release approver's signature and deadline, and the chain. Its output field `commitment` is the record for `controllerApprovalFile`.
+
+The page starts with the release note, `deploy/linux/RELEASE-NOTE.txt`. Write up to six short lines in plain language and commit the file before the release is built. The build ships it with the other sources, so the release digest covers it and it needs no signature. Rewrite it for each release: without the file, or with the installed release's note unchanged, the page says that no release note was included. A note that differs from the approved release, or is too long, is refused.
+
+A Docker client change is a separate maintenance step on the identical release: the same commit, tree, image and files. The page refuses one that arrives with any other change. It also refuses any change it has no words for, and names the setting in `change`.

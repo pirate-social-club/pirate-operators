@@ -6,6 +6,7 @@ import { CheckedWeb2Wizard } from "./web2-saved-approval.tsx";
 import { isLinuxTransportError, linuxRequest, type LinuxSnapshot } from "./linux-api.ts";
 import { isWeb2SessionEnded } from "./setup/setup-failure.ts";
 import { StatusPage } from "./setup/setup-states.tsx";
+import { UpgradeApproval } from "./upgrade-approval.tsx";
 
 type EntryMode = "linux" | "cloudflare" | "linux-web2";
 type EntryRecovery = "session-ended" | "connection-lost";
@@ -16,6 +17,8 @@ function requestedMode(): EntryMode | null {
 }
 
 export function WizardEntry(props: { cloudflare: () => JSX.Element }) {
+  // Its own runner serves this page, and that runner has no setup to show.
+  if (new URL(window.location.href).searchParams.get("setup") === "web2-upgrade") return <UpgradeApproval />;
   const requested = requestedMode();
   const [view, setView] = createSignal<LinuxSnapshot>();
   const [error, setError] = createSignal("");

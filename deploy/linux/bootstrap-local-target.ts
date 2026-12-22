@@ -28,7 +28,7 @@ export interface PairedOperatorRuntime {
 }
 export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
-  setup?:"linux"|"linux-web2";
+  setup?:"linux"|"linux-web2"|"web2-upgrade";
   /** True only if this service compared the HOME it received with its signed target and they matched. */
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
@@ -105,7 +105,7 @@ function writeOperatorDenied(
 export async function startPairedOperator(value:PairedOperatorInputs){
   const input={...value,pairingSecret:Buffer.from(value.pairingSecret)};
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
-  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2");
+  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2" || input.setup==="web2-upgrade");
   const clock=input.clock??defaultPairedOperatorClock;
   let activeRuntime:PairedOperatorRuntime|undefined;
   let activeProxy:ReturnType<typeof createServer>|undefined;

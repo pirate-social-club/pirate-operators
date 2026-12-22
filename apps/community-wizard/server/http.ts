@@ -11,6 +11,7 @@ import { SetupError } from "./model.ts";
 import type { Setup } from "./setup.ts";
 import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
+import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
 
@@ -51,6 +52,9 @@ export function createWizardServer(
   integrations: {
     web2?: Web2Setup;
     authorizeWeb2?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
+    /** The owner's approval of one upgrade. Such a runner serves nothing else. */
+    upgrade?: { snapshot(): Web2UpgradeApprovalView; approve(input: unknown): Promise<Web2UpgradeApprovalView> };
+    authorizeUpgrade?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
     linux?: LinuxSetup;
     authorizeLinux?: (
       request: IncomingMessage,
@@ -60,6 +64,8 @@ export function createWizardServer(
 ) {
   if (integrations.web2 && !integrations.authorizeWeb2)
     throw new SetupError("Web2 setup requires an actual paired authenticated operator channel.", 503);
+  if (integrations.upgrade && !integrations.authorizeUpgrade)
+    throw new SetupError("Upgrade approval requires an actual paired authenticated operator channel.", 503);
   if (integrations.linux && !integrations.authorizeLinux)
     throw new SetupError(
       "Linux setup requires an actual authenticated operator session or paired SSH-forwarded channel; loopback and CSRF alone are insufficient.",
@@ -76,11 +82,11 @@ export function createWizardServer(
       origin = `http://${host}`;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", integrations.web2 ? "strict-origin" : "no-referrer");
-    if (integrations.web2) res.setHeader("Permissions-Policy", 'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")');
+    res.setHeader("Referrer-Policy", integrations.web2 || integrations.upgrade ? "strict-origin" : "no-referrer");
+    if (integrations.web2 || integrations.upgrade) res.setHeader("Permissions-Policy", 'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")');
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'${integrations.web2 ? " https://*.megaeth.com; frame-src https://*.megaeth.com" : ""}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'${integrations.web2 || integrations.upgrade ? " https://*.megaeth.com; frame-src https://*.megaeth.com" : ""}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     );
     const json = (status: number, value: unknown) => {
       res
@@ -119,7 +125,13 @@ export function createWizardServer(
       if (req.method === "GET" && path === "/api/linux/state") {
         if (integrations.web2) await integrations.authorizeWeb2!(req, "read");
         if (integrations.linux) await integrations.authorizeLinux!(req, "read");
+        if (integrations.upgrade) await integrations.authorizeUpgrade!(req, "read");
         json(200, await linuxState());
+        return;
+      }
+      if (integrations.upgrade && req.method === "GET" && path === "/api/upgrade/state") {
+        await integrations.authorizeUpgrade!(req, "read");
+        json(200, { csrf, view: integrations.upgrade.snapshot() });
         return;
       }
       if (req.method === "GET" && path === "/api/web2/state") {
@@ -152,6 +164,12 @@ export function createWizardServer(
           !timingSafeEqual(Buffer.from(supplied), Buffer.from(csrf))
         )
           throw new SetupError("Setup session expired. Reload the page.", 403);
+        if (integrations.upgrade) {
+          if (path !== "/api/upgrade/approve") throw new SetupError("Unknown upgrade action.", 404);
+          await integrations.authorizeUpgrade!(req, "write");
+          json(200, { csrf, view: await integrations.upgrade.approve(await body(req, 65_536)) });
+          return;
+        }
         if (path.startsWith("/api/web2/")) {
           if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
           await integrations.authorizeWeb2!(req, "write");
@@ -258,7 +276,10 @@ export function createWizardServer(
       }
       if (req.method !== "GET")
         throw new SetupError("Method not allowed.", 405);
-      if (path === "/")
+      // The other setup pages have nothing to show on this runner.
+      if (path === "/" && integrations.upgrade && new URL(req.url ?? "/", origin).search !== "?setup=web2-upgrade")
+        res.writeHead(303, { Location: "/?setup=web2-upgrade" }).end();
+      else if (path === "/")
         await asset(res, join(dist, "index.html"), "text/html; charset=utf-8");
       else if (/^\/assets\/[a-zA-Z0-9_.-]+\.(js|css)$/.test(path))
         await asset(

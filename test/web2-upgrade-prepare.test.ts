@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -68,6 +68,18 @@ import {
   type Web2UpgradeReviewDiff,
   type Web2UpgradeSigningRequest,
 } from "../deploy/linux/web2-upgrade-prepare.ts";
+import { describeUpgrade } from "../deploy/linux/web2-upgrade-approval-view.ts";
+import {
+  createUpgradeApproval,
+  OWNER_ACCESS_FILE,
+  RELEASE_NOTE,
+  serveUpgradeApproval,
+  verifyOwnerUpgradeApproval,
+  type Web2UpgradeApprovalConfiguration,
+} from "../deploy/linux/web2-upgrade-approval.ts";
+import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
+import { availablePorts } from "./fixtures/linux-web2-installation.ts";
+import { pairBrowser } from "./fixtures/wizard-pairing.ts";
 import {
   FIRST_RELEASE_SCHEMA,
   GEN1_SOURCE_HEAD,
@@ -396,6 +408,8 @@ interface SyntheticFixtureOptions {
   /** The installed policy names this redirect. Its folder is outside the fixture. */
   hnsRedirect?: PublicIngress["hnsRedirect"];
   bee?: { source?: string };
+  /** Release notes shipped with the installed and the new release. */
+  notes?: { prior?: string; candidate?: string };
   priorGeneration?: number;
   priorMaintenance?: NativeGraph["maintenanceConfiguration"];
   originalGeneration?: number;
@@ -464,6 +478,8 @@ async function createSyntheticFixture(
     rootPackageLockBytes: priorLockRoot,
     bootstrapSourceMarker: "prior-gen",
   });
+  if (opts.notes?.prior !== undefined)
+    priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -476,6 +492,8 @@ async function createSyntheticFixture(
     candidateEntries.set("source/deploy/linux/web2-bee-" + mod + ".ts",
       { content: Buffer.from("// packaged " + mod + "\n"), mode: 0o444 });
   }
+  if (opts.notes?.candidate !== undefined)
+    candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -2851,5 +2869,608 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       expiredExplicitSigningReq.successorPolicyBody.expiresAt,
       BASE_TIME + 7_200_000,
     );
+  });
+});
+
+// How the owner's approval could go wrong:
+// 1. the page hides a change, or describes one that is not in the signed target;
+// 2. it accepts another account's signature, or one for another plan;
+// 3. an approval for another generation, installation or plan is taken over;
+// 4. a deadline, an unreachable chain or a moved installation is ignored;
+// 5. a Docker client change rides along with a release, or without its record;
+// 6. the saved approval is not the record that preparation accepts;
+// 7. a release note is shown that the approved release does not contain;
+// 8. an unsigned file (review, configuration, saved approval) is believed;
+// 9. checking the upgrade again writes into the installation or leaves files.
+describe("Web2 owner upgrade approval", () => {
+  type Fixture = Awaited<ReturnType<typeof createSyntheticFixture>>;
+
+  async function chain(t: { after(fn: () => unknown): void }) {
+    const anvil = await startHostedAnvil({ chainId: 6343, initialTimestamp: Math.floor(BASE_TIME / 1000) - 30 });
+    t.after(() => anvil.stop());
+    return anvil.local;
+  }
+
+  async function open(fx: Fixture) {
+    const outcome = await prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    // The page runs from the installed release, so its database plan is on disk.
+    await writePrivateFile(join(fx.candidateReleaseRoot, "migration-plan.json"), fx.candidateEntries.get("migration-plan.json")!.content);
+    const directory = join(fx.root, "owner");
+    await mkdir(directory, { mode: 0o700 });
+    const [frontPort, innerPort] = await availablePorts(2);
+    const cfg: Web2UpgradeApprovalConfiguration = {
+      schema: "pirate.web2-upgrade-approval-page/1",
+      prepareFile: fx.configFile,
+      prepareSha256: sha256(await readFile(fx.configFile)),
+      expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(fx.approvalAuthority.trust),
+      planDigest: outcome.planDigest,
+      requestSha256: sha256(await readFile(outcome.outputPaths.signingRequestFile)),
+      reviewSha256: sha256(await readFile(outcome.outputPaths.reviewDiffFile)),
+      directory,
+      frontPort: frontPort!,
+      innerPort: innerPort!,
+    };
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(outcome.outputPaths.signingRequestFile);
+    return { cfg, outcome, request, approvalFile: join(directory, "owner-approval.json") };
+  }
+
+  const sign = (request: Web2UpgradeSigningRequest, account = CONTROLLER_ACCOUNT) =>
+    account.signTypedData(request.controllerCommitmentTypedData as Parameters<typeof account.signTypedData>[0]);
+
+  it("shows the change in the paired browser and turns one owner signature into the record preparation accepts", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const client = await chain(t);
+    const { cfg, request, approvalFile } = await open(fx);
+    const dist = join(fx.root, "dist");
+    await mkdir(dist, { mode: 0o700 });
+    await writeFile(join(dist, "index.html"), "<title>page</title>");
+    const options = { now: () => BASE_TIME, client, dist };
+    const page = await serveUpgradeApproval(cfg, options);
+    t.after(() => page.close());
+
+    assert.equal((await lstat(page.accessFile)).mode & 0o777, 0o600);
+    const access = await readFile(join(cfg.directory, OWNER_ACCESS_FILE), "utf8");
+    const code = /Private pairing code: (\S+)/.exec(access)?.[1];
+    assert(code && access.includes(`-L ${cfg.frontPort}:127.0.0.1:${cfg.frontPort}`));
+    for (const path of ["/api/upgrade/state", "/api/linux/state"]) assert.equal((await fetch(page.origin + path)).status, 403);
+    const paired = await pairBrowser(page.origin, code);
+    assert.equal(paired.headers.get("location"), "/?setup=web2-upgrade");
+    const Cookie = paired.headers.get("set-cookie")!.split(";")[0]!;
+    const lost = await fetch(page.origin + "/", { headers: { Cookie }, redirect: "manual" });
+    assert.equal(lost.headers.get("location"), "/?setup=web2-upgrade");
+
+    const shell = await fetch(page.origin + "/?setup=web2-upgrade", { headers: { Cookie } });
+    assert.match(shell.headers.get("permissions-policy") ?? "", /publickey-credentials-get=.*account\.megaeth\.com/);
+    assert.match(shell.headers.get("content-security-policy") ?? "", /frame-src https:\/\/\*\.megaeth\.com/);
+
+    const { csrf, view } = await (await fetch(page.origin + "/api/upgrade/state", { headers: { Cookie } })).json();
+    assert.equal(view.state, "review");
+    assert.equal(view.address, ORIGIN);
+    assert.equal(view.note, null);
+    const row = (label: string) => view.changes.find((r: { label: string }) => r.label === label)?.text;
+    assert.equal(row("Version"), `${GEN1_SOURCE_HEAD.slice(0, 12)} → ${GEN2_SOURCE_HEAD.slice(0, 12)}`);
+    assert.equal(row("Program image"), `${"a".repeat(12)} → ${"b".repeat(12)}`);
+    assert.equal(row("Installation"), "1 → 2");
+    assert.equal(row("Docker"), undefined);
+    assert(view.unchanged.includes("The server’s Docker program"));
+    assert.equal(view.reviewer.releaseId, fx.approvalBody.releaseId);
+    assert.equal(view.approveBeforeMs, fx.approvalBody.restartDeadlineAt);
+    assert.deepEqual(view.signing.data, request.controllerCommitmentTypedData);
+
+    const send = (signature: string, token = csrf, planDigest = cfg.planDigest) => fetch(page.origin + "/api/upgrade/approve", {
+      method: "POST",
+      headers: { Cookie, Origin: page.origin, "Content-Type": "application/json", "X-Wizard-Token": token },
+      body: JSON.stringify({ planDigest, requestDigest: view.signing.requestDigest, signature }),
+    });
+    const good = await sign(request);
+    assert.equal((await send(good, "0".repeat(64))).status, 403);
+    assert.equal((await (await send(good, csrf, "0".repeat(64))).json()).code, "web2_upgrade_approval_review_changed");
+    const stranger = await send(await sign(request, OPERATOR_ACCOUNT));
+    assert.equal(stranger.status, 403);
+    assert.equal((await stranger.json()).code, "web2_upgrade_approval_signature_invalid");
+    await assert.rejects(lstat(approvalFile), { code: "ENOENT" });
+    await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_missing/);
+
+    const accepted = await send(good);
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json()).view.state, "approved");
+    await page.done;
+    const envelope = await verifyOwnerUpgradeApproval(cfg, options);
+    assert.equal(envelope.commitment.controllerSignature, good);
+    assert.equal(envelope.expiresAt, fx.approvalBody.restartDeadlineAt);
+
+    const controllerApprovalFile = join(fx.root, "owner-commitment.json");
+    await writePrivateFile(controllerApprovalFile, JSON.stringify(envelope.commitment));
+    const secondFile = join(fx.root, "second-config.json");
+    await writePrivateFile(secondFile, JSON.stringify({
+      ...fx.config, signedInputs: { controllerApprovalFile }, outputs: { outputDirectory: join(fx.root, "second") },
+    }));
+    const second = await prepareWeb2UpgradeCandidate(secondFile, { now: () => BASE_TIME });
+    assert.equal(second.planDigest, cfg.planDigest);
+    assert(!second.missingSignatures.includes("controllerApproval"));
+  });
+
+  it("refuses expiry, an unreachable chain, replaced records and an approval made for another upgrade", async (t) => {
+    const client = await chain(t);
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const first = await open(fx);
+    const { cfg, request, approvalFile, outcome } = first;
+    let now = BASE_TIME;
+    const options = { now: () => now, client };
+    const approval = await createUpgradeApproval(cfg, options);
+    const body = { planDigest: cfg.planDigest, requestDigest: approval.snapshot().signing.requestDigest, signature: await sign(request) };
+
+    now = fx.approvalBody.restartDeadlineAt;
+    assert.equal(approval.snapshot().state, "expired");
+    await assert.rejects(approval.approve(body), /web2_upgrade_approval_expired/);
+    await assert.rejects(createUpgradeApproval(cfg, options), /web2_upgrade_approval_expired/);
+    now = BASE_TIME;
+
+    // One second before the deadline, the only block is older than the policy allows.
+    now = fx.approvalBody.restartDeadlineAt - 1_000;
+    await assert.rejects(approval.approve(body), /web2_upgrade_approval_chain_late/);
+    now = BASE_TIME;
+    // A failed save leaves no draft behind.
+    await mkdir(approvalFile);
+    await assert.rejects(approval.approve(body));
+    assert.deepEqual((await readdir(cfg.directory)).filter((name) => name.startsWith("draft-")), []);
+    await rm(approvalFile, { recursive: true });
+
+    const [dead] = await availablePorts(1);
+    const { createPublicClient, http } = await import("viem");
+    const offline = createPublicClient({ transport: http(`http://127.0.0.1:${dead}`, { retryCount: 0 }) });
+    await assert.rejects((await createUpgradeApproval(cfg, { ...options, client: offline })).approve(body));
+    await assert.rejects(lstat(approvalFile), { code: "ENOENT" });
+
+    assert.equal((await approval.approve(body)).state, "approved");
+    const saved = await verifyOwnerUpgradeApproval(cfg, options);
+    now = fx.approvalBody.restartDeadlineAt;
+    await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_expired/);
+    now = BASE_TIME;
+    const { commitment } = saved;
+    for (const changed of [
+      { ...saved, planDigest: "0".repeat(64) },
+      { ...saved, requestSha256: "0".repeat(64) },
+      { ...saved, expiresAt: saved.expiresAt + 1 },
+      { ...saved, generation: 3 },
+      { ...saved, installationId: "another-installation" },
+      { ...saved, commitment: { ...commitment, generation: 3 } },
+      { ...saved, commitment: { ...commitment, installationId: "0x" + "45".repeat(32) } },
+      { ...saved, commitment: { ...commitment, targetDigest: "0".repeat(64) } },
+    ]) {
+      await writePrivateFile(approvalFile, JSON.stringify(changed));
+      await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_mismatch/);
+    }
+    const foreign = { ...commitment, controllerSignature: await sign(request, OPERATOR_ACCOUNT) };
+    await writePrivateFile(approvalFile, JSON.stringify({ ...saved, commitment: foreign }));
+    await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_signature_invalid/);
+    await writePrivateFile(approvalFile, JSON.stringify(saved));
+    await verifyOwnerUpgradeApproval(cfg, options);
+
+    // The same owner and server, one generation later.
+    const later = await createSyntheticFixture({ priorGeneration: 2, originalGeneration: 1 });
+    t.after(() => later.cleanup());
+    const next = await open(later);
+    await writePrivateFile(next.approvalFile, JSON.stringify(saved));
+    await assert.rejects(verifyOwnerUpgradeApproval(next.cfg, options), /web2_upgrade_approval_mismatch/);
+    await rm(next.approvalFile);
+    const page = await createUpgradeApproval(next.cfg, options);
+    await assert.rejects(page.approve({ planDigest: next.cfg.planDigest,
+      requestDigest: page.snapshot().signing.requestDigest, signature: body.signature }), /web2_upgrade_approval_signature_invalid/);
+
+    // The review, the approver and the installation must still be the pinned ones.
+    const refuses = async (file: string, edit: (value: any) => unknown, code: RegExp) => {
+      const original = await readFile(file, "utf8");
+      await writePrivateFile(file, JSON.stringify(edit(JSON.parse(original))));
+      await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), code);
+      await writePrivateFile(file, original);
+    };
+    const reviewChanged = /web2_upgrade_approval_review_changed/;
+    await refuses(outcome.outputPaths.signingRequestFile, (v) => ({ ...v, targetDigest: "0".repeat(64) }), reviewChanged);
+    await refuses(outcome.outputPaths.reviewDiffFile, (v) => ({ ...v, releaseId: "other" }), reviewChanged);
+    const otherApprover = makeEd25519Anchor("release-approver-2");
+    await refuses(fx.approvalTrustFile, () => otherApprover.trust, /web2_upgrade_approval_reviewer_key_mismatch/);
+    await refuses(fx.approvalRecordFile, () => signRecord({ ...fx.approvalBody, targetDigest: "0".repeat(64) },
+      fx.approvalAuthority.trust, fx.approvalAuthority.privateKey), /web2_prepare_approval_target_digest_mismatch/);
+    await refuses(join(fx.serviceDir, "service-secrets/backend.json"), (v) => ({ ...v,
+      bindingPolicy: signRecord({ ...fx.priorPolicyBody, generation: 2 }, fx.hostIssuer.trust, fx.hostIssuer.privateKey) }), /web2_prepare_/);
+    await verifyOwnerUpgradeApproval(cfg, options);
+  });
+
+  it("shows only the note that the approved release contains", async (t) => {
+    const written = "Faster song pages.\n\nKaraoke scores are saved again.\n";
+    const show = async (notes: { prior?: string; candidate?: string }, onDisk = notes.candidate) => {
+      const fx = await createSyntheticFixture({ notes });
+      t.after(() => fx.cleanup());
+      const { cfg } = await open(fx);
+      if (onDisk !== undefined) await writePrivateFile(join(fx.candidateReleaseRoot, RELEASE_NOTE), onDisk);
+      return (await createUpgradeApproval(cfg, { now: () => BASE_TIME })).snapshot().note;
+    };
+    assert.deepEqual(await show({ prior: "Older note.\n", candidate: written }), ["Faster song pages.", "Karaoke scores are saved again."]);
+    assert.equal(await show({ prior: written, candidate: written }), null);
+    // A file that the approved release does not list is never shown.
+    assert.equal(await show({}, written), null);
+    const invalid = /web2_upgrade_approval_note_invalid/;
+    await assert.rejects(show({ candidate: written }, "Another note.\n"), invalid);
+    await assert.rejects(show({ candidate: "line\n".repeat(7) }), invalid);
+    await assert.rejects(show({ candidate: "Reads \u202ebackwards.\n" }), invalid);
+  });
+
+  /** The two policies and releases of one real preparation, to change by hand. */
+  async function comparison(fx: Fixture) {
+    const { request } = await open(fx);
+    const boot = await readPrivateJSON<{ release: SignedRecord<Web2BootstrapRelease> }>(fx.config.serviceConfigurationFile, 16 * 1024 ** 2);
+    const prior = fx.priorPolicyBody, priorRelease = boot.release.body, nextRelease = request.successorBootstrapBody;
+    const priorPlan = await readFile(join(fx.priorReleaseRoot, "migration-plan.json"));
+    const nextPlan = fx.candidateEntries.get("migration-plan.json")!.content;
+    // Only the first draft of the function read this list. It lets that draft fail for the tested reason.
+    const firstDraft = { appendedMigrations: [] };
+    const describeNext = (edit: (next: any) => void = () => {}) => {
+      const next = structuredClone(request.successorPolicyBody);
+      edit(next);
+      return describeUpgrade({ prior, next, priorRelease, nextRelease, priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan, ...firstDraft });
+    };
+    const successorSha256 = "ab".repeat(32);
+    const record = {
+      schema: "pirate.web2-docker-binary-transition/1", installationId: prior.installationId,
+      priorGeneration: 1, targetGeneration: 2, priorPolicyBodyDigest: canonicalDigest(prior),
+      releaseArtifactDigest: priorRelease.artifactDigest, docker: prior.target.docker,
+      priorSha256: prior.target.dockerSha256, successorSha256,
+    };
+    /** A Docker change on the installed release, placed in a new folder. */
+    const describeDocker = (change: object | undefined = record, release: Partial<Web2BootstrapRelease> = {}, edit: (next: any) => void = () => {}) => {
+      const next: any = structuredClone(request.successorPolicyBody);
+      const same = { ...priorRelease, root: nextRelease.root, sourceRoot: nextRelease.sourceRoot, ...release };
+      next.bootstrapArtifactDigest = same.artifactDigest;
+      next.bootstrapSourceDigest = same.sourceDigest;
+      next.target.containers[0].imageId = same.imageId;
+      next.target.dockerSha256 = successorSha256;
+      if (change) next.target.dockerBinaryTransition = change;
+      edit(next);
+      return describeUpgrade({
+        prior, next, priorRelease, nextRelease: same, priorMigrationPlan: priorPlan, nextMigrationPlan: priorPlan, ...firstDraft,
+      });
+    };
+    /** Practice before and after, with nothing else unusual. */
+    const describePractice = (before: object | undefined, after: object) => {
+      const next: any = { ...structuredClone(request.successorPolicyBody), privatePractice: after };
+      return describeUpgrade({ prior: { ...prior, ...(before ? { privatePractice: before as any } : {}) }, next, priorRelease, nextRelease,
+        priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan });
+    };
+    return { prior, priorRelease, nextRelease, priorPlan, nextPlan, record, successorSha256, describeNext, describeDocker, describePractice };
+  }
+  const textOf = (value: ReturnType<typeof describeUpgrade>, label: string) => value.changes.find((row) => row.label === label)?.text;
+  const refusal = (code: string, path?: string) => (error: any) => {
+    assert.equal(error.code, "web2_upgrade_approval_" + code);
+    if (path !== undefined) assert.equal(error.cause.path, path);
+    return true;
+  };
+
+  it("explains every difference in words and refuses what it cannot explain", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { prior, priorRelease, nextRelease, priorPlan, nextPlan, describeNext } = await comparison(fx);
+    const plain = describeNext();
+    assert.equal(plain.kind, "release");
+    assert(plain.unchanged.includes("The database structure"));
+    // This installation has no Live, so the page says nothing about it.
+    assert(!plain.unchanged.includes("Live settings"));
+    assert(plain.details.some((row) => row.label === "Container settings digest"));
+
+    const mirror = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    const mirrored = describeNext((n) => { n.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([mirror]) }); });
+    assert.equal(textOf(mirrored, "Mirrors"), `none → ${mirror}`);
+    const started = describeNext((n) => { n.target.containers[0].argv.push("--verbose"); });
+    assert.match(textOf(started, "Start command")!, / → .* --verbose$/);
+    const folder = describeNext((n) => { n.graph.stateRoots.telegram = "/srv/telegram"; n.target.containers[0].roles.push("telegram"); });
+    assert.equal(textOf(folder, "New data folder"), "telegram: /srv/telegram");
+    assert.equal(textOf(folder, "New service"), "telegram");
+
+    const live = {
+      schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "12".repeat(20), swarmNodeUrl: "https://node.example.test/api",
+      swarmGatewayUrl: "https://play.example.test", postageBatchId: "34".repeat(32), feedKeyFile: "/srv/keys/feed",
+    };
+    const goLive = (value: object) => (n: any) => {
+      n.live = value;
+      n.target.livePolicyDigest = canonicalDigest(value);
+      n.graph.allowedOrigins = [...n.graph.allowedOrigins, "https://node.example.test"];
+    };
+    const broadcast = describeNext(goLive(live));
+    assert.equal(textOf(broadcast, "Live"), "none → on");
+    assert.equal(textOf(broadcast, "Live storage service"), "none → https://node.example.test/api");
+    assert.equal(textOf(broadcast, "New connection"), "https://node.example.test");
+    assert(broadcast.details.some((row) => row.text.endsWith("/srv/keys/feed")));
+    const practice = describeNext((n) => { n.privatePractice = { schema: "pirate.web2-private-practice-policy/1",
+      learning: { study: true, karaoke: false, contract: "0x" + "56".repeat(20) } }; });
+    assert.equal(textOf(practice, "Study"), "none → on");
+    assert.equal(textOf(practice, "Karaoke"), "none → off");
+    assert.equal(textOf(practice, "Learning results contract"), "none → 0x" + "56".repeat(20));
+
+    const silent: Array<[string, (next: any) => void]> = [
+      ["origin", (n) => { n.origin = "https://other.example.test"; }],
+      ["hostFingerprint", (n) => { n.hostFingerprint = "another-host"; }],
+      ["unknownField", (n) => { n.unknownField = true; }],
+      ["live.price", goLive({ ...live, price: "1" })],
+      ["privatePractice.learning.unknown", (n) => { n.privatePractice = { learning: { unknown: 1 } }; }],
+      ["graph.allowedOrigins", (n) => { goLive(live)(n); n.graph.allowedOrigins.push("https://other.example.test"); }],
+      ["graph.schemaPath", (n) => { n.graph.schemaPath = "/elsewhere/workerd.capnp"; }],
+      ["graph.migrationPlanFile", (n) => { n.graph.migrationPlanFile = fx.priorPolicyBody.graph.migrationPlanFile; }],
+      ["graph.maintenanceConfiguration", (n) => { n.graph.maintenanceConfiguration = { scope: DURABLE_SCOPE, intervalSeconds: 60 }; }],
+      ["graph.stateRoots", (n) => { n.graph.stateRoots.database = "/elsewhere"; }],
+      ["graph.applicationBindings", (n) => { n.graph.applicationBindings.push({ name: "EXTRA", text: "1" }); }],
+      ["target.daemonId", (n) => { n.target.daemonId = "another-daemon"; }],
+      ["target.containers.ports", (n) => { n.target.containers[0].ports = [{ ip: "0.0.0.0", host: 1, container: 1 }]; }],
+      ["target.containers.roles", (n) => { n.target.containers[0].roles.push(n.target.containers[0].roles[0]); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push(n.target.containers[0].mounts[0]); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push({ ...n.target.containers[0].mounts[0], source: "/elsewhere" }); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push({ source: 5, target: "/srv/x", readOnly: true }); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push({ source: "/srv/y", target: "/srv/x", readOnly: "true" }); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push({ source: "/srv/y", target: "/srv/x", readOnly: true, extra: 1 }); }],
+      ["target.containers.mounts", (n) => { n.target.containers[0].mounts.push({ source: "/srv/\u202eextra", target: "/srv/x", readOnly: true }); }],
+    ];
+    for (const [path, edit] of silent) assert.throws(() => describeNext(edit), refusal("unexplained_change", path), path);
+    const swapped = { prior, next: (await readPrivateJSON<Web2UpgradeSigningRequest>(join(fx.outputDir, "signing-request.json"), 16 * 1024 ** 2)).successorPolicyBody,
+      priorRelease, nextRelease, priorMigrationPlan: priorPlan };
+    assert.throws(() => describeUpgrade({ ...swapped, nextMigrationPlan: priorPlan }), refusal("database_plan_mismatch"));
+    assert.throws(() => describeUpgrade({ ...swapped, nextMigrationPlan: nextPlan, nextRelease: { ...nextRelease, files: { ...nextRelease.files, extra: "1" } } }),
+      refusal("release_record_invalid"));
+  });
+
+  it("describes the one permitted clock change only under its complete record", async (t) => {
+    const clock = { version: 1, scope: DURABLE_SCOPE, name: "maintenance", intervalSeconds: 300, retryDelaySeconds: 30, leaseMs: 120_000 };
+    const fx = await createSyntheticFixture({ priorMaintenance: clock });
+    t.after(() => fx.cleanup());
+    const { prior, describeNext } = await comparison(fx);
+    const successor = { ...clock, intervalSeconds: 60 };
+    const record = {
+      schema: "pirate.web2-maintenance-transition/1", installationId: prior.installationId, priorGeneration: 1, targetGeneration: 2,
+      schedulerRoot: prior.graph.stateRoots.scheduler, priorPolicyBodyDigest: canonicalDigest(prior), prior: clock, successor,
+    };
+    const change = (value: object, after: object = successor) => (n: any) => {
+      n.graph.maintenanceConfiguration = after;
+      n.target.maintenanceTransition = value;
+    };
+    assert.match(textOf(describeNext(change(record)), "Background tasks")!, /every 60 seconds instead of every 300.*30 seconds.*120 seconds/);
+    for (const key of Object.keys(record))
+      assert.throws(() => describeNext(change({ ...record, [key]: "changed" })), refusal("unexplained_change", "graph.maintenanceConfiguration"), key);
+    assert.throws(() => describeNext(change(record, { ...successor, leaseMs: 1 })), refusal("unexplained_change", "graph.maintenanceConfiguration"));
+  });
+
+  it("shows a Docker client change only by itself, on the identical release and under its record", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { record, nextRelease, describeNext, describeDocker, successorSha256 } = await comparison(fx);
+    const docker = describeDocker();
+    assert.equal(docker.kind, "docker");
+    assert.match(textOf(docker, "Docker")!, /eeeeeeeeeeee → abababababab\. Going back needs the old Docker packages\.$/);
+    assert.equal(textOf(docker, "Version"), undefined);
+    assert(docker.unchanged.includes("The version, its image and all its files"));
+    assert(!docker.unchanged.includes("The server’s Docker program"));
+    const together = refusal("docker_with_release"), invalid = refusal("docker_change_invalid");
+    for (const key of ["sourceHead", "sourceTree"] as const) assert.throws(() => describeDocker(record, { [key]: nextRelease[key] }), together, key);
+    assert.throws(() => describeDocker(record, {}, (n) => { n.target.containers[0].argv.push("--verbose"); }), together);
+    assert.throws(() => describeNext((n) => {
+      n.target.dockerSha256 = successorSha256;
+      n.target.dockerBinaryTransition = { ...record, releaseArtifactDigest: nextRelease.artifactDigest };
+    }), together);
+    for (const key of Object.keys(record)) assert.throws(() => describeDocker({ ...record, [key]: "changed" }), invalid, key);
+    assert.throws(() => describeNext((n) => { n.target.dockerSha256 = successorSha256; }), invalid);
+    assert.throws(() => describeNext((n) => { n.target.dockerBinaryTransition = record; }), invalid);
+  });
+
+  it("prepares again in its own folder only, refuses another result and removes the folder every time", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { cfg, outcome } = await open(fx);
+    const options = { now: () => BASE_TIME };
+    /** Every file and folder of the installation, its releases and its inputs. */
+    const everything = async () => {
+      const rows: string[] = [];
+      const walk = async (path: string) => {
+        if (path === cfg.directory) return;
+        const info = await lstat(path);
+        const body = info.isFile() ? sha256(await readFile(path)) : info.isDirectory() ? (await readdir(path)).sort().join() : "other";
+        rows.push([path, info.mode, info.uid, info.ino, info.mtimeMs, body].join(" "));
+        if (info.isDirectory()) for (const name of (await readdir(path)).sort()) await walk(join(path, name));
+      };
+      await walk(fx.root);
+      return rows;
+    };
+    const before = await everything();
+    for (const root of [fx.bindingDir, fx.serviceDir, ...Object.values(fx.priorPolicyBody.graph.stateRoots)])
+      assert(before.some((row) => row.startsWith(root + " ")), root);
+    const unchanged = async () => {
+      assert.deepEqual(await everything(), before);
+      assert.deepEqual(await readdir(cfg.directory), []);
+    };
+    await createUpgradeApproval(cfg, options);
+    await unchanged();
+    await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_missing/);
+    await unchanged();
+    await assert.rejects(createUpgradeApproval({ ...cfg, planDigest: "0".repeat(64) }, options), /web2_upgrade_approval_review_changed/);
+    await unchanged();
+
+    // The request on disk and its pin agree with each other, but not with a fresh preparation.
+    const requestFile = outcome.outputPaths.signingRequestFile, original = await readFile(requestFile, "utf8");
+    const forged = JSON.stringify({ ...JSON.parse(original), targetDigest: "0".repeat(64) });
+    await writePrivateFile(requestFile, forged);
+    await assert.rejects(createUpgradeApproval({ ...cfg, requestSha256: sha256(Buffer.from(forged)) }, options), /web2_upgrade_approval_review_changed/);
+    assert.deepEqual(await readdir(cfg.directory), []);
+    await writePrivateFile(requestFile, original);
+    // The preparer itself fails.
+    await rename(fx.primaryBuild.archiveFile, fx.primaryBuild.archiveFile + ".away");
+    await assert.rejects(createUpgradeApproval(cfg, options));
+    assert.deepEqual(await readdir(cfg.directory), []);
+    await rename(fx.primaryBuild.archiveFile + ".away", fx.primaryBuild.archiveFile);
+
+    const inside = join(fx.bindingDir, "owner");
+    await mkdir(inside, { mode: 0o700 });
+    await assert.rejects(createUpgradeApproval({ ...cfg, directory: inside }, options), /web2_upgrade_approval_directory_overlap/);
+    assert.deepEqual(await readdir(inside), []);
+  });
+
+  it("requires every pin and never exits 0 when it is started through a link", async (t) => {
+    const root = await mkdtemp(join(process.env.TMPDIR || tmpdir(), "web2-upgrade-approval-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await chmod(root, 0o700);
+    const file = join(root, "page.json"), digest = "0".repeat(64);
+    const complete = {
+      schema: "pirate.web2-upgrade-approval-page/1", prepareFile: join(root, "prepare.json"), prepareSha256: digest,
+      expectedTrustPublicKeySha256: digest, planDigest: digest, requestSha256: digest, reviewSha256: digest,
+      directory: root, frontPort: 20_001, innerPort: 20_002,
+    };
+    const { readApprovalConfiguration } = await import("../deploy/linux/web2-upgrade-approval.ts");
+    await writePrivateFile(file, JSON.stringify(complete));
+    assert.deepEqual(await readApprovalConfiguration(file), complete);
+    for (const key of Object.keys(complete)) {
+      const { [key]: _left, ...rest } = complete as Record<string, unknown>;
+      await writePrivateFile(file, JSON.stringify(rest));
+      await assert.rejects(readApprovalConfiguration(file), key);
+    }
+    const link = join(root, "tool.ts");
+    await symlink(join(process.cwd(), "deploy/linux/web2-upgrade-approval-cli.ts"), link);
+    await assert.rejects(execFileAsync(process.execPath, [link]), (error: any) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /web2_upgrade_approval_arguments_invalid/);
+      return true;
+    });
+  });
+
+  // Each of these was accepted, or shown without its name, by the first draft.
+  describe("first draft gaps", () => {
+    const options = { now: () => BASE_TIME };
+
+    it("a: refuses a review that hides a changed database plan", async (t) => {
+      const fx = await createSyntheticFixture({ appendMigration: true });
+      t.after(() => fx.cleanup());
+      const { cfg, outcome } = await open(fx);
+      const file = outcome.outputPaths.reviewDiffFile;
+      const honest = await readFile(file, "utf8"), review = JSON.parse(honest) as Web2UpgradeReviewDiff;
+      assert.equal(review.migrationTransition.mode, "append_only");
+      const forged = JSON.stringify({ ...review, migrationTransition: { ...review.migrationTransition, mode: "same_schema", appendedMigrations: [] } });
+      await writePrivateFile(file, forged);
+      await assert.rejects(createUpgradeApproval({ ...cfg, reviewSha256: sha256(Buffer.from(forged)) }, options), /web2_upgrade_approval_review_changed/);
+
+      await writePrivateFile(file, honest);
+      const shown = (await createUpgradeApproval(cfg, options)).snapshot();
+      const names = review.migrationTransition.appendedMigrations.map((row) => row.name).join(", ");
+      assert(shown.changes.some((row) => row.label === "Database" && row.text.endsWith(names)));
+      assert(!shown.unchanged.includes("The database structure"));
+      const plan = join(fx.candidateReleaseRoot, "migration-plan.json");
+      await writePrivateFile(plan, (await readFile(plan, "utf8")) + " ");
+      await assert.rejects(createUpgradeApproval(cfg, options), /web2_upgrade_approval_database_plan_mismatch/);
+    });
+
+    it("b: refuses a preparation file that names another approver", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { cfg } = await open(fx);
+      const other = makeEd25519Anchor("release-approver-2");
+      const trustFile = join(fx.root, "external-approval", "other-trust.json"), recordFile = join(fx.root, "external-approval", "other-release.json");
+      await writePrivateFile(trustFile, JSON.stringify(other.trust));
+      await writePrivateFile(recordFile, JSON.stringify(signRecord(fx.approvalBody, other.trust, other.privateKey)));
+      const swapped = JSON.stringify({ ...fx.config, approval: { trustFile, recordFile, expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(other.trust) } });
+      await writePrivateFile(cfg.prepareFile, swapped);
+      await assert.rejects(createUpgradeApproval(cfg, options), /web2_upgrade_approval_review_changed/);
+      // Even with a new pin for the file, the operator's own key pin still refuses.
+      await assert.rejects(createUpgradeApproval({ ...cfg, prepareSha256: sha256(Buffer.from(swapped)) }, options), /web2_upgrade_approval_reviewer_key_mismatch/);
+    });
+
+    it("c: refuses a Docker change with another image from the same commit and tree", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { record, describeDocker } = await comparison(fx);
+      assert.throws(() => describeDocker(record, { imageId: CANDIDATE_IMAGE_ID }), refusal("docker_with_release"));
+    });
+
+    it("d: names an added folder and says that the program can write to it", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { describeNext } = await comparison(fx);
+      const add = (readOnly: boolean) => describeNext((n) => { n.target.containers[0].mounts.push({ source: "/srv/extra", target: "/data/extra", readOnly }); });
+      assert.equal(textOf(add(false), "Folder access"), "/srv/extra, seen by the program as /data/extra: read and write");
+      assert.equal(textOf(add(true), "Folder access"), "/srv/extra, seen by the program as /data/extra: read only");
+    });
+
+    it("e: does not take a saved approval with a bad signature for done", async (t) => {
+      const client = await chain(t);
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { cfg, request, approvalFile } = await open(fx);
+      const save = async (account = CONTROLLER_ACCOUNT) => writePrivateFile(approvalFile, JSON.stringify({
+        schema: "pirate.web2-upgrade-owner-approval/1", installationId: request.installationId, priorGeneration: 1, generation: 2,
+        planDigest: cfg.planDigest, requestSha256: cfg.requestSha256, approvedAt: BASE_TIME, expiresAt: fx.approvalBody.restartDeadlineAt,
+        commitment: { schema: "pirate.web2-installation-plan-commitment/1", ...request.unsignedControllerCommitment,
+          controllerSignature: await sign(request, account) },
+      }));
+      await save(OPERATOR_ACCOUNT);
+      await assert.rejects(createUpgradeApproval(cfg, { ...options, client }), /web2_upgrade_approval_signature_invalid/);
+      await save();
+      assert.equal((await createUpgradeApproval(cfg, { ...options, client })).snapshot().state, "approved");
+    });
+  });
+
+  // Each of these was refused, accepted or hidden wrongly by the second draft.
+  describe("second draft gaps", () => {
+    const schema = "pirate.web2-private-practice-policy/1";
+
+    it("f: shows every speech allowance in the main list, with the one per account", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { describePractice } = await comparison(fx);
+      const speechAdmission = { keyGeneration: "3", dailyUnits: 500, websiteStudyReservedUnits: 200, telegramTrialUnits: 20, perAccountDailyUnits: 40 };
+      const operator = { address: "0x" + "12".repeat(20), issuerAddress: "0x" + "34".repeat(20) };
+      const shown = describePractice(undefined, { schema, learning: { speechAdmission, karaokeOperator: operator } });
+      assert.equal(textOf(shown, "Speech allowance: units per account per day"), "none → 40");
+      assert.equal(shown.changes.filter((row) => row.label.startsWith("Speech allowance: ")).length, Object.keys(speechAdmission).length);
+      assert.equal(textOf(shown, "Account that signs Study and Karaoke results"), "none → " + operator.address);
+      assert.equal(textOf(shown, "Study and Karaoke issuer account"), "none → " + operator.issuerAddress);
+    });
+
+    it("g: refuses an unknown field in the Dance consent terms and names every known one", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { describePractice } = await comparison(fx);
+      const terms = { version: "2", termsHash: "0x1", publicityPolicyHash: "0x2", text: "Terms", admission: "admitted" };
+      for (const name of ["consent", "reviewerConsent"]) {
+        const shown = describePractice(undefined, { schema, dance: { policy: { [name]: terms } } });
+        assert.equal(shown.details.filter((row) => row.label.startsWith("Dance consent terms")).length, Object.keys(terms).length);
+        for (const extra of [{ waiver: "all" }, { version: { nested: 1 } }])
+          assert.throws(() => describePractice(undefined, { schema, dance: { policy: { [name]: { ...terms, ...extra } } } }),
+            refusal("unexplained_change"), name);
+      }
+    });
+
+    it("h: tells an empty list from the word empty and accepts a program without past rehearsals", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { describePractice } = await comparison(fx);
+      const history = (rehearsalHistory: unknown) => ({ schema, rewards: { profile: { rehearsalHistory } } });
+      const past = (value: ReturnType<typeof describeUpgrade>) => value.details.find((row) => row.label === "Past Rewards rehearsals")?.text;
+      assert.equal(past(describePractice(undefined, history([]))), "none → an empty list");
+      assert.equal(past(describePractice(history([]), history("empty"))), "an empty list → empty");
+      assert.equal(past(describePractice(history([]), history({}))), "an empty list → an empty record");
+      // The values differ, but both would read the same.
+      const same = refusal("unexplained_change", "privatePractice.rewards.profile.rehearsalHistory");
+      assert.throws(() => describePractice(history([]), history("an empty list")), same);
+      assert.throws(() => describePractice(history(1), history("1")), same);
+    });
+
+    it("i: refuses a page folder inside the new release, the keys, a build, the approval or the first review", async (t) => {
+      const fx = await createSyntheticFixture();
+      t.after(() => fx.cleanup());
+      const { cfg } = await open(fx);
+      const backend = await readPrivateJSON<{ keyAgent: { web2SigningDirectory: string } }>(join(fx.serviceDir, "service-secrets/backend.json"), 16 * 1024 ** 2);
+      for (const folder of [fx.candidateReleaseRoot, backend.keyAgent.web2SigningDirectory, dirname(fx.primaryBuild.archiveFile),
+        dirname(fx.pairedBuild.archiveFile), dirname(fx.approvalTrustFile), fx.outputDir]) {
+        const directory = join(folder, "owner");
+        await mkdir(directory, { mode: 0o700 });
+        await assert.rejects(createUpgradeApproval({ ...cfg, directory }, { now: () => BASE_TIME }), /web2_upgrade_approval_directory_overlap/, folder);
+        assert.deepEqual(await readdir(directory), []);
+        await rm(directory, { recursive: true });
+      }
+    });
   });
 });
