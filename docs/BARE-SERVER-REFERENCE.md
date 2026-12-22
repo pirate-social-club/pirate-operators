@@ -1353,6 +1353,7 @@ sudo systemd-run --service-type=exec \
   --property=AmbientCapabilities=CAP_NET_BIND_SERVICE \
   --property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
   --setenv=HOME="$SIGNED_HOME" --setenv=PATH=/usr/bin:/bin \
+  --setenv=PIRATE_WEB2_ATTENDED=1 \
   "$NODE" --import "$LOADER" "$LINUX/web2-service-boot.ts" \
   "$SERVICE_DIR/web2-local-installation.json"
 ```

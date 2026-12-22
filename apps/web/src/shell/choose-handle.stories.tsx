@@ -182,7 +182,7 @@ export const StillConfirming: Story = {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Still confirming your handle on testnet…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(await dialog.findByText("Still confirming your handle…", undefined, { timeout: 3000 })).toBeVisible();
     await expect(dialog.queryByText("Couldn't get it right now. Try later from your profile.")).toBeNull();
     await userEvent.click(dialog.getByRole("button", { name: "Continue without waiting" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
@@ -195,7 +195,7 @@ export const RequiredStillConfirming: Story = {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Still confirming your handle on testnet…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(await dialog.findByText("Still confirming your handle…", undefined, { timeout: 3000 })).toBeVisible();
     await expect(dialog.queryByRole("button", { name: "Continue without waiting" })).toBeNull();
     await userEvent.keyboard("{Escape}");
     await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
