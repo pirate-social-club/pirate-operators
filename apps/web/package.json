@@ -12,7 +12,7 @@
     "test": "node --test test/*.test.ts src/shell/community-membership.test.ts src/shell/handle-step.test.ts",
     "test:e2e": "playwright test",
     "check:reproducible": "node scripts/reproducible.ts",
-    "check": "npm run typecheck && npm test && npm run test:components && npm run test:ui:tokens && npm run check:ui:tokens && npm run test:ui:stories && npm run check:ui:stories && npm run build && npm run build:live && npm run test:e2e && npm run test:e2e:live && npm run test:e2e:wallet && npm run test:e2e:owner-ui",
+    "check": "npm run typecheck && npm test && npm run test:components && npm run test:ui:tokens && npm run check:ui:tokens && npm run test:ui:stories && npm run check:ui:stories && npm run test:storybook:boards && npm run check:storybook:boards && npm run build && npm run build:live && npm run test:e2e && npm run test:e2e:live && npm run test:e2e:wallet && npm run test:e2e:owner-ui",
     "build:listener": "node scripts/build-listener.ts",
     "test:e2e:listener": "playwright test --config playwright.listener.config.ts",
     "build:live": "vite build --config vite.live.config.ts",
