@@ -270,7 +270,7 @@ test("uncertain pin_manifest reconciles via one bounded status-only wake and pro
   assert.equal(s.counts.status.post_manifest, 1);
 });
 
-test("status-only pin wake refuses absent, unknown, and mutated operations without re-executing or scheduling another fast wake", async (t) => {
+test("status-only pin wakes never re-execute, stop at absence or mutation, and stay bounded while unknown", async (t) => {
   // Absent on status-only wake converts to unknown, schedules no second fast wake, and normal cron recovers later.
   {
     const s = await readyAtPhase(t, "pin_audio");
@@ -364,7 +364,7 @@ test("status-only pin wake refuses absent, unknown, and mutated operations witho
     assert.equal(s.pending.length, 0);
   }
 
-  // Status-only 503/unknown then cron still 503/unknown, malformed reply, and refused/held all fail closed with no execute or second fast wake.
+  // Four status-only checks while the service answers 503, then cron: still unknown, malformed and refused replies all fail closed with no execute and no further fast wake.
   {
     const s = await readyAtPhase(t, "pin_audio");
     let statusMode: "503" | "malformed" | "refused" = "503";
@@ -395,19 +395,24 @@ test("status-only pin wake refuses absent, unknown, and mutated operations witho
     assert.equal(await s.start(), "uncertain");
     assert.equal(s.pending.length, 1);
 
-    s.advance(2000);
-    assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
+    const delays: number[] = [];
+    while (s.pending.length) {
+      const wake = s.pending.shift()!;
+      delays.push(wake.delay);
+      s.advance(wake.delay * 1000);
+      assert.equal(await s.deliver(wake), "uncertain");
+    }
+    assert.deepEqual(delays, [2, 3, 5, 10]);
     assert.equal(s.counts.execute.audio, 1);
-    assert.equal(s.counts.status.audio, 1);
-    assert.equal(s.pending.length, 0);
+    assert.equal(s.counts.status.audio, 4);
 
-    // Cron tick still sees 503/unknown: must not execute or schedule a second fast wake.
+    // Cron tick still sees 503/unknown: must not execute or start another chain.
     s.advance(60_000);
     await s.cron();
     assert.equal(s.pending.length, 1);
     assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
     assert.equal(s.counts.execute.audio, 1);
-    assert.equal(s.counts.status.audio, 2);
+    assert.equal(s.counts.status.audio, 5);
     assert.equal(s.pending.length, 0);
 
     // Malformed status reply fails closed without executing or scheduling a fast wake.
@@ -417,7 +422,7 @@ test("status-only pin wake refuses absent, unknown, and mutated operations witho
     assert.equal(s.pending.length, 1);
     assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
     assert.equal(s.counts.execute.audio, 1);
-    assert.equal(s.counts.status.audio, 3);
+    assert.equal(s.counts.status.audio, 6);
     assert.equal(s.pending.length, 0);
 
     // Definite owner budget refusal settles as held with no execute and no wake.
@@ -428,7 +433,7 @@ test("status-only pin wake refuses absent, unknown, and mutated operations witho
     assert.equal(await s.deliver(s.pending.shift()!), "held");
     assert.equal((await loadJob(s.db, s.jobId)).phase, "held");
     assert.equal(s.counts.execute.audio, 1);
-    assert.equal(s.counts.status.audio, 4);
+    assert.equal(s.counts.status.audio, 7);
     assert.equal(s.pending.length, 0);
   }
 });

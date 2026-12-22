@@ -1,7 +1,7 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { CID } from "multiformats/cid";
-import { canonical } from "../packages/community/common.ts";
+import { canonical, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
 import {
   addPin,
   fetchPublicIpfs,
@@ -82,7 +82,7 @@ test("pin reconciliation uses only reads and needs both recursive retention and 
   };
   assert.equal(
     (await reconcilePin(intent, "fixture-token", send)).gateway,
-    "https://gateway.pinata.cloud",
+    "https://ipfs.filebase.io",
   );
   assert.equal(adds, 0);
   assert.equal(gateways, 1);
@@ -209,21 +209,21 @@ test("the memory cache holds only verified bytes within its entry and byte bound
   assert.equal((await get(1, fresh)).gateway, "memory:verified-public-content");
 });
 
-test("fetchPublicIpfs caps a stalled primary Pinata gateway at 2s and falls back to Filebase with CID and SHA-256 verification", { timeout: 15000 }, async () => {
-  const bytes = new TextEncoder().encode('{"kind":"worker-pinata-cap-test"}');
+test("fetchPublicIpfs caps a stalled Filebase gateway at 2s and falls back to Pinata with CID and SHA-256 verification", { timeout: 15000 }, async () => {
+  const bytes = new TextEncoder().encode('{"kind":"worker-filebase-cap-test"}');
   const pin = await preparePin(bytes, "application/json");
   const seen: string[] = [];
-  let pinataAborted = false;
-  const stalledPinata = async (request: Request) => {
+  let filebaseAborted = false;
+  const stalledFilebase = async (request: Request) => {
     const u = new URL(request.url);
     seen.push(u.origin);
-    if (u.origin === "https://gateway.pinata.cloud") {
+    if (u.origin === "https://ipfs.filebase.io") {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, 15_000);
         request.signal.addEventListener(
           "abort",
           () => {
-            pinataAborted = true;
+            filebaseAborted = true;
             clearTimeout(timer);
             reject(request.signal.reason ?? new Error("aborted"));
           },
@@ -234,11 +234,98 @@ test("fetchPublicIpfs caps a stalled primary Pinata gateway at 2s and falls back
     return new Response(new Uint8Array(bytes), { status: 200 });
   };
   const t0 = Date.now();
-  const result = await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, stalledPinata);
+  const result = await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, stalledFilebase);
   const elapsedMs = Date.now() - t0;
-  assert.equal(pinataAborted, true, "primary Pinata gateway must abort on its 2s cap");
-  assert.equal(result.gateway, "https://ipfs.filebase.io");
+  assert.equal(filebaseAborted, true, "primary Filebase gateway must abort on its 2s cap");
+  assert.equal(result.gateway, "https://gateway.pinata.cloud");
   assert.deepEqual(result.bytes, bytes);
-  assert.deepEqual(seen, ["https://gateway.pinata.cloud", "https://ipfs.filebase.io"]);
+  assert.deepEqual(seen, ["https://ipfs.filebase.io", "https://gateway.pinata.cloud"]);
   assert.ok(elapsedMs >= 1_800 && elapsedMs < 5_000, `expected ~2s cap fallback, got ${elapsedMs}ms`);
+});
+
+test("a new file only Filebase holds is read there first, and gets the long look after both short ones", async () => {
+  const bytes = new TextEncoder().encode('{"kind":"worker-filebase-first-test"}');
+  const pin = await preparePin(bytes, "application/json");
+  const seen: string[] = [];
+  const serve = (misses: number) => async (request: Request) => {
+    const { origin } = new URL(request.url);
+    seen.push(origin);
+    return origin === "https://ipfs.filebase.io" && seen.length > misses
+      ? new Response(new Uint8Array(bytes))
+      : new Response("missing", { status: 404 });
+  };
+  await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, serve(0));
+  assert.deepEqual(seen, ["https://ipfs.filebase.io"]);
+  seen.length = 0;
+  await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, serve(1));
+  assert.deepEqual(seen, ["https://ipfs.filebase.io", "https://gateway.pinata.cloud", "https://ipfs.filebase.io"]);
+});
+
+/** Replaces the real two and thirty second timers: each look records its time
+ * allowance, and a reply that needs longer than that is aborted at once. */
+function gateways(t: TestContext, reply: (origin: string, allowedMs: number) => Response | null) {
+  const allowance = new WeakMap<AbortSignal, { ms: number; stop: AbortController }>();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const stop = new AbortController();
+    allowance.set(stop.signal, { ms, stop });
+    return stop.signal;
+  });
+  let next: { ms: number; stop: AbortController } | undefined;
+  const RealRequest = globalThis.Request;
+  // A Request follows its signal through a new object, so note the original.
+  t.mock.method(globalThis, "Request", function (input: string, init: RequestInit) {
+    next = allowance.get(init.signal!);
+    return new RealRequest(input, init);
+  });
+  const looks: [string, number][] = [];
+  const send = async (request: Request) => {
+    const { origin } = new URL(request.url), { ms } = next!;
+    looks.push([origin, ms]);
+    const response = reply(origin, ms);
+    if (!response) throw new DOMException("simulated_timeout", "TimeoutError");
+    return response;
+  };
+  return { looks, send };
+}
+const threeLooks = [
+  ["https://ipfs.filebase.io", 2_000],
+  ["https://gateway.pinata.cloud", 2_000],
+  ["https://ipfs.filebase.io", 30_000],
+];
+
+test("a large new video that Filebase serves slowly at first is still read in full", async (t) => {
+  const bytes = new Uint8Array(MAX_AUDIO_BYTES + 1).fill(7);
+  const pin = await preparePin(bytes, "video/mp4");
+  // Only Filebase holds it, and it needs twelve seconds.
+  const { looks, send } = gateways(t, (origin, allowedMs) =>
+    origin !== "https://ipfs.filebase.io"
+      ? new Response("missing", { status: 404 })
+      : allowedMs >= 12_000
+        ? new Response(bytes)
+        : null,
+  );
+  const read = await fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, send);
+  assert.equal(read.bytes.length, bytes.length);
+  assert.equal(read.gateway, "https://ipfs.filebase.io");
+  assert.deepEqual(looks, threeLooks);
+});
+
+test("a file missing everywhere is refused after three looks and never cached", async (t) => {
+  const bytes = new TextEncoder().encode('{"kind":"missing-everywhere-test"}');
+  const pin = await preparePin(bytes, "application/json");
+  const { looks, send } = gateways(t, () => new Response("missing", { status: 404 }));
+  const cache = memoryIpfsCache({ entries: 4, bytes: 1024 });
+  await assert.rejects(
+    fetchPublicIpfs(pin.uri, pin.sha256, bytes.length, send, cache),
+    /public_ipfs_unavailable/,
+  );
+  assert.deepEqual(looks, threeLooks);
+  assert.equal(await cache.read(pin.uri, pin.sha256, bytes.length), undefined);
+});
+
+test("wrong bytes from every gateway are refused on every look", async (t) => {
+  const pin = await preparePin(new TextEncoder().encode('{"kind":"right"}'), "application/json");
+  const { looks, send } = gateways(t, () => new Response('{"kind":"wrong"}'));
+  await assert.rejects(fetchPublicIpfs(pin.uri, pin.sha256, 1024, send), /public_ipfs_unavailable/);
+  assert.deepEqual(looks, threeLooks);
 });

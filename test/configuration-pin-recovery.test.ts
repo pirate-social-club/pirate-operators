@@ -51,7 +51,7 @@ async function fixture() {
       return Response.json({
         Keys: { [planned.profile.pin.uri.slice(7)]: { Type: "recursive" } },
       });
-    assert.equal(url.origin, "https://gateway.pinata.cloud");
+    assert.equal(url.origin, "https://ipfs.filebase.io");
     return new Response(new Uint8Array(planned.bytes));
   };
   return {
@@ -75,7 +75,7 @@ test("exact pin-only adoption preserves the original proof, verifies independent
     );
     assert.equal(adopted.profileHash, f.planned.profileHash);
     assert.equal(adopted.state, "confirmed");
-    assert.equal(adopted.result.gateway, "https://gateway.pinata.cloud");
+    assert.equal(adopted.result.gateway, "https://ipfs.filebase.io");
     assert.equal(
       await readFile(
         join(f.directory, "pin-before-gateway-update.json"),

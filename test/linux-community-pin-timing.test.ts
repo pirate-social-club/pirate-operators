@@ -91,6 +91,8 @@ async function communityPinHarness(options?: {
   grantReconcileDelayMs?: number;
   pinLsDelayMs?: number;
   filebaseGatewayDelayMs?: number;
+  /** True when the next Filebase look should not find the file yet. */
+  missFilebaseLook?: () => boolean;
 }) {
   const rf = await reservationFixture();
   const app = rf.apps[0]!;
@@ -154,6 +156,8 @@ async function communityPinHarness(options?: {
     if (u.origin === "https://ipfs.filebase.io" && options?.filebaseGatewayDelayMs) {
       await new Promise((resolve) => setTimeout(resolve, options.filebaseGatewayDelayMs));
     }
+    if (u.origin === "https://ipfs.filebase.io" && options?.missFilebaseLook?.())
+      return new Response("not found", { status: 404 });
     const bytes = pins.get(cid);
     return bytes
       ? new Response(Buffer.from(bytes), { status: 200 })
@@ -528,7 +532,7 @@ async function communityPinHarness(options?: {
   };
 }
 
-test("pinataFallbackTransport falls back cleanly to ipfs.filebase.io when Pinata stalls and preserves CID/SHA-256 verification", async () => {
+test("pinataFallbackTransport returns promptly to ipfs.filebase.io when it misses once and Pinata stalls, and preserves CID/SHA-256 verification", async () => {
   const payload = new TextEncoder().encode('{"hello":"fallback-test"}');
   const pin = await preparePin(payload, "application/json");
   const cid = pin.uri.slice(7);
@@ -550,6 +554,7 @@ test("pinataFallbackTransport falls back cleanly to ipfs.filebase.io when Pinata
       });
     }
     assert.equal(u.pathname, `/ipfs/${cid}`);
+    if (seen.length === 1) return new Response("not found", { status: 404 });
     return new Response(Buffer.from(payload), { status: 200 });
   };
   const t0 = Date.now();
@@ -563,6 +568,7 @@ test("pinataFallbackTransport falls back cleanly to ipfs.filebase.io when Pinata
   assert.equal(result.gateway, "https://ipfs.filebase.io");
   assert.deepEqual(result.bytes, payload);
   assert.deepEqual(seen, [
+    "https://ipfs.filebase.io",
     "https://gateway.pinata.cloud",
     "https://ipfs.filebase.io",
   ]);
@@ -571,8 +577,14 @@ test("pinataFallbackTransport falls back cleanly to ipfs.filebase.io when Pinata
 
 test("community-pinner scoping cuts config reads on reconcile/execute, qualifies delayed provider + Pinata fallback, and recovers retry-after-write with zero duplicate add", { timeout: 120000 }, async (t) => {
   let dropNextAdd = false;
+  let missNextLook = false;
   const h = await communityPinHarness({
     addDelayMs: 600,
+    missFilebaseLook: () => {
+      const miss = missNextLook;
+      missNextLook = false;
+      return miss;
+    },
     dropNextAddReply: () => {
       if (!dropNextAdd) return false;
       dropNextAdd = false;
@@ -624,8 +636,9 @@ test("community-pinner scoping cuts config reads on reconcile/execute, qualifies
   assert.equal(h.timings[0]!.outcome, "pending");
   assert.equal(h.timings[0]!.canonicalCalls, 4);
 
-  // 3. Reconcile after lost reply: confirms the exact committed CID via Pinata fallback -> Filebase with ZERO second add
+  // 3. Reconcile after lost reply: Filebase misses once and Pinata stalls, then Filebase confirms the exact committed CID with ZERO second add
   h.reset();
+  missNextLook = true;
   const recovered = await managedRequest(
     h.client,
     "/v1/owner-releases/pin/status",
@@ -700,25 +713,25 @@ test("memoryIpfsCache combined with pinataFallbackTransport caches only verified
   const pin = await preparePin(payload, "application/json");
   const cache = memoryIpfsCache({ entries: 4, bytes: 16384 });
   let gatewayCalls = 0;
-  let corruptFirst = true;
+  let corrupt = true;
   const transport = pinataFallbackTransport(async (req: Request) => {
     gatewayCalls++;
     const u = new URL(req.url);
     if (u.origin === "https://gateway.pinata.cloud") {
       return new Response("too many requests", { status: 429 });
     }
-    if (corruptFirst) {
-      corruptFirst = false;
+    if (corrupt) {
       return new Response(new TextEncoder().encode("corrupt-bytes"), { status: 200 });
     }
     return new Response(Buffer.from(payload), { status: 200 });
   }, 200);
-  // First call: Pinata 429 + Filebase corrupt -> must reject and NOT populate cache.
+  // First call: Pinata 429 + both Filebase looks corrupt -> must reject and NOT populate cache.
   await assert.rejects(
     fetchPublicIpfs(pin.uri, pin.sha256, payload.length, transport, cache),
   );
-  assert.equal(gatewayCalls, 2);
-  // Second call: Pinata 429 -> Filebase valid -> verifies CID + SHA-256 and populates cache.
+  assert.equal(gatewayCalls, 3);
+  corrupt = false;
+  // Second call: Filebase valid on the first look -> verifies CID + SHA-256 and populates cache.
   const firstGood = await fetchPublicIpfs(
     pin.uri,
     pin.sha256,
@@ -1137,7 +1150,14 @@ test("scaled 1:4 WAN qualification times audio, lyrics, and post_manifest agains
   // headroom and verifying real AbortSignal.timeout enforcement on overrun.
   const scale = 4;
   const deadlineMs = 60_000 / scale;
+  // Every role pays for a missed first look and a stalled Pinata.
+  let missNextLook = false;
   const h = await communityPinHarness({
+    missFilebaseLook: () => {
+      const miss = missNextLook;
+      missNextLook = false;
+      return miss;
+    },
     originCallDelayMs: 2_300 / scale,
     workerStatusDelayMs: 6_200 / scale,
     attachmentDelayMs: 2_100 / scale,
@@ -1155,6 +1175,7 @@ test("scaled 1:4 WAN qualification times audio, lyrics, and post_manifest agains
   const results: Record<string, { elapsedMs: number; headroomMs: number; canonicalCalls: number; workerStatusCalls: number }> = {};
   for (const role of ["audio", "lyrics", "post_manifest"] as const) {
     h.reset();
+    missNextLook = true;
     const t0 = Date.now();
     const res = await managedRequest(
       client,

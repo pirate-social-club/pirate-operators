@@ -311,6 +311,10 @@ test(
     );
     assert.equal(posts.broadcasts(), songSends);
     f.service.ports.video.publishingAvailable = () => true;
+    const wakes: (number | undefined)[] = [];
+    f.service.ports.enqueue = async (_id, delaySeconds) => {
+      wakes.push(delaySeconds);
+    };
     const processed = new TextEncoder().encode("simulated processed MP4");
     const processor = f.ports.processor!;
     f.ports.processor = {
@@ -339,6 +343,13 @@ test(
       (await f.service.status(record.id, actor)).state,
       "processing",
     );
+    // The first look came right after the send. Four more are asked for, then
+    // the sweep decides, and none of them sends another transaction.
+    wakes.splice(0, wakes.length - 1);
+    assert.deepEqual(wakes, [2]);
+    for (let look = 0; look < 5; look++) await f.service.process(record.id);
+    assert.deepEqual(wakes, [2, 3, 5, 10]);
+    assert.equal(posts.broadcasts() - songSends, 1);
     posts.mine();
     await f.service.process(record.id);
     assert.equal(posts.broadcasts() - songSends, 1);

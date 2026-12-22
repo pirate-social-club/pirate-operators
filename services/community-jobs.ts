@@ -24,26 +24,33 @@ import {
   insist,
   object,
 } from "../packages/community/common.ts";
+import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 
-// Each catalog poll also rechecks Directory authority. Limit the faster
-// cadence to two wakes across the job, including after a restart.
-const EARLY_CATALOG_SECONDS = [5, 10];
+// Each catalog poll also rechecks Directory authority, but is never a paid
+// lookup. The faster cadence covers about the first minute, counted in parks
+// across the whole job so that it stays bounded after a restart.
+const EARLY_CATALOG_SECONDS = 5;
+const EARLY_CATALOG_PARKS = 12;
 const CATALOG_POLL_SECONDS = 15;
-const RECEIPT_CHECK_SECONDS = 2;
-const PIN_STATUS_CHECK_SECONDS = 2;
+// One entry per status-only check of the same original operation. Once these
+// are used up, the minute cron decides.
+const RECEIPT_CHECK_SECONDS = [2, 3, 5, 10] as const;
+const PIN_STATUS_CHECK_SECONDS = [2, 3, 5, 10] as const;
 // During propagation, a different node may still report a free nonce.
 // Keep every entry point observation-only for one maintenance interval.
 const POSTING_PROPAGATION_MS = 60_000;
 // Leave room for queue delivery before maintenance recovers a dropped wake.
 const CATALOG_PENDING_RECOVERY_GRACE_MS = 45_000;
-const RECEIPT_RECOVERY_GRACE_MS = 5_000;
-const PIN_STATUS_RECOVERY_GRACE_MS = 5_000;
+// Added to the requested delay of a receipt or pin status check.
+const STATUS_RECOVERY_GRACE_MS = 3_000;
 
 type PinStep = "pin_audio" | "pin_lyrics" | "pin_manifest";
 interface PinStatusCheck {
   step: PinStep;
   binding: string;
   revision: number;
+  /** Status-only checks requested so far for this binding. */
+  checks: number;
 }
 const isPinStep = (step: string): step is PinStep =>
   step === "pin_audio" || step === "pin_lyrics" || step === "pin_manifest";
@@ -77,9 +84,18 @@ export function nextJobWakeDelay(
     errorCode === "catalog_pending" &&
     (previousPhase === "catalog_reserve" || previousPhase === "catalog_confirm")
   ) {
-    return EARLY_CATALOG_SECONDS[priorParks] ?? CATALOG_POLL_SECONDS;
+    return priorParks < EARLY_CATALOG_PARKS
+      ? EARLY_CATALOG_SECONDS
+      : CATALOG_POLL_SECONDS;
   }
   return null;
+}
+
+/** Checks already requested by a saved marker. Older markers carry no count. */
+function checksRequested(value: unknown, code: string) {
+  if (value === undefined) return 1;
+  insist(Number.isSafeInteger(value) && (value as number) >= 1, code, 409);
+  return value as number;
 }
 
 function operationBinding(operation: ExternalOperation) {
@@ -195,12 +211,77 @@ function wrapPublicationStepDb(
   return wrap(db);
 }
 
+interface JobRun {
+  readonly times: StageTimes;
+  job: PublicationJob | null;
+  /** Last durable write before this run took its lease. */
+  savedAt: number | null;
+  code: string | null;
+  nextWakeSeconds: number | null;
+}
+
 export async function runCommunityJob(
   ports: FirstSongDriverPorts,
   jobs: PublicationWakeQueue,
   id: string,
   expectedRevision?: number,
 ) {
+  // Real elapsed time, whatever clock the job itself is given.
+  const run: JobRun = {
+    times: new StageTimes(),
+    job: null,
+    savedAt: null,
+    code: null,
+    nextWakeSeconds: null,
+  };
+  let outcome = "threw";
+  try {
+    outcome = await runLeasedJob(ports, jobs, id, expectedRevision, run);
+    return outcome;
+  } catch (error) {
+    run.code = timingCode(error);
+    throw error;
+  } finally {
+    const { job, times } = run;
+    // A wake that lost the race did no work and is not a step.
+    if (job) {
+      const elapsedMs = times.elapsed();
+      let sealedAt: number | null = null;
+      try {
+        sealedAt = await ports.db
+          .prepare("SELECT sealed_at FROM media_submissions WHERE submission_id=?")
+          .bind(job.submission_id)
+          .first<number>("sealed_at");
+      } catch {
+        /* The line is still worth having without it. */
+      }
+      reportPostTiming(ports.postTiming, () => ({
+        event: "community_post_timing",
+        kind: "song",
+        id,
+        step: job.phase,
+        outcome,
+        code: run.code,
+        revision: job.revision,
+        sincePostMs:
+          typeof sealedAt === "number" ? times.started + elapsedMs - sealedAt : null,
+        waitedMs:
+          run.savedAt === null ? null : Math.max(0, times.started - run.savedAt),
+        elapsedMs,
+        stages: times.stages,
+        nextWakeSeconds: run.nextWakeSeconds,
+      }));
+    }
+  }
+}
+
+async function runLeasedJob(
+  ports: FirstSongDriverPorts,
+  jobs: PublicationWakeQueue,
+  id: string,
+  expectedRevision: number | undefined,
+  run: JobRun,
+): Promise<string> {
   insist(/^[A-Za-z0-9:_-]{1,128}$/.test(id), "invalid_job_identity", 400);
   const fencedRevision =
     expectedRevision !== undefined && Number.isSafeInteger(expectedRevision)
@@ -208,6 +289,8 @@ export async function runCommunityJob(
       : undefined;
   const now = ports.clock?.now() ?? Date.now();
   const saved = await loadJob(ports.db, id);
+  const savedAt = (saved as PublicationJob & { updated_at?: unknown }).updated_at;
+  run.savedAt = typeof savedAt === "number" ? savedAt : null;
   if (fencedRevision !== undefined && saved.revision !== fencedRevision) {
     // Stale or duplicate wake for an already-superseded job revision.
     return saved.phase;
@@ -263,14 +346,31 @@ export async function runCommunityJob(
       insist(false, "job_not_reconcilable", 409);
     }
   }
-  const baseDriver = firstSongDriver(ports);
+  const original = firstSongDriver(ports);
+  const timed = <T>(call: string, step: string, work: () => Promise<T>) =>
+    run.times.measure(`${step}.${call}`, work);
+  const baseDriver: PublicationDriver = {
+    ...original,
+    request: (job, step) => timed("request", step, () => original.request(job, step)),
+    prepare: (operation, job) =>
+      timed("prepare", operation.step, () => original.prepare(operation, job)),
+    execute: (operation, job) =>
+      timed("execute", operation.step, () => original.execute(operation, job)),
+    reconcile: (operation, job) =>
+      timed("reconcile", operation.step, () => original.reconcile(operation, job)),
+    validate: (operation, result, job) =>
+      timed("validate", operation.step, () => original.validate(operation, result, job)),
+  };
   let leasedJob: PublicationJob | null = null;
   let committedTransition = false;
   let submitted: string | null = null;
   let receiptBinding: string | undefined;
   let receiptOnly = false;
+  let receiptUntil = 0;
+  let receiptChecks = 0;
   let pinBinding: string | undefined;
   let pinStatusOnly = false;
+  let pinChecks = 0;
   let pinCheckRecorded: PinStatusCheck | null = null;
   function requireOriginal(operation: ExternalOperation) {
     insist(
@@ -299,7 +399,6 @@ export async function runCommunityJob(
     job: PublicationJob | undefined,
   ) {
     if (
-      pinStatusOnly ||
       pinCheckRecorded !== null ||
       !job ||
       operation.step !== job.phase ||
@@ -310,20 +409,53 @@ export async function runCommunityJob(
     }
     const binding = operationBinding(operation);
     const progress = object(JSON.parse(job.progress_json));
+    // Only an unanswered status check asks for the next one. Any other run of
+    // the same operation has already used its allowance.
     if (
       progress.pinCheck !== undefined &&
-      object(progress.pinCheck).binding === binding
+      object(progress.pinCheck).binding === binding &&
+      !pinStatusOnly
     ) {
       return;
     }
+    const checks = pinStatusOnly ? pinChecks + 1 : 1;
+    if (checks > PIN_STATUS_CHECK_SECONDS.length) return;
     pinCheckRecorded = {
       step: operation.step,
       binding,
       revision: job.revision + 1,
+      checks,
     };
     job.progress_json = canonical({
       ...progress,
       pinCheck: pinCheckRecorded,
+    });
+  }
+  // An unanswered observation of a posting the node once returned asks for the
+  // next observation of the same signed bytes. The propagation fence keeps its
+  // original deadline, so more checks never delay ordinary recovery.
+  function recordReceiptCheck(
+    operation: ExternalOperation,
+    job: PublicationJob | undefined,
+  ) {
+    if (
+      !receiptOnly ||
+      receiptBinding === undefined ||
+      job?.phase !== "publication" ||
+      operation.step !== "publication" ||
+      receiptChecks >= RECEIPT_CHECK_SECONDS.length
+    )
+      return;
+    receiptChecks++;
+    submitted = receiptBinding;
+    job.progress_json = canonical({
+      ...object(JSON.parse(job.progress_json)),
+      receiptCheck: {
+        binding: receiptBinding,
+        revision: job.revision + 1,
+        until: receiptUntil,
+        checks: receiptChecks,
+      },
     });
   }
   const trackedDriver: PublicationDriver = {
@@ -334,6 +466,7 @@ export async function runCommunityJob(
     },
     request(job, step) {
       leasedJob = job;
+      run.job ??= job;
       // Use the leased row, including when another delivery already resumed
       // the phase. A queue message cannot supply the operation binding.
       if (step === "publication") {
@@ -348,6 +481,8 @@ export async function runCommunityJob(
             "invalid_receipt_check",
             409,
           );
+          receiptChecks = checksRequested(check.checks, "invalid_receipt_check");
+          receiptUntil = check.until;
           receiptBinding = check.binding;
           // Even a very late first delivery cannot send. Earlier manual or
           // cron deliveries may park more than once before propagation ends.
@@ -365,6 +500,7 @@ export async function runCommunityJob(
             "invalid_pin_check",
             409,
           );
+          pinChecks = checksRequested(check.checks, "invalid_pin_check");
           if (check.step === step && job.revision === check.revision) {
             pinBinding = check.binding;
             pinStatusOnly = true;
@@ -400,10 +536,12 @@ export async function runCommunityJob(
             // parkJob serializes this leased job's progress in the same UPDATE
             // that advances its revision and releases the lease. A crash before
             // queue scheduling must leave the fence visible to every resumer.
+            receiptChecks = 1;
             job.progress_json = canonical({
               ...object(JSON.parse(job.progress_json)),
               receiptCheck: {
                 binding: submitted,
+                checks: receiptChecks,
                 revision: job.revision + 1,
                 until:
                   (ports.clock?.now() ?? Date.now()) + POSTING_PROPAGATION_MS,
@@ -424,13 +562,16 @@ export async function runCommunityJob(
         result = await baseDriver.reconcile(operation, job);
       } catch (error) {
         recordPinStatusCheck(operation, job);
+        recordReceiptCheck(operation, job);
         throw error;
       }
+      // Absence is never acted on or chased here: ordinary recovery decides.
       if (pinStatusOnly && result.kind === "absent") {
         return { kind: "unknown" };
       }
       if (result.kind === "unknown") {
         recordPinStatusCheck(operation, job);
+        recordReceiptCheck(operation, job);
       }
       // Only normal recovery may act on a proof of absence. The fast check
       // can accept an independently validated receipt or leave it unknown.
@@ -462,6 +603,7 @@ export async function runCommunityJob(
             pinCheck: {
               step: "pin_lyrics",
               binding: operationBinding(companion),
+              checks: 1,
               revision: job.revision + 1,
             },
           });
@@ -485,14 +627,28 @@ export async function runCommunityJob(
   const after = await ports.db
     .withSession("first-primary")
     .prepare(
-      "SELECT phase, error_code, revision FROM publication_jobs WHERE job_id=? AND revision=?",
+      "SELECT phase, error_code, revision, progress_json FROM publication_jobs WHERE job_id=? AND revision=?",
     )
     .bind(id, writtenRevision)
-    .first<{ phase: string; error_code: string | null; revision: number }>();
+    .first<{
+      phase: string;
+      error_code: string | null;
+      revision: number;
+      progress_json: string;
+    }>();
   if (!after || after.phase !== phase) {
     return phase;
   }
   const errorCode = phase === "uncertain" ? (after.error_code ?? null) : null;
+  run.code = after.error_code ?? null;
+  if (phase === "uncertain") {
+    // The fixed diagnostic says why this step is waiting.
+    const { executeErrorCode, reconcileErrorCode } = object(
+      JSON.parse(after.progress_json),
+    );
+    const cause = reconcileErrorCode ?? executeErrorCode;
+    if (typeof cause === "string") run.code = cause;
+  }
   const receiptCheck =
     phase === "uncertain" &&
     errorCode === "external_result_uncertain" &&
@@ -512,22 +668,22 @@ export async function runCommunityJob(
     activeJob.revision -
     jobSteps(activeJob).findIndex((step) => step === activeJob.phase);
   const delaySeconds = receiptCheck
-    ? RECEIPT_CHECK_SECONDS
+    ? RECEIPT_CHECK_SECONDS[receiptChecks - 1]!
     : pinStatusCheck
-      ? PIN_STATUS_CHECK_SECONDS
+      ? PIN_STATUS_CHECK_SECONDS[recordedPinCheck.checks - 1]!
       : nextJobWakeDelay(activeJob.phase, phase, errorCode, true, priorParks);
   if (delaySeconds === null) return phase;
   const wake = { jobId: id, revision: writtenRevision };
   if (phase !== "uncertain") {
     await jobs.send(wake, delaySeconds > 0 ? { delaySeconds } : undefined);
+    run.nextWakeSeconds = delaySeconds;
     return phase;
   }
 
   const stepNow = ports.clock?.now() ?? Date.now();
-  const grace = receiptCheck
-    ? RECEIPT_RECOVERY_GRACE_MS
-    : pinStatusCheck
-      ? PIN_STATUS_RECOVERY_GRACE_MS
+  const grace =
+    receiptCheck || pinStatusCheck
+      ? delaySeconds * 1000 + STATUS_RECOVERY_GRACE_MS
       : CATALOG_PENDING_RECOVERY_GRACE_MS;
   // Never queue the extra observation unless the primary retained its
   // original-operation binding with the parked revision.
@@ -557,6 +713,7 @@ export async function runCommunityJob(
   if (claimed.meta.changes !== 1) return phase;
   try {
     await jobs.send(wake, { delaySeconds });
+    run.nextWakeSeconds = delaySeconds;
   } catch (error) {
     // Keep the read-only fence even if a send succeeded but its reply was lost.
     await ports.db

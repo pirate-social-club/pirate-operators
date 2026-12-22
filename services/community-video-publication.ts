@@ -42,6 +42,7 @@ import {
 } from "./community-video-hide.ts";
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
+import { StageTimes } from "./post-timing.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
@@ -232,6 +233,7 @@ function videoPosting(
 export async function publishVideo(
   service: CommunityMedia,
   record: MediaRecord,
+  times = new StageTimes(),
 ) {
   const { repository, video, bucket } = service.ports;
   requireMedia(
@@ -287,10 +289,13 @@ export async function publishVideo(
       "video_intent_changed",
       409,
     );
+    const pinned = journal;
     await current(service, record);
-    await changePin(service, posting, journal, "video", intent, bytes);
+    await times.measure("pin_video", () =>
+      changePin(service, posting, pinned, "video", intent, bytes));
     await current(service, record);
-    await changePin(service, posting, journal, "manifest", manifest, content);
+    await times.measure("pin_manifest", () =>
+      changePin(service, posting, pinned, "manifest", manifest, content));
     await current(service, record);
     journal = {
       ...journal,
@@ -298,15 +303,14 @@ export async function publishVideo(
     };
     record = await repository.save(record, { videoPost: journal });
   }
-  const sent = await dispatch(service, record, posting);
+  const sending = record;
+  const sent = await times.measure("publication", () =>
+    dispatch(service, sending, posting));
   record = sent.record;
   journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
-  await verifiedVideo(
-    { ...record, videoPost: journal },
-    config,
-    video.reads,
-    service.ports.song,
-  );
+  const published = { ...record, videoPost: journal };
+  await times.measure("verify", () =>
+    verifiedVideo(published, config, video.reads, service.ports.song));
   await current(service, record);
   // A signed, confirmed publication can resume without the source. Never
   // retain the original recording for the life of a public post.
@@ -481,4 +485,15 @@ export async function publicVideoBytes(
     503,
   );
   return bytes;
+}
+
+/** The create transaction may have reached the chain. Until its retry deadline
+ * passes, publishVideo can only observe it, so looking again sends nothing. */
+export function videoAwaitsReceipt(record: MediaRecord, now: number) {
+  const create: DispatchOperation | undefined = record.videoPost?.operation;
+  return (
+    record.state === "publishing" &&
+    typeof create?.retryAt === "number" &&
+    create.retryAt > now
+  );
 }

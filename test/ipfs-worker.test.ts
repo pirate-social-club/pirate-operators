@@ -53,7 +53,7 @@ test("compiled IPFS reader recomputes the pinned configuration root inside worke
           url.origin,
         ),
       );
-      if (unavailablePrimary && url.origin === "https://gateway.pinata.cloud")
+      if (unavailablePrimary && url.origin === "https://ipfs.filebase.io")
         return new Response("unavailable", { status: 503 });
       return new Response(bytes, {
         headers: { "content-type": "application/json" },
@@ -66,7 +66,7 @@ test("compiled IPFS reader recomputes the pinned configuration root inside worke
     assert.equal(response.status, 200, JSON.stringify(result));
     assert.deepEqual(result, {
       computed: expected,
-      gateway: "https://gateway.pinata.cloud",
+      gateway: "https://ipfs.filebase.io",
       bytes: bytes.length,
     });
     assert.equal(calls, 1);
@@ -75,7 +75,7 @@ test("compiled IPFS reader recomputes the pinned configuration root inside worke
     assert.equal(fallback.status, 200);
     assert.deepEqual(await fallback.json(), {
       computed: expected,
-      gateway: "https://ipfs.filebase.io",
+      gateway: "https://gateway.pinata.cloud",
       bytes: bytes.length,
     });
     assert.equal(calls, 3);

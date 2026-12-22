@@ -401,7 +401,7 @@ export function communityPrivateDanceDefaults(
   const profile = deploymentProfile(env);
   const client = runtime?.client ?? megaethReadClient(undefined, profile.rpcUrl);
   const factory = createDanceProductionDefaults({
-    db: env.DB, bucket: env.MEDIA, enqueue: async job => { await env.JOBS.send(job); },
+    db: env.DB, bucket: env.MEDIA, enqueue: async (job, options) => { await env.JOBS.send(job, options); },
     selected: env.DANCE_PRODUCTION_INPUTS,
     client,
     current: runtime?.currentConfiguration && (async (config, source) => {
@@ -864,8 +864,8 @@ function web2PrivateDanceV2Factory(
       currentConfiguration: freshConfig,
       current,
       verdictPublisher: selectedInputs.verdictPublisher,
-      enqueue: async (job) => {
-        await env.JOBS.send(job);
+      enqueue: async (job, options) => {
+        await env.JOBS.send(job, options);
       },
       now,
     });

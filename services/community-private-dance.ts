@@ -98,7 +98,7 @@ export class CommunityPrivateDance {
     video?: CommunityMediaPorts["video"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
-    enqueue(job: PrivateMediaJob): Promise<void>;
+    enqueue(job: PrivateMediaJob, options?: { delaySeconds: number }): Promise<void>;
     now?: () => number;
     verdictPublisher?: DancePrivateVerdictPublisher;
     /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
@@ -155,12 +155,15 @@ export class CommunityPrivateDance {
       privateReviewPolicy: DANCE_PRIVATE_MEDIA_POLICY,
       onRoutineReady: input.onRoutineReady,
       processor: new BoundMediaProcessor(input.renderer),
-      enqueue: (mediaId) =>
-        input.enqueue({
-          kind: "community-media/1",
-          communityId: this.communityId,
-          mediaId,
-        }),
+      enqueue: (mediaId, delaySeconds) =>
+        input.enqueue(
+          {
+            kind: "community-media/1",
+            communityId: this.communityId,
+            mediaId,
+          },
+          delaySeconds === undefined ? undefined : { delaySeconds },
+        ),
       async reviewAuthority(actor, media) {
         if ((!media.submissionId && media.purpose !== "public-feed") || actor.accountId === media.accountId)
           return false;
@@ -433,7 +436,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   verdictPublisher?:DancePrivateVerdictPublisher;
   /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
   allowLocalSimulatedVerdictPublisher?:boolean;
-  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob):Promise<void>;now?:()=>number}) {
+  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const ensureReference = input.verdictPublisher?.ensureReference
     ? (ref: Parameters<NonNullable<DancePrivateVerdictPublisher["ensureReference"]>>[0]) =>

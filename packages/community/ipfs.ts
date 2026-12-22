@@ -60,12 +60,16 @@ export function memoryIpfsCache(bound: { entries: number; bytes: number }): Publ
 // Both paths returned the pinned configuration's exact public bytes. Gateway
 // availability depends on the caller's network; CID and digest checks apply to
 // every path. Final acceptance also checks retrieval through another provider.
+// Installed communities map these by position to the gateways in their signed
+// deployment, so this order never changes. fetchPublicIpfs sets the read order.
 export const publicGateways = [
   "https://gateway.pinata.cloud",
   "https://ipfs.filebase.io",
 ] as const;
-/** Cap non-final public gateways so a stalled/rate-limited primary gateway
- * falls back promptly to Filebase while preserving full CID+SHA-256 checks. */
+/** addPin stores every new file at Filebase, so it is read first. Each gateway
+ * first gets a short look, so one that stalls or is rate limited is passed over
+ * promptly. Filebase then gets the long one: another gateway may never have seen
+ * a new file, and a large video can need more than the cap. */
 export const PRIMARY_GATEWAY_TIMEOUT_MS = 2_000;
 export const FINAL_GATEWAY_TIMEOUT_MS = 30_000;
 const rpcOrigin = "https://rpc.filebase.io";
@@ -174,12 +178,12 @@ export async function fetchPublicIpfs(
       // Corrupt, missing or unavailable cached content is never readiness proof.
     }
   }
-  for (let index = 0; index < publicGateways.length; index++) {
-    const gateway = publicGateways[index]!;
-    const timeoutMs =
-      index < publicGateways.length - 1
-        ? PRIMARY_GATEWAY_TIMEOUT_MS
-        : FINAL_GATEWAY_TIMEOUT_MS;
+  const looks = [
+    [publicGateways[1], PRIMARY_GATEWAY_TIMEOUT_MS],
+    [publicGateways[0], PRIMARY_GATEWAY_TIMEOUT_MS],
+    [publicGateways[1], FINAL_GATEWAY_TIMEOUT_MS],
+  ] as const;
+  for (const [gateway, timeoutMs] of looks) {
     try {
       const response = await send(
         new Request(`${gateway}/ipfs/${cid}`, {

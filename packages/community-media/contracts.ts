@@ -156,6 +156,8 @@ export interface MediaRecord extends MediaBinding {
   rendition?: RenditionFacts;
   sealedAt?: number;
   readyAt?: number;
+  /** Quick looks already requested for the sent public post. */
+  receiptWakes?: number;
   error?: string;
   erasePending?: boolean;
   submissionId?: string;

@@ -194,6 +194,11 @@ test("runCommunityJob schedules immediate handoff on phase advance and faster in
   // Initial catalog checks follow the recognition service's quick checks.
   assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true), 5);
   assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true), 5);
+  // The early cadence is bounded by parks across the whole job.
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true, 11), 5);
+  assert.equal(nextJobWakeDelay("catalog_reserve", "uncertain", "catalog_pending", true, 12), 15);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true, 11), 5);
+  assert.equal(nextJobWakeDelay("catalog_confirm", "uncertain", "catalog_pending", true, 12), 15);
   // A generic failure code alone never qualifies for a receipt check.
   assert.equal(nextJobWakeDelay("publication", "uncertain", "external_result_uncertain", true), null);
   assert.equal(nextJobWakeDelay("pin_audio", "uncertain", "external_result_uncertain", true), null);
@@ -360,11 +365,12 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
       }
     };
 
-    // Two early checks, then the original 15s cadence. Competing deliveries
+    // Twelve early checks, then the original 15s cadence. Competing deliveries
     // during both intervals must leave one chain with the same total budget.
     for (let tick = 1; tick <= 4; tick++) {
       const pollsAtStart: number = providerPolls;
-      const delays = tick === 1 ? [5, 10, 15, 15, 15] : [15, 15, 15, 15];
+      const delays: number[] =
+        tick === 1 ? Array(12).fill(5) : [15, 15, 15, 15];
       for (const [step, delay] of delays.entries()) {
         now += delay * 1000;
         assert.equal(pending[0]!.deliverAt, now);
