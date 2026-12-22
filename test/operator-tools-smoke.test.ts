@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { hash } from "../deploy/linux/backend-state.ts";
+import { importedInputs } from "../harness/linux-full-target/build-local-installation.ts";
 import { inlineModules, operatorCommands, packOperatorTools, pinnedNode, workerEntries } from "../harness/linux-full-target/operator-tools.ts";
 
 // The real pack downloads the locked packages and takes minutes and over 2 GB, so it runs only where all inputs are named:
@@ -44,6 +45,102 @@ const stops: Record<string, [code: number, reason: string]> = {
   "enrollment-origin-cli": [2, '{"error":"origin_arguments_invalid"}'],
 };
 
+/** Modules that a deployment command loads only after its checks, so starting it does not reach them.
+ * Each has the exports that the command takes. `load`, `root` and `wizard` show how the command finds a package. */
+const lazyModules: Record<string, Record<string, string[]>> = {
+  "harness/launch-managed-login.ts": {
+    "deploy/linux/installed-records.ts": ["readPrivateJSON"],
+    "packages/community/common.ts": ["hashJson"],
+    "packages/community/infisical-target.ts": ["infisicalTarget"],
+    "harness/launch-deploy.ts": ["openInfisicalCli"],
+  },
+  // The provider brings in the Alchemy, package and runner token files. They are named so that each is checked.
+  "harness/enrollment-origin-cli.ts": {
+    "harness/enrollment-origin-provider.ts": ["originProvider"],
+    "harness/enrollment-origin-alchemy.ts": ["changeRegistrar", "managedCustody"],
+    "harness/enrollment-origin-package.ts": ["verifyStockPackage"],
+    "harness/cloudflare-runner-token.ts": ["runnerCloudflareToken"],
+  },
+  "harness/managed-package.ts": { "services/managed-publishing-worker.ts": ["operatorSigningClosure"] },
+};
+const lazyPackages: Record<string, Record<string, string[]>> = {
+  "harness/enrollment-bootstrap-alchemy.ts": {
+    "alchemy/lib/Alchemist/index.js": ["importStack", "plan", "apply", "layer"],
+    "effect/dist/Effect.js": ["gen", "provide", "flatten", "promise", "scoped", "runPromise"],
+    "alchemy/lib/State/index.js": ["State"],
+    "alchemy/lib/Output.js": ["isResourceExpr", "isPropExpr"],
+    "alchemy/lib/Util/Node.js": ["initialCwd"],
+  },
+  "harness/enrollment-origin-alchemy.ts": {
+    "alchemy/lib/Alchemist/index.js": ["importStack", "plan", "apply", "layer"],
+    "effect/dist/Effect.js": ["gen", "provide", "flatten", "forEach", "promise", "scoped", "runPromise"],
+    "effect/dist/Redacted.js": ["value"],
+    "alchemy/lib/State/index.js": ["State"],
+    "alchemy/lib/Util/Node.js": ["initialCwd"],
+  },
+  "harness/managed-install-stack.ts": {
+    "alchemy/lib/Alchemist/index.js": ["importStack", "plan", "apply", "layer", "State"],
+    "effect/dist/Effect.js": ["gen", "provide", "flatten", "scoped", "runPromise"],
+    "alchemy/lib/State/index.js": ["State"],
+  },
+};
+/** `managed-package.ts` resolves these by package name instead. */
+const resolvedPackages = ["@alchemy.run/cloudflare/D1/Database", "effect/Effect", "@effect/platform-node/NodeServices", "@alchemy.run/sql/Migrations"];
+
+/** Runs in the unpacked folder with the packed Node. */
+const deepCheck = `import { createRequire } from "node:module";
+import { mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [lazyModules, lazyPackages, resolved] = JSON.parse(process.argv[1]);
+const tools = process.cwd(), modules = await realpath("apps/community-wizard/node_modules"), failed = [];
+let loaded = 0;
+async function take(label, url, names) {
+  try {
+    const found = await import(url);
+    for (const name of names) if (found[name] === undefined) throw new Error("no export " + name);
+    loaded++;
+    return found;
+  } catch (error) { failed.push(label + ": " + error.message); }
+}
+for (const [base, table] of [[tools, lazyModules], [modules, lazyPackages]])
+  for (const [command, rows] of Object.entries(table))
+    for (const [path, names] of Object.entries(rows)) await take(command + " -> " + path, pathToFileURL(join(base, path)).href, names);
+
+// The same steps as hostedEnrollmentPackage, up to the parsed migration.
+const wizard = createRequire(join(modules, "../package.json"));
+const cloud = createRequire(wizard.resolve(resolved[0]));
+const byName = (from, name, names) => take("managed-package.ts -> " + name, pathToFileURL(from.resolve(name)).href, names);
+const E = await byName(wizard, resolved[1], ["runPromise", "provide"]);
+const N = await byName(wizard, resolved[2], ["layer"]);
+const M = await byName(cloud, resolved[3], ["readMigrationRecords"]);
+let migrations = [];
+if (E && N && M) {
+  const folder = await mkdtemp("/tmp/schema-");
+  await writeFile(join(folder, "0001_hosted_enrollment.sql"), await readFile("packages/community/schema/hosted-enrollment.sql"));
+  migrations = (await E.runPromise(M.readMigrationRecords(folder).pipe(E.provide(N.layer)))).map(row => row.name);
+}
+
+// Alchemy loads the stack from a deployment folder, whose node_modules is a link to the Wizard's.
+const deployment = "/tmp/deployment", bare = new Set();
+await mkdir(deployment);
+await symlink(modules, join(deployment, "node_modules"));
+for (const name of ["alchemy.run.ts", "encrypted-state.ts", "protected-data.ts"])
+  for (const [, from] of (await readFile("apps/managed-moderation/" + name, "utf8")).matchAll(/from "([^".][^"]*)"/g))
+    if (!from.startsWith("node:")) bare.add(from);
+for (const [at, name] of [...bare].entries()) {
+  const file = join(deployment, at + ".mjs");
+  await writeFile(file, "export * from " + JSON.stringify(name) + ";");
+  await take("managed stack -> " + name, pathToFileURL(file).href, []);
+}
+
+let artifacts = [];
+try {
+  const { loadActivationArtifacts } = await import(pathToFileURL(join(tools, "harness/megaeth/deploy-community-activation.ts")).href);
+  artifacts = Object.entries(loadActivationArtifacts(tools)).filter(([, row]) => row.abi.length && /^0x[0-9a-f]{100,}$/i.test(row.creationBytecode)).map(([name]) => name);
+} catch (error) { failed.push("loadActivationArtifacts: " + error.message); }
+console.log(JSON.stringify({ failed, loaded, stack: bare.size, migrations, artifacts }));`;
+
 async function walk(folder: string): Promise<string[]> {
   const rows = await readdir(join(root, folder), { withFileTypes: true });
   return (await Promise.all(rows.map(row => {
@@ -54,6 +151,24 @@ async function walk(folder: string): Promise<string[]> {
 
 test("the smoke table names every packaged command", () => {
   assert.deepEqual(Object.keys(stops).map(name => `harness/${name}.ts`).sort(), [...operatorCommands].sort());
+});
+
+test("the deep check names every module that a deployment command loads late", async () => {
+  const found = async (path: string, pattern: RegExp) =>
+    [...new Set([...(await readFile(join(root, path), "utf8")).matchAll(pattern)].map(row => row[1]!))].sort();
+  for (const [path, rows] of Object.entries(lazyPackages))
+    assert.deepEqual(await found(path, /(?:\bload\(|\bimport\(root \+ )"\/?([^"]+\/[^"]+)"/g), Object.keys(rows).sort(), path);
+  assert.deepEqual(await found("harness/managed-package.ts", /\b(?:wizard|cloud)\.resolve\("([^"]+)"/g), [...resolvedPackages].sort());
+  assert.deepEqual(await found("harness/launch-managed-login.ts", /new URL\("([^"]+\.ts)", readerDirectory/g),
+    Object.keys(lazyModules["harness/launch-managed-login.ts"]!).map(path => path.startsWith("harness/") ? path.slice(8) : "../" + path).sort());
+  assert.deepEqual(await found("harness/enrollment-origin-cli.ts", /await import\("\.\/([^"]+)"\)/g), ["enrollment-origin-provider.ts"]);
+  assert.deepEqual(await found("harness/managed-package.ts", /await import\("\.\.\/([^"]+)"\)/g), Object.keys(lazyModules["harness/managed-package.ts"]!));
+  // A command file with a new late import of its own must be added above.
+  const known = [...Object.keys(lazyModules), ...Object.keys(lazyPackages)].sort(), late: string[] = [];
+  const graph = await importedInputs(root, operatorCommands.map(source => ({ source })), "export {};\n", join(tmpdir(), "operator-late"));
+  for (const path of graph.files) if (/^harness\/[^/]+\.ts$/.test(path) &&
+    /\bimport\((?!"node:)/.test((await readFile(join(root, path), "utf8")).replace(/: import\(/g, ""))) late.push(path);
+  assert.deepEqual(late.sort(), known);
 });
 
 test("every packaged command starts from the unpacked archive with no checkout, network, HOME content or other Node",
@@ -111,6 +226,16 @@ test("every packaged command starts from the unpacked archive with no checkout, 
   };
   await succeed("inline script modules", "node", "--input-type=module", "-e",
     `for (const path of ${JSON.stringify(inlineModules)}) await import("/opt/operator-tools/" + path); await import("viem");`);
+  const deep = JSON.parse(await succeed("late deployment modules and activation artifacts", "node", "--input-type=module", "-e", deepCheck,
+    JSON.stringify([lazyModules, lazyPackages, resolvedPackages])));
+  t.diagnostic(JSON.stringify(deep));
+  assert.deepEqual(deep.failed, []);
+  const named = [lazyModules, lazyPackages].flatMap(table => Object.values(table)).flatMap(rows => Object.keys(rows)).length;
+  assert(deep.stack > 0);
+  // Three of the four packages resolved by name are imported. The first only locates the last.
+  assert.equal(deep.loaded, named + 3 + deep.stack);
+  assert.deepEqual(deep.migrations, ["0001_hosted_enrollment.sql"]);
+  assert.deepEqual(deep.artifacts.sort(), ["capturePolicy", "danceVerdictsV2", "learningResultsV5"]);
   const bundles = await succeed("three Workers bundle", "node", "--input-type=module", "-e", `import { build } from "esbuild";
 for (const entry of ${JSON.stringify(workerEntries)}) {
   const made = await build({ entryPoints: [entry], bundle: true, write: false, platform: "browser", format: "esm", target: "es2024", external: ["node:*"], logLevel: "silent" });
