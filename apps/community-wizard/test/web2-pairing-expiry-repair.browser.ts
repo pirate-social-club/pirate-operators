@@ -160,7 +160,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
   test.beforeEach(() => process.chdir(fileURLToPath(new URL("../../../", import.meta.url))));
   test.afterEach(() => process.chdir(previous));
 
-  test("recovers from 30-minute expired pairing code and 7-day session expiry against one continuous running install", async ({
+  test("recovers from 24-hour expired pairing code and 30-day session expiry against one continuous running install", async ({
     page,
     context,
   }) => {
@@ -290,9 +290,14 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const oldCookieHeader = `${oldSessionCookie!.name}=${oldSessionCookie!.value}`;
 
       // 2. 30-day operator session expiry + re-pair against the same running install.
+      // Playwright's clock cannot jump more than 2147483647 ms, about 24.8 days, at once.
+      const half = OPERATOR_SESSION_TTL_MS / 2;
+      advance(half);
+      await page.clock.fastForward(half);
+      await expect(sessionBadge).toContainText(/Session (?:15d 00h|14d 23h)/);
       const requestsBeforeExpiry = observedRequests.length;
-      advance(OPERATOR_SESSION_TTL_MS);
-      await page.clock.fastForward(OPERATOR_SESSION_TTL_MS);
+      advance(half);
+      await page.clock.fastForward(half);
 
       await expect(heading("Setup session ended")).toBeVisible();
       await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();

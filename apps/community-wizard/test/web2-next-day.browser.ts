@@ -79,13 +79,13 @@ test("the original paired browser can check yesterday's TXT record once after re
     await expect(txt).toBeVisible();
     const original = web2.snapshot().dns!.challenge!;
     const session = page.locator("[data-session-remaining]");
-    await expect(session).toContainText(/7d 00h|6d 23h/);
+    await expect(session).toContainText(/30d 00h|29d 23h/);
     advance(86_400_000);
     await page.clock.fastForward(86_400_000);
-    await expect(session).toContainText(/6d 00h|5d 23h/);
+    await expect(session).toContainText(/29d 00h|28d 23h/);
     await page.reload();
     await expect(txt).toContainText(original.value);
-    await expect(session).toContainText(/6d 00h|5d 23h/);
+    await expect(session).toContainText(/29d 00h|28d 23h/);
     published = original.value;
     await button("Check").click();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();

@@ -4,7 +4,7 @@
  * 2. A request at the expiry instant clears the code and its timer, so nothing
  *    ever renews it.
  * 3. Ten bad attempts bring a new code early, or the new code keeps the count.
- * 4. Renewal starts again when the seven-day session ends.
+ * 4. Renewal starts again when the 30-day session ends.
  * 5. A code goes to a journal, pipe, terminal, /dev/null, or to a file that
  *    others can read or that has another name.
  * 6. A code goes to a deleted file that nobody can read.
