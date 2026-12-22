@@ -147,6 +147,38 @@ test("an abandoned authorization and its repeat reserve and settle one request, 
   });
 });
 
+test("a chain read that hangs at the site, before or after it reserves, leaves one reservation once it goes on", { timeout: 180000 }, async (t) => {
+  for (const hangingRead of [1, 2]) await t.test(hangingRead === 1 ? "opening read" : "closing read", async (t) => {
+    const f = await reservationFixture();
+    t.after(f.dispose);
+    const song = await submit(f), { f: app } = f.apps[0]!, ports = app.ports.catalog!, operation = originalOperationId(reservationId(song.intent));
+    let abandoned: Promise<Response> | undefined, n = 0, goOn = () => {}, reads = 0;
+    const held = new Promise<void>((resolve) => { goOn = resolve; });
+    // The site's answer to the first question only; it is not told that nobody waits any more.
+    const hanging = Object.create(ports, { currentConfiguration: { enumerable: true, value: async () => {
+      if (++reads === hangingRead) await held;
+      return ports.currentConfiguration();
+    } } }) as typeof ports;
+    const { client, answer } = site(f, async (request) => {
+      if (++n > 1) return answer(request);
+      abandoned = communityCanonicalFetch(new Request(request.url, { method: "POST", headers: request.headers, body: await request.clone().text() }), hanging);
+      return silent(request);
+    });
+    const { cut } = shortLimits(t), key = ownerBudgetKey(app.grant, "recognition_requests");
+    const reserved = async () => (await rows(app.community.db, "spending_reservations"))
+      .filter((row) => row.asset === key.asset && row.scope === key.scope).map((row) => [row.reservation_id, row.amount]);
+    cut(1);
+    const window = await client.authorize(song.intent, operation);
+    assert.ok(window.expiresAt > window.validFrom);
+    assert.equal(n, 2);
+    assert.equal(reads, hangingRead, "the first question still hangs when its repeat is answered");
+    assert.deepEqual(await reserved(), [[operation, "1"]]);
+    goOn();
+    assert.equal((await abandoned!).status, 200);
+    assert.deepEqual(await reserved(), [[operation, "1"]]);
+  });
+});
+
 test("only a community's silence shortens the wait before the next try", { timeout: 180000 }, async (t) => {
   const f = await reservationFixture({ diagnostics: () => {} });
   t.after(f.dispose);
