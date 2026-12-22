@@ -134,11 +134,14 @@ export function rewardsData(csrf: string) {
         {},
         csrf,
       ),
-    intent: () =>
+    intent: (signal?: AbortSignal) =>
       post<VerificationIntent>(
         "/api/rewards/claim-verification-intents",
         {},
         csrf,
+        undefined,
+        undefined,
+        signal,
       ),
     poll: (id: string) =>
       post<VerificationIntent>(

@@ -200,19 +200,20 @@ export async function claimBrowserReward(input: {
     await load();
     await visible("Held for you");
     console.log(JSON.stringify({ event: "paired-browser-credit", state: "unclaimed" }));
-    const [first] = await Promise.all([reply<Claim>(url => url === claim), button.click()]);
-    assert.ok(first.outcome === "verification_missing" && first.credit.credit_id === credit.credit_id);
-    const scan = page.locator('[data-claim-sheet-state="prompt"]').getByRole("button", { name: "Scan palm", exact: true });
-    const [intent, pending] = await Promise.all([
+    // This browser is a computer: Claim itself asks for the QR code.
+    const [first, intent, pending] = await Promise.all([
+      reply<Claim>(url => url === claim),
       reply<VerificationIntent>(url => url === open),
       reply<VerificationIntent>(url => url.startsWith(poll)),
-      scan.click(),
+      button.click(),
     ]);
+    assert.ok(first.outcome === "verification_missing" && first.credit.credit_id === credit.credit_id);
     assert.ok(intent.state === "pending" && intent.launch_url && pending.intent_id === intent.intent_id && pending.state === "pending");
     const panel = page.locator("[data-very-verifier-panel]");
     await panel.getByAltText("Scan with Very to verify this claim", { exact: true }).waitFor({ state: "visible" });
-    const link = await panel.getByRole("link", { name: "Open Very", exact: true }).getAttribute("href");
-    assert.ok(link === intent.launch_url && /^veros:\/\/verify\?sessionId=sim_very_sess_[0-9]+&key=[^&]+&action=verify$/.test(link));
+    // The QR code is the only way on, with no app link.
+    assert.equal(await panel.getByRole("link").count(), 0);
+    assert.ok(/^veros:\/\/verify\?sessionId=sim_very_sess_[0-9]+&key=[^&]+&action=verify$/.test(intent.launch_url));
     // A pending reply may already be in flight when the simulated scan completes.
     // Observe the client’s polls. Do not submit an extra poll or claim from here.
     async function verifiedIntent(id: string) {

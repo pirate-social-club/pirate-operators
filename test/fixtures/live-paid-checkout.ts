@@ -233,7 +233,8 @@ function remoteCheckout(
           const url = new URL(outgoing.url);
           if (url.origin !== site) return original(outgoing);
           assert.equal(outgoing.method, "GET");
-          assert.match(url.pathname, /^\/(?:feeds|bzz)\//);
+          // The journal names the playlist's slot, so viewers here never search the feed.
+          assert.match(url.pathname, /^\/(?:chunks\/[0-9a-f]{64}$|bzz\/)/);
           assert.equal(outgoing.headers.get("authorization"), "Bearer " + token);
           return original(env.LIVE_SWARM_NODE_URL! + url.pathname + url.search, { signal: outgoing.signal });
         };

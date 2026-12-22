@@ -41,6 +41,31 @@ async function host(t: TestContext) {
     .map(row => JSON.parse(row) as string[]).filter(row => row[0] === "/usr/bin/" + name);
   return { base, site, state, args, setup, commands, pid };
 }
+/** The two sockets that a release leaves behind when it stops. */
+const staying = ["community-dance-renderer.sock", "community-telegram.sock"];
+/** Bind a Unix socket. `dead` has no process, `live` listens and `full` listens with no room for another connection. */
+async function bind(t: TestContext, folder: string, name: string, way: "dead" | "live" | "full") {
+  const child = spawn("/usr/bin/python3", ["-I", "-c", `
+import os, socket, sys, time
+folder, name, way = sys.argv[1:]
+os.chdir(folder)
+s = socket.socket(socket.AF_UNIX)
+s.bind(name)
+if way != "dead":
+    s.listen(0 if way == "full" else 8)
+    if way == "full":
+        waiting = socket.socket(socket.AF_UNIX)
+        waiting.connect(name)
+    print("ready", flush=True)
+    while True: time.sleep(1)
+`, folder, name, way], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { child.kill("SIGKILL"); });
+  await new Promise<void>((resolve, reject) => {
+    child.on("error", reject);
+    if (way !== "dead") child.stdout.once("data", () => resolve());
+    child.on("close", status => status === 0 ? resolve() : reject(new Error(`bind ${name} ended with ${status}`)));
+  });
+}
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test("the setup program pins each of its parts and runs none of them when one changed", async t => {
@@ -197,7 +222,7 @@ test("the attended session stops with one SIGTERM to its main process, and only 
     [["/usr/bin/systemctl", "kill", "--kill-whom=main", "--signal=SIGTERM", unit]]);
   assert(!(await commands("systemctl")).some(row => row[1] === "stop"));
   assert(!alive(await pid()));
-  assert.deepEqual([await readdir(join(state, "control")), await readdir(join(state, "inputs")), await readdir(join(site, "attended"))], [[], [], []]);
+  assert.deepEqual([await readdir(join(state, "control")), (await readdir(join(state, "inputs"))).sort(), await readdir(join(site, "attended"))], [[], staying, []]);
   // Repeating the stop is safe, and a new session gets a new file.
   assert.equal((await setup("clean", "--stop-attended")).last.status, "attended_released");
   assert.notEqual((await setup()).last.output, first);
@@ -215,7 +240,7 @@ test("an unclean stop is refused, keeps its evidence and blocks another start", 
   const failed = await host(t);
   await failed.setup("fails");
   assert.deepEqual((await failed.setup("fails", "--stop-attended")).error, { error: "attended_stop_failed", unit });
-  // Nothing was left, so the failed unit can be cleared and started again.
+  // Only dead sockets that always stay were left, so the failed unit can be cleared and started again.
   assert.equal((await failed.setup("fails")).last.status, "attended_wizard_ready");
   assert.equal((await failed.commands("systemctl")).filter(row => row[1] === "reset-failed").length, 1);
 
@@ -231,4 +256,67 @@ test("an unclean stop is refused, keeps its evidence and blocks another start", 
   const permanent = await host(t);
   for (const more of [[], ["--stop-attended"]])
     assert.deepEqual((await permanent.setup("permanent", ...more)).error, { error: "controller_already_running" });
+});
+
+for (const name of staying)
+  test(`a dead ${name} is not a leftover, and setup never removes it`, async t => {
+    const { state, setup, commands } = await host(t), inputs = join(state, "inputs"), path = join(inputs, name);
+    await bind(t, inputs, name, "dead");
+    const before = await lstat(path);
+    const stopped = await setup("clean", "--stop-attended");
+    assert.deepEqual([stopped.error, stopped.last?.status], [undefined, "attended_released"]);
+    const after = await lstat(path);
+    assert(after.isSocket());
+    assert.deepEqual([after.ino, after.ctimeMs], [before.ino, before.ctimeMs]);
+    // The same check stands before a new start.
+    const started = await setup();
+    assert.deepEqual([started.error, started.last?.status], [undefined, "attended_wizard_ready"]);
+    assert.equal((await commands("systemd-run")).length, 1);
+  });
+
+/** Neither a stop nor a start goes on, and what was found stays as it was. */
+async function refused({ state, setup, commands }: Awaited<ReturnType<typeof host>>, name: string) {
+  const path = join(state, "inputs", name), before = await lstat(path);
+  const found = { error: "attended_not_released", found: [name] };
+  assert.deepEqual((await setup("clean", "--stop-attended")).error, found);
+  assert.deepEqual((await setup()).error, found);
+  assert.deepEqual(await commands("systemd-run"), []);
+  const after = await lstat(path);
+  assert.deepEqual([after.ino, after.mode, after.ctimeMs], [before.ino, before.mode, before.ctimeMs]);
+}
+
+test("a Telegram or Dance socket that has a listener is still a leftover", async t => {
+  for (const name of staying) for (const way of ["live", "full"] as const) {
+    const one = await host(t);
+    await bind(t, join(one.state, "inputs"), name, way);
+    await refused(one, name);
+  }
+});
+
+test("a link, file, folder or pipe in place of a Telegram or Dance socket is still a leftover", async t => {
+  for (const name of staying) {
+    // The link leads to a dead socket, which would pass if the link were followed.
+    const linked = await host(t);
+    await bind(t, linked.base, "dead.sock", "dead");
+    await symlink(join(linked.base, "dead.sock"), join(linked.state, "inputs", name));
+    await refused(linked, name);
+    // A connection to a plain file is refused like one to a dead socket.
+    const file = await host(t);
+    await writeFile(join(file.state, "inputs", name), "");
+    await refused(file, name);
+    const folder = await host(t);
+    await mkdir(join(folder.state, "inputs", name));
+    await refused(folder, name);
+    const pipe = await host(t);
+    await run("/usr/bin/mkfifo", [join(pipe.state, "inputs", name)]);
+    await refused(pipe, name);
+  }
+});
+
+test("a dead pin or speech socket is still a leftover", async t => {
+  for (const name of ["community-pin.sock", "community-speech.sock"]) {
+    const one = await host(t);
+    await bind(t, join(one.state, "inputs"), name, "dead");
+    await refused(one, name);
+  }
 });

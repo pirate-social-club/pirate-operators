@@ -99,6 +99,10 @@ const closingWait = (resends: number) => SOC_QUIET_MS * 2 ** Math.max(0, resends
 // After that, only look for a late arrival, this often, until the replay expires.
 const STOPPED_READ_MS = 600_000;
 const SOC_OUTSTANDING = "swarm_paid_soc_outstanding";
+// Saved together with a paid playlist's first slot, and replaced just before
+// its first feed POST. Only this mark proves that nothing was sent. A row
+// without it may have been sent and refused, or come from an older release.
+const SOC_UNSENT = "swarm_paid_soc_unsent";
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
@@ -112,6 +116,8 @@ interface ViewerRead {
   deadline: number;
   signal: AbortSignal;
   onSlowFeed?: () => void;
+  /** Search the feed of a live broadcast instead of reading its newest confirmed slot. */
+  search?: boolean;
 }
 
 function viewerRemaining(viewer: ViewerRead) {
@@ -253,6 +259,20 @@ function pastConfirmedSlots(index: FeedIndex, rows: readonly EventRow[]) {
       index = new FeedIndex(row.feedIndex).next();
   }
   return index;
+}
+/** The slot after the last confirmed playlist, if the journal alone shows that it is free. Every feed
+ * write saves its slot first, so a saved slot that is not confirmed may already be public. Any doubt
+ * returns nothing, and the caller searches the feed. */
+function journaledNextSlot(rows: readonly EventRow[], state: PublicationRow) {
+  if (state.finalSequence !== undefined || state.finalFeedIndex !== undefined) return undefined;
+  let last = "";
+  for (const row of rows) {
+    if (row.kind !== "playlist" || !row.feedIndex) continue;
+    // Saved indexes are fixed-width lowercase hex, so they sort as text.
+    if (row.status !== "confirmed" || !/^[0-9a-f]{16}$/.test(row.feedIndex) || row.feedIndex <= last) return undefined;
+    last = row.feedIndex;
+  }
+  return last ? new FeedIndex(last).next() : undefined;
 }
 function playlistMediaPaths(text: string) {
   const paths = new Set<string>();
@@ -778,8 +798,10 @@ export function createSwarmLiveTransport(
   }
   async function markUploading(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     const fence = workerFence(broadcast, runtime);
+    // Another try does not change whether the saved slot was ever sent to.
     const marked = await db.prepare(
-      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1, error=NULL
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1,
+         error=CASE WHEN feed_index IS NOT NULL AND error='${SOC_UNSENT}' THEN error ELSE NULL END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status IN ('pending','uploading')${fence.sql}`,
     ).bind(broadcast.communityId, broadcast.id, row.sequence, ...fence.args).run();
     if ((runtime.slice || "paidOwner" in config) && !marked.meta.changes) throw new Error(LEASE_LOST);
@@ -806,10 +828,13 @@ export function createSwarmLiveTransport(
   }
   async function setPlaylistIntent(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number, feedIndex: string, payloadSha256: string, fileReference?: string) {
     const fence = workerFence(broadcast, runtime);
+    // Only a paid row's first slot is known to be unsent.
     const saved = await db.prepare(
-      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?)
+      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?),
+         error=CASE WHEN ? AND feed_index IS NULL THEN '${SOC_UNSENT}' ELSE error END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
-    ).bind(feedIndex, payloadSha256, fileReference ?? null, broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
+    ).bind(feedIndex, payloadSha256, fileReference ?? null, "paidOwner" in config ? 1 : 0,
+      broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
     // Another publisher settled this row. Never write a slot the journal does not hold.
     if (!saved.meta.changes) throw new Error(LEASE_LOST);
   }
@@ -1026,10 +1051,13 @@ export function createSwarmLiveTransport(
         const indirect = rewrittenBytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES;
         const paidPointer = indirect && "paidOwner" in config;
         const savedIndex = current.feedIndex;
+        const unsent = "paidOwner" in config && (!savedIndex || current.error === SOC_UNSENT);
         const selectSlot = async () => {
           const writer = writerFor(state, runtime);
+          // A search can outlast this turn, and the next turn would start it again.
           const index = savedIndex ? new FeedIndex(savedIndex)
-            : pastConfirmedSlots(await nextFeedIndex(writer), rows);
+            : ("paidOwner" in config ? journaledNextSlot(rows, state) : undefined)
+              ?? pastConfirmedSlots(await nextFeedIndex(writer), rows);
           return { writer, index };
         };
         const selected = paidPointer ? await selectSlot() : undefined;
@@ -1056,7 +1084,9 @@ export function createSwarmLiveTransport(
         await setPlaylistIntent(broadcast, runtime, current.sequence, indexHex, payloadHash,
           paidPointer ? playlistReference : undefined);
         if (paidPointer && intakeClosed(runtime)) return;
-        if (current.feedIndex) {
+        // Proving a slot empty can be as slow as a search. Skip it only for a
+        // row that is marked as never sent.
+        if (current.feedIndex && !unsent) {
           const existing = await payloadState(writer, indexHex, payloadHash);
           if (existing === "match") {
             if (closed || !(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
@@ -1087,8 +1117,8 @@ export function createSwarmLiveTransport(
           // Write ahead of the network handoff, including on cold recovery.
           // A lost D1 reply must not fall through to the generic row reset.
           protectedSlot = true;
-          const armed = outstandingMarker();
-          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, null, armed);
+          const armed = outstandingMarker(), before = unsent ? SOC_UNSENT : null;
+          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, before, armed);
           let handedOff = false;
           try {
             requestIO(runtime);
@@ -1104,7 +1134,7 @@ export function createSwarmLiveTransport(
             const rejected = typeof status === "number" &&
               [400, 401, 403, 404, 409, 413, 416, 429, 503].includes(status);
             if (handedOff && !rejected) return;
-            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, null);
+            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, handedOff ? null : before);
             protectedSlot = false;
             throw error;
           }
@@ -1468,44 +1498,86 @@ export function createSwarmLiveTransport(
     }
     return runtime.pumpPromise;
   }
+  function feedReader(state: PublicationRow, signal: AbortSignal) {
+    return bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address(), { signal });
+  }
+  /** The playlist in a feed payload, or in the file it names. The signed feed authenticates the
+   * pointer, not the bytes returned by the gateway. */
+  async function payloadPlaylist(payload: Uint8Array, signal: () => AbortSignal) {
+    const text = new TextDecoder().decode(payload);
+    if (text.startsWith("#EXTM3U")) return payload;
+    const decoded = JSON.parse(text);
+    if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
+    const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
+    const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
+      redirect: "manual",
+      signal: signal(),
+      ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
+    });
+    if (response.status !== 200 || response.redirected) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  /** Read back the playlist at one confirmed row's own slot. A feed search can miss a new slot, or
+   * outlast End. Returns nothing if a read fails or finds nothing, since a later read may succeed. */
+  async function slotPlaylist(state: PublicationRow, row: EventRow, until: number) {
+    if (!row.feedIndex || !row.payloadSha256) return "conflict" as const;
+    const index = new FeedIndex(row.feedIndex);
+    const limit = () => Math.min(FEED_CALL_MS, until - Date.now());
+    try {
+      let limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      const { payload } = await within(limitMs, signal => feedReader(state, signal).downloadPayload({ index }));
+      const bytes = payload.toUint8Array();
+      if (await sha256Hex(bytes) !== row.payloadSha256) return "conflict" as const;
+      limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      return await within(limitMs, signal => payloadPlaylist(bytes, () => signal)) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  async function confirmedSlot(broadcast: LiveBroadcastView) {
+    const row = await db.prepare(
+      `SELECT feed_index AS "index", payload_sha256 AS hash FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status='confirmed'
+         AND feed_index IS NOT NULL AND payload_sha256 IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<{ index: string; hash: string }>();
+    return row ?? undefined;
+  }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
     try {
       const state = await ensurePublication(broadcast, viewer !== undefined);
+      // A feed search can take longer than a viewer waits, and the journal already names the slot.
+      // A sealed replay has only that slot. It never falls back to a search.
+      const sealed = state.finalSequence !== undefined;
+      if (viewer && sealed && (!state.finalFeedIndex || !state.finalPayloadSha256)) return null;
+      const slot = !viewer ? undefined
+        : sealed ? { index: state.finalFeedIndex!, hash: state.finalPayloadSha256! }
+        : viewer.search ? undefined : await confirmedSlot(broadcast);
       // A feed lookup can outlast the retry threshold. Keep it in flight
       // until a verified result wins or the shared viewer budget expires.
       const onSlowFeed = viewer?.onSlowFeed;
       const signal = viewer
         ? viewerSignal(viewer, PLAYLIST_READ_BUDGET_MS)
         : AbortSignal.timeout(20_000);
-      const reader = bee.feed.makeReader(
-        new Topic(state.feedTopic), key.publicKey().address(),
-        { signal },
-      );
+      const reader = feedReader(state, signal);
       const timer = onSlowFeed && setTimeout(onSlowFeed, VIEWER_READ_TIMEOUT_MS);
-      const result = await reader.downloadPayload().finally(() => {
+      const result = await reader.downloadPayload(slot && { index: new FeedIndex(slot.index) }).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
       });
       if (viewer) viewerRemaining(viewer);
       const payload = result.payload.toUint8Array();
       const index = result.feedIndex.toHex();
-      if (viewer && state.finalSequence !== undefined &&
-          (index !== state.finalFeedIndex || await sha256Hex(payload) !== state.finalPayloadSha256)) return null;
-      const text = new TextDecoder().decode(payload);
-      if (text.startsWith("#EXTM3U")) return payload;
-
-      // The signed feed authenticates the pointer, not the bytes returned by the gateway.
-      const decoded = JSON.parse(text);
-      if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
-      const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
-      const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-        redirect: "manual",
-        signal: viewer ? viewerSignal(viewer) : signal,
-        ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
-      });
-      if (response.status !== 200 || response.redirected) return null;
-      const playlist = new Uint8Array(await response.arrayBuffer());
+      if (slot && (index !== slot.index || await sha256Hex(payload) !== slot.hash)) return null;
+      const playlist = await payloadPlaylist(payload, () => viewer ? viewerSignal(viewer) : signal);
+      // The slot's hash covers a playlist held in the feed itself. One found by a search still has
+      // to match a journaled version below.
+      if (!playlist || (playlist === payload && (slot || !viewer))) return playlist;
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
         viewerRemaining(viewer);
@@ -2401,12 +2473,13 @@ export function createSwarmLiveTransport(
       const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
       const first = downloadPlaylist(broadcast, { ...viewer, onSlowFeed });
       async function retry() {
-        // A slow feed and a failed attempt share the same single retry.
+        // A slow feed and a failed attempt share the same single retry. For a live broadcast it
+        // searches the feed, in case the confirmed slot cannot be read.
         if (await Promise.race([first, slow])) return null;
         if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline) return null;
         await sleep(PLAYLIST_RETRY_DELAY_MS);
         if (viewer.signal.aborted) return null;
-        return downloadPlaylist(broadcast, viewer);
+        return downloadPlaylist(broadcast, { ...viewer, search: true });
       }
       try {
         const second = retry();
@@ -2529,13 +2602,20 @@ export function createSwarmLiveTransport(
         if (!final) throw new CommunityError("live_final_playlist_unconfirmed", 503);
         const state = await publication(broadcast);
         if (final.status === "confirmed") {
-          const writer = writerFor(state);
-          if (!(await payloadMatches(writer, final.feedIndex, final.payloadSha256)))
+          // The confirmation counts as progress, so the reads after it get a full window too.
+          deadline = Math.min(absoluteDeadline, Math.max(deadline, (final.confirmedAtMs ?? 0) + FINALIZE_TIMEOUT_MS));
+          const actualPlaylist = Date.now() < absoluteDeadline
+            ? await slotPlaylist(state, final, absoluteDeadline) : undefined;
+          if (!actualPlaylist && Date.now() < deadline) {
+            // Repeat only the reads. The next pass starts from the newest playlist in the journal.
+            await sleep(500);
+            continue;
+          }
+          if (!actualPlaylist || actualPlaylist === "conflict")
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
-          const actualPlaylist = await downloadPlaylist(broadcast);
           const settled = await events(broadcast);
           const expectedPlaylist = await rewrittenVersion(broadcast, final, settled, state, true, undefined, !!captureId);
-          if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
+          if ((await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           // Verification used external reads. Seal only the same, settled playlist.
           const sealed = await db.prepare(

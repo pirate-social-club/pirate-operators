@@ -48,8 +48,9 @@ function beeFixture() {
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
     beforeChunk: async (): Promise<Response|void> => {},
-    beforeFeed: async () => {},
-    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, hideChunks:false,
+    beforeFeed: async (): Promise<Response|void> => {},
+    beforeObject: async (): Promise<Response|void> => {},
+    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, searches: 0, hideChunks:false,
   };
   const missing = () => Response.json({ message:"not found", code:404 }, {status:404});
   const send: typeof fetch = async (resource, init) => {
@@ -98,7 +99,9 @@ function beeFixture() {
     }
     if (request.method !== "GET") return refuse();
     if (url.pathname.startsWith("/feeds/")) {
-      await control.beforeFeed();
+      control.searches++;
+      const fault = await control.beforeFeed();
+      if (fault) return fault;
       // Each broadcast has its own topic. Follow its slots from the first one.
       const [, , signer, topic] = url.pathname.split("/");
       let next = 0, latest: Uint8Array | undefined;
@@ -122,11 +125,14 @@ function beeFixture() {
       const fault = await control.beforeChunk();
       if (fault) return fault;
       if (control.hideChunks) return missing();
+    } else {
+      const fault = await control.beforeObject();
+      if (fault) return fault;
     }
     const value = (kind === "bzz" ? files : chunks).get(key);
     return value ? new Response(value.slice(), {headers:{"content-type":"application/octet-stream"}}) : missing();
   };
-  return { files, feeds, history, wire, control, send, started, ack };
+  return { files, chunks, feeds, history, wire, control, send, started, ack };
 }
 
 // Install the fixture before loading Bee. Even a module that caches fetch
@@ -1325,6 +1331,296 @@ test("paid SOC recovery: a refused resend keeps the first handoff unknown until 
   assert.equal((await same()).status,"confirmed");
   assert.equal(f.bee.wire.length,3);
   assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+});
+
+/** One confirmed playlist, then a saved closing playlist whose own request never started a worker.
+ * Only End, or the scheduled run, can publish it. It is long enough to need its own file. */
+async function unpublishedClose(t:TestContext, lateMedia=false) {
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  if(!lateMedia) await f.put(segment(2));
+  await f.drain();
+  if(lateMedia) await assert.rejects(f.put(segment(2),segment(2),f.installed(true).writer),/fixture registration refused/);
+  const source=closingPlaylist(2,true), expected=render(source), reference=sha(bytes(expected));
+  const pointer=JSON.stringify({schema:"pirate.live-playlist-reference/1",reference});
+  await assert.rejects(f.put("live.m3u8",source,f.installed(true).writer),/fixture registration refused/);
+  const latest=async()=>(await snapshots(f)).at(-1)!;
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex,f.bee.wire.length],["pending",undefined,1]);
+  f.bee.control.searches=f.bee.control.exactReads=0;
+  const end=()=>f.route("/end","{}",f.installed().writer,f.capture);
+  return {f,source,expected,reference,pointer,latest,end};
+}
+/** Write to a slot of this feed without the service, as an earlier request or another writer would. */
+async function writeSlot(f:Fixture, slot:number, payload:string) {
+  const {Bee,FeedIndex,PrivateKey,Topic}=await import("@ethersphere/bee-js");
+  const row=await f.db.prepare("SELECT feed_topic AS topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{topic:string}>();
+  await new Bee(origin).feed.makeWriter(new Topic(row!.topic),new PrivateKey(sha(bytes("public test fixture only"))))
+    .uploadPayload(batch.slice(2),payload,{index:FeedIndex.fromBigInt(BigInt(slot))});
+  f.bee.wire.pop();
+}
+
+test("paid End: feed searches slower than a turn do not stop the closing playlist",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  f.bee.control.beforeFeed=async()=>{await pause(8_000);};
+  const started=Date.now();
+  assert.equal((await end()).broadcast?.state,"ended");
+  const elapsed=Date.now()-started, row=await latest();
+  assert.ok(elapsed<20_000,"End left its first window after "+elapsed+" ms");
+  assert.deepEqual([row.status,row.feedIndex],["confirmed",index(1)]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed,searches:f.bee.control.searches}));
+});
+
+test("paid End: refused feed searches do not stop the closing playlist",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  // The node recovers once the closing slot is written. End still checks the feed after that.
+  f.bee.control.beforeFeed=async()=>{
+    if(f.bee.wire.length<2) return Response.json({message:"unavailable"},{status:503});
+  };
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid End: a playlist file that outlasts its turn is sent in the next one without reading the empty slot",async t=>{
+  const {f,expected,reference,latest,end}=await unpublishedClose(t);
+  let readsBeforeSend=-1;
+  f.bee.control.beforeFile=async key=>{if(key===reference) await pause(6_500);};
+  f.bee.control.beforeChunk=async()=>{await pause(8_000);};
+  f.bee.control.soc=async(_signal,commit)=>{readsBeforeSend=f.bee.control.exactReads;return commit();};
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.equal(readsBeforeSend,0);
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+  assert.equal(f.bee.started.filter(key=>key===reference).length,1,"the playlist file was uploaded again");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid End: every storage call taking 8 s still ends in one press with one feed write",async t=>{
+  const {f,expected,reference,latest,end}=await unpublishedClose(t);
+  const slow=async()=>{await pause(8_000);};
+  Object.assign(f.bee.control,{beforeFile:slow,beforeFeed:slow,beforeChunk:slow,beforeObject:slow,
+    soc:async(_signal:AbortSignal,commit:()=>Promise<Response>)=>{await slow();return commit();}});
+  const started=Date.now();
+  assert.equal((await end()).broadcast?.state,"ended");
+  const elapsed=Date.now()-started;
+  assert.ok(elapsed<60_000,"End took "+elapsed+" ms");
+  assert.equal((await latest()).status,"confirmed");
+  assert.equal(f.bee.started.filter(key=>key===reference).length,1);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed}));
+});
+
+for (const fault of ["missing slot","unavailable slot","missing file"] as const) {
+  test("paid End: reads the closing playlist again after a "+fault,async t=>{
+    const {f,expected,latest,end}=await unpublishedClose(t);
+    let failed=0;
+    const twice=async()=>{
+      if(f.bee.wire.length===2 && failed<2) {
+        failed++;
+        return Response.json({message:"not ready"},{status:fault==="unavailable slot"?503:404});
+      }
+    };
+    if(fault==="missing file") f.bee.control.beforeObject=twice;
+    else f.bee.control.beforeChunk=twice;
+    assert.equal((await end()).broadcast?.state,"ended");
+    assert.equal(failed,2);
+    assert.equal((await latest()).status,"confirmed");
+    assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+    assert.equal(f.bee.wire.length,2);
+  });
+}
+
+test("paid End: a feed search that never answers does not matter",{timeout:60_000},async t=>{
+  const {f,expected,end}=await unpublishedClose(t);
+  f.bee.control.beforeFeed=()=>new Promise<never>(()=>{});
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.equal(f.bee.control.searches,0);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+});
+
+test("paid End: a closing playlist that cannot be read back is refused, and the next End only reads",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  f.bee.control.beforeChunk=async()=>Response.json({message:"unavailable"},{status:503});
+  const started=Date.now();
+  await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+  assert.ok(Date.now()-started<45_000);
+  assert.ok(f.bee.control.exactReads>2);
+  assert.equal((await latest()).status,"confirmed");
+  assert.equal((await f.state()).admission,"live");
+  const uploads=f.bee.started.length;
+  f.bee.control.beforeChunk=async()=>{};
+  // The capture kept its pulse while End was waiting.
+  await f.interrupt(0);
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.deepEqual([f.bee.wire.length,f.bee.started.length],[2,uploads]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+});
+
+for (const wrong of ["slot","file"] as const) {
+  test("paid End: different bytes in the closing "+wrong+" are refused at once",async t=>{
+    const {f,reference,latest,end}=await unpublishedClose(t);
+    let swapped=false;
+    if(wrong==="file") f.bee.control.beforeObject=async()=>{
+      f.bee.files.set(reference,bytes(render(manifest(2,true))));
+    };
+    else f.bee.control.beforeChunk=async()=>{
+      if(swapped || f.bee.wire.length<2) return;
+      swapped=true;
+      // The same key signs other bytes for the same slot.
+      f.bee.chunks.delete([...f.bee.chunks.keys()].at(-1)!);
+      await writeSlot(f,1,render(manifest(2,true)));
+    };
+    await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+    assert.equal(f.bee.control.exactReads,1,"End read a known mismatch again");
+    assert.equal(f.bee.wire.length,2);
+    assert.equal((await latest()).status,"confirmed");
+    const seal=await f.db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+      .bind(...f.scope).first();
+    assert.equal(seal?.final_sequence,null);
+    assert.equal((await f.state()).admission,"live");
+  });
+}
+
+test("paid End: a closing playlist that arrives between reads is the one that is sealed",async t=>{
+  const f=await start(t), closing=manifest(2,true);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  let arrived=false;
+  f.bee.control.beforeChunk=async()=>{
+    if(arrived) return;
+    arrived=true;
+    await f.put(segment(2));
+    await f.put("live.m3u8",closing);
+    return Response.json({message:"not found"},{status:404});
+  };
+  const ended=await f.route("/end","{}",f.installed().writer,f.capture);
+  assert.equal(ended.broadcast?.state,"ended");
+  const last=(await snapshots(f)).at(-1)!;
+  assert.deepEqual([last.status,last.feedIndex],["confirmed",index(1)]);
+  const seal=await f.db.prepare("SELECT final_sequence,final_feed_index,final_payload_sha256 FROM live_swarm_publications "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).first();
+  assert.deepEqual({...seal},{final_sequence:last.sequence,final_feed_index:index(1),final_payload_sha256:last.payloadSha256});
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(closing)]);
+});
+
+test("paid End: a read that never answers cannot pass the 60 s limit",async t=>{
+  const {f,reference,latest,end}=await unpublishedClose(t,true);
+  // Three slow writes in a row confirm the closing playlist about 45 s in. A read may then take 20 s.
+  f.bee.control.beforeFile=async key=>{if(key===digest(2) || key===reference) await pause(15_000);};
+  f.bee.control.soc=async(_signal,commit)=>{await pause(15_000);return commit();};
+  f.bee.control.beforeChunk=()=>new Promise<never>(()=>{});
+  const started=Date.now();
+  await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+  const elapsed=Date.now()-started;
+  assert.equal((await latest()).status,"confirmed");
+  assert.ok(elapsed>50_000 && elapsed<62_000,"End took "+elapsed+" ms");
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed}));
+});
+
+for (const saved of ["an older release","a refused request"] as const) {
+  test("paid feed slot: a row left by "+saved+" is read before anything is sent",async t=>{
+    const {f,expected,reference,pointer,latest,end}=await unpublishedClose(t);
+    if(saved==="an older release") {
+      // Its request landed, but the row has no mark to say that it was sent.
+      f.bee.files.set(reference,bytes(expected));
+      await writeSlot(f,1,pointer);
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=1,error=NULL,reference=?,feed_index=?,"+
+        "payload_sha256=? WHERE community_id=? AND broadcast_id=? AND sequence=?")
+        .bind(reference,index(1),sha(bytes(pointer)),...f.scope,(await latest()).sequence).run();
+    } else {
+      let sent=0;
+      f.bee.control.soc=async(_signal,commit)=>{
+        const reply=await commit();
+        return ++sent===1 ? Response.json({message:"refused"},{status:503}) : reply;
+      };
+    }
+    // The fixture refuses a second write to a used slot, and fails the test for it.
+    assert.equal((await end()).broadcast?.state,"ended");
+    assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+    assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+    assert.equal(f.bee.wire.length,saved==="an older release"?1:2);
+  });
+}
+
+test("paid feed slot: the first playlist searches past foreign entries, and later writers continue from the journal",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.drain();
+  const foreign="#EXTM3U\n# foreign\n";
+  await writeSlot(f,0,foreign);
+  await f.play(1);
+  await f.drain();
+  assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(1));
+  assert.ok(f.bee.control.searches>0,"an empty journal did not search");
+  const searches=f.bee.control.searches;
+  for(const n of [2,3]) {
+    // Each request is a new writer, as after a restart.
+    const cold=f.worker();
+    await f.put(segment(n),segment(n),cold);
+    await f.put("live.m3u8",manifest(n,n===3),cold);
+    await f.drain();
+    assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(n));
+  }
+  assert.equal(f.bee.control.searches,searches);
+  assert.deepEqual(f.bee.history,[foreign,render(manifest(1)),render(manifest(2)),render(manifest(3,true))]);
+  await replay(f,render(manifest(3,true)));
+});
+
+for (const status of ["failed","skipped"] as const) {
+  test("paid feed slot: a "+status+" row that still holds a slot makes the next playlist search",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    for(const n of [1,2]) {
+      await f.put(segment(n));
+      await f.play(n);
+      await f.drain();
+    }
+    const [first]=await snapshots(f);
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status=? WHERE community_id=? AND broadcast_id=? AND sequence=?")
+      .bind(status,...f.scope,first!.sequence).run();
+    // Another write is already public after the last confirmed one. Only a search can see it.
+    await writeSlot(f,2,"#EXTM3U\n# unknown\n");
+    const searches=f.bee.control.searches;
+    await f.put(segment(3));
+    await f.play(3);
+    await f.drain();
+    assert.ok(f.bee.control.searches>searches);
+    assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(3));
+  });
+}
+
+test("paid feed slot: an older copy of the journal cannot write over the feed",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.put(segment(2));
+  await f.play(2);
+  await f.drain();
+  // Return to just before the second write. The feed keeps it. No pulse has reached this copy since.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=0,error=NULL,reference=NULL,feed_index=NULL,"+
+    "payload_sha256=NULL,confirmed_at_ms=NULL WHERE community_id=? AND broadcast_id=? AND sequence=?")
+    .bind(...f.scope,(await snapshots(f)).at(-1)!.sequence).run();
+  await f.interrupt(41_000);
+  await assert.rejects(f.route("/end","{}",f.installed().writer,f.capture),errorCode("live_capture_expired"));
+  await assert.rejects(f.put(segment(3)),errorCode("live_capture_expired"));
+  await f.recoverScheduled();
+  await f.recoverScheduled();
+  assert.equal(f.bee.wire.length,2);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2))]);
+  assert.equal((await f.state()).current.replayPending,true);
 });
 
 for (const slot of ["different","unreadable"] as const) {

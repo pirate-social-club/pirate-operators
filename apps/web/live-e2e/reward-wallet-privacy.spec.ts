@@ -240,12 +240,12 @@ for (const status of [401, 403]) {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.clock.install();
     const f = await fixture(page);
+    // Cancel no longer waits for the first check, so wait for its answer here.
+    const checked = page.waitForResponse((r) => r.url().endsWith("/complete"));
     await page
       .getByRole("button", { name: "Claim", exact: true })
       .click();
-    await page
-      .getByRole("button", { name: "Scan palm", exact: true })
-      .click();
+    await checked;
     await expect(
       page.getByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();
