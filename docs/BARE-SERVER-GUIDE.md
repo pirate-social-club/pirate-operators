@@ -1573,7 +1573,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
 
-Approval 4 changes the community’s configuration. Before any later configuration change, check that no removal of a public video is unfinished: `community_media` has no row whose `state` is `withdrawn` or `revoked` and whose `body` has `erasePending` set to `true`. If there is one, wait for the next scheduled runs and look again. After the change, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+Approval 4 changes the community’s configuration. Before any later configuration change, ask the reviewer to confirm that no removal of a public video is unfinished: `community_media` must have no row whose `state` is `withdrawn` or `revoked` and whose `body` has `erasePending` set to `true`. Until Status and the host inspection show that count, never change the configuration of a live site unless the reviewer has read the table by hand. If there is such a row, do not change the configuration. Wait for the next scheduled runs and ask again. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
 
 ### Wait for the network to settle
 
