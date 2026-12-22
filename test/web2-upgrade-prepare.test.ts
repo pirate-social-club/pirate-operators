@@ -2944,7 +2944,7 @@ describe("Web2 owner upgrade approval", () => {
     assert.match(shell.headers.get("permissions-policy") ?? "", /publickey-credentials-get=.*account\.megaeth\.com/);
     assert.match(shell.headers.get("content-security-policy") ?? "", /frame-src https:\/\/\*\.megaeth\.com/);
 
-    const { csrf, view } = await (await fetch(page.origin + "/api/upgrade/state", { headers: { Cookie } })).json();
+    const { csrf, view } = (await (await fetch(page.origin + "/api/upgrade/state", { headers: { Cookie } })).json()) as { csrf: string; view: any };
     assert.equal(view.state, "review");
     assert.equal(view.address, ORIGIN);
     assert.equal(view.note, null);
@@ -2965,16 +2965,16 @@ describe("Web2 owner upgrade approval", () => {
     });
     const good = await sign(request);
     assert.equal((await send(good, "0".repeat(64))).status, 403);
-    assert.equal((await (await send(good, csrf, "0".repeat(64))).json()).code, "web2_upgrade_approval_review_changed");
+    assert.equal(((await (await send(good, csrf, "0".repeat(64))).json()) as { code?: string }).code, "web2_upgrade_approval_review_changed");
     const stranger = await send(await sign(request, OPERATOR_ACCOUNT));
     assert.equal(stranger.status, 403);
-    assert.equal((await stranger.json()).code, "web2_upgrade_approval_signature_invalid");
+    assert.equal(((await stranger.json()) as { code?: string }).code, "web2_upgrade_approval_signature_invalid");
     await assert.rejects(lstat(approvalFile), { code: "ENOENT" });
     await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_missing/);
 
     const accepted = await send(good);
     assert.equal(accepted.status, 200);
-    assert.equal((await accepted.json()).view.state, "approved");
+    assert.equal(((await accepted.json()) as { view: { state: string } }).view.state, "approved");
     await page.done;
     const envelope = await verifyOwnerUpgradeApproval(cfg, options);
     assert.equal(envelope.commitment.controllerSignature, good);
