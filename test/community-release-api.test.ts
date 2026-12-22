@@ -15,6 +15,7 @@ import {
   recoverCommunityJobs,
 } from "../services/community-jobs.ts";
 import {
+  publicSongs,
   publicSongViews,
   publicSongResource,
   firstSongPublicReady,
@@ -298,6 +299,10 @@ test("authenticated release HTTP retains one upload/job through reload and queue
       feed = await publicSongViews(f.community.db, configuration, publicPorts);
     assert.equal(feed.length, 1);
     assert.equal(feed[0]!.manifest.postId, row.postId);
+    // The public feed carries the published manifest's own time, in seconds.
+    const [published] = await publicSongs(f.community.db, configuration, publicPorts);
+    assert.ok(published!.post.publishedAt > 1_600_000_000 && published!.post.publishedAt < 10_000_000_000);
+    assert.equal(feed[0]!.manifest.publishedAt, published!.post.publishedAt);
     assert.ok(!JSON.stringify(feed).includes(f.session.account_id));
     assert.equal(
       await firstSongPublicReady(f.community.db, configuration, publicPorts),

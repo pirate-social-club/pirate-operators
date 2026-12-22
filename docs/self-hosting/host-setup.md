@@ -82,7 +82,7 @@ Stop if any of the three digests differs.
 | `caddy` | Path of the pinned Caddy program. It must be a regular file, not a link. Without it, setup downloads the pinned release from GitHub |
 | `ensMirrorAdmissionFile` | Path of the signed ENS mirror admission on the server. See [ENS mirror](#ens-mirror-from-the-first-day) |
 | `ports` | `front`, `inner` and `upstream`. Defaults 8789, 8790 and 29443 |
-| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. See below |
+| `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. See below |
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
 

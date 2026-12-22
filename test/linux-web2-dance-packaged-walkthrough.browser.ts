@@ -93,6 +93,13 @@ interface BrowserUiActionReceipt {
   verifiedFacts: Record<string, unknown>;
 }
 
+/** With rewards on, a song's activities open from its rewards button. */
+async function openSongRewards(page: PageLike): Promise<void> {
+  await page
+    .getByRole("button", { name: /^Rewards, \d+ activit(y|ies)$/ })
+    .click({ timeout: 20_000 });
+}
+
 test(
   "offline phone-width Dance capture/submit browser UI -> second-operator verdict UI -> member result, feed visibility, and Wallet on a disposable packaged community",
   { timeout: 300_000 },
@@ -303,6 +310,7 @@ test(
     // UI Action 2: Member opens song detail and navigates to Dance via UI link
     // -------------------------------------------------------------------------
     await songLinkOnFeed.click();
+    await openSongRewards(memberPage);
     const danceActivityLink = memberPage
       .locator('nav[aria-label="Song activities"] a[href*="/dance/"]')
       .first();
@@ -641,6 +649,7 @@ test(
       .first();
     await opSongLink.waitFor({ state: "visible", timeout: 25_000 });
     await opSongLink.click();
+    await openSongRewards(operatorPage);
     const opDanceLink = operatorPage
       .locator('nav[aria-label="Song activities"] a[href*="/dance/"]')
       .first();
@@ -926,6 +935,7 @@ test(
       .locator(`a[href*="#song-${community.songPostId}"]`)
       .first()
       .click();
+    await openSongRewards(memberPage);
     await memberPage
       .locator('nav[aria-label="Song activities"] a[href*="/dance/"]')
       .first()

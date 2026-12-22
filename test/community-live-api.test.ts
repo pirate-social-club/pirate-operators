@@ -1036,6 +1036,107 @@ test("legacy public live posts remain visible with and without the admission mig
   }
 });
 
+test("GET /api/live/posts lists the broadcasts of /api/feed without reading the community configuration or the chain", async () => {
+  const community = await communityRuntime();
+  try {
+    const configuration = validateConfig({
+      ...baselineConfiguration,
+      controller: ownerController.address.toLowerCase(),
+      publisher: publisher.address.toLowerCase(),
+    });
+    const posts = releasePostsFixture(publisher, configuration);
+    const env = {
+      DB: community.db,
+      MEDIA: community.media,
+      JOBS: { send: async () => undefined },
+      ASSETS: { fetch: async () => new Response("<main>Community</main>") },
+      COMMUNITY_NAME: "Live list community",
+      PLAN_ID: "plan-live-list",
+      APPLICATION_PROFILE_HASH: `0x${"a".repeat(64)}`,
+      COMMUNITY_PUBLISHER_PRIVATE_KEY: `0x${"12".repeat(32)}`,
+      MANAGED_PROFILE_HASH: "managed-live-list-fixture",
+    } as unknown as CommunityEnv;
+    const readable: CommunityDependencies = {
+      deployment: {
+        ...firstSong,
+        origin: configuration.app.origin,
+        posts: { ...firstSong.posts, address: configuration.postsContract },
+        directoryProfile: {
+          ...firstSong.directoryProfile,
+          communityId: configuration.communityId,
+          directory: configuration.directory,
+          registry: configuration.registry,
+        },
+      },
+      configuration: async () => configuration,
+      freshConfiguration: async () => configuration,
+      verifyLogin: verifyLoginOffline,
+      creatorHealth: async () => false,
+      publicReads: { client: posts.client, profile: posts.profile },
+    };
+    const reads: string[] = [];
+    const refused = (name: string) => async (): Promise<never> => {
+      reads.push(name);
+      throw new Error("no chain in this test");
+    };
+    const unreadable: CommunityDependencies = {
+      ...readable,
+      configuration: refused("configuration"),
+      freshConfiguration: refused("freshConfiguration"),
+      publicReads: {
+        profile: posts.profile,
+        client: new Proxy(posts.client, {
+          get: (target, name) =>
+            typeof Reflect.get(target, name) === "function"
+              ? refused(String(name))
+              : Reflect.get(target, name),
+        }),
+      },
+    };
+    const call = (path: string, ports: CommunityDependencies, method = "GET", origin = configuration.app.origin) =>
+      communityFetch(new Request(origin + path, { method }), env, ports);
+
+    // One an earlier release left in storage alone; the first read adopts it.
+    const id = crypto.randomUUID(), postId = `0x${"45".repeat(32)}`, slug = "left-in-storage";
+    const startedAtMs = Date.now() - 60_000, endedAtMs = Date.now() - 30_000;
+    await community.media.put(
+      `live/${configuration.communityId}/broadcast/${id}/broadcast.json`,
+      JSON.stringify({
+        schema: "pirate.community-live-broadcast/1", id, setupId: crypto.randomUUID(),
+        communityId: configuration.communityId, accountId: "legacy-account", postId,
+        slug, postPath: `/posts/${slug}/`, title: "Left in storage", state: "ended", startedAtMs, endedAtMs,
+        replayUntilMs: Date.now() + 600_000, playlistPath: "live.m3u8", mediaTransport: "local-service",
+        createdAtMs: startedAtMs, updatedAtMs: endedAtMs,
+      }),
+    );
+    const first = await call("/api/live/posts", unreadable);
+    assert.equal(first.status, 200, await first.clone().text());
+    const listed = await first.json() as { schema: string; communityId: string; livePosts: { postId: string }[] };
+    assert.equal(listed.schema, "pirate.community-live-posts/1");
+    assert.equal(listed.communityId, configuration.communityId);
+    assert.deepEqual(listed.livePosts.map(post => post.postId), [postId]);
+    assert.deepEqual(await (await call("/api/live/posts", unreadable)).json(), listed);
+    const kept = await community.db.prepare(`SELECT COUNT(*) AS n FROM live_broadcasts`).first<{ n: number }>();
+    assert.equal(kept!.n, 1);
+    assert.deepEqual(reads, []);
+
+    const feed = await call("/api/feed", readable);
+    assert.equal(feed.status, 200, await feed.clone().text());
+    assert.deepEqual((await feed.json() as { livePosts: unknown }).livePosts, listed.livePosts);
+    for (const name of ["cache-control", "access-control-allow-origin"])
+      assert.equal(first.headers.get(name), feed.headers.get(name), name);
+
+    assert.equal((await call("/api/live/posts", unreadable, "POST")).status, 405);
+    assert.equal((await call("/api/live/posts", unreadable, "HEAD")).status, 405);
+    assert.equal((await call("/api/live/posts?all=1", unreadable)).status, 400);
+    assert.equal((await call("/api/live/posts", unreadable, "GET", "https://other.example")).status, 403);
+    assert.deepEqual(reads, []);
+    assert.equal((await call("/api/feed", unreadable)).status, 503);
+  } finally {
+    await community.dispose();
+  }
+});
+
 test("Swarm playlist confirmation admits the post without another owner request", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
