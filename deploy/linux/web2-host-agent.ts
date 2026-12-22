@@ -16,6 +16,7 @@
  * It removes a matching private socket only if it refuses a connection.
  */
 import assert from "node:assert/strict";
+import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
 import { verifyLiveSigningPolicy } from "./web2-live-release.ts";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
@@ -403,6 +404,7 @@ export async function resolveWeb2HostAgentConfig(
   exactKeys(policyRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
   const policy = verifyRecord(policyRaw as SignedRecord<Web2RuntimeBindingPolicy>, cfg.trust);
   policyMaintenance(policy);
+  policyDockerBinary(policy);
   await verifyLiveSigningPolicy(policy, cfg.trust);
   const ingress = publicIngressFrom(policy.ingress);
   const stateRoots = policy.graph.stateRoots as Record<string, string | undefined>;

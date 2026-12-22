@@ -375,6 +375,8 @@ Write `choices.json` beside the program. Leave out the activities you do not wan
 
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
 
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
+
 A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
 
 | Optional field | Meaning |

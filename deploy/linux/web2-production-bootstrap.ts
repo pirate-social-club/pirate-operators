@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment } from "./web2-bee-shipment.ts";
 import { validateBeeSelection } from "./web2-bee-pack.ts";
@@ -224,6 +225,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     if (reason) reportRedirectDisabled(ingress.hnsRedirect!.hnsHostname, reason);
   }
   policyMaintenance(bindingPolicy);
+  policyDockerBinary(bindingPolicy);
   validateLiveTarget(bindingPolicy);
   await verifyPaidLiveRelease(bindingPolicy, bootstrapBody);
   if (Object.hasOwn(bindingPolicy, "publisherCustody")) {

@@ -83,6 +83,45 @@ resume the same signed upgrade with its original operation digest.
 After startup verify the recurring alarm and the next maintenance run.
 Later upgrades that keep the interval follow the ordinary restore rules.
 
+### Changing the Docker client
+
+Every Docker command first checks the client's SHA-256 against the signed
+policy. An upgrade [approved for a new client](README-web2-upgrade-prepare.md#changing-the-docker-client)
+runs all its commands, for both generations, under the new signed digest only.
+
+1. Save the exact old and new Docker packages as files, both on the server
+   and away from it, with the SHA-256 of each `/usr/bin/docker`. Store the
+   second copy with the keys backup. No backup contains these packages, and
+   the package archive may no longer offer them.
+2. Stop the control service. Install the reviewed packages at their exact
+   versions, hold them again with `apt-mark hold`, and compare the SHA-256 of
+   `/usr/bin/docker` with the approved one.
+3. Run `--action upgrade`. If the update restarted the Docker daemon, the
+   application is stopped. Do not start the control service, which still
+   expects the old client. The upgrade writes its journal at
+   `starting_predecessor`, starts the old generation itself to record its
+   baseline, then continues as usual. If it stops in that phase, repeat it, or
+   put the old packages back and run `--action rollback`.
+4. Update the client digest in the cold backup configuration, if you use one.
+
+| Refusal | What to do |
+| --- | --- |
+| `web2_upgrade_docker_binary_not_rotated` | The installed client is not the approved one. Install the reviewed package. Nothing was stopped. |
+| `web2_docker_binary_changed_without_transition` | The signed policy changes the client without an approved transition. Prepare it again. |
+| `web2_upgrade_rollback_prior_docker_binary_required`, `web2_restore_prior_docker_binary_required` | Put the old packages back, then repeat the command. Nothing was changed. |
+| `web2_restore_abort_successor_docker_binary_required` | An abort returns to the new generation. Install the new packages again. |
+
+Rollback and restore return to a policy that accepts only the old client.
+They therefore refuse until it is installed, which also undoes the security
+update.
+
+Do not begin a rollback unless you hold the old packages. Before it begins,
+losing them leaves one way: finish the upgrade with the new client. Once
+rollback has begun to apply its changes, the upgrade refuses to continue with
+`web2_upgrade_rollback_in_progress`, and only the old client can finish the
+rollback. Losing the old client at that point strands both directions, and
+the site stays down until the exact old packages are found.
+
 ## Operator Boot Selector and Phone Configuration
 
 Always start the installed Web2 control service through `deploy/linux/web2-service-boot.ts` pointing at the single persisted private boot entry `web2-local-installation.json` (mode `0600` inside a mode `0700` directory, exact 4 keys: `schema`, `release`, `trust`, `runtimeProfileFile`). The selector verifies the signed release inventory and runtime profile, strips ambient Node loader variables, and executes the verified release's packaged `toolchain/node`, `tsx` loader, and `web2-service.ts`.
