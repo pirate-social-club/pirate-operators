@@ -2,16 +2,9 @@
 // does not use it yet: no server supplies results, and no to-do can be acted on.
 import type { JSX } from "@solidjs/web";
 import { For, Match, Show, Switch } from "solid-js";
-import {
-  Button,
-  IconBell,
-  IconCaretRight,
-  IconCheck,
-  IconShield,
-  IconWarningCircle,
-  Spinner,
-  cn,
-} from "../design-system.ts";
+import { IconBell, IconCaretRight, IconCheck, IconShield, cn } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
+import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import { IconPlusSquare } from "./install-sheets.tsx";
 
 export type NotificationTodoKind = "prove-human" | "add-to-home-screen" | "turn-on-notifications";
@@ -23,7 +16,8 @@ export interface NotificationTodo {
 
 export interface NotificationResult {
   readonly id: string;
-  readonly tone: "won" | "passed" | "problem" | "neutral";
+  /** A red cross is a real problem. Not passing is not one, so it has a calm mark. */
+  readonly tone: "won" | "passed" | "not-passed" | "problem" | "neutral";
   readonly text: string;
   readonly age: string;
   readonly unread?: boolean;
@@ -78,8 +72,21 @@ function ResultIcon(props: { tone: NotificationResult["tone"] }) {
       <Match when={props.tone === "passed"}>
         <Mark class="text-success"><IconCheck class="size-5" /></Mark>
       </Match>
+      <Match when={props.tone === "not-passed"}>
+        <Mark class="text-muted-foreground">
+          <svg viewBox="0 0 256 256" fill="currentColor" class="size-5" data-result-mark="calm">
+            <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z" />
+          </svg>
+        </Mark>
+      </Match>
       <Match when={props.tone === "problem"}>
-        <Mark class="text-destructive-text"><IconWarningCircle class="size-5" /></Mark>
+        <Mark class="text-destructive-text">
+          <svg viewBox="0 0 56 56" fill="none" stroke="currentColor" stroke-width="6"
+            stroke-linecap="round" class="size-5" data-result-mark="failed">
+            <circle cx="28" cy="28" r="23" />
+            <path d="M20 20 L36 36 M36 20 L20 36" />
+          </svg>
+        </Mark>
       </Match>
       <Match when={props.tone === "neutral"}>
         <Mark class="text-muted-foreground">
@@ -109,23 +116,22 @@ export function NotificationsContent(props: { view: NotificationsView }) {
       <p role="status" class="sr-only">{props.view.status === "loading" ? "Loading..." : ""}</p>
       <Switch>
         <Match when={props.view.status === "loading"}>
-          <div aria-hidden="true" class="flex flex-col items-center gap-3 py-24 text-muted-foreground">
-            <Spinner decorative />
-            <span>Loading...</span>
-          </div>
+          <ListSkeleton />
         </Match>
         <Match when={props.view.status === "failed"}>
-          <div role="alert" class="flex flex-col items-center gap-3 py-24 text-center">
-            <IconWarningCircle class="size-10 text-destructive-text" />
-            <p class="font-semibold">Couldn't load notifications.</p>
-            <Button variant="outline" onClick={retry}>Try again</Button>
-          </div>
+          <ErrorState
+            page
+            error
+            tone="failed"
+            title="Couldn’t load notifications"
+            primaryAction={{ label: "Try again", onClick: retry }}
+          />
         </Match>
         <Match when={ready()}>
           {(view) => (
             <>
               <Show when={view().todos.length === 0 && view().results.length === 0}>
-                <p class="pt-2 text-base leading-6 text-muted-foreground">Nothing yet.</p>
+                <ErrorState page tone="calm" title="Nothing yet" />
               </Show>
               <Show when={view().todos.length > 0}>
                 <ul aria-label="To do" class={cn("list-none p-0", view().results.length > 0 && "mb-3")}>

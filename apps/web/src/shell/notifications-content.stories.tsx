@@ -15,7 +15,7 @@ import { NotificationsPage } from "./notifications-page.tsx";
 const results: readonly NotificationResult[] = [
   { id: "won", tone: "won", text: "You won 12 USDC", age: "1h", unread: true },
   { id: "passed", tone: "passed", text: "Your dance passed", age: "2h" },
-  { id: "failed", tone: "problem", text: "Your dance didn't pass", age: "1d" },
+  { id: "failed", tone: "not-passed", text: "Your dance didn't pass", age: "1d" },
   { id: "unreviewed", tone: "neutral", text: "Your dance wasn't reviewed", age: "2d" },
   { id: "unposted", tone: "problem", text: "Your video couldn't be posted", age: "2d" },
   { id: "removed", tone: "problem", text: "Your video broke the guidelines", age: "3d" },

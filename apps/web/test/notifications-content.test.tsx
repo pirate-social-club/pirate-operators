@@ -33,7 +33,8 @@ const names = (root: ParentNode) =>
 
 test("the live page still says there is nothing yet, and offers no action", async () => {
   const host = await mount(() => <NotificationsPage />);
-  expect(host.querySelector("main")!.textContent).toBe("NotificationsNothing yet.");
+  expect(host.querySelector("main")!.textContent).toBe("NotificationsNothing yet");
+  expect(host.querySelector('[data-status-glyph="calm"]')).not.toBeNull();
   expect(names(host)).toEqual([]);
 });
 
@@ -53,7 +54,7 @@ test("to-do rows are buttons named by their label, and each opens its own thing"
   for (const button of host.querySelectorAll("button")) button.click();
   expect(opened).toEqual(["human", "home"]);
   // A new member with things to do is not told there is nothing.
-  expect(host.textContent).not.toContain("Nothing yet.");
+  expect(host.textContent).not.toContain("Nothing yet");
 });
 
 test("results read as a list with their age, and an unread one says so in words", async () => {
@@ -72,9 +73,25 @@ test("results read as a list with their age, and an unread one says so in words"
   expect(rows).toEqual(["You won 12 USDC1hNew", "Your dance passed2h"]);
 });
 
+test("a real problem has a red cross and not passing has a calm mark", async () => {
+  const host = await mount(() => (
+    <NotificationsContent view={{
+      status: "ready",
+      todos: [],
+      results: [
+        { id: "a", tone: "not-passed", text: "Your dance didn't pass", age: "1d" },
+        { id: "b", tone: "problem", text: "Your video couldn't be posted", age: "2d" },
+      ],
+    }} />
+  ));
+  const marks = [...host.querySelectorAll("[data-result-mark]")].map((mark) => mark.getAttribute("data-result-mark"));
+  expect(marks).toEqual(["calm", "failed"]);
+});
+
 test("nothing to do and no results says there is nothing yet", async () => {
   const host = await mount(() => <NotificationsContent view={{ status: "ready", todos: [], results: [] }} />);
-  expect(host.textContent).toBe("Nothing yet.");
+  expect(host.textContent).toBe("Nothing yet");
+  expect(host.querySelector('[data-status-glyph="calm"]')).not.toBeNull();
 });
 
 test("loading and failure are announced, and Try again keeps the keyboard on the page", async () => {
@@ -83,9 +100,13 @@ test("loading and failure are announced, and Try again keeps the keyboard on the
   const host = await mount(() => <NotificationsContent view={view()} />);
   const status = host.querySelector('[role="status"]')!;
   expect(status.textContent).toBe("Loading...");
+  // A list loads as rows with no words on screen.
+  expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
   setView({ status: "failed", onRetry: retry });
   await settle();
-  expect(host.querySelector('[role="alert"]')!.textContent).toContain("Couldn't load notifications.");
+  expect(host.querySelector("[data-list-skeleton]")).toBeNull();
+  expect(host.querySelector('[role="alert"]')!.textContent).toBe("Couldn’t load notificationsTry again");
+  expect(host.querySelector('[data-status-glyph="failed"]')).not.toBeNull();
   expect(status.textContent).toBe("");
   const button = host.querySelector("button")!;
   button.focus();
