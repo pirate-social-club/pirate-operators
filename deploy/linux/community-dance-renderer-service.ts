@@ -30,6 +30,7 @@ import {
 
 export {
   createHostVerifiedAudioCache,
+  DanceRendererSlowStart,
   parseFfmpegVersionLine,
   PINNED_FFMPEG_MAJOR,
   PINNED_FFMPEG_MINOR,
