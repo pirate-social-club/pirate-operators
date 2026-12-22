@@ -43,17 +43,25 @@ import type {
 } from "./reference/your-songs-page.tsx";
 
 export interface SongDetailActivity {
-  readonly id: string;
+  readonly id: SongActivityKind;
   readonly label: string;
   readonly href: string;
   readonly onClick: (href: string) => void;
+}
+
+/** Full terms behind a reward pill, one tap from the rewards sheet. */
+export interface SongRewardTerms {
+  readonly title: string;
+  readonly content: () => JSX.Element;
 }
 
 export interface SongEarnActivity {
   readonly kind: SongActivityKind;
   readonly label: string;
   readonly href: string;
-  readonly rewards: readonly SongActivityReward[];
+  readonly rewards: readonly (SongActivityReward & {
+    readonly terms?: SongRewardTerms;
+  })[];
   readonly onClick?: (href: string) => void;
 }
 
@@ -103,12 +111,14 @@ export interface SongDetailScreenProps {
   readonly ageLabel?: string;
   readonly loading?: boolean;
   readonly error?: boolean;
-  /** Live community activity links (rendered when gift/earnSheet is absent). */
+  /** Plain activity links, for a visitor or a community without rewards. */
   readonly activities?: readonly SongDetailActivity[];
+  /** Hold the row's place until the session decides which activity control shows. */
+  readonly activitiesPending?: boolean;
   /** Optional engagement pills and earn sheet matching Paper Screens/Posts/Post (BWD-0). */
   readonly voteCount?: number;
   readonly commentCount?: number;
-  readonly giftCount?: number;
+  /** Activities behind the rewards button. Its number is how many there are. */
   readonly earnActivities?: readonly SongEarnActivity[];
   readonly comments?: readonly PostComment[];
   readonly commentComposer?: PostCommentComposer;
@@ -263,7 +273,17 @@ function CommentComposerBar(props: {
  */
 export function SongDetailScreen(props: SongDetailScreenProps) {
   const [earnOpen, setEarnOpen] = createSignal(false);
+  const [earnTerms, setEarnTerms] = createSignal<SongRewardTerms | null>(null);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
+  const setEarnSheet = (open: boolean) => {
+    setEarnTerms(null);
+    setEarnOpen(open);
+  };
+  // The tapped control leaves with its view, so keep focus inside the sheet.
+  const showEarnTerms = (terms: SongRewardTerms | null) => {
+    earnSheetFocusTarget?.focus({ preventScroll: true });
+    setEarnTerms(terms);
+  };
   const communityHref = () => props.communityHref ?? "/#/community";
   const state = () =>
     props.loading
@@ -274,10 +294,11 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           ? "error"
           : "unavailable";
   const activities = () => props.activities ?? [];
+  const earnActivities = () => props.earnActivities ?? [];
   const hasPills = () =>
     props.voteCount !== undefined ||
     props.commentCount !== undefined ||
-    props.giftCount !== undefined;
+    earnActivities().length > 0;
   const hasFooterBar = () => Boolean(props.commentComposer);
   const hasDivider = () =>
     Boolean(props.comments?.length || props.commentComposer);
@@ -530,21 +551,26 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                             </span>
                           </div>
                         </Show>
-                        <Show when={props.giftCount !== undefined}>
+                        <Show when={earnActivities().length > 0}>
                           <button
                             type="button"
-                            aria-label={`${props.giftCount} rewards`}
+                            aria-haspopup="dialog"
+                            aria-label={`Rewards, ${earnActivities().length} ${earnActivities().length === 1 ? "activity" : "activities"}`}
                             class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-3.5 transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                            onClick={() => {
-                              if (props.earnActivities?.length) setEarnOpen(true);
-                            }}
+                            onClick={() => setEarnSheet(true)}
                           >
                             <IconGift class="size-[22px] shrink-0 text-warning" />
                             <span class="text-base leading-6 font-semibold tabular-nums text-foreground">
-                              {props.giftCount}
+                              {earnActivities().length}
                             </span>
                           </button>
                         </Show>
+                      </div>
+                    </Show>
+
+                    <Show when={props.activitiesPending}>
+                      <div aria-hidden="true" class="pt-1" data-song-activities-pending>
+                        <div class="h-11 rounded-full bg-surface-skeleton" />
                       </div>
                     </Show>
 
@@ -560,7 +586,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
 
                     <Show
                       when={
-                        activities().length > 0 && props.giftCount === undefined
+                        !props.activitiesPending &&
+                        activities().length > 0 &&
+                        earnActivities().length === 0
                       }
                     >
                       <nav
@@ -713,7 +741,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         </Show>
       </main>
 
-      <Modal open={earnOpen()} onOpenChange={setEarnOpen}>
+      <Modal open={earnOpen()} onOpenChange={setEarnSheet}>
         <ModalContent
           mobileSide="bottom"
           hideCloseButtonOnMobile
@@ -740,54 +768,94 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
               class="mx-auto mb-3 h-1.5 w-12 rounded-full bg-border md:hidden"
             />
             <ModalHeader class="gap-1.5 space-y-0 pe-0 text-start md:pe-10">
-              <ModalTitle class="text-2xl leading-[30px] font-semibold tracking-tight text-foreground md:text-3xl md:leading-[37px]">
-                Rewards
-              </ModalTitle>
-              <ModalDescription class="text-base leading-7 text-muted-foreground">
-                Each activity pays its own rewards.
-              </ModalDescription>
+              <div class="flex items-center gap-2">
+                <Show when={earnTerms()}>
+                  <IconButton
+                    aria-label="Back to rewards"
+                    variant="ghost"
+                    class="-ms-2 shrink-0"
+                    onClick={() => showEarnTerms(null)}
+                  >
+                    <IconArrowLeft class="size-5" />
+                  </IconButton>
+                </Show>
+                <ModalTitle class="text-2xl leading-[30px] font-semibold tracking-tight text-foreground md:text-3xl md:leading-[37px]">
+                  {earnTerms()?.title ?? "Rewards"}
+                </ModalTitle>
+              </div>
+              <Show
+                when={
+                  !earnTerms() &&
+                  earnActivities().length > 0 &&
+                  earnActivities().every((item) => item.rewards.length > 0)
+                }
+              >
+                <ModalDescription class="text-base leading-7 text-muted-foreground">
+                  Each activity pays its own rewards.
+                </ModalDescription>
+              </Show>
             </ModalHeader>
-            <Show when={props.earnActivities?.length}>
-              <div class="flex flex-col gap-1 pt-3">
-                <For each={props.earnActivities}>
+            <Show when={earnTerms()}>{(terms) => terms().content()}</Show>
+            <Show when={!earnTerms() && earnActivities().length > 0}>
+              <nav
+                aria-label="Song activities"
+                class="flex flex-col gap-1 pt-3"
+              >
+                <For each={earnActivities()}>
                   {(activity) => (
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-3"
-                      onClick={() => {
-                        setEarnOpen(false);
-                        activity.onClick?.(activity.href);
-                      }}
-                    >
+                    // The link covers the row. A pill with terms sits above it.
+                    <div class="relative flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 sm:gap-3">
                       <span class="grid size-12 shrink-0 place-items-center rounded-lg bg-card text-foreground">
                         <EarnActivityIcon kind={activity.kind} />
                       </span>
                       <span class="flex min-w-0 flex-1 flex-col">
-                        <span class="text-base leading-6 font-medium text-foreground">
+                        <a
+                          href={activity.href}
+                          class="text-base leading-6 font-medium text-foreground outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-ring"
+                          onClick={(event) => {
+                            event.preventDefault();
+                            const href = event.currentTarget.href;
+                            setEarnSheet(false);
+                            activity.onClick?.(href);
+                          }}
+                        >
                           {activity.label}
-                        </span>
-                        <span class="flex flex-nowrap items-center gap-1 overflow-x-auto pt-1.5">
-                          <For each={activity.rewards}>
-                            {(reward) => (
-                              <span
-                                class={cn(
+                        </a>
+                        <Show when={activity.rewards.length}>
+                          <span class="-mt-0.5 -mb-2 flex flex-nowrap items-center gap-1 overflow-x-auto py-2">
+                            <For each={activity.rewards}>
+                              {(reward) => {
+                                const pill = cn(
                                   "inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-full bg-card px-1.5 text-[13px] leading-5 font-semibold sm:px-2 sm:text-sm",
                                   rewardToneClass(reward.kind),
-                                )}
-                              >
-                                {reward.label}
-                              </span>
-                            )}
-                          </For>
-                        </span>
+                                );
+                                return reward.terms ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`${reward.label} terms`}
+                                    class={cn(
+                                      pill,
+                                      "relative z-10 before:absolute before:inset-x-0 before:-inset-y-2 hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+                                    )}
+                                    onClick={() => showEarnTerms(reward.terms!)}
+                                  >
+                                    {reward.label}
+                                  </button>
+                                ) : (
+                                  <span class={pill}>{reward.label}</span>
+                                );
+                              }}
+                            </For>
+                          </span>
+                        </Show>
                       </span>
                       <span class="flex h-12 w-5 shrink-0 items-center justify-center text-muted-foreground sm:w-6">
                         <IconCaretRight class="size-5" />
                       </span>
-                    </button>
+                    </div>
                   )}
                 </For>
-              </div>
+              </nav>
             </Show>
           </div>
         </ModalContent>
