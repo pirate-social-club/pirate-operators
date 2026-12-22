@@ -89,7 +89,7 @@ test("passed/not-passed presentations require separate canonical evidence, and m
     assert.equal(
       danceResultPresentation({ kind: "review", state: r.state, review: r })
         .title,
-      "Decision pending",
+      "Still working",
     );
   }
   const wrong = simulatedCanonicalReview(captureFixture(), "pass");

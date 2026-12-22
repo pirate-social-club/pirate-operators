@@ -321,7 +321,7 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
     () =>
       Boolean(
         host.textContent?.includes(
-          "Your private recording is saved. It couldn’t be closed. Try Keep private again.",
+          "Still private. Try Keep private again.",
         ),
       ),
     "Keep private retry notice",
@@ -457,7 +457,7 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
     () =>
       Boolean(
         remounted.host.textContent?.includes(
-          "Couldn’t close this recording. Try Keep private again.",
+          "That didn’t work. Try again.",
         ),
       ),
     "neutral Keep private retry notice",

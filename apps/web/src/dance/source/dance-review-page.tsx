@@ -359,8 +359,8 @@ export function DanceReviewPage(props: {
       journey.send({type:"REVIEW_ERROR",error});
       setNotice(
         !expired() || retainedConfirmed()
-          ? "Your private recording is saved. It couldn’t be closed. Try Keep private again."
-          : "Couldn’t close this recording. Try Keep private again.",
+          ? "Still private. Try Keep private again."
+          : "That didn’t work. Try again.",
       );
     } finally {
       if(write===pending)write=undefined;
@@ -424,7 +424,7 @@ export function DanceReviewPage(props: {
           error instanceof Error &&
           error.message === "publication_choice_closed"
         ) {
-          setNotice("Video visibility can no longer be changed.");
+          setNotice("You can’t do this.");
           if (write === pending) write = undefined;
           void load(false);
         } else
@@ -801,7 +801,7 @@ export function DanceReviewPage(props: {
                     <span class="sr-only">{playing() ? "Pause recording" : "Play recording"}</span>
                   </button>
                 </>}</Show>
-                <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">The preview isn’t available. You can retry or go back to your dance.</p></Show>
+                <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">Couldn’t load the preview.</p></Show>
               </section>
             </Show>
           </>}</Show>
