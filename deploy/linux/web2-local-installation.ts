@@ -1620,13 +1620,11 @@ export async function createWeb2Installation(
             );
           }
           if (!allStopped) {
-            await assertStopBuffer();
             await controller.stopForRestart(
               AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
               assertStopBuffer,
             );
           }
-          await assertStartBuffer();
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
             assertStartBuffer,
@@ -2026,13 +2024,11 @@ export async function createWeb2Installation(
             );
           }
           if (!allStopped) {
-            await assertStopBuffer();
             await controller.stopForRestart(
               AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
               assertStopBuffer,
             );
           }
-          await assertStartBuffer();
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
             assertStartBuffer,
