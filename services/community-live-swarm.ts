@@ -116,6 +116,8 @@ interface ViewerRead {
   deadline: number;
   signal: AbortSignal;
   onSlowFeed?: () => void;
+  /** Search the feed of a live broadcast instead of reading its newest confirmed slot. */
+  search?: boolean;
 }
 
 function viewerRemaining(viewer: ViewerRead) {
@@ -1537,11 +1539,26 @@ export function createSwarmLiveTransport(
       return undefined;
     }
   }
+  async function confirmedSlot(broadcast: LiveBroadcastView) {
+    const row = await db.prepare(
+      `SELECT feed_index AS "index", payload_sha256 AS hash FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status='confirmed'
+         AND feed_index IS NOT NULL AND payload_sha256 IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<{ index: string; hash: string }>();
+    return row ?? undefined;
+  }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
     try {
       const state = await ensurePublication(broadcast, viewer !== undefined);
+      // A feed search can take longer than a viewer waits, and the journal already names the slot.
+      // A sealed replay has only that slot. It never falls back to a search.
+      const sealed = state.finalSequence !== undefined;
+      if (viewer && sealed && (!state.finalFeedIndex || !state.finalPayloadSha256)) return null;
+      const slot = !viewer ? undefined
+        : sealed ? { index: state.finalFeedIndex!, hash: state.finalPayloadSha256! }
+        : viewer.search ? undefined : await confirmedSlot(broadcast);
       // A feed lookup can outlast the retry threshold. Keep it in flight
       // until a verified result wins or the shared viewer budget expires.
       const onSlowFeed = viewer?.onSlowFeed;
@@ -1550,16 +1567,17 @@ export function createSwarmLiveTransport(
         : AbortSignal.timeout(20_000);
       const reader = feedReader(state, signal);
       const timer = onSlowFeed && setTimeout(onSlowFeed, VIEWER_READ_TIMEOUT_MS);
-      const result = await reader.downloadPayload().finally(() => {
+      const result = await reader.downloadPayload(slot && { index: new FeedIndex(slot.index) }).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
       });
       if (viewer) viewerRemaining(viewer);
       const payload = result.payload.toUint8Array();
       const index = result.feedIndex.toHex();
-      if (viewer && state.finalSequence !== undefined &&
-          (index !== state.finalFeedIndex || await sha256Hex(payload) !== state.finalPayloadSha256)) return null;
+      if (slot && (index !== slot.index || await sha256Hex(payload) !== slot.hash)) return null;
       const playlist = await payloadPlaylist(payload, () => viewer ? viewerSignal(viewer) : signal);
-      if (!playlist || playlist === payload) return playlist;
+      // The slot's hash covers a playlist held in the feed itself. One found by a search still has
+      // to match a journaled version below.
+      if (!playlist || (playlist === payload && (slot || !viewer))) return playlist;
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
         viewerRemaining(viewer);
@@ -2455,12 +2473,13 @@ export function createSwarmLiveTransport(
       const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
       const first = downloadPlaylist(broadcast, { ...viewer, onSlowFeed });
       async function retry() {
-        // A slow feed and a failed attempt share the same single retry.
+        // A slow feed and a failed attempt share the same single retry. For a live broadcast it
+        // searches the feed, in case the confirmed slot cannot be read.
         if (await Promise.race([first, slow])) return null;
         if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline) return null;
         await sleep(PLAYLIST_RETRY_DELAY_MS);
         if (viewer.signal.aborted) return null;
-        return downloadPlaylist(broadcast, viewer);
+        return downloadPlaylist(broadcast, { ...viewer, search: true });
       }
       try {
         const second = retry();
