@@ -26,6 +26,8 @@ import {
   Type,
   cn,
 } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 
 export type SongRewardKind = "lottery" | "usdc" | "token";
 
@@ -208,6 +210,27 @@ function SongCollection(props: {
   );
 }
 
+/** The search box above the list (Paper Screens/Songs/YourSongs). */
+function SongSearch(props: {
+  value?: string;
+  onInput?: (value: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div class="flex h-11 items-center gap-2 rounded-lg border border-input bg-background px-3 focus-within:ring-2 focus-within:ring-ring">
+      <IconMagnifyingGlass class="size-5 shrink-0 text-muted-foreground" />
+      <Input
+        aria-label="Find a song"
+        placeholder="Find a song"
+        value={props.value ?? ""}
+        disabled={props.disabled}
+        onInput={(event) => props.onInput?.(event.currentTarget.value)}
+        class="h-full min-w-0 flex-1 border-0 bg-transparent px-0 text-base leading-6 shadow-none focus-visible:ring-0"
+      />
+    </div>
+  );
+}
+
 /** Collection presentation shared by the route and Storybook. */
 export function YourSongsPage(props: YourSongsPageProps) {
   const [query, setQuery] = createSignal("");
@@ -282,15 +305,16 @@ export function YourSongsPage(props: YourSongsPageProps) {
       </Type>
       <section aria-label="Your songs" class="flex flex-col gap-4">
         <Show when={props.state === "loading"}>
-          <Type role="status">Loading your songs…</Type>
+          <SongSearch disabled />
+          <ListSkeleton label="Loading your songs" rows={5} />
         </Show>
         <Show when={props.state === "signed-out"}>
-          <Card>
-            <CardContent class="flex flex-col items-start gap-4 p-6">
-              <Type as="p">Sign in to see your songs.</Type>
-              <Button onClick={props.onSignIn}>Sign in</Button>
-            </CardContent>
-          </Card>
+          <ErrorState
+            page
+            tone="recoverable"
+            title="Sign in to see your songs"
+            primaryAction={{ label: "Sign in", onClick: () => props.onSignIn?.() }}
+          />
         </Show>
         <Show when={props.state === "not-yet-available"}>
           <Card>
@@ -309,45 +333,27 @@ export function YourSongsPage(props: YourSongsPageProps) {
           </Card>
         </Show>
         <Show when={props.state === "unavailable"}>
-          <Card>
-            <CardContent class="space-y-4 p-6">
-              <Type>Your songs could not be loaded.</Type>
-              <Button variant="outline" onClick={props.onRetry}>
-                Try again
-              </Button>
-            </CardContent>
-          </Card>
+          <ErrorState
+            page
+            error
+            tone="failed"
+            title="Couldn’t load your songs"
+            primaryAction={{ label: "Try again", onClick: () => props.onRetry?.() }}
+          />
         </Show>
         <Show when={ready()}>
           <Show
             when={props.songs.length > 0}
             fallback={
-              <Card>
-                <CardContent class="space-y-4 p-6">
-                  <Type as="h2" variant="h3">
-                    No songs yet
-                  </Type>
-                  <Type>
-                    Start studying, singing, or dancing to a song and it will
-                    appear here.
-                  </Type>
-                  <Button onClick={() => props.navigate("/")}>
-                    Browse For You
-                  </Button>
-                </CardContent>
-              </Card>
+              <ErrorState
+                page
+                tone="calm"
+                title="No songs yet"
+                primaryAction={{ label: "Browse For You", onClick: () => props.navigate("/") }}
+              />
             }
           >
-            <div class="flex h-11 items-center gap-2 rounded-lg border border-input bg-background px-3 focus-within:ring-2 focus-within:ring-ring">
-              <IconMagnifyingGlass class="size-5 shrink-0 text-muted-foreground" />
-              <Input
-                aria-label="Find a song"
-                placeholder="Find a song"
-                value={query()}
-                onInput={(event) => setQuery(event.currentTarget.value)}
-                class="h-full min-w-0 flex-1 border-0 bg-transparent px-0 text-base leading-6 shadow-none focus-visible:ring-0"
-              />
-            </div>
+            <SongSearch value={query()} onInput={setQuery} />
             <SongCollection
               label="Your songs"
               songs={songs()}
@@ -401,7 +407,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
             </Button>
           </Show>
           <Show when={props.trendingState === "loading"}>
-            <Type role="status">Loading songs…</Type>
+            <ListSkeleton label="Loading songs" rows={3} />
           </Show>
           <Show when={props.trendingState === "unavailable"}>
             <Type>Songs to learn could not be loaded.</Type>
