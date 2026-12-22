@@ -65,20 +65,20 @@ test("startup reads the configuration again only when a gateway gave no answer",
   const read = (reads: ReturnType<typeof open>) =>
     fetchPublicIpfs(pin.uri, pin.sha256, 65_536, reads.content);
   const good: Step = () => new Response(bytes);
-  // Each of the two gateway slots used to get one attempt.
+  // Each of the three looks used to get one attempt.
   for (const failure of [lost, cutOff, status(429), status(504)]) {
     const reads = open(failure, failure, good);
     assert.deepEqual((await read(reads)).bytes, bytes);
     assert.deepEqual(reads.waits, [250, 1000]);
   }
-  const never = open(lost, lost, lost, lost, lost, lost);
+  const never = open(lost, lost, lost, lost, lost, lost, lost, lost, lost);
   await assert.rejects(read(never), { code: "public_ipfs_unavailable" });
-  assert.equal(never.calls.length, 6);
-  // Wrong, missing or oversized content is an answer: one attempt per slot.
+  assert.equal(never.calls.length, 9);
+  // Wrong, missing or oversized content is an answer: one attempt per look.
   for (const answer of [() => new Response("{}"), status(404), () => new Response(new Uint8Array(65_537))] satisfies Step[]) {
-    const reads = open(answer, answer);
+    const reads = open(answer, answer, answer);
     await assert.rejects(read(reads), { code: "public_ipfs_unavailable" });
-    assert.equal(reads.calls.length, 2);
+    assert.equal(reads.calls.length, 3);
     assert.deepEqual(reads.waits, []);
   }
 });
