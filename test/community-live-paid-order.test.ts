@@ -29,9 +29,10 @@ function latch() {
   return { promise, release };
 }
 async function until(condition: () => boolean | Promise<boolean>) {
-  const limit = Date.now() + 12_000;
+  // Only bounds a hang. A lease test can hold Date.now still, so use the monotonic clock.
+  const limit = performance.now() + 60_000;
   while (!(await condition())) {
-    assert.ok(Date.now() < limit, "publication did not reach the required state");
+    assert.ok(performance.now() < limit, "publication did not reach the required state");
     await pause(15);
   }
 }
@@ -270,9 +271,9 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
       "x-live-capture-completed-at-ms":String(at),...(n?{"x-live-segment-timing":"2,"+time(n)}:{})});
   }
   const play=(n:number,end=false)=>put("live.m3u8",manifest(n,end));
-  const gate=()=>{
+  const gate=(limitMs=15_000)=>{
     const g=latch();
-    const timer=setTimeout(g.release,15_000);
+    const timer=limitMs===Infinity ? undefined : setTimeout(g.release,limitMs);
     const done=()=>{clearTimeout(timer);g.release();};
     release.push(done);
     return {promise:g.promise,release:done};
@@ -754,6 +755,33 @@ function leaseMeter() {
   }
   return {m,wrap};
 }
+// Lease, intake and dispatch budgets read Date.now, and each turn's requests end at an
+// AbortSignal.timeout. Hold both so only the test can spend them, however slowly the
+// machine runs. Polling sleeps and storage stay real.
+function leaseClock(t:TestContext) {
+  let at=Date.now(), ran=0;
+  let due:{at:number;fire:()=>void}[]=[];
+  const after=(ms:number)=>new Promise<void>(resolve=>{due.push({at:ran+ms,fire:resolve});});
+  t.mock.method(Date,"now",()=>at);
+  t.mock.method(AbortSignal,"timeout",(ms:number)=>{
+    const controller=new AbortController();
+    due.push({at:ran+ms,fire:()=>controller.abort(new DOMException("fixture timeout","TimeoutError"))});
+    return controller.signal;
+  });
+  return {
+    after,
+    /** Move the budgets only. Requests already sent keep their time. */
+    age(ms:number){at+=ms;},
+    /** Let time pass for the budgets and for requests in flight. */
+    run(ms:number){
+      at+=ms;
+      ran+=ms;
+      const ready=due.filter(x=>x.at<=ran).sort((a,b)=>a.at-b.at);
+      due=due.filter(x=>x.at>ran);
+      for(const x of ready)x.fire();
+    },
+  };
+}
 async function leaseState(f:Fixture) {
   const row=await f.db.prepare("SELECT lease_owner AS owner,lease_expires_at_ms AS expires "+
     "FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
@@ -762,8 +790,9 @@ async function leaseState(f:Fixture) {
   return row;
 }
 
-test("paid lease: last fresh PUT during release survives a missed poll without drain", async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: last fresh PUT during release survives a missed poll without drain", {timeout:300_000}, async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  leaseClock(t);
   m.beforeRelease=async()=>{m.delayed=true; await hold.promise;};
   const first=f.installed();
   await f.put("init.m4s","init.m4s",first.writer);
@@ -801,8 +830,9 @@ test("paid lease: refused lifetime registration leaves no writer and exact retry
   assert.equal(f.bee.ack.length,1);
 });
 
-test("paid lease: fresh PUTs share one capped writer while End waits for the last bytes",async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: fresh PUTs share one capped writer while End waits for the last bytes",{timeout:300_000},async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  leaseClock(t);
   const init=f.installed();
   await f.put("init.m4s","init.m4s",init.writer);
   await Promise.all(init.jobs);
@@ -854,8 +884,9 @@ test("paid lease: lost claim acknowledgement recovers the same commit once",asyn
   assert.equal(f.bee.started.length,1);
 });
 
-test("paid lease: takeover between the last read and D1 commit fences stale acknowledgement",async t=>{
+test("paid lease: takeover between the last read and D1 commit fences stale acknowledgement",{timeout:300_000},async t=>{
   const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  leaseClock(t);
   const successor=crypto.randomUUID();
   m.beforeFinish=async()=>{
     await f.db.prepare("UPDATE live_swarm_publications SET lease_owner = ?, lease_expires_at_ms = ? "+
@@ -870,18 +901,22 @@ test("paid lease: takeover between the last read and D1 commit fences stale ackn
   assert.equal(f.bee.started.length,1);
 });
 
-test("paid lease: partition stops intake, then the waiting request takes over",async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: partition stops intake, then the waiting request takes over",{timeout:300_000},async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  const clock=leaseClock(t);
   const a=f.installed(), b=f.installed();
   f.bee.control.beforeFile=async()=>hold.promise;
   await f.put("init.m4s","init.m4s",a.writer);
   await until(()=>f.bee.started.length===1);
   const initial=await leaseState(f);
-  await pause(6400);
+  clock.run(6400); // Past the 6 s intake.
   await f.put(segment(1),segment(1),b.writer);
   await pause(650);
   assert.equal(f.bee.started.length,1);
   assert.equal((await leaseState(f)).owner,initial.owner);
+  // The first request is now too old for another turn, but its lease is still
+  // valid. Otherwise both requests could claim at the moment of release.
+  clock.run(4000);
   hold.release();
   await Promise.all([...a.jobs,...b.jobs]);
   assert.deepEqual(f.bee.ack,[sha(bytes("init.m4s")),digest(1)]);
@@ -996,18 +1031,17 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
   });
 }
 
-test("paid lease: a clipped second turn must yield the SOC before dispatch", async t => {
+test("paid lease: a clipped second turn must yield the SOC before dispatch", {timeout:300_000}, async t => {
   const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  const clock=leaseClock(t);
   await f.put("init.m4s");
   await f.put(segment(1));
   await f.play(1);
   await f.drain();
   assert.equal((await f.state()).admission,"live");
-  const first=f.installed(), waiting=f.installed(), file=f.gate();
+  const first=f.installed(), waiting=f.installed(), file=f.gate(Infinity);
   const wire=latch();
-  const now=Date.now;
-  let elapsed=0, attempts=0, aborted=0, parallel=0, pending=false;
-  t.mock.method(Date,"now",()=>now()+elapsed);
+  let attempts=0, aborted=0, parallel=0, pending=false;
   const server:Promise<void>[]=[];
   f.bee.control.beforeFile=async hash=>{
     if(hash===digest(2))await file.promise;
@@ -1022,7 +1056,7 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     pending=true;
     // Only the client stops on abort. The accepted write stays invisible
     // to the exact-index GET until the server commits it at 5488 ms.
-    const reply=pause(5488).then(commit).finally(()=>{pending=false;});
+    const reply=clock.after(5488).then(commit).finally(()=>{pending=false;});
     server.push(reply.then(()=>{}));
     return Promise.race([reply,new Promise<never>((_,reject)=>{
       const stop=()=>{aborted++;reject(new Error("fixture client timeout"));};
@@ -1039,18 +1073,23 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     assert.equal(waiting.jobs.length,1);
     // Age both dispatches, keeping the first 22 s lease valid. At the
     // next claim there are about 3.3 s until cancellation, not 20 s.
-    elapsed=20_700;
+    clock.age(20_700);
     file.release();
     const old=Promise.all([...first.jobs,...waiting.jobs]);
     await Promise.race([old,wire.promise]);
-    const premature=attempts;
+    assert.equal(attempts,0,"old request posted with a clipped signal");
     const fresh=f.installed();
     await f.put("live.m3u8",manifest(2),fresh.writer);
+    await until(()=>attempts>0);
+    // Pass the point where a clipped signal would end, and leave time for a
+    // second POST, before the server commits.
+    clock.run(3_400);
+    await pause(650);
+    clock.run(5_488-3_400);
     await Promise.all([old,...fresh.jobs]);
     await Promise.all(server);
     assert.equal(parallel,0,"a second POST reached a still-running SOC");
     assert.equal(aborted,0);
-    assert.equal(premature,0,"old request posted with a clipped signal");
     assert.equal(attempts,1);
     assert.equal(m.claims-prior,2);
     assert.equal((await leaseState(f)).owner,null);
@@ -1058,6 +1097,7 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
   } finally {
     file.release();
+    clock.run(5_488);
     await Promise.allSettled(server);
   }
 });
