@@ -26,6 +26,14 @@ export const LiveEns: Story = {
     </StatusPage>
   ),
 };
+export const LiveEnsLongName: Story = {
+  name: "live-ens-long-name",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <EnsRow name="harbor-lights-listening-club-of-the-old-town.eth" onOpen={act} />
+    </StatusPage>
+  ),
+};
 export const LiveEnsNewVersion: Story = {
   name: "live-ens-new-version",
   render: () => (
@@ -53,7 +61,17 @@ export const DifferentKey: Story = {
 };
 export const StorageMissing: Story = {
   name: "ens-storage-missing",
-  render: () => <EnsPage {...first} blocked="storage-missing" />,
+  render: () => <EnsPage {...first} blocked="storage-missing" onConnectStorage={act} />,
+};
+export const StorageRefused: Story = {
+  name: "ens-storage-refused",
+  render: () => (
+    <EnsPage
+      {...first}
+      onConnectStorage={act}
+      publish={{ state: "failed", code: "ens_mirror_storage_auth_failed" }}
+    />
+  ),
 };
 export const NameLimit: Story = {
   name: "ens-name-limit",

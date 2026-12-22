@@ -60,7 +60,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
       <Show
         when={props.step}
         fallback={
-          <main class="flex flex-1 items-center justify-center p-12">
+          <main class="flex flex-1 items-center justify-center px-5 py-8 lg:p-12">
             <div class="flex w-[440px] max-w-full flex-col gap-7">{props.children}</div>
           </main>
         }
