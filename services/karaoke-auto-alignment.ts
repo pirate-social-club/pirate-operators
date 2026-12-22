@@ -50,6 +50,8 @@ export function alignmentSpeech(
                 "website-karaoke",
                 requestId,
                 payloadDigest,
+                1,
+                null, // The community's own work, not a member's practice.
               );
               return;
             }

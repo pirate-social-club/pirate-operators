@@ -11,6 +11,7 @@ import {
 import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { KaraokeOperatorAudioClient } from "../packages/karaoke/operator-audio-client.ts";
+import { post } from "../harness/karaoke-client.ts";
 import { startChain, stopChain, type Chain } from "./payments-fixture.ts";
 import {
   audioCommunity,
@@ -541,6 +542,109 @@ test("a transcript that returns after the learner's socket closed still counts",
       result.value.body.lines.map((l) => l.status),
       ["assessed", "assessed", "unattempted", "unattempted"],
     );
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("the ticket's participant is the member whose daily speech limit applies", async () => {
+  const c = await audioCommunity(
+    evm,
+    "member-limit",
+    [{ words: [] }, { words: [] }],
+    undefined,
+    {
+      speechAdmission: JSON.stringify({
+        communityId: "0x" + "a".repeat(64),
+        keyGeneration: "fixture-1",
+        dailyUnits: 10,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 0,
+        perAccountDailyUnits: 1,
+      }),
+    },
+  );
+  try {
+    let latest: Awaited<ReturnType<typeof c.attempt>>;
+    const take = async (index: number) => {
+      const a = (latest = await c.attempt(index));
+      await c.sing(a.socket, a, 0, 300);
+      const id = a.ticket.body.ticketId;
+      for (let i = 0; i < 200; i++) {
+        const streams = await c.state(`karaokeSpeechDispatch:karaoke:${id}:`),
+          relay = (await c.state(`audioRelay:${id}`))[0]?.value as
+            | { terminal: unknown }
+            | undefined;
+        if (streams.some((s) => (s.value as { outcome: string }).outcome === "succeeded"))
+          return "started";
+        if (relay?.terminal) {
+          // The learner's own connection says why, once.
+          for (let n = 0; n < 20; n++) {
+            const frame = (await a.socket.next()) as { type: string; code?: string };
+            if (frame.type === "error") return frame.code;
+          }
+          return "silent";
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return "undecided";
+    };
+    assert.equal(await take(5), "started");
+    // A member has one open ticket at a time. The first take ends, and the
+    // member's own session hands in its signed result, which closes the ticket.
+    const first = latest!;
+    await finish(c, first);
+    const handedIn = await post<{ error?: string }>(
+      c.runtime.mf,
+      "community",
+      "/qualify",
+      { result: (await c.result(first.ticket.body.ticketId)).value },
+      first.session,
+    );
+    assert.deepEqual([handedIn.status, handedIn.value.error], [400, "not_qualified"]);
+    assert.equal(await take(5), "speech_member_daily_limit_reached");
+    assert.equal((await c.simulator()).minted, 1);
+    assert.equal(await take(6), "started");
+    assert.equal((await c.simulator()).minted, 2);
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a daily limit reached when the stream reconnects during a pause is told at once, and once", async () => {
+  const c = await audioCommunity(
+    evm,
+    "paused-limit",
+    [{ words: [], dropAfterChunks: 3 }],
+    undefined,
+    {
+      speechAdmission: JSON.stringify({
+        communityId: "0x" + "a".repeat(64),
+        keyGeneration: "fixture-1",
+        dailyUnits: 10,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 0,
+        perAccountDailyUnits: 1,
+      }),
+    },
+  );
+  try {
+    const a = await c.attempt();
+    await c.sing(a.socket, a, 0, 300);
+    a.socket.send({ type: "audio_pause" });
+    // No more audio is sent. The stream dropped and its replacement was refused.
+    assert.deepEqual(await a.socket.next(), {
+      type: "error",
+      code: "speech_member_daily_limit_reached",
+    });
+    // Singing again does not repeat it: the next answer is to the later frame.
+    await c.sing(a.socket, a, 300, 500);
+    a.socket.send({ type: "words" });
+    assert.deepEqual(await a.socket.next(), {
+      type: "error",
+      code: "operator_transcription_only",
+    });
+    assert.equal((await c.simulator()).minted, 1);
   } finally {
     await c.dispose();
   }

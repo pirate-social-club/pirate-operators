@@ -265,6 +265,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
 | `state_owner_missing`, `state_owner_invalid` | Setup cannot prove that the state folder belongs to this installation, because `installation-owner.json` is missing or damaged. Nothing in it was changed. Find out which installation made the folder before you do anything else |
 | `host_setup_placeholder_in_...` | The services file still has a template marker, such as `<REPLACE...>` or `<UPPER_CASE>`. The code ends with the field in lower case, for example `managed_inputs_trust_key_id`. Fill it in |
+| `host_setup_speech_admission_invalid` | `learning.speechAdmission` has a missing, misspelt or extra field, or a value that the services cannot run, such as a member limit of 0 or above `dailyUnits`. Nothing is signed yet. Correct it |
 | `host_setup_identities_incomplete` | Key creation was interrupted. Nothing has used these keys yet. Ask before removing them |
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without the drawing sender's migration. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` gives its code |

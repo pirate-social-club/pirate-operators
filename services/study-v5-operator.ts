@@ -275,6 +275,7 @@ export async function studyPrivateV5OperatorRoute(
         bodyHash: auth.bodyHash,
         expiresAtMs: bound.offer.startedAt + STUDY_OPEN_LESSON_MAX_MS,
         channel: "website-study",
+        member: bound.offer.learner,
         audio: audio.audio,
         contentType: audio.contentType,
         language: line.language,

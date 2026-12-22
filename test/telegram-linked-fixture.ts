@@ -71,6 +71,8 @@ export function d1Sqlite(database: DatabaseSync) {
 export async function linkedStudyFixture(
   f: Awaited<ReturnType<typeof botFixture>>,
   heard?: string,
+  /** Runs before the provider, as the operator's speech admission does. */
+  admit?: (attemptId: string) => Promise<void>,
 ) {
   f.database.exec(
     readFileSync(
@@ -104,6 +106,7 @@ export async function linkedStudyFixture(
       transcriber: {
         providerRetention: "stored",
         async transcribe(_audio, _type, _language, context) {
+          await admit?.(context!.attemptId);
           calls++;
           const transcript = {
             text:

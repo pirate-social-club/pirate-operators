@@ -289,3 +289,20 @@ test("completed history remains downloadable for 30 days and stays private/unrew
     undefined,
   );
 });
+test("a linked member at their own daily limit is told so, without another prompt", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.choose();
+  const replies = await f.views.outcome({
+    actor,
+    grade: null,
+    failure: "speech_member_daily_limit_reached",
+    resultView: f.study.session(actor).view,
+  } as unknown as Parameters<typeof f.views.outcome>[0]);
+  assert.deepEqual(replies, [
+    {
+      kind: "text",
+      text: "You have reached your daily speech practice limit. Try again tomorrow.",
+    },
+  ]);
+});

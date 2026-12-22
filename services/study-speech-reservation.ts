@@ -1,6 +1,7 @@
 import { check, digest } from "../packages/protocol/index.ts";
 import {
   speechAdmissionObjectName,
+  speechMemberDigest,
   type SpeechAdmissionPolicy,
   type SpeechChannel,
 } from "./study-speech-admission.ts";
@@ -11,13 +12,16 @@ export interface SpeechAdmissionEnv {
   SPEECH_BUDGET?: DurableObjectNamespace<SpeechBudget>;
 }
 /** Only trusted server adapters choose a channel. Identity and generation come
- * from managed deployment configuration, never from the caller's request. */
+ * from managed deployment configuration, never from the caller's request.
+ * `member` is the wallet of the authenticated learner, or null for the
+ * community's own work; a learner's request can never supply it. */
 export async function reserveCommunitySpeech(
   env: SpeechAdmissionEnv,
   channel: SpeechChannel,
   requestId: string,
   payloadDigest: string,
   units = 1,
+  member?: string | null,
 ) {
   check(env.SPEECH_BUDGET, "speech_budget_unconfigured");
   if (!env.SPEECH_ADMISSION_CONFIG) {
@@ -44,6 +48,14 @@ export async function reserveCommunitySpeech(
     requestId,
     payloadDigest,
     units,
+    ...(policy.perAccountDailyUnits === undefined || member === undefined
+      ? {}
+      : {
+          memberDigest:
+            member === null
+              ? null
+              : speechMemberDigest(policy.communityId, member),
+        }),
   });
   const result = await budget.dispatch(requestId);
   check(result.dispatch, "speech_dispatch_already_claimed");

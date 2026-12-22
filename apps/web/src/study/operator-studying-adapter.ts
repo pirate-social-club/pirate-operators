@@ -95,7 +95,9 @@ export function operatorStudyResult(
   const { attempt, lesson } = result;
   if (attempt.state === "unavailable")
     throw refused(
-      lesson.speechRetryAfter
+      attempt.failure === "speech_member_daily_limit_reached"
+        ? "You have reached your daily speech practice limit. Try again tomorrow."
+        : lesson.speechRetryAfter
         ? "Speech is busy. Your answer was not counted. Wait a minute, then try again."
         : "The speech service declined that recording. Record a new answer.",
     );

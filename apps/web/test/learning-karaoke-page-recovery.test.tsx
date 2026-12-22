@@ -83,6 +83,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
   const started = vi.fn(),
     disposed = vi.fn();
   let updateState: (state: KaraokeCaptureState) => void = () => {};
+  let receive: UseKaraokeCaptureOptions["onMessage"];
   const errored = (): KaraokeCaptureState => ({
     status: "error",
     phase: "aborted",
@@ -98,6 +99,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
         : { status: "idle", phase: "idle", micError: null, error: null },
     );
     updateState = setState;
+    receive = options.onMessage;
     onCleanup(disposed);
     return {
       state,
@@ -133,6 +135,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
     started,
     disposed,
     fail: () => updateState(errored()),
+    message: (value: { type: string; code?: string }) => receive?.(value as never),
   };
 }
 function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "error") {
@@ -558,4 +561,16 @@ test("Sing again shows that it is working while the next take is requested", asy
     proof: "fixture-proof",
   });
   await vi.waitFor(() => expect(host.textContent).not.toContain("Great work!"));
+});
+test("a singer at their own daily limit is told so in plain words", async () => {
+  const { host, capture } = mount(port(), "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
+  capture.message({ type: "error", code: "speech_member_daily_limit_reached" });
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain(
+      "You have reached your daily speech practice limit. Try again tomorrow.",
+    ),
+  );
+  expect(host.textContent).not.toContain("speech_member");
 });

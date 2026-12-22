@@ -425,6 +425,103 @@ test(
 );
 
 test(
+  "the signed-in learner's daily limit stops them before the provider, and nobody else",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19993, { perAccountDailyUnits: 1 });
+    try {
+      const answer = async (auth: Awaited<ReturnType<typeof f.login>>) => {
+        const { lesson } = await f.start(auth);
+        const opened = await json<{ attempt: StudyAttempt }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            { presentationNumber: 1, takeNumber: 1 },
+            auth,
+          ),
+        );
+        f.heard(opened.attempt.line.text);
+        const graded = await json<StudyLessonSubmission>(
+          await f.call(
+            path(lesson.lessonId) +
+              "/attempts/" +
+              opened.attempt.attemptId +
+              "/audio",
+            recording(auth),
+          ),
+        );
+        return graded.attempt.failure ?? graded.attempt.state;
+      };
+      const learner = await f.login();
+      assert.equal(await answer(learner), "assessed");
+      assert.equal(await answer(learner), "speech_member_daily_limit_reached");
+      // Signing in again is still the same member.
+      assert.equal(await answer(await f.login()), "speech_member_daily_limit_reached");
+      assert.equal(f.calls(), 1);
+      assert.equal(await answer(await f.login(6)), "assessed");
+      assert.equal(f.calls(), 2);
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
+  "a learner at the daily limit hears so every time, and the same lesson works the next UTC day",
+  { timeout: 60000 },
+  async () => {
+    const f = await privateStudyV5Fixture(19994, { perAccountDailyUnits: 1 });
+    try {
+      let auth = await f.login();
+      const { lesson } = await f.start(auth);
+      const ids = new Set<string>();
+      const answer = async (at: StudyLesson) => {
+        const opened = await json<{ attempt: StudyAttempt }>(
+          await f.post(
+            path(lesson.lessonId) + "/attempts",
+            {
+              presentationNumber: at.current!.presentationNumber,
+              takeNumber: at.current!.takeNumber,
+            },
+            auth,
+          ),
+        );
+        ids.add(opened.attempt.attemptId);
+        f.heard(opened.attempt.line.text);
+        return json<StudyLessonSubmission>(
+          await f.call(
+            path(lesson.lessonId) +
+              "/attempts/" +
+              opened.attempt.attemptId +
+              "/audio",
+            recording(auth),
+          ),
+        );
+      };
+      let result = await answer(lesson);
+      assert.equal(result.attempt.state, "assessed");
+      const before = result.lesson.current;
+      // The clock does not move, so all of these are within one minute.
+      for (let i = 0; i < 7; i++) {
+        result = await answer(result.lesson);
+        assert.equal(result.attempt.failure, "speech_member_daily_limit_reached");
+        assert.equal(result.lesson.speechRetryAfter, undefined);
+        assert.deepEqual(result.lesson.current, before);
+      }
+      assert.equal(ids.size, 8);
+      assert.equal(f.calls(), 1);
+
+      f.advanceDay();
+      auth = await f.login();
+      result = await answer(result.lesson);
+      assert.equal(result.attempt.state, "assessed");
+      assert.equal(f.calls(), 2);
+    } finally {
+      await f.dispose();
+    }
+  },
+);
+
+test(
   "logout during actual D1 read refuses the accepting write",
   { timeout: 60000 },
   async () => {

@@ -317,6 +317,7 @@ async function speak(
     bodyHash,
     expiresAtMs: binding.offer.expiresAt,
     channel: binding.offer.speechChannel ?? "website-study",
+    member: binding.offer.learner,
     audio: audio.audio,
     contentType: audio.contentType,
     language: line.language,

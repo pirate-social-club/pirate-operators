@@ -40,7 +40,11 @@ export function recording(
 }
 export async function privateStudyV5Fixture(
   port: number,
-  options: { productionSpeech?: boolean; dailyUnits?: number } = {},
+  options: {
+    productionSpeech?: boolean;
+    dailyUnits?: number;
+    perAccountDailyUnits?: number;
+  } = {},
 ) {
   const f = await studyCommunityFixture(port);
   const budget = speechRepairFixture({
@@ -48,6 +52,9 @@ export async function privateStudyV5Fixture(
     ...(options.dailyUnits === undefined
       ? {}
       : { dailyUnits: options.dailyUnits }),
+    ...(options.perAccountDailyUnits === undefined
+      ? {}
+      : { perAccountDailyUnits: options.perAccountDailyUnits }),
   });
   const profile = {
     schema: "pirate.study-private-runtime/5",
@@ -228,6 +235,11 @@ export async function privateStudyV5Fixture(
     db: native,
     queries,
     policy: budget.policy,
+    /** Moves the lesson and the speech budget to another time together. */
+    advanceDay: () => {
+      f.advance(86_400_000);
+      budget.advance(86_400);
+    },
     resolutions: budget.resolutions,
     operatorEnv,
     operatorCall,

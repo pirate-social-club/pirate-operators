@@ -15,6 +15,10 @@ import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
+import {
+  SPEECH_MEMBER_LIMIT,
+  speechMemberLimitReached,
+} from "./study-speech-admission.ts";
 import { completeStudySpeech } from "./study-speech-receipt.ts";
 
 /** Called only after the authenticated binding, slot and pending job exist. */
@@ -27,6 +31,8 @@ export async function dispatchStudySpeech(options: {
   bodyHash: Hex;
   expiresAtMs: number;
   channel: "website-study" | "telegram-linked";
+  /** The learner's wallet from the operator's own lesson binding. */
+  member?: string;
   audio: Uint8Array;
   contentType: string;
   language: string;
@@ -44,6 +50,8 @@ export async function dispatchStudySpeech(options: {
       options.channel,
       `study:${parameters.attemptId}`,
       options.bodyHash,
+      1,
+      options.member,
     );
     check(
       !closedStudyPublication(store, parameters.lessonId) &&
@@ -66,7 +74,11 @@ export async function dispatchStudySpeech(options: {
           ? "unavailable"
           : "uncertain",
       error:
-        error instanceof StudySpeechError ? error.code : "speech_unavailable",
+        error instanceof StudySpeechError
+          ? error.code
+          : speechMemberLimitReached(error)
+            ? SPEECH_MEMBER_LIMIT
+            : "speech_unavailable",
       ...(error instanceof StudySpeechError && error.provider
         ? { provider: error.provider }
         : {}),

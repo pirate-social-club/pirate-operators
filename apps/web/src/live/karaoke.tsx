@@ -235,7 +235,9 @@ export function LiveKaraoke(props: {
           }
         } else
           stopFailedScoring(
-            "The scoring connection stopped. Press Start to try again.",
+            message.code === "speech_member_daily_limit_reached"
+              ? "You have reached your daily speech practice limit. Try again tomorrow."
+              : "The scoring connection stopped. Press Start to try again.",
           );
       }
     },

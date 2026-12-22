@@ -41,6 +41,8 @@ export async function karaokeAudioWorkers(
     elevenLabsApiKey?: string;
     /** Exercise the deployed accounting mode with local fixture controls. */
     serviceMode?: "internal";
+    /** The operator's signed speech policy, with its real budget object. */
+    speechAdmission?: string;
     streams: SimulatedStream[];
     /** Miniflare routes that reach the operator directly, e.g. for a browser. */
     operatorRoutes?: string[];
@@ -119,9 +121,15 @@ export async function karaokeAudioWorkers(
           ...(role === "operator" && options.elevenLabsApiKey
             ? { ELEVENLABS_API_KEY: options.elevenLabsApiKey }
             : {}),
+          ...(role === "operator" && options.speechAdmission
+            ? { SPEECH_ADMISSION_CONFIG: options.speechAdmission }
+            : {}),
         },
         durableObjects: {
           STATE: { className: "ServiceState", useSQLite: true },
+          ...(role === "operator" && options.speechAdmission
+            ? { SPEECH_BUDGET: { className: "SpeechBudget", useSQLite: true } }
+            : {}),
         },
         d1Databases: { DB: `${role}-db` },
         serviceBindings: { COMMUNITY: "community", OPERATOR: "operator" },

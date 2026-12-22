@@ -772,6 +772,12 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+
+Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
+
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. To offer more trials than the example does, 20 is a suggested starting value, not 200.
+
 ```json
 {
   "schema": "pirate.web2-host-services/1",
@@ -801,7 +807,8 @@ Do not copy the published value without the independent one, because then the ch
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5
+      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5,
+      "perAccountDailyUnits": 20
     }
   },
   "dance": {
