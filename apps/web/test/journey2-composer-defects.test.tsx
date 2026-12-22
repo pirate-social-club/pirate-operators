@@ -397,4 +397,22 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     continueBtn!.click();
     expect(onContinue).toHaveBeenCalledTimes(1);
   });
+
+  test("SignInSheet links to Terms and Privacy in every state, without a checkbox", () => {
+    for (const state of ["choose", "waiting", "working", "failed", "unavailable"] as const) {
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(() => <SignInSheet open forceMobile state={state} />, host));
+      const links = [...document.body.querySelectorAll("a")].map((link) => [
+        link.textContent?.trim(), link.getAttribute("href"), link.target, link.rel,
+      ]);
+      expect(links, state).toEqual([
+        ["Terms", "/terms", "_blank", "noopener"],
+        ["Privacy", "/privacy", "_blank", "noopener"],
+      ]);
+      expect(document.body.querySelector("input,[role=checkbox]"), state).toBeNull();
+      disposers.splice(0).forEach((dispose) => dispose());
+      document.body.replaceChildren();
+    }
+  });
 });

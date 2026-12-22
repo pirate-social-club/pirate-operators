@@ -3027,18 +3027,20 @@ test(
           assert.match(text, /Signing in does not authorize any payment/);
           assert.match(text, /Study and Karaoke results stay with the community/);
         } else {
-          assert.match(text, /Dance verdicts are public and permanent on chain/);
+          assert.match(text, /When a reviewer decides about your dance, the result is public and stays\./);
         }
         assert.equal(
           /pirate/i.test(text),
           false,
           `${policyPath} must not mention Pirate`,
         );
-        assert.equal(
-          /\bwallet\b/i.test(text),
-          false,
-          `${policyPath} must use account wording instead of wallet jargon`,
-        );
+        // /privacy names the wallet address that a public Dance result shows.
+        if (policyPath === "/terms")
+          assert.equal(
+            /\bwallet\b/i.test(text),
+            false,
+            `${policyPath} must use account wording instead of wallet jargon`,
+          );
       }
 
       const rev1StudyRes = await callIngress(

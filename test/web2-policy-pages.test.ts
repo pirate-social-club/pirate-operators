@@ -40,14 +40,22 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
 
   for (const text of [termsText, privacyText]) {
     assert.equal(/\bpirate\b/i.test(text), false);
-    assert.equal(/\bwallet\b/i.test(text), false);
     assert.match(text, /Dance/);
     assert.match(text, /Study/);
     assert.match(text, /Karaoke/);
   }
+  assert.equal(/\bwallet\b/i.test(termsText), false);
+  // A member must be able to read that a failed dance is public as well.
+  assert.match(privacyText, /the result is public and stays\. It shows your wallet address/);
+  assert.match(privacyText, /This is also true when you did not pass\./);
+  assert.match(privacyText, /for up to seven days, or until the reviewer decides, and is then deleted/);
   assert.match(termsText, /Signing in does not authorize any payment/);
   assert.match(termsText, /Study and Karaoke results stay with the community/);
-  assert.match(privacyText, /Dance verdicts are public and permanent on chain/);
+  assert.match(privacyText, /It does not include private recordings, transcripts or retry history\./);
+  // Said once, in the Dance paragraph.
+  assert.equal(/Dance verdicts are public/i.test(privacyText), false);
+  assert.match(termsText, /once the operator decides, the Dance verdict is public and permanent\./);
+  for (const text of [termsText, privacyText]) assert.equal(/on chain/i.test(text), false);
   assert.equal(/may be corrected or marked invalid/i.test(termsText), false);
   assert.match(termsText, /testnet/i);
   assert.match(privacyText, /ElevenLabs/);
