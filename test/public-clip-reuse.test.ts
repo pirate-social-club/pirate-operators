@@ -1,7 +1,8 @@
 // The public clip feed and playback over the real installed route and a local
 // chain, on a fake clock for the reuse only. Guarded here: chain reads on a warm
 // answer, a removed clip that is still served or confirmed as unchanged, an
-// answer kept past 90 s, and private media reaching the shared store.
+// answer kept past 90 s, a removal by the author or the community owner that the
+// kept list does not show at once, and private media reaching the shared store.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
@@ -26,7 +27,7 @@ class RecordingStore extends PublicResultStore {
 }
 
 test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 240_000 }, async (t) => {
-  const { f, ids, renewPolicy } = await publishedClips(2);
+  const { f, ids } = await publishedClips(2);
   t.after(f.close);
   const { env, db } = f.application,
     owner = await f.login(),
@@ -126,14 +127,6 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     now += 20_000;
     await ask("/api/feed");
     await refreshed();
-    // The product serves no clip under the policy of another configuration.
-    for (const answer of [await play(first), await feed()])
-      assert.deepEqual(
-        [answer.status, (JSON.parse(answer.text) as { error: string }).error],
-        [503, "dance_private_policy_changed"],
-      );
-    await refreshed();
-    renewPolicy();
     const clip = await play(first);
     assert.deepEqual([clip.status, clip.text], [200, plainClip.text]);
     assert.ok(clip.chainReads > 0, "it was proved again under the new configuration");
@@ -185,4 +178,57 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     assert.notEqual((await play(second)).status, 200);
     assert.deepEqual(listed((await feed()).text), []);
   });
+});
+
+test("a clip removed by its author or the community owner leaves the kept answers at once", { timeout: 240_000 }, async (t) => {
+  const { f, ids, owner: author } = await publishedClips(3);
+  t.after(f.close);
+  const { env } = f.application,
+    controller = await f.login("controller"),
+    [first, second, third] = ids as [string, string, string];
+  // Removal must also work, and show, after a revision without its Dance policy.
+  await f.chain.nextRevision();
+  assert.equal((await f.application.fetch("/api/media/feed")).status, 200); // Bring the song index up to the chain first.
+  let refreshes: Promise<unknown>[] = [];
+  env.PUBLIC_RESULTS = new RecordingStore({ now: Date.now, unreachable: chainUnreachable, places: { playback: 8 } });
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const ask = async (path: string, headers: Record<string, string> = {}) => {
+    const start = f.chain.rpcMethods.length,
+      response = await f.application.fetch(path, { headers }),
+      text = await response.text();
+    return { status: response.status, text, headers: response.headers, chainReads: f.chain.rpcMethods.length - start };
+  };
+  const listed = (text: string) => (JSON.parse(text) as { items: { id: string }[] }).items.map((item) => item.id);
+
+  for (const [id, left, remove] of [
+    [first, [second, third], () => author.write(`/api/media/${first}`, "DELETE", "")],
+    [second, [third], () => controller.write(`/api/media/${second}/revoke`, "POST", "")],
+  ] as const)
+    await t.test(id === first ? "removed by its author" : "removed by the community owner", async () => {
+      await ask("/api/media/feed");
+      await Promise.all(refreshes);
+      refreshes = [];
+      const held = await ask("/api/media/feed"),
+        clip = await ask(`/api/media/${id}/playback`),
+        etag = clip.headers.get("etag")!;
+      assert.deepEqual([held.status, listed(held.text), held.chainReads], [200, [id, ...left], 0], "the list is kept");
+      assert.deepEqual([clip.status, clip.chainReads], [200, 0], "the clip is kept");
+
+      const response = await remove();
+      assert.ok(response.ok, await response.text());
+
+      // No waiting and no clearing call: these are the very next requests.
+      for (const headers of [{}, { cookie: author.cookie }, { cookie: controller.cookie }] as Record<string, string>[]) {
+        const page = await ask("/api/media/feed", headers);
+        assert.deepEqual([page.status, listed(page.text)], [200, [...left]]);
+        for (const more of [{}, { "if-none-match": etag }, { range: "bytes=2-5", "if-range": etag }]) {
+          const gone = await ask(`/api/media/${id}/playback`, { ...headers, ...more });
+          assert.deepEqual(
+            [gone.status, JSON.parse(gone.text), gone.chainReads],
+            [410, { error: "media_unavailable" }, 0],
+          );
+        }
+      }
+      assert.equal((await ask(`/api/media/${third}/playback`)).status, 200, "another clip stays");
+    });
 });
