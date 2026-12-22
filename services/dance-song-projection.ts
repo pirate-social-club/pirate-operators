@@ -1,8 +1,9 @@
 /** Server-owned canonical Dance song projection. The ordinary verified public
  * post reader and pinned audio bytes are the only publication authority; no
  * browser field, readiness flag, cached feed row or selected capture supplies
- * the song facts. The first supported audio shape is an exact 48 kHz MP3
- * frame stream. */
+ * the song facts. The supported audio shape is an exact MP3 frame stream.
+ * Dance places everything on a clock of 48,000 samples a second, whatever rate
+ * the file itself uses; the renderer cuts by time and resamples. */
 import { sha256, type Hex } from "viem";
 import { canonical, bytes32, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -30,18 +31,31 @@ export async function probeDanceSongAudio(
   insist(
     probe.container === "mp3" && probe.mimeType === "audio/mpeg" &&
       probe.tracks.length === 1 && probe.tracks[0]!.kind === "audio" &&
-      probe.tracks[0]!.codec === "mp3" && probe.tracks[0]!.sampleRateHz === 48_000 &&
-      Number.isSafeInteger(probe.durationMs) && probe.durationMs > 0 &&
-      probe.durationMs % 24 === 0,
+      probe.tracks[0]!.codec === "mp3" &&
+      Number.isSafeInteger(probe.tracks[0]!.sampleRateHz) && probe.tracks[0]!.sampleRateHz > 0 &&
+      Number.isSafeInteger(probe.durationMs) && probe.durationMs > 0,
     "dance_song_audio_unsupported",
     422,
   );
-  // MPEG-1 Layer III at 48 kHz has exactly 1152 samples per 24 ms frame.
-  const frames = probe.durationMs / 24,
-    samples = frames * 1152;
+  // Layer III frames hold 1152 samples in MPEG-1 (32 kHz and up) and 576 below.
+  // The probe rounds the duration to a millisecond, always far less than half a
+  // frame, so the nearest whole number of frames is the exact count.
+  const rate = probe.tracks[0]!.sampleRateHz,
+    samplesPerFrame = rate >= 32_000 ? 1152 : 576,
+    frames = Math.round((probe.durationMs * rate) / (samplesPerFrame * 1_000)),
+    samples = Number(
+      (BigInt(frames) * BigInt(samplesPerFrame) * 48_000n) / BigInt(rate),
+    );
   insist(Number.isSafeInteger(samples) && samples > 0, "dance_song_audio_unsupported", 422);
+  // Saved selections are bound to the hash of this receipt, so the 48 kHz form
+  // must never change.
   const receipt = canonical({
-    schema: "pirate.dance-song-audio-probe/1",
+    ...(rate === 48_000
+      ? { schema: "pirate.dance-song-audio-probe/1" }
+      : {
+          schema: "pirate.dance-song-audio-probe/2",
+          sourceSampleRateHz: rate,
+        }),
     audioSha256: sha256(bytes),
     container: probe.container,
     mimeType: probe.mimeType,

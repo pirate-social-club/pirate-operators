@@ -188,7 +188,10 @@ export function CommunityPages(props: CommunityPagesProps) {
           currentUrl: new URL(location.href),
           study: props.study,
           karaoke: props.karaoke !== false,
-          danceHref: props.integrations?.danceNavigation?.postHref,
+          danceHref: (postId) => {
+            const dance = props.integrations?.danceNavigation;
+            return dance?.available(postId) ? dance.postHref(postId) : undefined;
+          },
         })
       : null;
   const navigateFromSongs = (href: string) => {
@@ -223,7 +226,8 @@ export function CommunityPages(props: CommunityPagesProps) {
           },
         ]
       : []),
-    ...(props.integrations?.danceNavigation
+    ...(props.integrations?.danceNavigation &&
+    props.integrations.danceNavigation.available(songId)
       ? [
           {
             id: "dance",
@@ -409,36 +413,47 @@ export function CommunityPages(props: CommunityPagesProps) {
           onRetry={props.onRefresh}
           extraContent={
             <>
-              <Show when={cardPost() && props.integrations?.danceSongBootstrap}>
-                {(bootstrap) => {
+              <Show when={cardPost() && props.integrations?.danceSongSwitch}>
+                {(danceSwitch) => {
                   const songId = () => cardPost()!.id;
-                  const isPending = () => bootstrap().pending(songId());
+                  const isPending = () => danceSwitch().pending(songId());
                   const isBusyElsewhere = () =>
-                    !isPending() && bootstrap().busy();
-                  const feedback = () => bootstrap().status(songId());
+                    !isPending() && danceSwitch().busy();
+                  const feedback = () => danceSwitch().status(songId());
+                  const isOn = () => danceSwitch().state(songId()) === "on";
                   return (
                     <section
-                      aria-label="Dance setup"
+                      aria-label="Dance"
                       class="flex flex-col gap-2 pt-2"
                     >
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        class="min-h-11 w-full sm:w-auto"
-                        disabled={isPending() || isBusyElsewhere()}
-                        aria-busy={isPending() ? "true" : undefined}
-                        onClick={() => bootstrap().enable(songId())}
+                      <Show
+                        when={danceSwitch().state(songId()) !== "unsupported"}
+                        fallback={
+                          <p class="text-sm text-muted-foreground">
+                            Dance can’t use this song’s audio.
+                          </p>
+                        }
                       >
-                        {isPending() ? "Enabling Dance…" : "Enable Dance"}
-                      </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          class="min-h-11 w-full sm:w-auto"
+                          disabled={isPending() || isBusyElsewhere()}
+                          aria-busy={isPending() ? "true" : undefined}
+                          onClick={() => danceSwitch().set(songId(), !isOn())}
+                        >
+                          {isPending()
+                            ? isOn() ? "Turning Dance off…" : "Turning Dance on…"
+                            : isOn() ? "Turn Dance off" : "Turn Dance on"}
+                        </Button>
+                      </Show>
                       <Show when={isBusyElsewhere()}>
                         <p
                           role="status"
                           aria-live="polite"
                           class="text-sm text-muted-foreground"
                         >
-                          Another song is currently enabling Dance. Wait for it
-                          to finish before enabling this song.
+                          Another song’s Dance setting is being saved.
                         </p>
                       </Show>
                       <Show when={!isBusyElsewhere() && feedback()}>
