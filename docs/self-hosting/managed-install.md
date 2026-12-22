@@ -36,6 +36,21 @@ The option applies to `deploy`, `recover`, `init`, `seal`, `attach` and the firs
 
 Inclusion is weaker evidence than safe. If the included block is replaced after `deploy`, the cloud resources already exist and can cost money without a valid registration. Stop and reconcile them. Do not deploy again. Spending, funding and registrar settlement still wait for safe.
 
+### Recognition configuration signer
+
+`harness/managed-recognition-signer-cli.ts` is still marked rehearsal-only. It is the only command in this release that signs the recognition configuration. `harness/launch-key-custody.ts recognition` runs the same command with a key file that exists only in memory-backed storage.
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`, deployed a signed recognition configuration at release `586a9e81`. The stock readers authenticate the record against the installation's `serviceIssuer` key. The deployed package contains that exact record. `deploy`, `init`, `seal`, `attach` and `health` completed, and the installation published its first song.
+
+The staging launcher called this signer directly and wrote the key to a temporary file on ordinary disk. Keep the rehearsal-only label until these paths have been verified.
+
+- a live run of `launch-key-custody.ts`, including its memory-only key file, cleanup and interruption handling
+- signer custody outside the `staging` environment
+- rotation or replacement of the issuer key, and signing again for a running installation
+- production-grade key isolation, because the operator process holds the private key while it signs
+- a configuration with more than one community
+- live refusals by the signer or by a deployed Worker
+
 ## Dispatch and initialization
 
 Use an approved launcher to inject existing managed bindings in memory. The commands below are its child argv. Keep the Alchemy state password, moderation and recognition signers, ACRCloud access key, access secret and catalog token in the managed workflow. Deploy needs all of them. Later cloud steps need state access and catalog inspection. Never supply values through argv. Require the exact account and token ID, active status, a future dispatch deadline within the provider preflight window and token validity beyond the deadline plus 30 seconds. Renew the operator session independently of owner consent.

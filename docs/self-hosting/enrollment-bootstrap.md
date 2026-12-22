@@ -1,9 +1,9 @@
 # Bootstrap a disarmed enrollment service
 
-Live validation is pending. This is a proposed procedure for a separate
-staging window. The executable uses real account, custody and RPC access.
+One staging installation has completed `plan` and `create` live. The
+[live evidence](#live-evidence) section says what that run covers and what is
+still unqualified. The executable uses real account, custody and RPC access.
 Even `plan` makes reads. Only the integration test uses simulated transport.
-No live deployment or permission check is claimed here.
 
 Use this once for a fresh stock enrollment service feeding the
 [registration command](enrollment-origin-cli.md). The only permitted Alchemy
@@ -16,33 +16,37 @@ Worker is still public and can receive requests.
 
 ## Before a separately authorized run
 
-Use a reviewed Linux checkout with Node 24 and `flock`. Install the locked
-dependencies with `npm ci` at the product root and again in
-`apps/community-wizard`. The Wizard install must be a real directory in this
-checkout, including npm's own `node_modules/.package-lock.json`. A new plan
-records that install as `owned-committed-lock`, with its path, its lock and
-manifest digests and a digest over every selected package file. Any
-difference is refused.
+Use the [operator tools](operator-tools.md) from the same release on
+Linux with `flock`. Verify the archive and keep the unpacked directory at
+the same path. The builder installs the locked dependencies with `npm ci`
+at the product root and in `apps/community-wizard`. When building from
+source, use Node 24 and do this immediately before the first plan. Never
+run npm inside the unpacked tools.
 
-The digests describe the files present at `plan`. They detect later changes,
-not a package altered before planning, so run `npm ci` from the reviewed lock
-immediately before the first plan.
+The Wizard installation must include npm's own
+`node_modules/.package-lock.json`. A new plan records the installation as
+`owned-committed-lock`, including the path, lock and manifest digests and
+a digest over every selected package file. The digests detect changes
+after planning. Check the archive or the source locks before planning.
 
-Keep this checkout in place, with the same path and the same install, until
-`observe` reports `closed` for every registration using the package. That can
-be some time after disarm. Every action of the registration command checks the
-same pins, so a changed install also refuses `disarm` and the later
-observations. Do not upgrade, reinstall, move or prune it before then.
+Keep this directory and its dependencies unchanged until `observe`
+reports `closed` for every registration using the package. That can be
+some time after disarm. Every action checks the same pins, including
+`disarm` and the later observations.
 
 A package already recorded as `historical-retained` keeps its original check
 by `verifyManagedDependencies` and still needs that preserved installation.
 Its files and digest are not rewritten. A fresh install cannot replace it, and
 new plans no longer select it. Preserve the original stack directories.
 
-Use an Infisical login that can read the existing state password and
-Cloudflare token under `/runner`. The command does not use a `cf` login. See the
-[token permissions](cloudflare-token-permissions.md). Disable
-core dumps and terminal recording. Set a private `TMPDIR` and keep all
+Use the Infisical CLI login for the site, project and environment in the
+reviewed request. The command reads `PIRATE_WIZARD_STATE_PASSWORD` and
+`CLOUDFLARE_API_TOKEN` from `/runner`. The token must be active and owned
+by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
+with the provider. A local `cf` login or a shell token cannot supply this
+access. See the [token permissions](cloudflare-token-permissions.md).
+
+Disable core dumps and terminal recording. Set a private `TMPDIR` and keep all
 requests, output and state outside Git. Never supply credentials in a
 request, endpoint or command argument.
 
@@ -140,6 +144,25 @@ reconciliation. Stop and preserve the evidence. Never remove an intent,
 adopt a resource, replace a database or start a second stack to bypass a
 failure. After handoff use the registration journal for subsequent work.
 The bootstrap requires fresh D1 and cannot resume a registration.
+
+## Live evidence
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`,
+ran this procedure on testnet 6343. `plan` returned `planned`. `create`
+returned `disarmed` with a matching `complete.json`. The run used the default
+request at registrar revision 9 and the `historical-retained` dependencies on
+the workstation that holds them. The [registration command](enrollment-origin-cli.md#live-evidence)
+then used the resulting service.
+
+These paths still lack live evidence.
+
+- a workstation without the retained managed installation
+- the `fresh-staging` profile, or any registrar revision other than 9
+- an environment other than `staging`, or a chain other than 6343
+- every refusal, an interrupted `create`, reconciliation after a lost reply,
+  and removal of a created service
+- provider behavior on name conflicts and concurrent writes
+- the minimum permissions of the Cloudflare token
 
 ## Offline evidence
 
