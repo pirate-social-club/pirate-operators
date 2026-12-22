@@ -226,6 +226,12 @@ export async function serveV4(
       return json({ signedOut: true });
     }
     if (path === "/api/uploads") return json({ uploads: [] });
+    if (path === "/api/live/posts")
+      return json({
+        schema: "pirate.community-live-posts/1",
+        communityId: song.communityId,
+        livePosts: [],
+      });
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",

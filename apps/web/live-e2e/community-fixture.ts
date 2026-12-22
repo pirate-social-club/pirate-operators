@@ -382,6 +382,12 @@ export async function serveCommunity(
         ...(options.membership === undefined ? {} : {membership: options.membership}),
       });
     }
+    if (path === "/api/live/posts")
+      return json({
+        schema: "pirate.community-live-posts/1",
+        communityId,
+        livePosts: liveFeedPosts(),
+      });
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)

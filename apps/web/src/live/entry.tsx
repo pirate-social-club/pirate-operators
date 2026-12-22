@@ -38,6 +38,7 @@ import {
   type CommunityCapabilities,
   type CommunityClientConfig,
   type CommunityFeed,
+  type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
 import { openingFeed } from "./opening-feed.ts";
@@ -941,17 +942,91 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   // Reads of the feed overlap. One that began before the one on show is the
-  // older, and would bring back what that replaced.
+  // older, and would bring back what that replaced. Songs and broadcasts are
+  // also read apart, so each keeps its own place in the one count of reads.
   let feedReads = 0,
-    feedShown = 0;
+    feedShown = 0,
+    liveShown = 0,
+    liveReadOpen = false,
+    liveDueAt = 0,
+    liveMissingUntil = 0,
+    feedReadsOpen = 0,
+    feedDueAt = 0;
+  // Set while the songs are out of sight, so whoever comes back to them does
+  // not wait for them to be due.
+  let feedLeft = false;
+  /** What is on show is read again once it is this old. */
+  const FEED_FRESH_MS = 15_000;
+  async function readFeed(): Promise<CommunityFeed> {
+    feedReadsOpen++;
+    try {
+      // One that never answers must not stop every later read.
+      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+    } finally {
+      feedReadsOpen--;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+  }
   function showFeed(read: number, next: CommunityFeed): CommunityFeed {
-    const before = feed();
-    if (before?.communityId === next.communityId && read < feedShown)
-      return before;
-    feedShown = read;
-    const shown = renewFeed(before, next);
+    const found = feed();
+    const before = found?.communityId === next.communityId ? found : null;
+    const songs = !before || read >= feedShown;
+    // An answer without broadcasts could not read them, and says nothing.
+    const live = !before || (!!next.livePosts && read >= liveShown);
+    if (before && !songs && !live) return before;
+    if (songs) {
+      feedShown = read;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+    if (live) liveShown = read;
+    const { livePosts, ...rest } = next;
+    const broadcasts = live ? livePosts : before?.livePosts;
+    const shown = renewFeed(found, {
+      ...rest,
+      posts: songs || !before ? next.posts : before.posts,
+      ...(broadcasts ? { livePosts: broadcasts } : {}),
+    });
     setFeed(shown);
     return shown;
+  }
+  /** Broadcasts alone: a small read that waits for no chain. */
+  async function readLive() {
+    const read = ++feedReads;
+    liveReadOpen = true;
+    // A failed read waits as long as the songs do, which bring them as well.
+    let wait = FEED_FRESH_MS;
+    // A server from before this read refuses it, and reads the chain first.
+    let missing = false;
+    try {
+      const response = await fetch("/api/live/posts", {
+        credentials: "same-origin",
+        headers: { accept: "application/json" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      missing = response.status === 404 || response.status === 405;
+      if (!response.ok) return;
+      const answer = (await response.json()) as CommunityLivePosts;
+      // Due on the third tick of the timer below, however early that one is.
+      wait = 2_500;
+      const before = feed();
+      if (
+        !before || read < liveShown ||
+        answer.schema !== "pirate.community-live-posts/1" ||
+        answer.communityId !== before.communityId ||
+        answer.communityId !== boot()?.communityId ||
+        !Array.isArray(answer.livePosts)
+      ) return;
+      liveShown = read;
+      setFeed(renewFeed(before, { ...before, livePosts: answer.livePosts }));
+    } catch {
+      // What is on show stays until the next read.
+    } finally {
+      // Counted from the end, so a slow answer is not followed at once.
+      liveDueAt = performance.now() + (missing ? 60_000 : wait);
+      if (missing) liveMissingUntil = liveDueAt;
+      liveReadOpen = false;
+    }
   }
   function commitCapabilities(
     gen: number,
@@ -1303,23 +1378,30 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // connection routes stay on the server for the deferred integration.
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   void refresh({ clearStatusOnSuccess: true });
-  let feedRefreshInFlight = false;
   const feedRefreshTimer = setInterval(() => {
+    if (walletPage || !boot() || !feed()) return;
     if (
-      walletPage || opening() || learningRoute() || feedRefreshInFlight || document.visibilityState === "hidden" ||
-      !boot() || !feed() || !["home", "community", "songs"].includes(view())
+      opening() || learningRoute() || document.visibilityState === "hidden" ||
+      !["home", "community", "songs"].includes(view())
+    ) {
+      feedLeft = true;
+      liveDueAt = liveMissingUntil;
+      return;
+    }
+    if (!liveReadOpen && performance.now() >= liveDueAt) void readLive();
+    if (
+      feedReadsOpen > 0 ||
+      (!feedLeft && (bootPending() || performance.now() < feedDueAt))
     ) return;
-    feedRefreshInFlight = true;
+    feedLeft = false;
     const read = ++feedReads;
-    void get<CommunityFeed>("/api/feed").then((posts) => {
+    void readFeed().then((posts) => {
       if (
         posts.schema === "pirate.community-feed/1" &&
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined).finally(() => {
-      feedRefreshInFlight = false;
-    });
+    }).catch(() => undefined);
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -1580,8 +1662,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
+              // Never joins a poll: one that is open may predate the post.
               const read = ++feedReads;
-              const posts = await get<CommunityFeed>("/api/feed");
+              const posts = await readFeed();
               if (!owner.active()) return;
               if (
                 posts.schema !== "pirate.community-feed/1" ||
