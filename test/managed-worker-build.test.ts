@@ -69,6 +69,52 @@ test("managed dependencies verify under a small fd limit, preserving lock, resol
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+// Failure modes of hashing several files at once: a file that no reader takes,
+// a digest stored for another file, and a refusal lost in one of the readers.
+// The file count is not a multiple of the reader count.
+test("every selected dependency file is checked again, wherever it is in the list", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "managed-closure-each-"));
+  try {
+    const wizard = join(dir, "apps/community-wizard"), modules = join(wizard, "node_modules");
+    const roots = ["alchemy", "@alchemy.run/cloudflare", "@effect/platform-node", "effect"];
+    const packages: Record<string, object> = {};
+    for (const name of roots) {
+      await mkdir(join(modules, name), { recursive: true });
+      await write(join(modules, name, "package.json"), { name, version: "1.0.0" });
+      packages["node_modules/" + name] = { version: "1.0.0", integrity: "sha512-fixture" };
+    }
+    await write(join(wizard, "package.json"), { dependencies: Object.fromEntries(roots.map(k => [k, "*"])) });
+    for (const path of [join(wizard, "package-lock.json"), join(modules, ".package-lock.json")]) await write(path, { packages });
+    for (let n = 0; n < 12; n++) await writeFile(join(modules, "effect", n + ".js"), "file " + n);
+    const entry = pathToFileURL(resolve("harness/managed-install-dependencies.ts")).href;
+    const child = spawnSync(process.execPath, ["--input-type=module"], { cwd: dir, encoding: "utf8", input: `
+      import assert from "node:assert/strict";
+      import { readFile, readdir, rename, writeFile } from "node:fs/promises";
+      import { ownedManagedPackageDependencies } from ${JSON.stringify(entry)};
+      const { modules, provenance, verify } = await ownedManagedPackageDependencies();
+      const lists = [modules + "/../package.json", modules + "/../package-lock.json"];
+      const files = [...lists, ...(await readdir(modules, { recursive: true, withFileTypes: true }))
+        .filter(f => f.isFile()).map(f => f.parentPath + "/" + f.name)];
+      assert.equal(files.length, 19);
+      for (const file of files) {
+        const original = await readFile(file);
+        await writeFile(file, original + " ");
+        await assert.rejects(verify(), /owned_dependency_input_changed/, file);
+        await writeFile(file, original);
+      }
+      await verify();
+      // The same bytes under each other's names are still a change.
+      const [a, b] = [modules + "/effect/3.js", modules + "/effect/4.js"];
+      await rename(a, a + ".held");
+      await rename(b, a);
+      await rename(a + ".held", b);
+      await assert.rejects(verify(), /owned_dependency_input_changed/);
+      assert.notDeepEqual((await ownedManagedPackageDependencies()).provenance, provenance);
+    ` });
+    assert.equal(child.status, 0, child.stderr);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("a pinned release prebundle produces the same community package without a compiler subprocess and rejects stale bytes", {timeout: 150_000}, async () => {
   const dir = await mkdtemp(join(tmpdir(), "managed-worker-build-"));
   const cli = (args: string[], restricted = false) => spawnSync(process.execPath, [
