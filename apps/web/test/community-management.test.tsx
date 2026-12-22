@@ -13,10 +13,10 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-async function mount(args: Record<string, unknown>) {
+async function mount(args: Record<string, unknown>, own?: (args: unknown) => unknown) {
   const host = document.body.appendChild(document.createElement("div"));
   const Fixture = meta.component as unknown as (props: Record<string, unknown>) => unknown;
-  dispose = render(() => Fixture(args) as never, host);
+  dispose = render(() => (own ? own(args) : Fixture(args)) as never, host);
   await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
   flush();
   return host;
@@ -24,6 +24,7 @@ async function mount(args: Record<string, unknown>) {
 
 type Story = {
   args?: Record<string, unknown>;
+  render?: (args: unknown) => unknown;
   play?: (context: { canvasElement: HTMLElement; args: Record<string, unknown> }) => Promise<void>;
 };
 const entries = Object.entries(stories).filter(([name]) => name !== "default") as [string, Story][];
@@ -31,7 +32,7 @@ const entries = Object.entries(stories).filter(([name]) => name !== "default") a
 test.each(entries)("%s", async (_name, story) => {
   const args = { ...meta.args, ...story.args } as Record<string, unknown>;
   (args.onPay as { mockClear?: () => void }).mockClear?.();
-  const canvasElement = await mount(args);
+  const canvasElement = await mount(args, story.render);
   expect(document.body.textContent).not.toBe("");
   await story.play?.({ canvasElement, args });
 });

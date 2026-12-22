@@ -1,6 +1,7 @@
 import { createSignal, untrack } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
+import { CommunityPageShell } from "../reference/community-page-shell.tsx";
 import { CommunityManagement } from "./community-management.tsx";
 import type { CommunitySettings } from "./community-settings.ts";
 import type { ManagementSection } from "./management-shell.tsx";
@@ -22,7 +23,7 @@ interface FixtureProps {
   section: ManagementSection | null;
   queue?: ListState;
   rewards?: ListState;
-  verdict?: "saved" | "failed" | "already_reviewed";
+  verdict?: "saved" | "saving" | "failed" | "already_reviewed";
   outcome?: RewardOutcome;
   oneAtATime?: boolean;
   /** Money to look after blocks the payments. */
@@ -137,6 +138,7 @@ function ManagementFixture(props: FixtureProps) {
       renderReference={() => <div class="size-full bg-card" />}
       onSection={setSection}
       onVerdict={async (id) => {
+        if (props.verdict === "saving") await new Promise(() => {});
         if (props.verdict === "failed") throw new Error("not saved");
         setDances((items) => items.filter((item) => item.id !== id));
         return props.verdict === "already_reviewed" ? "already_reviewed" : undefined;
@@ -425,5 +427,75 @@ export const ReplaceKey: Story = {
     await userEvent.click(canvas.getByRole("button", { name: "Save" }));
     await expect(await canvas.findByRole("alert")).toHaveTextContent("needs Forced Alignment");
     await expect(canvas.getByLabelText("ElevenLabs key")).toHaveValue("");
+  },
+};
+
+/** The community page's More menu, where the owner gets in. */
+export const ManageFromMore: Story = {
+  render: () => (
+    <CommunityPageShell
+      community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
+      onManage={fn()}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    // One trigger is the phone's sheet, one the computer's menu; CSS shows one.
+    await userEvent.click(page.getAllByRole("button", { name: "More community options" }).at(-1)!);
+    await expect(await page.findByText("Manage")).toBeInTheDocument();
+  },
+};
+
+export const Sections: Story = {
+  args: { section: null },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await expect(page.getAllByText("Hidden posts")[0]).toBeVisible();
+    await expect(page.getAllByText("Telegram")[0]).toBeVisible();
+  },
+};
+
+export const DanceSaving: Story = {
+  args: { section: "queue", verdict: "saving" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByText("Saving… You can leave.")).toBeVisible();
+  },
+};
+
+export const HiddenPosts: Story = {
+  args: { section: "hidden" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Restore Weekly listening thread" })).toBeVisible();
+  },
+};
+
+export const Address: Story = {
+  args: { section: "address" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByText("Main address")).toBeVisible();
+  },
+};
+
+export const ElevenLabs: Story = {
+  args: { section: "elevenlabs" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Check key" })).toBeVisible();
+  },
+};
+
+export const Storage: Story = {
+  args: { section: "storage" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Check storage" })).toBeVisible();
+  },
+};
+
+export const Telegram: Story = {
+  args: { section: "telegram" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Disconnect" })).toBeVisible();
   },
 };
