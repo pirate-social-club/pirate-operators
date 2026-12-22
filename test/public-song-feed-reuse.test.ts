@@ -1,6 +1,6 @@
 // The song feed over the real installed route and a local chain, on a fake
 // clock for the reuse only. Guarded here: a chain read on a warm answer, an
-// answer older than 60 s, one that outlives a local removal, and one that
+// answer older than 90 s, one that outlives a local removal, and one that
 // differs between readers.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -54,9 +54,9 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
     assert.equal(refreshes.length, 0);
   });
 
-  await t.test("an outage is bridged up to 60 s after the last proof, not longer", async () => {
+  await t.test("an outage is bridged up to 90 s after the last proof, not longer", async () => {
     f.chain.unavailable(true);
-    now += 59_000;
+    now += 89_000;
     assert.equal((await feed()).text, plain.text);
     await refreshed();
     now += 2_000;

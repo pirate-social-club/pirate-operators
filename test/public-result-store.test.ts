@@ -41,7 +41,7 @@ test("a verified answer is used without another check for 15 s", async () => {
   assert.equal(f.runs.length, 1);
 });
 
-test("from 15 s to 60 s it is served at once while one refresh runs", async () => {
+test("from 15 s to 90 s it is served at once while one refresh runs", async () => {
   const f = setup();
   await f.hold("one");
   f.pass(15_000);
@@ -53,10 +53,10 @@ test("from 15 s to 60 s it is served at once while one refresh runs", async () =
   assert.equal(f.runs.length, 2);
 });
 
-test("after 60 s a request waits for a real check, and simultaneous ones share it", async () => {
+test("after 90 s a request waits for a real check, and simultaneous ones share it", async () => {
   const f = setup();
   await f.hold("one");
-  f.pass(60_001);
+  f.pass(90_001);
   const waiting = [f.read(), f.read()];
   assert.equal(f.runs.length, 2);
   f.runs[1]!.resolve("two");
@@ -85,7 +85,7 @@ test("a failed proof drops the answer at once", async () => {
   await assert.rejects(next, refused);
 });
 
-test("an unreachable chain keeps the answer, but not past 60 s", async () => {
+test("an unreachable chain keeps the answer, but not past 90 s", async () => {
   const f = setup();
   await f.hold("one");
   f.pass(20_000);
@@ -95,7 +95,7 @@ test("an unreachable chain keeps the answer, but not past 60 s", async () => {
   assert.equal(await f.read(), "one");
   f.runs[2]!.reject(timeout);
   await settle();
-  f.pass(40_001);
+  f.pass(70_001);
   const late = f.read();
   f.runs[3]!.reject(timeout);
   await assert.rejects(late, timeout);
@@ -136,10 +136,10 @@ test("answers do not mix between keys, and the oldest leaves when full", async (
   assert.equal(f.runs.length, 4);
 });
 
-test("timeouts never renew the answer: served at 59 s, not at 61 s", async () => {
+test("timeouts never renew the answer: served at 89 s, not at 91 s", async () => {
   const f = setup();
   await f.hold("one");
-  for (const [ms, run] of [[30_000, 1], [29_000, 2]] as const) {
+  for (const [ms, run] of [[60_000, 1], [29_000, 2]] as const) {
     f.pass(ms);
     assert.equal(await f.read(), "one");
     f.runs[run]!.reject(timeout);

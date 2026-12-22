@@ -3,7 +3,7 @@ import { CommunityError } from "../packages/community/common.ts";
 /** A verified public answer is used as it is for this long. */
 export const PUBLIC_RESULT_FRESH_MS = 15_000;
 /** After that it is still served, while one refresh runs, up to this age. */
-export const PUBLIC_RESULT_MAX_MS = 60_000;
+export const PUBLIC_RESULT_MAX_MS = 90_000;
 
 interface Entry {
   readonly value: unknown;
@@ -21,8 +21,9 @@ export interface PublicCheck<T> {
   incomplete(): void;
 }
 
-/** A check that has not ended by now belongs to a request that went away. */
-const LOST_MS = PUBLIC_RESULT_MAX_MS;
+/** A check that has not ended by now belongs to a request that went away, and
+ * a request that found no place for one by now is refused. */
+const LOST_MS = 60_000;
 const POLL_MS = 50;
 /** How long a request watches another one's check before it makes its own. */
 const PATIENCE_MS = 3_000;
