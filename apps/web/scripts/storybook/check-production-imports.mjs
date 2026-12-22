@@ -42,6 +42,7 @@ const supportPaths = [
   // is when its line goes.
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
+  "src/shell/install-sheets.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {
