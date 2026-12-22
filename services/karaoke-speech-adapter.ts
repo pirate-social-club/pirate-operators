@@ -7,6 +7,10 @@ import {
 } from "../packages/karaoke/elevenlabs-realtime.ts";
 import type { ResultStore } from "./learning-transactions.ts";
 import {
+  SPEECH_MEMBER_LIMIT,
+  speechMemberLimitReached,
+} from "./study-speech-admission.ts";
+import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
@@ -26,6 +30,8 @@ export function admittedKaraokeAdapter(options: {
   env: SpeechAdmissionEnv;
   store: Pick<ResultStore, "get" | "set" | "transaction">;
   ticketId: string;
+  /** The participant's wallet from the issuer-signed ticket. */
+  member?: string;
   learnerGeneration: number;
   apiKey?: string;
   speechService?: {
@@ -76,7 +82,14 @@ export function admittedKaraokeAdapter(options: {
         ordinal: dispatch.ordinal,
         generation: options.learnerGeneration,
       }),
-    );
+      1,
+      options.member,
+    ).catch((error: unknown) => {
+      // Trying again today cannot succeed, so the relay stops asking.
+      if (speechMemberLimitReached(error))
+        input.onTerminalError?.(SPEECH_MEMBER_LIMIT);
+      throw error;
+    });
     const resolve = async (
       outcome: "succeeded" | "refused" | "unknown",
       evidence: Record<string, unknown>,

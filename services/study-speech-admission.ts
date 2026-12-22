@@ -19,6 +19,9 @@ export interface SpeechAdmissionPolicy {
   dailyUnits: number;
   websiteStudyReservedUnits: number;
   telegramTrialUnits: number;
+  /** Most units one member may use in a UTC day. Policies signed before this
+   * limit existed omit it, keep their exact digest and have no member limit. */
+  perAccountDailyUnits?: number;
 }
 export interface SpeechReservationInput {
   communityId: string;
@@ -27,6 +30,9 @@ export interface SpeechReservationInput {
   requestId: string;
   payloadDigest: string;
   units: number;
+  /** `speechMemberDigest` of the member the server authenticated, or null for
+   * the community's own work, such as song alignment. Never a raw wallet. */
+  memberDigest?: string | null;
 }
 export interface SpeechReservation extends SpeechReservationInput {
   schema: typeof SPEECH_ADMISSION_SCHEMA;
@@ -46,6 +52,27 @@ const charged = "('reserved','dispatched','succeeded','unknown')";
 export const speechAdmissionObjectName = (
   scope: Pick<SpeechAdmissionPolicy, "communityId" | "keyGeneration">,
 ) => `speech-admission-v1:${scope.communityId}:${scope.keyGeneration}`;
+
+/** Refusal code for a member who has used their own daily units. */
+export const SPEECH_MEMBER_LIMIT = "speech_member_daily_limit_reached";
+export const speechMemberLimitReached = (error: unknown) =>
+  error instanceof Error && error.message === SPEECH_MEMBER_LIMIT;
+
+/** One member across every channel of one community. The community is part of
+ * the input, so the same wallet has a different digest in each community. This
+ * does not hide a known public wallet: anyone who has one, a community ID and
+ * the ledger can compute the digest and look for it. */
+export function speechMemberDigest(communityId: string, wallet: string) {
+  check(
+    /^0x[0-9a-f]{40}$/i.test(wallet) && !/^0x0+$/i.test(wallet),
+    "speech_member_identity_required",
+  );
+  return digest({
+    schema: "pirate.speech-member/1",
+    communityId,
+    wallet: wallet.toLowerCase(),
+  });
+}
 
 const SPEECH_ADMISSION_POLICY_KEYS = [
   "communityId",
@@ -71,9 +98,10 @@ export function parseSpeechAdmissionPolicy(
     "speech_admission_policy_invalid",
   );
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record);
+  const memberCapped = Object.hasOwn(record, "perAccountDailyUnits");
   check(
-    keys.length === SPEECH_ADMISSION_POLICY_KEYS.length &&
+    Object.keys(record).length ===
+      SPEECH_ADMISSION_POLICY_KEYS.length + Number(memberCapped) &&
       SPEECH_ADMISSION_POLICY_KEYS.every((key) => Object.hasOwn(record, key)),
     "speech_admission_policy_invalid",
   );
@@ -96,7 +124,11 @@ export function parseSpeechAdmissionPolicy(
       policy.websiteStudyReservedUnits <= policy.dailyUnits &&
       policy.telegramTrialUnits >= 0 &&
       policy.telegramTrialUnits <=
-        policy.dailyUnits - policy.websiteStudyReservedUnits,
+        policy.dailyUnits - policy.websiteStudyReservedUnits &&
+      (!memberCapped ||
+        (Number.isSafeInteger(policy.perAccountDailyUnits) &&
+          policy.perAccountDailyUnits! > 0 &&
+          policy.perAccountDailyUnits! <= policy.dailyUnits)),
     "speech_admission_policy_invalid",
   );
   return {
@@ -105,6 +137,9 @@ export function parseSpeechAdmissionPolicy(
     dailyUnits: policy.dailyUnits,
     websiteStudyReservedUnits: policy.websiteStudyReservedUnits,
     telegramTrialUnits: policy.telegramTrialUnits,
+    ...(memberCapped
+      ? { perAccountDailyUnits: policy.perAccountDailyUnits }
+      : {}),
   };
 }
 
@@ -302,7 +337,30 @@ export class CommunitySpeechAdmission {
     );
     return row;
   }
-  reserve(input: SpeechReservationInput): SpeechReservation {
+  /** The member a reservation counts against. With a member limit configured,
+   * a learner channel without an authenticated member is refused. */
+  private member(input: SpeechReservationInput) {
+    if (this.policy.perAccountDailyUnits === undefined) return undefined;
+    // Telegram trial guests have no community account. Their own per-guest
+    // quota and the trial limit below apply instead.
+    if (input.channel === "telegram-trial" || input.channel === "processing")
+      return undefined;
+    if (input.memberDigest === null && input.channel === "website-karaoke")
+      return undefined;
+    check(
+      typeof input.memberDigest === "string" &&
+        /^0x[0-9a-f]{64}$/.test(input.memberDigest),
+      "speech_member_identity_required",
+    );
+    return input.memberDigest;
+  }
+  reserve(request: SpeechReservationInput): SpeechReservation {
+    const { memberDigest: _memberDigest, ...unattributed } = request,
+      member = this.member(request),
+      input: SpeechReservationInput = {
+        ...unattributed,
+        ...(member === undefined ? {} : { memberDigest: member }),
+      };
     check(
       input.communityId === this.policy.communityId &&
         input.keyGeneration === this.policy.keyGeneration,
@@ -343,12 +401,20 @@ export class CommunitySpeechAdmission {
           total: number;
           other: number;
           trial: number;
-        }>(`SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial FROM speech_reservations WHERE day=? AND state IN ${charged}`, day)
+          member: number;
+        }>(`SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial, COALESCE(SUM(CASE WHEN json_extract(value,'$.memberDigest')=? THEN units ELSE 0 END),0) member FROM speech_reservations WHERE day=? AND state IN ${charged}`, member ?? "", day)
         .one();
       check(
         usage.total + input.units <= this.policy.dailyUnits,
         "speech_budget_exhausted",
       );
+      // Summed from the same rows as the community total, so releasing a
+      // reservation returns its units to both, and a refusal costs neither.
+      if (member !== undefined)
+        check(
+          usage.member + input.units <= this.policy.perAccountDailyUnits!,
+          SPEECH_MEMBER_LIMIT,
+        );
       if (input.channel !== "website-study")
         check(
           usage.other + input.units <=

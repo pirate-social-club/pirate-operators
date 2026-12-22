@@ -17,6 +17,7 @@ import {
 } from "../packages/karaoke/audio-relay.ts";
 import { check, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
+import { SPEECH_MEMBER_LIMIT } from "./study-speech-admission.ts";
 import {
   RECONNECT_WINDOW_S,
   type KaraokeManifest,
@@ -46,6 +47,7 @@ const MAX_WORDS = 2000;
 export class KaraokeAudioState extends ServiceState {
   private readonly relays = new Map<string, KaraokeAudioRelay>();
   private readonly idle = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly toldLimit = new WeakSet<WebSocket>();
 
   override async webSocketMessage(
     ws: WebSocket,
@@ -136,6 +138,25 @@ export class KaraokeAudioState extends ServiceState {
     });
     if (decoded.error) throw new Error(decoded.error.code);
     await relay.audio(decoded.frame);
+    this.tellLimit(ticketId, relay);
+  }
+
+  /**
+   * Says it once for each connection, not once for each audio frame. The relay
+   * can reach the limit while the learner is paused, when its provider stream
+   * drops and reconnects, so this cannot wait for the next frame.
+   */
+  private tellLimit(ticketId: string, relay: KaraokeAudioRelay) {
+    if (relay.terminal !== `stt_${SPEECH_MEMBER_LIMIT}`) return;
+    for (const socket of this.ctx.getWebSockets(ticketId)) {
+      if (this.toldLimit.has(socket)) continue;
+      this.toldLimit.add(socket);
+      try {
+        socket.send(JSON.stringify({ type: "error", code: SPEECH_MEMBER_LIMIT }));
+      } catch {
+        /* A closed listener has nobody to tell. */
+      }
+    }
   }
 
   /**
@@ -216,6 +237,7 @@ export class KaraokeAudioState extends ServiceState {
                 env: this.env as Env & SpeechAdmissionEnv,
                 store: this.store,
                 ticketId,
+                member: ticket.participant,
                 learnerGeneration: attempt.generation,
                 ...(speechService ? { speechService } : { apiKey }),
                 ...(audioEnv.KARAOKE_REALTIME_SPEECH_URL
@@ -240,6 +262,7 @@ export class KaraokeAudioState extends ServiceState {
             // A failure before draining is retried by the next persisted
             // change; storage failures are the Durable Object's to surface.
           }
+          this.tellLimit(ticketId, relay);
         });
       },
     });

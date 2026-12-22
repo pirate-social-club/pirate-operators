@@ -13,6 +13,7 @@ import { recognitionProfile } from "../../packages/recognition/intent.ts";
 import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authority.ts";
 import { quicknetRelayOrigin, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
+import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { canonicalDigest } from "./installed-records.ts";
@@ -161,6 +162,20 @@ function consent(input: unknown) {
     admission: "admitted" as const, publicityPolicyHash: hashText(publicity) };
 }
 
+/** The speech limits, checked by the parser that the running services use. They
+ * cannot change after signing, so a misspelt name or an impossible value must
+ * stop here. The host supplies `communityId`, so the file cannot. */
+function speechLimits(input: unknown, communityId: string) {
+  const code = "host_setup_speech_admission_invalid";
+  insist(input !== null && typeof input === "object" && !Object.hasOwn(input, "communityId"), code);
+  try {
+    parseSpeechAdmissionPolicy({ ...object(input), communityId });
+  } catch {
+    insist(false, code);
+  }
+  return input;
+}
+
 /** Load the check from this release. A release without it cannot run a sender. */
 export async function drawingRelease() {
   const module = "./web2-drawing-key.ts";
@@ -261,7 +276,7 @@ export async function composeHost(input: {
     learning = fields(row.learning, ["contract", "paymentToken", "speechAdmission"]);
     practice.learning = {
       study: has("study"), karaoke: has("karaoke"), contract: address(learning.contract),
-      releaseHash: bootstrap.artifactDigest, speechAdmission: learning.speechAdmission,
+      releaseHash: bootstrap.artifactDigest, speechAdmission: speechLimits(learning.speechAdmission, identities.communityId),
       speechBudget: { service: "operator", className: "SpeechBudget" },
       karaokeOperator: {
         service: "operator", address: identities.addresses.operator, issuerAddress: publisher,

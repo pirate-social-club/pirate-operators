@@ -220,6 +220,13 @@ export class TelegramBotViews {
   async outcome(job: TelegramStudyWork): Promise<TelegramNativeMessage[]> {
     const view = job.resultView!;
     if (!job.grade) {
+      if (job.failure === "speech_member_daily_limit_reached")
+        return [
+          {
+            kind: "text",
+            text: "You have reached your daily speech practice limit. Try again tomorrow.",
+          },
+        ];
       if (job.failure === "speech_capacity_unavailable")
         return [
           {

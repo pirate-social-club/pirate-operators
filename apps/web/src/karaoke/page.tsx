@@ -431,7 +431,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           }
         } else
           stopFailedScoring(
-            "Scoring stopped",
+            message.code === "speech_member_daily_limit_reached"
+              ? "You have reached your daily speech practice limit. Try again tomorrow."
+              : "Scoring stopped",
           );
       }
     },

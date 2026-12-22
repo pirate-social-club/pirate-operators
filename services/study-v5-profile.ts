@@ -39,6 +39,9 @@ export function privateStudyV5Profile(
           "dailyUnits",
           "websiteStudyReservedUnits",
           "telegramTrialUnits",
+          ...(Object.hasOwn(policy, "perAccountDailyUnits")
+            ? ["perAccountDailyUnits"]
+            : []),
         ]
           .sort()
           .join() &&
@@ -56,6 +59,10 @@ export function privateStudyV5Profile(
         policy.telegramTrialUnits >= 0 &&
         policy.telegramTrialUnits <=
           policy.dailyUnits - policy.websiteStudyReservedUnits &&
+        (!Object.hasOwn(policy, "perAccountDailyUnits") ||
+          (Number.isSafeInteger(policy.perAccountDailyUnits) &&
+            policy.perAccountDailyUnits! > 0 &&
+            policy.perAccountDailyUnits! <= policy.dailyUnits)) &&
         profile.speechPolicyHash === digest(policy),
       "study_private_v5_speech_admission_required",
       503,

@@ -30,6 +30,7 @@ export interface SpeechAdmissionPolicy {
   dailyUnits: number;
   websiteStudyReservedUnits: number;
   telegramTrialUnits: number;
+  perAccountDailyUnits?: number;
 }
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import {
@@ -400,7 +401,12 @@ export function buildWeb2PrivatePracticeReleaseBindings(
         learning.speechAdmission.dailyUnits > 0 &&
         learning.speechAdmission.websiteStudyReservedUnits > 0 &&
         learning.speechAdmission.websiteStudyReservedUnits <=
-          learning.speechAdmission.dailyUnits,
+          learning.speechAdmission.dailyUnits &&
+        (learning.speechAdmission.perAccountDailyUnits === undefined ||
+          (Number.isSafeInteger(learning.speechAdmission.perAccountDailyUnits) &&
+            learning.speechAdmission.perAccountDailyUnits > 0 &&
+            learning.speechAdmission.perAccountDailyUnits <=
+              learning.speechAdmission.dailyUnits)),
       "web2_learning_profile_invalid",
       409,
     );

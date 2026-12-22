@@ -41,7 +41,8 @@ export async function hostServicesFixture(communityId: Hex, features: string[]) 
     signingKeyId: "feed", moderationSigner: a("6"), recognition: recognitionProfileFor(recognitionBinding()),
     controller: a("8"), funding: { publisherMinimumWei: "1000" }, publishingWindow: { validFrom: now - 60, expiresAt: now + 315360000 },
     ...(features.some(f => f === "study" || f === "karaoke") ? { learning: { contract: a("d"), paymentToken: a("1"),
-      speechAdmission: { keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0 } } } : {}),
+      speechAdmission: { keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0,
+        perAccountDailyUnits: 5 } } } : {}),
     ...(features.includes("dance") ? { dance: {
       source: { schema: "pirate.dance-canonical-source/2", domain: { ...domain, chainId: "6343" }, pin: { ...pin, deploymentBlock: "10" },
         sourceHash: danceSourceHash(domain, pin), capturePolicy: a("f"), capturePolicyRuntimeHash: hashText("capture") },

@@ -159,7 +159,11 @@ export interface LessonState {
   privateV5?: StudyPrivateV5Entry;
   telegram?: StudyTelegramEntry;
   graderRevision?: AdmittedStudyGrader;
+  /** Makes every new attempt's id unique, whatever refused the last one. */
   speechRetrySerial?: number;
+  /** Failures of the speech service, which set the retry cooldown. A lesson
+   * saved without it had only such failures, so its serial is the count. */
+  speechTransientFailures?: number;
   speechRetryAfter?: number;
   policy: typeof STUDY_QUEUE_POLICY;
   song: StudySong;

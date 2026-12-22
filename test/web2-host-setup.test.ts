@@ -209,6 +209,8 @@ test("every feature composes into files that pass the stock policy checks and co
   const template = policy.privatePracticeTemplate!;
   assert.equal(template.learning!.karaokeOperator.issuerAddress, identities.addresses.publisher);
   assert.equal(template.rewards!.profile.programId, identities.rewardsProgramId);
+  // The services file, not the Wizard's manifest, sets the member's daily limit.
+  assert.equal(template.learning!.speechAdmission.perAccountDailyUnits, 5);
   assert.deepEqual(files.lifetimes.danceOwnerWindow, services.dance!.ownerWindow);
   // A first installation starts from the current block while the safe one is behind.
   const now = Math.floor(Date.now() / 1000);
@@ -219,6 +221,41 @@ test("every feature composes into files that pass the stock policy checks and co
       return Response.json({ jsonrpc: "2.0", id: 1, result: method === "eth_chainId" ? "0x18c7" : { timestamp: "0x" + (now - age).toString(16) } });
     } });
   assert.deepEqual(report.rows.filter(row => row.section === "rpc").map(row => row.status), ["PASS", "PASS"]);
+});
+
+// Ways this check can fail:
+// 1. A misspelt name is signed, and the community has no member limit.
+// 2. An impossible value is signed, and activation refuses it when it is too late.
+// 3. A good policy is changed on its way into the file to be signed.
+test("speech limits that the services could not run are refused before there is anything to sign", async t => {
+  const { compose, services } = await composed(t, ["study", "karaoke"]);
+  const { perAccountDailyUnits: _, ...plain } = services.learning!.speechAdmission;
+  const put = (speechAdmission: unknown) => compose({ learning: { ...services.learning!, speechAdmission } });
+  for (const good of [plain, { ...plain, perAccountDailyUnits: 1 }, { ...plain, perAccountDailyUnits: plain.dailyUnits }]) {
+    const files = await put(good);
+    assert.deepEqual(files.provision.bindingPolicyBody.privatePracticeTemplate!.learning!.speechAdmission, good);
+  }
+  const { dailyUnits: _daily, ...incomplete } = plain;
+  const refused: [string, unknown][] = [
+    ...[0, -1, 1.5, plain.dailyUnits + 1, "5", null, true, [5]].map((value): [string, unknown] =>
+      ["perAccountDailyUnits " + JSON.stringify(value), { ...plain, perAccountDailyUnits: value }]),
+    ["misspelt limit", { ...plain, perAccountDailyUnit: 5 }],
+    ["extra field", { ...plain, extraKey: 1 }],
+    ["extra field beside a limit", { ...plain, perAccountDailyUnits: 5, extraKey: 1 }],
+    ["community chosen in the file", { ...plain, communityId: services.communityId }],
+    ["missing field", incomplete],
+    ["misspelt required field", { ...incomplete, dailyUnit: 50 }],
+    ["no daily units", { ...plain, dailyUnits: 0 }],
+    ["trials over the shared part", { ...plain, telegramTrialUnits: plain.dailyUnits }],
+    ["key generation", { ...plain, keyGeneration: "gen 1" }],
+    ["text", JSON.stringify(plain)], ["list", [plain]], ["nothing", null],
+  ];
+  for (const [name, value] of refused)
+    await assert.rejects(put(value), error => {
+      // The code that the setup command prints.
+      assert.equal(hostComposeError(error), "host_setup_speech_admission_invalid", name);
+      return true;
+    }, name);
 });
 
 test("a drawing sender composes with its key outside every state root", { skip: !supportsDrawing && "this release has no drawing sender" }, async t => {

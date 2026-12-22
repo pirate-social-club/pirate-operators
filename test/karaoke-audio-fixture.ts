@@ -37,7 +37,7 @@ export async function audioCommunity(
   streams: SimulatedStream[],
   /** Null runs the operator without a provider credential. */
   elevenLabsApiKey: string | null = "simulated-elevenlabs-key",
-  options: { serviceMode?: "internal" } = {},
+  options: { serviceMode?: "internal"; speechAdmission?: string } = {},
 ) {
   const start = (await chainTime(evm)) + 1;
   const workerOptions = {
