@@ -12,6 +12,7 @@ function setup() {
     now: () => now,
     unreachable: (error) => error === timeout,
     limit: 2,
+    wait: () => settle(),
   });
   const runs: { resolve(value: string): void; reject(error: Error): void }[] = [];
   const verify = () =>
@@ -21,9 +22,9 @@ function setup() {
     runs,
     verify,
     pass: (ms: number) => { now += ms; },
-    read: (key = "feed") => store.read(key, verify),
+    read: (key = "feed") => store.read(key, verify, () => {}),
     async hold(value: string, key = "feed") {
-      const first = store.read(key, verify);
+      const first = store.read(key, verify, () => {});
       runs.at(-1)!.resolve(value);
       assert.equal(await first, value);
     },
@@ -180,18 +181,55 @@ test("a refusal after a timeout still drops the answer at once", async () => {
   await assert.rejects(next, refused);
 });
 
-test("a second refresh joins the one still running", async () => {
+test("a second refresh is skipped while one runs", async () => {
   const f = setup();
-  const both = [f.store.refresh("feed", f.verify), f.store.refresh("feed", f.verify)];
+  const first = f.store.refresh("feed", f.verify);
+  await f.store.refresh("feed", f.verify);
   assert.equal(f.runs.length, 1);
   f.runs[0]!.resolve("one");
-  assert.deepEqual(await Promise.all(both), ["one", "one"]);
+  await first;
+  assert.equal(await f.read(), "one");
+});
+
+test("a check whose visitor left does not hold up the next one for ever", async () => {
+  const f = setup();
+  void f.read(); // Never answered: the runtime stopped it.
+  f.pass(60_001);
+  const next = f.read();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("one");
+  assert.equal(await next, "one");
+});
+
+test("a waiting request makes its own check when the one it watched fails", async () => {
+  const f = setup();
+  const first = f.read(),
+    second = f.read();
+  assert.equal(f.runs.length, 1);
+  f.runs[0]!.reject(timeout);
+  await assert.rejects(first, timeout);
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("one");
+  assert.equal(await second, "one");
+});
+
+test("the refresh behind a served answer is handed over to outlive the response", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  const handed: Promise<unknown>[] = [];
+  assert.equal(await f.store.read("feed", f.verify, (refresh) => handed.push(refresh)), "one");
+  assert.equal(handed.length, 1);
+  f.runs[1]!.reject(refused);
+  await handed[0]; // Must not reject: nobody is left to handle it.
 });
 
 test("a check that fails before it waits leaves the next one free to run", async () => {
   const f = setup();
   await assert.rejects(
-    f.store.read("feed", () => { throw refused; }),
+    f.store.read("feed", () => { throw refused; }, () => {}),
     refused,
   );
   await f.hold("one");

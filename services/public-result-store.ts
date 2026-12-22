@@ -9,16 +9,24 @@ interface Entry {
   readonly verifiedAt: number;
 }
 
+/** A check that has not ended by now belongs to a request that went away. */
+const LOST_MS = PUBLIC_RESULT_MAX_MS;
+const POLL_MS = 50;
+
 /** Fully verified answers to public, signed-out reads, in this process only.
  *
  * Holds what the chain said, never what the community's own database says:
  * the caller checks removals and blocks there on every request. Never use it
- * for posting, sign-in, member or private media, rewards, wallet or paid Live. */
+ * for posting, sign-in, member or private media, rewards, wallet or paid Live.
+ *
+ * The runtime ends a request's work when its visitor leaves, so no request ever
+ * waits on a promise another one started. It watches this memory instead. */
 export class PublicResultStore {
   private readonly entries = new Map<string, Entry>();
-  private readonly refreshes = new Map<string, { answer?: Promise<unknown> }>();
+  private readonly running = new Map<string, { readonly startedAt: number }>();
   private readonly now: () => number;
   private readonly unreachable: (error: unknown) => boolean;
+  private readonly wait: (ms: number) => Promise<void>;
   private readonly limit: number;
 
   constructor(options: {
@@ -26,56 +34,80 @@ export class PublicResultStore {
     /** True only when the chain could not be asked. Every other failure is an
      * answer, and drops what is held. */
     unreachable: (error: unknown) => boolean;
+    wait?: (ms: number) => Promise<void>;
     limit?: number;
   }) {
     this.now = options.now;
     this.unreachable = options.unreachable;
+    this.wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
     this.limit = options.limit ?? 256;
   }
 
-  async read<T>(key: string, verify: () => Promise<T>): Promise<T> {
-    const entry = this.entries.get(key),
-      age = entry ? this.now() - entry.verifiedAt : Infinity;
-    // A clock that went back proves nothing about age.
-    if (entry && age >= 0 && age < PUBLIC_RESULT_FRESH_MS)
-      return entry.value as T;
-    const refresh = this.refresh(key, verify);
-    if (entry && age >= 0 && age <= PUBLIC_RESULT_MAX_MS) {
-      refresh.catch(() => {});
+  /** `background` keeps a refresh alive after the response, as waitUntil does. */
+  async read<T>(
+    key: string,
+    verify: () => Promise<T>,
+    background: (refresh: Promise<unknown>) => void,
+  ): Promise<T> {
+    const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (entry) {
+      if (!this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) background(this.refresh(key, verify));
       return entry.value as T;
     }
-    return refresh;
+    while (this.busy(key)) {
+      await this.wait(POLL_MS);
+      const found = this.held(key, PUBLIC_RESULT_MAX_MS);
+      if (found) return found.value as T;
+    }
+    return this.check(key, verify);
   }
 
-  /** Verifies again now, or joins the verification already running. */
-  refresh<T>(key: string, verify: () => Promise<T>): Promise<T> {
-    const running = this.refreshes.get(key);
-    if (running?.answer) return running.answer as Promise<T>;
-    const verifiedAt = this.now(),
-      run: { answer?: Promise<unknown> } = {};
-    this.refreshes.set(key, run);
-    const answer = (async () => {
-      try {
-        const value = await verify();
-        // Dropped while this ran: what it read may predate the reason.
-        if (this.refreshes.get(key) === run) this.keep(key, { value, verifiedAt });
-        return value;
-      } catch (error) {
-        if (this.refreshes.get(key) === run && !this.unreachable(error))
-          this.entries.delete(key);
-        throw error;
-      } finally {
-        if (this.refreshes.get(key) === run) this.refreshes.delete(key);
-      }
-    })();
-    run.answer = answer;
-    return answer;
+  /** Verifies again unless a check is running. Never rejects. */
+  async refresh(key: string, verify: () => Promise<unknown>): Promise<void> {
+    if (this.busy(key)) return;
+    try {
+      await this.check(key, verify);
+    } catch {
+      /* check() has already kept or dropped the answer. */
+    }
   }
 
-  /** Forgets an answer and ignores any verification of it still running. */
+  /** Forgets an answer and ignores any check of it still running. */
   drop(key: string) {
     this.entries.delete(key);
-    this.refreshes.delete(key);
+    this.running.delete(key);
+  }
+
+  private async check<T>(key: string, verify: () => Promise<T>): Promise<T> {
+    const run = { startedAt: this.now() };
+    this.running.set(key, run);
+    try {
+      const value = await verify();
+      // Dropped while this ran: what it read may predate the reason.
+      if (this.running.get(key) === run)
+        this.keep(key, { value, verifiedAt: run.startedAt });
+      return value;
+    } catch (error) {
+      if (this.running.get(key) === run && !this.unreachable(error))
+        this.entries.delete(key);
+      throw error;
+    } finally {
+      if (this.running.get(key) === run) this.running.delete(key);
+    }
+  }
+
+  private busy(key: string) {
+    const run = this.running.get(key);
+    if (!run) return false;
+    const age = this.now() - run.startedAt;
+    return age >= 0 && age <= LOST_MS;
+  }
+
+  /** A clock that went back proves nothing about age. */
+  private held(key: string, max: number) {
+    const entry = this.entries.get(key),
+      age = entry ? this.now() - entry.verifiedAt : -1;
+    return entry && age >= 0 && age <= max ? entry : undefined;
   }
 
   private keep(key: string, entry: Entry) {
