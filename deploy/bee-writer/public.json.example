@@ -1,0 +1,22 @@
+{
+  "writerHost": "swarm-writer.example.test",
+  "gatewayHost": "swarm-gateway.example.test",
+  "batchBindingsFile": "/var/lib/example-bindings/batch-bindings.json",
+  "deniedBatches": [],
+  "sites": [
+    {
+      "id": "example-a",
+      "serviceIP": "192.0.2.18",
+      "serviceHash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "feedOwner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "allowedOrigins": ["https://a.example.test", "https://club.a.example.test"]
+    },
+    {
+      "id": "example-b",
+      "serviceIP": "192.0.2.18",
+      "serviceHash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "feedOwner": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "allowedOrigins": ["https://b.example.test"]
+    }
+  ]
+}
