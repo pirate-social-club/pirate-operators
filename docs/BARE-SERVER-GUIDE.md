@@ -1401,7 +1401,7 @@ jq -n --slurpfile config "$CONFIG" --arg file "$CONFIG" --arg commitment "$MANAG
 node harness/launch-digest.ts record --file "$BOOTSTRAP_PLAN" --sha256 "$(sha256sum "$BOOTSTRAP_PLAN" | cut -d' ' -f1)"
 ```
 
-The plan is valid for one hour. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
+The plan is valid for 30 days. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
 
 ```sh
 node harness/launch-deploy.ts --plan "$BOOTSTRAP_PLAN" --approval "$BOOTSTRAP_APPROVAL" --commitment "$MANAGED_COMMITMENT"
