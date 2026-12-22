@@ -26,7 +26,7 @@ class RecordingStore extends PublicResultStore {
 }
 
 test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 240_000 }, async (t) => {
-  const { f, ids } = await publishedClips(2);
+  const { f, ids, renewPolicy } = await publishedClips(2);
   t.after(f.close);
   const { env, db } = f.application,
     owner = await f.login(),
@@ -126,8 +126,16 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
     now += 20_000;
     await ask("/api/feed");
     await refreshed();
+    // The product serves no clip under the policy of another configuration.
+    for (const answer of [await play(first), await feed()])
+      assert.deepEqual(
+        [answer.status, (JSON.parse(answer.text) as { error: string }).error],
+        [503, "dance_private_policy_changed"],
+      );
+    await refreshed();
+    renewPolicy();
     const clip = await play(first);
-    assert.equal(clip.status, 200);
+    assert.deepEqual([clip.status, clip.text], [200, plainClip.text]);
     assert.ok(clip.chainReads > 0, "it was proved again under the new configuration");
     await refreshed();
     assert.deepEqual(listed((await feed()).text), ids);
