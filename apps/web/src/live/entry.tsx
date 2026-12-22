@@ -946,7 +946,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function readFeed(): Promise<CommunityFeed> {
     feedReadsOpen++;
     try {
-      return await get<CommunityFeed>("/api/feed");
+      // One that never answers must not stop every later read.
+      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
     } finally {
       feedReadsOpen--;
       feedDueAt = performance.now() + FEED_FRESH_MS;

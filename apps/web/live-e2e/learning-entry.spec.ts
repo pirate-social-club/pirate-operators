@@ -474,11 +474,14 @@ test.describe("practice link resilience", () => {
     const fixture = await serveLearningEntry(page, "web2-private");
     let reads = 0;
     page.on("request", request => { if (request.url() === origin + "/api/feed") reads++; });
+    await page.clock.install();
     await page.goto(`${origin}/?sing=${fixture.postId}#/songs`);
     await expect(startKaraoke(page)).toBeEnabled();
     const initial = reads;
-    // The fixture needs one initial feed, followed by two poll intervals.
+    // The fixture needs one initial feed. A visible Songs screen would read
+    // again within a second of that one being 15 seconds old.
     expect(initial).toBeGreaterThan(0);
+    await page.clock.fastForward(16_000);
     await page.waitForTimeout(2300);
     expect(reads).toBe(initial);
     await page.getByRole("button", { name: /^(back|exit karaoke|close)$/i }).first().click();
