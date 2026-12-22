@@ -167,6 +167,7 @@ import { serveInputCapability } from "../packages/community/input-capabilities.t
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
 import { cleanupExpiredLiveReplayMedia } from "./community-live-retention.ts";
+import { cleanupUnfinishedUploads } from "./unfinished-upload-cleanup.ts";
 import type { LiveOrderQuote } from "./community-live-evidence.ts";
 import { withInstalledPaidLive } from "./live-paid-runtime.ts";
 import type { LiveStartAdmission } from "./community-live-start.ts";
@@ -3362,8 +3363,9 @@ export async function communityScheduled(
       (async () => {
         await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
         await recoverLivePublications(env);
-        const [liveCleanup, studyWork] = await Promise.allSettled([
+        const [liveCleanup, uploadCleanup, studyWork] = await Promise.allSettled([
           cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
+          cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
           (async () => {
             await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
             const [study] = await Promise.allSettled([
@@ -3375,6 +3377,7 @@ export async function communityScheduled(
         ]);
         const subErrors = [
           ...(liveCleanup.status === "rejected" ? [liveCleanup.reason] : []),
+          ...(uploadCleanup.status === "rejected" ? [uploadCleanup.reason] : []),
           ...(studyWork.status === "rejected" ? [studyWork.reason] : []),
         ];
         if (subErrors.length > 1) throw new AggregateError(subErrors, "community_scheduled_failed");
@@ -3425,6 +3428,16 @@ export async function communityScheduled(
   }
   try {
     await cleanupExpiredLiveReplayMedia(
+      env.DB,
+      env.MEDIA,
+      deployment.directoryProfile.communityId,
+      provided?.now,
+    );
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await cleanupUnfinishedUploads(
       env.DB,
       env.MEDIA,
       deployment.directoryProfile.communityId,
