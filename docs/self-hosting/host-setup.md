@@ -76,7 +76,7 @@ Stop if any of the three digests differs.
 | `drawingSender` | `true` creates the separate account that sends drawings. Needs Rewards and a release built with `drawingSender` in its migration selection |
 | `serviceUser` | The service account. Default `pirate`. It must have user and group ID 1000. If the server already has such an account, name it |
 | `recognition` | Paths of the recognition binding and the private key file. See step 5 |
-| `caddy` | Path of the pinned Caddy program. Without it, setup downloads the pinned release from GitHub |
+| `caddy` | Path of the pinned Caddy program. It must be a regular file, not a link. Without it, setup downloads the pinned release from GitHub |
 | `ports` | `front`, `inner` and `upstream`. Defaults 8789, 8790 and 29443 |
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
@@ -201,7 +201,7 @@ Do not use `systemctl stop` for the attended service. It signals every process a
 
 | Path | Content |
 | --- | --- |
-| `/var/lib/pirate-web2-setup/SITE` | The record of finished steps, the shipment and the composed files. `attended` holds the output file of the attended service |
+| `/var/lib/pirate-web2-setup/SITE` | The record of finished steps, the shipment and the composed files. `attended` holds the output file of the attended service, and only root can open that folder |
 | `/var/lib/pirate-web2-keys/SITE` | Issuer, role keys, agent folders and the drawing key |
 | Parent of the release's plan folder | Service state and connection keys |
 | `/usr/local/lib/pirate-web2/SITE` | Caddy |

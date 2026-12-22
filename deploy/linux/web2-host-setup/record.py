@@ -24,8 +24,9 @@ class Record:
         self.units = {"web": f"pirate-web2-{self.id}.service", "agent": f"pirate-web2-agent-{self.id}.service"}
         self.done, self.lock = {}, threading.Lock()
 
-    def directory(self, path, private=True):
-        path = Path(path)
+    def directory(self, path, private=True, mode=None):
+        """Private folders belong to the service account, all others to root."""
+        path, mode = Path(path), mode or (0o700 if private else 0o755)
         for parent in reversed(path.parents):
             if not parent.exists():
                 parent.mkdir(mode=0o755)
@@ -35,11 +36,11 @@ class Record:
             if private:
                 self.h.own(path)
             else:
-                path.chmod(0o755)
+                path.chmod(mode)
         info = path.lstat()
         owner = self.h.identity().get("user", os.geteuid()) if private else os.geteuid()
         require(stat.S_ISDIR(info.st_mode) and path.resolve() == path and info.st_uid == owner
-                and stat.S_IMODE(info.st_mode) == (0o700 if private else 0o755), "directory_unsafe", path=str(path))
+                and stat.S_IMODE(info.st_mode) == mode, "directory_unsafe", path=str(path))
         return path
 
     def write(self, path, data, mode=0o600, owned=False):

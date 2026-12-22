@@ -248,6 +248,8 @@ sudo -n systemd-run --service-type=exec \
   --property=UMask=0077 \
   --property=LimitCORE=0 \
   --property=KillMode=control-group \
+  --property=AmbientCapabilities=CAP_NET_BIND_SERVICE \
+  --property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
   --property=StandardInput=null \
   --property=StandardOutput=file:"$OUTPUT" \
   --property=StandardError=journal \

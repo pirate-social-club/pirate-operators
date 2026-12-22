@@ -8,7 +8,7 @@ import stat
 import tarfile
 import tempfile
 
-from web2_host_setup_base import ID, MIB, require, sha256
+from web2_host_setup_base import ID, MIB, Stop, require, sha256
 from web2_host_setup_download import download, https
 from web2_host_setup_record import RECEIVER, Record
 
@@ -106,11 +106,12 @@ class ReleaseSteps(Record):
 
     def caddy(self):
         target = self.directory(self.library, private=False) / "caddy"
+        require(not target.is_symlink(), "caddy_file_unsafe", path=str(target))
         if not (target.is_file() and sha256(target) == CADDY):
             with tempfile.TemporaryDirectory(dir=self.root) as work:
                 binary = Path(work) / "caddy"
                 if "caddy" in self.c:
-                    shutil.copyfile(self.c["caddy"], binary)
+                    self.copy_caddy(self.c["caddy"], binary)
                 else:
                     archive = Path(work) / "caddy.tar.gz"
                     download(CADDY_URL, archive, CADDY_TAR, limit=128 * MIB)
@@ -119,6 +120,17 @@ class ReleaseSteps(Record):
                 require(sha256(binary) == CADDY, "caddy_digest_mismatch")
                 self.write(target, binary.read_bytes(), 0o755)
         return str(target)
+
+    def copy_caddy(self, source, binary):
+        # Root opens a path that the operator chose. Follow no link, and do not
+        # wait on a pipe or a device.
+        try:
+            f = open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+        except OSError:
+            raise Stop("caddy_file_unsafe", path=source)
+        with f, open(binary, "wb") as out:
+            require(stat.S_ISREG(os.fstat(f.fileno()).st_mode), "caddy_file_unsafe", path=source)
+            shutil.copyfileobj(f, out)
 
     def clear(self):
         # A separate step, so an interrupted folder step can continue.

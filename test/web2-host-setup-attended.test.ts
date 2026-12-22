@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -87,7 +87,9 @@ test("the attended service starts without a terminal and writes its code only to
   const info = await lstat(output);
   assert(info.isFile() && info.uid === process.getuid!() && info.nlink === 1);
   assert.equal(info.mode & 0o7777, 0o600);
-  assert.equal((await lstat(join(site, "attended"))).mode & 0o7777, 0o755);
+  const folder = await lstat(join(site, "attended"));
+  assert(folder.isDirectory() && folder.uid === process.getuid!());
+  assert.equal(folder.mode & 0o7777, 0o700);
   assert(!(await readFile(join(site, "steps.json"), "utf8")).includes(code));
 
   // A later run finds the same session. A renewed code on the last line counts.
@@ -99,6 +101,54 @@ test("the attended service starts without a terminal and writes its code only to
   assert.equal(await pid(), running);
   await rm(output);
   assert.deepEqual((await setup()).error, { error: "attended_output_missing", unit });
+});
+
+test("an attended folder that another account can enter is refused before anything starts", async t => {
+  const { site, setup, commands } = await host(t), folder = join(site, "attended");
+  await mkdir(folder);
+  await chmod(folder, 0o755);
+  assert.deepEqual((await setup()).error, { error: "directory_unsafe", path: folder });
+  assert.deepEqual(await commands("systemd-run"), []);
+});
+
+test("setup accepts Caddy only as a regular file with the pinned digest", async t => {
+  const base = await mkdtemp(join(tmpdir(), "caddy-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const body = "an invented program", good = join(base, "good"), other = join(base, "other"), link = join(base, "link"), pipe = join(base, "pipe");
+  await writeFile(good, body);
+  await writeFile(other, body + " with a change");
+  await symlink(good, link);
+  await run("/usr/bin/mkfifo", [pipe]);
+  const script = `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+release = sys.modules["web2_host_setup_release"]
+release.CADDY = sys.argv[4]
+site = release.ReleaseSteps.__new__(release.ReleaseSteps)
+site.h, site.c, site.root, site.library = setup.Host(), {"caddy": sys.argv[2]}, Path(sys.argv[3]), Path(sys.argv[3]) / "library"
+try:
+    print(json.dumps({"installed": site.caddy()}))
+except setup.Stop as stop:
+    print(json.dumps(stop.report))
+`;
+  const install = async (source: string) => JSON.parse((await run("/usr/bin/python3",
+    ["-I", "-B", "-c", script, program, source, base, hash(Buffer.from(body))], { timeout: 10_000 })).stdout);
+  const target = join(base, "library/caddy");
+  for (const source of [link, pipe, base, join(base, "absent")])
+    assert.deepEqual(await install(source), { error: "caddy_file_unsafe", path: source });
+  assert.deepEqual(await install(other), { error: "caddy_digest_mismatch" });
+  await assert.rejects(lstat(target), { code: "ENOENT" });
+  assert.deepEqual(await install(good), { installed: target });
+  const info = await lstat(target);
+  assert(info.isFile());
+  assert.equal(info.mode & 0o7777, 0o755);
+  // An installed link is refused too, even when it leads to the pinned bytes.
+  await rm(target);
+  await symlink(good, target);
+  assert.deepEqual(await install(good), { error: "caddy_file_unsafe", path: target });
 });
 
 test("a hangup of the operator's session ends setup but not the attended service", async t => {

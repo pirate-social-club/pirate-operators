@@ -45,9 +45,10 @@ class AttendedSteps(UnitSteps):
         require(not left, "attended_not_released", found=left)
 
     def session_file(self):
-        """A new file that only the service account can read. Its folder belongs
-        to root, so that account cannot replace or link it."""
-        folder = self.directory(self.root / "attended", private=False)
+        """A new file that belongs to the service account, in a folder that only
+        root can enter. systemd opens the file, so the account needs no path to
+        it and cannot replace or link it."""
+        folder = self.directory(self.root / "attended", private=False, mode=0o700)
         for old in folder.iterdir():
             old.unlink()  # No session runs, so any code in it is dead.
         fd, name = tempfile.mkstemp(dir=folder, prefix="session-")
