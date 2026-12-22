@@ -68,10 +68,13 @@ export async function get<T>(
     const error = (await response.json().catch(() => ({}))) as {
       error?: string;
     };
-    throw new Error(
+    // The server's code and status reach the page, which decides what to show.
+    throw new CommunityRequestError(
       error.error === "study_account_changed"
         ? messages.study_account_changed
         : "The community is temporarily unavailable. Please try again.",
+      response.status,
+      error.error,
     );
   }
   return response.json() as Promise<T>;
