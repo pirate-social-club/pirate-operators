@@ -147,6 +147,7 @@ async function home(options: Home = {}) {
       });
     if (path === "/api/logout") {
       options.signedIn = false;
+      // The real answer: POST /api/logout in services/community-application.ts.
       return json(res, { signedOut: true });
     }
     if (path === "/api/session")
