@@ -2,7 +2,7 @@ import { readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import solc from "solc";
 import type { Abi, Hex } from "viem";
 
-type Artifacts = Record<string, { abi: Abi; bytecode: Hex }>;
+type Artifacts = Record<string, { abi: Abi; bytecode: Hex; runtime?: Hex }>;
 let lastCompilation:
   | { input: string; version: string; artifacts: string }
   | undefined;
@@ -15,6 +15,7 @@ export function compile(): Artifacts {
     "contracts/test/MockAccount.sol",
     "contracts/test/ReplaySafeAccount.sol",
     "contracts/OperatorPayments.sol",
+    "contracts/PayOnce.sol",
     "contracts/LearningRecords.sol",
     "contracts/LearningResultsV2.sol",
     "contracts/LearningResultsV3.sol",
@@ -32,7 +33,11 @@ export function compile(): Artifacts {
       optimizer: { enabled: true, runs: 200 },
       evmVersion: "cancun",
       metadata: { bytecodeHash: "none" },
-      outputSelection: { "*": { "*": ["abi", "evm.bytecode.object"] } },
+      outputSelection: {
+        "*": { "*": ["abi", "evm.bytecode.object"] },
+        // Prize payments pin the deployed code, so its runtime is needed too.
+        "contracts/PayOnce.sol": { PayOnce: ["evm.deployedBytecode.object"] },
+      },
     },
   });
   const version = solc.version();
@@ -45,7 +50,16 @@ export function compile(): Artifacts {
       errors?: { severity: string; formattedMessage: string }[];
       contracts: Record<
         string,
-        Record<string, { abi: Abi; evm: { bytecode: { object: string } } }>
+        Record<
+          string,
+          {
+            abi: Abi;
+            evm: {
+              bytecode: { object: string };
+              deployedBytecode?: { object: string };
+            };
+          }
+        >
       >;
     };
     const errors = output.errors?.filter((e) => e.severity === "error");
@@ -58,6 +72,9 @@ export function compile(): Artifacts {
           {
             abi: contract.abi,
             bytecode: `0x${contract.evm.bytecode.object}` as Hex,
+            ...(contract.evm.deployedBytecode && {
+              runtime: `0x${contract.evm.deployedBytecode.object}` as Hex,
+            }),
           },
         ]),
       ),

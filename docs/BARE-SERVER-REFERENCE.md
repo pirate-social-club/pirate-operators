@@ -232,26 +232,26 @@ import { pathToFileURL } from "node:url"
 const load = (file) => import(pathToFileURL(file).href)
 const { web2RewardProfile } = await load("packages/rewards/validation.ts")
 const { rewardChain } = await load("packages/rewards/chain.ts")
-const { paymentGuardNonce } = await load("packages/rewards/moss-guard.ts")
-let result = { ready: false, reason: "profile_invalid" }
+const { paymentGuardNonce } = await load("packages/rewards/guard-chain.ts")
+let result = { contractVerified: false, reason: "profile_invalid" }
 try {
   const profile = web2RewardProfile(await readFile(process.argv[2], "utf8"))
-  result = { ready: false, payoutWallet: profile.payoutWallet, reason: "read_failed" }
+  result = { contractVerified: false, payoutWallet: profile.payoutWallet, reason: "read_failed" }
   const nonce = paymentGuardNonce(profile.programId, profile.payoutWallet, "readiness_probe")
   const used = await rewardChain().guard(profile, nonce, "1")
-  if (used === null) result = { ready: true, payoutWallet: profile.payoutWallet }
-  else result.reason = "probe_nonce_used"
+  if (used === null) result = { contractVerified: true, walletApproval: "not_checked", payoutWallet: profile.payoutWallet }
+  else result.reason = "probe_id_used"
 } catch (error) {
   if (/^[a-z0-9_]{3,80}$/.test(error?.code ?? "")) result.reason = error.code
 }
 console.log(JSON.stringify(result))
-if (!result.ready) process.exitCode = 1
+if (!result.contractVerified) process.exitCode = 1
 JS
 ```
 
-Continue only if it prints `"ready":true` with the address you expect. `reward_guard_account_changed_or_uninitialized` means the account is a plain key, has not been activated or uses a different wallet version. `reward_guard_implementation_changed` means the wallet provider has changed its code and this release needs a new review. `read_failed` means the chain could not be read, so try again later. Do not sign the policy until this passes.
+Do not sign the policy until this prints `"contractVerified":true` with the address you expect. It means that the chain can be read and that the payment contract is the one this release expects. `reward_pay_once_not_deployed` means this release has no payment contract. `reward_pay_once_code_changed` means the contract at that address is not the expected one. Stop in both cases. `read_failed` means the chain could not be read, so try again later.
 
-The check cannot show that the holder can open the account, or that it holds enough money.
+The check says nothing about the payout account itself, which is why it also prints `"walletApproval":"not_checked"`. It cannot show that the account is activated, that the holder can open it, that the wallet will approve a payment, or that the account holds enough money. Only a payment that reaches “confirmed” shows that payouts work. Make the first prize small, and confirm it before you open a larger drawing.
 
 ### Errors when a selected feature is missing
 
@@ -1818,13 +1818,13 @@ Nobody needs to be present. Check the panel after the close and again after the 
 
 1. The operator finds the winner under “Ready claims” and chooses “Prepare payment” once.
 2. Compare the recipient, amount, token, chain and sender with the approved payment. The sender must be the payout account.
-3. The payout holder chooses “Approve in wallet”. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
-4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. The guard lets only one attempt take effect.
+3. The payout holder chooses “Approve in wallet”. The wallet asks to allow the exact amount and to pay it, in one approval. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
+4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
 5. Wait until the payment reads “confirmed”. “Submitted” is not proof.
 
 ### Verify and keep the record
 
-Look up the payment transaction. The payout account’s `NonceInvalidated` event must come before exactly one transfer of the prize to the winner. Check that the winner’s balance rose by the same amount. Run “Audit outgoing transfers” again and confirm that nothing is unmatched.
+Look up the payment transaction. It must hold one `Paid` event from the payment contract with the payout account, winner, token and amount, followed by exactly one transfer of the prize to the winner. Check that the winner’s balance rose by the same amount. Run “Audit outgoing transfers” again and confirm that nothing is unmatched.
 
 Save the drawing terms, the opening and seal transaction hashes from the drawing account, the round, the payment ID and transaction hash, the block number, sender, recipient, token, amount and confirmation time. The site keeps those two hashes in `reward_drawing_intents`. Copy the hashes, never the signed transaction bytes stored with them. Do not save session cookies, request headers, palm check links or codes, wallet recovery details or signed transaction bytes.
 

@@ -311,7 +311,7 @@ test("lost prepare response recovers the server intent before any fresh details 
   await expect(dialog.getByLabel("Send to", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
-test("unresolved guarded cancellation signs only the same nonce and no second token transfer", async ({
+test("unresolved guarded cancellation signs only the same payment ID and no token call", async ({
   page,
 }) => {
   await fixture(page, "quoted");
@@ -333,10 +333,9 @@ test("unresolved guarded cancellation signs only the same nonce and no second to
   const request = await page.evaluate(() =>
     JSON.parse(localStorage.getItem("fixture_guard_request")!),
   );
-  expect(request.data).toContain(
-    `b70e36f0${BigInt(before).toString(16).padStart(64, "0")}`,
+  expect(request.data).toBe(
+    `0xc4d252f5${BigInt(before).toString(16).padStart(64, "0")}`,
   );
-  expect(request.data).not.toContain("a9059cbb");
   expect(await count(page, "fixture_prepares")).toBe(1);
 });
 test("Close entries stays disabled after wall cutoff until safe-head confirmation arrives", async ({

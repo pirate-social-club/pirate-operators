@@ -96,7 +96,7 @@ async function fixture(
     state: cancelled ? "cancelled" : uncertain ? "review_required" : "prepared",
     transactionHash: null,
     preparedAt: 1,
-    guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+    guardNonce: ((0x5053n << 240n) | 17n).toString(),
     everDispatched: uncertain,
     latestAttemptId: uncertain ? "attempt_001" : null,
     attempts: uncertain

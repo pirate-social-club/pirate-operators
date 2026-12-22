@@ -12,6 +12,8 @@ import type {
   RewardWalletView,
 } from "../../../packages/rewards/contracts.ts";
 
+import { PAY_ONCE } from "../../../packages/rewards/pay-once.ts";
+
 const sender = `0x${"11".repeat(20)}`,
   recipient = `0x${"22".repeat(20)}`,
   token = `0x${"33".repeat(20)}`;
@@ -34,7 +36,7 @@ const payment: RewardPayment = {
   state: "prepared",
   transactionHash: null,
   preparedAt: 1,
-  guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+  guardNonce: ((0x5053n << 240n) | 17n).toString(),
   everDispatched: false,
   latestAttemptId: null,
   attempts: [],
@@ -101,20 +103,26 @@ test("manual payout dispatch is durable before an explicit MOSS call; only the r
     "call",
   ]);
   assert.deepEqual(hash, { outcome: "approved", hash: `0x${"aa".repeat(32)}` });
-  assert.equal(request?.silent, false);
-  assert.equal(request?.sponsor, false);
-  assert.equal(request?.address, sender);
-  assert.equal(request?.data.slice(0, 10), "0xe9ae5c53");
-  assert.ok(
-    request?.data.includes(
-      `b70e36f0${BigInt(payment.guardNonce).toString(16).padStart(64, "0")}`,
-    ),
-  );
-  assert.ok(
-    request?.data.includes(
-      `a9059cbb${recipient.slice(2).padStart(64, "0")}${180000n.toString(16).padStart(64, "0")}`,
-    ),
-  );
+  const word = (value: bigint | string) =>
+    BigInt(value).toString(16).padStart(64, "0");
+  const manual = {
+    silent: false,
+    silentUIApproveFallback: false,
+    sponsor: false,
+  };
+  // The wallet refuses a call to the sender's own account. Neither call has that target.
+  assert.deepEqual(request, [
+    {
+      address: token,
+      data: `0x095ea7b3${word(PAY_ONCE.address)}${word(180000n)}`,
+      ...manual,
+    },
+    {
+      address: PAY_ONCE.address,
+      data: `0x76bbf425${word(payment.guardNonce)}${word(token)}${word(recipient)}${word(180000n)}`,
+      ...manual,
+    },
+  ]);
 });
 test("wrong accounts cannot dispatch; Send opens the same testnet wallet without spending permissions", async () => {
   let dispatchCount = 0,
@@ -175,7 +183,7 @@ test("dollar amounts preserve sub-cent entitlements and never pass atomic values
   assert.throws(() => dollars("1e6", 6));
 });
 
-test("wallet outcomes remain distinct and never imply terminal cancellation; cancellation signs only the frozen nonce", async () => {
+test("wallet outcomes remain distinct and never imply terminal cancellation; cancellation signs only the payment ID", async () => {
   for (const status of ["cancelled", "error", "approved", "unknown", "throw"]) {
     const moss: RewardMoss = {
       status: async () => ({
@@ -220,9 +228,13 @@ test("wallet outcomes remain distinct and never imply terminal cancellation; can
     open: async () => {},
     callContract: async (request) => {
       calls++;
-      assert.ok(request.data.includes("b70e36f0"));
-      assert.ok(!request.data.includes("a9059cbb"));
-      assert.equal(request.address, sender);
+      assert.deepEqual(request, {
+        address: PAY_ONCE.address,
+        data: `0xc4d252f5${BigInt(payment.guardNonce).toString(16).padStart(64, "0")}`,
+        silent: false,
+        silentUIApproveFallback: false,
+        sponsor: false,
+      });
       return { status: "cancelled" };
     },
   };
@@ -364,6 +376,21 @@ test("a provider-quoted native gas cap is forwarded exactly and invalid caps nev
     );
   assert.equal(calls, 1);
   assert.equal(persisted, 1);
+});
+
+test("a payment prepared for the old account call is refused before the wallet opens or an attempt is recorded", async () => {
+  const old = {
+    ...payment,
+    guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+  };
+  const untouched = async (): Promise<never> => {
+    throw Error("must not be reached");
+  };
+  for (const action of ["pay", "cancel"] as const)
+    await assert.rejects(
+      signRewardPayment(old, action, "attempt_001", untouched, untouched),
+      /prepared before the wallet changed/,
+    );
 });
 
 for (const action of ["pay", "cancel"] as const) {

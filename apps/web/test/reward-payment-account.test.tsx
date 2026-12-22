@@ -23,7 +23,7 @@ async function operator(account: { address?: string; network: string }) {
   const payment: RewardPayment = {
     ...base.payments[0],
     sender,
-    guardNonce: (((0x5052n << 176n) | 17n) << 64n).toString(),
+    guardNonce: ((0x5053n << 240n) | 17n).toString(),
   };
   const operations: string[] = [];
   const reads = vi.fn(async () => ({
@@ -102,6 +102,7 @@ async function operator(account: { address?: string; network: string }) {
   );
   button("Review payment")!.click();
   await vi.waitFor(() => expect(button("Approve in wallet")).toBeDefined());
+  expect(host.textContent).not.toContain("account batch");
   return { account, button, callContract, connect, operations, reads, status };
 }
 

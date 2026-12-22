@@ -125,6 +125,7 @@ export interface RewardPaymentAttempt {
   transactionHash: string | null;
   createdAt: number;
 }
+/** The one PayOnce event for a payment ID, with the token transfers of its transaction. */
 export interface RewardGuardEvidence {
   chainId: 6343;
   account: string;
@@ -133,7 +134,10 @@ export interface RewardGuardEvidence {
   blockHash: string;
   blockNumber: string;
   logIndex: number;
-  implementation: string;
+  /** The PayOnce contract that emitted the event. */
+  contract: string;
+  /** The values in the Paid event. Null means that the event was Cancelled. */
+  paid: { token: string; recipient: string; amountAtomic: string } | null;
   transfers: ConfirmedTransfer[];
 }
 /** An exact canonical transfer; a transaction hash alone is never a payment. */
@@ -245,7 +249,7 @@ export interface RewardSources {
   }>;
 }
 export interface RewardChain {
-  /** Null means the payment guard remains unused, not that an old request cannot execute. */
+  /** Null means the payment ID is unused at the safe block, not that an open request cannot still land. */
   guard(
     profile: RewardsProfile,
     nonce: string,

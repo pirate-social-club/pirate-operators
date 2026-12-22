@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import {
   decodeAbiParameters,
   encodeAbiParameters,
@@ -7,13 +6,10 @@ import {
   type Address,
   type Hex,
 } from "viem";
+import { compile } from "../../harness/compile.ts";
 import { hashJson } from "../../packages/community/common.ts";
-import {
-  mossGuardAbi,
-  MOSS_GUARD_IMPLEMENTATION,
-  MOSS_GUARD_ORCHESTRATOR,
-  MOSS_GUARD_PROXY,
-} from "../../packages/rewards/moss-guard.ts";
+import { payOnceAbi, payOnceId } from "../../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../../packages/rewards/pay-once.ts";
 import {
   CONTEXT_ID,
   FROM,
@@ -78,7 +74,7 @@ export interface SimulatedRewardExternals {
 
 /**
  * Local loopback simulator for external reward dependencies (MegaETH 6343 RPC
- * + MOSS payment guard + Very encrypted bridge/verifier). No live network,
+ * + PayOnce contract + Very encrypted bridge/verifier). No live network,
  * keys, or real funds ever leave the local process.
  */
 export async function createSimulatedRewardExternals(input: {
@@ -88,12 +84,7 @@ export async function createSimulatedRewardExternals(input: {
   ticketWallet: Address;
   initialHeadBlock?: bigint;
 }): Promise<SimulatedRewardExternals> {
-  const guardRuntime = JSON.parse(
-    await readFile(
-      new URL("./moss-6343-guard/runtime.json", import.meta.url),
-      "utf8",
-    ),
-  ) as { proxyCode: Hex; implementationCode: Hex };
+  const payOnceRuntime = compile().PayOnce.runtime;
 
   const token = input.token.toLowerCase() as Address;
   const payoutWallet = input.payoutWallet.toLowerCase() as Address;
@@ -104,7 +95,7 @@ export async function createSimulatedRewardExternals(input: {
   let headBlock = input.initialHeadBlock ?? 100n;
   const receipts = new Map<string, SimReceipt>();
   const allLogs: SimLog[] = [];
-  const consumedNonces = new Map<bigint, { blockNumber: bigint; nonce: bigint }>();
+  const paidIds = new Map<string, bigint>();
 
   const blockHashOf = (n: bigint): Hex =>
     hashJson({ simRewardBlock: n.toString() }) as Hex;
@@ -178,15 +169,19 @@ export async function createSimulatedRewardExternals(input: {
     amountAtomic: bigint;
   }) {
     if (args.blockNumber > headBlock) headBlock = args.blockNumber;
-    const seq = args.nonce >> 64n;
-    consumedNonces.set(seq, { blockNumber: args.blockNumber, nonce: args.nonce });
+    const id = payOnceId(args.nonce.toString());
+    paidIds.set(id, args.blockNumber);
     const guardLog: SimLog = {
-      address: payoutWallet,
+      address: PAY_ONCE.address as Address,
       topics: encodeEventTopics({
-        abi: mossGuardAbi,
-        eventName: "NonceInvalidated",
+        abi: payOnceAbi,
+        eventName: "Paid",
+        args: { payer: payoutWallet, id, recipient: args.recipient },
       }) as Hex[],
-      data: encodeAbiParameters([{ type: "uint256" }], [args.nonce]),
+      data: encodeAbiParameters(
+        [{ type: "address" }, { type: "uint256" }],
+        [token, args.amountAtomic],
+      ),
       blockNumber: hexQty(args.blockNumber),
       blockHash: blockHashOf(args.blockNumber),
       transactionHash: args.txHash.toLowerCase() as Hex,
@@ -262,12 +257,7 @@ export async function createSimulatedRewardExternals(input: {
         }
         case "eth_getCode": {
           const addr = String(params[0]).toLowerCase();
-          if (addr === payoutWallet)
-            result = `0xef0100${MOSS_GUARD_PROXY.slice(2)}`;
-          else if (addr === MOSS_GUARD_PROXY.toLowerCase())
-            result = guardRuntime.proxyCode;
-          else if (addr === MOSS_GUARD_IMPLEMENTATION.toLowerCase())
-            result = guardRuntime.implementationCode;
+          if (addr === PAY_ONCE.address) result = payOnceRuntime;
           else if (addr === token) result = "0x6000";
           else result = "0x";
           break;
@@ -285,22 +275,21 @@ export async function createSimulatedRewardExternals(input: {
               [{ type: "uint256" }],
               [balances.get(owner) ?? 0n],
             );
-          } else if (to === MOSS_GUARD_ORCHESTRATOR.toLowerCase()) {
-            result = encodeAbiParameters(
-              [{ type: "address" }],
-              [MOSS_GUARD_IMPLEMENTATION as Address],
-            );
-          } else if (to === payoutWallet) {
-            const [seq] = decodeAbiParameters(
-              [{ type: "uint192" }],
+          } else if (to === PAY_ONCE.address) {
+            const [payer, id] = decodeAbiParameters(
+              [{ type: "address" }, { type: "bytes32" }],
               `0x${data.slice(10)}` as Hex,
             );
-            const entry = consumedNonces.get(seq);
-            const val =
-              entry && blockNum >= entry.blockNumber
-                ? entry.nonce + 1n
-                : seq << 64n;
-            result = encodeAbiParameters([{ type: "uint256" }], [val]);
+            const paidAt =
+              payer.toLowerCase() === payoutWallet ? paidIds.get(id) : undefined;
+            result = encodeAbiParameters(
+              [{ type: "uint256" }],
+              [
+                paidAt !== undefined && blockNum >= paidAt
+                  ? (paidAt << 8n) | 1n
+                  : 0n,
+              ],
+            );
           } else {
             throw new Error(`unsupported eth_call to ${to}`);
           }

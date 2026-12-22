@@ -1,21 +1,73 @@
-import { createPublicClient, decodeEventLog, keccak256, type Hex } from "viem";
+import {
+  createPublicClient,
+  decodeEventLog,
+  encodeAbiParameters,
+  keccak256,
+  parseAbi,
+  type Hex,
+} from "viem";
 import { insist } from "../community/common.ts";
 import type {
   RewardsProfile,
   ConfirmedTransfer,
   RewardGuardEvidence,
 } from "./contracts.ts";
-import { rewardAmount } from "./validation.ts";
 import {
-  mossGuardAbi,
-  MOSS_GUARD_PROXY,
-  MOSS_GUARD_PROXY_HASH,
-  MOSS_GUARD_IMPLEMENTATION,
-  MOSS_GUARD_IMPLEMENTATION_HASH,
-  MOSS_GUARD_ORCHESTRATOR,
-} from "./moss-guard.ts";
+  isPayOnceId,
+  PAY_ONCE,
+  PAY_ONCE_TAG,
+  payOnceReady,
+  type PayOncePin,
+} from "./pay-once.ts";
+import { rewardAmount } from "./validation.ts";
 
-/** Read-only account proof. Never infer cancellation from a missing transfer or wallet callback. */
+export const payOnceAbi = parseAbi([
+  "function pay(bytes32 id, address token, address recipient, uint256 amount)",
+  "function cancel(bytes32 id)",
+  "function records(address payer, bytes32 id) view returns (uint256)",
+  "event Paid(address indexed payer, bytes32 indexed id, address indexed recipient, address token, uint256 amount)",
+  "event Cancelled(address indexed payer, bytes32 indexed id)",
+]);
+export const payOnceId = (raw: string): Hex =>
+  `0x${rewardAmount(raw).toString(16).padStart(64, "0")}`;
+
+/** The PayOnce ID of one logical payment. It never changes across retries. */
+export function paymentGuardNonce(
+  programId: string,
+  sender: string,
+  paymentId: string,
+  contract: string = PAY_ONCE.address,
+) {
+  const hash = keccak256(
+    encodeAbiParameters(
+      [
+        { type: "string" },
+        { type: "uint256" },
+        { type: "address" },
+        { type: "bytes32" },
+        { type: "address" },
+        { type: "string" },
+      ],
+      [
+        "pirate-pay-once/1",
+        6343n,
+        contract as Hex,
+        programId as Hex,
+        sender as Hex,
+        paymentId,
+      ],
+    ),
+  );
+  return (
+    (PAY_ONCE_TAG << 240n) |
+    (BigInt(hash) & ((1n << 240n) - 1n))
+  ).toString();
+}
+
+/**
+ * Read what PayOnce recorded for one payment. Null means that the ID is unused at
+ * the safe block. Never infer cancellation from a missing transfer or wallet callback.
+ */
 export async function readPaymentGuard(
   client: ReturnType<typeof createPublicClient>,
   p: RewardsProfile,
@@ -25,88 +77,60 @@ export async function readPaymentGuard(
     p: RewardsProfile,
     hash: string,
   ) => Promise<ConfirmedTransfer[] | null>,
+  pin: PayOncePin = PAY_ONCE,
 ): Promise<RewardGuardEvidence | null> {
-  const nonce = rewardAmount(raw),
-    seq = nonce >> 64n;
+  insist(payOnceReady(pin), "reward_pay_once_not_deployed", 503);
+  insist(isPayOnceId(raw), "reward_guard_namespace_invalid", 409);
+  const id = payOnceId(raw),
+    contract = pin.address as Hex,
+    payer = p.payoutWallet as Hex;
+  const safe = await client.getBlock({ blockTag: "safe" });
+  const code = await client.getCode({
+    address: contract,
+    blockNumber: safe.number,
+  });
   insist(
-    seq >> 176n === 0x5052n && nonce % (1n << 64n) === 0n,
-    "reward_guard_namespace_invalid",
+    code && keccak256(code) === pin.runtimeHash,
+    "reward_pay_once_code_changed",
     409,
   );
-  const safe = await client.getBlock({ blockTag: "safe" });
-  async function accountAt(blockNumber: bigint) {
-    const [delegation, proxy, implementation] = await Promise.all([
-      client.getCode({ address: p.payoutWallet as Hex, blockNumber }),
-      client.getCode({ address: MOSS_GUARD_PROXY, blockNumber }),
-      client.readContract({
-        address: MOSS_GUARD_ORCHESTRATOR,
-        abi: mossGuardAbi,
-        functionName: "accountImplementationOf",
-        args: [p.payoutWallet as Hex],
-        blockNumber,
-      }),
-    ]);
-    insist(
-      delegation?.toLowerCase() === `0xef0100${MOSS_GUARD_PROXY.slice(2)}` &&
-        proxy &&
-        keccak256(proxy) === MOSS_GUARD_PROXY_HASH &&
-        implementation.toLowerCase() === MOSS_GUARD_IMPLEMENTATION,
-      "reward_guard_account_changed_or_uninitialized",
-      409,
-    );
-    const code = await client.getCode({
-      address: MOSS_GUARD_IMPLEMENTATION,
-      blockNumber,
-    });
-    insist(
-      code && keccak256(code) === MOSS_GUARD_IMPLEMENTATION_HASH,
-      "reward_guard_implementation_changed",
-      409,
-    );
-  }
-  await accountAt(safe.number);
-  const at = (blockNumber: bigint) =>
+  const readRecord = () =>
     client.readContract({
-      address: p.payoutWallet as Hex,
-      abi: mossGuardAbi,
-      functionName: "getNonce",
-      args: [seq],
-      blockNumber,
+      address: contract,
+      abi: payOnceAbi,
+      functionName: "records",
+      args: [payer, id],
+      blockNumber: safe.number,
     });
-  const current = await at(safe.number);
-  if (current === nonce) return null;
-  insist(current === nonce + 1n, "reward_guard_unexpected_sequence", 409);
-  let low = rewardAmount(minimumBlock),
-    high = safe.number;
+  // Zero is unused. Otherwise it is (block number << 8) | status.
+  const record = await readRecord();
+  if (record === 0n) return null;
+  const status = record & 0xffn,
+    height = record >> 8n;
   insist(
-    low > 0n && low <= high && (await at(low - 1n)) === nonce,
+    (status === 1n || status === 2n) && height > 0n && height <= safe.number,
+    "reward_guard_record_invalid",
+    409,
+  );
+  insist(
+    height >= rewardAmount(minimumBlock),
     "reward_guard_predates_payment",
     409,
   );
-  for (let step = 0; low < high && step < 256; step++) {
-    const mid = (low + high) / 2n,
-      value = await at(mid);
-    insist(
-      value === nonce || value === nonce + 1n,
-      "reward_guard_unexpected_sequence",
-      409,
-    );
-    if (value === nonce) low = mid + 1n;
-    else high = mid;
-  }
-  insist(low === high, "reward_guard_history_unavailable", 503);
-  await accountAt(low);
-  const block = await client.getBlock({ blockNumber: low });
+  const block = await client.getBlock({ blockNumber: height });
   const events = await client.getContractEvents({
-    address: p.payoutWallet as Hex,
-    abi: mossGuardAbi,
-    eventName: "NonceInvalidated",
-    fromBlock: low,
-    toBlock: low,
+    address: contract,
+    abi: payOnceAbi,
+    fromBlock: height,
+    toBlock: height,
     strict: true,
   });
   const matches = events.filter(
-    (e) => !e.removed && e.args.nonce === nonce && e.blockHash === block.hash,
+    (e) =>
+      !e.removed &&
+      e.blockHash === block.hash &&
+      e.args.id === id &&
+      e.args.payer.toLowerCase() === p.payoutWallet,
   );
   insist(
     matches.length === 1 && matches[0].logIndex !== null,
@@ -117,23 +141,28 @@ export async function readPaymentGuard(
   const receipt = await client.getTransactionReceipt({
     hash: event.transactionHash,
   });
-  const guardLog = receipt.logs.find((log) => log.logIndex === event.logIndex);
+  const log = receipt.logs.find((entry) => entry.logIndex === event.logIndex);
   insist(
     receipt.status === "success" &&
       receipt.blockHash === block.hash &&
-      receipt.blockNumber === low &&
+      receipt.blockNumber === height &&
       receipt.transactionHash === event.transactionHash &&
-      guardLog?.address.toLowerCase() === p.payoutWallet,
+      log?.address.toLowerCase() === pin.address,
     "reward_guard_receipt_changed",
     409,
   );
-  const decoded = decodeEventLog({
-    abi: mossGuardAbi,
-    eventName: "NonceInvalidated",
-    data: guardLog.data,
-    topics: guardLog.topics,
+  const recorded = decodeEventLog({
+    abi: payOnceAbi,
+    data: log.data,
+    topics: log.topics,
   });
-  insist(decoded.args.nonce === nonce, "reward_guard_receipt_changed", 409);
+  insist(
+    recorded.eventName === (status === 1n ? "Paid" : "Cancelled") &&
+      recorded.args.id === id &&
+      recorded.args.payer.toLowerCase() === p.payoutWallet,
+    "reward_guard_receipt_changed",
+    409,
+  );
   const rows = await transfers(p, event.transactionHash);
   insist(
     rows !== null &&
@@ -146,10 +175,10 @@ export async function readPaymentGuard(
     409,
   );
   insist(
-    (await client.getBlock({ blockNumber: low })).hash === block.hash &&
+    (await client.getBlock({ blockNumber: height })).hash === block.hash &&
       (await client.getBlock({ blockNumber: safe.number })).hash ===
         safe.hash &&
-      (await at(safe.number)) === current,
+      (await readRecord()) === record,
     "reward_guard_reorged",
     409,
   );
@@ -159,9 +188,17 @@ export async function readPaymentGuard(
     nonce: raw,
     transactionHash: event.transactionHash,
     blockHash: block.hash,
-    blockNumber: low.toString(),
+    blockNumber: height.toString(),
     logIndex: event.logIndex!,
-    implementation: MOSS_GUARD_IMPLEMENTATION,
+    contract: pin.address,
+    paid:
+      recorded.eventName === "Paid"
+        ? {
+            token: recorded.args.token.toLowerCase(),
+            recipient: recorded.args.recipient.toLowerCase(),
+            amountAtomic: recorded.args.amount.toString(),
+          }
+        : null,
     transfers: rows,
   };
 }

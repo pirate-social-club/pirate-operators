@@ -57,7 +57,7 @@ import {
   MEGAPOT_TICKET_NFT,
   MEGAPOT_USDC,
 } from "../packages/rewards/megapot.ts";
-import { MOSS_GUARD_IMPLEMENTATION } from "../packages/rewards/moss-guard.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
 import {
   STUDY_V5_RESULT_SCHEMA,
@@ -969,7 +969,14 @@ async function createScope1PilotHarness(db: D1Database) {
         blockHash: rec.blockHash,
         blockNumber: rec.blockNumber,
         logIndex: 0,
-        implementation: MOSS_GUARD_IMPLEMENTATION,
+        contract: PAY_ONCE.address,
+        paid: rec.transfers[0]
+          ? {
+              token: rec.transfers[0].token,
+              recipient: rec.transfers[0].recipient,
+              amountAtomic: rec.transfers[0].amountAtomic,
+            }
+          : null,
         transfers: rec.transfers,
       };
     },

@@ -4,7 +4,7 @@ import type { RewardChain, RewardPayment, RewardSources } from "./contracts.ts";
 import { RewardStore, type PaymentRow } from "./store.ts";
 import { rewardAmount, rewardId } from "./validation.ts";
 import { RewardTreasury } from "./treasury.ts";
-import { paymentGuardNonce } from "./moss-guard.ts";
+import { paymentGuardNonce } from "./guard-chain.ts";
 import { verifyPaymentRewardClosures, verifyRewardOfferIds } from "./offers.ts";
 import { RewardPaymentLifecycle } from "./payment-lifecycle.ts";
 

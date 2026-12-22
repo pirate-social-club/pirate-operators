@@ -10,6 +10,10 @@ import type {
   CommunityUploadView,
   CommunityJobView,
 } from "../api-contract.ts";
+import {
+  OLD_PAYMENT_MESSAGE,
+  PAY_ONCE_MISSING_MESSAGE,
+} from "../../../../packages/rewards/pay-once.ts";
 export type {
   CommunityClientConfig,
   CommunityFeed,
@@ -143,6 +147,8 @@ const messages: Record<string, string> = {
     "Wallet history is still being checked. Refresh the audit, then continue.",
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
+  reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,
+  reward_pay_once_not_deployed: PAY_ONCE_MISSING_MESSAGE,
   reward_reserve_not_funded:
     "The verified payout reserve does not cover this payment yet.",
   reward_cost_matches_payment:
