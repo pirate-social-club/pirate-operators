@@ -226,6 +226,8 @@ export async function serveV4(
       return json({ signedOut: true });
     }
     if (path === "/api/uploads") return json({ uploads: [] });
+    if (path === "/api/media/feed")
+      return json({ error: "not_found" }, 404);
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",

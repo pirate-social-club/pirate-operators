@@ -279,6 +279,8 @@ export function MediaFeed(props: {
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
+  /** The first video has a frame to show, or there is none to wait for. */
+  onShown?: () => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
@@ -548,6 +550,15 @@ export function MediaFeed(props: {
       .mediaPost;
     if (id && id === active()) setBegun(id);
   }
+  createEffect(
+    () =>
+      begun() !== undefined ||
+      (!!props.live && active() === props.live.postId) ||
+      (!items().length && reading() !== "now"),
+    (shows) => {
+      if (shows) props.onShown?.();
+    },
+  );
   // On any other video, a swipe reads on.
   const stuck = () =>
     reading() !== "now" &&

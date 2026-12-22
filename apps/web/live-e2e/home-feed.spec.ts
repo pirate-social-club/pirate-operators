@@ -370,6 +370,74 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.waitForTimeout(1_000);
       expect(asked()).toEqual([path(1), path(2), path(3)]);
     });
+    test("Home's list and code are asked for beside the settings, and only once", async ({
+      page,
+    }) => {
+      let answer!: () => void;
+      await using site = await home({
+        hold: {
+          path: "/.well-known/pirate-client.json",
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      const lists = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      await page.goto(site.origin);
+      await expect.poll(lists).toBe(1);
+      await expect
+        .poll(() => site.requests.some((path) => path.includes("/home-feed-")))
+        .toBe(true);
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+      answer();
+      await plays(page, 1).toBe(true);
+      expect(lists()).toBe(1);
+    });
+    for (const who of ["a visitor", "a member"]) {
+      test(`${who} gets the posting code ${who === "a member" ? "once the first video shows" : "only by opening it"}`, async ({
+        page,
+      }) => {
+        let answer!: () => void;
+        await using site = await home({
+          signedIn: who === "a member",
+          capabilities: { publicVideo: true, publicVideoPublishing: true },
+          hold: {
+            path: `/api/media/${VIDEOS[0]!.id}/playback`,
+            until: new Promise<void>((done) => (answer = done)),
+          },
+        });
+        const posting = () =>
+          site.requests.some((path) => path.includes("/composer-feature-"));
+        await page.goto(site.origin);
+        await expect(post(page, 1)).toBeAttached();
+        await page.waitForTimeout(1_500);
+        expect(posting()).toBe(false);
+        answer();
+        await plays(page, 1).toBe(true);
+        if (who === "a visitor") {
+          await page.waitForTimeout(1_500);
+          expect(posting()).toBe(false);
+          await go(page, "#/publish");
+        }
+        await expect.poll(posting).toBe(true);
+      });
+    }
+    test("a member who opens posting before the first video shows gets it at once", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: true },
+        silent: new Set([`/api/media/${VIDEOS[0]!.id}/playback`]),
+      });
+      await page.goto(site.origin);
+      await expect(post(page, 1)).toBeAttached();
+      await go(page, "#/publish");
+      await expect
+        .poll(() =>
+          site.requests.some((path) => path.includes("/composer-feature-")),
+        )
+        .toBe(true);
+    });
     test("a first video that never shows or fails does not hold up the next one", async ({
       page,
     }) => {
@@ -998,7 +1066,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
         await expect(songs(page)).toHaveCount(2);
         await expect(forYou(page)).toHaveAttribute("aria-current", "page");
       }
-      expect(site.requests).not.toContain("/api/media/feed");
+      // Asked for beside the settings, before they say there are none. The
+      // community's own page does not ask at all.
+      expect(
+        site.requests.filter((path) => path.startsWith("/api/media/")),
+      ).toEqual(["/api/media/feed"]);
+      await expect(videos(page)).toHaveCount(0);
     });
 
     test("until the community answers Home waits, and shows nothing it may take back", async ({
@@ -1198,4 +1271,39 @@ test("on a phone nothing over the video overlaps anything else", async ({
   expect(right(title)).toBeLessThanOrEqual(rail.x);
   expect(bottom(title)).toBeLessThanOrEqual(tabs.y);
   expect(bottom(rail)).toBeLessThanOrEqual(tabs.y);
+});
+
+test.describe("with a finger", () => {
+  test.use({ viewport: screens.phone, hasTouch: true, isMobile: true });
+  test("a swipe moves on by exactly one video, and back", async ({ page }) => {
+    await using site = await home();
+    await page.goto(site.origin);
+    await plays(page, 1).toBe(true);
+    const cdp = await page.context().newCDPSession(page);
+    const swipeBy = async (from: number, by: number) => {
+      const send = (type: "touchStart" | "touchMove" | "touchEnd", y?: number) =>
+        cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: y === undefined ? [] : [{ x: 195, y, id: 1 }],
+        });
+      await send("touchStart", from);
+      for (let step = 1; step <= 14; step++)
+        await send("touchMove", from + (by * step) / 14);
+      await send("touchEnd");
+    };
+    for (const [n, from, by] of [
+      [2, 700, -550],
+      [3, 700, -550],
+      [2, 150, 550],
+    ] as const) {
+      await swipeBy(from, by);
+      await expect(post(page, n)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, n).toBe(true);
+      await expect
+        .poll(() =>
+          videos(page).evaluate((list) => list.scrollTop / list.clientHeight),
+        )
+        .toBe(n - 1);
+    }
+  });
 });

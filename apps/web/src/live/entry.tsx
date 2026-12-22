@@ -238,6 +238,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
+  let earlyVideos: { answer: Promise<Response>; at: number } | undefined;
+  /** The first list may be on its way already. It is used once, soon, and
+   * only for the community and the visitor the page opened with. */
+  const videoTransport: typeof fetch = (input, init) => {
+    if (input === "/api/media/feed") {
+      const early = earlyVideos;
+      earlyVideos = undefined;
+      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
+        return early.answer;
+    }
+    return fetch(input, init);
+  };
   let committedGen = 0;
   let capabilitiesRead = 0;
   let stagedCapabilities: {
@@ -1295,6 +1307,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
+
+  // Home's list and its code are asked for beside the settings, not after
+  // them. Nothing of the list is shown until the settings say it may be.
+  if (
+    !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && view() === "home"
+  ) {
+    void import("../media/home-feed.tsx").catch(() => undefined);
+    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
+    answer.catch(() => undefined);
+    earlyVideos = { answer, at: performance.now() };
+  }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   void refresh({ clearStatusOnSuccess: true });
   let feedRefreshInFlight = false;
@@ -1606,13 +1630,27 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     viewClosed: () => composerScopeInstance()?.viewClosed(),
     count: () => composerScopeInstance()?.count() ?? 0,
   };
+  const [homeShown, setHomeShown] = createSignal(false, { ownedWrite: true });
+  // It is large. Whoever opens it gets it at once. A member who may post gets
+  // it ahead of that, once Home's first video shows and the page is idle. A
+  // visitor never does.
   createEffect(
-    () =>
-      view() === "publish" ||
-      Boolean(session()?.publisher) ||
-      videoPublishing(),
-    (needed) => {
-      if (needed) ensureComposerLoaded();
+    () => {
+      if (view() === "publish") return "now";
+      const mayPost = session() && (session()?.publisher || videoPublishing());
+      const waiting =
+        view() === "home" && boot()?.publicVideo === true && !homeShown();
+      return boot() && mayPost && !waiting ? "idle" : "no";
+    },
+    (when) => {
+      if (when === "now") ensureComposerLoaded();
+      if (when !== "idle") return;
+      if (typeof requestIdleCallback === "function") {
+        const idle = requestIdleCallback(() => ensureComposerLoaded());
+        return () => cancelIdleCallback(idle);
+      }
+      const later = setTimeout(ensureComposerLoaded, 1_000);
+      return () => clearTimeout(later);
     },
   );
   const [memberState, setMemberState] = createSignal<MembershipState>({
@@ -1944,6 +1982,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             navigate={navigateInApp}
             startAt={lastVideo}
             kept={keptVideos}
+            transport={videoTransport}
+            onShown={() => setHomeShown(true)}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}

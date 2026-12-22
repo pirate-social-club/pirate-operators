@@ -237,6 +237,8 @@ export async function serveStudy(
       return json({ authenticated: true, csrf: "fixture-csrf" });
     }
     if (path === "/api/uploads") return json({ uploads: [] });
+    if (path === "/api/media/feed")
+      return json({ error: "not_found" }, 404);
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",

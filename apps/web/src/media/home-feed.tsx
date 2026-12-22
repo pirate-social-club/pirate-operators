@@ -22,6 +22,8 @@ export function HomeFeed(props: {
   startAt?: string;
   kept?: KeptFeed;
   onVideo?: (id: string) => void;
+  /** The first video has a frame to show, or there is none to wait for. */
+  onShown?: () => void;
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
   onRevoked?: (id: string) => void;
@@ -73,6 +75,7 @@ export function HomeFeed(props: {
         startAt={props.startAt}
         kept={props.kept}
         onVideo={props.onVideo}
+        onShown={props.onShown}
         activities={(item) => {
           const postId = posts().get(item.songKey);
           return postId ? props.activities(postId) : [];
