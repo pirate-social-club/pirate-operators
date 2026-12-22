@@ -25,6 +25,7 @@ export const shellCompositionCases = [
   "song-detail",
   "song-detail-rewards",
   "song-detail-rewards-visitor",
+  "song-detail-rewards-pending",
   "song-detail-web2-long-title",
   "song-detail-unavailable",
   "library-unknown-history",
@@ -118,6 +119,7 @@ export function ShellCompositionPreview(props: {
       "song-detail-web2-long-title",
       "song-detail-unavailable",
       "song-detail-rewards-visitor",
+      "song-detail-rewards-pending",
     ].includes(props.scenario)
       ? null
       : account;
@@ -214,6 +216,7 @@ export function ShellCompositionPreview(props: {
           communityId={feed.communityId}
           feed={currentFeed()}
           session={session()}
+          sessionPending={props.scenario === "song-detail-rewards-pending"}
           settling={false}
           busy={false}
           error={

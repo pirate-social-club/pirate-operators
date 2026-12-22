@@ -237,6 +237,13 @@ export function CommunityPages(props: CommunityPagesProps) {
   ];
   const songActivities = () =>
     cardPost() ? detailActivities(cardPost()!.id) : [];
+  // With rewards on, the session decides between the gift button and the plain
+  // links. Until it is known, show neither, so nothing swaps under a finger.
+  const activitiesPending = () =>
+    props.rewards &&
+    !props.session &&
+    props.sessionPending === true &&
+    songActivities().length > 0;
   const songOffers = () =>
     props.session && props.rewards && cardPost()
       ? (props.offers?.offers.filter(
@@ -460,6 +467,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
           activities={songActivities()}
+          activitiesPending={activitiesPending()}
           earnActivities={songEarn()}
           earnDetails={rewardDetails()}
           menuActions={

@@ -105,6 +105,8 @@ export interface SongDetailScreenProps {
   readonly error?: boolean;
   /** Plain activity links, for a visitor or a community without rewards. */
   readonly activities?: readonly SongDetailActivity[];
+  /** Hold the row's place until the session decides which activity control shows. */
+  readonly activitiesPending?: boolean;
   /** Optional engagement pills and earn sheet matching Paper Screens/Posts/Post (BWD-0). */
   readonly voteCount?: number;
   readonly commentCount?: number;
@@ -550,6 +552,12 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                       </div>
                     </Show>
 
+                    <Show when={props.activitiesPending}>
+                      <div aria-hidden="true" class="pt-1" data-song-activities-pending>
+                        <div class="h-11 rounded-full bg-surface-skeleton" />
+                      </div>
+                    </Show>
+
                     <Show when={props.cardActions}>
                       <div
                         class="flex flex-wrap items-center gap-2 pt-1"
@@ -562,7 +570,9 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
 
                     <Show
                       when={
-                        activities().length > 0 && earnActivities().length === 0
+                        !props.activitiesPending &&
+                        activities().length > 0 &&
+                        earnActivities().length === 0
                       }
                     >
                       <nav

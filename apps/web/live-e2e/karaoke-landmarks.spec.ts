@@ -393,3 +393,38 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     await expect(draw).toHaveCount(0);
   }
 });
+
+for (const account of ["first", null] as const) test("rewards song holds the activity row until the session is known (" + (account ?? "visitor") + ")", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state = await serveAccounts(page);
+  state.signedInAs(account);
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+    schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
+    upload: false, publication: false, learningServiceMode: "internal", membership: false,
+    study: true, rewards: true, policyVersion: "fixture",
+  } }));
+  await page.route(origin + "/api/rewards/offers", (route) =>
+    route.fulfill({ json: { practiceOnly: true, offers: [] } }));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(origin + "/api/session", async (route) => { await held; await route.fallback(); }, { times: 1 });
+  try {
+    await page.goto(origin + "/#song-" + state.firstLesson.song.postId);
+    const pending = page.locator("[data-song-activities-pending]");
+    const rewards = page.getByRole("button", { name: "Rewards, 2 activities", exact: true });
+    const activities = page.getByRole("navigation", { name: "Song activities" });
+    await expect(pending).toBeVisible();
+    await expect(rewards).toHaveCount(0);
+    await expect(activities).toHaveCount(0);
+    const before = (await pending.locator("div").boundingBox())!;
+    release();
+    const control = account ? rewards : activities.getByRole("link", { name: "Study", exact: true });
+    await expect(control).toBeVisible();
+    await expect(pending).toHaveCount(0);
+    await expect(account ? activities : rewards).toHaveCount(0);
+    const after = (await control.boundingBox())!;
+    expect({ y: after.y, height: after.height }).toEqual({ y: before.y, height: before.height });
+  } finally {
+    release();
+  }
+});

@@ -219,6 +219,16 @@ export const AppRouteVisitor: Story = {
   },
 };
 
+export const AppRouteCheckingSession: Story = {
+  parameters: { controls: { disable: true } },
+  render: () => <ShellCompositionPreview scenario="song-detail-rewards-pending" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.queryByRole("navigation", { name: "Song activities" })).toBeNull();
+    await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
+  },
+};
+
 export const AppRouteWithoutRewards: Story = {
   parameters: { controls: { disable: true } },
   render: () => <ShellCompositionPreview scenario="song-detail" />,
