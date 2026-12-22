@@ -1557,6 +1557,79 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     assert.deepEqual(op.controllerApproval, controllerApproval);
   });
 
+  it("changes the Docker client only through an approved transition for one release", async (t) => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { candidate } = fx.config, installed = fx.priorPolicyBody.target.dockerSha256, updated = "ab".repeat(32);
+    let pass = 0;
+    const prepare = async (change: object = {}, config: object = {}) => {
+      const outputs = { outputDirectory: join(fx.root, "docker-pass-" + ++pass) };
+      await writePrivateFile(fx.configFile, JSON.stringify({ ...fx.config, outputs, candidate: { ...candidate, ...change }, ...config }));
+      const { outputPaths } = await prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+      return {
+        diff: await readPrivateJSON<Web2UpgradeReviewDiff>(outputPaths.reviewDiffFile),
+        request: await readPrivateJSON<Web2UpgradeSigningRequest>(outputPaths.signingRequestFile),
+      };
+    };
+    // The ordinary approval covers an omitted digest, and the installed one.
+    for (const change of [{}, { dockerSha256: installed }]) {
+      const { diff, request } = await prepare(change);
+      assert.equal(request.targetDigest, fx.approvalBody.targetDigest);
+      assert.equal(request.successorPolicyBody.target.dockerSha256, installed);
+      assert(!("dockerBinaryTransition" in request.successorPolicyBody.target) && !("dockerBinaryTransition" in diff));
+    }
+    for (const dockerSha256 of [null, "", "AB".repeat(32), "ab".repeat(31)])
+      await assert.rejects(prepare({ dockerSha256 }), /web2_prepare_docker_sha256_invalid/);
+    await assert.rejects(prepare({ dockerSha256: updated }), /web2_prepare_approval_target_digest_mismatch/);
+
+    const transition = {
+      schema: "pirate.web2-docker-binary-transition/1", installationId: INSTALLATION_ID,
+      priorGeneration: 1, targetGeneration: 2, priorPolicyBodyDigest: canonicalDigest(fx.priorPolicyBody),
+      releaseArtifactDigest: fx.approvalBody.artifactDigest, docker: "/usr/bin/docker",
+      priorSha256: installed, successorSha256: updated,
+    };
+    const inputs = {
+      sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE,
+      installedReleaseRoot: candidate.installedReleaseRoot, imageId: candidate.imageId,
+      builtArtifacts: fx.primaryBuild.builtArtifacts, priorPolicy: fx.priorPolicyBody,
+      originalPlan: fx.originalPlanBody, successorContainers: candidate.successorContainers,
+      issuedAt: candidate.issuedAt, expiresAt: fx.candidateExpiresAt,
+    };
+    // Exactly these two target fields differ from the ordinary successor.
+    const ordinary = deriveWeb2SuccessorInputs(inputs).successorPolicyBody;
+    const target = { ...ordinary.target, dockerSha256: updated, dockerBinaryTransition: transition };
+    const targetDigest = web2TargetDigest(target as typeof ordinary.target, ordinary.ingress, ordinary.nativeRuntimeDirectory);
+    const parametersDigest = canonicalDigest({ ...fx.approvalParameters, dockerBinaryTransition: transition });
+    const approve = async (change: Partial<Web2ApprovedReleaseRecord>) => writePrivateFile(fx.approvalRecordFile,
+      JSON.stringify(signRecord({ ...fx.approvalBody, ...change }, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey)));
+    await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(fx.signingAdmissions.map(a =>
+      a.purpose === "host-admission" || a.purpose === "install-plan" ? { ...a, targetDigest } : a)));
+    await approve({ targetDigest });
+    await assert.rejects(prepare({ dockerSha256: updated }), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ targetDigest, parametersDigest });
+    await assert.rejects(prepare({ dockerSha256: "cd".repeat(32) }), /web2_prepare_approval_target_digest_mismatch/);
+    await assert.rejects(prepare(), /web2_prepare_approval_target_digest_mismatch/);
+    const { expectedTrustPublicKeySha256: _pin, ...unpinned } = fx.config.approval;
+    await assert.rejects(prepare({ dockerSha256: updated }, { approval: unpinned }), /web2_prepare_docker_binary_approval_pin_required/);
+
+    const { diff, request } = await prepare({ dockerSha256: updated });
+    assert.deepEqual(diff.dockerBinaryTransition, transition);
+    assert.deepEqual(request.successorPolicyBody, { ...ordinary, target });
+    assert.equal(request.unsignedControllerCommitment.targetDigest, targetDigest);
+    const { bindingPolicyFile } = candidate.signingAdmissionPaths!;
+    const altered = { ...request.successorPolicyBody, target: { ...target, dockerSha256: "cd".repeat(32) } };
+    await writePrivateFile(bindingPolicyFile, JSON.stringify(signRecord(altered, fx.hostIssuer.trust, fx.hostIssuer.privateKey)));
+    await assert.rejects(prepare({ dockerSha256: updated }, { signedInputs: { successorPolicyFile: bindingPolicyFile } }),
+      /web2_prepare_signed_policy_mismatch/);
+
+    // The next generation keeps the client and drops the used transition.
+    const next = deriveWeb2SuccessorInputs({ ...inputs, priorPolicy: request.successorPolicyBody,
+      installedReleaseRoot: join(fx.root, "releases", "next"),
+      successorContainers: candidate.successorContainers.map(c => ({ ...c, name: "pirate-web2-gen-3" })) }).successorPolicyBody.target;
+    assert.equal(next.dockerSha256, updated);
+    assert(!("dockerBinaryTransition" in next));
+  });
+
   it("binds first Live selection and the 300 to 60 second transition through issuer review and signing", async t => {
     const prior = {
       version: 1, scope: DURABLE_SCOPE, name: "maintenance",

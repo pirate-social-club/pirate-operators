@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-live-release.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import { requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
+import { requireDockerBinaryContinuity, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -177,6 +178,8 @@ export interface Web2UpgradePrepareConfiguration {
     privatePractice?: Web2PrivatePracticePolicySelection;
     extraStateRoots?: Record<string, string>;
     maintenanceIntervalSeconds?: 60;
+    /** Reviewed SHA-256 of the new Docker client. Omit it to keep the installed one. */
+    dockerSha256?: string;
     live?: Web2LiveOptIn;
     issuedAt: number;
     expiresAt?: number;
@@ -201,6 +204,7 @@ export interface Web2UpgradePrepareConfiguration {
 
 export interface Web2UpgradeReviewDiff {
   maintenanceTransition?: Web2MaintenanceTransition;
+  dockerBinaryTransition?: Web2DockerBinaryTransition;
   livePolicyDigest?: string;
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
@@ -2263,6 +2267,9 @@ export async function prepareWeb2UpgradeCandidate(
   );
 
   // 6. Derive successor inputs using deriveWeb2SuccessorInputs and verify continuity.
+  if (Object.hasOwn(cfg.candidate, "dockerSha256")) {
+    assertHex64(cfg.candidate.dockerSha256, "web2_prepare_docker_sha256_invalid");
+  }
   const derived = deriveWeb2SuccessorInputs({
     sourceHead: approval.sourceHead,
     sourceTree: approval.sourceTree,
@@ -2277,6 +2284,7 @@ export async function prepareWeb2UpgradeCandidate(
     originalPlan,
     successorContainers: cfg.candidate.successorContainers,
     maintenanceIntervalSeconds: cfg.candidate.maintenanceIntervalSeconds,
+    dockerSha256: cfg.candidate.dockerSha256,
     live: cfg.candidate.live,
     ...(cfg.candidate.mirrors !== undefined
       ? { mirrors: cfg.candidate.mirrors }
@@ -2296,7 +2304,7 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_approval_target_digest_mismatch",
     409,
   );
-  const { maintenanceTransition, livePolicyDigest } = derived.successorPolicyBody.target;
+  const { maintenanceTransition, livePolicyDigest, dockerBinaryTransition } = derived.successorPolicyBody.target;
   if (cfg.candidate.live !== undefined) {
     insist(!Object.hasOwn(cfg.candidate, "extraAllowedOrigins"), "web2_prepare_live_origins_derived", 409);
     insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
@@ -2306,7 +2314,12 @@ export async function prepareWeb2UpgradeCandidate(
     insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
       "web2_prepare_maintenance_approval_pin_required", 409);
   }
+  if (dockerBinaryTransition) {
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_docker_binary_approval_pin_required", 409);
+  }
   requireMaintenanceContinuity(priorPolicy, derived.successorPolicyBody);
+  requireDockerBinaryContinuity(priorPolicy, derived.successorPolicyBody);
   installedExecutionPaths(derived.successorBootstrapBody);
   for (const requiredNativeFile of [
     "application.mjs",
@@ -2448,6 +2461,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...telegramSelection,
     ...(cfg.candidate.live !== undefined ? { live: cfg.candidate.live } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
+    ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
@@ -2779,6 +2793,7 @@ export async function prepareWeb2UpgradeCandidate(
     releaseId: approval.releaseId,
     ...(cfg.candidate.live !== undefined || selectsPaidLive(priorPolicy.live) ? { livePolicyDigest } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
+    ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     generation: {
       originalPlan: originalPlan.generation,
       prior: priorPolicy.generation,

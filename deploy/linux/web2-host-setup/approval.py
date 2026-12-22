@@ -40,6 +40,7 @@ class ApprovalSteps(Record):
             copy.unlink(missing_ok=True)
 
     def preflight(self):
+        self.docker_held()  # A hold can be gone since Docker was checked.
         for script, bundle, *flags in (("web2-lifetime-preflight.ts", "lifetimes", "--require-host-admission"),
                                        ("web2-provisioning-preflight.ts", "preflight")):
             _, text = self.node(script, "--bundle", self.host / (bundle + ".json"), *flags, "--json", installed=True, allow=(0, 1))
