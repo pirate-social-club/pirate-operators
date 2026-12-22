@@ -168,6 +168,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   let stopPulses: (() => void) | undefined;
   let endRequest: Promise<LiveBroadcastView> | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
+  let reportCameraLoss: (() => void) | undefined;
+  const switchingVideoTracks = new Set<MediaStreamTrack>();
   const monitor = (id: string, session: LiveCaptureSession, initialMedia: MediaStream) => {
     let stopped = false, pending = false;
     const heartbeat = ports.heartbeat;
@@ -199,18 +201,22 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera();
       });
     };
+    const onTrackEnded = (event: Event) => {
+      if (switchingVideoTracks.has(event.currentTarget as MediaStreamTrack)) return;
+      reportFailure();
+    };
     const syncTracks = (media: MediaStream) => {
       if (stopped) return;
       const nextTracks = new Set(media.getTracks());
       for (const track of watchedTracks) {
         if (!nextTracks.has(track)) {
-          track.removeEventListener("ended", reportFailure);
+          track.removeEventListener("ended", onTrackEnded);
           watchedTracks.delete(track);
         }
       }
       for (const track of nextTracks) {
         if (!watchedTracks.has(track)) {
-          track.addEventListener("ended", reportFailure);
+          track.addEventListener("ended", onTrackEnded);
           watchedTracks.add(track);
         }
       }
@@ -218,12 +224,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const stop = () => {
       stopped = true;
       clearInterval(timer);
-      for (const track of watchedTracks) track.removeEventListener("ended", reportFailure);
+      for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
       watchedTracks.clear();
       updateMonitoredTracks = undefined;
+      reportCameraLoss = undefined;
     };
     stopPulses = stop;
     updateMonitoredTracks = syncTracks;
+    reportCameraLoss = reportFailure;
     syncTracks(initialMedia);
     session.error.catch(failure => {
       if (disposed || phase() === "ending" || capture() !== session) return;
@@ -290,10 +298,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const startedCapture = capture();
     if (startedCapture && !updateMonitoredTracks) return;
     const previousStream = stream();
+    const previousFacing = facingMode();
+    const previousVideoTracks = previousStream?.getVideoTracks() ?? [];
     const existingAudioTracks = (previousStream?.getAudioTracks() ?? [])
       .filter((track) => track.readyState !== "ended");
     const keepAudio = existingAudioTracks.length > 0;
-    const next = facingMode() === "user" ? "environment" : "user";
+    const next = previousFacing === "user" ? "environment" : "user";
     const flipStillValid = () =>
       !disposed &&
       !busy() &&
@@ -302,67 +312,111 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       capture() === startedCapture &&
       (!startedCapture || Boolean(updateMonitoredTracks));
 
-    setFlipping(true);
-    setError("");
-    try {
-      const opened = await ports.openPreview({ facingMode: next, audio: !keepAudio });
-      if (!opened) throw new Error("No camera stream");
+    type OpenedCamera = {
+      readonly stream: MediaStream;
+      readonly videoTrack: MediaStreamTrack;
+      readonly usedTracks: Set<MediaStreamTrack>;
+    };
+    const openCamera = async (
+      targetFacing: "user" | "environment",
+    ): Promise<OpenedCamera | "aborted" | null> => {
+      let opened: MediaStream | null;
+      try {
+        opened = await ports.openPreview({ facingMode: targetFacing, audio: !keepAudio });
+      } catch {
+        return flipStillValid() ? null : "aborted";
+      }
+      if (!opened) return flipStillValid() ? null : "aborted";
 
       const openedTracks = opened.getTracks();
       const nextVideoTrack = opened.getVideoTracks().find((track) => track.readyState !== "ended");
       if (!nextVideoTrack) {
         stopTracks(openedTracks);
-        throw new Error("No camera video track");
+        return flipStillValid() ? null : "aborted";
       }
-
       if (!flipStillValid()) {
         stopTracks(openedTracks);
-        return;
+        return "aborted";
       }
-
-      const usedNewTracks = new Set<MediaStreamTrack>([nextVideoTrack]);
+      const usedTracks = new Set<MediaStreamTrack>([nextVideoTrack]);
       if (!keepAudio) {
         for (const track of opened.getAudioTracks()) {
-          if (track.readyState !== "ended") usedNewTracks.add(track);
+          if (track.readyState !== "ended") usedTracks.add(track);
         }
       }
       for (const track of openedTracks) {
-        if (!usedNewTracks.has(track)) track.stop();
+        if (!usedTracks.has(track)) track.stop();
       }
+      return { stream: opened, videoTrack: nextVideoTrack, usedTracks };
+    };
 
+    const installCamera = async (
+      candidate: OpenedCamera,
+      nextFacing: "user" | "environment",
+    ): Promise<"installed" | "aborted" | "failed"> => {
       if (startedCapture) {
         try {
-          await startedCapture.replaceVideoTrack(nextVideoTrack);
-        } catch (replaceError) {
-          stopTracks(usedNewTracks);
-          throw replaceError;
+          await startedCapture.replaceVideoTrack(candidate.videoTrack);
+        } catch {
+          stopTracks(candidate.usedTracks);
+          return flipStillValid() ? "failed" : "aborted";
         }
         if (!flipStillValid()) {
-          stopTracks(usedNewTracks);
+          stopTracks(candidate.usedTracks);
+          return "aborted";
+        }
+      }
+      const nextStream = keepAudio
+        ? combineStream(candidate.videoTrack, existingAudioTracks)
+        : candidate.stream;
+      if (startedCapture) updateMonitoredTracks?.(nextStream);
+      setStream(nextStream);
+      setFacingMode(nextFacing);
+      for (const track of previousVideoTracks) {
+        if (track !== candidate.videoTrack) track.stop();
+      }
+      return "installed";
+    };
+
+    for (const track of previousVideoTracks) switchingVideoTracks.add(track);
+    setFlipping(true);
+    setError("");
+    try {
+      let candidate = await openCamera(next);
+      if (candidate === "aborted") return;
+      if (!candidate) {
+        stopTracks(previousVideoTracks);
+        candidate = await openCamera(next);
+        if (candidate === "aborted") return;
+      }
+      if (candidate) {
+        const result = await installCamera(candidate, next);
+        if (result === "installed" || result === "aborted") return;
+      }
+      if (!flipStillValid()) return;
+      if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
+        setError("The other camera could not be opened.");
+        return;
+      }
+      const restored = await openCamera(previousFacing);
+      if (restored === "aborted") return;
+      if (restored) {
+        const result = await installCamera(restored, previousFacing);
+        if (result === "aborted") return;
+        if (result === "installed") {
+          setError("The other camera could not be opened.");
           return;
         }
       }
-
-      const nextStream = keepAudio
-        ? combineStream(nextVideoTrack, existingAudioTracks)
-        : opened;
-
+      if (!flipStillValid()) return;
       if (startedCapture) {
-        updateMonitoredTracks?.(nextStream);
-      }
-
-      const previousVideoTracks = previousStream?.getVideoTracks() ?? [];
-      setStream(nextStream);
-      setFacingMode(next);
-
-      for (const track of previousVideoTracks) {
-        if (track !== nextVideoTrack) track.stop();
-      }
-    } catch {
-      if (flipStillValid()) {
-        setError("The other camera could not be opened.");
+        reportCameraLoss?.();
+      } else {
+        setStream(null);
+        setError("Camera or microphone access is off.");
       }
     } finally {
+      for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
       setFlipping(false);
     }
   };

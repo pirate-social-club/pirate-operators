@@ -420,23 +420,34 @@ test("flipping camera while broadcasting swaps video track, keeps mic and record
 test("flip failure while broadcasting retains previous camera and cleans up abandoned tracks", async () => {
   const ui = await mountMobileLive();
 
-  // Failure 1: openPreview rejects.
-  ui.openPreview.mockRejectedValueOnce(new Error("OverconstrainedError"));
+  // Failure 1: openPreview rejects twice -> reopens the first camera and keeps the broadcast live.
+  const reopenedFront = new FakeTrack("video", "reopened-front-1");
+  ui.openPreview
+    .mockRejectedValueOnce(new Error("OverconstrainedError"))
+    .mockRejectedValueOnce(new Error("OverconstrainedError"))
+    .mockResolvedValueOnce(fakeStream([reopenedFront]));
   ui.flipButton().click();
   await advance();
 
-  expect(ui.frontVideo.stopped).toBe(false);
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(reopenedFront.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
-  expect(ui.replaceVideoTrack).not.toHaveBeenCalled();
+  expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
   expect(ui.host.textContent).toContain("The other camera could not be opened.");
 
-  // Failure 2: openPreview returns a stream without a usable video track (extra audio must be cleaned up).
-  const strayAudio = new FakeTrack("audio", "stray-audio");
-  ui.openPreview.mockResolvedValueOnce(fakeStream([strayAudio]));
+  // Failure 2: openPreview returns streams without usable video tracks -> stray audio is cleaned up and first camera reopens.
+  const strayAudio1 = new FakeTrack("audio", "stray-audio-1");
+  const strayAudio2 = new FakeTrack("audio", "stray-audio-2");
+  const reopenedFront2 = new FakeTrack("video", "reopened-front-2");
+  ui.openPreview
+    .mockResolvedValueOnce(fakeStream([strayAudio1]))
+    .mockResolvedValueOnce(fakeStream([strayAudio2]))
+    .mockResolvedValueOnce(fakeStream([reopenedFront2]));
   ui.flipButton().click();
   await advance();
-  expect(strayAudio.stopped).toBe(true);
-  expect(ui.frontVideo.stopped).toBe(false);
+  expect(strayAudio1.stopped).toBe(true);
+  expect(strayAudio2.stopped).toBe(true);
+  expect(reopenedFront2.stopped).toBe(false);
 
   // Failure 3: replaceVideoTrack rejects -> newly opened rear video track is stopped, previous camera retained.
   const abandonedRear = new FakeTrack("video", "abandoned-rear");
@@ -446,9 +457,9 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   await advance();
 
   expect(abandonedRear.stopped).toBe(true);
-  expect(ui.frontVideo.stopped).toBe(false);
+  expect(reopenedFront2.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
-  expect((ui.video().srcObject as unknown as MediaStream).getVideoTracks()).toEqual([ui.frontVideo]);
+  expect((ui.video().srcObject as unknown as MediaStream).getVideoTracks()).toEqual([reopenedFront2]);
   expect(ui.host.textContent).toContain("The other camera could not be opened.");
 
   // Facing mode stayed "user", so the next retry still asks for "environment".
@@ -458,7 +469,7 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   await advance();
   expect(ui.openPreview).toHaveBeenLastCalledWith({ facingMode: "environment", audio: false });
   expect(workingRear.stopped).toBe(false);
-  expect(ui.frontVideo.stopped).toBe(true);
+  expect(reopenedFront2.stopped).toBe(true);
 });
 
 test("in-flight camera flip cleans up opened tracks if broadcast ends or flow unmounts before openPreview resolves", async () => {
@@ -967,4 +978,78 @@ test("broadcasting holds a screen wake lock and releases it when the stream ends
   } finally {
     delete (navigator as unknown as { wakeLock?: unknown }).wakeLock;
   }
+});
+
+test("old video track ending during a camera switch does not interrupt the broadcast", async () => {
+  const ui = await mountMobileLive();
+  const rearVideo = new FakeTrack("video", "rear-ios");
+  ui.openPreview.mockImplementationOnce(async () => {
+    // WebKit can end the active camera track as the second camera opens.
+    ui.frontVideo.endExternally();
+    return fakeStream([rearVideo]);
+  });
+
+  ui.flipButton().click();
+  await advance();
+
+  expect(ui.replaceVideoTrack).toHaveBeenCalledWith(rearVideo);
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+  expect(ui.host.textContent).toContain("You are live");
+  expect(ui.host.textContent).not.toContain("upload stopped");
+});
+
+test("flipping stops the first camera and retries once when the second camera fails while held", async () => {
+  const ui = await mountMobileLive();
+  const rearVideo = new FakeTrack("video", "rear-after-stop");
+  let stoppedBeforeRetry = false;
+  ui.openPreview
+    .mockRejectedValueOnce(new Error("NotReadableError"))
+    .mockImplementationOnce(async () => {
+      stoppedBeforeRetry = ui.frontVideo.stopped;
+      return fakeStream([rearVideo]);
+    });
+
+  ui.flipButton().click();
+  await advance();
+
+  expect(stoppedBeforeRetry).toBe(true);
+  expect(ui.openPreview).toHaveBeenCalledTimes(3); // initial + held attempt + retry
+  expect(ui.openPreview).toHaveBeenLastCalledWith({ facingMode: "environment", audio: false });
+  expect(ui.replaceVideoTrack).toHaveBeenCalledWith(rearVideo);
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+  expect(ui.host.textContent).toContain("You are live");
+});
+
+test("when both flip attempts fail, reopening the first camera keeps the broadcast live", async () => {
+  const ui = await mountMobileLive();
+  const reopenedFront = new FakeTrack("video", "reopened-front");
+  ui.openPreview
+    .mockRejectedValueOnce(new Error("NotReadableError"))
+    .mockRejectedValueOnce(new Error("NotReadableError"))
+    .mockResolvedValueOnce(fakeStream([reopenedFront]));
+
+  ui.flipButton().click();
+  await advance();
+
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(ui.openPreview).toHaveBeenLastCalledWith({ facingMode: "user", audio: false });
+  expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+  expect(ui.host.textContent).toContain("You are live");
+  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+});
+
+test("only when neither the second camera nor reopening the first succeeds does a flip interrupt the broadcast", async () => {
+  const ui = await mountMobileLive();
+  ui.openPreview
+    .mockRejectedValueOnce(new Error("NotReadableError"))
+    .mockRejectedValueOnce(new Error("NotReadableError"))
+    .mockRejectedValueOnce(new Error("NotReadableError"));
+
+  ui.flipButton().click();
+  await advance();
+
+  expect(ui.frontVideo.stopped).toBe(true);
+  expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
+  expect(ui.host.textContent).toContain("The live upload stopped.");
 });
