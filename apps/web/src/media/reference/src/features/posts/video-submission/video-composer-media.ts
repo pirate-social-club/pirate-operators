@@ -83,7 +83,10 @@ export interface ComposerMediaOptions {
   ) => Promise<GuidedTakeAlignment>;
   readonly inspectFile?: (
     file: File,
-    options?: { readonly maxDurationSeconds?: number },
+    options?: {
+      readonly maxDurationSeconds?: number;
+      readonly canRecord?: boolean;
+    },
   ) => Promise<File>;
   readonly measureDuration?: (file: File) => Promise<number | null>;
   readonly onGuideTiming?: (timing: { readonly startDelayMs: number }) => void;
@@ -608,13 +611,16 @@ export class VideoComposerMedia {
     );
   }
 
-  async inspectFile(file: File, signal: AbortSignal) {
+  async inspectFile(file: File, signal: AbortSignal, canRecord?: boolean) {
     await this.cancelCapture();
     this.closePreview();
     const inspect =
       this.options.inspectFile ??
       (await import("./capture.ts")).inspectVideoFile;
-    const accepted = await inspect(file, { maxDurationSeconds: 15 });
+    const accepted = await inspect(file, {
+      maxDurationSeconds: 15,
+      canRecord,
+    });
     if (signal.aborted || this.disposed) throw aborted();
     const durationMs = await this.measureDuration(accepted, signal);
     if (signal.aborted || this.disposed) throw aborted();

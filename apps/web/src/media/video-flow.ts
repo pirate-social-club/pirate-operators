@@ -290,7 +290,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       if (mobile) await media.checkPlayback(selection, signal);
     },
     inspectFile: async (file, signal) => {
-      const take = await media.inspectFile(file, signal);
+      // Only a phone's composer can record; elsewhere it just takes a file.
+      const take = await media.inspectFile(file, signal, mobile);
       if (!signal.aborted) showFile(take.file);
       return take;
     },

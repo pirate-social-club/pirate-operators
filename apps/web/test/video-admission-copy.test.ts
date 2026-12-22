@@ -20,15 +20,24 @@ for (const [label, check] of [
   ["post video", postProblem],
   ["dance video", danceProblem],
 ] as const) {
-  test(`${label}: codec refusal never says 'recorded on a phone' and gives terse guidance`, () => {
-    const hevc = check({ ...validFacts, videoCodec: "hevc" });
-    assert.equal(hevc, "Unsupported video format. Use an H.264 MP4 or MOV.");
-    assert.doesNotMatch(hevc ?? "", /recorded on a phone/i);
+  test(`${label}: codec refusal says what to do without codec names`, () => {
+    assert.equal(
+      check({ ...validFacts, videoCodec: "hevc" }),
+      "This video’s format isn’t supported. Record it here or choose another.",
+    );
   });
 
-  test(`${label}: size refusal never says 'recorded on a phone' and gives terse guidance`, () => {
-    const fourK = check({ ...validFacts, width: 2160, height: 3840 });
-    assert.equal(fourK, "Video is too large. Choose 1080p or smaller (up to 1920 px).");
-    assert.doesNotMatch(fourK ?? "", /recorded on a phone/i);
+  test(`${label}: size refusal names only 1080p`, () => {
+    assert.equal(
+      check({ ...validFacts, width: 2160, height: 3840 }),
+      "Choose a 1080p video or smaller.",
+    );
   });
 }
+
+test("post video: a screen that cannot record does not offer it", () => {
+  assert.equal(
+    postProblem({ ...validFacts, videoCodec: "hevc", canRecord: false }),
+    "This video’s format isn’t supported. Choose another.",
+  );
+});

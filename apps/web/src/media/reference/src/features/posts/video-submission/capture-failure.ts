@@ -31,9 +31,13 @@ export function videoAdmissionProblem(facts: {
   readonly averageFrameRate: number;
   readonly durationSeconds: number;
   readonly maxDurationSeconds: number;
+  /** False on a screen that only takes a file. */
+  readonly canRecord?: boolean;
 }): string | null {
   const unsupported =
-    "Unsupported video format. Use an H.264 MP4 or MOV.";
+    facts.canRecord === false
+      ? "This video’s format isn’t supported. Choose another."
+      : "This video’s format isn’t supported. Record it here or choose another.";
   if (
     !facts.hasVideo ||
     (facts.container !== "video/mp4" &&
@@ -54,7 +58,7 @@ export function videoAdmissionProblem(facts: {
   }
   // Match api-next's video-ingest-policy-v1; the server still verifies the file.
   if (Math.max(facts.width, facts.height) > 1_920) {
-    return "Video is too large. Choose 1080p or smaller (up to 1920 px).";
+    return "Choose a 1080p video or smaller.";
   }
   // The sealed probe uses avg_frame_rate rounded to whole millihertz, not a
   // peak instantaneous rate or the camera's advertised capture rate.

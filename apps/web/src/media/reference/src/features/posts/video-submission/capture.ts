@@ -98,6 +98,7 @@ export async function inspectVideoFile(
   options: {
     readonly maxDurationSeconds?: number;
     readonly requirePortrait?: boolean;
+    readonly canRecord?: boolean;
   } = {},
 ): Promise<File> {
   const declared = file.type.toLowerCase().split(";")[0]?.trim();
@@ -149,6 +150,7 @@ export async function inspectVideoFile(
       averageFrameRate,
       durationSeconds: duration,
       maxDurationSeconds: maxDuration,
+      canRecord: options.canRecord,
     });
     if (problem !== null || video === null)
       throw new VideoCaptureError(
