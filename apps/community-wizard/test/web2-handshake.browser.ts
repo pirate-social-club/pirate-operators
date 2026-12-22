@@ -9,6 +9,7 @@ const SPKI = "4d".repeat(32);
 const NAME = handshakeRecords({ hnsHostname: "club.hns-test", allowedSpkiSha256: [SPKI] }, "203.0.113.10");
 const ORIGIN = "https://songs.example.com";
 const RUNNING = "Redirect running";
+const NOT_RUNNING = "Redirect not running";
 /** Only a check from outside this server could say any of these. */
 const CLAIMS = /verified|online|connected|live at club/i;
 
@@ -118,12 +119,19 @@ test("Status gives both Handshake records to copy and only the server's own redi
     await expect(row).toBeVisible();
 
     // The site runs without the redirect after a fault. The records stay.
-    for (const state of [{ redirectRunning: false }, {}]) {
-      handshake = { ...NAME, ...state };
-      await page.reload();
-      await expect(row).toContainText("club.hns-test");
-      await expect(page.getByText(RUNNING)).toHaveCount(0);
-    }
+    handshake = { ...NAME, redirectRunning: false };
+    await page.reload();
+    await expect(row).toContainText(NOT_RUNNING);
+    await expect(page.getByText(RUNNING)).toHaveCount(0);
+    await row.getByRole("button", { name: "Records for club.hns-test" }).click();
+    await expect(page.getByText(NOT_RUNNING)).toBeVisible();
+    await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
+
+    // Without a report, the page says neither.
+    handshake = NAME;
+    await page.reload();
+    await expect(row).toContainText("club.hns-test");
+    await expect(page.getByText(/redirect/i)).toHaveCount(0);
     handshake = null;
     await page.reload();
     await expect(page.getByText("songs.example.com")).toBeVisible();
