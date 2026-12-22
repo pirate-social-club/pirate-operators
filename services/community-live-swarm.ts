@@ -2208,8 +2208,10 @@ export function createSwarmLiveTransport(
           await recoverActiveBroadcasts();
           return;
         } catch (error) {
-          // A rejected binding cannot be repaired by retrying the startup scan.
-          if (error instanceof CommunityError && error.code === "live_paid_writer_invalid") return;
+          // Retrying cannot repair a stored binding or deadline. The scan has
+          // already offered the other eligible recordings a recovery turn.
+          if (error instanceof CommunityError &&
+              (error.code === "live_paid_writer_invalid" || error.code === invalidDeadline)) return;
           await recoverySleep(retryDelayMs);
           retryDelayMs = Math.min(2_000, retryDelayMs * 2);
         }

@@ -1869,6 +1869,17 @@ test("paid replay deadline: malformed times permit neither sending nor settlemen
   }
 });
 
+test("paid replay deadline: an invalid deadline does not block a later recording",async t=>{
+  const {f,forward,pending}=await interruptedClose(t,"before upload");
+  const second=await secondBroadcast(f);
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayUntilMs') "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).run();
+  forward();
+  await assert.rejects(f.worker().recover(),errorCode("live_replay_deadline_invalid"));
+  await second.finished();
+  assert.equal(await pending(),true);
+});
+
 test("paid replay deadline: a stale recovery cannot finalize the publication after a competing revision",async t=>{
   const {f,forward,pending,finished}=await interruptedClose(t,"before upload");
   let changed=false;
