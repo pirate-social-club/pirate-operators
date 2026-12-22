@@ -308,7 +308,7 @@ export function createCommunityComposerRuntime(
       if (code === "upload_in_progress" || code === "stem_upload_in_progress")
         return "Still finishing the last upload. Try again in a few minutes.";
       if (code === "unfinished_upload_limit")
-        return "You have too many unfinished songs.";
+        return "Too many unfinished songs. Try again tomorrow.";
       if (!latest) return "Couldn’t upload. Try again.";
       // The job is known; only this look at it failed.
       if (latest.jobId) return "Couldn’t check your song. Try again.";

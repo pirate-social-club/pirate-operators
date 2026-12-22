@@ -6,11 +6,17 @@ import type { AccountSession } from "../packages/community/accounts.ts";
 import { hashText, publicId } from "../packages/community/common.ts";
 import {
   reserveSubmission,
+  reserveOwnerSubmission,
   sealSubmission,
   ownedSubmission,
   type SubmissionProfile,
 } from "../packages/community/submissions.ts";
 import { uploadAudio } from "../packages/community/uploads.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
+import type { OwnerAuthorization } from "../packages/community/owner-authorization.ts";
 
 const profile: SubmissionProfile = {
   chainId: 6343,
@@ -352,6 +358,84 @@ test("activation freshness and an atomic unfinished-upload cap gate new reservat
     await f.dispose();
   }
 });
+
+// The limit is on uploads started in the last day, for creators and owners alike.
+for (const role of ["creator", "owner"] as const) {
+  test(`${role}: five unfinished uploads from the last day refuse a sixth, older ones do not and still finish`, async () => {
+    const f = await fixture();
+    const day = 24 * 60 * 60 * 1000,
+      start = 10 * day;
+    const authorization = {
+      ownerWallet: f.session.wallet.toLowerCase(),
+      policy: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+    } as OwnerAuthorization;
+    const reserve = async (name: string, at: number) => {
+      const key = `fixture-limit-key-${name}`;
+      if (role === "owner")
+        return reserveOwnerSubmission(
+          f.db,
+          f.session,
+          profile,
+          authorization,
+          { ...input, acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION, rating: "general" },
+          key,
+          at,
+        );
+      // A creator's activation has to be recent at the time of each reservation.
+      await f.db.prepare("UPDATE creator_bindings SET verified_at=?").bind(at).run();
+      return reserveSubmission(f.db, f.session, profile, input, key, at);
+    };
+    try {
+      const old = [];
+      for (let i = 0; i < 5; i++) old.push(await reserve(`old-${i}`, start));
+      for (const at of [start + 1, start + day - 1])
+        await assert.rejects(reserve(`early-${at}`, at), /unfinished_upload_limit/);
+      // At the limit, a repeated request still finds its own upload.
+      assert.equal(
+        (await reserve("old-0", start + day - 1)).submission_id,
+        old[0]!.submission_id,
+      );
+
+      // A day on, the first five no longer count, and the limit is still five.
+      const later = start + day;
+      for (let i = 0; i < 5; i++) await reserve(`new-${i}`, later);
+      await assert.rejects(reserve("new-5", later + 1), /unfinished_upload_limit/);
+      assert.equal(
+        (await reserve("old-0", later + 1)).submission_id,
+        old[0]!.submission_id,
+      );
+      const kept = await f.db
+        .prepare("SELECT COUNT(*) AS n FROM media_submissions WHERE upload_state='reserved'")
+        .first<{ n: number }>();
+      assert.equal(kept!.n, 10);
+
+      // An older unfinished upload resumes and seals as before.
+      await uploadAudio(
+        f.db,
+        f.media,
+        f.session.account_id,
+        old[0]!.submission_id,
+        request(),
+        later + 2,
+      );
+      const sealed = await sealSubmission(
+        f.db,
+        f.media,
+        f.session,
+        profile,
+        old[0]!.submission_id,
+        later + 3,
+        role === "owner" ? authorization : undefined,
+      );
+      assert.equal(sealed.postId, old[0]!.post_id);
+    } finally {
+      await f.dispose();
+    }
+  });
+}
 
 test("a delayed live R2 writer cannot replace the successor's sealed object", async () => {
   const f = await fixture();

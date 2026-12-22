@@ -424,7 +424,7 @@ describe("what the form says and offers", () => {
   });
 
   for (const [code, words] of [
-    ["unfinished_upload_limit", "You have too many unfinished songs."],
+    ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],
     ["upload_in_progress", "Still finishing the last upload. Try again in a few minutes."],
   ] as const)
     test(`names the ${code} refusal in plain words`, async () => {
