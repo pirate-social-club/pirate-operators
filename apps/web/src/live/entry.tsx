@@ -1444,7 +1444,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   type HostSession = CommunitySessionView & { livePaid?: true };
   // The broadcast is mounted here, never inside the composer, so nothing the
   // composer refuses or reloads can stop the camera. A host who can also post
-  // chooses it from New post; one who cannot gets it straight away.
+  // chooses it from New post; one who cannot gets it straight away. Once up,
+  // only closing it, leaving the page or a changed session takes it down.
   const [liveChosen, setLiveChosen] = createSignal(false);
   createEffect(
     () => view() === "publish",
@@ -1452,14 +1453,26 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (!publishing) setLiveChosen(false);
     },
   );
-  const broadcastHost = createMemo<HostSession | null>((prior) => {
-    const next: HostSession | null = session();
-    if (!next?.liveHost || settling() || view() !== "publish" || (canOpenComposer() && !liveChosen())) return null;
+  const broadcast = createMemo<{ host: HostSession; chosen: boolean } | null>((prior) => {
+    const next: HostSession | null = session(),
+      chosen = liveChosen();
+    if (!next?.liveHost || settling() || view() !== "publish" || (prior?.chosen && !chosen)) return null;
+    // Whether this host can post is not known until the community has said.
+    if (!prior && !chosen && (!capabilitiesReady() || canOpenComposer())) return null;
     // An unchanged read must not interrupt the camera. Changed authority must
     // dispose the old checkout, including its wallet listeners and pending reads.
-    return prior && prior.csrf === next.csrf && prior.authorId === next.authorId &&
-      prior.mossAddress === next.mossAddress && prior.livePaid === next.livePaid ? prior : next;
+    const host = prior?.host;
+    return host && host.csrf === next.csrf && host.authorId === next.authorId &&
+      host.mossAddress === next.mossAddress && host.livePaid === next.livePaid
+      ? prior
+      : { host: next, chosen: prior?.chosen ?? chosen };
   });
+  const broadcastHost = () => broadcast()?.host ?? null;
+  const closeBroadcast = () => {
+    // Back to New post for a host who came from it and can still post there.
+    if (broadcast()?.chosen && canOpenComposer()) setLiveChosen(false);
+    else navigateInApp("/#/community");
+  };
   let composerScope = "",
     composerGeneration = "";
   const composerContext = (): CommunityHostContext | null => {
@@ -2490,7 +2503,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   >
                     <LazyLiveBroadcastMount
                       host={host}
-                      onClose={() => liveChosen() ? setLiveChosen(false) : navigateInApp("/#/community")}
+                      onClose={closeBroadcast}
                       csrf={() => session()?.csrf ?? ""}
                     />
                   </DeferredFeatureBoundary>}

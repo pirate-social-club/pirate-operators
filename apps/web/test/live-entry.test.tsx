@@ -6,6 +6,9 @@
 //  4. A session check that fails for a passing reason signs the member out and
 //     stops the camera, or a real refusal does not.
 //  5. Going live and back loses the song the host had begun.
+//  6. A broadcast given to a host who could not post is taken away once they
+//     can, or a host is put into one before the community has said.
+//  7. The broadcast's close does nothing.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { browser, mp3 } from "./support/song-post.tsx";
 
@@ -21,7 +24,10 @@ let server: {
   sessionReads: number;
   /** How the next session reads fail, if they do. */
   session?: number | "offline";
+  /** Held until the community says what members may post. */
+  capabilities?: Promise<void>;
 };
+let cameraAsks = 0;
 let host: HTMLElement;
 let dispose: (() => void) | undefined;
 
@@ -40,6 +46,7 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
       apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
   if (url.pathname === "/api/public/community") return Response.json({ communityId: id, name: "Harbor Collective", posts: [] });
   if (url.pathname === "/api/feed") return Response.json({ schema: "pirate.community-feed/1", communityId: id, posts: [] });
+  if (url.pathname === "/api/capabilities") await server.capabilities;
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, upload: true, publication: true,
       policyVersion: "pirate-owner-catalog/2026-11-13/1" });
@@ -81,8 +88,9 @@ beforeEach(() => {
   Object.defineProperty(navigator, "locks", { configurable: true, value: platform.locks });
   // No camera here; a browser refuses it after a moment.
   Object.defineProperty(navigator, "mediaDevices", { configurable: true,
-    value: { getUserMedia: async () => { throw new DOMException("None", "NotFoundError"); } } });
+    value: { getUserMedia: async () => { cameraAsks++; throw new DOMException("None", "NotFoundError"); } } });
   localStorage.clear();
+  cameraAsks = 0;
 });
 afterEach(() => {
   dispose?.();
@@ -177,4 +185,41 @@ test("back from the broadcast the host is on New post, and Song returns to the d
 
   press("Post a song");
   await until(() => field<HTMLTextAreaElement>("#song-track-title")?.value === "Tonight");
+});
+
+const closeLive = async () =>
+  (await until(() => host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]'))).click();
+
+test("a host who could not post keeps the broadcast when they can, and it still closes", async () => {
+  await open({ publisher: false });
+  const shown = await until(broadcast);
+  server.publisher = true;
+  await recheck();
+  expect(broadcast()).toBe(shown);
+  await closeLive();
+  await until(() => !broadcast());
+  expect(location.hash).toBe("#/community");
+});
+
+test("a broadcast chosen from New post closes even when the host can no longer post", async () => {
+  const shown = await live();
+  server.publisher = false;
+  await recheck();
+  expect(broadcast()).toBe(shown);
+  await closeLive();
+  await until(() => !broadcast());
+  expect(location.hash).toBe("#/community");
+});
+
+test("a host is not put into a broadcast before the community says what may be posted", async () => {
+  let say!: () => void;
+  await open({ capabilities: new Promise<void>((resolve) => { say = resolve; }) });
+  await until(() => server.sessionReads);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(broadcast()).toBeNull();
+  say();
+  await until(() => button("Live"));
+  expect(text()).toContain("New post");
+  expect(broadcast()).toBeNull();
+  expect(cameraAsks).toBe(0);
 });
