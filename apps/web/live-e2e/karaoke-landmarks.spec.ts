@@ -443,3 +443,49 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     release();
   }
 });
+
+test("an unanswered session read gives way to the plain links after 8 seconds, and a tap asks again", async ({ page }) => {
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  const { postId } = state.firstLesson.song;
+  await page.clock.install();
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ json: {
+    schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false,
+    upload: false, publication: false, learningServiceMode: "internal", membership: false,
+    study: true, rewards: true, policyVersion: "fixture",
+  } }));
+  await page.route(origin + "/api/rewards/offers", (route) =>
+    route.fulfill({ json: { practiceOnly: true, offers: [] } }));
+  let sessionReads = 0;
+  const signOrLeave: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/session") sessionReads++;
+    if (path.startsWith("/api/auth/")) signOrLeave.push(path);
+  });
+  // The server accepts the first read and never answers it.
+  await page.route(origin + "/api/session", () => undefined, { times: 1 });
+  await page.goto(origin + "/#song-" + postId);
+  const pending = page.locator("[data-song-activities-pending]");
+  const rewards = page.getByRole("button", { name: "Rewards, 2 activities", exact: true });
+  const study = page.getByRole("navigation", { name: "Song activities" })
+    .getByRole("link", { name: "Study", exact: true });
+  await expect(pending).toBeVisible();
+  await expect(study).toHaveCount(0);
+  await page.clock.fastForward(8000);
+  await expect(study).toBeVisible();
+  await expect(pending).toHaveCount(0);
+
+  // Nothing asks again or swaps the row back by itself.
+  await page.clock.fastForward(60000);
+  await expect(study).toBeVisible();
+  await expect(rewards).toHaveCount(0);
+  expect(sessionReads).toBe(1);
+
+  // The member was never signed out: one tap reads the same session and opens.
+  await study.click();
+  await expect(page.locator(".live-study-overlay")).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("study")).toBe(postId);
+  expect(sessionReads).toBeGreaterThan(1);
+  expect(signOrLeave).toEqual([]);
+});

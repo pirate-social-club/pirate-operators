@@ -826,11 +826,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const before = session();
     let next: CommunitySessionView | null = null;
     let confirmedAnonymous = false;
+    // An unanswered first read must not leave the page waiting. A practice link
+    // keeps its own budget, and a known session is never dropped for being slow.
+    const limit = !opening() && !before && sessionStatus() !== "ready"
+      ? new AbortController() : undefined;
+    const timer = limit && setTimeout(() => limit.abort(), 8_000);
     try {
-      const result = await get<CommunitySessionView>("/api/session", opening() ? firstRead : undefined);
+      const result = await get<CommunitySessionView>("/api/session",
+        opening() ? firstRead : limit && { signal: limit.signal });
       if (result?.authenticated === true) next = result;
     } catch (failure) {
       confirmedAnonymous = failure instanceof CommunityRequestError && failure.status === 401;
+    } finally {
+      clearTimeout(timer);
     }
     if (request !== sessionRead) return;
     const ready = next !== null || confirmedAnonymous;
