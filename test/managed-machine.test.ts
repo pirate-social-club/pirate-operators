@@ -393,7 +393,14 @@ test("one approval covers one reservation with one evidence hash, in the launche
     try {
       Object.assign(process.env, env);
       globalThis.fetch = async () => { requests++; throw Error("stop after the scope check"); };
-      for (const wrong of [undefined, { ...values, reservation: others.reservation }, { ...values, evidence: others.evidence }])
+      assert.throws(() => cloud(config, operation), { code: "install_cloud_scope_changed" });
+      for (const action of ["recognition-inspect", "init", "deploy"])
+        assert.throws(() => cloud(config, action, values), { code: "install_cloud_scope_changed" });
+      const injected = { ...values, operation: "recognition-inspect" };
+      assert.throws(() => cloud(config, operation, injected), { code: "invalid_fields" });
+      for (const malformed of [{ ...values, reservation: "x" }, { ...values, evidence: evidence + "\n" }])
+        assert.throws(() => cloud(config, operation, malformed), { code: "invalid_managed_digest" });
+      for (const wrong of [{ ...values, reservation: others.reservation }, { ...values, evidence: others.evidence }])
         await assert.rejects(cloud(config, operation, wrong).inspect(loaded), { code: "install_cloud_scope_changed" });
       assert.equal(requests, 0);
       await assert.rejects(cloud(config, operation, values).inspect(loaded), /stop after the scope check/);

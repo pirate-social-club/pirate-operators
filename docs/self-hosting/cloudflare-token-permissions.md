@@ -79,12 +79,12 @@ only if a live test shows that the query endpoint accepts D1 Read.
 
 | Call | Source | Permission |
 | --- | --- | --- |
-| `GET /accounts/{account}/tokens/verify` | `harness/launch-deploy.ts:233`, `harness/managed-install-cloud.ts:196` | None beyond a valid token |
+| `GET /accounts/{account}/tokens/verify` | `harness/launch-deploy.ts:234`, `harness/managed-install-cloud.ts:205` | None beyond a valid token |
 | Create two Workers with a schedule and a `workers.dev` address | `harness/managed-install-stack.ts:145`, `A.apply` | Workers Scripts Edit |
 | Create two D1 databases with their migrations | Same apply | D1 Edit |
 | Create two queues and attach one Worker consumer to each | Same apply | Queues Edit |
 | Create one private R2 bucket | Same apply | Workers R2 Storage Edit |
-| All reads in the next section, once, to confirm the new stack | `harness/managed-install-cloud.ts:220-235`, `inspect` | Read level of the four permissions above |
+| All reads in the next section, once, to confirm the new stack | `harness/managed-install-cloud.ts:229-244`, `inspect` | Read level of the four permissions above |
 
 The list of nine resources is fixed at `harness/managed-install-stack.ts:26-29`.
 The apply refuses any other resource type.
@@ -93,14 +93,14 @@ The apply refuses any other resource type.
 
 | Call | Source | Permission |
 | --- | --- | --- |
-| `GET /accounts/{account}/tokens/verify` | `harness/managed-machine.ts:139`, `harness/managed-install-cloud.ts:196` | None beyond a valid token |
+| `GET /accounts/{account}/tokens/verify` | `harness/managed-machine.ts:187`, `harness/managed-install-cloud.ts:205` | None beyond a valid token |
 | `GET /workers/scripts/{name}/deployments` | `harness/managed-install-cloud.ts:107` | Workers Scripts Read |
 | `GET /workers/workers/{id}/versions/{version}?include=modules` | `harness/managed-install-cloud.ts:113` | Workers Scripts Read |
 | `GET /queues/{id}` | `harness/managed-install-cloud.ts:131` | Queues Read |
 | `GET /workers/scripts/{name}/schedules` and `/subdomain` | `harness/managed-install-cloud.ts:138-139` | Workers Scripts Read |
 | `GET /d1/database/{id}` | `harness/managed-install-cloud.ts:141` | D1 Read |
 | `POST /d1/database/{id}/query` | `harness/managed-install-cloud.ts:143` | D1 Edit |
-| `GET /r2/buckets/{name}`, `/domains/managed`, `/domains/custom` | `harness/managed-install-cloud.ts:234-235` | Workers R2 Storage Read |
+| `GET /r2/buckets/{name}`, `/domains/managed`, `/domains/custom` | `harness/managed-install-cloud.ts:243-244` | Workers R2 Storage Read |
 
 These reads run for every action. `init`, `recognition-resolve` and
 `recognition-adopt` also write rows through the same query endpoint. No action
@@ -153,6 +153,19 @@ for them.
 | `harness/operator-signing-helper-cli.ts:156` | Check that a Worker name is free, before a deployment at `:211` |
 | `harness/managed-inventory.ts:5-8` and its callers | Run the `cf` command to list Workers, databases and queues or query D1 |
 | `harness/community-release.ts`, `creator-service.ts`, `managed-service.ts`, `study-operator-execution.ts` | Deploy earlier staging stacks through the provider package |
+
+## Capturing setup evidence
+
+For the [journal checks](journal-values.md), supply the publishing automation
+token to `harness/launch-evidence-capture.ts`. Its `databases` and `inventory`
+commands read the same account. They need no extra permissions. The `catalog`
+command uses a separate provider token.
+
+| Command | Call | Source | Permission |
+| --- | --- | --- | --- |
+| `databases` | `GET /d1/database/{id}` and `POST /d1/database/{id}/query` for read-only queries | `harness/launch-journal-values.ts:110-115` | D1 Read or Edit, pending a live check |
+| `inventory` | List every page of `GET /workers/workers` and read `GET /workers/scripts/{name}/settings` for deployed Workers | `harness/launch-journal-values.ts:266-276` | Workers Scripts Read |
+| `inventory` | List every page of `GET /queues` | `harness/launch-journal-values.ts:278` | Queues Read |
 
 ## What a live check must still establish
 

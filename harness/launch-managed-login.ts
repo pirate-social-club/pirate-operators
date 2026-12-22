@@ -56,7 +56,9 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const projectId = parsed.get(loginProject)!;
   if (!isAbsolute(file) || !uuid.test(projectId)) return "managed_login_arguments_refused";
   // The machine login must not be kept in the project that it opens.
-  if (parsed.get("--project")!.toLowerCase() === projectId) return "managed_login_project_reused";
+  const targetProject = parsed.get("--project")!;
+  if (targetProject.toLowerCase() === projectId) return "managed_login_project_reused";
+  if (!uuid.test(targetProject)) return "managed_login_arguments_refused";
 
   const profile = env.INFISICAL_PROFILE;
   if (machine.some(key => key in env) || Object.keys(env).some(key => !loginNames.includes(key)) ||

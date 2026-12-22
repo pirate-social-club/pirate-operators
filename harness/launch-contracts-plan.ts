@@ -6,7 +6,7 @@ import { hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { amount, bytes32, CommunityError, exact, insist, integer, object, text } from "../packages/community/common.ts";
 import { danceCapturePolicyRuntime, danceVerdictsAbi, danceVerdictsBuild } from "../packages/dance-chain/v2/abi.ts";
-import { infisicalTarget } from "../packages/community/infisical-target.ts";
+import { infisicalEnvironment, infisicalTarget } from "../packages/community/infisical-target.ts";
 import { learningResultsV5Abi, learningResultsV5Build } from "../packages/protocol/generated/learning-results-v5.ts";
 import type { SecretLocator } from "./launch-deploy.ts";
 import {
@@ -133,10 +133,10 @@ export const readInputs = (path: string, sha256: string) => reviewed(path, sha25
   insist(!FIXTURE_SENDERS.has(address(value.sender)), "launch_contract_fixture_sender");
   const key = object(value.signerKey);
   exact(key, ["projectId", "environment", "secretPath", "secretName"]);
+  await fixed("launch_contract_signer_key_reference", () => infisicalEnvironment(key.environment));
   // The same forms that the stock deploy launcher accepts.
   insist(
     /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(text(key.projectId)) &&
-      /^[a-z0-9][a-z0-9-]{0,63}$/.test(text(key.environment)) &&
       /^(?:\/[A-Za-z0-9_-]{1,128}){1,16}$/.test(text(key.secretPath)) && /^[A-Z][A-Z0-9_]{0,127}$/.test(text(key.secretName)),
     "launch_contract_signer_key_reference",
   );

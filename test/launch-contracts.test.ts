@@ -212,6 +212,7 @@ test("changed or unsuitable reviewed files stop before any chain read", async (t
     ["launch_contract_chain_refused", (f) => { f.inputs.chainId = 1; }],
     ["launch_contract_fixture_sender", (f) => { f.inputs.sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"; }],
     ["launch_contract_template_pin", (f) => { f.inputs.runtimeTemplates.dance = f.hashes.posts; }],
+    ["launch_contract_signer_key_reference", (f) => { f.inputs.signerKey.environment = "bad-"; }],
     ["launch_contract_signer_key_reference", (f) => { f.inputs.signerKey.secretPath = "/synthetic/../other"; }],
     ["launch_contract_file_invalid", (f) => { Object.assign(f.inputs.signerKey, { secretValue: "synthetic" }); }],
     ["launch_contract_rpc_refused", (f) => { f.terms.learning.rpcUrl = "https://rpc.example/rpc?token=abc"; }],

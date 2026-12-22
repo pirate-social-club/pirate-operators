@@ -178,6 +178,7 @@ test("a missing or malformed login project, site or environment refuses before l
   for (const args of [
     base, ...["", "other", source + "\n", source.slice(0, -1), "../" + source, "ABCDEF00-3333-4444-5555-666666666666"]
       .map(value => [...base, "--login-project", value]),
+    ...["bad", project + "\n", project.slice(0, -1)].map(value => [...base.slice(0, -1), value, ...from]),
     [...base, ...from, ...from], [...base, ...from, ...site, ...site], [...base, ...from, "--infisical-url"],
     ...["", "http://eu.infisical.com", "https://user:pass@eu.infisical.com", "https://eu.infisical.com/", "https://eu.infisical.com/api",
       "https://eu.infisical.com?x=1", "https://eu.infisical.com#x"].map(value => [...base, ...from, "--infisical-url", value]),
