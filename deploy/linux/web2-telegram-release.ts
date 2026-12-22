@@ -2,12 +2,15 @@
  * private secret custody enforcement. Kept separate from private-practice
  * release wiring so Telegram remains an explicit operator opt-in. */
 import assert from "node:assert/strict";
-import { relative, resolve } from "node:path";
+import { lstat, mkdir, readdir, statfs } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
 import { STUDY_SPEECH_ENDPOINT } from "../../packages/study/speech-transcriber.ts";
 import { telegramId } from "../../packages/telegram/contracts.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
-import { privateFile } from "./backend-state.ts";
+import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
+import { LINUX_RAMFS_MAGIC, LINUX_TMPFS_MAGIC } from "./web2-pirate-names-release.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 export type Web2TelegramSpeechPolicy =
   | { mode: "community-speech-service" }
@@ -46,6 +49,13 @@ export type Web2TelegramPolicySelection =
       selectedPostFile?: string;
       referenceAudioFile?: string;
     };
+
+/** What an operator supplies to add Wizard-managed Telegram in an upgrade. The
+ * folder is derived. If it is named here too, it must be the derived one. */
+export interface Web2TelegramOptIn {
+  mode: "wizard-managed";
+  stateRoot?: string;
+}
 
 const SECRET_LITERAL_FIELDS = new Set([
   "botToken",
@@ -385,6 +395,154 @@ export function applyWeb2TelegramToGraph(
     telegramEnabled: true,
     communitySpeech: speech.mode === "community-speech-service",
   };
+}
+
+/** The policy part for a bot that the owner connects in the Wizard. */
+export function wizardManagedTelegram(stateRoot: string) {
+  return {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot,
+  } as const satisfies Web2TelegramPolicySelection;
+}
+
+type TelegramSuccessor = Pick<
+  Web2RuntimeBindingPolicy,
+  | "graph"
+  | "target"
+  | "nativeRuntimeDirectory"
+  | "privatePractice"
+  | "privatePracticeTemplate"
+>;
+const VOLATILE_ROOTS = ["/run", "/var/run", "/dev/shm"];
+
+/** The folder that setup makes for a new site (web2-host-setup/release.py). An
+ * upgrade uses the same one, so nobody chooses it. It must be new to the
+ * policy, and the serving container must have `<state>/data` itself as a
+ * writable mount, with no other mount in the way. */
+function addedTelegramStateRoot(successor: TelegramSuccessor): string {
+  const { target } = successor;
+  assert(
+    resolve(target.stateRoot) === target.stateRoot && target.stateRoot !== "/",
+    "web2_telegram_state_root_invalid",
+  );
+  const data = join(target.stateRoot, "data");
+  const stateRoot = join(data, "telegram");
+  const within = (root: string, path: string) =>
+    path === root || path.startsWith(root + "/");
+  assert(
+    !VOLATILE_ROOTS.some((root) => within(root, stateRoot)),
+    "web2_telegram_state_root_volatile",
+  );
+  const practice =
+    successor.privatePractice ?? successor.privatePracticeTemplate;
+  const taken = [
+    ...Object.values(successor.graph.stateRoots),
+    successor.nativeRuntimeDirectory,
+    practice?.learning?.karaokeOperator.stateRoot,
+    practice?.dance?.rendererStateRoot,
+  ].filter((root) => root !== undefined);
+  assert(
+    !taken.some((root) => pathsOverlap(root, stateRoot)),
+    "web2_telegram_state_root_collision",
+  );
+  const mounts =
+    target.containers
+      .find(({ ingress }) => ingress)
+      ?.mounts.filter((mount) => pathsOverlap(mount.target, stateRoot)) ?? [];
+  assert(
+    target.allowedWritableRoots.some((root) => within(root, data)) &&
+      mounts.length === 1 &&
+      mounts[0]!.source === data &&
+      mounts[0]!.target === data &&
+      mounts[0]!.readOnly === false,
+    "web2_telegram_state_root_unwritable",
+  );
+  return stateRoot;
+}
+
+/** Add Telegram to an installation that does not have it. */
+export function telegramUpgradeSelection(
+  prior: Pick<Web2RuntimeBindingPolicy, "telegram">,
+  successor: TelegramSuccessor,
+  optIn: Web2TelegramOptIn,
+) {
+  assertPlainObject(optIn, "web2_telegram_selection_invalid");
+  assert(
+    Object.keys(optIn).every((key) => key === "mode" || key === "stateRoot") &&
+      optIn.mode === "wizard-managed",
+    "web2_telegram_selection_invalid",
+  );
+  // An enabled bot is inherited unchanged. This never replaces or moves one.
+  assert(!prior.telegram?.enabled, "web2_telegram_already_enabled");
+  const stateRoot = addedTelegramStateRoot(successor);
+  assert(
+    !Object.hasOwn(optIn, "stateRoot") || optIn.stateRoot === stateRoot,
+    "web2_telegram_state_root_not_derived",
+  );
+  const selection = wizardManagedTelegram(stateRoot);
+  validateWeb2TelegramPolicy(selection);
+  return selection;
+}
+
+/** The checks that need the disk, for an upgrade that adds Telegram. Nothing is
+ * written. `<state>/data` must be private and survive a restart. The Telegram
+ * folder may be absent or empty, or hold only this community's own Telegram
+ * storage, which stays behind when an earlier upgrade was rolled back.
+ * Returns the folder, or undefined if this upgrade does not add Telegram. */
+export async function checkAddedTelegramStorage(
+  prior: Pick<Web2RuntimeBindingPolicy, "telegram">,
+  successor: TelegramSuccessor & Pick<Web2RuntimeBindingPolicy, "telegram">,
+): Promise<string | undefined> {
+  if (
+    prior.telegram?.enabled ||
+    !web2TelegramPolicyIsWizardManaged(successor.telegram)
+  )
+    return undefined;
+  const stateRoot = addedTelegramStateRoot(successor);
+  assert(
+    successor.telegram.stateRoot === stateRoot,
+    "web2_telegram_state_root_not_derived",
+  );
+  const data = dirname(stateRoot);
+  await privateDirectory(data);
+  const { type } = await statfs(data);
+  assert(
+    type !== LINUX_TMPFS_MAGIC && type !== LINUX_RAMFS_MAGIC,
+    "web2_telegram_state_root_volatile",
+  );
+  try {
+    await lstat(stateRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return stateRoot;
+    throw error;
+  }
+  await privateDirectory(stateRoot);
+  // The one storage folder that workerd makes here (full-native-config.ts).
+  const own = "telegram-signup-free-v1-" + successor.graph.durableScope;
+  for (const entry of await readdir(stateRoot, { withFileTypes: true }))
+    assert(
+      entry.name === own && entry.isDirectory(),
+      "web2_telegram_state_root_foreign",
+    );
+  return stateRoot;
+}
+
+/** An installation without Telegram has no folder for it. Create it once,
+ * before the running application stops. The community's own folder is kept. */
+export async function ensureAddedTelegramStateRoot(
+  ...policies: Parameters<typeof checkAddedTelegramStorage>
+): Promise<void> {
+  const stateRoot = await checkAddedTelegramStorage(...policies);
+  if (stateRoot === undefined) return;
+  try {
+    await mkdir(stateRoot, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw error;
+  }
+  await syncDirectory(dirname(stateRoot));
 }
 
 export function web2TelegramPolicyIsWizardManaged(

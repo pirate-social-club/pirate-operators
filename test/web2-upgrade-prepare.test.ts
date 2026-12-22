@@ -57,6 +57,7 @@ import {
   deriveWeb2SuccessorInputs,
   KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S,
 } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { checkAddedTelegramStorage, ensureAddedTelegramStateRoot } from "../deploy/linux/web2-telegram-release.ts";
 import {
   runWeb2UpgradeOperation,
   type Web2UpgradeOperationConfiguration,
@@ -1646,6 +1647,171 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       successorContainers: candidate.successorContainers.map(c => ({ ...c, name: "pirate-web2-gen-3" })) }).successorPolicyBody.target;
     assert.equal(next.dockerSha256, updated);
     assert(!("dockerBinaryTransition" in next));
+  });
+
+  /** An installation with `<state>/data` mounted, as setup makes it, and the
+   * inputs of an upgrade that can add Telegram there. */
+  async function telegramUpgrade(fx: Awaited<ReturnType<typeof createSyntheticFixture>>) {
+    const { candidate } = fx.config;
+    const state = fx.priorPolicyBody.target.stateRoot, data = join(state, "data"), stateRoot = join(data, "telegram");
+    await mkdir(data, { mode: 0o700 });
+    const mount = { source: data, target: data, readOnly: false };
+    const mounted = candidate.successorContainers.map(c => ({ ...c, extraMounts: [mount] }));
+    const telegram = { mode: "wizard-managed" as const };
+    return {
+      state, data, stateRoot, telegram, mount, mounted,
+      enabled: { schema: "pirate.web2-telegram-policy/1" as const, enabled: true as const, ...telegram, stateRoot },
+      inputs: {
+        sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE,
+        installedReleaseRoot: candidate.installedReleaseRoot, imageId: candidate.imageId,
+        builtArtifacts: fx.primaryBuild.builtArtifacts, priorPolicy: fx.priorPolicyBody,
+        originalPlan: fx.originalPlanBody, successorContainers: mounted,
+        issuedAt: candidate.issuedAt, expiresAt: fx.candidateExpiresAt,
+      },
+    };
+  }
+
+  // Ways this can fail:
+  // 1. An upgrade that did not ask for Telegram gets it, or changes a bot that is there.
+  // 2. A request is accepted without its own approval, or is dropped on the way to the signer.
+  // 3. Someone else chooses the folder, or the container cannot write there.
+  // 4. The folder does not exist when the runner checks it, or our own is replaced.
+  it("adds Wizard-managed Telegram only when the approved upgrade asks for it", async t => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { candidate } = fx.config;
+    const { data, stateRoot, telegram, mount, mounted, inputs, enabled } = await telegramUpgrade(fx);
+    const expectedTelegram = { disconnected: true as const, generation: 0 };
+    const plain = deriveWeb2SuccessorInputs(inputs), added = deriveWeb2SuccessorInputs({ ...inputs, telegram });
+    assert(!Object.hasOwn(plain.successorPolicyBody, "telegram"));
+    // Telegram is the only difference that the request makes.
+    assert.deepEqual(added.successorPolicyBody, { ...plain.successorPolicyBody, telegram: enabled });
+    assert.equal(added.targetDigest, plain.targetDigest);
+    // Naming the derived folder changes nothing.
+    assert.deepEqual(deriveWeb2SuccessorInputs({ ...inputs, telegram: { ...telegram, stateRoot } }).successorPolicyBody, added.successorPolicyBody);
+
+    // A later upgrade inherits the bot, and the request can neither replace nor move it.
+    const withBot = { ...inputs, priorPolicy: { ...fx.priorPolicyBody, telegram: enabled } };
+    assert.deepEqual(deriveWeb2SuccessorInputs(withBot).successorPolicyBody.telegram, enabled);
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...withBot, telegram }), /web2_telegram_already_enabled/);
+    const refused = (change: object, code: RegExp, successorContainers: typeof candidate.successorContainers = mounted) => assert.throws(() =>
+      deriveWeb2SuccessorInputs({ ...inputs, successorContainers, telegram: { ...telegram, ...change } }), code);
+    refused({ mode: "static" }, /web2_telegram_selection_invalid/);
+    refused({ botToken: "x" }, /web2_telegram_selection_invalid/);
+    for (const other of [data + "/x/../telegram", stateRoot + "/", join(fx.bindingDir, "telegram"), join(fx.root, "telegram"), undefined])
+      refused({ stateRoot: other }, /web2_telegram_state_root_not_derived/);
+    refused({}, /web2_telegram_state_root_unwritable/, candidate.successorContainers);
+    refused({}, /web2_telegram_state_root_unwritable/,
+      candidate.successorContainers.map(c => ({ ...c, extraMounts: [{ ...mount, readOnly: true }] })));
+    // Another mount on the path would put the bot's data somewhere else.
+    refused({}, /web2_telegram_state_root_unwritable/, candidate.successorContainers.map(c => ({ ...c,
+      extraMounts: [mount, { source: fx.bindingDir, target: stateRoot, readOnly: false }] })));
+
+    const prepare = async (config: unknown) => {
+      await writePrivateFile(fx.configFile, JSON.stringify(config));
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    const approve = async (parameters: object) => {
+      const body = { ...fx.approvalBody, targetDigest: added.targetDigest, parametersDigest: canonicalDigest(parameters) };
+      const signed = signRecord(body, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey);
+      await writePrivateFile(fx.approvalRecordFile, JSON.stringify(signed));
+    };
+    await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(fx.signingAdmissions.map(a =>
+      a.purpose === "host-admission" || a.purpose === "install-plan" ? { ...a, targetDigest: added.targetDigest } : a)));
+    const ordinary = { ...fx.config, candidate: { ...candidate, successorContainers: mounted } };
+    const asking = { ...ordinary, candidate: { ...ordinary.candidate, telegram, expectedTelegram } };
+
+    // An approval for the ordinary upgrade, or for the bot alone, does not allow the addition.
+    await approve(fx.approvalParameters);
+    await assert.rejects(prepare(asking), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ ...fx.approvalParameters, expectedTelegram });
+    await assert.rejects(prepare(asking), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ ...fx.approvalParameters, telegram, expectedTelegram });
+    await assert.rejects(prepare({ ...asking, candidate: { ...asking.candidate, expectedTelegram: undefined } }),
+      /web2_upgrade_telegram_custody/);
+    await assert.rejects(prepare({ ...asking, approval: { ...asking.approval, expectedTrustPublicKeySha256: undefined } }),
+      /web2_prepare_telegram_approval_pin_required/);
+    const outcome = await prepare(asking);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(outcome.outputPaths.signingRequestFile);
+    assert.deepEqual(request.successorPolicyBody, added.successorPolicyBody);
+    const review = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+    assert.deepEqual(review.addedTelegram, enabled);
+    const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+    assert.deepEqual(operation.expectedTelegram, expectedTelegram);
+
+    // The same upgrade without the request keeps the installed policy as it was.
+    await approve(fx.approvalParameters);
+    const kept = await prepare({ ...ordinary, outputs: { outputDirectory: join(fx.root, "ordinary") } });
+    const keptRequest = await readPrivateJSON<Web2UpgradeSigningRequest>(kept.outputPaths.signingRequestFile);
+    assert.deepEqual(keptRequest.successorPolicyBody, plain.successorPolicyBody);
+    assert(!Object.hasOwn(await readPrivateJSON<Web2UpgradeReviewDiff>(kept.outputPaths.reviewDiffFile), "addedTelegram"));
+
+    // Preparation changes no installed state. The runner makes the folder once.
+    await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, plain.successorPolicyBody);
+    await ensureAddedTelegramStateRoot(withBot.priorPolicy, added.successorPolicyBody);
+    await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, added.successorPolicyBody);
+    assert.equal((await lstat(stateRoot)).mode & 0o777, 0o700);
+    // What this community's own bot stored before a rollback is kept.
+    const own = join(stateRoot, "telegram-signup-free-v1-" + DURABLE_SCOPE);
+    await mkdir(own, { mode: 0o755 });
+    await writePrivateFile(join(own, "kept"), "1");
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, added.successorPolicyBody);
+    assert.equal(await readFile(join(own, "kept"), "utf8"), "1");
+  });
+
+  // The container's private runtime folder is writable, but it is not for state.
+  it("refuses the native folder for Telegram", async t => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { state, telegram, inputs } = await telegramUpgrade(fx);
+    const native = join(state, "native");
+    for (const stateRoot of [native, join(native, "telegram")])
+      assert.throws(() => deriveWeb2SuccessorInputs({ ...inputs, telegram: { ...telegram, stateRoot } }), /web2_telegram_state_root_not_derived/);
+    // A writable mount of that folder does not stand in for `<state>/data`.
+    const successorContainers = fx.config.candidate.successorContainers.map(c => ({ ...c,
+      extraMounts: [{ source: native, target: native, readOnly: false }] }));
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...inputs, successorContainers, telegram }), /web2_telegram_state_root_unwritable/);
+  });
+
+  // A folder under /run is empty after a restart, so the bot's state would be lost.
+  it("refuses a Telegram folder under /run", async t => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { telegram, inputs } = await telegramUpgrade(fx);
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...inputs, telegram: { ...telegram, stateRoot: "/run/pirate/telegram" } }),
+      /web2_telegram_state_root_not_derived/);
+    // Not even when the whole installation is there and the mount is right.
+    const data = "/run/pirate/data", { target } = fx.priorPolicyBody;
+    const priorPolicy = { ...fx.priorPolicyBody, target: { ...target, stateRoot: "/run/pirate", allowedWritableRoots: [...target.allowedWritableRoots, data] } };
+    const successorContainers = fx.config.candidate.successorContainers.map(c => ({ ...c,
+      extraMounts: [{ source: data, target: data, readOnly: false }] }));
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...inputs, priorPolicy, successorContainers, telegram }), /web2_telegram_state_root_volatile/);
+  });
+
+  // The bot would write into data that belongs to something else.
+  it("refuses an existing foreign folder at the Telegram path and leaves it alone", async t => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { stateRoot, telegram, inputs } = await telegramUpgrade(fx);
+    const { successorPolicyBody } = deriveWeb2SuccessorInputs({ ...inputs, telegram });
+    const refused = async (code: RegExp) => {
+      await assert.rejects(checkAddedTelegramStorage(fx.priorPolicyBody, successorPolicyBody), code);
+      await assert.rejects(ensureAddedTelegramStateRoot(fx.priorPolicyBody, successorPolicyBody), code);
+    };
+    await mkdir(stateRoot, { mode: 0o700 });
+    const foreign = join(stateRoot, "foreign");
+    await writePrivateFile(foreign, "1");
+    await refused(/web2_telegram_state_root_foreign/);
+    assert.equal(await readFile(foreign, "utf8"), "1");
+    // The storage of another community is foreign too.
+    await rm(foreign);
+    await mkdir(join(stateRoot, "telegram-signup-free-v1-another"), { mode: 0o700 });
+    await refused(/web2_telegram_state_root_foreign/);
+    await rm(join(stateRoot, "telegram-signup-free-v1-another"), { recursive: true });
+    await chmod(stateRoot, 0o755);
+    await refused(/backend_private_directory_required/);
   });
 
   it("binds first Live selection and the 300 to 60 second transition through issuer review and signing", async t => {

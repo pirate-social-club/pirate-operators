@@ -109,8 +109,11 @@ import {
 } from "./web2-private-practice-release.ts";
 import { verifyWeb2DrawingKeySelection } from "./web2-drawing-key.ts";
 import {
+  ensureAddedTelegramStateRoot,
+  telegramUpgradeSelection,
   validateWeb2TelegramPolicy,
   verifyWeb2TelegramSecretCustody,
+  type Web2TelegramOptIn,
 } from "./web2-telegram-release.ts";
 import { assertStartAllowed, createMaintenanceGuard } from "./maintenance-guard.ts";
 import {
@@ -4043,6 +4046,7 @@ async function runWeb2StatePreservingUpgrade(
         publicKeyFile: successorPolicy.pirateNames.publicKeyFile,
         ...(successorGraph.fixtureTransport ? { allowVolatileForTest: true } : {}),
       });
+    await ensureAddedTelegramStateRoot(priorPolicy, successorPolicy);
     for (const root of Object.values(successorGraph.stateRoots))
       await privateDirectory(root);
     await verifyWeb2TelegramSecretCustody(successorGraph);
@@ -7633,6 +7637,8 @@ export function deriveWeb2SuccessorInputs(input: {
   /** Reviewed digest of the new Docker client. Omit it to keep the installed one. */
   dockerSha256?: string;
   live?: Web2LiveOptIn;
+  /** Only for an installation without Telegram. Omit it to keep the policy. */
+  telegram?: Web2TelegramOptIn;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -7767,6 +7773,13 @@ export function deriveWeb2SuccessorInputs(input: {
     },
     graph: successorGraph,
   };
+
+  if (input.telegram !== undefined)
+    successorPolicyBody.telegram = telegramUpgradeSelection(
+      prior,
+      successorPolicyBody,
+      input.telegram,
+    );
 
   requireMaintenanceContinuity(prior, successorPolicyBody);
   requireDockerBinaryContinuity(prior, successorPolicyBody);
