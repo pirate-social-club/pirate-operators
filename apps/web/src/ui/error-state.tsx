@@ -276,6 +276,32 @@ export interface ErrorStateProps {
   titleRef?: (element: HTMLElement) => void;
 }
 
+function StateAction(props: { action: ErrorStateAction; variant?: "outline" }) {
+  return (
+    <Show
+      when={props.action.href}
+      fallback={
+        <Button
+          variant={props.variant}
+          disabled={props.action.disabled}
+          onClick={() => props.action.onClick?.()}
+        >
+          {props.action.label}
+        </Button>
+      }
+    >
+      {(href) => (
+        <a
+          href={href()}
+          class={cn(buttonVariants({ variant: props.variant }), "inline-flex items-center justify-center")}
+        >
+          {props.action.label}
+        </a>
+      )}
+    </Show>
+  );
+}
+
 /**
  * Content-only error state. Route shells own the page header, exit control and
  * footer actions; inline pages such as Wallet may render the actions here.
@@ -343,57 +369,50 @@ export function ErrorState(props: ErrorStateProps) {
       </Show>
       <Show when={props.primaryAction || props.secondaryAction}>
         <div class={cn("flex flex-wrap gap-3", props.page && "justify-center")}>
-          <Show when={props.primaryAction}>
-            {(action) => (
-              <Show
-                when={action().href}
-                fallback={
-                  <Button
-                    disabled={action().disabled}
-                    onClick={() => action().onClick?.()}
-                  >
-                    {action().label}
-                  </Button>
-                }
-              >
-                {(href) => (
-                  <a
-                    href={href()}
-                    class={cn(buttonVariants(), "inline-flex items-center justify-center")}
-                  >
-                    {action().label}
-                  </a>
-                )}
-              </Show>
-            )}
-          </Show>
+          <Show when={props.primaryAction}>{(action) => <StateAction action={action()} />}</Show>
           <Show when={props.secondaryAction}>
-            {(action) => (
-              <Show
-                when={action().href}
-                fallback={
-                  <Button
-                    variant="outline"
-                    disabled={action().disabled}
-                    onClick={() => action().onClick?.()}
-                  >
-                    {action().label}
-                  </Button>
-                }
-              >
-                {(href) => (
-                  <a
-                    href={href()}
-                    class={cn(buttonVariants({ variant: "outline" }), "inline-flex items-center justify-center")}
-                  >
-                    {action().label}
-                  </a>
-                )}
-              </Show>
-            )}
+            {(action) => <StateAction action={action()} variant="outline" />}
           </Show>
         </div>
       </Show>
     </div>
+  );
+}
+
+/**
+ * The page-card form of Paper Parts/States/StatusState, for a settings page
+ * holding several: no mark, so the heading carries the state. It sits on the
+ * page and announces nothing by itself.
+ */
+export function StatusCard(props: {
+  /** What this card is about, such as a name. */
+  subject: string;
+  title: string;
+  description?: string;
+  deadline?: string;
+  /** Drawn last, at the right. */
+  primaryAction?: ErrorStateAction;
+  secondaryAction?: ErrorStateAction;
+  /** Evidence rows. */
+  children?: JSX.Element;
+}) {
+  return (
+    <section class="flex w-full flex-col gap-4 rounded-xl bg-card p-6" data-status-card>
+      <Type variant="caption" class="text-muted-foreground">{props.subject}</Type>
+      <Type as="h2" variant="h3">{props.title}</Type>
+      <Show when={props.description}>
+        {(description) => <Type class="text-muted-foreground">{description()}</Type>}
+      </Show>
+      {props.children}
+      <Show when={props.deadline}>{(deadline) => <Type>{deadline()}</Type>}</Show>
+      <Show when={props.primaryAction || props.secondaryAction}>
+        <div class="flex flex-wrap justify-end gap-3">
+          <Show when={props.secondaryAction}>
+            {(action) => <StateAction action={action()} variant="outline" />}
+          </Show>
+          <Show when={props.primaryAction}>{(action) => <StateAction action={action()} />}</Show>
+        </div>
+      </Show>
+    </section>
   );
 }

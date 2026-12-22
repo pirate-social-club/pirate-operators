@@ -7,7 +7,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { CommunityProfilePage } from "../src/shell/profiles/pages.tsx";
 import { YourSongsPage } from "../src/shell/reference/your-songs-page.tsx";
 import { SongDetailScreen } from "../src/shell/song-detail-screen.tsx";
-import { ErrorState } from "../src/ui/error-state.tsx";
+import { ErrorState, StatusCard } from "../src/ui/error-state.tsx";
 
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -130,4 +130,25 @@ test("a loading profile keeps its page heading, outside the live region", async 
   const headings = [...host.querySelectorAll("h1")].filter((node) => node.textContent === "Loading profile");
   expect(headings).toHaveLength(1);
   expect(headings[0]!.closest('[role="status"]')).toBeNull();
+});
+
+test("a page card has no mark, names its subject and puts the main action last", async () => {
+  const onCheck = vi.fn();
+  const host = await mount(() => (
+    <StatusCard
+      subject="harbor"
+      title="Only part of the update is there"
+      primaryAction={{ label: "Check again", onClick: onCheck }}
+      secondaryAction={{ label: "See the update" }}
+    />
+  ));
+  expect(mark(host)).toBeUndefined();
+  expect(host.querySelector('[role="alert"], [role="status"]')).toBeNull();
+  expect(host.textContent!.startsWith("harbor")).toBe(true);
+  expect([...host.querySelectorAll("button")].map((node) => node.textContent)).toEqual([
+    "See the update",
+    "Check again",
+  ]);
+  button(host, "Check again")!.click();
+  expect(onCheck).toHaveBeenCalledTimes(1);
 });

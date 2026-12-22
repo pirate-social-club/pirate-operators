@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { fn } from "storybook/test";
-import { ErrorState } from "./error-state.tsx";
+import { expect, fn, within } from "storybook/test";
+import { ErrorState, StatusCard } from "./error-state.tsx";
 
 const meta = {
   title: "Components/Feedback/ErrorState",
@@ -171,5 +171,39 @@ export const PageUnconfirmed: Story = {
     tone: "uncertain",
     error: false,
     primaryAction: { label: "Check again", onClick: fn() },
+  },
+};
+
+/** A settings page holding several states uses cards with no mark. */
+export const PageCard: Story = {
+  render: () => (
+    <div class="w-[34rem] max-w-full">
+      <StatusCard
+        subject="harbor"
+        title="Only part of the update is there"
+        description="Read 5 minutes ago. These are still missing. Before publishing again, check that no earlier send is still on its way."
+        secondaryAction={{ label: "See the update", onClick: fn() }}
+        primaryAction={{ label: "Check again", onClick: fn() }}
+      >
+        <ul class="flex flex-col divide-y divide-border-soft rounded-lg bg-background font-mono text-sm">
+          {[
+            ["DS", "41172 13 2 9f2c…3a1c"],
+            ["GLUE", "ns1.harbor. 203.0.113.7"],
+          ].map(([kind, value]) => (
+            <li class="flex gap-4 px-3 py-2.5">
+              <span class="font-sans font-semibold text-destructive-text">Missing</span>
+              <span class="font-sans font-semibold text-muted-foreground">{kind}</span>
+              <span class="min-w-0 break-words">{value}</span>
+            </li>
+          ))}
+        </ul>
+      </StatusCard>
+    </div>
+  ),
+  play: async ({ canvasElement }) => {
+    const card = within(canvasElement);
+    await expect(card.getByRole("heading", { name: "Only part of the update is there" })).toBeVisible();
+    await expect(card.getAllByRole("button").at(-1)).toHaveTextContent("Check again");
+    await expect(canvasElement.querySelector("[data-status-glyph]")).toBeNull();
   },
 };
