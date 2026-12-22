@@ -185,6 +185,9 @@ import {
   type PublicReadPorts,
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
+import type { PublicResultStore } from "./public-result-store.ts";
+import { createPublicResults, publicSongFeed } from "./public-song-feed.ts";
+import { warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -279,6 +282,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   QUICKNET_KARAOKE_SOURCE?: string;
   DB: D1Database;
   MEDIA: R2Bucket;
+  /** Set by the process entry point. Without it every public read is verified anew. */
+  PUBLIC_RESULTS?: PublicResultStore;
   /** The community's designated live host wallet; unset disables Live. */
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
@@ -2478,8 +2483,18 @@ async function communityFetchBusiness(
       });
     }
     let config: CommunityConfig;
+    let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
     try {
-      config = await configuration();
+      if (web2 && env.PUBLIC_RESULTS && request.method === "GET" && url.pathname === "/api/feed")
+        songs = await publicSongFeed({
+          store: env.PUBLIC_RESULTS,
+          db: env.DB,
+          communityId: context.communityId,
+          configuration,
+          reads: publicReads,
+          background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+        });
+      config = songs?.config ?? (await configuration());
     } catch (error) {
       // While the installation is only included, give the browser a reason
       // to wait. Never expose a pending configuration or grant any capability.
@@ -2723,7 +2738,7 @@ async function communityFetchBusiness(
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
-        posts: await publicSongViews(env.DB, config, publicReads),
+        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
         livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
       };
       return reply(feed);
@@ -3049,6 +3064,8 @@ async function communityFetchBusiness(
     const asset = await env.ASSETS.fetch(request);
     return applyStaticAssetHeaders(asset, url.pathname, security);
   } catch (error) {
+    if (error instanceof CommunityError && error.code === "public_result_busy")
+      security.set("retry-after", "5");
     return reply(
       {
         ...(error instanceof CommunityError && error.details
@@ -3751,8 +3768,33 @@ export async function communityQueue(
     ]);
 }
 
+/** The public answers this process has verified. Both entry points pass it to
+ * their requests and their scheduler tick. */
+export const publicResults = createPublicResults();
+/** The scheduler tick of an entry point: maintenance, and warm public answers. */
+export async function communityTick(env: CommunityEnv) {
+  const deployment = deploymentProfile(env),
+    warm = isWeb2Deployment(deployment)
+      ? warmPublicResults(
+          (path, waitUntil) =>
+            communityFetch(new Request(deployment.origin + path), {
+              ...env,
+              PUBLIC_RESULTS: publicResults,
+              LIVE_WAIT_UNTIL: waitUntil,
+            }),
+          ["/api/feed"],
+        )
+      : undefined;
+  try {
+    await communityScheduled(env);
+  } finally {
+    await warm;
+  }
+}
+
 export default {
-  fetch(request, env, ctx) {
+  fetch(request, bound, ctx) {
+    const env = { ...bound, PUBLIC_RESULTS: publicResults };
     const requestEnv =
       ctx && !env.LIVE_WAIT_UNTIL
         ? {
@@ -3767,7 +3809,7 @@ export default {
     await communityQueue(batch, env);
   },
   async scheduled(_event, env) {
-    await communityScheduled(env);
+    await communityTick(env);
   },
 } satisfies ExportedHandler<CommunityEnv, CommunityQueueJob>;
 

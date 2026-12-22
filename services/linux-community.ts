@@ -1,6 +1,6 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
-  communityFetch, communityQueue, communityScheduled,
+  communityFetch, communityQueue, communityTick, publicResults,
   TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
@@ -48,7 +48,8 @@ export default {
     }
     try {
       const bound=await installedOriginal(env,deployment);
-      const requestEnv=ctx?{...bound,LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:bound;
+      const requestEnv={...bound,PUBLIC_RESULTS:publicResults,
+        ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
       return await communityFetch(request, requestEnv);
     } catch(error) {
       if(error instanceof CommunityError)return Response.json({error:error.code},{status:error.status,headers:{"cache-control":"no-store"}});
@@ -63,7 +64,7 @@ export default {
   async scheduled(_event, env) {
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
     const bound=isWeb2Deployment(deployment)?await installedOriginal(env,deployment):env;
-    await communityScheduled(bound);
+    await communityTick(bound);
   },
 } satisfies ExportedHandler<LinuxCommunityEnv, CommunityQueueJob>;
 

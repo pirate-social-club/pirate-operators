@@ -305,3 +305,35 @@ test("a request that never gets a place is refused after 60 s, not held for ever
   f.pass(30_000);
   await refusal;
 });
+
+test("a check that finds the held answer wrong ends its use before the new one is ready", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  let finish!: (value: string) => void;
+  const seen: unknown[] = [];
+  await f.store.read<string>("feed", (check) => {
+    seen.push(check.held);
+    check.discard();
+    return new Promise((resolve) => { finish = resolve; });
+  }, () => {});
+  assert.deepEqual(seen, ["one"]);
+  assert.equal(f.store.peek("feed"), undefined);
+  finish("two");
+  await settle();
+  assert.equal(await f.read(), "two");
+});
+
+test("an incomplete answer is returned once and never stored", async () => {
+  const f = setup();
+  const partial = async (check: { incomplete(): void }) => {
+    check.incomplete();
+    return "partial";
+  };
+  assert.equal(await f.store.read<string>("feed", partial, () => {}), "partial");
+  assert.equal(f.store.peek("feed"), undefined);
+  await f.hold("one");
+  f.pass(20_000);
+  await f.store.refresh<string>("feed", partial);
+  assert.equal(f.store.peek("feed"), "one");
+});

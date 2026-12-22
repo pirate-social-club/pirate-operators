@@ -11,6 +11,16 @@ interface Entry {
   readonly verifiedAt: number;
 }
 
+/** What one verification may say about the answer it is replacing. */
+export interface PublicCheck<T> {
+  /** The answer still being served while this check runs, if any. */
+  readonly held: T | undefined;
+  /** That answer is known to be wrong: serve it no more. */
+  discard(): void;
+  /** What this check returns is for its own request only. */
+  incomplete(): void;
+}
+
 /** A check that has not ended by now belongs to a request that went away. */
 const LOST_MS = PUBLIC_RESULT_MAX_MS;
 const POLL_MS = 50;
@@ -56,7 +66,7 @@ export class PublicResultStore {
   /** `background` keeps a refresh alive after the response, as waitUntil does. */
   async read<T>(
     key: string,
-    verify: () => Promise<T>,
+    verify: (check: PublicCheck<T>) => Promise<T>,
     background: (refresh: Promise<unknown>) => void,
   ): Promise<T> {
     const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
@@ -84,8 +94,13 @@ export class PublicResultStore {
     return answer;
   }
 
+  /** What would be served now, so the caller can compare it with its database. */
+  peek<T>(key: string) {
+    return this.held(key, PUBLIC_RESULT_MAX_MS)?.value as T | undefined;
+  }
+
   /** Verifies again unless a check is running. Never rejects. */
-  async refresh(key: string, verify: () => Promise<unknown>): Promise<void> {
+  async refresh<T>(key: string, verify: (check: PublicCheck<T>) => Promise<T>): Promise<void> {
     if (this.checks(key) || !this.free(key)) return;
     try {
       await this.check(key, verify);
@@ -100,15 +115,24 @@ export class PublicResultStore {
     this.running.delete(key);
   }
 
-  private async check<T>(key: string, verify: () => Promise<T>): Promise<T> {
+  private async check<T>(key: string, verify: (check: PublicCheck<T>) => Promise<T>): Promise<T> {
     const run = { startedAt: this.now() };
     const runs = this.running.get(key) ?? new Set<{ readonly startedAt: number }>();
     this.running.set(key, runs.add(run));
     const current = () => this.running.get(key)?.has(run) === true;
+    let complete = true;
     try {
-      const value = await verify();
+      const value = await verify({
+        held: this.peek<T>(key),
+        discard: () => {
+          if (current()) this.entries.delete(key);
+        },
+        incomplete: () => {
+          complete = false;
+        },
+      });
       // Dropped while this ran: what it read may predate the reason.
-      if (current())
+      if (complete && current())
         this.keep(key, { value, verifiedAt: run.startedAt });
       return value;
     } catch (error) {
