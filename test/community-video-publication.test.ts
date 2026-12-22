@@ -312,8 +312,10 @@ test(
     assert.equal(posts.broadcasts(), songSends);
     f.service.ports.video.publishingAvailable = () => true;
     const wakes: (number | undefined)[] = [];
-    f.service.ports.enqueue = async (_id, delaySeconds) => {
+    const { enqueue } = f.service.ports;
+    f.service.ports.enqueue = async (id, delaySeconds) => {
       wakes.push(delaySeconds);
+      await enqueue(id, delaySeconds);
     };
     const processed = new TextEncoder().encode("simulated processed MP4");
     const processor = f.ports.processor!;

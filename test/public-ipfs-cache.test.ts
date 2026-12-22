@@ -79,10 +79,11 @@ test("real R2 cached public bytes survive gateway outage; eviction and smaller l
     });
     assert.equal(f.requests(), 1);
     assert.equal((await f.read("maximum=" + (bytes.length - 1))).status, 503);
-    assert.equal(f.requests(), 3);
+    // With both gateways down, one read looks at Filebase, Pinata, then Filebase.
+    assert.equal(f.requests(), 4);
     await f.bucket.delete(key);
     assert.equal((await f.read()).status, 503);
-    assert.equal(f.requests(), 5);
+    assert.equal(f.requests(), 7);
     f.available(true);
     assert.equal((await f.read()).status, 200);
   } finally {
@@ -128,7 +129,7 @@ test("R2 failures do not reject authenticated gateway bytes and uncached calls s
     f.available(false);
     assert.equal((await f.read()).status, 200);
     assert.equal((await f.read("mode=uncached")).status, 503);
-    assert.equal(f.requests(), 4);
+    assert.equal(f.requests(), 5);
   } finally {
     await f.mf.dispose();
   }
