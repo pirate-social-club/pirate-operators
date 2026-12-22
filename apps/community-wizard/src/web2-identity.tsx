@@ -75,17 +75,15 @@ export function CommunityNameStep(props: {
     avatar: props.saved?.images?.avatar,
     cover: props.saved?.images?.cover,
   });
-  const [publish, setPublish] = createSignal(Boolean(props.saved?.images));
   const [reading, setReading] = createSignal(0);
   const pending = { avatar: 0, cover: 0 };
   const hasImages = () => Boolean(images().avatar || images().cover);
-  const disabled = () => props.busy || reading() > 0 || (hasImages() && !publish());
+  const disabled = () => props.busy || reading() > 0;
 
   function change(kind: CommunityImageKind, value?: string) {
     pending[kind]++;
     setError(undefined);
     setImages((current) => ({ ...current, [kind]: value }));
-    setPublish(false);
   }
   async function choose(kind: CommunityImageKind, file: File) {
     if (props.busy) return;
@@ -111,7 +109,7 @@ export function CommunityNameStep(props: {
     if (disabled()) return;
     const value = name().trim();
     if (!value || value.length > 63) return setNameError(value ? "long" : "empty");
-    props.onSave(hasImages() ? { name: value, images: { ...images(), publish: true } } : { name: value });
+    props.onSave(hasImages() ? { name: value, images: images() } : { name: value });
   }
   return (
     <NameImagesPage
@@ -133,14 +131,6 @@ export function CommunityNameStep(props: {
         },
         error: error(),
       }}
-      consent={
-        hasImages()
-          ? {
-              checked: publish(),
-              onChange: setPublish,
-            }
-          : undefined
-      }
     />
   );
 }

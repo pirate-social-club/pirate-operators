@@ -8,7 +8,8 @@ export const imageLimits = {
 };
 
 export interface CommunityImages {
-  publish: true;
+  /** Kept only when an earlier wizard already wrote it into a saved or signed record. */
+  publish?: true;
   avatar?: string;
   cover?: string;
 }
@@ -161,12 +162,13 @@ export function communityJpeg(value: unknown, kind: keyof typeof imageLimits) {
 
 export function communityImagesFrom(value: unknown): CommunityImages {
   const row = object(value);
-  const avatar = Object.hasOwn(row, "avatar"),
+  const publish = Object.hasOwn(row, "publish"),
+    avatar = Object.hasOwn(row, "avatar"),
     cover = Object.hasOwn(row, "cover");
-  exact(row, ["publish", ...(avatar ? ["avatar"] : []), ...(cover ? ["cover"] : [])]);
-  insist(row.publish === true && (avatar || cover), "community_image_consent_required");
+  exact(row, [...(publish ? ["publish"] : []), ...(avatar ? ["avatar"] : []), ...(cover ? ["cover"] : [])]);
+  check((!publish || row.publish === true) && (avatar || cover));
   return {
-    publish: true,
+    ...(publish ? { publish: true } : {}),
     ...(avatar ? { avatar: communityJpeg(row.avatar, "avatar") } : {}),
     ...(cover ? { cover: communityJpeg(row.cover, "cover") } : {}),
   };
