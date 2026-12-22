@@ -281,7 +281,7 @@ Write the Learning terms as `STEP_TERMS`. These figures worked on 21 December 20
   "confirmation": "included",
   "rpcUrl": "https://carrot.megaeth.com/rpc",
   "maxSafeAgeSeconds": 600,
-  "approvalWindowSeconds": 900,
+  "approvalWindowSeconds": 2592000,
   "walletBalanceCapWei": "2000000000000000",
   "gas": "160000000",
   "maxFeePerGasWei": "2000000",
@@ -496,7 +496,7 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 | Workers R2 Storage | None | Edit | Read |
 | Any zone permission | None | None | None |
 
-The creation and automation tokens need an expiry date, or they are refused. Let both last for the whole setup day. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
+The creation and automation tokens need an expiry date, or they are refused. Let both last 60 days, and the machine identity below as well, so that a pause in setup does not end them. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
 
 ### Infisical projects and secrets
 
@@ -694,9 +694,9 @@ console.log(JSON.stringify({ ...grant, balance, baseFeePerGas },
 JS
 ```
 
-`account` is `registrar` and `revision` is `registrarRevision`. `validUntil`, in seconds, must be later than the end of your setup day. `totalRegistered` must be below `totalLimit`. If the grant has no room or time left, only the directory’s administrator can change it, so stop and ask the `service_operator`.
+`account` is `registrar` and `revision` is `registrarRevision`. `validUntil`, in seconds, must be more than 30 days away, because the owner’s approval can be used for that long. Check it before you create the service. `totalRegistered` must be below `totalLimit`. If the grant has no room or time left, only the directory’s administrator can change it, so stop and ask the `service_operator`.
 
-Write the policy. The dates and limits are the ones of the recorded installation. The registration token’s Workers subdomain gives `serviceOrigin`. `noticeSha256` is `0x` and the SHA-256 of the exact notice, from `printf %s "$NOTICE" | sha256sum`.
+Write the policy. `inviteMaxSeconds` and `challengeSeconds` are 30 days, so an approval given today still works later. Never change them on a service that already exists. The other dates and limits are the ones of the recorded installation. The registration token’s Workers subdomain gives `serviceOrigin`. `noticeSha256` is `0x` and the SHA-256 of the exact notice, from `printf %s "$NOTICE" | sha256sum`.
 
 ```json
 {
@@ -716,8 +716,8 @@ Write the policy. The dates and limits are the ones of the recorded installation
   "funder": "<public funder address from the service_operator>",
   "registrarRevision": "<revision printed above>",
   "noticeSha256": "<0x and SHA-256 of the notice>",
-  "inviteMaxSeconds": 3600,
-  "challengeSeconds": 2700,
+  "inviteMaxSeconds": 2592000,
+  "challengeSeconds": 2592000,
   "maxSafeBlockAgeSeconds": 600,
   "broadcastRetrySeconds": 30,
   "maxBroadcastAttempts": 1,
@@ -1008,7 +1008,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
    sudo cat "$OUTPUT"
    ```
 
-   The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 30 minutes. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
+   The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 24 hours. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
 
 2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`. The command prints nothing while it works.
 
@@ -1035,7 +1035,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
 | `000` | Any | The page is not listening. Read `sudo journalctl --no-pager -n 50 -u pirate-web2-attended.service` |
 | Any other pair | | Stop and ask the reviewer |
 
-Use a new code only while the second number is `0`. It appears when the 30 minutes of the old one are over, also after ten wrong tries, so read the last line of the file then. If you cannot wait, or no new line appears, stop the session cleanly and start it again. Nothing is on the chain yet, so this loses nothing.
+Use a new code only while the second number is `0`. It appears when the 24 hours of the old one are over, or 30 minutes after ten wrong tries, so read the last line of the file then. If you cannot wait, or no new line appears, stop the session cleanly and start it again. Nothing is on the chain yet, so this loses nothing.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
@@ -1068,7 +1068,7 @@ The owner does this in the browser, except where another role is named.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
 
-8. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to seven days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
+8. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to 30 days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
 
    ```sh
    read -rs COOKIE
@@ -1093,7 +1093,7 @@ The owner does this in the browser, except where another role is named.
 
 ## Step 8. Approve the installation
 
-There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 45 minutes for approvals 1 and 2, so prepare everything first.
+There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
 
 ### Prepare registration
 
@@ -1119,11 +1119,17 @@ The operator runs this right before the owner connects, and again right before e
 node harness/launch-safe-block.ts setup --rpc "$RPC"
 ```
 
-Go on only after `setup_allowed`, and before the `invite_before` time it prints. After `setup_held`, wait a minute and run it again. In this release it looks at the newest block, so it normally passes at once. On `586a9e81` run it with `connect` in place of `setup` before the wallet, and with `prompt` before each approval. There the wait is usually 2 to 10 minutes.
+Go on only after `setup_allowed`. If you wait past the `invite_before` time it prints, run it again. That time is not a deadline for the owner. After `setup_held`, wait a minute and run it again. In this release it looks at the newest block, so it normally passes at once. On `586a9e81` run it with `connect` in place of `setup` before the wallet, and with `prompt` before each approval. There the wait is usually 2 to 10 minutes.
 
 The owner chooses “Connect wallet” and checks the signing origin, account and network. If the page says “Waiting for network confirmation…”, leave it open. It checks again every 5 seconds. After 10 minutes the operator runs `setup` and `prompt` and reads both ages.
 
 ### Approval 1, “Register your community”
+
+The operator runs `setup`. Then the owner reviews and approves. The recorded approval took 4 seconds. Registration stays closed until this is done.
+
+### Approval 2, “Install on this server”
+
+Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. If the owner stops after `armed`, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
 
 1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
 
@@ -1153,20 +1159,16 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
    node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
    ```
 
-   It took up to 142 seconds. Tell the owner to wait about 5 minutes and not to approve before you say “armed”. If there is no answer after 10 minutes, repeat the same command with the same values. It does not arm twice.
+   It took up to 142 seconds. The owner’s page shows “Waiting for registration to open” and offers approval 2 by itself within 15 seconds of arming. If there is no answer after 10 minutes, repeat the same command with the same values. It does not arm twice.
 
-4. After `armed`, the operator runs `setup` again and checks that at least 15 minutes of the 45 remain. Then the owner reviews and approves. The recorded approval took 4 seconds.
-5. The operator observes once. `prepared` is the right answer and permits approval 2, because nothing has been sent yet.
+4. The operator observes once. `prepared` is the right answer and permits approval 2, because nothing has been sent yet.
 
    ```sh
    node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
    ```
-
-### Approval 2, “Install on this server”
-
-1. The operator runs `setup` and checks that at least 10 minutes remain. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
-2. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
-3. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
+5. The operator runs `setup`. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
+6. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
+7. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
 
    ```sh
    node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
@@ -1175,9 +1177,9 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
    `disarm` took up to 3 minutes. It normally prints `contained`, which means that the key is removed and the safe block has not caught up. Only `included` from the second command lets you continue. After any other result wait a minute and run the second command again, for up to 15 minutes. It names its file in `inclusionFile`, normally `inclusion.json`. On `586a9e81` this command does not exist. Repeat `observe` until it says `safe`, then `disarm` until it says `closed`, and use `registration.json`.
 
-An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
+An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent, not even with a new journal. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
 
-The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
+The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
 
@@ -1380,7 +1382,7 @@ jq . "$RUN_OUT/intent.json"
 ```sh
 jq -n --slurpfile config "$CONFIG" --arg file "$CONFIG" --arg commitment "$MANAGED_COMMITMENT" \
   --arg digest "$CLOUD_PLAN_DIGEST" --arg prefix "$PUBLISHING_PREFIX" --arg own "$PROJECT_ID" \
-  --arg automation "$AUTOMATION_PROJECT" --argjson until "$(( ($(date +%s) + 3600) * 1000 ))" \
+  --arg automation "$AUTOMATION_PROJECT" --argjson until "$(( ($(date +%s) + 2592000) * 1000 ))" \
   '("/services/" + $prefix + "/bootstrap") as $b | ("/services/" + $prefix + "/automation") as $a |
    {schema: "pirate.managed-bootstrap-plan/1", operation: "deploy", config: $file, commitment: $commitment,
     planDigest: $digest,
@@ -1399,21 +1401,23 @@ jq -n --slurpfile config "$CONFIG" --arg file "$CONFIG" --arg commitment "$MANAG
 node harness/launch-digest.ts record --file "$BOOTSTRAP_PLAN" --sha256 "$(sha256sum "$BOOTSTRAP_PLAN" | cut -d' ' -f1)"
 ```
 
-The plan is valid for one hour. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
+The plan is valid for 30 days. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
+
+The deployment checks the digest of `catalog-custody.json` but not its age. If the plan has been waiting, for example overnight, the operator captures the Cloudflare inventory again and rewrites `catalog-custody.json` just before the deployment. Do this only while `STATE_DIR` has no `bootstrap-dispatch.json`. First move `installation.json` from `STATE_DIR` to `RUN_OUT`, and give `CLOUDFLARE_INVENTORY` a new file name. Then repeat [the custody commands](#prove-that-nobody-else-writes-to-the-catalog) from `write_custody ""` to `intent`. This changes `MANAGED_COMMITMENT`, so write `BOOTSTRAP_PLAN` again and have the reviewer repeat the `custody` command and approve the new plan. The old approval is refused.
 
 ```sh
 node harness/launch-deploy.ts --plan "$BOOTSTRAP_PLAN" --approval "$BOOTSTRAP_APPROVAL" --commitment "$MANAGED_COMMITMENT"
 ```
 
-The recorded deployment took 59 seconds. The command gives up after at most 25 minutes. Success prints `"action":"deploy"` and the same commitment. A refusal before `bootstrap-dispatch.json` appears in `STATE_DIR` changed nothing, so correct the cause and run it again. Once that file exists the one deployment is used, whatever the reply says. Never deploy again. After `bootstrap_outcome_unknown`, use `recover` below.
+The recorded deployment took 59 seconds. The command gives up after at most 25 minutes. Success prints `"action":"deploy"` and the same commitment. A refusal before `bootstrap-dispatch.json` appears in `STATE_DIR` changed nothing, so correct the cause and run it again. Once that file exists the one deployment is used, whatever the reply says. Never deploy again. When the deployment is verified, revoke the creation token at Cloudflare. After `bootstrap_outcome_unknown`, use `recover` below.
 
 ### Initialize and seal
 
-These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 3 here, so that one set of approvals serves this step and step 10.
+These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
 
 ```sh
 ACCOUNT_ID=$(jq -r .accountId "$CONFIG")
-VALID_HOURS=3
+VALID_HOURS=720
 for ACTION in recover init seal attach health; do
   echo "MANAGED_ACCESS_APPROVAL_${ACTION^^}"
   node --input-type=module - "$CONFIG" "$PUBLISHING_PREFIX" "$ACTION" "$MANAGED_COMMITMENT" "$AUTOMATION_PROJECT" "$VALID_HOURS" <<'JS'
@@ -1579,7 +1583,9 @@ node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
 node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-2.json"
 ```
 
-`observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer. Then unset the machine login.
+`observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
+
+Once both have passed, the machine approvals have done their work. The Infisical administrator deletes these five values from the automation folder, so that they end with setup and not after 30 days: `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
 ```sh
 unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
@@ -1587,7 +1593,7 @@ unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
 
 ### Hand over to the permanent service
 
-This is the first time the setup service stops. The administrator does this only after `closed` and the second `health`.
+This is the first time the setup service stops. The administrator does this only after `closed`, the second `health` and the deletion of the five approvals.
 
 ```sh
 . "$HOME/server.env"

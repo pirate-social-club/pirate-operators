@@ -89,7 +89,9 @@ export function createManualClock(startAt = 1_800_000_000_000) {
     now: () => current,
     setTimeout(fn: () => void, ms: number) {
       const id = nextId++;
-      timers.set(id, { id, at: current + Math.max(0, ms), fn, cleared: false });
+      // As Node does: a delay it cannot hold becomes 1 ms.
+      const delay = ms > 2_147_483_647 ? 1 : Math.max(0, ms);
+      timers.set(id, { id, at: current + delay, fn, cleared: false });
       return id as unknown as ReturnType<typeof setTimeout>;
     },
     clearTimeout(handle: ReturnType<typeof setTimeout>) {

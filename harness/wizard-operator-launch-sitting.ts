@@ -104,7 +104,7 @@ const published = (v: Row) => {
  */
 function setupChecks(launch: LaunchPlan) {
   let shown: { approval: Approval; controller: string; now: number } | undefined;
-  let offered: { approval: string; roles: string } | undefined;
+  let offered: { approval: Approval; roles: string } | undefined;
   let plan: string | undefined;
   let registration: string | undefined;
   let terms: string | undefined;
@@ -121,8 +121,12 @@ function setupChecks(launch: LaunchPlan) {
     const approval = approvalOf(v);
     if (!approval) return NOT_HERE;
     shown = { approval, controller: v.selection.controller, now };
-    return v.approvalExpired || approval.expiresAt <= now ? "approval_expired" : null;
+    if (v.approvalExpired || approval.expiresAt <= now) return renewing(v) ?? "approval_expired";
+    return null;
   }
+  /** The page is waiting for the end of an unsigned approval and renews it then. Ask again after that. */
+  const renewing = (v: Row) =>
+    v.approvalExpired === false && v.approvalRenewal ? "approval_renewing" : null;
 
   return {
     connected,
@@ -135,8 +139,8 @@ function setupChecks(launch: LaunchPlan) {
       const refused = connected(v, now);
       if (refused) return refused;
       if (BigInt(gasWei) < RECORDED_GAS_WEI) return "gas_too_low";
-      if (shown!.approval.expiresAt - now < BEFORE_APPROVAL_1) return "approval_time_short";
-      offered = { approval: digest(shown!.approval), roles: digest(roles(v)) };
+      if (shown!.approval.expiresAt - now < BEFORE_APPROVAL_1) return renewing(v) ?? "approval_time_short";
+      offered = { approval: shown!.approval, roles: digest(roles(v)) };
       return null;
     },
     /**
@@ -151,7 +155,10 @@ function setupChecks(launch: LaunchPlan) {
           v.installationApproved !== false || operationsOf(v).length > 0 ||
           v.observation !== null || v.publishing !== null || !activationIdle(v)) return NOT_HERE;
       const approval = approvalOf(v);
-      if (!approval || digest(approval) !== offered?.approval || digest(roles(v)) !== offered.roles ||
+      // The page may have renewed the approval before the owner signed it. That
+      // changes only its time, and always to a later one.
+      if (!approval || approval.enrollmentId !== offered?.approval.enrollmentId ||
+          approval.expiresAt < offered.approval.expiresAt || digest(roles(v)) !== offered.roles ||
           enrollmentId !== approval.enrollmentId ||
           v.installPlan.installationId !== launch.installationId ||
           v.installPlan.planId !== "web2-" + approval.enrollmentId.slice(2)) return "identity_mismatch";

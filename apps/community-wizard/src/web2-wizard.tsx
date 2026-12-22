@@ -1269,6 +1269,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         kind: "resuming",
         auto: ["resume", () => send("resume-prepare"), { unsettled: "Setup couldn’t finish preparing your community." }],
       };
+    // Too little time is left to sign. At its end the approval is renewed once,
+    // which is safe to ask for again: the registrar returns the same new one.
+    if (v.enrollmentStep === "approve" && v.approvalRenewal) {
+      const { at, due } = v.approvalRenewal;
+      const time = new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      return {
+        page: "wait",
+        kind: "approval-renewal",
+        line: reconnecting()
+          ? "Reconnecting. Your setup is saved."
+          : due ? undefined : `Leave this page open. Setup continues by itself at ${time}.`,
+        auto: due
+          ? [`approval-renew:${at}`, () => send("approval-renew"), { every: PUBLISHING_DELIVERY_POLL_MS }]
+          : undefined,
+      };
+    }
     if (v.enrollmentStep === "approve")
       return {
         page: "approve",
@@ -1574,8 +1590,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     stage().page !== "live" &&
     !recoveringEffect() &&
     (!speechKey.accepted() || speechKey.pending() !== null);
-  // While setup waits for the operator, or offers the approval the operator can
-  // still withdraw, only read state: on a timer, and at once when the tab is
+  // While setup waits for the operator or for a new approval, or offers an
+  // approval that can still be withdrawn, only read state: on a timer, and at once when the tab is
   // shown again. One lost read keeps the page and tries again.
   const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
   const [reconnecting, setReconnecting] = createSignal(false);
@@ -1588,7 +1604,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "approve" && page.kind === "install") return "approval";
+    if (page?.page === "approve" && (page.kind === "register" || page.kind === "install")) return "approval";
+    if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
     return page?.page === "wait" && (page.kind === "registration-closed" || page.kind === "registration-outdated")
       ? "registration" : undefined;
   });
