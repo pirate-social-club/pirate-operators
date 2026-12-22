@@ -3015,6 +3015,37 @@ export class DancePrivateReviewService {
     return true;
   }
 
+  /** Whether this person may take a public clip of someone else down. */
+  static async publicClipAuthority(input: {
+    db: D1Database;
+    communityId: string;
+    operator: ReturnType<typeof createDancePrivateCatalogue>["publicVideoOperator"];
+    actor: MediaActor;
+    media: MediaRecord;
+  }): Promise<boolean> {
+    if (
+      input.actor.accountId === input.media.accountId ||
+      input.media.purpose !== "public-feed" ||
+      input.media.communityId !== input.communityId
+    )
+      return false;
+    try {
+      const actor = await resolvePrivateActor(input.db, input.actor.accountId);
+      if (!actor) return false;
+      const authority = await input.operator(actor);
+      if (!authority.allowed) return false;
+      await new DanceStore(input.db).assert(checkedFences(authority.fences));
+      return true;
+    } catch (error) {
+      if (
+        error instanceof CommunityError &&
+        [401, 403, 404, 409, 410].includes(error.status)
+      )
+        return false;
+      throw error;
+    }
+  }
+
   static async reviewAuthority(input: {
     db: D1Database;
     communityId: string;
@@ -3024,17 +3055,17 @@ export class DancePrivateReviewService {
     now?: () => number;
   }): Promise<boolean> {
     if (input.actor.accountId === input.media.accountId) return false;
+    if (
+      input.media.purpose === "public-feed" &&
+      input.media.communityId === input.communityId
+    )
+      return DancePrivateReviewService.publicClipAuthority({
+        ...input,
+        operator: input.catalogue.publicVideoOperator,
+      });
     try {
       const communityId = bytes32(input.communityId);
       const store = new DanceStore(input.db);
-      if (input.media.purpose === "public-feed" && input.media.communityId === communityId) {
-        const actor = await resolvePrivateActor(input.db, input.actor.accountId);
-        if (!actor) return false;
-        const authority = await input.catalogue.publicVideoOperator(actor);
-        if (!authority.allowed) return false;
-        await store.assert(checkedFences(authority.fences));
-        return true;
-      }
       if (!input.media.submissionId) return false;
       const review = await loadPrivateReview(
         store,

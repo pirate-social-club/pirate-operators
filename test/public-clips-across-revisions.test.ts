@@ -6,11 +6,16 @@
 // - the page is told there are no videos, or that people may post one;
 // - a private clip, which has the same playback address, plays without the policy;
 // - a new take, a review or a new upload is accepted without the policy;
-// - a hidden clip, or a clip of a revoked publisher, comes back.
+// - a hidden clip, or a clip of a revoked publisher, comes back;
+// - a clip that can be watched cannot be removed by its author or the community owner;
+// - a stranger or a former community owner removes one;
+// - a removed clip is still shown because a later step of the removal failed;
+// - that later step is never tried again, or its retry touches any other clip.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, type Hex } from "viem";
 import { postsAbi } from "../packages/community/post-chain.ts";
+import { communityScheduled } from "../services/community-application.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -110,7 +115,6 @@ test("after a new revision published clips stay, and everything private or new n
   await t.test("takes, reviews and uploads are refused", async () => {
     const refused = [503, "dance_private_policy_changed"];
     assert.deepEqual(await errorOf(await f.application.fetch("/api/dance/queue", signedIn)), refused);
-    assert.deepEqual(await errorOf(await f.application.fetch("/api/media", signedIn)), refused);
     for (const path of ["/api/dance/captures", "/api/dance/reviews", "/api/media"])
       assert.deepEqual(
         await errorOf(await owner.write(path, "POST", "{}", { "content-type": "application/json" })),
@@ -144,6 +148,195 @@ test("after a new revision published clips stay, and everything private or new n
     assert.notEqual((await play(clips, ids[1]!)).status, 200);
     assert.equal((await play(clips, ids[0]!)).status, 200);
   });
+});
+
+const removed = [410, "media_unavailable"];
+const revoke = (account: Clips["owner"], id: string) =>
+  account.write(`/api/media/${id}/revoke`, "POST", "");
+const withdraw = (account: Clips["owner"], id: string) =>
+  account.write(`/api/media/${id}`, "DELETE", "");
+const stateOf = ({ f }: Clips, id: string) =>
+  f.application.db
+    .prepare("SELECT state FROM community_media WHERE id=?")
+    .bind(id)
+    .first<string>("state");
+
+test("after a new revision only the author and the community owner remove a public clip", { timeout: 180_000 }, async (t) => {
+  const clips = await publishedClips(3),
+    { f, ids, owner: author } = clips,
+    [first, second, third] = ids as [string, string, string];
+  t.after(f.close);
+  const stranger = await f.login("other"),
+    controller = await f.login("controller"),
+    taken = await privateClip(clips);
+  await f.chain.nextRevision();
+
+  await t.test("the author's own list shows the public clips, and only to the author", async () => {
+    const list = async (account: Clips["owner"]) => {
+      const response = await f.application.fetch("/api/media", { headers: { cookie: account.cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      return ((await response.json()) as { items: { id: string }[] }).items.map((item) => item.id);
+    };
+    assert.deepEqual(await list(author), ids);
+    assert.deepEqual(await list(stranger), []);
+    assert.equal((await f.application.fetch("/api/media")).status, 401);
+  });
+  await t.test("a stranger, a signed-out visitor and a request without its token remove nothing", async () => {
+    assert.deepEqual(await errorOf(await withdraw(stranger, first)), [404, "media_not_found"]);
+    assert.deepEqual(await errorOf(await revoke(stranger, first)), [403, "media_review_forbidden"]);
+    const { origin } = f.application.configuration().app;
+    for (const headers of [{ origin }, { origin, cookie: author.cookie }])
+      for (const [path, method] of [[`/api/media/${first}`, "DELETE"], [`/api/media/${first}/revoke`, "POST"]] as const) {
+        const { status } = await f.application.fetch(path, { method, headers: headers as Record<string, string> });
+        assert.ok(status === 401 || status === 403, `${method} answered ${status}`);
+      }
+    assert.deepEqual(await feed(clips), [200, ids]);
+  });
+  await t.test("a private clip still needs the policy", async () => {
+    const refused = [503, "dance_private_policy_changed"];
+    assert.deepEqual(await errorOf(await withdraw(author, taken)), refused);
+    assert.deepEqual(await errorOf(await revoke(controller, taken)), refused);
+    assert.equal(await stateOf(clips, taken), "ready");
+  });
+  await t.test("the author removes one, and it is gone at once", async () => {
+    const response = await withdraw(author, first);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(await errorOf(await play(clips, first)), removed);
+    assert.deepEqual(await feed(clips), [200, [second, third]]);
+  });
+  await t.test("the community owner removes one, and it is gone at once", async () => {
+    assert.equal((await revoke(controller, second)).status, 204);
+    assert.deepEqual(await errorOf(await play(clips, second)), removed);
+    assert.deepEqual(await feed(clips), [200, [third]]);
+  });
+  await t.test("it is gone even when storage and the pin service fail", async () => {
+    const { env } = f.application,
+      media = env.MEDIA;
+    let failures = 0;
+    const fail = async (): Promise<never> => {
+      failures++;
+      throw new Error("fixture outage");
+    };
+    env.COMMUNITY_PIN_SERVICE = { fetch: fail } as unknown as Fetcher;
+    env.MEDIA = new Proxy(media, {
+      get(target, name) {
+        if (name === "delete" || name === "list") return fail;
+        const value = Reflect.get(target, name);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    assert.equal((await revoke(controller, third)).status, 204);
+    assert.ok(failures > 0, "a later step failed");
+    assert.equal(await stateOf(clips, third), "revoked");
+    assert.deepEqual(await errorOf(await play(clips, third)), removed);
+    assert.deepEqual(await feed(clips), [200, []]);
+  });
+});
+
+test("a removal that failed is finished by the schedule after a new revision, and nothing else is", { timeout: 180_000 }, async (t) => {
+  const clips = await publishedClips(3),
+    { f, ids, owner: author } = clips,
+    [gone, watched, posting] = ids as [string, string, string],
+    { env, db } = f.application,
+    media = env.MEDIA;
+  t.after(f.close);
+  const save = (record: { id: string; state: string }) =>
+    db
+      .prepare("UPDATE community_media SET state=?,body=? WHERE id=?")
+      .bind(record.state, JSON.stringify(record), record.id)
+      .run();
+  const taken = await privateClip(clips);
+  await save({ ...(await recordOf(clips, taken)), state: "withdrawn", erasePending: true });
+  await save({ ...(await recordOf(clips, posting)), state: "publishing" });
+  const others = async () =>
+    Promise.all([watched, posting, taken].map((id) => recordOf(clips, id)));
+  const untouched = await others(),
+    clip = await recordOf(clips, gone),
+    { communityId, postsContract } = f.application.configuration();
+  const onChain = (postId: Hex) =>
+    f.chain.client.readContract({
+      address: postsContract,
+      abi: postsAbi,
+      functionName: "getPost",
+      args: [communityId, postId],
+    });
+
+  let down = true;
+  const pins: string[] = [];
+  env.COMMUNITY_PIN_SERVICE = {
+    async fetch(request: Request) {
+      if (down) throw new Error("fixture outage");
+      const body = new Uint8Array(await request.arrayBuffer()),
+        length = new DataView(body.buffer).getUint32(0),
+        { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      assert.equal(message.scope.postId, clip.videoPost.postId, "only the removed clip");
+      pins.push(`${message.action} ${message.scope.role}`);
+      return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+    },
+  } as unknown as Fetcher;
+  env.MEDIA = new Proxy(media, {
+    get(target, name) {
+      if (down && (name === "delete" || name === "list"))
+        return async () => {
+          throw new Error("fixture outage");
+        };
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const response = await withdraw(author, gone);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await recordOf(clips, gone)).erasePending, true);
+  assert.ok(await media.head(clip.renditionKey), "the file is still there");
+  assert.equal((await onChain(clip.videoPost.postId)).revision, 1n);
+
+  await f.chain.nextRevision();
+  down = false;
+  // The schedule still reports that the policy does not match.
+  const tick = () =>
+    assert.rejects(communityScheduled(env), (error: unknown) =>
+      (error instanceof AggregateError ? error.errors : [error]).some(
+        (each) => each instanceof Error && each.message === "dance_private_policy_changed",
+      ),
+    );
+  await tick();
+  const hidden = await onChain(clip.videoPost.postId);
+  assert.equal(hidden.revision, 2n);
+  assert.equal(await media.head(clip.renditionKey), null);
+  assert.deepEqual([...new Set(pins)].sort(), ["pin hidden", "remove manifest", "remove video"]);
+  if ((await recordOf(clips, gone)).erasePending) {
+    // The hide was sent but had too few confirmations to be recorded.
+    await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    await tick();
+  }
+  const finished = await recordOf(clips, gone);
+  assert.equal(finished.erasePending, false);
+  assert.equal(finished.state, "withdrawn");
+  assert.equal(finished.videoPost.removed, true);
+
+  await tick();
+  assert.deepEqual(await recordOf(clips, gone), finished, "a finished removal is left alone");
+  assert.equal((await onChain(clip.videoPost.postId)).revision, 2n);
+  assert.deepEqual(await others(), untouched);
+  for (const { videoPost } of [untouched[0], untouched[1]])
+    assert.equal((await onChain(videoPost.postId)).revision, 1n);
+  assert.deepEqual(await feed(clips), [200, [watched]]);
+});
+
+test("after the community changes hands the former owner removes nothing, the new one does", { timeout: 180_000 }, async (t) => {
+  const clips = await publishedClips(1),
+    { f, ids } = clips,
+    id = ids[0]!;
+  t.after(f.close);
+  const former = await f.login("controller"),
+    next = await f.login("other");
+  assert.deepEqual(await errorOf(await revoke(next, id)), [403, "media_review_forbidden"]);
+  await f.chain.transferController(web2Other);
+  assert.deepEqual(await errorOf(await revoke(former, id)), [403, "media_review_forbidden"]);
+  assert.deepEqual(await feed(clips), [200, ids]);
+  assert.equal((await revoke(next, id)).status, 204);
+  assert.deepEqual(await errorOf(await play(clips, id)), removed);
+  assert.deepEqual(await feed(clips), [200, []]);
 });
 
 test("a revision that revokes the publisher takes its clips down", { timeout: 180_000 }, async (t) => {

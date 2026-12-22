@@ -746,7 +746,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     const call = (path: string, init: RequestInit = {}) =>
       communityFetch(new Request(deployment.origin + path, init), env);
     async function login(role = "owner") {
-      const account = role === "other" ? web2Other : web2Owner,
+      const account = role === "other" ? web2Other : role === "controller" ? web2Controller : web2Owner,
         headers = {
           origin: deployment.origin,
           "content-type": "application/json",

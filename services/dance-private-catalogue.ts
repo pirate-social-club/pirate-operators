@@ -227,6 +227,67 @@ export async function activeCommunityAccount(
   return !!row;
 }
 
+/** The account and wallet binding that signed in, unchanged since. */
+async function signedInAccountFence(
+  db: D1Database,
+  actor: DancePrivateActor,
+): Promise<DanceFence> {
+  const row = await db
+    .prepare(
+      "SELECT a.created_at account_created,b.created_at binding_created FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.binding_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?",
+    )
+    .bind(actor.accountId, actor.authorId, actor.bindingId, actor.wallet)
+    .first<{ account_created: number; binding_created: number }>();
+  insist(row, "dance_private_account_changed", 403);
+  return {
+    sql: "EXISTS(SELECT 1 FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND a.created_at=? AND b.binding_id=? AND b.created_at=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?)",
+    values: [
+      actor.accountId,
+      actor.authorId,
+      row.account_created,
+      actor.bindingId,
+      row.binding_created,
+      actor.wallet,
+    ],
+  };
+}
+
+interface ControllerSource {
+  db: D1Database;
+  config: CommunityConfig;
+  /** Reads the chain. The controller must still be this one now. */
+  currentConfiguration?: () => Promise<CommunityConfig>;
+}
+async function controllerAuthority(
+  { db, config, currentConfiguration }: ControllerSource,
+  actor: DancePrivateActor,
+  base: DanceFence[],
+) {
+  const fences = [...base, await signedInAccountFence(db, actor)];
+  if (currentConfiguration) {
+    insist(
+      canonical(await currentConfiguration()) === canonical(config),
+      "dance_private_configuration_changed",
+      409,
+    );
+  }
+  const allowed =
+    "controller" in config &&
+    typeof config.controller === "string" &&
+    actor.wallet.toLowerCase() === config.controller.toLowerCase();
+  return { allowed, fences };
+}
+/** Whether this person is the community's present controller, who may take any
+ * public clip down. No Dance policy is involved. */
+export async function publicClipController(
+  source: Required<ControllerSource>,
+  actor: DancePrivateActor,
+) {
+  return controllerAuthority(source, actor, [
+    await danceConfigurationFence(source.db, source.config),
+  ]);
+}
+
 export function createDancePrivateCatalogue(input: {
   db: D1Database;
   config: CommunityConfig;
@@ -342,26 +403,7 @@ export function createDancePrivateCatalogue(input: {
     ];
   }
   const configurationFence = () => danceConfigurationFence(db, config);
-  async function account(actor: DancePrivateActor) {
-    const row = await db
-      .prepare(
-        "SELECT a.created_at account_created,b.created_at binding_created FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.binding_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?",
-      )
-      .bind(actor.accountId, actor.authorId, actor.bindingId, actor.wallet)
-      .first<{ account_created: number; binding_created: number }>();
-    insist(row, "dance_private_account_changed", 403);
-    return {
-      sql: "EXISTS(SELECT 1 FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND a.created_at=? AND b.binding_id=? AND b.created_at=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?)",
-      values: [
-        actor.accountId,
-        actor.authorId,
-        row.account_created,
-        actor.bindingId,
-        row.binding_created,
-        actor.wallet,
-      ],
-    } satisfies DanceFence;
-  }
+  const account = (actor: DancePrivateActor) => signedInAccountFence(db, actor);
   async function offer(s: DanceSelectedSong): Promise<DanceFence[]> {
     if (!s.offer) return [];
     const row = await db
@@ -599,21 +641,8 @@ export function createDancePrivateCatalogue(input: {
     if (input.operator) return input.operator(actor);
     return checkController(actor, [await configurationFence()]);
   }
-  async function checkController(actor: DancePrivateActor, base: DanceFence[]) {
-    const fences = [...base, await account(actor)];
-    if (input.currentConfiguration) {
-      insist(
-        canonical(await input.currentConfiguration()) === canonical(config),
-        "dance_private_configuration_changed",
-        409,
-      );
-    }
-    const allowed =
-      "controller" in config &&
-      typeof config.controller === "string" &&
-      actor.wallet.toLowerCase() === config.controller.toLowerCase();
-    return { allowed, fences };
-  }
+  const checkController = (actor: DancePrivateActor, base: DanceFence[]) =>
+    controllerAuthority({ ...input, config }, actor, base);
   async function list(
     actor: DancePrivateActor,
     songKey: string,

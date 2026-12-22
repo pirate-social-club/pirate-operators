@@ -193,6 +193,21 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  /** Public clips taken down by a person whose files, pins or post are not all
+   * gone yet. Every attempt raises the row's revision, so one that keeps failing
+   * falls behind the others. */
+  async unfinishedPublicRemovals(limit: number): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND ${publication} AND state IN ('withdrawn','revoked')
+           AND json_extract(body,'$.erasePending')=1
+         ORDER BY revision, id LIMIT ?`,
+      )
+      .bind(this.communityId, limit)
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
   async ownerVideos(
     accountId: string,
     limit: number,

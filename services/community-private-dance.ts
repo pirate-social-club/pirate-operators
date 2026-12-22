@@ -3,6 +3,7 @@ import {
   activeCommunityAccount,
   createDancePrivateCatalogue,
   danceConfigurationFence,
+  publicClipController,
   type DancePrivatePolicyV2,
 } from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
@@ -33,6 +34,7 @@ import {
 } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { CommunityMedia } from "./community-media.ts";
+import { finishPublicRemovals } from "./community-media-maintenance.ts";
 import { communityMediaApi } from "./community-media-api.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import { danceCommunityApi } from "./dance-community-api.ts";
@@ -93,6 +95,8 @@ export class CommunityPrivateDance {
     privateV2?: ReturnType<typeof createDancePrivateCatalogue>;
     /** Marks the public-only runtime: public clips and published verdicts. */
     publicConfigurationFence?: () => Promise<DanceFence>;
+    /** Who may take a public clip down there. */
+    publicVideoOperator?: ReturnType<typeof createDancePrivateCatalogue>["publicVideoOperator"];
     catalogue?: DanceSelectedCatalogue;
     source3?: DanceSource3Bindings;
     current?: () => Promise<void>;
@@ -191,6 +195,14 @@ export class CommunityPrivateDance {
             now: input.now,
           });
         }
+        if (input.publicVideoOperator)
+          return DancePrivateReviewService.publicClipAuthority({
+            db: input.db,
+            communityId: input.communityId,
+            operator: input.publicVideoOperator,
+            actor,
+            media,
+          });
         if (!media.submissionId) return false;
         try {
           const review = await store.review(media.submissionId);
@@ -337,6 +349,12 @@ export class CommunityPrivateDance {
     await this.current?.();
   }
 
+  /** The only scheduled work that needs no Dance policy. */
+  async finishPublicRemovals() {
+    await this.current?.();
+    await finishPublicRemovals(this.media);
+    await this.current?.();
+  }
   async tick() {
     await this.current?.();
     const previous = await this.db
@@ -442,20 +460,24 @@ export class CommunityPrivateDance {
   }
 }
 
-/** What anyone may see: the public feed, public clips and published verdicts.
- * They were published under their own configuration revision and are proved
- * against it, so a later revision without its Dance policy does not hide them.
- * This runtime holds no policy and refuses everything private or new. */
-export function createPublicDanceReads(input: {
+/** What anyone may see, and taking it down again: the public feed, public clips
+ * and published verdicts. They were published under their own configuration
+ * revision and are proved against it, so a later revision without its Dance
+ * policy does not hide them. A clip that can be watched can be removed, by its
+ * author or the community's present controller. This runtime holds no policy and
+ * refuses everything private or new. */
+export function createPublicDanceRuntime(input: {
   db: D1Database;
   bucket: R2Bucket;
   config: CommunityConfig;
   song: CommunityMediaPorts["song"];
   video: NonNullable<CommunityMediaPorts["video"]>;
+  /** Reads the chain, also when the rest of the request need not. */
+  freshConfiguration: () => Promise<CommunityConfig>;
   current: () => Promise<void>;
   now?: () => number;
 }) {
-  const { db, bucket, song, video, current, now } = input,
+  const { db, bucket, song, video, freshConfiguration, current, now } = input,
     config = structuredClone(input.config);
   const refuse = async (): Promise<never> => {
     throw new CommunityError("dance_runtime_unavailable", 503);
@@ -465,9 +487,12 @@ export function createPublicDanceReads(input: {
     bucket,
     communityId: config.communityId,
     publicConfigurationFence: () => danceConfigurationFence(db, config),
+    publicVideoOperator: (actor) =>
+      publicClipController({ db, config, currentConfiguration: freshConfiguration }, actor),
     active: (actor) => activeCommunityAccount(db, actor),
     song,
-    video,
+    // Showing and removing need the video port. Publishing is refused here too.
+    video: { ...video, publishingAvailable: () => false },
     publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
     current,
     now,
