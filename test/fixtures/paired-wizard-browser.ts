@@ -253,6 +253,10 @@ export async function connectBrowser(input: {
     const identity = await click("identity-save", "Continue");
     assert.equal(identity.dns, null);
     assert.deepEqual(identity.supportedCommunityAddresses, [named.address.kind]);
+  }
+  await page.getByLabel("Filebase key").first().fill(input.storage);
+  assert.equal((await click("storage-save", "Save")).mediaStorage?.state, "saved");
+  if (named) {
     await page.getByRole("heading", { name: "Domains", exact: true }).waitFor();
     const ens = named.address.kind === "ens";
     const label = ens ? "ENS name" : "Handshake TLD";
@@ -267,8 +271,6 @@ export async function connectBrowser(input: {
     assert.equal(named.count(), 0);
     await press("Continue");
   }
-  await page.getByLabel("Filebase key").first().fill(input.storage);
-  assert.equal((await click("storage-save", "Save")).mediaStorage?.state, "saved");
   await page.getByLabel("ElevenLabs key").first().fill(input.speech);
   assert.equal((await click("speech-save", "Save")).speechCredential?.state, "saved");
   await observed("signing-preflight");

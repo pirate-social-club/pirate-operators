@@ -26,6 +26,7 @@ const speechErrors = {
 export function KeyPreview(props: {
   screen: "storage" | "speech" | keyof typeof storageErrors | keyof typeof speechErrors;
   go: (s: Screen) => void;
+  /** Where Speech goes back to: the usernames pages before it. */
   back: () => void;
 }) {
   const { screen, go } = props;
@@ -40,11 +41,11 @@ export function KeyPreview(props: {
       <StoragePage
         value={value()}
         onInput={onInput}
-        onBack={props.back}
+        onBack={() => go("name")}
         error={
           edited() || screen === "storage" ? undefined : storageErrors[screen as keyof typeof storageErrors]
         }
-        onContinue={() => go("speech")}
+        onContinue={() => go("domains")}
       />
     );
   const next = () => go("telegram");
@@ -52,7 +53,7 @@ export function KeyPreview(props: {
     <SpeechPage
       value={value()}
       onInput={onInput}
-      onBack={() => go("storage")}
+      onBack={props.back}
       error={edited() || screen === "speech" ? undefined : speechErrors[screen as keyof typeof speechErrors]}
       confirming={screen === "speech-save-unconfirmed"}
       onCheckSaved={

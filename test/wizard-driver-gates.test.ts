@@ -424,11 +424,12 @@ test("an address chooser with multiple protocols still uses only the Web2 domain
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const screens = [
     "Name your community",
+    "Connect storage",
     "Domains",
     "Add a domain",
     "Connect your domain",
     "Domains",
-    "Connect storage",
+    "Connect speech",
   ];
   let screen = 0;
   const actions: string[] = [];
@@ -458,13 +459,15 @@ test("an address chooser with multiple protocols still uses only the Web2 domain
     close: async () => {},
     readState: async () => ({
       ok: true,
-      snapshot: { csrf: "fixture", view: { ...fresh, dns: screen < 3 ? null : { ...dns, selection: { ...dns.selection, name: "Test" },
-        control: screen >= 4 ? "verified" : "pending", verifiedHostname: screen >= 4 ? "music.example" : null } } },
+      snapshot: { csrf: "fixture", view: { ...fresh, mediaStorage: { state: screen < 2 ? "empty" : "saved" },
+        dns: screen < 4 ? null : { ...dns, selection: { ...dns.selection, name: "Test" },
+        control: screen >= 5 ? "verified" : "pending", verifiedHostname: screen >= 5 ? "music.example" : null } } },
     }),
   };
   const result = await runWizardDriverFlow({
     origin: "http://127.0.0.1:8000",
-    input: { mode: "fresh", pairingCode: "fixture", communityName: "Test", domain: "music.example", handoffDirectory: dir },
+    input: { mode: "fresh", pairingCode: "fixture", communityName: "Test", domain: "music.example", handoffDirectory: dir,
+      filebaseKey: "fixture-storage-key" },
     sound: false,
     promptTimeoutMs: 1000,
     stepTimeoutMs: 1000,
@@ -479,5 +482,5 @@ test("an address chooser with multiple protocols still uses only the Web2 domain
     notify: unexpected,
   });
   assert.equal(result.reason, "missing_input");
-  assert.deepEqual(actions, ["identity-save", "Add Web2 domain", "dns-select", "operator", "dns-check", "Continue"]);
+  assert.deepEqual(actions, ["identity-save", "storage-save", "Add Web2 domain", "dns-select", "operator", "dns-check", "Continue"]);
 });

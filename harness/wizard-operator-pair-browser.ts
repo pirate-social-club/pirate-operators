@@ -32,20 +32,17 @@ const SIGNING_CHECK = "/api/web2/signing-preflight";
 const EXPECTED_WRITES = [
   "/pair",
   "/api/web2/identity-save",
+  "/api/web2/storage-save",
   "/api/web2/dns-select",
   "/api/web2/dns-check",
-  "/api/web2/storage-save",
   "/api/web2/speech-save",
   SIGNING_CHECK,
 ] as const;
 export type OperatorWrite = (typeof EXPECTED_WRITES)[number];
 
-/**
- * The writes left for a run that starts at this stage. With only the name
- * saved, the page offers no way past the name except saving it again.
- */
+/** The writes left for a run that starts at this stage. */
 export function expectedWrites(start: number): OperatorWrite[] {
-  return ["/pair", ...EXPECTED_WRITES.slice(start <= 1 ? 1 : start + 1)];
+  return ["/pair", ...EXPECTED_WRITES.slice(start + 1)];
 }
 
 /** Connect wallet is deliberately absent. The owner alone can click it. */
