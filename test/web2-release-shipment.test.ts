@@ -196,7 +196,7 @@ test("paired shipment reaches the signed installed verifier without a checkout",
     assert.equal(result.status, expected, action + " " + result.stderr + result.stdout);
     if (expected) {
       assert.equal(result.stdout, "");
-      assert.match(result.stderr, /^\{"error":"[a-z_]+"\}\n$/);
+      assert.match(result.stderr, /^\{"error":"shipment_refused"(?:,"code":"[a-z_]+")?\}\n$/);
     } else return JSON.parse(result.stdout);
   }
   run("verify");
@@ -608,7 +608,7 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
     assert.equal(res.status, expected, action + " " + res.stderr + res.stdout);
     if (expected) {
       assert.equal(res.stdout, "");
-      assert.match(res.stderr, /^\{"error":"[a-z_]+"\}\n$/);
+      assert.match(res.stderr, /^\{"error":"shipment_refused"(?:,"code":"[a-z_]+")?\}\n$/);
       return null;
     }
     return JSON.parse(res.stdout);

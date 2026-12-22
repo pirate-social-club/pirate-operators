@@ -41,6 +41,12 @@ import {
   syncDirectory,
 } from "./backend-state.ts";
 import { completeImageRecipe } from "./complete-image-recipe.ts";
+import {
+  classifyDockerStoreMode,
+  DOCKER_STORE_CLASSIC,
+  DOCKER_STORE_CONTAINERD,
+  type DockerStoreMode,
+} from "./docker-image-identity.ts";
 import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import { installedExecutionPaths } from "./installed-release.ts";
 
@@ -51,6 +57,18 @@ export const PINNED_WEB2_IMAGE_BASE =
 
 const PINNED_TAR_BINARY = "/usr/bin/tar";
 const PINNED_DOCKER_BINARY = "/usr/bin/docker";
+const CLASSIC_EXPORT_GUIDANCE =
+  "Nothing was built. Build on a Docker daemon with the classic image store, " +
+  "where docker info shows Driver overlay2 and no driver-type row. Then export " +
+  "with docker image save and the imageId from the build manifest. " +
+  "On a containerd engine, oci.classicExport external instead requires a separate " +
+  "classic export to qualify before packing. " +
+  "See the image store section of deploy/linux/README-web2-release-build.md.";
+/** Fixed operator guidance, keyed by refusal code. Never add runtime values. */
+export const WEB2_RELEASE_BUILD_GUIDANCE: Readonly<Record<string, string>> = {
+  web2_release_build_oci_store_unsupported: CLASSIC_EXPORT_GUIDANCE,
+  web2_release_build_oci_store_unrecognized: CLASSIC_EXPORT_GUIDANCE,
+};
 const SANITIZED_ENV: Record<string, string> = {
   PATH: "/usr/bin:/bin",
   TZ: "UTC",
@@ -63,6 +81,23 @@ const CA_SMOKE_SCRIPT = [
   "fs.accessSync('/etc/ssl/certs',fs.constants.X_OK);",
   "fs.readFileSync('/etc/ssl/certs/ca-certificates.crt');",
 ].join("");
+
+export const RELEASE_BUILD_MANIFEST = "release-build-manifest.json";
+/** Written instead of the manifest while a classic export is outstanding. */
+export const CLASSIC_EXPORT_RECORD = "classic-export-required.json";
+
+export type Web2OciQualification =
+  | "UNRUN"
+  | "CLASSIC_EXPORT_REQUIRED"
+  | "OCI_BUILD_AND_CA_SMOKE_PASSED";
+
+/** What ties a later classic export to the image that was built and tested. */
+export interface BuildOnlyImage {
+  /** An OCI index or manifest digest. Never an image ID for a shipment. */
+  digest: string;
+  rootFsLayers: string[];
+  runtimeDigest: string;
+}
 
 export interface Web2ReleaseBuildConfiguration {
   schema: "pirate.linux-web2-release-build/1";
@@ -81,6 +116,8 @@ export interface Web2ReleaseBuildConfiguration {
     planDirectory: string;
     mode: "recipe-only" | "build-and-smoke";
     imageTag?: string;
+    /** Only for build-and-smoke on a containerd engine. */
+    classicExport?: "external";
   };
   outputs: {
     outputDirectory: string;
@@ -129,10 +166,21 @@ export interface Web2ReleaseBuildManifest {
     planDirectory: string;
     dockerfileSha256: string;
     executed: boolean;
-    qualification: "UNRUN" | "OCI_BUILD_AND_CA_SMOKE_PASSED";
+    qualification: Web2OciQualification;
     imageId: string | null;
     caSmokePassed: boolean;
+    classicExport?: {
+      source: "external";
+      imageSha256: string;
+      buildOnlyImageDigest: string;
+    };
   };
+}
+
+export interface Web2ClassicExportRecord {
+  schema: "pirate.linux-web2-classic-export-required/1";
+  buildOnlyImage: BuildOnlyImage;
+  manifest: Web2ReleaseBuildManifest;
 }
 
 export interface Web2ReleaseBuildOutcome {
@@ -152,9 +200,10 @@ export interface Web2ReleaseBuildOutcome {
   oci: {
     mode: "recipe-only" | "build-and-smoke";
     executed: boolean;
-    qualification: "UNRUN" | "OCI_BUILD_AND_CA_SMOKE_PASSED";
+    qualification: Web2OciQualification;
     imageId: string | null;
     caSmokePassed: boolean;
+    buildOnlyImageDigest?: string;
   };
   outputPaths: {
     manifestFile: string;
@@ -595,6 +644,7 @@ const defaultCommandRunner: Web2CommandRunner = async (
 };
 
 type OciCommandPhase =
+  | "store_check"
   | "context_tar"
   | "build"
   | "inspect"
@@ -652,6 +702,78 @@ async function runClassifiedOciCommand<T>(
   }
 }
 
+/** With the containerd store, `docker build` reports a manifest or index digest
+ * instead of the config digest. The receiver would refuse that shipment, so
+ * refuse here, before the paired builds, unless the configuration selects an
+ * external classic export. Read-only. An unknown store is always refused. */
+async function requireImageStore(
+  commandRunner: Web2CommandRunner,
+  externalExport: boolean,
+) {
+  const info = await runClassifiedOciCommand("store_check", () =>
+    commandRunner(PINNED_DOCKER_BINARY, ["info", "--format", "{{json .}}"], {
+      env: SANITIZED_ENV,
+      timeout: 30_000,
+    }),
+  );
+  let store: DockerStoreMode;
+  try {
+    store = classifyDockerStoreMode(JSON.parse(info.stdout));
+  } catch {
+    throw new CommunityError("web2_release_build_oci_store_unrecognized", 409);
+  }
+  if (externalExport) {
+    insist(
+      store === DOCKER_STORE_CONTAINERD,
+      "web2_release_build_oci_external_export_unneeded",
+      409,
+    );
+    return;
+  }
+  insist(
+    store === DOCKER_STORE_CLASSIC,
+    "web2_release_build_oci_store_unsupported",
+    409,
+  );
+}
+
+/** Digest of every image setting that changes how a container runs. Docker
+ * omits empty settings in some places and writes null or {} in others. */
+export function imageRuntimeDigest(config: unknown): string {
+  const row = object(config);
+  return canonicalDigest(
+    Object.fromEntries(
+      [
+        "User", "Entrypoint", "Cmd", "Env", "WorkingDir", "Volumes", "ExposedPorts",
+        "Healthcheck", "StopSignal", "Shell", "OnBuild", "Labels",
+      ].map((key) => {
+        const value = row[key] ?? null;
+        const empty =
+          value === "" ||
+          (value !== null && typeof value === "object" && Object.keys(value).length === 0);
+        return [key, empty ? null : value];
+      }),
+    ),
+  );
+}
+
+function buildOnlyImage(inspected: Record<string, unknown>, digest: string): BuildOnlyImage {
+  const code = "web2_release_build_oci_inspect_mismatch";
+  const descriptor = inspected.Descriptor as { digest?: unknown } | null | undefined;
+  const rootfs = inspected.RootFS as { Type?: unknown; Layers?: unknown } | null | undefined;
+  const layers = rootfs?.Layers;
+  insist(
+    descriptor?.digest === digest &&
+      rootfs?.Type === "layers" &&
+      Array.isArray(layers) &&
+      layers.length > 0 &&
+      layers.every((layer) => typeof layer === "string" && /^sha256:[a-f0-9]{64}$/.test(layer)),
+    code,
+    409,
+  );
+  return { digest, rootFsLayers: layers, runtimeDigest: imageRuntimeDigest(inspected.Config) };
+}
+
 async function runOciBuildAndSmoke(input: {
   commandRunner: Web2CommandRunner;
   dockerfilePath: string;
@@ -662,7 +784,8 @@ async function runOciBuildAndSmoke(input: {
   gid: number;
   imageTag: string;
   scratchParentDirectory: string;
-}): Promise<{ imageId: string; caSmokePassed: true }> {
+  externalExport: boolean;
+}): Promise<{ imageId: string; caSmokePassed: true; buildOnly?: BuildOnlyImage }> {
   const contextDir = await mkdtemp(
     join(input.scratchParentDirectory, ".oci-context-"),
   );
@@ -747,6 +870,9 @@ async function runOciBuildAndSmoke(input: {
       "web2_release_build_oci_inspect_mismatch",
       409,
     );
+    const buildOnly = input.externalExport
+      ? buildOnlyImage(inspected, imageId)
+      : undefined;
 
     const createRes = await runClassifiedOciCommand("smoke_create", () =>
       input.commandRunner(
@@ -783,7 +909,7 @@ async function runOciBuildAndSmoke(input: {
         { env: SANITIZED_ENV, timeout: 30_000 },
       ),
     );
-    return { imageId, caSmokePassed: true };
+    return { imageId, caSmokePassed: true, buildOnly };
   } finally {
     if (smokeContainer) {
       await input
@@ -827,7 +953,7 @@ async function assertAbsentDirectory(dir: string, code: string) {
 
 /** Write a private 0600 file atomically without clobbering: exclusive 0600
  * temp + fsync + link(tmp, final) + unlink(tmp) + syncDirectory. */
-async function writeExclusivePrivateFile(
+export async function writeExclusivePrivateFile(
   dir: string,
   filename: string,
   content: Buffer | string,
@@ -894,6 +1020,7 @@ export async function buildAndVerifyWeb2Release(
     "planDirectory",
     "mode",
     ...(Object.hasOwn(ociRow, "imageTag") ? ["imageTag"] : []),
+    ...(Object.hasOwn(ociRow, "classicExport") ? ["classicExport"] : []),
   ]);
 
   insist(
@@ -974,6 +1101,13 @@ export async function buildAndVerifyWeb2Release(
     "web2_release_build_oci_mode_invalid",
     400,
   );
+  const externalExport = Object.hasOwn(ociRow, "classicExport");
+  insist(
+    !externalExport ||
+      (cfg.oci.classicExport === "external" && cfg.oci.mode === "build-and-smoke"),
+    "web2_release_build_oci_classic_export_invalid",
+    400,
+  );
   if (cfg.oci.mode === "build-and-smoke") {
     insist(
       typeof cfg.oci.imageTag === "string" &&
@@ -1021,6 +1155,10 @@ export async function buildAndVerifyWeb2Release(
     pairedOut,
     "web2_release_build_paired_dir_exists",
   );
+  const commandRunner = options?.commandRunner ?? defaultCommandRunner;
+  if (cfg.oci.mode === "build-and-smoke") {
+    await requireImageStore(commandRunner, externalExport);
+  }
   await ensureFreshExclusiveDir(
     outDir,
     "web2_release_build_output_directory_exists",
@@ -1251,11 +1389,12 @@ export async function buildAndVerifyWeb2Release(
   let ociExecuted = false;
   let ociImageId: string | null = null;
   let ociCaSmokePassed = false;
-  let ociQualification: "UNRUN" | "OCI_BUILD_AND_CA_SMOKE_PASSED" = "UNRUN";
+  let ociBuildOnly: BuildOnlyImage | undefined;
+  let ociQualification: Web2OciQualification = "UNRUN";
 
   if (cfg.oci.mode === "build-and-smoke") {
     const ociResult = await runOciBuildAndSmoke({
-      commandRunner: options?.commandRunner ?? defaultCommandRunner,
+      commandRunner,
       dockerfilePath,
       archivePath: primaryArchive.path,
       installedReleasePath: cfg.oci.installedReleasePath,
@@ -1264,11 +1403,15 @@ export async function buildAndVerifyWeb2Release(
       gid: cfg.oci.gid,
       imageTag: cfg.oci.imageTag!,
       scratchParentDirectory: outDir,
+      externalExport,
     });
     ociExecuted = true;
-    ociImageId = ociResult.imageId;
+    ociBuildOnly = ociResult.buildOnly;
+    ociImageId = ociBuildOnly ? null : ociResult.imageId;
     ociCaSmokePassed = ociResult.caSmokePassed;
-    ociQualification = "OCI_BUILD_AND_CA_SMOKE_PASSED";
+    ociQualification = ociBuildOnly
+      ? "CLASSIC_EXPORT_REQUIRED"
+      : "OCI_BUILD_AND_CA_SMOKE_PASSED";
   }
 
   const artifactDigest = "0x" + canonicalDigest(primary.onDisk.files);
@@ -1321,10 +1464,15 @@ export async function buildAndVerifyWeb2Release(
     },
   };
   screenNoSecrets(manifest, "web2_release_build_secret_refused");
+  const record: Web2ClassicExportRecord | undefined = ociBuildOnly && {
+    schema: "pirate.linux-web2-classic-export-required/1",
+    buildOnlyImage: ociBuildOnly,
+    manifest,
+  };
   const manifestFile = await writeExclusivePrivateFile(
     outDir,
-    "release-build-manifest.json",
-    JSON.stringify(manifest, null, 2) + "\n",
+    record ? CLASSIC_EXPORT_RECORD : RELEASE_BUILD_MANIFEST,
+    JSON.stringify(record ?? manifest, null, 2) + "\n",
   );
 
   return {
@@ -1348,6 +1496,7 @@ export async function buildAndVerifyWeb2Release(
       qualification: ociQualification,
       imageId: ociImageId,
       caSmokePassed: ociCaSmokePassed,
+      ...(ociBuildOnly ? { buildOnlyImageDigest: ociBuildOnly.digest } : {}),
     },
     outputPaths: {
       manifestFile,

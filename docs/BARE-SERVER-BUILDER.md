@@ -156,6 +156,7 @@ node deploy/linux/web2-release-build-cli.ts --config "$BUILD_CONFIG"
 
 | Error | Cause |
 | --- | --- |
+| `web2_release_build_oci_store_unsupported` | The build machine's Docker uses the containerd image store. Nothing was built. See [Docker image store](../deploy/linux/README-web2-release-build.md#docker-image-store). |
 | `web2_live_migrations_required` | `live` is set without `liveSwarm`. |
 | `explicit_live_paid_schema_required` | `livePaid` is set without `live` and `liveSwarm`. |
 | `explicit_drawing_sender_schema_required` | `drawingSender` is set without `quicknet`. |

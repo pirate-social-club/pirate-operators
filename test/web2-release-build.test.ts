@@ -25,6 +25,8 @@ import {
   type Web2ReleaseBuildConfiguration,
   type Web2ReleaseBuildManifest,
 } from "../deploy/linux/web2-release-build.ts";
+import { runWeb2ReleaseBuildCli } from "../deploy/linux/web2-release-build-cli.ts";
+import { packWeb2ReleaseShipment } from "../deploy/linux/web2-release-shipment.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_SCRIPT = join(process.cwd(), "deploy/linux/web2-release-build-cli.ts");
@@ -39,6 +41,22 @@ function sha256(data: Buffer | string): string {
 
 const WORKERD_SHA = sha256(WORKERD_CONTENT);
 const SCHEMA_SHA = sha256(SCHEMA_CONTENT);
+
+const CLASSIC_DOCKER_INFO = {
+  stdout: JSON.stringify({
+    Driver: "overlay2",
+    DriverStatus: [["Backing Filesystem", "extfs"]],
+  }) + "\n",
+  stderr: "",
+};
+const CONTAINERD_DOCKER_INFO = {
+  stdout: JSON.stringify({
+    Driver: "overlayfs",
+    DriverStatus: [["driver-type", "io.containerd.snapshotter.v1"]],
+    DockerRootDir: "/secret/docker-root",
+  }) + "\n",
+  stderr: "",
+};
 
 async function writePrivate(path: string, content: Buffer | string) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -237,6 +255,7 @@ async function createSyntheticReleaseBuildFixture() {
           "source/deploy/linux/web2-local-installation.ts",
           "source/deploy/linux/web2-launch.ts",
           "source/deploy/linux/web2-service.ts",
+          "source/deploy/linux/web2-service-boot.ts",
           "source/deploy/linux/web2-runtime-binding.ts",
           "source/packages/community/web2-native-business-binding.ts",
           "source/services/community-application.ts",
@@ -561,6 +580,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         sink.push({ executable, argv: [...argv] });
         assert.equal(executable, "/usr/bin/docker");
         assert(!argv.includes("--privileged"));
+        if (argv[0] === "info") return CLASSIC_DOCKER_INFO;
         if (argv[0] === "build") {
           assert(argv.includes("--network=none"));
           const iidIdx = argv.indexOf("--iidfile");
@@ -622,6 +642,7 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
     assert.deepEqual(
       commands.map((c) => c.argv.slice(0, 2).join(" ")),
       [
+        "info --format",
         "build --network=none",
         "image inspect",
         "container create",
@@ -1067,6 +1088,10 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       ) => {
         assert.equal(executable, "/usr/bin/docker");
         seen.push({ argv: [...argv], timeout: options.timeout });
+        if (argv[0] === "info") {
+          assert.equal(options.timeout, 30_000);
+          return CLASSIC_DOCKER_INFO;
+        }
         if (argv[0] === "build") {
           assert.equal(options.timeout, 600_000);
           if (entry.phase === "build") throw entry.error!;
@@ -1175,5 +1200,390 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
       error: "web2_release_build_failed",
     });
     assert(!(missingCliErr.stderr ?? "").includes(fxCli.root));
+  });
+
+  describe("Docker image store precheck", () => {
+    const setup = async (
+      t: { after: (fn: () => Promise<void>) => void },
+      info: () => Promise<{ stdout: string; stderr: string }>,
+      oci: Record<string, unknown> = {
+        mode: "build-and-smoke",
+        imageTag: "pirate-web2-candidate:store",
+      },
+    ) => {
+      const fx = await createSyntheticReleaseBuildFixture();
+      t.after(() => fx.cleanup());
+      const configFile = join(fx.root, "store-config.json");
+      await writePrivate(
+        configFile,
+        JSON.stringify({ ...fx.config, oci: { ...fx.config.oci, ...oci } }) + "\n",
+      );
+      const { builder: synthetic } = fx.makeSyntheticBuilder();
+      const steps: string[] = [];
+      const builder = async (opts: CandidateBuildOptions) => {
+        steps.push("release build");
+        return synthetic(opts);
+      };
+      const commandRunner: Web2CommandRunner = async (executable, argv, options) => {
+        assert.equal(executable, "/usr/bin/docker");
+        steps.push("docker " + argv[0]);
+        if (argv[0] === "info") {
+          assert.deepEqual(argv, ["info", "--format", "{{json .}}"]);
+          assert.equal(options.timeout, 30_000);
+          return info();
+        }
+        // Reaching the image build is all these tests need to know.
+        throw new Error("image_build_reached");
+      };
+      const absent = async () => {
+        for (const dir of [
+          fx.config.pairedOutputs.primaryOutputDirectory,
+          fx.config.pairedOutputs.pairedOutputDirectory,
+          fx.config.outputs.outputDirectory,
+        ]) {
+          await assert.rejects(lstat(dir), { code: "ENOENT" });
+        }
+      };
+      return { configFile, options: { builder, commandRunner }, steps, absent };
+    };
+
+    it("refuses the containerd store before any build step and leaves the configuration reusable", async (t) => {
+      let info = CONTAINERD_DOCKER_INFO;
+      const s = await setup(t, async () => info);
+      await assert.rejects(buildAndVerifyWeb2Release(s.configFile, s.options), {
+        message: "web2_release_build_oci_store_unsupported",
+        status: 409,
+      });
+      assert.deepEqual(s.steps, ["docker info"]);
+      await s.absent();
+
+      // The same file works once the daemon uses the classic store.
+      info = CLASSIC_DOCKER_INFO;
+      s.steps.length = 0;
+      await assert.rejects(buildAndVerifyWeb2Release(s.configFile, s.options), {
+        message: "web2_release_build_oci_build_failed",
+      });
+      assert.deepEqual(s.steps, [
+        "docker info",
+        "release build",
+        "release build",
+        "docker build",
+      ]);
+    });
+
+    it("prints the code and the classic export guidance, and nothing from the daemon", async (t) => {
+      const s = await setup(t, async () => CONTAINERD_DOCKER_INFO);
+      let stderr = "";
+      const write = t.mock.method(process.stderr, "write", (text: string) => {
+        stderr += text;
+        return true;
+      });
+      const status = await runWeb2ReleaseBuildCli(["--config", s.configFile], s.options);
+      write.mock.restore();
+      assert.equal(status, 1);
+      const { error, guidance, ...rest } = JSON.parse(stderr);
+      assert.equal(error, "web2_release_build_oci_store_unsupported");
+      assert.deepEqual(rest, {});
+      assert.match(guidance, /overlay2/);
+      assert.match(guidance, /docker image save/);
+      assert(!stderr.includes("/secret/"));
+    });
+
+    it("refuses a store it cannot identify", async (t) => {
+      for (const stdout of [
+        "not-json /secret/docker-root",
+        "null",
+        "{}",
+        JSON.stringify({ Driver: "overlayfs" }),
+        JSON.stringify({ Driver: "btrfs", DriverStatus: null }),
+        JSON.stringify({ Driver: "overlay2", DriverStatus: [["driver-type", "io.containerd.snapshotter.v1"]] }),
+      ]) {
+        const s = await setup(t, async () => ({ stdout, stderr: "" }));
+        await assert.rejects(
+          buildAndVerifyWeb2Release(s.configFile, s.options),
+          { message: "web2_release_build_oci_store_unrecognized" },
+          stdout,
+        );
+        assert.deepEqual(s.steps, ["docker info"], stdout);
+        await s.absent();
+      }
+    });
+
+    it("classifies a failed query without leaking its output", async (t) => {
+      for (const [props, cause] of [
+        [{ code: "ENOENT" }, "spawn_failed"],
+        [{ code: 1 }, "exit_failed"],
+        [{ code: null, killed: true }, "timeout"],
+      ] as const) {
+        const s = await setup(t, async () => {
+          throw Object.assign(new Error("Command failed: /secret/socket"), props);
+        });
+        await assert.rejects(buildAndVerifyWeb2Release(s.configFile, s.options), {
+          message: "web2_release_build_oci_store_check_" + cause,
+        });
+        assert.deepEqual(s.steps, ["docker info"]);
+        await s.absent();
+      }
+    });
+
+    it("never contacts Docker in recipe-only mode", async (t) => {
+      const s = await setup(t, async () => CONTAINERD_DOCKER_INFO, {});
+      const outcome = await buildAndVerifyWeb2Release(s.configFile, s.options);
+      assert.equal(outcome.oci.executed, false);
+      assert.deepEqual(s.steps, ["release build", "release build"]);
+    });
+  });
+
+  describe("external classic export from a containerd engine", () => {
+    const INDEX_DIGEST = "sha256:" + "ab".repeat(32);
+    const RECORD = "classic-export-required.json";
+    const MANIFEST = "release-build-manifest.json";
+    const RECEIVER = "web2-release-shipment-cli.py";
+    const runtime = {
+      User: "1000:1000",
+      Entrypoint: ["/opt/pirate/releases/gen2/toolchain/node"],
+      Cmd: [
+        "/opt/pirate/releases/gen2/full-launch.mjs",
+        "/var/lib/pirate/state/configuration/web2-launch.json",
+      ],
+      Env: ["PATH=/usr/bin", "NODE_PATH="],
+    };
+    const LAYER = Buffer.alloc(1024, 7);
+    const pinned = (digest: string) => "blobs/sha256/" + digest;
+
+    /** What `docker image save` writes on a classic daemon. */
+    async function writeExport(
+      path: string,
+      change: { layer?: Buffer; config?: Record<string, unknown>; tags?: string[] } = {},
+    ) {
+      const dir = await mkdtemp(join(dirname(path), "save-"));
+      const layer = change.layer ?? LAYER;
+      const config = JSON.stringify({
+        architecture: "amd64",
+        os: "linux",
+        config: { ...runtime, OnBuild: null, Labels: {}, ...change.config },
+        rootfs: { type: "layers", diff_ids: ["sha256:" + sha256(layer)] },
+      });
+      const manifest = JSON.stringify({
+        schemaVersion: 2,
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        config: {
+          mediaType: "application/vnd.oci.image.config.v1+json",
+          digest: "sha256:" + sha256(config),
+          size: Buffer.byteLength(config),
+        },
+        layers: [{
+          mediaType: "application/vnd.oci.image.layer.v1.tar",
+          digest: "sha256:" + sha256(layer),
+          size: layer.length,
+        }],
+      });
+      for (const blob of [layer, config, manifest]) {
+        await writePrivate(join(dir, pinned(sha256(blob))), blob);
+      }
+      await writePrivate(join(dir, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}');
+      await writePrivate(join(dir, "index.json"), JSON.stringify({
+        schemaVersion: 2,
+        mediaType: "application/vnd.oci.image.index.v1+json",
+        manifests: [{
+          mediaType: "application/vnd.oci.image.manifest.v1+json",
+          digest: "sha256:" + sha256(manifest),
+          size: Buffer.byteLength(manifest),
+        }],
+      }));
+      await writePrivate(join(dir, "manifest.json"), JSON.stringify([{
+        Config: pinned(sha256(config)),
+        RepoTags: change.tags ?? null,
+        Layers: [pinned(sha256(layer))],
+      }]));
+      await execFileAsync("/usr/bin/tar", ["--format=gnu", "-cf", path, "-C", dir,
+        "oci-layout", "index.json", "manifest.json", "blobs"]);
+      await chmod(path, 0o600);
+      return { imageTar: path, imageSha256: sha256(await readFile(path)), imageId: "sha256:" + sha256(config) };
+    }
+
+    async function setup(
+      t: { after: (fn: () => Promise<void>) => void },
+      oci: Record<string, unknown> = {},
+      info = CONTAINERD_DOCKER_INFO,
+      inspect: Record<string, unknown> = {},
+    ) {
+      const fx = await createSyntheticReleaseBuildFixture();
+      t.after(() => fx.cleanup());
+      const configFile = join(fx.root, "external-config.json");
+      await writePrivate(configFile, JSON.stringify({
+        ...fx.config,
+        oci: {
+          ...fx.config.oci,
+          mode: "build-and-smoke",
+          imageTag: "pirate-web2-candidate:external",
+          classicExport: "external",
+          ...oci,
+        },
+      }) + "\n");
+      const steps: string[] = [];
+      const commandRunner: Web2CommandRunner = async (_executable, argv) => {
+        steps.push(argv[0] === "image" || argv[0] === "container" ? argv.slice(0, 2).join(" ") : argv[0]!);
+        if (argv[0] === "info") return info;
+        if (argv[0] === "build") await writeFile(argv[argv.indexOf("--iidfile") + 1]!, INDEX_DIGEST);
+        const stdout = argv[0] === "image"
+          ? JSON.stringify({
+              Id: INDEX_DIGEST,
+              Descriptor: { mediaType: "application/vnd.oci.image.index.v1+json", digest: INDEX_DIGEST, size: 856 },
+              Config: runtime,
+              RootFS: { Type: "layers", Layers: ["sha256:" + sha256(LAYER)] },
+              ...inspect,
+            })
+          : argv[1] === "create" ? "dd".repeat(32) : "";
+        return { stdout, stderr: "" };
+      };
+      const outDir = fx.config.outputs.outputDirectory;
+      const build = () => buildAndVerifyWeb2Release(configFile, {
+        builder: fx.makeSyntheticBuilder().builder, commandRunner,
+      });
+      const request = join(fx.root, "request.json");
+      const cli = async (argv: string[]) => {
+        let stdout = "", stderr = "";
+        const out = t_mock(process.stdout, (text) => { stdout += text; });
+        const err = t_mock(process.stderr, (text) => { stderr += text; });
+        try {
+          const status = await runWeb2ReleaseBuildCli(argv);
+          return { status, stdout, stderr };
+        } finally { out(); err(); }
+      };
+      const qualify = async (image: { imageTar: string; imageSha256: string }, change = {}) => {
+        await writePrivate(request, JSON.stringify({
+          schema: "pirate.linux-web2-classic-export-request/1",
+          outputDirectory: outDir,
+          recordSha256: sha256(await readFile(join(outDir, RECORD))),
+          imageTar: image.imageTar,
+          imageSha256: image.imageSha256,
+          ...change,
+        }));
+        return cli(["--qualify-classic-export", request]);
+      };
+      return { fx, steps, build, outDir, qualify };
+    }
+    function t_mock(stream: NodeJS.WriteStream, sink: (text: string) => void) {
+      const original = stream.write;
+      stream.write = ((text: string) => { sink(String(text)); return true; }) as typeof stream.write;
+      return () => { stream.write = original; };
+    }
+    const refused = (code: string) => ({ status: 1, stdout: "", stderr: JSON.stringify({ error: code }) + "\n" });
+
+    it("keeps the index digest build-only until a classic export qualifies, then ships through the unchanged receiver", async (t) => {
+      const s = await setup(t);
+      const outcome = await s.build();
+      assert.deepEqual(s.steps, ["info", "build", "image inspect", "container create", "container start", "container rm"]);
+      assert.equal(outcome.oci.imageId, null);
+      assert.equal(outcome.oci.qualification, "CLASSIC_EXPORT_REQUIRED");
+      assert.equal(outcome.oci.buildOnlyImageDigest, INDEX_DIGEST);
+      assert.equal(outcome.outputPaths.manifestFile, join(s.outDir, RECORD));
+      await assert.rejects(lstat(join(s.outDir, MANIFEST)), { code: "ENOENT" });
+      const record = JSON.parse(await readFile(join(s.outDir, RECORD), "utf8"));
+      assert.equal(record.schema, "pirate.linux-web2-classic-export-required/1");
+      assert.equal(record.manifest.oci.imageId, null);
+
+      const image = await writeExport(join(s.fx.root, "image.tar"));
+      const packFile = join(s.fx.root, "pack.json");
+      const pack = async (name: string, manifestBytes: Buffer) => {
+        await writePrivate(packFile, JSON.stringify({
+          result: s.outDir,
+          primary: s.fx.config.pairedOutputs.primaryOutputDirectory,
+          paired: s.fx.config.pairedOutputs.pairedOutputDirectory,
+          output: join(s.fx.root, name),
+          sourceHead: s.fx.config.build.head,
+          sourceTree: s.fx.config.build.tree,
+          manifestSha256: sha256(manifestBytes),
+          receiverSha256: sha256(await readFile(join(process.cwd(), "deploy/linux", RECEIVER))),
+          imageTar: image.imageTar,
+          imageSha256: image.imageSha256,
+        }));
+        return packWeb2ReleaseShipment(packFile);
+      };
+      // Neither the record nor the manifest inside it can be packed.
+      for (const forged of [record, record.manifest,
+        { ...record.manifest, oci: { ...record.manifest.oci, imageId: INDEX_DIGEST } }]) {
+        const bytes = Buffer.from(JSON.stringify(forged));
+        await writePrivate(join(s.outDir, MANIFEST), bytes);
+        await assert.rejects(pack("early", bytes));
+        await rm(join(s.outDir, MANIFEST));
+      }
+
+      const done = await s.qualify(image);
+      assert.equal(done.status, 0, done.stderr);
+      assert.deepEqual(JSON.parse(done.stdout), {
+        schema: "pirate.linux-web2-classic-export-qualified/1",
+        imageId: image.imageId,
+        imageSha256: image.imageSha256,
+        buildOnlyImageDigest: INDEX_DIGEST,
+        manifestSha256: sha256(await readFile(join(s.outDir, MANIFEST))),
+      });
+      const manifest = JSON.parse(await readFile(join(s.outDir, MANIFEST), "utf8"));
+      assert.deepEqual(manifest, { ...record.manifest, oci: {
+        ...record.manifest.oci,
+        qualification: "OCI_BUILD_AND_CA_SMOKE_PASSED",
+        imageId: image.imageId,
+        classicExport: { source: "external", imageSha256: image.imageSha256, buildOnlyImageDigest: INDEX_DIGEST },
+      } });
+      assert.equal((await lstat(join(s.outDir, MANIFEST))).mode & 0o777, 0o600);
+      assert.deepEqual(await s.qualify(image), refused("web2_classic_export_already_qualified"));
+
+      const shipped = await pack("shipment", await readFile(join(s.outDir, MANIFEST)));
+      assert.equal(shipped.imageId, image.imageId);
+      const inbox = join(s.fx.root, "shipment");
+      const verified = await execFileAsync("/usr/bin/python3",
+        ["-I", "-B", join(inbox, RECEIVER), "verify", inbox, shipped.shipmentSha256]);
+      assert.equal(JSON.parse(verified.stdout).imageId, image.imageId);
+    });
+
+    it("refuses an export that differs from the image that was built and smoke tested", async (t) => {
+      const s = await setup(t);
+      await s.build();
+      const at = (name: string) => join(s.fx.root, name + ".tar");
+      const good = await writeExport(at("good"));
+      for (const [name, change, code] of [
+        ["layer", { layer: Buffer.alloc(1024, 8) }, "web2_classic_export_layers_mismatch"],
+        ["user", { config: { User: "0:0" } }, "web2_classic_export_config_mismatch"],
+        ["env", { config: { Env: ["PATH=/usr/bin", "NODE_OPTIONS=--inspect"] } }, "web2_classic_export_config_mismatch"],
+        ["volume", { config: { Volumes: { "/data": {} } } }, "web2_classic_export_config_mismatch"],
+        ["tag", { tags: ["name:tag"] }, "oci_tar_docker_manifest_invalid"],
+      ] as const) {
+        assert.deepEqual(await s.qualify(await writeExport(at(name), change as object)), refused(code), name);
+      }
+      assert.deepEqual(await s.qualify({ ...good, imageSha256: "0".repeat(64) }), refused("oci_tar_pin_mismatch"));
+      assert.deepEqual(await s.qualify(good, { recordSha256: "0".repeat(64) }), refused("web2_classic_export_record_mismatch"));
+      assert.deepEqual(await s.qualify(good, { extra: true }), refused("web2_classic_export_request_invalid"));
+      await assert.rejects(lstat(join(s.outDir, MANIFEST)), { code: "ENOENT" });
+      assert.equal((await s.qualify(good)).status, 0);
+    });
+
+    it("is refused outside a known containerd engine and never contacts Docker for a recipe", async (t) => {
+      for (const [oci, info, code, steps] of [
+        [{}, CLASSIC_DOCKER_INFO, "web2_release_build_oci_external_export_unneeded", ["info"]],
+        [{}, { stdout: '{"Driver":"btrfs"}', stderr: "" }, "web2_release_build_oci_store_unrecognized", ["info"]],
+        [{ classicExport: undefined }, CONTAINERD_DOCKER_INFO, "web2_release_build_oci_store_unsupported", ["info"]],
+        [{ classicExport: true }, CONTAINERD_DOCKER_INFO, "web2_release_build_oci_classic_export_invalid", []],
+        [{ mode: "recipe-only" }, CONTAINERD_DOCKER_INFO, "web2_release_build_oci_classic_export_invalid", []],
+      ] as const) {
+        const s = await setup(t, oci, info);
+        await assert.rejects(s.build(), { message: code });
+        assert.deepEqual(s.steps, steps, code);
+        await assert.rejects(lstat(s.outDir), { code: "ENOENT" });
+      }
+    });
+
+    it("refuses an inspection that cannot bind a later export", async (t) => {
+      for (const inspect of [
+        { Descriptor: undefined },
+        { Descriptor: { mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:" + "0".repeat(64) } },
+        { RootFS: undefined },
+        { RootFS: { Type: "layers", Layers: [] } },
+      ]) {
+        const s = await setup(t, {}, CONTAINERD_DOCKER_INFO, inspect);
+        await assert.rejects(s.build(), { message: "web2_release_build_oci_inspect_mismatch" });
+        assert(!s.steps.includes("container create"));
+      }
+    });
   });
 });
