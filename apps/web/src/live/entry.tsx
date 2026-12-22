@@ -1632,18 +1632,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   };
   const [homeShown, setHomeShown] = createSignal(false, { ownedWrite: true });
   // It is large. Whoever opens it gets it at once. A member who may post gets
-  // it ahead of that, once Home's first video shows and the page is idle. A
-  // visitor never does.
+  // it ahead of that, once Home's first video shows and the page is idle, or
+  // after 15 seconds if it never shows. A visitor never does.
   createEffect(
     () => {
       if (view() === "publish") return "now";
       const mayPost = session() && (session()?.publisher || videoPublishing());
       const waiting =
         view() === "home" && boot()?.publicVideo === true && !homeShown();
-      return boot() && mayPost && !waiting ? "idle" : "no";
+      if (!boot() || !mayPost) return "no";
+      return waiting ? "wait" : "idle";
     },
     (when) => {
       if (when === "now") ensureComposerLoaded();
+      if (when === "wait") {
+        const enough = setTimeout(() => setHomeShown(true), 15_000);
+        return () => clearTimeout(enough);
+      }
       if (when !== "idle") return;
       if (typeof requestIdleCallback === "function") {
         const idle = requestIdleCallback(() => ensureComposerLoaded());

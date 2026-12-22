@@ -438,6 +438,25 @@ for (const [screen, viewport] of Object.entries(screens)) {
         )
         .toBe(true);
     });
+    test("a member gets the posting code after 15 seconds if the first video never shows", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: true },
+        silent: new Set([`/api/media/${VIDEOS[0]!.id}/playback`]),
+      });
+      const posting = () =>
+        site.requests.some((path) => path.includes("/composer-feature-"));
+      await page.clock.install();
+      await page.goto(site.origin);
+      await expect(post(page, 1)).toBeAttached();
+      await page.clock.fastForward(10_000);
+      await page.waitForTimeout(1_000);
+      expect(posting()).toBe(false);
+      await page.clock.fastForward(15_000);
+      await expect.poll(posting).toBe(true);
+    });
     test("a first video that never shows or fails does not hold up the next one", async ({
       page,
     }) => {
