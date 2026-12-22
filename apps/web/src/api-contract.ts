@@ -114,6 +114,8 @@ export interface PublicSongView {
     title: string;
     language: string;
     rating: "general" | "adult";
+    /** Seconds since 1970, from the published manifest. */
+    publishedAt?: number;
     declarationSource?: "operator_declared";
     automatedContent?: "deferred";
   };
