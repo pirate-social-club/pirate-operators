@@ -65,6 +65,7 @@ export function EnsPage(
   const unconfirmed = () => props.publish?.state === "unconfirmed" || props.publish?.state === "checking";
   const canPublish = () =>
     props.onPublish && !props.blocked && !unconfirmed() && !(failure() && FINAL.includes(failure()!));
+  const canCheck = () => Boolean(props.content && props.onCheck && !unconfirmed());
   const alert = () => {
     const code = failure();
     if (code) return ENS_FAILED[code];
@@ -90,6 +91,16 @@ export function EnsPage(
           </section>
         )}
       </Show>
+      <Show when={props.content}>
+        <a
+          class="w-fit text-sm font-medium text-primary-text hover:underline"
+          href={`https://app.ens.domains/${encodeURIComponent(props.name)}`}
+          rel="noreferrer"
+          target="_blank"
+        >
+          Open ENS app
+        </a>
+      </Show>
       <Show when={props.content && props.check}>
         <p class="text-base leading-6 text-muted-foreground" role="status">
           {props.check === "found"
@@ -104,21 +115,34 @@ export function EnsPage(
       <Show when={unconfirmed()}>
         <SetupAction label="Check again" loading={props.publish?.state === "checking"} onClick={props.onCheckPublish} />
       </Show>
-      <Show when={canPublish()}>
-        <SetupAction
-          disabled={props.checking}
-          label={props.content ? "Publish update" : "Publish"}
-          loading={props.publish?.state === "publishing"}
-          onClick={props.onPublish}
-        />
-      </Show>
-      <Show when={props.content && props.onCheck && !unconfirmed()}>
-        <SetupAction
-          disabled={props.publish?.state === "publishing"}
-          label="Check"
-          loading={props.checking}
-          onClick={props.onCheck}
-        />
+      <Show when={canPublish() || canCheck()}>
+        <div class="flex flex-wrap justify-end gap-3 pt-2">
+          {/* One main action: checking, until the name is connected. */}
+          <Show when={canPublish()}>
+            <Button
+              class="px-7"
+              disabled={props.checking}
+              loading={props.publish?.state === "publishing"}
+              onClick={props.onPublish}
+              size="lg"
+              variant={canCheck() && props.check !== "found" ? "outline" : "default"}
+            >
+              {props.content ? "Publish update" : "Publish"}
+            </Button>
+          </Show>
+          <Show when={canCheck()}>
+            <Button
+              class="px-7"
+              disabled={props.publish?.state === "publishing"}
+              loading={props.checking}
+              onClick={props.onCheck}
+              size="lg"
+              variant={canPublish() && props.check === "found" ? "outline" : "default"}
+            >
+              Check
+            </Button>
+          </Show>
+        </div>
       </Show>
     </SetupShell>
   );

@@ -59,6 +59,10 @@ export const Connected: Story = {
   name: "ens-connected",
   render: () => <EnsPage {...published} check="found" />,
 };
+export const PublishUpdateBeforeCheck: Story = {
+  name: "ens-publish-update-before-check",
+  render: () => <EnsPage {...published} check="missing" onPublish={act} />,
+};
 export const PublishUpdate: Story = {
   name: "ens-publish-update",
   render: () => <EnsPage {...published} check="found" onPublish={act} />,
