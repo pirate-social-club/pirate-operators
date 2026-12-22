@@ -46,6 +46,7 @@ import { web2PublishingActivationBody } from "../packages/community/web2-publish
 import { exact, object } from "../packages/community/common.ts";
 import { nativeBusinessResponse } from "./application-native-readback.ts";
 import { communityCanonicalFetch } from "./community-canonical.ts";
+import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
@@ -1314,19 +1315,14 @@ async function communityFetchBusiness(
       const local = url.pathname === communityPinSourcePath;
       insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);
       insist(web2, "not_found", 404);
-      const config = await configuration(true);
-      let reusedOpening = false;
-      const canonicalConfiguration = () => {
-        if (!reusedOpening) {
-          reusedOpening = true;
-          return Promise.resolve(config);
-        }
-        return configuration(true);
-      };
+      // A read-only question about the song this process is posting may open on
+      // the read that delivery opened with. Every later read here is live.
+      const held = await runningDeliveryConfiguration(request, env.DB, context.communityId);
+      const config = held ? checkedConfiguration(held) : await configuration(true);
       const runtime = ports.releaseRuntime?.(config) ??
-        firstSongRuntime(env, config, canonicalConfiguration, deployment);
+        firstSongRuntime(env, config, () => configuration(true), deployment);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed");
+      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
     }
     if (
       ports.privateDance &&
@@ -3627,7 +3623,8 @@ export async function communityQueue(
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
-        const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
+        const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision,
+          web2 ? { configuration: activeConfig } : undefined);
         if (phase === "published") invalidateFirstSongReadiness(env.DB);
         if (web2 && phase === "published") publishedJobs.push(job.jobId);
       }

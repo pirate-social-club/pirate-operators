@@ -10,6 +10,7 @@ import { megaethReadClient } from "../packages/community/chain.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
+  ownerSpendingCondition,
   verifyMinedCatalogConfirmWithinOwnerWindow,
   type FirstSongDriverPorts,
 } from "./first-song-driver.ts";
@@ -180,6 +181,10 @@ export function ownerSongRuntime(
     managed = { origin: deployment.managedOrigin, publisher, configuration, transport: managedTransport(env) };
   insist(publisher.address.toLowerCase() === configuration.publisher,"publisher_custody_binding_changed",503);
   const managedChainClient = megaethReadClient(undefined, deployment.rpcUrl);
+  // Checking this kind of authorization ends with a live Directory read. The
+  // older kind is checked offline, so its callers read the Directory separately.
+  const proofReadsDirectory =
+    ownerAuthorizationRecord(ownerAuthorization).authorization.schema === "pirate.owner-publishing-authorization/2";
   const runtime: FirstSongDriverPorts = {
     db: env.DB,
     media: env.MEDIA,
@@ -195,8 +200,9 @@ export function ownerSongRuntime(
       currentConfiguration,
       ownerReservationCondition:async()=>{
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
-        return {clause:"unixepoch()>=? AND unixepoch()<?",binds:[Math.max(owner.validFrom,grant!.validFrom),Math.min(owner.expiresAt,grant!.expiresAt)],code:"owner_authorization_outside_window"};
+        return ownerSpendingCondition(owner,grant!);
       },
+      // The last remote call before the signed bytes are sent. Never shared.
       beforeBroadcast:async()=>{await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);},
       bounds: {
         period: `owner-${grant!.validFrom}-${grant!.expiresAt}`,
@@ -249,11 +255,13 @@ export function ownerSongRuntime(
         await finalFence();
         const afterFence=Math.floor((env.CLOCK_NOW ?? Date.now)()/1000);
         insist(afterFence>=owner.validFrom&&afterFence<owner.expiresAt,"owner_authorization_outside_window",403);
-      },currentAccount:env.CATALOG_ACCOUNT_FENCE,
-      authorizeRecognition:async(id,request)=>{requireOwnerGrantScope(grant!,await currentConfiguration());await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>{
+      },...(proofReadsDirectory ? {dispatchProvesAuthority:true as const} : {}),currentAccount:env.CATALOG_ACCOUNT_FENCE,
+      authorizeRecognition:async(id,request)=>{
+        // The grant's scope was checked against `configuration` above, and this
+        // proof ends by finding the live Directory still equal to it.
+        if(!proofReadsDirectory)requireOwnerGrantScope(grant!,await currentConfiguration());
         const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
-        return {clause:"unixepoch()>=? AND unixepoch()<?",binds:[Math.max(owner.validFrom,grant!.validFrom),Math.min(owner.expiresAt,grant!.expiresAt)],code:"owner_authorization_outside_window"};
-      });const owner=await requireAuthorizedOwner(ownerAuthorization,configuration,grant!.ownerWallet,undefined,runtime.ownerVerification);
+        await reserveOwnerBudget(env.DB,grant!,"recognition_requests",id,request,"1",undefined,async()=>ownerSpendingCondition(owner,grant!));
         // The service rechecks this window immediately before it sends, including for a replayed reservation.
         return {validFrom:Math.max(owner.validFrom,grant!.validFrom),expiresAt:Math.min(owner.expiresAt,grant!.expiresAt)};}};
   }
