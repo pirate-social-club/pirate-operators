@@ -553,3 +553,104 @@ test("tapping Unmute sets video.muted to false on the element before calling pla
   expect(mutedAtPlay).toEqual([false]);
   expect(video.muted).toBe(false);
 });
+
+async function watchNativeHls() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(FakeHls, "isSupported").mockReturnValue(false);
+  vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockImplementation((type) =>
+    type === "application/vnd.apple.mpegurl" ? "maybe" : "",
+  );
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  let view: Record<string, unknown> = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
+    ok: true,
+    json: async () => ({
+      broadcast: { title: "Native Watch", playlistPath: "live.m3u8", postId: path.split("/").at(-1), ...view },
+    }),
+  })));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage postId={firstPost} />, host);
+  await advance();
+  expect(players).toHaveLength(0);
+  return {
+    host,
+    play,
+    load,
+    video: () => host.querySelector("video"),
+    attribute: (name: string) => host.querySelector("[data-live-watch]")!.getAttribute(name),
+    serve: (next: Record<string, unknown>) => { view = next; },
+  };
+}
+
+test("native HLS video error shows unavailable with Try again and recovers on retry", async () => {
+  const ui = await watchNativeHls();
+  const video = ui.video()!;
+  expect(video.getAttribute("src")).toBe(playlist(firstPost));
+
+  video.dispatchEvent(new Event("error"));
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  const retry = [...ui.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Try again",
+  );
+  expect(retry).toBeTruthy();
+
+  retry!.click();
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(ui.video()?.getAttribute("src")).toBe(playlist(firstPost));
+});
+
+test("native HLS rejoins the live edge when returning to view, while respecting a viewer pause", async () => {
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibility,
+  });
+  try {
+    const ui = await watchNativeHls();
+    const video = ui.video()!;
+    let currentTime = 12;
+    const seekableEdge = 48;
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => currentTime,
+      set: (value: number) => { currentTime = value; },
+    });
+    Object.defineProperty(video, "seekable", {
+      configurable: true,
+      get: () => ({ length: 1, start: () => 0, end: () => seekableEdge }),
+    });
+    video.dispatchEvent(new Event("playing"));
+    ui.play.mockClear();
+
+    // Backgrounding pauses the video while hidden; returning to visible rejoins live edge.
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    video.dispatchEvent(new Event("pause"));
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance();
+
+    expect(currentTime).toBe(seekableEdge);
+    expect(ui.play).toHaveBeenCalledTimes(1);
+
+    // Now the viewer explicitly pauses while visible; returning to visible must respect it.
+    video.dispatchEvent(new Event("playing"));
+    currentTime = 20;
+    video.dispatchEvent(new Event("pause"));
+    ui.play.mockClear();
+
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance();
+
+    expect(currentTime).toBe(20);
+    expect(ui.play).not.toHaveBeenCalled();
+  } finally {
+    delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+  }
+});

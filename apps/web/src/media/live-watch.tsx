@@ -39,12 +39,14 @@ export function LiveWatchPage(props: {
   let video: HTMLVideoElement | undefined;
   let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
+  let clearNative: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallback = 0;
   let attachAttempt = 0;
   let playbackFailures = 0;
   let nextAutoReattachAtMs = 0;
   let focusRetryOnUnavailable = false;
+  let viewerPaused = false;
   let attachedPostId = "";
   let disposed = false;
   let reading = false;
@@ -158,6 +160,8 @@ export function LiveWatchPage(props: {
     if (video && "cancelVideoFrameCallback" in video && frameCallback)
       video.cancelVideoFrameCallback(frameCallback);
     frameCallback = 0;
+    clearNative?.();
+    clearNative = undefined;
     hls?.destroy();
     hls = undefined;
   };
@@ -289,9 +293,39 @@ export function LiveWatchPage(props: {
       return;
     }
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = source;
-      void video.play().catch(() => undefined);
-      video.addEventListener("loadeddata", () => measureFrame(), { once: true });
+      const media = video;
+      viewerPaused = false;
+      const onLoadedData = () => measureFrame();
+      const onNativeError = () => {
+        if (disposed || video !== media) return;
+        publishMeasurements({ playbackError: "nativeHlsError" });
+        notePlaybackFailure();
+      };
+      const onVisibilityChange = () => {
+        if (disposed || video !== media || document.visibilityState !== "visible") return;
+        if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || media.ended) return;
+        const seekable = media.seekable;
+        if (seekable && seekable.length > 0) {
+          const edge = seekable.end(seekable.length - 1);
+          if (Number.isFinite(edge) && edge > media.currentTime) {
+            media.currentTime = edge;
+          }
+        } else {
+          media.src = source;
+          media.load();
+        }
+        void media.play().catch(() => undefined);
+      };
+      media.addEventListener("loadeddata", onLoadedData, { once: true });
+      media.addEventListener("error", onNativeError);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      clearNative = () => {
+        media.removeEventListener("loadeddata", onLoadedData);
+        media.removeEventListener("error", onNativeError);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      };
+      media.src = source;
+      void media.play().catch(() => undefined);
       return;
     }
     notePlaybackFailure();
@@ -454,8 +488,15 @@ export function LiveWatchPage(props: {
                 element.addEventListener("waiting", () =>
                   publishMeasurements({ stalls: measurements().stalls + 1 })
                 );
-                element.addEventListener("pause", () => { startupPlayback = false; });
-                element.addEventListener("playing", () => { startupPlayback = false; });
+                element.addEventListener("pause", () => {
+                  startupPlayback = false;
+                  if (document.visibilityState !== "hidden") viewerPaused = true;
+                });
+                element.addEventListener("play", () => { viewerPaused = false; });
+                element.addEventListener("playing", () => {
+                  startupPlayback = false;
+                  viewerPaused = false;
+                });
                 for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
                   element.addEventListener(event, () => {
                     ensurePlayback();
