@@ -359,9 +359,14 @@ test("activation freshness and an atomic unfinished-upload cap gate new reservat
   }
 });
 
-// The limit is on uploads started in the last day, for creators and owners alike.
+// An owner's limit is on uploads started in the last day. A creator's has no time
+// limit until old uploads are cleaned up.
 for (const role of ["creator", "owner"] as const) {
-  test(`${role}: five unfinished uploads from the last day refuse a sixth, older ones do not and still finish`, async () => {
+  const behaviour =
+    role === "owner"
+      ? "five unfinished uploads refuse a sixth for a day, then allow five more"
+      : "five unfinished uploads refuse a sixth, however old they are";
+  test(`${role}: ${behaviour}`, async () => {
     const f = await fixture();
     const day = 24 * 60 * 60 * 1000,
       start = 10 * day;
@@ -388,6 +393,10 @@ for (const role of ["creator", "owner"] as const) {
       await f.db.prepare("UPDATE creator_bindings SET verified_at=?").bind(at).run();
       return reserveSubmission(f.db, f.session, profile, input, key, at);
     };
+    const reserved = async () =>
+      (await f.db
+        .prepare("SELECT COUNT(*) AS n FROM media_submissions WHERE upload_state='reserved'")
+        .first<{ n: number }>())!.n;
     try {
       const old = [];
       for (let i = 0; i < 5; i++) old.push(await reserve(`old-${i}`, start));
@@ -399,18 +408,20 @@ for (const role of ["creator", "owner"] as const) {
         old[0]!.submission_id,
       );
 
-      // A day on, the first five no longer count, and the limit is still five.
       const later = start + day;
-      for (let i = 0; i < 5; i++) await reserve(`new-${i}`, later);
-      await assert.rejects(reserve("new-5", later + 1), /unfinished_upload_limit/);
+      if (role === "owner") {
+        // A day on, the first five no longer count, and the limit is still five.
+        for (let i = 0; i < 5; i++) await reserve(`new-${i}`, later);
+        await assert.rejects(reserve("new-5", later + 1), /unfinished_upload_limit/);
+      } else {
+        for (const at of [later, start + 30 * day])
+          await assert.rejects(reserve(`late-${at}`, at), /unfinished_upload_limit/);
+      }
       assert.equal(
         (await reserve("old-0", later + 1)).submission_id,
         old[0]!.submission_id,
       );
-      const kept = await f.db
-        .prepare("SELECT COUNT(*) AS n FROM media_submissions WHERE upload_state='reserved'")
-        .first<{ n: number }>();
-      assert.equal(kept!.n, 10);
+      assert.equal(await reserved(), role === "owner" ? 10 : 5);
 
       // An older unfinished upload resumes and seals as before.
       await uploadAudio(
