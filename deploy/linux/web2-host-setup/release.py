@@ -249,7 +249,8 @@ class ReleaseSteps(Record):
         self.claim()
         for name in ("plans", "inputs", "admission", "maintenance", "resources", "output", "docker-config", "native", "ingress-data",
                      "control", "wizard", "pairing", "provision", "service", "service/service-secrets", "data", "data/db", "data/objects",
-                     "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer"):
+                     "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer",
+                     *(["data/telegram"] if "telegram" in self.c["features"] else [])):
             self.directory(self.state / name)
         self.directory(self.release.parent)
         for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",

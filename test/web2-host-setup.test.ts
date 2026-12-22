@@ -15,6 +15,8 @@ import { hash } from "../deploy/linux/backend-state.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { composeHost, refusePlaceholders, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { hostComposeError } from "../deploy/linux/web2-host-compose-cli.ts";
+import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
+import { applyWeb2TelegramToGraph } from "../deploy/linux/web2-telegram-release.ts";
 import { evaluateProvisioningInputsPreflight, type ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
 import { createDrawingSender, createHostIdentities, createServiceCredential } from "../deploy/linux/web2-host-keys.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
@@ -221,6 +223,63 @@ test("every feature composes into files that pass the stock policy checks and co
       return Response.json({ jsonrpc: "2.0", id: 1, result: method === "eth_chainId" ? "0x18c7" : { timestamp: "0x" + (now - age).toString(16) } });
     } });
   assert.deepEqual(report.rows.filter(row => row.section === "rpc").map(row => row.status), ["PASS", "PASS"]);
+});
+
+// Ways this check can fail:
+// 1. Setup refuses the choice, or accepts a misspelt one.
+// 2. The state folder is missing, or appears on a site that did not choose Telegram.
+test("setup accepts telegram as a choice and makes its state folder only then", async t => {
+  const base = await root(t), file = join(base, "choices.json");
+  const setup = async (features: string[]) => {
+    await rm(join(base, "state"), { recursive: true, force: true });
+    await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
+      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features }));
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+made = []
+class Checked(m.Setup):
+    def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data if type(data) is bytes else data.encode())
+    def directory(self, path, *args, **options): made.append(str(path)); return Path(path)
+    def claim(self): pass
+class Machine(m.Host):
+    setup = keys = library = tmpfiles = Path(sys.argv[2]); roots = ()
+    def root(self, *args): pass
+try:
+    s = Checked(Machine(), m.load_choices(sys.argv[3]))
+    s.recorded()
+    s.place({"release": sys.argv[2] + "/release/r", "plans": sys.argv[2] + "/state/plans"})
+    s.folders()
+    print(json.dumps({"made": [path for path in made if path.startswith(str(s.state))], "state": str(s.state)}))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, join(linux, "web2-host-setup-cli.py"), base, file]);
+    return JSON.parse(stdout) as { made: string[]; state: string; error?: string };
+  };
+  const plain = await setup([]), chosen = await setup(["telegram"]);
+  assert(plain.made.includes(join(plain.state, "data/readiness")));
+  assert.deepEqual(chosen.made.filter(path => !plain.made.includes(path)), [join(chosen.state, "data/telegram")]);
+  assert.deepEqual(await setup(["Telegram"]), { error: "choices_features_invalid" });
+});
+
+// Ways this check can fail:
+// 1. The signed policy leaves Telegram out, so the Wizard never offers the step.
+// 2. A site that did not choose it gets it.
+// 3. The state folder is one that the container cannot write or that the graph refuses.
+// 4. The unsigned graph already names Telegram, which the release refuses.
+test("the composed policy has Wizard-managed Telegram only when it was chosen", async t => {
+  const { base, compose } = await composed(t, ["study"]);
+  const plain = (await compose()).provision.bindingPolicyBody;
+  assert(!Object.hasOwn(plain, "telegram"));
+  const policy = (await compose({}, { features: ["study", "telegram"] })).provision.bindingPolicyBody;
+  const stateRoot = join(base, "state/data/telegram");
+  assert.deepEqual(policy.telegram, { schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot });
+  assert.deepEqual(policy.graph.stateRoots, plain.graph.stateRoots);
+  assert.deepEqual(policy.graph.requiredRoles, plain.graph.requiredRoles);
+  assert(policy.target.containers[0]!.mounts.some(m => !m.readOnly && stateRoot.startsWith(m.target + "/")));
+  const { graph } = applyWeb2TelegramToGraph(policy.graph as NativeGraph, policy.telegram);
+  assert.equal(graph.stateRoots.telegram, stateRoot);
+  assert(graph.requiredRoles.includes("telegram"));
 });
 
 // Ways this check can fail:

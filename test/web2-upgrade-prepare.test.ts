@@ -57,6 +57,7 @@ import {
   deriveWeb2SuccessorInputs,
   KNOWN_LEGACY_17KEY_COMPATIBLE_BOOTSTRAP_SHA256S,
 } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { ensureAddedTelegramStateRoot } from "../deploy/linux/web2-telegram-release.ts";
 import {
   runWeb2UpgradeOperation,
   type Web2UpgradeOperationConfiguration,
@@ -1555,6 +1556,100 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     assert.deepEqual(op.successorBootstrap, signedBootstrap);
     assert.deepEqual(op.successorPolicy, signedPolicy);
     assert.deepEqual(op.controllerApproval, controllerApproval);
+  });
+
+  // Ways this can fail:
+  // 1. An upgrade that did not ask for Telegram gets it, or changes a bot that is there.
+  // 2. A request is accepted without its own approval, or is dropped on the way to the signer.
+  // 3. The folder overlaps other state, or the container cannot write there.
+  // 4. The folder does not exist when the runner checks it, or an existing one is replaced.
+  it("adds Wizard-managed Telegram only when the approved upgrade asks for it", async t => {
+    const fx = await createSyntheticFixture();
+    t.after(() => fx.cleanup());
+    const { candidate } = fx.config;
+    const state = dirname(fx.bindingDir), stateRoot = join(state, "telegram");
+    const telegram = { mode: "wizard-managed" as const, stateRoot };
+    const expectedTelegram = { disconnected: true as const, generation: 0 };
+    const mount = { source: stateRoot, target: stateRoot, readOnly: false };
+    const mounted = candidate.successorContainers.map(c => ({ ...c, extraMounts: [mount] }));
+    const inputs = {
+      sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE,
+      installedReleaseRoot: candidate.installedReleaseRoot, imageId: candidate.imageId,
+      builtArtifacts: fx.primaryBuild.builtArtifacts, priorPolicy: fx.priorPolicyBody,
+      originalPlan: fx.originalPlanBody, successorContainers: mounted,
+      issuedAt: candidate.issuedAt, expiresAt: fx.candidateExpiresAt,
+    };
+    const enabled = { schema: "pirate.web2-telegram-policy/1" as const, enabled: true as const, ...telegram };
+    const plain = deriveWeb2SuccessorInputs(inputs), added = deriveWeb2SuccessorInputs({ ...inputs, telegram });
+    assert(!Object.hasOwn(plain.successorPolicyBody, "telegram"));
+    // Telegram is the only difference that the request makes.
+    assert.deepEqual(added.successorPolicyBody, { ...plain.successorPolicyBody, telegram: enabled });
+    assert.equal(added.targetDigest, plain.targetDigest);
+
+    // A later upgrade inherits the bot, and the request can neither replace nor move it.
+    const withBot = { ...inputs, priorPolicy: { ...fx.priorPolicyBody, telegram: enabled } };
+    assert.deepEqual(deriveWeb2SuccessorInputs(withBot).successorPolicyBody.telegram, enabled);
+    assert.throws(() => deriveWeb2SuccessorInputs({ ...withBot, telegram }), /web2_telegram_already_enabled/);
+    const refused = (change: object, code: RegExp, successorContainers: typeof candidate.successorContainers = mounted) => assert.throws(() =>
+      deriveWeb2SuccessorInputs({ ...inputs, successorContainers, telegram: { ...telegram, ...change } }), code);
+    refused({ mode: "static" }, /web2_telegram_selection_invalid/);
+    refused({ botToken: "x" }, /web2_telegram_selection_invalid/);
+    refused({ stateRoot: state + "/x/../telegram" }, /web2_telegram_state_root_invalid/);
+    refused({ stateRoot: join(fx.bindingDir, "telegram") }, /web2_telegram_state_root_collision/);
+    refused({ stateRoot: join(fx.root, "telegram") }, /web2_telegram_state_root_unwritable/);
+    refused({}, /web2_telegram_state_root_unwritable/, candidate.successorContainers);
+    refused({}, /web2_telegram_state_root_unwritable/,
+      candidate.successorContainers.map(c => ({ ...c, extraMounts: [{ ...mount, readOnly: true }] })));
+
+    const prepare = async (config: unknown) => {
+      await writePrivateFile(fx.configFile, JSON.stringify(config));
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    const approve = async (parameters: object) => {
+      const body = { ...fx.approvalBody, targetDigest: added.targetDigest, parametersDigest: canonicalDigest(parameters) };
+      const signed = signRecord(body, fx.approvalAuthority.trust, fx.approvalAuthority.privateKey);
+      await writePrivateFile(fx.approvalRecordFile, JSON.stringify(signed));
+    };
+    await writePrivateFile(fx.signingAdmissionsFile, JSON.stringify(fx.signingAdmissions.map(a =>
+      a.purpose === "host-admission" || a.purpose === "install-plan" ? { ...a, targetDigest: added.targetDigest } : a)));
+    const ordinary = { ...fx.config, candidate: { ...candidate, successorContainers: mounted } };
+    const asking = { ...ordinary, candidate: { ...ordinary.candidate, telegram, expectedTelegram } };
+
+    // An approval for the ordinary upgrade, or for the bot alone, does not allow the addition.
+    await approve(fx.approvalParameters);
+    await assert.rejects(prepare(asking), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ ...fx.approvalParameters, expectedTelegram });
+    await assert.rejects(prepare(asking), /web2_prepare_approval_parameters_mismatch/);
+    await approve({ ...fx.approvalParameters, telegram, expectedTelegram });
+    await assert.rejects(prepare({ ...asking, candidate: { ...asking.candidate, expectedTelegram: undefined } }),
+      /web2_upgrade_telegram_custody/);
+    await assert.rejects(prepare({ ...asking, approval: { ...asking.approval, expectedTrustPublicKeySha256: undefined } }),
+      /web2_prepare_telegram_approval_pin_required/);
+    const outcome = await prepare(asking);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(outcome.outputPaths.signingRequestFile);
+    assert.deepEqual(request.successorPolicyBody, added.successorPolicyBody);
+    const review = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+    assert.deepEqual(review.addedTelegram, enabled);
+    const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+    assert.deepEqual(operation.expectedTelegram, expectedTelegram);
+
+    // The same upgrade without the request keeps the installed policy as it was.
+    await approve(fx.approvalParameters);
+    const kept = await prepare({ ...ordinary, outputs: { outputDirectory: join(fx.root, "ordinary") } });
+    const keptRequest = await readPrivateJSON<Web2UpgradeSigningRequest>(kept.outputPaths.signingRequestFile);
+    assert.deepEqual(keptRequest.successorPolicyBody, plain.successorPolicyBody);
+    assert(!Object.hasOwn(await readPrivateJSON<Web2UpgradeReviewDiff>(kept.outputPaths.reviewDiffFile), "addedTelegram"));
+
+    // Preparation changes no installed state. The runner makes the folder once.
+    await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, plain.successorPolicyBody);
+    await ensureAddedTelegramStateRoot(withBot.priorPolicy, added.successorPolicyBody);
+    await assert.rejects(lstat(stateRoot), { code: "ENOENT" });
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, added.successorPolicyBody);
+    assert.equal((await lstat(stateRoot)).mode & 0o777, 0o700);
+    await writePrivateFile(join(stateRoot, "kept"), "1");
+    await ensureAddedTelegramStateRoot(fx.priorPolicyBody, added.successorPolicyBody);
+    assert.equal(await readFile(join(stateRoot, "kept"), "utf8"), "1");
   });
 
   it("binds first Live selection and the 300 to 60 second transition through issuer review and signing", async t => {

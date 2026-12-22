@@ -2,12 +2,14 @@
  * private secret custody enforcement. Kept separate from private-practice
  * release wiring so Telegram remains an explicit operator opt-in. */
 import assert from "node:assert/strict";
-import { relative, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, relative, resolve } from "node:path";
 import { STUDY_SPEECH_ENDPOINT } from "../../packages/study/speech-transcriber.ts";
 import { telegramId } from "../../packages/telegram/contracts.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
-import { privateFile } from "./backend-state.ts";
+import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import type { NativeGraph } from "./full-native-config.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 export type Web2TelegramSpeechPolicy =
   | { mode: "community-speech-service" }
@@ -46,6 +48,12 @@ export type Web2TelegramPolicySelection =
       selectedPostFile?: string;
       referenceAudioFile?: string;
     };
+
+/** What an operator supplies to add Wizard-managed Telegram in an upgrade. */
+export interface Web2TelegramOptIn {
+  mode: "wizard-managed";
+  stateRoot: string;
+}
 
 const SECRET_LITERAL_FIELDS = new Set([
   "botToken",
@@ -385,6 +393,88 @@ export function applyWeb2TelegramToGraph(
     telegramEnabled: true,
     communitySpeech: speech.mode === "community-speech-service",
   };
+}
+
+/** The policy part for a bot that the owner connects in the Wizard. */
+export function wizardManagedTelegram(stateRoot: string) {
+  return {
+    schema: "pirate.web2-telegram-policy/1",
+    enabled: true,
+    mode: "wizard-managed",
+    stateRoot,
+  } as const satisfies Web2TelegramPolicySelection;
+}
+
+/** Add Telegram to an installation that does not have it. The folder must be
+ * its own, and the serving container must already be able to write there. */
+export function telegramUpgradeSelection(
+  prior: Pick<Web2RuntimeBindingPolicy, "telegram">,
+  successor: Pick<
+    Web2RuntimeBindingPolicy,
+    "graph" | "target" | "privatePractice" | "privatePracticeTemplate"
+  >,
+  optIn: Web2TelegramOptIn,
+) {
+  assertPlainObject(optIn, "web2_telegram_selection_invalid");
+  assert(
+    Object.keys(optIn).sort().join() === "mode,stateRoot" &&
+      optIn.mode === "wizard-managed",
+    "web2_telegram_selection_invalid",
+  );
+  // An enabled bot is inherited unchanged. This never replaces or moves one.
+  assert(!prior.telegram?.enabled, "web2_telegram_already_enabled");
+  const { stateRoot } = optIn;
+  const selection = wizardManagedTelegram(stateRoot);
+  validateWeb2TelegramPolicy(selection);
+  assert(resolve(stateRoot) === stateRoot, "web2_telegram_state_root_invalid");
+  const practice =
+    successor.privatePractice ?? successor.privatePracticeTemplate;
+  const taken = [
+    ...Object.values(successor.graph.stateRoots),
+    practice?.learning?.karaokeOperator.stateRoot,
+    practice?.dance?.rendererStateRoot,
+  ].filter((root) => root !== undefined);
+  assert(
+    !taken.some((root) => pathsOverlap(root, stateRoot)),
+    "web2_telegram_state_root_collision",
+  );
+  const within = (root: string) =>
+    stateRoot === root || stateRoot.startsWith(root + "/");
+  assert(
+    successor.target.allowedWritableRoots.some(within) &&
+      successor.target.containers.some(
+        ({ ingress, mounts }) =>
+          ingress &&
+          mounts.some(
+            (mount) =>
+              !mount.readOnly &&
+              mount.source === mount.target &&
+              within(mount.target),
+          ),
+      ),
+    "web2_telegram_state_root_unwritable",
+  );
+  return selection;
+}
+
+/** An installation without Telegram has no folder for it. Create it once,
+ * before the running application stops. An existing folder is kept, and the
+ * caller still checks that it is private. */
+export async function ensureAddedTelegramStateRoot(
+  prior: Pick<Web2RuntimeBindingPolicy, "telegram">,
+  successor: Pick<Web2RuntimeBindingPolicy, "telegram">,
+): Promise<void> {
+  if (prior.telegram?.enabled || !successor.telegram?.enabled) return;
+  const { stateRoot } = successor.telegram;
+  const parent = dirname(stateRoot);
+  await privateDirectory(parent);
+  try {
+    await mkdir(stateRoot, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+    throw error;
+  }
+  await syncDirectory(parent);
 }
 
 export function web2TelegramPolicyIsWizardManaged(

@@ -107,7 +107,7 @@ The external release approver computes three binding digests from the actual can
 
 1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
-3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), ...(live ? { live } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram, maintenance and Live selections. Normalize the other optional fields to `null` and use the normalized service speech selection.
+3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), ...(live ? { live } : {}), ...(telegram ? { telegram } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram, maintenance and Live selections. `telegram` is the opt-in described below, and `expectedTelegram` is the expected bot. Normalize the other optional fields to `null` and use the normalized service speech selection.
 
 ### Enabling Live on an installed community
 
@@ -134,6 +134,27 @@ On subsequent upgrades omit `candidate.live` to keep the signed selection.
 This option cannot rotate an existing Live policy or enable a staged Bee client.
 An installation with paid Live leaves it out and inherits its selection; see
 [Upgrading an installation with paid Live](README-web2-upgrade.md#upgrading-an-installation-with-paid-live).
+
+### Adding Telegram to an installed community
+
+An upgrade never adds Telegram by itself. To add it to an installation without
+it, supply `candidate.telegram` with exactly two fields: `mode` set to
+`wizard-managed`, and `stateRoot`, an absolute path for a new private folder.
+For a site made by the setup program, use `<state>/data/telegram`. In the same
+configuration set `candidate.expectedTelegram` to `disconnected` set to true
+and `generation` 0.
+
+Pin `approval.expectedTrustPublicKeySha256`. Pass the same selection to
+`deriveWeb2SuccessorInputs`. The approval parameters include both objects. The
+target digest does not change, so compare `addedTelegram` in `review-diff.json`
+with the approved selection. The folder must not overlap another state folder,
+and the serving container must already have a writable mount that contains it.
+Otherwise add one with `extraMounts`.
+
+The runner creates the folder before it stops the application. Its parent must
+be a private folder of the service account. The owner connects the bot in the
+Wizard after the upgrade. On later upgrades omit `candidate.telegram`, because
+an enabled bot is inherited and this option refuses to replace it.
 
 ### Shortening the installed scheduler interval
 
