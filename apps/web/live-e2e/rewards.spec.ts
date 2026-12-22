@@ -1,6 +1,6 @@
 // Built-client acceptance with explicit simulated credits/verification/receipts.
 // Actual D1 authorization and accounting run in the root manual-rewards tests.
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, devices, type Page } from "@playwright/test";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 
@@ -8,6 +8,21 @@ const origin = "https://community.example",
   address = `0x${"55".repeat(20)}`,
   reserve = `0x${"33".repeat(20)}`,
   token = `0x${"11".repeat(20)}`;
+/** The parts of a device profile that tell a phone from a computer. */
+function phone(name: string) {
+  const { userAgent, viewport, hasTouch } = devices[name]!;
+  return { userAgent, viewport, hasTouch };
+}
+const iphoneTest = test.extend(phone("iPhone 15"));
+const androidTest = test.extend(phone("Pixel 7"));
+// iPadOS Safari sends a Mac user agent; its five touch points are added below.
+const ipadTest = test.extend({
+  userAgent:
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+  viewport: { width: 1024, height: 1366 },
+  hasTouch: true,
+});
+
 async function fixture(
   page: Page,
   operator = false,
@@ -22,6 +37,8 @@ async function fixture(
     includeEarlierClaim = false,
     openingIntent = false,
     openingPoll = false,
+    codeExpired = false,
+    heldCode: Promise<void> | undefined,
     intents = 0,
     polls = 0,
     claims = 0,
@@ -201,6 +218,9 @@ async function fixture(
     }
     if (path === "/api/rewards/claim-verification-intents") {
       intents++;
+      const held = heldCode;
+      heldCode = undefined;
+      await held;
       if (expired) return json({ error: "reward_credit_expired" }, 410);
       if (openingIntent) {
         return json({
@@ -210,6 +230,7 @@ async function fixture(
           launch_url: null,
         });
       }
+      codeExpired = false;
       return json({
         intent_id: "intent_0001",
         state: "pending",
@@ -228,6 +249,13 @@ async function fixture(
           launch_url: null,
         });
       }
+      if (codeExpired)
+        return json({
+          intent_id: "intent_0001",
+          state: "expired",
+          expires_at: Date.now() - 1,
+          launch_url: null,
+        });
       return json({
         intent_id: "intent_0001",
         state: verified ? "verified" : "pending",
@@ -331,6 +359,15 @@ async function fixture(
     expire: () => {
       expired = true;
     },
+    /** Holds the next code request open; the returned function answers it. */
+    holdNextCode: () => {
+      let answer!: () => void;
+      heldCode = new Promise<void>((resolve) => (answer = resolve));
+      return answer;
+    },
+    expireCode: () => {
+      codeExpired = true;
+    },
     setOpeningIntent: (value = true) => {
       openingIntent = value;
     },
@@ -363,7 +400,7 @@ async function expectZeroBalance(page: Page) {
   await expect(page.getByText("Your wallets", { exact: true })).toHaveCount(0);
 }
 
-test("Wallet puts an earned credit before prior claims and drawing history", async ({ page }) => {
+iphoneTest("Wallet puts an earned credit before prior claims and drawing history", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const f = await fixture(page);
   f.includeEarlierClaim();
@@ -388,7 +425,7 @@ test("Wallet puts an earned credit before prior claims and drawing history", asy
   expect(f.intents()).toBe(0);
 });
 
-test("claim survives reload, credits stay separate from balance, and the learner page stays simple", async ({
+iphoneTest("claim survives reload, credits stay separate from balance, and the learner page stays simple", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -583,7 +620,7 @@ test("operator attaches one explicit rehearsal with frozen evidence and settles 
   ).toBeVisible();
 });
 
-test("phone Scan palm hands off to the verifier on the first click and never auto-launches on reload", async ({
+iphoneTest("phone Scan palm hands off to the verifier on the first click and never auto-launches on reload", async ({
   context,
   page,
 }) => {
@@ -653,7 +690,196 @@ test("phone Scan palm hands off to the verifier on the first click and never aut
   expect(f.claims()).toBe(2);
 });
 
-test("ordinary browser without a veros:// handler leaves no about:blank tab and keeps QR/link fallback in wallet", async ({
+/** Records app links and windows the page tries to open, before any app code runs. */
+async function recordHandoffs(page: Page) {
+  await page.addInitScript(() => {
+    const seen: string[] = [];
+    Object.assign(window, { __handoffs: seen });
+    document.addEventListener(
+      "click",
+      (event) => {
+        const href = (event.target as Element | null)
+          ?.closest?.("a")
+          ?.getAttribute("href");
+        if (!href || !/^(?!https?:)[a-z][a-z0-9+.-]*:/i.test(href)) return;
+        event.preventDefault();
+        seen.push(href);
+      },
+      true,
+    );
+    const open = window.open.bind(window);
+    window.open = (...args) => {
+      seen.push(`window:${String(args[0] ?? "")}`);
+      return open(...args);
+    };
+  });
+  return () =>
+    page.evaluate(
+      () => (window as unknown as { __handoffs: string[] }).__handoffs,
+    );
+}
+
+for (const [label, width, qrWidth] of [
+  ["desktop", 1440, 320],
+  ["narrow desktop window", 390, 280],
+] as const) {
+  test(`${label} Claim shows a large QR code directly and never follows an app link`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const handoffs = await recordHandoffs(page);
+    const f = await fixture(page);
+    await page.goto(origin + "/wallet");
+    const claim = page.getByRole("button", { name: "Claim", exact: true });
+    await expect(claim).toBeEnabled();
+    expect(f.intents()).toBe(0);
+
+    await claim.click();
+    const qr = page.getByAltText("Scan with Very to verify this claim");
+    await expect(qr).toBeVisible();
+    expect(f.intents()).toBe(1);
+    const sheet = page.getByRole("dialog");
+    await expect(
+      sheet.getByRole("heading", { name: "Claim 0.18 test USDm", exact: true }),
+    ).toBeVisible();
+    await expect(
+      sheet.getByText(
+        "You need a palm scan before you can claim. It takes about a minute.",
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(
+      sheet.getByText("Scan with your phone", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      sheet.getByRole("button", { name: "Cancel", exact: true }),
+    ).toBeEnabled();
+    await expect(sheet.getByRole("button", { name: "Scan palm" })).toHaveCount(0);
+    await expect(sheet.getByRole("link")).toHaveCount(0);
+    await expect(sheet.getByText("Open Very")).toHaveCount(0);
+    const box = await qr.boundingBox();
+    expect(box!.width).toBeGreaterThanOrEqual(qrWidth);
+    expect(box!.height).toBeCloseTo(box!.width, 0);
+    expect(await handoffs()).toEqual([]);
+
+    // Returning to the page keeps the same code and asks the server for nothing new.
+    await page.reload();
+    await expect(qr).toBeVisible();
+    expect(await handoffs()).toEqual([]);
+    expect(f.intents()).toBe(1);
+
+    // An expired code waits on the same sheet for the owner.
+    f.expireCode();
+    const renew = sheet.getByRole("button", { name: "New code", exact: true });
+    await expect(renew).toBeEnabled();
+    await expect(
+      sheet.getByText("This code expired. Your winnings stay held.", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(qr).toHaveCount(0);
+    expect(f.intents()).toBe(1);
+    await renew.click();
+    await expect(qr).toBeVisible();
+    expect(f.intents()).toBe(2);
+    expect(await handoffs()).toEqual([]);
+
+    f.verify();
+    await expect(
+      page.getByText("Awaiting payment. Payments are processed daily.", {
+        exact: true,
+      }),
+    ).toBeVisible();
+  });
+}
+
+for (const [label, deviceTest, touchPoints] of [
+  ["iPhone", iphoneTest, null],
+  ["Android phone", androidTest, null],
+  ["iPad reporting as a Mac", ipadTest, 5],
+] as const) {
+  deviceTest(`${label} Scan palm opens Very once with the QR code as a fallback`, async ({
+    page,
+  }) => {
+    // Playwright's touch emulation reports one touch point; an iPad reports five.
+    if (touchPoints !== null)
+      await page.addInitScript((value) => {
+        Object.defineProperty(navigator, "maxTouchPoints", {
+          configurable: true,
+          value,
+        });
+      }, touchPoints);
+    const handoffs = await recordHandoffs(page);
+    const f = await fixture(page);
+    await page.goto(origin + "/wallet");
+    await page.getByRole("button", { name: "Claim", exact: true }).click();
+    const scan = page.getByRole("button", { name: "Scan palm", exact: true });
+    await expect(scan).toBeEnabled();
+    expect(f.intents()).toBe(0);
+    expect(await handoffs()).toEqual([]);
+    await scan.click();
+    await expect(
+      page.getByAltText("Scan with Very to verify this claim"),
+    ).toBeVisible();
+    const appLinks = async () =>
+      (await handoffs()).filter((url) => !url.startsWith("window:"));
+    expect(await appLinks()).toEqual(["veros://verify?sessionId=fixture"]);
+    await expect(
+      page.getByRole("link", { name: "Open Very", exact: true }),
+    ).toBeVisible();
+  });
+}
+
+for (const [label, deviceTest, loading] of [
+  ["desktop", test, "Loading QR code…"],
+  ["iPhone", iphoneTest, "Opening Very…"],
+] as const) {
+  deviceTest(`${label} code request that hangs can be cancelled, and ends after 20 seconds with New code`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    const f = await fixture(page);
+    await page.goto(origin + "/wallet");
+    const sheet = page.getByRole("dialog");
+    const start = async () => {
+      await page.getByRole("button", { name: "Claim", exact: true }).click();
+      if (deviceTest === iphoneTest)
+        await sheet.getByRole("button", { name: "Scan palm", exact: true }).click();
+      await expect(
+        sheet.getByRole("button", { name: loading, exact: true }),
+      ).toBeDisabled();
+    };
+
+    const answerCancelled = f.holdNextCode();
+    await start();
+    await sheet.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+    answerCancelled();
+
+    const answerLate = f.holdNextCode();
+    await start();
+    expect(f.intents()).toBe(2);
+    await page.clock.runFor(20_000);
+    await expect(
+      sheet.getByText("The code took too long to load.", { exact: true }),
+    ).toBeVisible();
+    answerLate();
+    const renew = sheet.getByRole("button", { name: "New code", exact: true });
+    await expect(renew).toBeEnabled();
+    await expect(
+      page.getByAltText("Scan with Very to verify this claim"),
+    ).toHaveCount(0);
+    expect(f.intents()).toBe(2);
+
+    await renew.click();
+    await expect(
+      page.getByAltText("Scan with Very to verify this claim"),
+    ).toBeVisible();
+    expect(f.intents()).toBe(3);
+  });
+}
+
+iphoneTest("ordinary browser without a veros:// handler leaves no about:blank tab and keeps QR/link fallback in wallet", async ({
   context,
   page,
 }) => {
@@ -722,7 +948,7 @@ test("ordinary browser without a veros:// handler leaves no about:blank tab and 
   expect(pageErrors).toEqual([]);
 });
 
-test("delayed post-verify credits read aborted by claim refresh keeps /wallet clean and avoids extra claim on reload", async ({
+iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wallet clean and avoids extra claim on reload", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -778,7 +1004,7 @@ test("delayed post-verify credits read aborted by claim refresh keeps /wallet cl
   expect(pageErrors).toEqual([]);
 });
 
-test("410 reward_credit_expired during verification stops polling, drops expired credit, and restores /wallet with zero page errors", async ({
+iphoneTest("410 reward_credit_expired during verification stops polling, drops expired credit, and restores /wallet with zero page errors", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -812,7 +1038,7 @@ test("410 reward_credit_expired during verification stops polling, drops expired
   expect(pageErrors).toEqual([]);
 });
 
-test("opening intent with null launch_url stops polling, clears modal, and restores /wallet with honest notice and zero page errors", async ({
+iphoneTest("opening intent with null launch_url stops polling, clears modal, and restores /wallet with honest notice and zero page errors", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });

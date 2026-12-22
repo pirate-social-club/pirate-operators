@@ -84,10 +84,13 @@ export async function post<T>(
   csrf?: string,
   headers?: Record<string, string>,
   timeoutMs?: number,
+  signal: AbortSignal | undefined = timeoutMs
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined,
 ): Promise<T> {
   const response = await fetch(path, {
     method: "POST",
-    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    ...(signal ? { signal } : {}),
     credentials: "same-origin",
     headers: {
       "content-type": "application/json",

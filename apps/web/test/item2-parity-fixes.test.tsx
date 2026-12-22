@@ -1,5 +1,5 @@
 import { render, type JSX } from "@solidjs/web";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { ActivityStatusShell } from "../src/ui/activity-status-shell.tsx";
 import { WalletWinnings } from "../src/wallet/established/wallet-winnings.tsx";
 import { VeryClaimPresentation } from "../src/wallet/established/very-claim-presentation.tsx";
@@ -18,6 +18,7 @@ const disposers: (() => void)[] = [];
 afterEach(() => {
   disposers.splice(0).forEach((dispose) => dispose());
   document.body.replaceChildren();
+  vi.restoreAllMocks();
 });
 
 function mount(view: () => JSX.Element) {
@@ -89,7 +90,10 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(group!.className).toContain("mx-auto");
   });
 
-  test("styles the Open Very CTA as a primary button link inside the waiting verifier panel", () => {
+  test("styles the Open Very CTA as a primary button link inside the waiting verifier panel on a phone", () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+    );
     mount(() => (
       <VeryClaimPresentation
         intent={{

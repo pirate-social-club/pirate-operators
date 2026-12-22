@@ -140,8 +140,12 @@ export const VerifyToClaim: Story = {
       await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
     ).toBeVisible();
     await expect(
-      body.getByRole("button", { name: "Scan palm" }),
-    ).toBeEnabled();
+      await body.findByAltText("Scan with Very to verify this claim"),
+    ).toBeVisible();
+    await expect(
+      body.getByText(/You need a palm scan before you can claim/),
+    ).toBeVisible();
+    await expect(body.queryByRole("button", { name: "Scan palm" })).toBeNull();
     await expect(
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
@@ -157,18 +161,13 @@ export const ClaimWaiting: Story = {
     await userEvent.click(
       await canvas.findByRole("button", { name: "Claim" }),
     );
-    await userEvent.click(
-      await body.findByRole("button", { name: "Scan palm" }),
-    );
     await expect(
-      await body.findByText("Scan with the Very app"),
+      await body.findByText("Scan with your phone"),
     ).toBeVisible();
     await expect(
-      body.getByText(/Waiting for Very|Open Very to scan your palm/),
+      await body.findByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();
-    await expect(
-      body.getByRole("link", { name: "Open Very" }),
-    ).toBeVisible();
+    await expect(body.queryByRole("link", { name: "Open Very" })).toBeNull();
     await expect(
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
