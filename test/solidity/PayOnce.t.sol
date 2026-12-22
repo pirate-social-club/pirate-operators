@@ -324,7 +324,7 @@ contract PayOnceTest {
         require(odd.allowance(address(payer), address(payOnce)) == 0, "allowance");
     }
 
-    function testFailedTransferKeepsNoRecordAndTheSameIdCanStillPay() public {
+    function test_failedTransferKeepsNoRecordAndTheSameIdCanStillPay() public {
         token.blockRecipient(RECIPIENT, true);
         (bool ok, bytes memory result) = tryPay(payer, ID, address(token), RECIPIENT, AMOUNT);
         requireError(ok, result, PayOnce.TransferFailed.selector);
