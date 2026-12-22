@@ -29,9 +29,12 @@ With that key, the contract deployment and the server setup start together.
 | Registration service | At once | The reviewed policy |
 | Account funding | When setup prints `awaiting_services` | Addresses created on the server |
 | Live writer admission | When setup prints `awaiting_services` | The token digest and feed address from the server |
+| ENS listener archive, with `apps/web/scripts/check-listener-publication.ts`. Only for an ENS mirror | At once | The release commit, the hostname and the community key. It needs a clean checkout of that commit, so the release builder can make it beside the shipment |
+| ENS mirror admission, with `deploy/linux/web2-ens-mirror-admission-issuer.ts` | When setup prints `awaiting_services` | The archive, its receipt and the host issuer |
 | Services file | When all of the above that you selected is ready | Dance's verified deployment block and runtime hash |
 | Recognition check | When the services file is ready | The recognition binding and the provider access key |
 | Approval of the commitment | When setup prints `awaiting_review` | The services file and the recognition check |
+| ENS archive pin in the Filebase bucket, and its IPNS record | When the site is live | “Publish listener” in the Wizard, and the storage token on the server. No command above pins it |
 
 No contract depends on a server key, address or certificate. If you leave `communityKey` out of the choices, the server creates one, and the contracts must wait until setup prints it.
 
@@ -130,7 +133,7 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 
 Leave this out unless the community has an ENS mirror. Without both fields setup behaves as before. With them, the first signed policy already names the archive, so the daily renewal of the IPNS key needs no upgrade first.
 
-At `awaiting_services` the host issuer exists. Put the checked listener archive and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
+At `awaiting_services` the host issuer exists. [The guide](../BARE-SERVER-GUIDE.md#archive-and-admission-for-an-ens-mirror) shows how to build the checked listener archive. Put it and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
 
 ```sh
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
@@ -148,7 +151,7 @@ Put the `rootCid` of the receipt in `mirrors` in the services file, and the path
 "ensMirrorAdmissionFile": "/var/lib/pirate-web2-keys/<SITE>/ens/admission.json"
 ```
 
-Setup checks the signature, host, origin, community and archive before anything is signed. The digest of the exact admission file goes into the signed policy as `ensMirrorAdmissionSha256`, so the commitment covers it. Another file is refused by setup and by provisioning, even with a valid signature of the same host.
+Setup checks the signature, host, origin, community, source commit and archive before anything is signed. It reads the archive again on each run until then. The digest of the exact admission file goes into the signed policy as `ensMirrorAdmissionSha256`, so the commitment covers it. Another file is refused by setup and by provisioning, even with a valid signature of the same host.
 
 Keep the admission and the archive in place and unchanged afterwards. If the admission is missing, exposed, damaged or replaced at a start, or the saved mirror state is unusable, the site still starts and only the mirror is off. Nothing is published then, and the journal has one line with `event: "ens_mirror_disabled"` and a `reason`. The [host inspection](../../deploy/linux/README-web2-host-inspect.md) shows the same under `names.ensMirror`. Restore the approved file with mode `0600`, owned by the service account, and restart the service. The IPNS record expires 7 days after its last renewal. A new admission needs a new signed policy.
 
@@ -259,6 +262,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
 | `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
+| `host_setup_placeholder_in_...` | The services file still has a template marker, such as `<REPLACE...>` or `<UPPER_CASE>`. The code ends with the field in lower case, for example `managed_inputs_trust_key_id`. Fill it in |
 | `host_setup_identities_incomplete` | Key creation was interrupted. Nothing has used these keys yet. Ask before removing them |
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without the drawing sender's migration. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` gives its code |
@@ -278,6 +282,10 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `web2_provision_ens_mirror_admission_invalid` | The admission is missing, not private or not signed for this host |
 | `host_setup_ens_mirror_community_mismatch` | The admission is for another community |
 | `host_setup_ens_mirror_root_not_listed` | `mirrors` lacks the `rootCid` of the admission, so renewal could not run |
+| `host_setup_ens_mirror_source_commit_mismatch` | The archive was built from another commit than this release. Build it again from the `sourceHead` of the release and sign a new admission |
+| `host_setup_ens_mirror_archive_missing` | The archive that the admission names is not there. Restore the same file |
+| `host_setup_ens_mirror_archive_unreadable` | The archive is a link, is not a regular file, is over 64 MiB, or is not private to the service account. It needs mode `0600` |
+| `host_setup_ens_mirror_archive_digest_mismatch` | The archive is not the one in the receipt. Restore the checked file |
 | `inputs_changed_after_prepare` | The services file, the admission path or the admission file changed after review began |
 | `host_not_ready` | The units are not accepted. The reasons are listed |
 | `attended_wizard_starting` | The service runs but has written no code yet. Run again |

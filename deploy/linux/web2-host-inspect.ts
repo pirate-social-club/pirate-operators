@@ -39,7 +39,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
-import { inspectOptionalNames, isNameRecordPhase, type BootNameRecords } from "./web2-host-inspect-names.ts";
+import { inspectOptionalNames, isNameRecordPhase, recordedProcess, type BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 import {
@@ -565,6 +565,7 @@ async function inspectLeasesAndProcesses(
   const operationLeases = [];
   const publicIngressProcesses = [];
   const nameRecords: BootNameRecords[] = [];
+  let lockMatched = false;
   for (const entry of controlEntries) {
     if (!entry.isDirectory() || !entry.name.startsWith("service-boot-")) continue;
     const bootDir = join(controlDirectory, entry.name);
@@ -572,11 +573,17 @@ async function inspectLeasesAndProcesses(
     const opRaw = await readOptionalPrivateJson<Record<string, unknown>>(
       join(bootDir, "active-operation.json"), "leases", "active-operation.json",
     );
-    const names: BootNameRecords = { holderAlive: false, disabled: [] };
+    const names: BootNameRecords = { service: "stopped", ingress: [], names: [] };
     nameRecords.push(names);
     if (opRaw) {
       const holder = await inspectLifetime(opRaw.holder);
-      names.holderAlive = holder?.lifetime === "alive";
+      if (holder?.lifetime === "alive") names.service = "alive";
+      // A released lock, or one of another start, means that this boot ended.
+      else if (holder?.lifetime === "uncertain" && controlLockRaw && opRaw.operationId === controlLockRaw.operationId) {
+        const found = await recordedProcess(opRaw.holder as ProcessIdentity, controlLockRaw.bootId);
+        names.service = found === "present" ? "recorded" : found === "unproven" ? "unverified" : "stopped";
+        lockMatched = true;
+      }
       operationLeases.push({
         operationId: sanitizeId(opRaw.operationId),
         installationIdMatch: opRaw.installationId === installationId,
@@ -588,13 +595,24 @@ async function inspectLeasesAndProcesses(
       const evRaw = await readOptionalPrivateJson<Record<string, unknown>>(join(bootDir, ev.name), "leases", "boot-evidence");
       if (evRaw?.phase === "public-ingress-process") {
         const facts = evRaw.facts as Record<string, unknown> | undefined;
-        const holder = await inspectLifetime(facts?.identity ?? facts?.holder);
-        if (holder?.lifetime === "alive") names.redirectServed = facts?.hnsHostname !== undefined;
+        const identity = facts?.identity ?? facts?.holder;
+        const holder = await inspectLifetime(identity);
+        // Without the redirect the ingress inherits the capability of the unit.
+        if (holder) names.ingress.push({
+          process: holder.lifetime === "alive" ? "present" : holder.lifetime === "dead" ? "gone"
+            : await recordedProcess(identity as ProcessIdentity),
+          redirectServed: facts?.hnsHostname !== undefined,
+        });
         publicIngressProcesses.push({ phase: "public-ingress-process" as const, holder });
       } else if (isNameRecordPhase(evRaw?.phase)) {
-        names.disabled.push({ phase: evRaw.phase, sequence: evRaw.sequence, facts: evRaw.facts });
+        names.names.push({ phase: evRaw.phase, sequence: evRaw.sequence, facts: evRaw.facts });
       }
     }
+  }
+  // The lock is written before the boot folder, so a start can be this early.
+  if (controlLockRaw && controlHolder?.lifetime === "uncertain" && !lockMatched &&
+      await recordedProcess(controlLockRaw.holder as ProcessIdentity, controlLockRaw.bootId) !== "gone") {
+    nameRecords.push({ service: "unverified", ingress: [], names: [] });
   }
 
   const nativeProcesses = [];

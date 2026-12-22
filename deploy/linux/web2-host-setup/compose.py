@@ -137,7 +137,9 @@ class ComposeSteps(Record):
         require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
         saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
             "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
-            "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output)}))
+            "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
+            # The reviewer approved one set of files. A later run only checks it.
+            **({"approved": True} if "provisioned" in self.done else {})}))
         self.host = output
         return saved
 

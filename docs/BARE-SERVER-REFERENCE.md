@@ -687,8 +687,8 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
   "generation": 1,
   "bootstrapArtifactDigest": "<artifactDigest from bootstrap-body.json>",
   "bootstrapSourceDigest": "<sourceDigest from bootstrap-body.json>",
-  "issuedAt": 1800000000000,
-  "expiresAt": 2115360000000,
+  "issuedAt": 1797900000000,
+  "expiresAt": 2113260000000,
   "origin": "https://<hostname>",
   "hostFingerprint": "<measured>",
   "preassignedCommunityKey": "<community key>",
@@ -812,9 +812,9 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
         "signatureChainId": 6343,
         "rpcUrl": "<chain RPC address>",
         "realtimeSpeechUrl": "wss://api.elevenlabs.io/v1/speech-to-text/realtime",
-        "quoteValidFrom": 1800000000,
-        "quoteValidUntil": 2115360000,
-        "cutoff": 2115360000
+        "quoteValidFrom": 1797900000,
+        "quoteValidUntil": 2113260000,
+        "cutoff": 2113260000
       }
     },
     "dance": {

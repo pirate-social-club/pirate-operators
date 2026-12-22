@@ -298,7 +298,7 @@ export async function requireSharedPortAccess() {
  * The shared Caddy must not. Clearing the inheritable and ambient sets leaves
  * an ordinary account with no capability at all after the exec. */
 export const withoutCapabilities = (command: string, args: readonly string[]) =>
-  ["/usr/bin/setpriv", "--inh-caps=-all", "--ambient-caps=-all", "--", command, ...args] as const;
+  ["/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--", command, ...args] as const;
 
 /** A successful loopback response can come from a different process.
  * Intersect the child's live socket descriptors with its namespace's TCP listeners. */

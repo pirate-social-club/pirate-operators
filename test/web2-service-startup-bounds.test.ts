@@ -1850,6 +1850,7 @@ test(
         assert.equal(published, 1, label);
         assert(h.wizardEnsMirror(), label);
         assert.deepEqual(notices, [], label);
+        assert.deepEqual(await h.bootRecords("ens-mirror-enabled"), [{}], label);
       } else {
         // The healthy renewal starts at once, so this wait would show one.
         await new Promise((resolve) => setTimeout(resolve, 250));
@@ -1862,6 +1863,7 @@ test(
           assert.deepEqual(notices, [{ level: "error", event: "ens_mirror_disabled", reason,
             action: "continue_without_ens_mirror" }], label);
           assert.deepEqual(await h.bootRecords("ens-mirror-disabled"), [{ reason }], label);
+          assert.deepEqual(await h.bootRecords("ens-mirror-enabled"), [], label);
         }
       }
       await open.shutdownService();

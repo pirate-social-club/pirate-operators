@@ -87,6 +87,30 @@ const endpoint = (value: unknown) => {
 };
 const fileDigest = async (path: string) => hash(await readFile(path));
 
+/** `<REPLACE...`, `<UPPER_CASE>` or a typed `<MADE_BY_STEP|STRING|...>`. Lower
+ * case markup and comparison signs are ordinary text. */
+const PLACEHOLDER = /<REPLACE|<[A-Z][A-Z0-9_|-]+>|<[A-Z][A-Z0-9_-]*\|[^>]*>/;
+
+/** Refuse a template field that nobody filled in. A signature would make it
+ * permanent. The code names the field in lower case, and never its value. */
+export function refusePlaceholders(value: unknown, path: readonly string[] = []): void {
+  if (typeof value === "string") {
+    if (!PLACEHOLDER.test(value)) return;
+    // Only a fixed code reaches the operator, so an unusual name is shortened
+    // to the part that a code can hold.
+    const names = path.map(name => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase());
+    const odd = names.findIndex(name => !/^[a-z0-9_]{1,40}$/.test(name));
+    const shown = odd < 0 ? names : names.slice(0, odd);
+    while (shown.join("_").length > 60) shown.pop();
+    throw new Error(["host_setup_placeholder_in", ...(shown.length ? shown : ["services"])].join("_"));
+  }
+  if (Array.isArray(value)) value.forEach((item, index) => refusePlaceholders(item, [...path, String(index)]));
+  else if (value !== null && typeof value === "object") for (const [name, item] of Object.entries(value)) {
+    refusePlaceholders(name, path);
+    refusePlaceholders(item, [...path, name]);
+  }
+}
+
 /** Closed shape. A field that the host decides cannot be supplied here. */
 export function hostServices(input: unknown, features: readonly Feature[]) {
   const row = fields(input, ["schema", "chainRpcUrl", "signing", "managedInputsTrust", "enrollment", "deployment",
@@ -204,6 +228,7 @@ export async function composeHost(input: {
   const { facts, identities, issuer, bootstrap } = input;
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
+  refusePlaceholders(input.services);
   const services = hostServices(input.services, facts.features);
   const { row, policy, deployment } = services;
   insist(row.communityId === identities.communityId, "host_setup_services_community_mismatch");
@@ -269,6 +294,8 @@ export async function composeHost(input: {
   const drawing = facts.drawing;
   insist(!drawing || has("rewards"), "host_setup_drawing_sender_requires_rewards");
   insist(Boolean(drawing) === (services.drawingMinimumWei !== undefined), "host_setup_funding_invalid");
+  // The release refuses this too, but only after the host policy is signed.
+  insist(drawing?.drawingWallet.toLowerCase() !== services.controller, "reward_drawing_wallet_role", 409);
   if (has("rewards")) {
     const rewards = fields(row.rewards, ["token", "decimals", "operatorWallet", "payoutWallet", "veryAppId", "rpcUrl", "group"]);
     const group = fields(rewards.group, ["numerator", "denominator", "prizeAtomic", "delayMs", "sealMarginMs"]);
@@ -291,7 +318,8 @@ export async function composeHost(input: {
 
   const ensMirror = await hostEnsMirror({ mirrors: services.mirrors, admissionFile: facts.ensMirrorAdmissionFile,
     admissionSha256: facts.ensMirrorAdmissionSha256,
-    trust: issuer.trust, installationId, origin, communityId: identities.communityId });
+    trust: issuer.trust, installationId, origin, communityId: identities.communityId,
+    sourceHead: bootstrap.sourceHead });
   const release_ = { sourceHead: bootstrap.sourceHead, sourceTree: bootstrap.sourceTree, artifactDigest: bootstrap.artifactDigest,
     sourceDigest: bootstrap.sourceDigest, imageId: bootstrap.imageId };
   const applicationSource = "services/community-application.ts";

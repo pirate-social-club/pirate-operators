@@ -57,7 +57,7 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import { verifySharedBinding } from "./shared-ingress.ts";
+import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import {
   readVerifiedCompletedWeb2Upgrade,
   type VerifiedCompletedWeb2Upgrade,
@@ -339,9 +339,10 @@ export async function validateWeb2PolicyFeatures(
   bootstrap: Web2BootstrapRelease,
   archivePlan?: Buffer,
   redirectLeaf: "required" | "restart" = "required",
-) {
+): Promise<string | undefined> {
+  let redirectFault: string | undefined;
   if (policy.ingress && Object.hasOwn(policy.ingress, "hnsRedirect")) {
-    await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
+    redirectFault = await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
   }
   policyMaintenance(policy);
   validateLiveTarget(policy);
@@ -444,6 +445,23 @@ export async function validateWeb2PolicyFeatures(
       }
     }
   }
+  return redirectFault;
+}
+
+/** An upgrade keeps the redirect that the installed policy already names, so a
+ * faulty leaf switches off only that name, as at a restart. A redirect that the
+ * upgrade adds or changes is a new selection and still needs a sound leaf. */
+export async function validateWeb2SuccessorFeatures(
+  prior: Web2RuntimeBindingPolicy,
+  successor: Web2RuntimeBindingPolicy,
+  bootstrap: Web2BootstrapRelease,
+  archivePlan?: Buffer,
+) {
+  const redirect = successor.ingress?.hnsRedirect;
+  const kept = redirect !== undefined && prior.ingress?.hnsRedirect !== undefined &&
+    canonical(redirect) === canonical(prior.ingress.hnsRedirect);
+  const reason = await validateWeb2PolicyFeatures(successor, bootstrap, archivePlan, kept ? "restart" : "required");
+  if (redirect && reason) reportRedirectDisabled(redirect.hnsHostname, reason);
 }
 /** Apply every opt-in feature the signed policy selects. A fresh binding, an
  * in-place upgrade and the completed-upgrade check share this, so none of them

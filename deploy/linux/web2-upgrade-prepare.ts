@@ -67,7 +67,7 @@ import type {
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
 import {
   optionalWeb2Record,
-  validateWeb2PolicyFeatures,
+  validateWeb2SuccessorFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
@@ -2369,7 +2369,8 @@ export async function prepareWeb2UpgradeCandidate(
     derived.successorBootstrapBody,
     boot.installationId,
   );
-  await validateWeb2PolicyFeatures(
+  await validateWeb2SuccessorFeatures(
+    priorPolicy,
     derived.successorPolicyBody,
     derived.successorBootstrapBody,
     primary.archive.migrationPlanBytes,

@@ -11,6 +11,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Server release | `release_builder` | Six files, listed below, and by another route the digests `shipmentSha256`, `receiverSha256` and `setupSha256` | Step 3 | Built for your features and paths. Ask for one before you rent |
 | Operator tools | `release_builder` | `operator-tools.tar.gz` with `operator-tools.json`, and by another route the archive’s SHA-256 | Step 1 | Built once for each release, from the same commit. It is not signed |
 | Worker file | `release_builder` | One `.json` file and, by another route, its SHA-256 | Step 9 | Not one of the six files. You can also make it yourself from the operator tools, as step 9 shows |
+| Listener archive, for an ENS mirror only | `release_builder` | `site.car` and `receipt.json` for your hostname and community ID, and by another route the `rootCid` and `carSha256` of the receipt | Step 5 | Not one of the six files. Ask for it with the release, because the operator tools cannot build it. See [the ENS mirror](#archive-and-admission-for-an-ens-mirror) |
 | Shared contract record | `reviewer` | `shared-contracts-6343.v1.json`, in `docs/self-hosting/` of the operator tools | Step 2 | Status `verified-live-6343`, read at safe block `38184649` and matched to a real installation. Its values are printed in step 2 |
 | Signing site | `service_operator` | Its HTTPS address, and by another route its `closureSha256` | Step 5 | No release document names a site or its operator. That operator deploys the site from a source checkout, because the operator tools do not hold that command. Ask who runs it before you rent |
 | Registrar | `service_operator` | Its address and revision, the name of its key in Infisical, a grant with room for one more community, and the public funder address | Step 4 | Shared by all communities. Nobody is named to give room to an outside team |
@@ -822,6 +823,60 @@ Do not copy the published value without the independent one, because then the ch
 Where the example shows a text for `policy`, `recognition` or `source`, put the object itself. Use `inputs-trust.json` for `managedInputsTrust`, not the service issuer’s record. `validFrom` is a time in seconds that must be in the past when you run the command, or it is refused. `date +%s` prints the current time, so take 60 less than that. `expiresAt` is exactly `315360000` later. Use the same two dates in the terms below and in `ownerWindow`. The consent text must contain the publicity text word for word. The sample texts only show the form, so the owner writes the real ones. For Live, add the section in [Prepare Live](BARE-SERVER-REFERENCE.md#prepare-live). For Rewards, add the one in [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards).
 
 For an ENS mirror, add `"mirrors": ["<rootCid of the listener receipt>"]`. It takes 1 to 16 CIDs without `ipfs://`, and it must include that `rootCid` when `ensMirrorAdmissionFile` is set.
+
+### Archive and admission for an ENS mirror
+
+Skip this without an ENS mirror. The work has a fixed order.
+
+| Order | Work | Who and where | When |
+| --- | --- | --- | --- |
+| 1 | Build and check the archive with `apps/web/scripts/check-listener-publication.ts` | Release builder, who sends it alongside the shipment | Once the release commit, the hostname and `communityKey` are chosen |
+| 2 | Compare the archive and its receipt with the intended origin, community and release commit | Operator | On receipt, before anything is signed |
+| 3 | Sign the admission with `deploy/linux/web2-ens-mirror-admission-issuer.ts` | Operator, with the administrator on the server | After setup prints `awaiting_services` and before the first run with `services.json` |
+| 4 | Put `rootCid` in `mirrors` and the path in `ensMirrorAdmissionFile`, then run setup | Operator and administrator, steps 5 and 6 | After the admission is signed |
+| 5 | Pin the CID in the Filebase bucket and publish it under the IPNS key | Operator, in the Wizard. Under “Connect your ENS name”, save the name and choose “Publish listener” | When the site is live and the storage token is in place |
+
+Warning: NEVER publish to a production IPNS key for a rehearsal. Use a separate key, key label and bucket token that cannot reach the live name, or install no token. The program cannot know that a site is a rehearsal.
+
+The archive depends only on the release commit, the hostname and the community ID, which is calculated from `communityKey`. All three are known before the release is built, so the release builder makes it and you need no checkout. You receive `site.car` and `receipt.json` outside the shipment folder, because a seventh file there is refused.
+
+Compare them before you sign. `SOURCE_HEAD` is the `sourceHead` of the release, and `SITE_HOSTNAME` and `COMMUNITY_ID` are the values you already use. `ROOT_CID` and `CAR_SHA256` are the values that the release builder sent by another route.
+
+```sh
+printf '%s  site.car\n' "$CAR_SHA256" | sha256sum --check --strict - &&
+  jq -e --arg origin "https://$SITE_HOSTNAME" --arg community "$COMMUNITY_ID" --arg commit "$SOURCE_HEAD" \
+    --arg root "$ROOT_CID" --arg car "$CAR_SHA256" \
+    '.schema == "pirate.listener-offline-check/1" and .canonicalOrigin == $origin and
+     (.expectedCommunityId | ascii_downcase) == ($community | ascii_downcase) and
+     .sourceCommit == $commit and .rootCid == $root and .carSha256 == $car' receipt.json
+```
+
+It must print `site.car: OK` and `true`. Otherwise stop and ask for the right archive. Then send both files to the server over the private route and sign the admission there. `SITE_HOSTNAME` must be set in that shell too. `ENS_RPC` is an HTTPS address for Ethereum, and `KEY_LABEL` and `IPNS_KEY` name the existing IPNS key in the Filebase bucket.
+
+```sh
+. "$HOME/server.env"
+sudo install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
+sudo install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" site.car receipt.json "$KEYS/ens/"
+release_run web2-ens-mirror-admission-issuer.ts --issuer-dir "$KEYS/issuer" \
+  --installation-id "$SITE" --canonical-origin "https://$SITE_HOSTNAME" --receipt "$KEYS/ens/receipt.json" \
+  --car-file "$KEYS/ens/site.car" --rpc-url "$ENS_RPC" --key-label "$KEY_LABEL" --expected-ipns "$IPNS_KEY" \
+  --allow-create false --out "$KEYS/ens/admission.json"
+```
+
+Use that last path as `ensMirrorAdmissionFile` in step 6. Until the policy is signed, setup refuses an archive of another commit and one that is missing, not private or changed. After that, such a fault costs only the mirror and the site still starts.
+
+Neither command uploads or pins anything, and setup does not either. The pin happens in row 5. The service uploads `site.car` to the bucket with the token in `$STATE/wizard/ens-mirror/filebase-ipns.token`, pins its `rootCid` and publishes it under the IPNS key. [Listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes the token file and the renewal.
+
+If the release builder sent no archive, somebody can build it before row 3 from a clean checkout of the release commit. That needs Git, Node 24 and the locked dependencies, installed as in the [builder document](BARE-SERVER-BUILDER.md#build-the-release). `ARCHIVE_DIR` is a new folder and `RECEIPT` a new file, both absolute paths outside the checkout. The archive is `car/site.car` in that folder.
+
+```sh
+cd "$CHECKOUT/apps/web" &&
+  node scripts/check-listener-publication.ts --source-commit "$SOURCE_HEAD" \
+    --canonical-origin "https://$SITE_HOSTNAME" --expected-community-id "$COMMUNITY_ID" \
+    --out-dir "$ARCHIVE_DIR" > "$RECEIPT" &&
+  sha256sum "$ARCHIVE_DIR/car/site.car" &&
+  jq '{sourceCommit, rootCid, carSha256}' "$RECEIPT"
+```
 
 Write the publishing terms now too, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
 

@@ -4,6 +4,7 @@ import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
 import { web2TargetDigest } from "../deploy/linux/web2-runtime-binding.ts";
+import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -11,6 +12,7 @@ import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
 import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
@@ -698,6 +700,54 @@ test("the commitment names the exact ENS admission beside a shared HNS redirect,
     assert.equal(bindingPolicy.ensMirrorAdmissionSha256, SHA(approved));
     assert.deepEqual(bindingPolicy.ingress.hnsRedirect, policy.ingress.hnsRedirect);
   }
+
+  // Setup's next step provisions again, with its own node() and the packaged command.
+  const again = async (cfg: Web2HostProvisionConfig = f.config) => {
+    await writeFile(join(f.privateRoot, "provision.json"), canonical(cfg) + "\n", { mode: 0o600 });
+    const linux = join(import.meta.dirname, "../deploy/linux");
+    return JSON.parse((await promisify(execFile)("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1] + "/web2-host-setup-cli.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+class Machine(m.Host):
+    def tools(self, release): return [sys.argv[2]], Path(sys.argv[1])
+    def identity(self): return {}
+setup = m.Setup(Machine(), {"hostname": "community.example"})
+setup.release, setup.host = Path("/"), Path(sys.argv[3])
+try: print(json.dumps(setup.provision("provision")))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, linux, process.execPath, f.privateRoot])).stdout) as { receipt?: unknown; reason?: string };
+  };
+  const leaf = policy.ingress.hnsRedirect!.tlsCertFile, cert = await readFile(leaf);
+  for (const [name, damage] of Object.entries<() => Promise<unknown>>({
+    "admission path that leads nowhere": async () => undefined,
+    "missing admission": () => rm(file),
+    "another admission": () => put(swapped),
+    "missing leaf": async () => { await put(approved); await rm(leaf); },
+    "damaged leaf": () => writeFile(leaf, "damaged", { mode: 0o600 }),
+    "both missing": async () => { await rm(leaf); await rm(file); },
+  })) {
+    await damage();
+    assert.deepEqual((await again()).receipt, receipt, name);
+  }
+  // Everything else stays as strict as before, also while both names are off.
+  const other = structuredClone(f.config);
+  other.bindingPolicyBody.ensMirrorAdmissionSha256 = SHA(swapped);
+  assert.equal((await again(other)).reason, "web2_provision_ens_mirror_admission_invalid");
+  await put(swapped);
+  await writeFile(leaf, cert, { mode: 0o600 });
+  assert(!(await again(other)).receipt);
+  await assert.rejects(runWeb2HostProvision(join(f.privateRoot, "provision.json"), "provision"), /web2_provision_prior_commitment_mismatch/);
+  await rm(file);
+  await rm(leaf);
+  const exposed = structuredClone(f.config);
+  exposed.directories.wizardDirectory = join(dirname(leaf), "wizard");
+  assert.equal((await again(exposed)).reason, "shared_ingress_tls_exposed");
+  const moved = structuredClone(f.config);
+  moved.rpcTransportUrl = "https://another-rpc.testnet.example";
+  assert(!(await again(moved)).receipt);
+  await writeFile(f.config.tls.upstreamCaFile, "changed");
+  assert.equal((await again()).reason, "web2_provision_tls_digest_mismatch");
 });
 
 test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {

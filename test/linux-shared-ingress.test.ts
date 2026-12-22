@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { chmod, link, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, link, lstat, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { once } from "node:events";
 import { createServer } from "node:net";
@@ -13,8 +13,9 @@ import { hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import {
   publicIngressFrom, retainPublicIngress, startPublicIngress,
 } from "../deploy/linux/public-ingress.ts";
-import { requireSharedPortAccess, verifySharedInputs } from "../deploy/linux/shared-ingress.ts";
+import { requireSharedPortAccess, verifySharedInputs, withoutCapabilities } from "../deploy/linux/shared-ingress.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
+import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 
 function plainRequest(port: number, host: string) {
@@ -280,22 +281,19 @@ test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothin
   }
 });
 
+test("the shared Caddy command cannot gain a privilege again after the exec", async () => {
+  const [command, ...args] = withoutCapabilities("/usr/bin/cat", ["/proc/self/status"]);
+  // A sandbox can set the flag for every process, so also check the command.
+  assert.deepEqual([command, args[0]], ["/usr/bin/setpriv", "--no-new-privs"]);
+  const { stdout } = await promisify(execFile)(command, args);
+  assert.match(stdout, /^NoNewPrivs:\s*1$/m);
+});
+
 // The unit keeps CAP_NET_BIND_SERVICE for a boot whose port floor is high again.
 test("on ports 80 and 443 a low floor serves both names without capabilities, and a raised floor serves Web2 alone", { timeout: 60000 }, async (t) => {
-  const execute = promisify(execFile);
-  const boot = async (floor: number) => JSON.parse((await execute("/usr/bin/unshare", ["--user", "--net", "--mount",
-    "--map-user=" + process.getuid!(), "--map-group=" + process.getgid!(), "--keep-caps", "/bin/sh", "-ec", `
-echo ${floor} > /proc/sys/net/ipv4/ip_unprivileged_port_start
-ip link set lo up
-exec /usr/bin/setpriv --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "$0" "$@"`,
-    process.execPath, ...process.execArgv.filter(flag => !flag.startsWith("--test")), join(import.meta.dirname, "fixtures/shared-ingress-low-ports.ts"),
-  ], { timeout: 30000, maxBuffer: 2 ** 22 })).stdout);
-  try {
-    await execute("/usr/bin/unshare", ["--user", "--net", "--mount", "--map-user=" + process.getuid!(), "--keep-caps", "/bin/sh", "-ec",
-      "test -w /proc/sys/net/ipv4/ip_unprivileged_port_start && ip link set lo up && command -v setpriv"]);
-  } catch {
-    return t.skip("this host does not allow a private network namespace");
-  }
+  const run = await lowPortNamespace(t, 30000);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  const boot = (floor: number) => run(floor, join(import.meta.dirname, "fixtures/shared-ingress-low-ports.ts"));
   const none = "0".repeat(16), bind = "0000000000000400";
   const all = (value: string) => ({ CapInh: value, CapPrm: value, CapEff: value, CapAmb: value });
   const both = { floor: 80, offered: "DNS:club.18p", service: all(bind), caddy: all(none), disabled: [] };
@@ -474,12 +472,28 @@ test("a faulty redirect leaf never stops Web2 at a restart, and a repaired one s
     await swap(h.tlsKeyFile, async () => writeFile(h.tlsKeyFile, await readFile(other.tlsKeyFile), { mode: 0o600 }),
       "another key", /^shared_ingress_key_mismatch$/);
     for (const [path, mode, fault, reason] of [
-      [h.tlsKeyFile, 0o644, "exposed key", /^backend_private_file_required$/], [h.tlsKeyFile, 0o000, "unreadable key", /^EACCES$/],
-      [h.tlsCertFile, 0o000, "unreadable certificate", /^EACCES$/], [dir, 0o755, "exposed directory", /^backend_private_directory_required$/],
+      [h.tlsKeyFile, 0o644, "exposed key", /^backend_private_file_required$/],
+      [dir, 0o755, "exposed directory", /^backend_private_directory_required$/],
     ] as const) {
       await chmod(path, mode);
       await degraded(fault, reason, h);
       await chmod(path, path === dir ? 0o700 : 0o600);
+    }
+    // Root can read a mode-000 file. Give each file a foreign owner there.
+    for (const [path, label, wrongOwner] of [
+      [h.tlsKeyFile, "key", /^backend_private_file_required$/],
+      [h.tlsCertFile, "certificate", /^hns_tls_cert_file_invalid$/],
+    ] as const) {
+      if (process.getuid!() === 0) {
+        const { uid, gid } = await lstat(path);
+        await chown(path, 65534, gid);
+        try { await degraded("foreign " + label, wrongOwner, h); }
+        finally { await chown(path, uid, gid); }
+      } else {
+        await chmod(path, 0o000);
+        try { await degraded("unreadable " + label, /^EACCES$/, h); }
+        finally { await chmod(path, 0o600); }
+      }
     }
     // These differ in the signed selection, so each has its own configuration.
     await degraded("pin mismatch", /^hns_tls_spki_pin_mismatch$/, { ...h, allowedSpkiSha256: other.allowedSpkiSha256 }, "pin");

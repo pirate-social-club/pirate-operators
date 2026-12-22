@@ -5,6 +5,9 @@
 // 3. An unsafe admission file is found only after the host has signed.
 // 4. The reviewer cannot see which IPNS key this host would publish to.
 // 5. Reusing an IPNS key creates another one or needs an Ethereum call.
+// 6. The policy is signed for an archive of another commit, or for one that is
+//    lost, unsafe or changed. The first publication would find that out.
+// 7. That check runs again after signing, so a lost archive stops the site too.
 // Every name, key, token and archive here is invented. Nothing uses a network.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -22,7 +25,7 @@ import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { issueWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror-admission-issuer.ts";
-import { openProductionWeb2EnsMirror } from "../deploy/linux/web2-ens-mirror.ts";
+import { openProductionWeb2EnsMirror, openWeb2EnsMirrorOrDisable } from "../deploy/linux/web2-ens-mirror.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
@@ -88,9 +91,9 @@ async function site(t: TestContext) {
   const rootCid = await cid("checked listener"), car = "invented archive";
   await writeFile(at("keys/ens/site.car"), car, { mode: 0o600 });
   /** The stock issuer signs it on the host, as the operator does at awaiting_services. */
-  const admit = async (name: string, change: { community?: string; installationId?: string } = {}) => {
+  const admit = async (name: string, change: { community?: string; installationId?: string; sourceCommit?: string } = {}) => {
     const receipt = { schema: "pirate.listener-offline-check/1", canonicalOrigin: origin,
-      expectedCommunityId: change.community ?? identities.communityId, sourceCommit: "c".repeat(40), rootCid,
+      expectedCommunityId: change.community ?? identities.communityId, sourceCommit: change.sourceCommit ?? bootstrap.sourceHead, rootCid,
       carSha256: createHash("sha256").update(car).digest("hex"), releaseManifestSha256: "d".repeat(64) };
     await put("receipt.json", receipt);
     await issueWeb2EnsMirrorAdmission({ issuerDir: at("keys/issuer"), installationId: change.installationId ?? installationId,
@@ -258,6 +261,85 @@ test("the first signed policy renews an existing IPNS key from day one with no E
   assert.deepEqual(await without.mirror.renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
 });
 
+test("an archive of another commit, or a lost, unsafe or changed one, is refused until the policy is signed and never after", async t => {
+  const { at, compose, admit, issuer, identities, rootCid } = await site(t);
+  const mirrors = [rootCid], car = at("keys/ens/site.car"), bytes = await readFile(car);
+  const ensMirrorAdmissionFile = await admit("admission.json");
+  const restore = async () => {
+    await rm(car, { recursive: true, force: true });
+    await writeFile(car, bytes, { mode: 0o600 });
+  };
+  const faults: [string, string, () => Promise<unknown>][] = [
+    ["missing", "host_setup_ens_mirror_archive_missing", () => rm(car)],
+    ["a link", "host_setup_ens_mirror_archive_unreadable", async () => {
+      await rename(car, at("keys/ens/real.car"));
+      await symlink(at("keys/ens/real.car"), car);
+    }],
+    ["a folder", "host_setup_ens_mirror_archive_unreadable", async () => { await rm(car); await mkdir(car, { mode: 0o700 }); }],
+    ["readable by others", "host_setup_ens_mirror_archive_unreadable", () => chmod(car, 0o644)],
+    ["changed", "host_setup_ens_mirror_archive_digest_mismatch", () => writeFile(car, "Invented archive")],
+  ];
+  /** The same request again, as setup sends it on every run. */
+  const again = () => runHostCompose("compose", at("request.json"));
+
+  await t.test("another commit is refused", async () => {
+    const other = await admit("other-commit.json", { sourceCommit: "c".repeat(40) });
+    await assert.rejects(compose({ mirrors }, { ensMirrorAdmissionFile: other }), { message: "host_setup_ens_mirror_source_commit_mismatch" });
+  });
+  for (const [label, message, damage] of faults) await t.test(`an archive that is ${label} is refused`, async () => {
+    await restore();
+    await damage();
+    await assert.rejects(compose({ mirrors }, { ensMirrorAdmissionFile }), { message });
+    await assert.rejects(readFile(join(JSON.parse(await readFile(at("request.json"), "utf8")).output, "receipt.json")), { code: "ENOENT" });
+  });
+  await t.test("the release's own archive is accepted", async () => {
+    await restore();
+    const { review } = await compose({ mirrors }, { ensMirrorAdmissionFile });
+    assert.equal((review.ensMirror as { rootCid: string }).rootCid, rootCid);
+  });
+  for (const [label, message, damage] of faults) await t.test(`an archive that is ${label} during review is refused`, async () => {
+    await restore();
+    const { review } = await compose({ mirrors }, { ensMirrorAdmissionFile });
+    assert.deepEqual((await again() as { review: unknown }).review, review);
+    await damage();
+    await assert.rejects(again(), { message });
+  });
+  await t.test("after signing the finished set is reused without the archive or the admission", async () => {
+    await restore();
+    const { review, provision } = await compose({ mirrors }, { ensMirrorAdmissionFile });
+    await mkdir(at("keys/signed"), { mode: 0o700 });
+    await writeFile(at("keys/signed/binding-policy.json"), "{}", { mode: 0o600 });
+    for (const [label, , damage] of faults) {
+      await restore();
+      await damage();
+      assert.deepEqual((await again() as { review: unknown }).review, review, label);
+    }
+    // A start opens the mirror or switches it off. Neither fault is thrown.
+    await restore();
+    await rm(car);
+    const records: unknown[] = [];
+    const start = () => openWeb2EnsMirrorOrDisable({
+      wizardDirectory: provision.directories.wizardDirectory, admissionFile: provision.ensMirrorAdmissionFile!, trust: issuer.trust,
+      installationId, bindingPolicy: provision.bindingPolicyBody as Web2RuntimeBindingPolicy,
+      canonicalIngress: { port: 443, caFile: provision.tls.canonicalIngressCaFile },
+      lease: { async assertHeld() {}, async record(...row: unknown[]) { records.push(row); } } as unknown as OperationLease,
+      fetcher: async () => assert.fail("nothing is published"),
+      clientBootstrapTransport: async () => assert.fail("nothing is read"),
+    });
+    const mirror = await start(), selection = { communityId: identities.communityId, origin };
+    assert(mirror);
+    assert.deepEqual(records, [["ens-mirror-enabled", {}]]);
+    await writeFile(at("state/wizard/ens-mirror/filebase-ipns.token"), "invented-token", { mode: 0o600 });
+    await mirror.act("ens-select", { ens }, selection);
+    await assert.rejects(mirror.act("ens-publish", { confirmPublish: true, expectedEns: ens, expectedRootCid: rootCid,
+      expectedCarSha256: hash(bytes) }, selection), { code: "ENOENT" });
+    await rm(ensMirrorAdmissionFile);
+    assert.deepEqual((await again() as { review: unknown }).review, review);
+    assert.equal(await start(), undefined);
+    assert.deepEqual(records, [["ens-mirror-enabled", {}], ["ens-mirror-disabled", { reason: "ENOENT" }]]);
+  });
+});
+
 // One choices file and one services file can select both names. Ways it can fail:
 // 1. One selection hides or changes the other on its way to the signed policy.
 // 2. The digest is not that of the file, or a later swap is accepted.
@@ -319,4 +401,73 @@ except m.Stop as stop: print(json.dumps(stop.report))
   await mkdir(request.output, { recursive: true, mode: 0o700 });
   await writeFile(join(request.output, "provision.json"), JSON.stringify(provision), { mode: 0o600 });
   assert.equal((await step({ ...prepared, provisioned: true })).output, request.output);
+});
+
+// A second run after provisioning. Ways it can fail:
+// 1. A lost or damaged file of an optional name stops the setup of the site.
+// 2. The files are composed again, so they are not the ones that were approved.
+// 3. Changed services or choices pass because the host is already provisioned.
+test("after provisioning, a repeated run keeps the approved files without either name's file and still refuses other inputs", async t => {
+  const { at, admit, issuer, rootCid, bootstrap, identities } = await site(t);
+  const id = installationId, setup = `setup/${id}`;
+  for (const name of [`${setup}/requests`, `${setup}/public`, `${setup}/inbox`, "keys/redirect"]) await mkdir(at(name), { recursive: true, mode: 0o700 });
+  const redirect = await createRedirectLeaf(at("keys/redirect"), "club.18p"), ensMirrorAdmissionFile = await admit("admission.json");
+  await writeFile(at("state/inputs/ingress-ca.pem"), "ca");
+  await writeFile(at(`${setup}/public/identities.json`), await readFile(at("public/identities.json")), { mode: 0o600 });
+  await writeFile(at(`${setup}/inbox/bootstrap-body.json`), JSON.stringify(bootstrap), { mode: 0o600 });
+  const choose = async (name: string, services: object, chosen: object = {}) => {
+    await writeFile(at(name + "-services.json"), JSON.stringify({ ...await hostServicesFixture(identities.communityId, []), mirrors: [rootCid], ...services }));
+    await writeFile(at(name + ".json"), JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname, serverIpv4: "203.0.113.10", features: [],
+      shipment: { directory: at("."), sha256: "0".repeat(64) }, hnsHostname: "club.18p", ensMirrorAdmissionFile,
+      services: { file: at(name + "-services.json"), sha256: hash(await readFile(at(name + "-services.json"))) }, ...chosen }));
+  };
+  await choose("choices", {});
+  await choose("changed", { notice: "Another notice" });
+  await choose("redirect-only", {}, { ensMirrorAdmissionFile: undefined });
+  /** The shipped compose step, its own node() and the packaged command. Only the machine is a stand-in. */
+  const step = async (done: object = {}, choices = "choices") => JSON.parse((await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base = Path(sys.argv[3])
+class Machine(m.Host):
+    setup, keys, docker = base / "setup", base / "keys", str(base / "bin/docker")
+    def tools(self, release): return [sys.argv[4]], Path(sys.argv[1]).parent
+    def identity(self): return {}
+    def own(self, path): pass
+try:
+    setup = m.Setup(Machine(), m.load_choices(sys.argv[2]))
+    setup.done = {"verify": {"release": str(base / "release"), "plans": str(base / "state/plans")}, "caddy": str(base / "bin/caddy"),
+                  "tools": str(base / "tools"), "engine": {"daemonId": "ENGINE"}, "measure": {"network": "n" * 64, "config": {"User": "1000:1000"}},
+                  **json.loads(sys.argv[5])}
+    setup.place(setup.done["verify"])
+    print(json.dumps({"saved": setup.compose(), "host": str(setup.host)}))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, program, at(choices + ".json"), at("."), process.execPath, JSON.stringify({ issuer: { issuerDigest: issuer.issuerDigest, trust: issuer.trust },
+    identities: { redirect: { tls: redirect, records: redirectRecords(redirect, "203.0.113.10") } }, ...done })])).stdout) as
+    { saved: { files: Record<string, string> }; host: string; error?: string; reason?: string };
+
+  // The first composition is strict about both files.
+  const leaf = await readFile(redirect.tlsCertFile), admission = await readFile(ensMirrorAdmissionFile);
+  await rm(redirect.tlsCertFile);
+  assert.equal((await step()).error, "command_failed");
+  await writeFile(redirect.tlsCertFile, leaf, { mode: 0o600 });
+  await rm(ensMirrorAdmissionFile);
+  assert.deepEqual(await step(), { error: "host_setup_ens_mirror_admission_missing" });
+  await writeFile(ensMirrorAdmissionFile, admission, { mode: 0o600 });
+  const first = await step();
+  assert.equal(hash(await readFile(join(first.host, "provision.json"))), first.saved.files["provision.json"]);
+
+  const provisioned = { prepare: { host: first.host }, provisioned: true };
+  await rm(redirect.tlsCertFile);
+  await rm(ensMirrorAdmissionFile);
+  assert.deepEqual(await step(provisioned), first);
+  assert.deepEqual(await step(provisioned, "changed"), { error: "inputs_changed_after_prepare" });
+  // A lost approved set is refused. Composing it again would give it a new time
+  // window. Both names are sound here, so only that rule can refuse.
+  await writeFile(redirect.tlsCertFile, leaf, { mode: 0o600 });
+  await writeFile(ensMirrorAdmissionFile, admission, { mode: 0o600 });
+  const { host } = await step({}, "redirect-only");
+  await rm(host, { recursive: true });
+  assert.equal((await step({ prepare: { host }, provisioned: true }, "redirect-only")).reason, "host_setup_approved_files_missing");
 });

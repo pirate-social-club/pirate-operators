@@ -101,6 +101,26 @@ export function validateWeb2EnsMirrorAdmission(
   };
 }
 
+/** The private archive that an admission names, with the bytes it was checked
+ * for. Setup reads it before the host signs, and publication reads it again. */
+export async function readAdmittedCar(
+  admission: Pick<Web2EnsMirrorAdmission, "carFile" | "receipt">,
+): Promise<Uint8Array> {
+  const handle = await privateFile(admission.carFile, MAX_CAR_BYTES);
+  try {
+    const bytes = await handle.readFile();
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    insist(
+      digest === admission.receipt.carSha256,
+      "ens_mirror_car_digest_mismatch",
+      409,
+    );
+    return new Uint8Array(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readSignedWeb2EnsMirrorAdmission(input: {
   admissionFile: string;
   optional: boolean;
@@ -310,19 +330,7 @@ export async function openProductionWeb2EnsMirror(input: {
       receipt: admission.receipt,
       async loadCar() {
         await input.lease.assertHeld();
-        const handle = await privateFile(admission.carFile, MAX_CAR_BYTES);
-        try {
-          const bytes = await handle.readFile();
-          const digest = createHash("sha256").update(bytes).digest("hex");
-          insist(
-            digest === admission.receipt.carSha256,
-            "ens_mirror_car_digest_mismatch",
-            409,
-          );
-          return new Uint8Array(bytes);
-        } finally {
-          await handle.close();
-        }
+        return readAdmittedCar(admission);
       },
     },
     ensConfig: admission.ensConfig,
@@ -385,8 +393,9 @@ function ensMirrorFaultReason(error: unknown): string {
 export async function openWeb2EnsMirrorOrDisable(
   input: Parameters<typeof openProductionWeb2EnsMirror>[0],
 ): Promise<Web2EnsMirrorSetup | undefined> {
+  let setup: Web2EnsMirrorSetup | undefined;
   try {
-    return await openProductionWeb2EnsMirror(input);
+    setup = await openProductionWeb2EnsMirror(input);
   } catch (error) {
     await input.lease.assertHeld();
     const reason = ensMirrorFaultReason(error);
@@ -396,6 +405,10 @@ export async function openWeb2EnsMirrorOrDisable(
     await input.lease.record("ens-mirror-disabled", { reason }).catch(() => input.lease.assertHeld());
     return undefined;
   }
+  // An inspector that may not look into this process needs a positive record.
+  // Without it the inspection says unknown, never enabled.
+  if (setup) await input.lease.record("ens-mirror-enabled", {}).catch(() => input.lease.assertHeld());
+  return setup;
 }
 
 export interface CommunityPackageEnsMirror {

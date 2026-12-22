@@ -53,7 +53,7 @@ Check with `cat /proc/sys/net/ipv4/ip_unprivileged_port_start`. Confirm
 `getcap "$PIRATE_CADDY_BINARY"` succeeds with no output for the exact
 executable. The service can hold `CAP_NET_BIND_SERVICE` for a start without the
 redirect. The launcher starts the shared Caddy through `/usr/bin/setpriv`,
-which clears the inheritable and ambient sets, and then checks that `CapInh`,
+which clears the inheritable and ambient sets and sets `no_new_privs`, and then checks that `CapInh`,
 `CapPrm`, `CapEff` and `CapAmb` are all zero. It does not inspect file
 attributes or change any sysctl.
 Lowering the threshold affects every process in that namespace. Review
@@ -135,7 +135,7 @@ startup cutoff. An expired or damaged manual leaf disables only the redirect at
 the next start. Web2 starts from a second retained file,
 `<configurationFile>.web2-only-<selection digest>`, and the service journal gets
 one JSON line with `"event":"hns_redirect_disabled"` and a fixed reason. Alert on
-that line. The host inspection shows the same under `names.hnsRedirect`. Upgrade preparation still refuses a faulty leaf before any stop.
+that line. The host inspection shows the same under `names.hnsRedirect`. An upgrade that keeps the installed redirect reports the same line and continues, also when it resumes after an interruption. A redirect that differs from the installed one still needs a sound leaf before any stop.
 There is no running expiry watchdog, automatic Handshake renewal, hot reload
 or supported in-place pin change in this slice.
 

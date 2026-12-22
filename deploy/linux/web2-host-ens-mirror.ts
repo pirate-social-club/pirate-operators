@@ -1,11 +1,12 @@
 /** The optional ENS mirror of a first installation. The operator's public
  * services file lists the archives that the site names as mirrors. The choices
- * name the host-signed admission file. Both are checked before the host signs
- * its policy. Nothing here reads a storage token, publishes or uses a chain. */
+ * name the host-signed admission file. Both, and the archive that the admission
+ * names, are checked before the host signs its policy, and not after. Nothing
+ * here reads a storage token, publishes or uses a chain. */
 import { canonicalBareCid } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { insist } from "../../packages/community/common.ts";
 import type { TrustAnchor } from "./installed-records.ts";
-import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
+import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 
 /** What the reviewer compares, above all the IPNS key this host may publish to. */
 export interface HostEnsMirror {
@@ -21,6 +22,8 @@ export function hostMirrors(value: unknown): string[] {
 
 export async function hostEnsMirror(input: {
   mirrors?: string[]; admissionFile?: string; admissionSha256?: string; trust: TrustAnchor; installationId: string; origin: string; communityId: string;
+  /** The commit of the release that this policy starts. */
+  sourceHead: string;
 }): Promise<HostEnsMirror | undefined> {
   const { mirrors, admissionFile, admissionSha256 } = input;
   // Setup measured the bytes. The signed policy and the reviewer name them.
@@ -35,6 +38,11 @@ export async function hostEnsMirror(input: {
   // Daily renewal requires the site to name this archive. A list without it
   // would let the key expire until an upgrade adds it.
   insist(mirrors !== undefined && mirrors.includes(receipt.rootCid), "host_setup_ens_mirror_root_not_listed");
+  insist(receipt.sourceCommit === input.sourceHead, "host_setup_ens_mirror_source_commit_mismatch");
+  await readAdmittedCar(admission).catch((error: NodeJS.ErrnoException) => {
+    throw new Error("host_setup_ens_mirror_archive_" + (error.code === "ENOENT" ? "missing"
+      : error.message === "ens_mirror_car_digest_mismatch" ? "digest_mismatch" : "unreadable"), { cause: error });
+  });
   const { keyLabel, expectedIpns, allowCreate } = ensConfig;
   return { mirrors, admissionFile, admissionSha256, rootCid: receipt.rootCid, keyLabel, ...(expectedIpns ? { expectedIpns } : {}), allowCreate };
 }
