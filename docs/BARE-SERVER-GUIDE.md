@@ -52,7 +52,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Value | Rule or example | Who chooses |
 | --- | --- | --- |
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
-| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.18p`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
+| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
 | Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
@@ -384,7 +384,7 @@ A community with a Handshake or ENS name can add two more fields here. Leave bot
 
 | Optional field | Meaning |
 | --- | --- |
-| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
 | `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
 
 ### Open the low ports for a Handshake name
