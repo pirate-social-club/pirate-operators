@@ -99,6 +99,10 @@ const closingWait = (resends: number) => SOC_QUIET_MS * 2 ** Math.max(0, resends
 // After that, only look for a late arrival, this often, until the replay expires.
 const STOPPED_READ_MS = 600_000;
 const SOC_OUTSTANDING = "swarm_paid_soc_outstanding";
+// Saved together with a paid playlist's first slot, and replaced just before
+// its first feed POST. Only this mark proves that nothing was sent. A row
+// without it may have been sent and refused, or come from an older release.
+const SOC_UNSENT = "swarm_paid_soc_unsent";
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
@@ -253,6 +257,20 @@ function pastConfirmedSlots(index: FeedIndex, rows: readonly EventRow[]) {
       index = new FeedIndex(row.feedIndex).next();
   }
   return index;
+}
+/** The slot after the last confirmed playlist, if the journal alone shows that it is free. Every feed
+ * write saves its slot first, so a saved slot that is not confirmed may already be public. Any doubt
+ * returns nothing, and the caller searches the feed. */
+function journaledNextSlot(rows: readonly EventRow[], state: PublicationRow) {
+  if (state.finalSequence !== undefined || state.finalFeedIndex !== undefined) return undefined;
+  let last = "";
+  for (const row of rows) {
+    if (row.kind !== "playlist" || !row.feedIndex) continue;
+    // Saved indexes are fixed-width lowercase hex, so they sort as text.
+    if (row.status !== "confirmed" || !/^[0-9a-f]{16}$/.test(row.feedIndex) || row.feedIndex <= last) return undefined;
+    last = row.feedIndex;
+  }
+  return last ? new FeedIndex(last).next() : undefined;
 }
 function playlistMediaPaths(text: string) {
   const paths = new Set<string>();
@@ -778,8 +796,10 @@ export function createSwarmLiveTransport(
   }
   async function markUploading(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     const fence = workerFence(broadcast, runtime);
+    // Another try does not change whether the saved slot was ever sent to.
     const marked = await db.prepare(
-      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1, error=NULL
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1,
+         error=CASE WHEN feed_index IS NOT NULL AND error='${SOC_UNSENT}' THEN error ELSE NULL END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status IN ('pending','uploading')${fence.sql}`,
     ).bind(broadcast.communityId, broadcast.id, row.sequence, ...fence.args).run();
     if ((runtime.slice || "paidOwner" in config) && !marked.meta.changes) throw new Error(LEASE_LOST);
@@ -806,10 +826,13 @@ export function createSwarmLiveTransport(
   }
   async function setPlaylistIntent(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number, feedIndex: string, payloadSha256: string, fileReference?: string) {
     const fence = workerFence(broadcast, runtime);
+    // Only a paid row's first slot is known to be unsent.
     const saved = await db.prepare(
-      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?)
+      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?),
+         error=CASE WHEN ? AND feed_index IS NULL THEN '${SOC_UNSENT}' ELSE error END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
-    ).bind(feedIndex, payloadSha256, fileReference ?? null, broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
+    ).bind(feedIndex, payloadSha256, fileReference ?? null, "paidOwner" in config ? 1 : 0,
+      broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
     // Another publisher settled this row. Never write a slot the journal does not hold.
     if (!saved.meta.changes) throw new Error(LEASE_LOST);
   }
@@ -1026,10 +1049,13 @@ export function createSwarmLiveTransport(
         const indirect = rewrittenBytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES;
         const paidPointer = indirect && "paidOwner" in config;
         const savedIndex = current.feedIndex;
+        const unsent = "paidOwner" in config && (!savedIndex || current.error === SOC_UNSENT);
         const selectSlot = async () => {
           const writer = writerFor(state, runtime);
+          // A search can outlast this turn, and the next turn would start it again.
           const index = savedIndex ? new FeedIndex(savedIndex)
-            : pastConfirmedSlots(await nextFeedIndex(writer), rows);
+            : ("paidOwner" in config ? journaledNextSlot(rows, state) : undefined)
+              ?? pastConfirmedSlots(await nextFeedIndex(writer), rows);
           return { writer, index };
         };
         const selected = paidPointer ? await selectSlot() : undefined;
@@ -1056,7 +1082,9 @@ export function createSwarmLiveTransport(
         await setPlaylistIntent(broadcast, runtime, current.sequence, indexHex, payloadHash,
           paidPointer ? playlistReference : undefined);
         if (paidPointer && intakeClosed(runtime)) return;
-        if (current.feedIndex) {
+        // Proving a slot empty can be as slow as a search. Skip it only for a
+        // row that is marked as never sent.
+        if (current.feedIndex && !unsent) {
           const existing = await payloadState(writer, indexHex, payloadHash);
           if (existing === "match") {
             if (closed || !(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
@@ -1087,8 +1115,8 @@ export function createSwarmLiveTransport(
           // Write ahead of the network handoff, including on cold recovery.
           // A lost D1 reply must not fall through to the generic row reset.
           protectedSlot = true;
-          const armed = outstandingMarker();
-          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, null, armed);
+          const armed = outstandingMarker(), before = unsent ? SOC_UNSENT : null;
+          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, before, armed);
           let handedOff = false;
           try {
             requestIO(runtime);
@@ -1104,7 +1132,7 @@ export function createSwarmLiveTransport(
             const rejected = typeof status === "number" &&
               [400, 401, 403, 404, 409, 413, 416, 429, 503].includes(status);
             if (handedOff && !rejected) return;
-            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, null);
+            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, handedOff ? null : before);
             protectedSlot = false;
             throw error;
           }
