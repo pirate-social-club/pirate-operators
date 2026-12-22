@@ -1,16 +1,17 @@
 // The Handshake name on online Status. It comes from the signed policy, so it
-// is only shown here. "Redirect running" is the server's report about itself:
-// it does not prove the records or that visitors reach the name.
+// is only shown here. The redirect line is the server's report about itself: it
+// does not prove the records or that visitors reach the name.
 import { For, Show } from "solid-js";
 import { Button, IconGlobe } from "../design-system.ts";
 import { RecordRow } from "./setup-pages.tsx";
 import { SetupHeading, SetupShell } from "./setup-shell.tsx";
 
-const RUNNING = "Redirect running";
+const redirectText = (running: boolean | undefined) =>
+  running === undefined ? undefined : running ? "Redirect running" : "Redirect not running";
 
 export interface HandshakeNameProps {
   name: string;
-  /** True only while the running site serves the redirect. */
+  /** Whether the running site serves the redirect. Omit while not known. */
   redirectRunning?: boolean;
 }
 
@@ -26,8 +27,8 @@ export function HandshakeRow(props: HandshakeNameProps & { onOpen?: () => void }
       </span>
       <div class="min-w-0 flex-1">
         <p class="text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
-        <Show when={props.redirectRunning}>
-          <p class="text-sm leading-5 text-muted-foreground">{RUNNING}</p>
+        <Show when={redirectText(props.redirectRunning)}>
+          {(text) => <p class="text-sm leading-5 text-muted-foreground">{text()}</p>}
         </Show>
       </div>
       <Button aria-label={`Records for ${props.name}`} onClick={props.onOpen} size="sm" variant="outline">
@@ -58,8 +59,8 @@ export function HandshakePage(
           title="Handshake records"
         />
       </div>
-      <Show when={props.redirectRunning}>
-        <p class="text-base leading-6 text-muted-foreground">{RUNNING}</p>
+      <Show when={redirectText(props.redirectRunning)}>
+        {(text) => <p class="text-base leading-6 text-muted-foreground">{text()}</p>}
       </Show>
       <div class="flex flex-col gap-5">
         <For each={props.records}>
