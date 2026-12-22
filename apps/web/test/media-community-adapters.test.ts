@@ -121,7 +121,10 @@ function server() {
     master = false,
     sealed = false,
     phase = "admission",
-    foreign = false;
+    foreign = false,
+    uploadId = submissionId,
+    listed = true,
+    clearing = false;
   const stems: Record<
     string,
     { slot: string; state: string; sha256: string; byteLength: number }
@@ -147,24 +150,42 @@ function server() {
     });
     if (path === "/api/uploads" && method === "POST") {
       reserved = true;
-      return Response.json({ submissionId, postId, state: "reserved" });
+      return Response.json({ submissionId: uploadId, postId, state: "reserved" });
     }
     if (path === "/api/uploads")
       return Response.json({
-        uploads: reserved
+        uploads: reserved && listed
           ? [
               {
-                submissionId,
+                submissionId: uploadId,
                 postId,
                 title: "Fixture song",
-                state: sealed ? phase : master ? "uploaded" : "reserved",
+                state: sealed
+                  ? phase
+                  : clearing
+                    ? "uploading"
+                    : master
+                      ? "uploaded"
+                      : "reserved",
                 jobId: sealed ? jobId : null,
               },
             ]
           : [],
       });
+    if (/^\/api\/uploads\/[^/]+$/.test(path)) {
+      assert.equal(method, "GET");
+      return reserved && path.endsWith("/" + uploadId)
+        ? Response.json({
+            submissionId: uploadId,
+            postId,
+            state: sealed ? "sealed" : master ? "uploaded" : "reserved",
+          })
+        : Response.json({ error: "submission_not_found" }, { status: 404 });
+    }
     if (path.endsWith("/audio")) {
       assert.equal(method, "PUT");
+      if (clearing)
+        return Response.json({ error: "upload_in_progress" }, { status: 409 });
       master = true;
       return Response.json({ uploaded: true });
     }
@@ -192,7 +213,7 @@ function server() {
       return Response.json({
         schema: "pirate.publication-job-view/1",
         jobId,
-        submissionId,
+        submissionId: uploadId,
         postId: foreign ? "0x" + "9".repeat(64) : postId,
         phase,
         errorCode: phase === "uncertain" ? "external_result_uncertain" : null,
@@ -243,6 +264,21 @@ function server() {
     },
     foreign() {
       foreign = true;
+    },
+    /** Twenty newer uploads push this one off the list. */
+    unlist() {
+      listed = false;
+    },
+    /** A sweep has taken the upload over and is deleting its files. */
+    clear() {
+      clearing = true;
+      for (const slot of Object.keys(stems)) delete stems[slot];
+    },
+    /** The upload is gone. The next reservation makes another one. */
+    expire() {
+      reserved = master = sealed = clearing = false;
+      for (const slot of Object.keys(stems)) delete stems[slot];
+      uploadId = "44444444-4444-4444-8444-444444444444";
     },
   };
 }
@@ -398,6 +434,134 @@ for (const lost of ["reserve", "audio", "seal"] as const)
       owner.dispose();
     },
   );
+
+// An upload that was never sent for publishing is deleted after a week. A song
+// saved in this browser must then be uploaded again, and only then:
+// - a read that fails, or another refusal, forgets nothing;
+// - a missing row on the list, which holds only the latest twenty, proves nothing;
+// - a song that was sent for publishing is never forgotten.
+type Answer = ((path: string) => Response | undefined) | undefined;
+async function savedSong() {
+  const current = context(),
+    owner = captureCommunityOwner(() => current),
+    saved = memory(),
+    api = server();
+  let fail: Answer;
+  const open = () =>
+    new CommunitySongController({
+      owner,
+      store: saved.store,
+      http: communityHttp(owner, async (url, init) => {
+        const reply = fail?.(String(url));
+        return reply ?? api.transport(url, init);
+      }),
+    });
+  await open().prepare(input());
+  return {
+    owner,
+    saved,
+    api,
+    open,
+    answer(next: Answer) {
+      fail = next;
+    },
+    sent: (path: string, method = "POST") =>
+      api.calls.filter((call) => call.method === method && call.path.endsWith(path)),
+  };
+}
+const itemPath = "/api/uploads/" + submissionId;
+
+for (const reopened of [true, false])
+  test(
+    `a saved song whose upload has expired is uploaded once more and published once (${reopened ? "after a reload" : "in the open form"})`,
+    { timeout: 4000 },
+    async () => {
+      const f = await savedSong(),
+        first = f.saved.value()!;
+      f.api.expire();
+      const controller = f.open();
+      if (reopened) {
+        await controller.restore();
+        const kept = f.saved.value()!;
+        assert.equal(kept.submissionId, undefined);
+        assert.equal(kept.postId, undefined);
+        assert.equal(kept.master, false);
+        assert.deepEqual(kept.stems, { instrumental: false, vocals: false });
+        assert.equal(kept.requestId, first.requestId);
+        assert.equal(kept.body.title, first.body.title);
+        assert.equal(kept.files.audio, first.files.audio);
+        assert.equal(f.sent("/api/uploads").length, 1, "a reload sends nothing");
+      }
+      assert.equal((await controller.publish()).status, "processing");
+      const reservations = f.sent("/api/uploads");
+      assert.equal(reservations.length, 2);
+      assert.equal(reservations[1].key, first.requestId);
+      assert.equal(reservations[1].body, reservations[0].body);
+      assert.notEqual(f.saved.value()!.submissionId, first.submissionId);
+      assert.equal(f.sent("/audio", "PUT").length, 2);
+      assert.equal(f.sent("/seal").length, 1);
+      f.api.phase("published");
+      assert.equal((await controller.observe()).status, "published");
+      f.owner.dispose();
+    },
+  );
+
+for (const [name, reply] of [
+  ["a server error", () => Response.json({ error: "internal_error" }, { status: 500 })],
+  ["a lost session", () => Response.json({ error: "session_required" }, { status: 401 })],
+  ["another 404", () => Response.json({ error: "not_found" }, { status: 404 })],
+  [
+    "a network error",
+    () => {
+      throw new TypeError("fixture network");
+    },
+  ],
+] as const)
+  test(`${name} on the read of a missing upload forgets nothing`, { timeout: 4000 }, async () => {
+    const f = await savedSong(),
+      before = f.saved.value();
+    f.api.unlist();
+    f.answer((path) => (path === itemPath ? reply() : undefined));
+    await assert.rejects(f.open().restore());
+    await assert.rejects(f.open().publish());
+    assert.equal(f.saved.value(), before);
+    assert.equal(f.sent("/api/uploads").length, 1);
+    assert.equal(f.sent("/seal").length, 0);
+    // The same upload goes on as soon as it can be read.
+    f.answer(undefined);
+    assert.equal((await f.open().publish()).status, "processing");
+    assert.equal(f.sent("/api/uploads").length, 1);
+    assert.equal(f.saved.value()!.submissionId, submissionId);
+    f.owner.dispose();
+  });
+
+test("a song sent for publishing is never forgotten", { timeout: 4000 }, async () => {
+  const f = await savedSong();
+  await f.open().publish();
+  assert.equal(f.saved.value()!.jobId, jobId);
+  f.api.expire();
+  const controller = f.open();
+  await controller.restore();
+  await controller.publish().catch(() => {});
+  assert.equal(f.saved.value()!.jobId, jobId);
+  assert.equal(f.saved.value()!.submissionId, submissionId);
+  assert.equal(f.sent("/api/uploads").length, 1);
+  assert.equal(f.sent("/seal").length, 1);
+  f.owner.dispose();
+});
+
+test("an upload that is just being cleared away is tried again later, then replaced", { timeout: 4000 }, async () => {
+  const f = await savedSong();
+  f.api.clear();
+  await assert.rejects(f.open().publish(), /upload_in_progress/);
+  assert.equal(f.saved.value()!.submissionId, submissionId);
+  assert.equal(f.sent("/seal").length, 0);
+  f.api.expire();
+  assert.equal((await f.open().publish()).status, "processing");
+  assert.equal(f.sent("/api/uploads").length, 2);
+  assert.equal(f.sent("/seal").length, 1);
+  f.owner.dispose();
+});
 
 test(
   "owner/route generation change after ignored PUT abort persists late receipt without next command or stale notification",
