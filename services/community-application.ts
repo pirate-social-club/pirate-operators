@@ -186,6 +186,8 @@ import {
 } from "./community-public.ts";
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
+import { watchChain } from "./public-chain-watch.ts";
+import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { createPublicResults, publicSongFeed } from "./public-song-feed.ts";
 import { warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
@@ -998,7 +1000,7 @@ function dependencies(
       return authenticatedRegistrationBlock({ client, profile: directory });
     }));
   const ordinaryPublicReads: PublicReadPorts = {
-      client,
+      client: env.PUBLIC_RESULTS ? watchChain(client) : client,
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
@@ -1402,7 +1404,34 @@ async function communityFetchBusiness(
         request.method === "GET" &&
         url.pathname === "/api/public/dance/verdicts";
       const withoutPolicy = publicRead || publicControl || verdictRead;
-      const currentConfig = await configuration(privateDanceV2Route && !publicRead);
+      let reused: ReusedClips | undefined;
+      // Any clip id is looked up here first: one the community does not know is
+      // answered without the chain, and a private one is left to the policy.
+      if (privateDanceV2Route && (publicRead || clipId !== undefined) && env.PUBLIC_RESULTS) {
+        const danceRuntime = ports.privateDance,
+          clips = {
+            store: env.PUBLIC_RESULTS,
+            db: env.DB,
+            communityId: context.communityId,
+            configuration,
+            reads: publicReads,
+            runtime: async (config: CommunityConfig) => danceRuntime(config, true),
+            background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+          },
+          limit = Number(url.searchParams.get("limit") ?? 20);
+        try {
+          if (clipId !== undefined) reused = await publicClip(clips, clipId, (ports.now ?? Date.now)());
+          // Only the first page is kept: cursors come from the reader.
+          else if (!url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50)
+            reused = await publicClipFeed(clips, limit);
+        } catch (error) {
+          const refusal = clipRefusal(error);
+          refusal.headers.set("server-timing", timing.header());
+          return refusal;
+        }
+      }
+      const currentConfig =
+        reused?.config ?? (await configuration(privateDanceV2Route && !publicRead));
       if (privateDanceV2Route) {
         insist(
           canonical(communityPrivatePractice(env, deployment)) ===
@@ -1421,7 +1450,7 @@ async function communityFetchBusiness(
           503,
         );
       }
-      const response = await runtime.fetch(request, context, security);
+      const response = await runtime.fetch(request, context, security, reused?.reuse);
       if (response && publicRead)
         response.headers.set("server-timing", timing.header());
       if (response) return response;
@@ -3782,7 +3811,7 @@ export async function communityTick(env: CommunityEnv) {
               PUBLIC_RESULTS: publicResults,
               LIVE_WAIT_UNTIL: waitUntil,
             }),
-          ["/api/feed"],
+          ["/api/feed", "/api/media/feed"],
         )
       : undefined;
   try {

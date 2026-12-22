@@ -12,11 +12,9 @@ interface Entry {
 }
 
 /** What one verification may say about the answer it is replacing. */
-export interface PublicCheck<T> {
-  /** The answer still being served while this check runs, if any. */
-  readonly held: T | undefined;
-  /** That answer is known to be wrong: serve it no more. */
-  discard(): void;
+export interface PublicCheck {
+  /** The age of everything this check proves counts from here. */
+  readonly startedAt: number;
   /** What this check returns is for its own request only. */
   incomplete(): void;
 }
@@ -41,8 +39,10 @@ const MAX_CHECKS = 2;
 export class PublicResultStore {
   private readonly entries = new Map<string, Entry>();
   private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
+  /** Nothing proved before this moment may be kept under the key again. */
+  private readonly floors = new Map<string, number>();
   private readonly now: () => number;
-  private readonly unreachable: (error: unknown) => boolean;
+  readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
   private readonly limit: number;
   private readonly places: Readonly<Record<string, number>>;
@@ -60,14 +60,14 @@ export class PublicResultStore {
     this.now = options.now;
     this.unreachable = options.unreachable;
     this.wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
-    this.limit = options.limit ?? 256;
+    this.limit = options.limit ?? 1_024;
     this.places = options.places ?? {};
   }
 
   /** `background` keeps a refresh alive after the response, as waitUntil does. */
   async read<T>(
     key: string,
-    verify: (check: PublicCheck<T>) => Promise<T>,
+    verify: (check: PublicCheck) => Promise<T>,
     background: (refresh: Promise<unknown>) => void,
   ): Promise<T> {
     const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
@@ -101,7 +101,7 @@ export class PublicResultStore {
   }
 
   /** Verifies again unless a check is running. Never rejects. */
-  async refresh<T>(key: string, verify: (check: PublicCheck<T>) => Promise<T>): Promise<void> {
+  async refresh<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<void> {
     if (this.checks(key) || !this.free(key)) return;
     try {
       await this.check(key, verify);
@@ -112,11 +112,33 @@ export class PublicResultStore {
 
   /** Forgets an answer and ignores any check of it still running. */
   drop(key: string) {
-    this.entries.delete(key);
+    this.refuse(key, this.now());
     this.running.delete(key);
   }
 
-  private async check<T>(key: string, verify: (check: PublicCheck<T>) => Promise<T>): Promise<T> {
+  /** Keeps an answer that a check of something larger has proved on the way. */
+  put(key: string, value: unknown, verifiedAt: number) {
+    this.keep(key, { value, verifiedAt });
+  }
+
+  /** Forgets an answer that a check begun at `since` has refused. */
+  refuse(key: string, since: number) {
+    const entry = this.entries.get(key);
+    // A newer check knows better than one that began before it.
+    if (entry && entry.verifiedAt > since) return;
+    this.entries.delete(key);
+    for (const [other, floor] of this.floors)
+      if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
+    this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));
+  }
+
+  /** Forgets every answer a check begun at `since` has found out of date. */
+  retire(stale: (value: unknown) => boolean, since: number) {
+    for (const [key, entry] of [...this.entries])
+      if (stale(entry.value)) this.refuse(key, since);
+  }
+
+  private async check<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
     const run = { startedAt: this.now() };
     const runs = this.running.get(key) ?? new Set<{ readonly startedAt: number }>();
     this.running.set(key, runs.add(run));
@@ -124,10 +146,7 @@ export class PublicResultStore {
     let complete = true;
     try {
       const value = await verify({
-        held: this.peek<T>(key),
-        discard: () => {
-          if (current()) this.entries.delete(key);
-        },
+        startedAt: run.startedAt,
         incomplete: () => {
           complete = false;
         },
@@ -137,8 +156,7 @@ export class PublicResultStore {
         this.keep(key, { value, verifiedAt: run.startedAt });
       return value;
     } catch (error) {
-      if (current() && !this.unreachable(error))
-        this.entries.delete(key);
+      if (current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
       throw error;
     } finally {
       runs.delete(run);
@@ -178,7 +196,10 @@ export class PublicResultStore {
 
   private keep(key: string, entry: Entry) {
     // The second of two checks may end after a newer one.
-    if ((this.entries.get(key)?.verifiedAt ?? -Infinity) > entry.verifiedAt) return;
+    const now = this.now();
+    for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
+      // A time still to come is from before the clock went back.
+      if (time !== undefined && time <= now && time > entry.verifiedAt) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
     for (const oldest of this.entries.keys()) {

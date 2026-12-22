@@ -33,7 +33,7 @@ import {
   type DancePorts,
 } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
-import { CommunityMedia } from "./community-media.ts";
+import { CommunityMedia, type PublicClipReuse } from "./community-media.ts";
 import { finishPublicRemovals } from "./community-media-maintenance.ts";
 import { communityMediaApi } from "./community-media-api.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
@@ -237,7 +237,15 @@ export class CommunityPrivateDance {
             !media.submissionId && input.preview(actor, media);
   }
 
-  async fetch(request: Request, context: AuthContext, headers: Headers) {
+  /** With `reuse`, a public clip is answered from proofs that were closed when
+   * they were made, so this answer has no chain read of its own to close. */
+  async fetch(
+    request: Request,
+    context: AuthContext,
+    headers: Headers,
+    reuse?: PublicClipReuse,
+  ) {
+    this.media.reuse = reuse;
     await this.current?.();
     insist(
       context.communityId === this.communityId,
@@ -330,7 +338,7 @@ export class CommunityPrivateDance {
         }
       },
     });
-    await this.current?.();
+    if (!reuse) await this.current?.();
     return response;
   }
 

@@ -122,6 +122,8 @@ test("a clock that moves back forces a real check", async () => {
   const next = f.read();
   f.runs[1]!.resolve("two");
   assert.equal(await next, "two");
+  assert.equal(await f.read(), "two");
+  assert.equal(f.runs.length, 2);
 });
 
 test("answers do not mix between keys, and the oldest leaves when full", async () => {
@@ -306,22 +308,28 @@ test("a request that never gets a place is refused after 60 s, not held for ever
   await refusal;
 });
 
-test("a check that finds the held answer wrong ends its use before the new one is ready", async () => {
+test("an answer found out of date is not served or brought back by an older check", async () => {
   const f = setup();
-  await f.hold("one");
+  await f.hold("old configuration");
   f.pass(20_000);
-  let finish!: (value: string) => void;
-  const seen: unknown[] = [];
-  await f.store.read<string>("feed", (check) => {
-    seen.push(check.held);
-    check.discard();
-    return new Promise((resolve) => { finish = resolve; });
-  }, () => {});
-  assert.deepEqual(seen, ["one"]);
+  await f.read(); // An older check, still running.
+  f.pass(1_000);
+  f.store.retire((value) => value === "old configuration", 1_021_000);
   assert.equal(f.store.peek("feed"), undefined);
-  finish("two");
+  f.runs[1]!.resolve("old configuration");
   await settle();
-  assert.equal(await f.read(), "two");
+  assert.equal(f.store.peek("feed"), undefined);
+});
+
+test("an older check that ends late neither replaces nor refuses a newer answer", async () => {
+  const f = setup();
+  f.store.put("feed", "new", 1_000_000);
+  f.store.put("feed", "old", 999_000);
+  f.store.refuse("feed", 999_000);
+  assert.equal(f.store.peek("feed"), "new");
+  f.store.refuse("feed", 1_000_000);
+  f.store.put("feed", "old", 999_000);
+  assert.equal(f.store.peek("feed"), undefined);
 });
 
 test("an incomplete answer is returned once and never stored", async () => {
