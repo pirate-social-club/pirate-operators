@@ -89,6 +89,12 @@ test("cleanup of an old unfinished upload also removes its native binding",async
   assert.equal(await bindings(),0);
   assert.equal((await f.db.prepare("SELECT submission_id FROM media_submissions").all()).results.length,0);
   assert.equal((await f.db.prepare("SELECT submission_id FROM media_stems").all()).results.length,0);
+  // The posting form relies on both: this exact answer, and one new upload for the same request.
+  const gone=await f.call("/api/uploads/"+id,{headers:{Cookie:upload.login.cookie}});
+  assert.equal(gone.status,404);assert.equal(object(await gone.json()).error,"submission_not_found");
+  const again=await ownerUpload(f);assert.notEqual(again.row.submission_id,id);assert.equal(again.requestId,upload.requestId);
+  assert.equal((await ownerUpload(f)).row.submission_id,again.row.submission_id);
+  assert.equal(await bindings(),1);
  }finally{await f.dispose();}
 });
 test("authenticated media readback refuses another account's real reservation without accepting a body identity",async()=>{
