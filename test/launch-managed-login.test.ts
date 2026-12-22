@@ -13,7 +13,8 @@ const project = "11111111-2222-3333-4444-555555555555";
 const source = "22222222-3333-4444-5555-666666666666";
 const site = ["--infisical-url", "https://app.infisical.com"], environment = ["--infisical-environment", "staging"];
 const digest = "a".repeat(64);
-const config = (name: string) => ({ installationId: name, purpose: "test" });
+const config = (name: string, writers: unknown = [name + "-publish-recognition"]) =>
+  ({ installationId: name, purpose: "test", custody: { writers } });
 const options = (name: string) => ["--config", "/input/config", "--commitment", hashJson(config(name)), "--project", project];
 const from = ["--login-project", source];
 const inputs = [...options(install), ...from];
@@ -28,7 +29,7 @@ const keys = ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"];
 
 // Use the real private JSON and digest helpers. The only reader and executable
 // targets under the disposable root are stand-ins with synthetic inputs.
-function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scratch = false) {
+function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scratch = false, saved?: unknown) {
   const dir = mkdtempSync(join(tmpdir(), "managed-login-"));
   try {
     const harness = join(dir, "harness"), reader = scratch ? join(dir, "bootstrap") : harness;
@@ -44,7 +45,7 @@ function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scrat
       ? sourceText.replace(line, 'const readerDirectory = new URL("' + pathToFileURL(reader + "/").href + '");')
       : sourceText);
     const file = join(dir, "config.json");
-    const input = config(fault === "installation" ? install : args[1]);
+    const input = saved ?? config(fault === "installation" ? install : args[1]!);
     writeFileSync(file, JSON.stringify(input, null, 2), { mode: 0o600 });
     if (fault === "public") chmodSync(file, 0o644);
     const argv = args.map(value => value === "/input/config" ? file : value);
@@ -115,7 +116,7 @@ function checkRoute(route: string, scratch: boolean, name = route === "rehearsal
   ]);
 }
 
-for (const route of ["init", "attach", "health", "rehearsal-seal", "seal"]) {
+for (const route of ["init", "attach", "health", "recover", "rehearsal-seal", "seal"]) {
   test(route + " reads the two fixed names once and preserves PID, arguments, streams and status",
     () => checkRoute(route, false));
 }
@@ -160,9 +161,9 @@ test("a changed commitment or a non-private config refuses before login", () => 
 
 test("malformed names, paths, routes, missing or extra options refuse before login", () => {
   for (const args of [
-    [], ...[install + "\n", install + "/", install.toUpperCase(), install + "-publish", install + "-", "pirate-", "pirate--x",
-      "other-v1-123456789abc", "pirate-../x", "pirate-" + "a".repeat(41)].map(name => ["--installation", name, "init", ...inputs]),
-    ["--name", install, "init", ...inputs], [...start, "recover", ...inputs], [...start, "constructor", ...inputs],
+    [], ...[install + "\n", install + "/", install.toUpperCase(), install + "-publish", install + "-", "-" + install, "pirate-",
+      "", "example.club", "example_club", "ex\u00e4mple-club", "pirate-../x", "pirate-" + "a".repeat(41), "a".repeat(48)].map(name => ["--installation", name, "init", ...inputs]),
+    ["--name", install, "init", ...inputs], [...start, "deploy", ...inputs], [...start, "constructor", ...inputs],
     [...start, "/program", ...inputs], [...init, ...inputs, "--signer", "/file"],
     [...init, "--config", "relative", ...inputs.slice(2)], [...init, "--config", "/replace", ...inputs],
     [...init, "--action", "seal", ...inputs.slice(2)], [...init, ...inputs.slice(0, -2), "--config", "/other"],
@@ -219,4 +220,65 @@ test("termination of the replacement is visible to the caller", () => {
   const result = probe([...init, ...inputs], login, "signal");
   assert.equal(result.signal, "SIGTERM");
   assert.equal(result.events.length, 4);
+});
+
+// The reads and the dispatch for one saved config, whatever the installation is called.
+function reads(input: ReturnType<typeof config>, route = "init") {
+  const name = input.installationId;
+  const result = probe(["--installation", name, route, "--config", "/input/config", "--commitment", hashJson(input),
+    "--project", project, ...from], login, "", false, input);
+  assert.equal(result.status, 17, result.stderr);
+  assert.deepEqual(result.events.slice(1, 3).map(row => row.secretName), keys);
+  return { result, paths: [...new Set(result.events.slice(1, 3).map(row => row.secretPath))] };
+}
+
+test("an installation with pirate- in its name keeps the path it had", () => {
+  const name = "pirate-77c-34d7f0ba-hnsnode-dev";
+  assert.deepEqual(reads(config(name)).paths, ["/services/" + name + "-publish/bootstrap"]);
+});
+
+test("an installation named after its hostname reads the prefix of its config", () => {
+  for (const route of ["init", "recover"])
+    assert.deepEqual(reads(config("jazleeuw-club", ["pirate-jazleeuw-club-publish-recognition"]), route).paths,
+      ["/services/pirate-jazleeuw-club-publish/bootstrap"]);
+});
+
+test("every form of hostname name is accepted up to 47 characters", () => {
+  for (const name of ["a", "0-1", "xn--exmple-cua-club", "a--b-example-org", "a".repeat(47)])
+    assert.deepEqual(reads(config(name, ["pirate-x-recognition"])).paths, ["/services/pirate-x/bootstrap"]);
+  const longest = "pirate-" + "a".repeat(48);
+  assert.deepEqual(reads(config("example-club", [longest + "-recognition"])).paths, ["/services/" + longest + "/bootstrap"]);
+});
+
+test("recover forwards its three arguments, the site and the environment only", () => {
+  const input = config("jazleeuw-club", ["pirate-jazleeuw-club-publish-recognition"]);
+  const { result } = reads(input, "recover");
+  assert.deepEqual(result.events[3].args, ["--action", "recover", "--config", result.argv[4], "--commitment", hashJson(input),
+    "--project", project, ...site, ...environment]);
+  for (const extra of [["--signer", "/file"], pins, ["--action", "init"], ["--prefix", "pirate-other-publish"]])
+    refused([...start, "recover", ...inputs, ...extra], "managed_login_arguments_refused");
+});
+
+test("a config without exactly one valid recognition writer refuses before login", () => {
+  const good = install + "-publish-recognition";
+  const refuse = (input: unknown) => {
+    const result = probe([...init, "--config", "/input/config", "--commitment", hashJson(input), "--project", project, ...from],
+      login, "", false, input);
+    assert.equal(result.stderr, JSON.stringify({ error: "managed_login_prefix_refused" }) + "\n", JSON.stringify(input));
+    assert.equal(result.status, 1);
+    assert.equal(result.events.length, 0);
+  };
+  for (const writers of [null, [], good, { 0: good, length: 1 }, [good, good], [good, "pirate-other-publish-recognition"], [7], [[good]],
+    ["other-example-publish-recognition"], ["-recognition"], ["pirate-recognition"], ["pirate-" + "-recognition"],
+    [install + "-publish"], [install + "-publish-writer"], [good + "\n"], [good + "-x"], ["pirate-a\nb-recognition"], ["pirate-a\n-recognition"],
+    ["pirate-../x-recognition"], ["pirate-a/b-recognition"], ["pirate-A-recognition"], [" " + good], ["pirate-" + "a".repeat(49) + "-recognition"]])
+    refuse(config(install, writers));
+  refuse({ installationId: install });
+  refuse({ installationId: install, custody: null });
+});
+
+test("a config whose writer was changed after approval refuses before login", () => {
+  const result = probe([...init, ...inputs], login, "", false, config(install, ["pirate-other-publish-recognition"]));
+  assert.equal(result.stderr, JSON.stringify({ error: "managed_login_commitment_mismatch" }) + "\n");
+  assert.equal(result.events.length, 0);
 });
