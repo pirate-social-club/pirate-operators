@@ -3226,6 +3226,20 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(page.approve({ planDigest: next.cfg.planDigest,
       requestDigest: page.snapshot().signing.requestDigest, signature: body.signature }), /web2_upgrade_approval_signature_invalid/);
 
+    // Without its original native record that server has no such history. The
+    // page says so by code, and keeps any other read error as it is.
+    const native = join(later.bindingDir, "web2-original-native.json"), nativeRecord = await readFile(native, "utf8");
+    const historyMissing = /web2_prepare_prior_upgrade_lineage_missing/;
+    await rm(native);
+    await assert.rejects(verifyOwnerUpgradeApproval(next.cfg, options), historyMissing);
+    await assert.rejects(page.review.current(), historyMissing);
+    await mkdir(native, { mode: 0o700 });
+    await assert.rejects(verifyOwnerUpgradeApproval(next.cfg, options), historyMissing);
+    await rm(native, { recursive: true });
+    await writePrivateFile(native, nativeRecord);
+    await chmod(native, 0o644);
+    await assert.rejects(verifyOwnerUpgradeApproval(next.cfg, options), /backend_private_file_required/);
+
     // The review, the approver and the installation must still be the pinned ones.
     const refuses = async (file: string, edit: (value: any) => unknown, code: RegExp) => {
       const original = await readFile(file, "utf8");

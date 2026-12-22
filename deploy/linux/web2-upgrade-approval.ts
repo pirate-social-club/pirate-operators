@@ -208,6 +208,17 @@ async function prepareAgain(cfg: Web2UpgradeApprovalConfiguration, prepared: Web
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }
 
+/** A later generation needs the record of the original native host. Without a
+ * regular file there, the installed policy claims a history that this server
+ * does not have. Every other read error is kept as it is. */
+async function requireOriginalNative(path: string) {
+  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  insist(info?.isFile(), "web2_prepare_prior_upgrade_lineage_missing", 409);
+}
+
 /** Everything the page shows and checks. It comes from signed records and from
  * preparing the upgrade again, never from a file that only repeats them. */
 export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, now: () => number = Date.now) {
@@ -238,8 +249,11 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
   const original = verifyRecord(await capture<SignedRecord<Web2InstallPlan>>(join(binding, "web2-original.json")), boot.trust);
   await capture(prior.currentAdmissionFile);
   await capture(join(binding, "web2-launch.json"));
-  if (prior.generation > original.generation)
+  const originalNative = join(binding, "web2-original-native.json"), upgraded = prior.generation > original.generation;
+  if (upgraded) {
+    await requireOriginalNative(originalNative);
     for (const name of ["web2-original-native", "web2-upgrade", "web2-upgrade-completed"]) await capture(join(binding, name + ".json"));
+  }
   if (prepared.signingAdmissionsFile !== undefined) await capture(prepared.signingAdmissionsFile);
   await requireSeparate(cfg.directory, protectedFolders(prepared, prior, backend));
 
@@ -312,6 +326,7 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
   /** The same records, and no other work on the installation. It is quick, so
    * the owner does not wait for a full preparation after signing. */
   async function current() {
+    if (upgraded) await requireOriginalNative(originalNative);
     for (const [path, digest] of pins) insist(hash(await readPrivateBytes(path, MAX)) === digest, changed, 409);
     await assertNoInProgressRenewalOrActivationRestart(binding, backend.wizardDirectory);
     await assertNoInProgressWeb2Upgrade(binding);
