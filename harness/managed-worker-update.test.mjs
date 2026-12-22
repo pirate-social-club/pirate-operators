@@ -112,6 +112,11 @@ for (const [name, change, code] of [
   ["batches", w => w.queues[0].full[0].settings.batch_size = 2, "queue_settings_unexpected"], ["parallel consumers", w => w.queues[0].full[0].settings.max_concurrency = 2, "queue_settings_unexpected"],
   ["a token not valid yet", w => w.token.not_before = new Date(Date.now() + 60000).toISOString(), "token_is_not_valid_yet"], ["a token without expiry", w => w.token.expires_on = undefined, "token_lifetime_too_short"], ["a token about to expire", w => w.token.expires_on = new Date(Date.now() + 30000).toISOString(), "token_lifetime_too_short"]])
   await t("plan refuses " + name, async () => { const w = world(); change(w); await refuses(() => w.plan(), code); untouched(w) })
+// Cloudflare leaves delivery_paused out of a queue that was never paused.
+for (const [name, change] of [["left out", s => delete s.delivery_paused], ["false", s => s.delivery_paused = false]])
+  await t("plan and update accept delivery_paused " + name, async () => { const w = world(); for (const q of w.queues) change(q.settings); await w.plan(); await w.run("update"); assert.equal(w.writes.length, 4) })
+for (const value of [true, null, "false", 0]) for (const n of [0, 1])
+  await t(`plan refuses delivery_paused ${JSON.stringify(value)} on queue ${n}`, async () => { const w = world(); w.queues[n].settings.delivery_paused = value; await refuses(() => w.plan(), "queue_settings_unexpected"); untouched(w) })
 await t("update needs ten minutes of token life, rollback one", async () => { const w = await planned(), left = s => w.token.expires_on = new Date(Date.now() + s * 1000).toISOString(); left(500); await refuses(() => w.run("update"), "token_lifetime_too_short"); untouched(w); left(900); await w.run("update"); left(120); await w.run("rollback"); oldServes(w) })
 await t("target, package and state files must be private and no links", async () => {
   let w = world(); chmodSync(w.file, 0o644); await refuses(() => w.plan(), "target_file_not_private"); w = world(); const link = w.file + ".link"; symlinkSync(w.file, link); await refuses(() => m.run({ mode: "plan", state: w.state, target: link }, () => 0), "target_file_not_private")

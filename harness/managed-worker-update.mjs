@@ -234,7 +234,7 @@ function reader(t, api) {
       need(bound("MANAGED_CONFIGURATION_DIGEST").text === installed.configuration && same(JSON.parse(bound("SERVICE_CONFIGURATION_TRUST_JSON").text), packages.installed.trust) &&
         (role !== "publish" || bound("SERVICE_PROFILE_HASH").text === packages.installed.profileHash), "install_is_not_the_installed_package", { role })
       // Later reads only compare with this state, so it has to be healthy at the start.
-      need(queue.settings?.delivery_paused === false && consumers[0].settings?.batch_size === 1 && consumers[0].settings.max_concurrency === 1, "queue_settings_unexpected", { role })
+      need([undefined, false].includes(queue.settings?.delivery_paused) && consumers[0].settings?.batch_size === 1 && consumers[0].settings.max_concurrency === 1, "queue_settings_unexpected", { role })
       need(!media || media.managed.enabled === false && media.custom.domains.length === 0, "media_bucket_is_public")
       need(view.sha256 === packages.running.roles[role].sha256, "running_bundle_digest_mismatch", { role })
     }
