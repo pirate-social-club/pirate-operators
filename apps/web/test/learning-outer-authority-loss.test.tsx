@@ -382,12 +382,20 @@ test("outer Study history denial cancels the actual browser recorder and borrowe
   const api = http();
   api.active();
   const stopTrack = vi.fn();
+  // A track is an event target: the recorder listens for it ending.
+  const track = Object.assign(new EventTarget(), {
+    readyState: "live" as MediaStreamTrackState,
+    stop() {
+      this.readyState = "ended";
+      stopTrack();
+    },
+  });
   const descriptor = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
     value: {
       getUserMedia: vi.fn(async () => ({
-        getTracks: () => [{ stop: stopTrack }],
+        getTracks: () => [track],
       })),
     },
   });
@@ -430,6 +438,7 @@ test("outer Study history denial cancels the actual browser recorder and borrowe
   await vi.waitFor(() => studyMasked(app));
   expect(await outcome).toMatchObject({ status: 403 });
   expect(stopTrack).toHaveBeenCalled();
+  expect(track.readyState).toBe("ended");
   expect(denied.reads).not.toHaveBeenCalled();
   denied.release();
   expect(api.mutations()).toEqual([]);
