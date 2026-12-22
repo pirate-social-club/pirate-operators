@@ -169,6 +169,7 @@ export function DanceResultPage(props: {
         <Show when={phase() === "error"}>
           <div class="flex flex-1 flex-col items-center justify-center py-12">
             <ErrorState
+              page
               title="Your dance result could not be loaded."
               tone="recoverable"
               error

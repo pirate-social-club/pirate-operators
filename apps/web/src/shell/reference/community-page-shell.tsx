@@ -22,6 +22,7 @@ import {
   createMediaQuery,
 } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import {
   CommunityMoreMenu,
   shareCommunityLink,
@@ -116,15 +117,7 @@ type CommunityTab = "feed" | "songs" | "about";
 const primaryShadowClass = "shadow-sm";
 const formatCount = (value: number) => value.toLocaleString("en-US");
 function FeedPending() {
-  return (
-    <Card>
-      <CardContent class="p-6">
-        <Type aria-live="polite" role="status" variant="body">
-          Loading community posts…
-        </Type>
-      </CardContent>
-    </Card>
-  );
+  return <ListSkeleton tile label="Loading community posts…" rows={3} class="px-5 lg:px-0" />;
 }
 
 const aboutCardClass =
@@ -442,28 +435,25 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
             aria-label="Community feed"
             class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-12 md:px-8"
           >
-            <Card>
-              <CardContent class="p-6">
-                <ErrorState
-                  error
-                  headingLevel="h1"
-                  title="Couldn’t load this community"
-                  description={
-                    props.feedErrorDescription ??
-                    "Check your connection or try again in a moment."
-                  }
-                  tone="retryable"
-                  primaryAction={
-                    props.onRetry
-                      ? {
-                          label: "Try again",
-                          onClick: props.onRetry,
-                        }
-                      : undefined
-                  }
-                />
-              </CardContent>
-            </Card>
+            <ErrorState
+              page
+              error
+              headingLevel="h1"
+              title="Couldn’t load this community"
+              description={
+                props.feedErrorDescription ??
+                "Check your connection and try again."
+              }
+              tone="failed"
+              primaryAction={
+                props.onRetry
+                  ? {
+                      label: "Try again",
+                      onClick: props.onRetry,
+                    }
+                  : undefined
+              }
+            />
           </main>
         }
       >
@@ -733,27 +723,24 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         <Show
                           when={feed().kind === "loading"}
                           fallback={
-                            <Card>
-                              <CardContent class="p-6">
-                                <ErrorState
-                                  error
-                                  title="Community posts are temporarily unavailable."
-                                  description={
-                                    props.feedErrorDescription ??
-                                    "Check your connection or try again in a moment."
-                                  }
-                                  tone="retryable"
-                                  primaryAction={
-                                    props.onRetry
-                                      ? {
-                                          label: "Try again",
-                                          onClick: props.onRetry,
-                                        }
-                                      : undefined
-                                  }
-                                />
-                              </CardContent>
-                            </Card>
+                            <ErrorState
+                              page
+                              error
+                              title="Community posts are temporarily unavailable."
+                              description={
+                                props.feedErrorDescription ??
+                                "Check your connection and try again."
+                              }
+                              tone="failed"
+                              primaryAction={
+                                props.onRetry
+                                  ? {
+                                      label: "Try again",
+                                      onClick: props.onRetry,
+                                    }
+                                  : undefined
+                              }
+                            />
                           }
                         >
                           <FeedPending />
@@ -768,13 +755,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                           props.feedLead !== undefined
                         }
                         fallback={
-                          <Card>
-                            <CardContent class="p-6">
-                              <Type variant="body">
-                                No posts in this community yet.
-                              </Type>
-                            </CardContent>
-                          </Card>
+                          <ErrorState page tone="calm" title="No posts in this community yet." />
                         }
                       >
                         <div
@@ -798,13 +779,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     <Show
                       when={songs().length > 0 || hasAgeLocks()}
                       fallback={
-                        <Card>
-                          <CardContent class="p-6">
-                            <Type variant="body">
-                              No songs in this community yet.
-                            </Type>
-                          </CardContent>
-                        </Card>
+                        <ErrorState page tone="calm" title="No songs in this community yet." />
                       }
                     >
                       <div class={communityFeedListClass}>

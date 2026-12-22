@@ -84,6 +84,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                 fallback={
                   <div class="mx-auto max-w-xl px-5 py-8">
                     <ErrorState
+                      page
                       error
                       headingLevel="h1"
                       tone="blocked"
@@ -96,6 +97,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                 {(failure) => (
                   <div class="mx-auto max-w-xl px-5 py-8">
                     <ErrorState
+                      page
                       error
                       headingLevel="h1"
                       tone={failure().tone}
@@ -128,6 +130,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
             fallback={
               <div class="mx-auto max-w-xl px-5 py-8">
                 <ErrorState
+                  page
                   error
                   headingLevel="h1"
                   tone="blocked"
