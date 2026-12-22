@@ -383,6 +383,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     "saved-song.mp3",
     "A saved lyric line",
   );
+  await composer.getByRole("button", { name: "Post", exact: true }).click();
   await expect(composer.getByRole("alert")).toBeVisible();
   expect(state.reservations()).toBe(1);
   expect(state.storedUploads()).toBe(1);
@@ -419,7 +420,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).length;
   await page.reload();
   await expect(
-    composer.getByRole("button", { name: "Next", exact: true }),
+    composer.getByRole("button", { name: "Post", exact: true }),
   ).toBeEnabled();
   await expect(composer.getByRole("checkbox")).toHaveCount(0);
   await expect(
@@ -440,11 +441,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   // The current source reconciles the committed master via GET. It must not
   // repeat the older form's second PUT merely to preserve its obsolete count.
   expect(state.uploadCalls()).toBe(1);
-  await composer.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(
-    composer.getByRole("button", { name: "Post", exact: true }),
-  ).toBeEnabled();
-  expect(state.counts.seals).toBe(0); // Ready audio/stems are not a Post receipt.
+  expect(state.counts.seals).toBe(0); // Saved audio is not a Post receipt.
   await composer.getByRole("button", { name: "Post", exact: true }).click();
   await expect(
     page.locator('[data-posted-song-status="processing"]'),
@@ -973,7 +970,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("button", { name: "Close composer", exact: true }),
     ).toBeInViewport();
     await expect(
-      page.getByRole("button", { name: "Next", exact: true }),
+      page.getByRole("button", { name: "Post", exact: true }),
     ).toBeInViewport();
     await noHorizontalOverflow(page);
     await page.screenshot({

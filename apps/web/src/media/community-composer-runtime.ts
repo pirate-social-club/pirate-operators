@@ -24,6 +24,8 @@ import {
 import {
   createBrowserSongStorage,
   CommunitySongController,
+  ReleaseStopped,
+  SavedCopyGone,
   SongFormError,
   type CommunitySongDraft,
   type SongReleaseInput,
@@ -88,6 +90,11 @@ export function createCommunityComposerRuntime(
     const [lyrics, setLyrics] = createSignal("", { ownedWrite: true });
     const [busy, setBusy] = createSignal(false, { ownedWrite: true });
     const [uploading, setUploading] = createSignal(false, { ownedWrite: true });
+    /** The publish request has left: a stop can no longer call it back. */
+    const [publishing, setPublishing] = createSignal(false, { ownedWrite: true });
+    let stopped = false,
+      removing = false,
+      posting: Promise<SongSubmissionHandover> | null = null;
     const [uploadProgress, setUploadProgress] =
       createSignal<SongUploadProgress | null>(null, { ownedWrite: true });
     const [error, setError] = createSignal<string | null>(null, {
@@ -136,6 +143,13 @@ export function createCommunityComposerRuntime(
     const http = communityHttp(owner, send);
     const receive = (next: CommunitySongDraft | null) => {
       if (!active()) return;
+      // A saved copy that goes away other than by our own doing was finished
+      // in another tab. Its form must not stay behind, ready to post again.
+      if (latest && !next && !removing) {
+        setSong({});
+        setLyrics("");
+        setError(new SavedCopyGone().message);
+      }
       latest = next;
       setRecord(next);
       if (next) {
@@ -258,6 +272,7 @@ export function createCommunityComposerRuntime(
     const run = async <T>(work: () => Promise<T>) => {
       owner.assert();
       if (main) throw new Error("A release step is already in progress.");
+      stopped = false;
       setBusy(true);
       setError(null);
       const result = (async () => await work())();
@@ -265,6 +280,7 @@ export function createCommunityComposerRuntime(
       try {
         return await result;
       } catch (failure) {
+        if (stopped) throw new ReleaseStopped();
         if (active())
           setError(
             failure instanceof CommunityPortError &&
@@ -388,6 +404,31 @@ export function createCommunityComposerRuntime(
       setError: (next: string) => {
         if (active()) setError(next);
       },
+      publishing,
+      /** Upload and publish as one step. A second call while it runs is the
+       * same post, not another one. */
+      post: (input: SongReleaseInput) =>
+        (posting ??= run(async () => {
+          setUploading(true);
+          setPublishing(false);
+          setUploadProgress(null);
+          try {
+            const c = requireController(),
+              view = await c.post(input, () => {
+                if (active()) setPublishing(true);
+              });
+            owner.assert();
+            return adopt(c.current!, view);
+          } finally {
+            if (active()) {
+              setUploading(false);
+              setPublishing(false);
+              setUploadProgress(null);
+            }
+          }
+        }).finally(() => {
+          posting = null;
+        })),
       prepare: (input: SongReleaseInput) =>
         run(async () => {
           setUploading(true);
@@ -427,7 +468,12 @@ export function createCommunityComposerRuntime(
         run(async () => {
           const c = requireController(),
             id = latest?.submissionId;
-          await c.close();
+          removing = true;
+          try {
+            await c.close();
+          } finally {
+            removing = false;
+          }
           owner.assert();
           if (id) {
             observer.dismiss(id);
@@ -440,6 +486,7 @@ export function createCommunityComposerRuntime(
         }),
       stopUpload: () => {
         owner.assert();
+        stopped = true;
         setUploading(false);
         setUploadProgress(null);
         controller?.pause();

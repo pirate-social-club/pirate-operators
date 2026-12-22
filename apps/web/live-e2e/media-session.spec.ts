@@ -278,7 +278,7 @@ for (const width of [1440, 390])
             };
           });
         }
-        await page.getByRole("button", { name: "Next", exact: true }).click();
+        await page.getByRole("button", { name: "Post", exact: true }).click();
         if (status === "save refused") {
           await expect(page.getByText(/Couldn’t save this release in your browser/)).toBeVisible();
           expect(reservations).toHaveLength(0);

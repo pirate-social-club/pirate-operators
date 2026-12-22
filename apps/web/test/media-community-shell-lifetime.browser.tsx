@@ -414,19 +414,19 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       });
       runtime.setLyrics(f.input.lyrics);
       await settle();
-      const next = () =>
+      const post = () =>
         Array.from(root.querySelectorAll("button")).find(
-          (button) => button.textContent?.trim() === "Next",
+          (button) => button.textContent?.trim() === "Post",
         );
-      check(next(), "source Song Next missing");
-      next()!.click();
+      check(post(), "source Song Post missing");
+      post()!.click();
       await settle();
       check(
         !root.querySelector('[aria-label="Declared release rating"]') &&
           !root.querySelector('input[type="radio"][value="general"]'),
         "unexpected release rating selector",
       );
-      // Song's Next starts the upload; there is no release-settings step.
+      // Post starts the upload; there is no release-settings step.
       await until(() => gate.entered.done);
       await until(() => runtime.record()?.pending === "audio");
       const original = runtime.record()!;
@@ -467,7 +467,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         "explicit continuation changed UUID/body or retransmitted committed master",
       );
       results.push(
-        "actual source Song Next preparation/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
+        "actual source Song Post/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
       );
     } finally {
       gate.release.resolve();

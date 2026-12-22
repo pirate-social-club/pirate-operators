@@ -1,0 +1,273 @@
+// One Post uploads and publishes. What must never happen, in each way it can go
+// wrong: a second upload of the same song, a second job, a publish after Stop,
+// or a publish from a form whose saved copy another tab has finished with.
+
+import { afterEach, describe, expect, test } from "vitest";
+import { browser, service, tab, until } from "./support/song-post.tsx";
+
+const tabs: ReturnType<typeof tab>[] = [];
+afterEach(() => {
+  tabs.splice(0).forEach((open) => open.close());
+  document.body.replaceChildren();
+});
+function setup() {
+  const server = service(), store = browser();
+  const open = () => {
+    const next = tab(server, store);
+    tabs.push(next);
+    return next;
+  };
+  const shut = (which: ReturnType<typeof tab>) => {
+    tabs.splice(tabs.indexOf(which), 1);
+    which.close();
+  };
+  return { server, store, open, shut };
+}
+
+describe("one Post", () => {
+  test("uploads the three files and publishes once", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(server.publishes()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+    expect([server.sent("audio"), server.sent("instrumental"), server.sent("vocals")]).toEqual([1, 1, 1]);
+  });
+
+  test("sends nothing when the browser cannot save the song", async () => {
+    const { server, store, open } = setup();
+    const page = open();
+    await page.fill();
+    store.faults.refuseWrites = true;
+    await page.tap("Post");
+    await until(() => page.alert(), "the refusal");
+    expect(server.writes()).toBe(0);
+    expect(server.publishes()).toBe(0);
+  });
+
+  test("gets the same upload back when the reply to the first request is lost", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    server.fail("reserve", "lose");
+    await page.tap("Post");
+    await until(() => page.alert(), "the failure");
+    expect(server.publishes()).toBe(0);
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(server.uploads).toHaveLength(1);
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("gets the same upload back when the tab is closed at the first request", async () => {
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill("Closed early");
+    server.fail("reserve", "lose");
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    shut(first);
+    const second = open();
+    await until(() => second.title() === "Closed early", "the saved form");
+    await second.tap("Post");
+    await until(() => second.posted(), "the posted song");
+    expect(server.uploads).toHaveLength(1);
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("waits out a file claimed by a dropped upload, and does not resend the files already in", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    server.fail("vocals", "drop");
+    await page.tap("Post");
+    await until(() => page.alert(), "the failure");
+    await page.tap("Post");
+    await until(() => server.sent("vocals") === 2 && page.button("Post")?.disabled === false, "the refusal");
+    expect(server.publishes()).toBe(0);
+    server.expireLeases();
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect([server.sent("audio"), server.sent("instrumental"), server.sent("vocals")]).toEqual([1, 1, 3]);
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("publishes without resending when the tab closed after the upload and before publishing", async () => {
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill("Uploaded only");
+    const release = server.hold("vocals");
+    await first.tap("Post");
+    await until(() => server.sent("vocals") === 1, "the last file");
+    shut(first);
+    release();
+    const second = open();
+    await until(() => second.title() === "Uploaded only", "the saved form");
+    expect(server.publishes()).toBe(0);
+    await second.tap("Post");
+    await until(() => second.posted(), "the posted song");
+    expect(server.publishes()).toBe(1);
+    expect([server.sent("audio"), server.sent("instrumental"), server.sent("vocals")]).toEqual([1, 1, 1]);
+  });
+
+  test("finds the job after a lost publish reply, without publishing again", async () => {
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill();
+    server.fail("seal", "lose");
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    shut(first);
+    const second = open();
+    await until(() => second.posted(), "the job found on reopening");
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+
+  test("asks again after a lost publish reply and gets the same job", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    server.fail("seal", "lose");
+    await page.tap("Post");
+    await until(() => page.alert(), "the failure");
+    // The community's list does not show the job yet.
+    server.state.hideJob = true;
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(server.publishes()).toBe(2);
+    expect(server.jobs()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+  });
+
+  test("leaves a taken job that nothing has started yet alone", async () => {
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill();
+    await first.tap("Post");
+    await until(() => first.posted(), "the posted song");
+    shut(first);
+    const second = open();
+    await until(() => second.posted(), "the job after reopening");
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("posts once for a double tap, and reports no failure", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    const release = server.hold("audio");
+    await until(() => page.button("Post") && !page.button("Post")!.disabled, "Post");
+    const post = page.button("Post")!;
+    post.click();
+    post.click();
+    await until(() => server.sent("audio") === 1, "the file");
+    // Stop brings the form back, where a failure from the second tap would show.
+    await page.tap("Stop");
+    release();
+    await until(() => page.button("Post") && !page.button("Post")!.disabled, "the form again");
+    expect(page.alert()).toBe("");
+    const again = page.button("Post")!;
+    again.click();
+    again.click();
+    await until(() => page.posted(), "the posted song");
+    expect(server.publishes()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+    expect(server.sent("audio")).toBe(1);
+  });
+
+  test("publishes once when two tabs post the same saved song", async () => {
+    const { server, open } = setup();
+    const first = open();
+    await first.fill("Both tabs");
+    server.fail("seal", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the refusal");
+    const second = open();
+    await until(() => second.title() === "Both tabs", "the saved form");
+    const before = server.publishes();
+    await until(() => second.button("Post") && !second.button("Post")!.disabled, "the second tab");
+    first.press("Post");
+    second.press("Post");
+    await until(() => first.posted() && second.posted(), "both tabs to show the job");
+    expect(server.publishes() - before).toBe(1);
+    expect(server.jobs()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+  });
+
+  test("starts no new upload from a form whose saved copy another tab finished with", async () => {
+    const { server, open } = setup();
+    const first = open();
+    await first.fill("Finished elsewhere");
+    server.fail("seal", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the refusal");
+    const second = open();
+    await until(() => second.title() === "Finished elsewhere", "the saved form");
+    await until(() => second.button("Post") && !second.button("Post")!.disabled, "the second tab");
+    server.state.phase = "failed";
+    await first.tap("Post");
+    await until(() => first.posted(), "the posted song");
+    await first.tap("Start another release");
+    await until(() => first.title() === "", "the empty form");
+    const before = server.publishes(), writes = server.writes();
+    second.press("Post");
+    await until(() => second.alert().includes("finished in another tab"), "the refusal");
+    expect(server.publishes()).toBe(before);
+    expect(server.writes()).toBe(writes);
+    expect(server.uploads).toHaveLength(1);
+    expect(second.title()).toBe("");
+    expect(second.button("Post")!.disabled).toBe(true);
+  });
+
+  test("publishes nothing after signing out part way, and posts the saved song after signing in", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Signed out mid-way");
+    server.fail("vocals", 401);
+    await page.tap("Post");
+    await until(() => server.sent("vocals") === 1 && !page.button("Stop") && !page.button("Post"), "the composer to close");
+    expect(server.publishes()).toBe(0);
+    page.signIn("csrf-2");
+    await until(() => page.title() === "Signed out mid-way", "the saved form");
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(server.publishes()).toBe(1);
+    expect(server.uploads).toHaveLength(1);
+  });
+
+  for (const file of ["audio", "vocals"] as const)
+    test(`publishes nothing when stopped while ${file === "audio" ? "the first file" : "the last file"} is going up`, async () => {
+      const { server, open } = setup();
+      const page = open();
+      await page.fill();
+      const release = server.hold(file);
+      await page.tap("Post");
+      await until(() => server.sent(file) === 1, "the file");
+      await page.tap("Stop");
+      release();
+      await until(() => page.button("Post") && !page.button("Post")!.disabled, "the form again");
+      expect(server.publishes()).toBe(0);
+      expect(page.alert()).toBe("");
+      await page.tap("Post");
+      await until(() => page.posted(), "the posted song");
+      expect(server.publishes()).toBe(1);
+      expect(server.sent(file)).toBe(1);
+      expect(server.uploads).toHaveLength(1);
+    });
+
+  test("offers no Stop once the publish request has left", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill();
+    const release = server.hold("seal");
+    await page.tap("Post");
+    await until(() => server.publishes() === 1, "the publish request");
+    await until(() => !page.button("Stop"), "Stop to go");
+    release();
+    await until(() => page.posted(), "the posted song");
+    expect(server.publishes()).toBe(1);
+  });
+});

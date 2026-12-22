@@ -169,6 +169,22 @@ function CommunityHostView(
       ? owner.current.capabilities.policyVersion
       : context.capabilities.policyVersion);
   const issue = () => (!capability().allowed ? capability().reason : "");
+  /** What the form holds, as the controller takes it. */
+  const input = () => ({
+    title: r.song().title ?? "",
+    lyrics: r.lyrics(),
+    // A saved song keeps the language it was saved with.
+    language: r.record()?.body.language ?? owner.current.language,
+    file: r.song().primaryAudioUpload!,
+    instrumental: r.song().instrumentalAudioUpload!,
+    vocals: r.song().vocalAudioUpload!,
+    cover: acceptsCover(policy()) ? r.song().coverUpload : null,
+    // Every song can be used in members' videos and dances; there is no
+    // setting to choose. A draft saved before this change keeps its saved
+    // terms, because the controller refuses to resume a saved release whose
+    // body would change.
+    allowsDerivatives: r.record()?.body.terms?.allowsDerivatives ?? true,
+  });
   const flow = {
     get prepared() {
       return (
@@ -190,8 +206,13 @@ function CommunityHostView(
     get uploadProgress() {
       return r.uploadProgress();
     },
-    onStopUpload: () => {
-      r.stopUpload();
+    get onStopUpload() {
+      // Once the publish request has left there is nothing to stop.
+      return r.publishing()
+        ? undefined
+        : () => {
+            r.stopUpload();
+          };
     },
     get audioPrepared() {
       return !!r.record()?.master;
@@ -211,20 +232,7 @@ function CommunityHostView(
     prepare: async () => {
       if (!lease.active()) return false;
       try {
-        await r.prepare({
-          title: r.song().title ?? "",
-          lyrics: r.lyrics(),
-          language: owner.current.language,
-          file: r.song().primaryAudioUpload!,
-          instrumental: r.song().instrumentalAudioUpload!,
-          vocals: r.song().vocalAudioUpload!,
-          cover: acceptsCover(policy()) ? r.song().coverUpload : null,
-          // Every song can be used in members' videos and dances; there is
-          // no setting to choose. A draft saved before this change keeps its
-          // saved terms, because the controller refuses to resume a saved
-          // release whose body would change.
-          allowsDerivatives: r.record()?.body.terms?.allowsDerivatives ?? true,
-        });
+        await r.prepare(input());
         return lease.active();
       } catch {
         return false;
@@ -255,13 +263,10 @@ function CommunityHostView(
       if (lease.active()) r.setLyrics(next);
     },
     songFlowRuntime: flow,
-    get initialSongStep() {
-      return flow.prepared ? 2 : 1;
-    },
     get submit() {
       return {
         label: "Post",
-        disabled: r.busy() || !flow.prepared || !!issue(),
+        disabled: r.busy() || !!issue(),
         loading: r.busy(),
         error: r.error(),
       };
@@ -312,7 +317,7 @@ function CommunityHostView(
         .catch(() => {});
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
-    publish: r.publish,
+    publish: () => r.post(input()),
     resume: (id) => {
       void r.resume(id).catch(() => {});
     },
@@ -325,9 +330,6 @@ function CommunityHostView(
         release={{
           authorized: () => capability().allowed,
           policy,
-          language: () =>
-            r.record()?.body.language ??
-            (r.active() ? owner.current.language : context.language),
           issue,
         }}
         submit={{
@@ -338,7 +340,7 @@ function CommunityHostView(
             return r.busy() || events.busy();
           },
           get error() {
-            return events.error() ?? r.error();
+            return r.error() ?? events.error();
           },
           label: "Post",
           onSubmit: events.publish,

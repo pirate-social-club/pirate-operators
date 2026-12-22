@@ -117,16 +117,16 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(onTabChange).not.toHaveBeenCalled();
   });
 
-  test("Song goes straight to Review, which shows Song, Lyrics and a human language label with no release policy or videos row", () => {
+  test("the song form is one page: no review step, language, release policy or videos row", () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
+    const onSubmit = vi.fn();
 
-    const reviewHost = mount(() => (
+    const host = mount(() => (
       <CommunitySongComposer
         mode="song"
         availableCapabilities={["song"]}
         canCreateSongPost
         presentation="inline"
-        initialSongStep={2}
         song={{
           title: "Midnight Waves",
           primaryAudioUpload: file,
@@ -136,26 +136,29 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         release={{
           authorized: () => true,
           policy: () => CATALOG_RELEASE_POLICY,
-          language: () => "en",
           issue: () => "",
         }}
-        submit={{ label: "Post", onSubmit: () => {} }}
+        submit={{ label: "Post", onSubmit }}
       />
     ));
-    expect(reviewHost.textContent).toContain("Review");
-    expect(reviewHost.textContent).toContain("Midnight Waves");
-    expect(reviewHost.textContent).toContain("English");
-    expect(reviewHost.textContent).not.toContain(CATALOG_RELEASE_POLICY);
-    expect(reviewHost.textContent?.toLowerCase()).not.toContain("pirate");
-    expect(reviewHost.textContent).not.toContain("Release policy");
-    expect(reviewHost.textContent).not.toContain("Catalog release");
-    expect(reviewHost.textContent?.toLowerCase()).not.toContain("derivative");
-    expect(reviewHost.textContent).not.toContain("Videos");
-    expect(reviewHost.textContent).not.toContain("Nothing is published until");
-    expect(reviewHost.querySelectorAll('input[type="radio"], input[type="checkbox"]')).toHaveLength(0);
+    expect(host.querySelector<HTMLTextAreaElement>("#song-track-title")!.value).toBe("Midnight Waves");
+    expect(host.querySelector("#song-lyrics")).not.toBeNull();
+    expect(host.textContent).not.toContain("Review");
+    expect(host.textContent).not.toContain("Language");
+    expect(host.textContent).not.toContain("English");
+    expect(host.textContent).not.toContain(CATALOG_RELEASE_POLICY);
+    expect(host.textContent?.toLowerCase()).not.toContain("pirate");
+    expect(host.textContent).not.toContain("Release policy");
+    expect(host.textContent?.toLowerCase()).not.toContain("derivative");
+    expect(host.textContent).not.toContain("Videos");
+    expect(host.querySelectorAll('input[type="radio"], input[type="checkbox"]')).toHaveLength(0);
+    const buttons = [...host.querySelectorAll("button")];
+    expect(buttons.map((b) => b.textContent?.trim())).not.toContain("Continue");
+    buttons.find((b) => b.textContent?.trim() === "Post")!.click();
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
-  test("uploaded (retained) Review offers no Change on fixed Song and Lyrics, and Post stays available", () => {
+  test("a saved song's files and words are fixed, and Post stays available", () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     const host = mount(() => (
       <CommunitySongComposer
@@ -163,7 +166,6 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         availableCapabilities={["song"]}
         canCreateSongPost
         presentation="inline"
-        initialSongStep={2}
         song={{
           title: "Midnight Waves",
           primaryAudioUpload: file,
@@ -173,7 +175,6 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         release={{
           authorized: () => true,
           policy: () => CATALOG_RELEASE_POLICY,
-          language: () => "en",
           issue: () => "",
         }}
         songFlowRuntime={{
@@ -185,28 +186,25 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         submit={{ label: "Post", onSubmit: () => {} }}
       />
     ));
-    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim());
-    expect(host.textContent).toContain("Midnight Waves");
-    expect(host.textContent).toContain("English");
-    expect(buttons).not.toContain("Change");
-    expect(buttons).toContain("Post");
+    expect(host.querySelector<HTMLTextAreaElement>("#song-track-title")!.disabled).toBe(true);
+    expect(host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.disabled).toBe(true);
+    const buttons = [...host.querySelectorAll("button")];
+    for (const label of ["Remove audio", "Remove instrumental", "Remove vocals", "Add full song"])
+      expect(buttons.some((b) => b.getAttribute("aria-label") === label), label).toBe(false);
+    const post = buttons.find((b) => b.textContent?.trim() === "Post")!;
+    expect(post.disabled).toBe(false);
   });
 
-  test("advancing past Song shows explicit Paper Uploading view with progress and Stop button", async () => {
+  test("uploading shows its progress and a Stop button instead of the form", async () => {
     const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
     const onStopUpload = vi.fn();
-    const [progress, setProgress] = createSignal<{
-      completedFiles: number;
-      totalFiles: number;
-    } | null>(null);
-    let resolvePrepare!: (ok: boolean) => void;
+    const [uploading, setUploading] = createSignal(false);
     const host = mount(() => (
       <CommunitySongComposer
         mode="song"
         availableCapabilities={["song"]}
         canCreateSongPost
         presentation="inline"
-        initialSongStep={1}
         song={{
           title: "Midnight Waves",
           primaryAudioUpload: file,
@@ -216,42 +214,35 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         release={{
           authorized: () => true,
           policy: () => CATALOG_RELEASE_POLICY,
-          language: () => "en",
           issue: () => "",
         }}
         songFlowRuntime={{
           prepared: false,
           retained: false,
           locked: false,
-          get uploadProgress() {
-            return progress();
+          get uploading() {
+            return uploading();
           },
+          uploadProgress: { completedFiles: 0, totalFiles: 3 },
           onStopUpload,
-          prepare: async () => {
-            setProgress({ completedFiles: 0, totalFiles: 3 });
-            return new Promise<boolean>((resolve) => {
-              resolvePrepare = resolve;
-            });
-          },
+          prepare: async () => true,
         }}
-        submit={{ label: "Post", onSubmit: () => {} }}
+        submit={{ label: "Post", onSubmit: () => setUploading(true) }}
       />
     ));
-    const nextButton = host.querySelector<HTMLButtonElement>("[data-composer-forward]");
-    expect(nextButton).not.toBeNull();
-    nextButton!.click();
+    [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Post")!.click();
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Uploading");
     });
-    expect(host.textContent).toContain("0 of 3 files");
+    expect(host.textContent).toContain("0 of 3 files. Keep this page open.");
     expect(host.textContent).not.toContain("%");
+    expect(host.querySelector("#song-track-title")).toBeNull();
     const stopButton = [...host.querySelectorAll("button")].find(
       (btn) => btn.textContent?.trim() === "Stop",
     );
     expect(stopButton).toBeDefined();
     stopButton!.click();
     expect(onStopUpload).toHaveBeenCalledTimes(1);
-    resolvePrepare(false);
   });
 
   test("CommunityComposerHost renders distinct ErrorState for retryable 503 vs auth-required 401", () => {

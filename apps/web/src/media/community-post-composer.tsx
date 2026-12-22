@@ -17,6 +17,7 @@ import {
   type TextPostDraft,
 } from "./reference/src/features/posts/text-submission/text-post-panel.tsx";
 import type { TextSubmissionStore } from "./reference/src/features/posts/text-submission/text-submission-store.tsx";
+import { ReleaseStopped } from "./community-song-controller.ts";
 import { PostComposer } from "./reference/src/features/posts/post-composer/post-composer.tsx";
 import type {
   PostComposerProps,
@@ -135,6 +136,9 @@ function ComposerSession(props: CommunityPostComposerProps) {
   });
   const [draft, setDraft] = createSignal<TextPostDraft>(emptyTextPostDraft);
   const [submittedSongId, setSubmittedSongId] = createSignal<string>();
+  // A plain flag beside the signal: two taps can arrive before the signal
+  // has written, and the second must not report a failure.
+  let posting = false;
   const [songBusy, setSongBusy] = createSignal(false);
   const [songError, setSongError] = createSignal<string | null>(null);
   const close = () => {
@@ -162,7 +166,8 @@ function ComposerSession(props: CommunityPostComposerProps) {
     props.onOpenChange(false);
   };
   const postSong = async () => {
-    if (songBusy() || !props.song?.capability.allowed) return;
+    if (posting || !props.song?.capability.allowed) return;
+    posting = true;
     setSongBusy(true);
     setSongError(null);
     try {
@@ -177,9 +182,11 @@ function ComposerSession(props: CommunityPostComposerProps) {
         throw new Error("Song receipt changed authority");
       props.song.owner.adopt(receipt);
       setSubmittedSongId(receipt.submissionId);
-    } catch {
-      if (current()) setSongError("The song could not be submitted safely.");
+    } catch (failure) {
+      if (current() && !(failure instanceof ReleaseStopped))
+        setSongError("The song could not be submitted safely.");
     } finally {
+      posting = false;
       if (current()) setSongBusy(false);
     }
   };

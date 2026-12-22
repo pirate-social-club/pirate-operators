@@ -1,171 +1,71 @@
-import { createSignal, Show } from "solid-js";
+// The song form: one page with everything on it and one Post button (Paper
+// ZTS-0). Post uploads and publishes; while it runs the page shows the upload
+// and offers Stop. There is no review step.
+
+import type { JSX } from "@solidjs/web";
+import { Show } from "solid-js";
 
 import {
+  Button,
   Card,
+  CardFooter,
+  FormNote,
   IconButton,
+  IconWarningCircle,
   IconX,
   Spinner,
   Type,
-  cn,
 } from "../../design-system.ts";
-import { PostComposerRequiredSheet } from "../reference/src/features/posts/post-composer/required-post-sheet.tsx";
-import { PublishButton } from "../reference/src/features/posts/post-composer/submit-actions.tsx";
+import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
-import { SongStep } from "./song-step.tsx";
-import { SongReviewStep } from "./release-steps.tsx";
-import { createCommunitySongSteps } from "./song-steps.ts";
-import { PostComposerStepFooter } from "./step-footer.tsx";
-import type { CommunitySongComposerProps } from "./release-steps.tsx";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
-import { PostComposerWriteStep } from "../reference/src/features/posts/post-composer/write-step.tsx";
+import type { PostComposerProps } from "../reference/src/features/posts/post-composer/types.ts";
 import { createPhoneLayout } from "../reference/src/features/shell/composing-surface.tsx";
 
+export interface CommunitySongComposerProps extends PostComposerProps {
+  release: CommunityReleaseUI;
+}
+
 export function CommunitySongComposer(props: CommunitySongComposerProps) {
-  // Knows the phone layout from the first frame (see createPhoneLayout), so
-  // the step controls, which choose their form once when they mount, are the
-  // phone's from the start.
-  const phoneLayout = createPhoneLayout();
+  // Knows the phone layout from the first frame (see createPhoneLayout).
+  const phone = createPhoneLayout();
   const controller = createPostComposerController(props, {
-    isMobile: phoneLayout,
+    isMobile: phone,
     copy: defaultComposerCopy,
   });
-  const steps = createCommunitySongSteps(
-    () => controller.tabs.activeTab,
-    () => props.initialSongStep,
-  );
-  const [requiredSheetOpen, setRequiredSheetOpen] = createSignal(false);
-  const [preparing, setPreparing] = createSignal(false);
-  const isMultiStep = () => steps.list().length > 1;
-  const uploading = () =>
-    isMultiStep() && (preparing() || props.songFlowRuntime?.uploading === true);
-  const uploadProgress = () => {
-    const raw = props.songFlowRuntime?.uploadProgress;
-    if (
-      !raw ||
-      typeof raw.completedFiles !== "number" ||
-      typeof raw.totalFiles !== "number" ||
-      !Number.isFinite(raw.completedFiles) ||
-      !Number.isFinite(raw.totalFiles) ||
-      raw.totalFiles <= 0
-    ) {
+  const flow = () => props.songFlowRuntime;
+  const uploading = () => flow()?.uploading === true;
+  const progress = () => {
+    const raw = flow()?.uploadProgress;
+    if (!raw || !Number.isFinite(raw.completedFiles) || !(raw.totalFiles > 0))
       return null;
-    }
-    const totalFiles = Math.max(1, Math.round(raw.totalFiles));
-    const completedFiles = Math.max(
-      0,
-      Math.min(totalFiles, Math.round(raw.completedFiles)),
+    const total = Math.max(1, Math.round(raw.totalFiles));
+    return {
+      total,
+      done: Math.max(0, Math.min(total, Math.round(raw.completedFiles))),
+    };
+  };
+  // Title, the full song and both parts. A saved song already has its files.
+  const complete = () => {
+    const song = controller.song.state,
+      saved = flow();
+    return (
+      saved?.prepared === true ||
+      ((Boolean(song.primaryAudioUpload) || saved?.audioPrepared === true) &&
+        (Boolean(song.instrumentalAudioUpload) || saved?.stems?.instrumental === true) &&
+        (Boolean(song.vocalAudioUpload) || saved?.stems?.vocals === true) &&
+        Boolean(song.title?.trim()))
     );
-    return { completedFiles, totalFiles };
   };
 
-  const requestPost = () => {
-    if (controller.requirements.requiresPostSheet) {
-      setRequiredSheetOpen(true);
-      return;
-    }
-    controller.submit.onSubmit?.();
-  };
-
-  const stepContent = () => {
-    if (!isMultiStep()) {
-      return (
-        <>
-          <PostComposerWriteStep
-            attachmentBarPlacement={props.attachmentBarPlacement}
-            onVideoEntry={props.onVideoEntry}
-            controller={controller}
-          >
-            <PublishButton
-              class="min-w-40"
-              controller={controller}
-              label={controller.submit.label}
-              onClick={requestPost}
-            />
-          </PostComposerWriteStep>
-        </>
-      );
-    }
-    if (uploading()) {
-      return (
-        <div
-          aria-busy="true"
-          aria-live="polite"
-          class="flex min-h-80 flex-1 flex-col items-center justify-center gap-4 px-6 py-12 text-center"
-          data-composer-uploading
-          role="status"
-        >
-          <Spinner class="size-14 text-primary" decorative size="lg" />
-          <div class="flex flex-col items-center gap-1">
-            <Type as="h2" variant="h3" class="text-center">
-              Uploading
-            </Type>
-            <Show when={uploadProgress()}>
-              {(progress) => (
-                <Type
-                  as="p"
-                  variant="body"
-                  class="text-center text-muted-foreground"
-                  data-upload-files={`${progress().completedFiles}/${progress().totalFiles}`}
-                >
-                  {progress().completedFiles} of {progress().totalFiles} files
-                </Type>
-              )}
-            </Show>
-          </div>
-        </div>
-      );
-    }
-    switch (steps.current()) {
-      case "song":
-        return (
-          <SongStep
-            controller={controller}
-            runtime={props.songFlowRuntime}
-            release={props.release}
-          />
-        );
-      case "review":
-        return (
-          <SongReviewStep
-            controller={controller}
-            recipients={props.recipientProfiles}
-            runtime={props.songFlowRuntime}
-            release={props.release}
-            steps={steps}
-          />
-        );
-    }
-  };
-
-  // Paper rulings 11 and 12: the way out and the step's name at the top, the
-  // labelled forward button at the bottom (full width on a phone).
-  const stepHeader = () => (
-    <PostComposerStepFooter
-      controller={controller}
-      layout="header"
-      onClose={() => props.onClose?.()}
-      runtime={props.songFlowRuntime}
-      release={props.release}
-      steps={steps}
-      uploading={uploading()}
-    />
-  );
-  const stepFooter = (placement: "fixed" | "inline" | undefined) => (
-    <PostComposerStepFooter
-      controller={controller}
-      placement={placement}
-      runtime={props.songFlowRuntime}
-      release={props.release}
-      steps={steps}
-      uploading={uploading()}
-      onPreparingChange={setPreparing}
-    />
-  );
-
-  // Mobile header: close on the left; a single-step post publishes from an
-  // icon button on the right, whose accessible name is the post label.
-  const mobileHeader = () => (
-    <header class="flex min-h-12 items-center justify-between gap-2 px-1">
+  const header = () => (
+    <header
+      class={
+        phone()
+          ? "grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center px-1"
+          : "-ms-2 flex items-center gap-2 px-8 pt-6"
+      }
+    >
       <IconButton
         aria-label="Close composer"
         onClick={() => props.onClose?.()}
@@ -173,140 +73,129 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       >
         <IconX class="size-5" />
       </IconButton>
-      <Show when={!isMultiStep()}>
-        <PublishButton
-          compact
-          controller={controller}
-          label={controller.submit.label}
-          onClick={requestPost}
-        />
-      </Show>
+      <Type
+        as="h1"
+        class={phone() ? "text-center" : undefined}
+        variant={phone() ? "h3" : "h2"}
+      >
+        {controller.copy.steps.song}
+      </Type>
     </header>
   );
 
-  return (
-    <>
-      <Show
-        when={props.presentation === "inline"}
-        fallback={
-          <div class={cn("w-full space-y-2", !controller.isMobile() && "pt-0")}>
-            <Show when={controller.isMobile() && !isMultiStep()}>
-              <div
-                class="sticky -top-4 z-20 -mt-4 bg-background pt-4"
-                data-composer-sticky-header
-              >
-                {mobileHeader()}
-              </div>
-            </Show>
-
-            <Show
-              when={controller.isMobile()}
-              fallback={
-                <Card class="relative mx-auto w-full max-w-3xl overflow-hidden bg-card shadow-none">
-                  <Show
-                    when={isMultiStep()}
-                    fallback={
-                      <IconButton
-                        aria-label="Close composer"
-                        class="absolute end-3 top-3 z-10"
-                        onClick={() => props.onClose?.()}
-                        variant="ghost"
-                      >
-                        <IconX class="size-6" />
-                      </IconButton>
-                    }
-                  >
-                    {stepHeader()}
-                  </Show>
-                  <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
-                  {stepContent()}
-                  <Show when={isMultiStep()}>
-                    {stepFooter(props.attachmentBarPlacement)}
-                  </Show>
-                </Card>
-              }
-            >
-              <Show
-                when={isMultiStep()}
-                fallback={
-                  <>
-                    <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
-                    {stepContent()}
-                  </>
-                }
-              >
-                {/* Pinned at the scroll edge; its padding paints over the form's
-                top padding so nothing is seen scrolling above the header. */}
-                <div
-                  class="sticky -top-4 z-20 -mt-4 bg-background pt-4"
-                  data-composer-sticky-header
-                >
-                  {stepHeader()}
-                </div>
-                <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
-                {stepContent()}
-                {stepFooter(props.attachmentBarPlacement)}
-              </Show>
-            </Show>
-          </div>
-        }
+  const content = () => (
+    <Show
+      when={uploading()}
+      fallback={
+        <SongStep
+          controller={controller}
+          runtime={props.songFlowRuntime}
+          release={props.release}
+        />
+      }
+    >
+      <div
+        aria-busy="true"
+        aria-live="polite"
+        class="flex min-h-80 flex-1 flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+        data-composer-uploading
+        role="status"
       >
-        <Show
-          when={phoneLayout()}
-          fallback={
-            <Card class="w-full overflow-hidden">
-              <Show
-                when={isMultiStep()}
-                fallback={
-                  <header class="flex items-center gap-2 px-5 pt-5 md:px-8 md:pt-6">
-                    <IconButton
-                      aria-label="Close composer"
-                      class="-ms-2"
-                      onClick={() => props.onClose?.()}
-                      variant="ghost"
-                    >
-                      <IconX class="size-5" />
-                    </IconButton>
-                    <Type as="h2" variant="h2">
-                      New post
-                    </Type>
-                  </header>
-                }
-              >
-                {stepHeader()}
-              </Show>
-              <div class="max-md:px-5">
-                <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
-                {stepContent()}
-              </div>
-              <Show when={isMultiStep()}>{stepFooter("inline")}</Show>
-            </Card>
-          }
-        >
-          {/* A phone gets a flat surface: close or back beside the step's name
-              at the top, and the labelled forward button full width in a
-              footer, both kept on screen while the steps scroll. */}
-          <div class="flex min-h-dvh w-full flex-col" data-presentation="flat">
-            <div
-              class="sticky top-0 z-20 -mx-4 bg-background px-3 pt-[env(safe-area-inset-top)]"
-              data-composer-sticky-header
-            >
-              <Show when={isMultiStep()} fallback={mobileHeader()}>
-                {stepHeader()}
-              </Show>
-            </div>
-            <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
-            {stepContent()}
-            <Show when={isMultiStep()}>{stepFooter("inline")}</Show>
-          </div>
-        </Show>
-      </Show>
+        <Spinner class="size-14 text-primary" decorative size="lg" />
+        <div class="flex flex-col items-center gap-1">
+          <Type as="h2" variant="h3" class="text-center">
+            Uploading
+          </Type>
+          <Type
+            as="p"
+            variant="body"
+            class="text-center text-muted-foreground"
+            data-upload-files={progress() ? `${progress()!.done}/${progress()!.total}` : undefined}
+          >
+            <Show when={progress()}>
+              {(files) => <>{files().done} of {files().total} files. </>}
+            </Show>
+            Keep this page open.
+          </Type>
+        </div>
+      </div>
+    </Show>
+  );
 
-      <PostComposerRequiredSheet
-        controller={controller}
-        onOpenChange={setRequiredSheetOpen}
-        open={requiredSheetOpen()}
-      />
-    </>
+  const action = (): JSX.Element => (
+    <Show
+      when={!uploading()}
+      fallback={
+        <Show when={flow()?.onStopUpload}>
+          <Button
+            class={phone() ? "h-12 w-full" : "min-w-40"}
+            onClick={() => flow()?.onStopUpload?.()}
+            size="lg"
+            variant="outline"
+          >
+            Stop
+          </Button>
+        </Show>
+      }
+    >
+      <div class="flex w-full flex-col gap-3 md:flex-row md:items-center md:justify-end">
+        <Show when={props.release.issue()}>
+          {(issue) => <FormNote tone="warning">{issue()}</FormNote>}
+        </Show>
+        <Show when={props.submit?.error}>
+          {(message) => (
+            <div class="flex items-center justify-center gap-2" role="alert">
+              <IconWarningCircle aria-hidden="true" class="size-4 shrink-0 text-destructive-text" />
+              <Type as="p" variant="caption">{message()}</Type>
+            </div>
+          )}
+        </Show>
+        <Button
+          class={phone() ? "h-12 w-full" : "min-w-40"}
+          disabled={!complete() || !props.release.authorized() || props.submit?.disabled === true}
+          loading={props.submit?.loading === true}
+          onClick={() => props.submit?.onSubmit?.()}
+          size="lg"
+        >
+          {props.submit?.label ?? "Post"}
+        </Button>
+      </div>
+    </Show>
+  );
+
+  return (
+    <Show
+      when={phone()}
+      fallback={
+        <Card class="w-full overflow-hidden">
+          {header()}
+          <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
+          {content()}
+          <CardFooter class="justify-end gap-3 border-t border-border-soft px-8 py-5">
+            {action()}
+          </CardFooter>
+        </Card>
+      }
+    >
+      {/* A phone gets a flat surface: the way out beside the name at the top,
+          and the button in a footer, both kept on screen while the form
+          scrolls. */}
+      <div class="flex min-h-dvh w-full flex-col" data-presentation="flat">
+        <div
+          class="sticky top-0 z-20 -mx-4 bg-background px-3 pt-[env(safe-area-inset-top)]"
+          data-composer-sticky-header
+        >
+          {header()}
+        </div>
+        <Show when={props.mediaStatus}>{props.mediaStatus!()}</Show>
+        {content()}
+        <div
+          class="sticky bottom-0 z-20 -mx-4 mt-auto flex flex-col border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
+          data-composer-footer
+        >
+          {action()}
+        </div>
+      </div>
+    </Show>
   );
 }

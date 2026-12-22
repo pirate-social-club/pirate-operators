@@ -1,19 +1,17 @@
-// Song step: the audio first (its card shows the cover), then the cover, the
-// title and optional lyrics, one full-width field per row. Next uploads the
-// audio and opens Review; there is no release-settings step.
-// Primary audio, Instrumental and Vocals are required; the title is prefilled
-// from ID3 or the filename and stays editable.
+// The song form's fields (Paper ZTS-0): cover and title together, then the
+// audio with its instrumental and vocals as three related rows, then lyrics.
+// The title is prefilled from the recording's tags or its file name and stays
+// editable. Language is not asked.
 
 import { createSignal, onCleanup, Show } from "solid-js";
 
 import {
+  Button,
   CardContent,
   IconButton,
   IconMusicNote,
-  IconPlus,
   IconUploadSimple,
   IconX,
-  Input,
   Textarea,
   Type,
 } from "../../design-system.ts";
@@ -25,36 +23,41 @@ import {
 import { acceptsCover } from "../community-contracts.ts";
 import { readSongFile } from "../community-song-cover.ts";
 import { CoverField } from "./cover-field.tsx";
-import { PostComposerAttachmentCard } from "../reference/src/features/posts/post-composer/attachment-card.tsx";
 import { FieldLabel } from "../reference/src/features/posts/post-composer/fields.tsx";
-import { createObjectUrl } from "../reference/src/features/posts/post-composer/media-hooks.ts";
 import type { PostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import type { SongFlowRuntime } from "../reference/src/features/posts/post-composer/types.ts";
+
+/** What the community lets this person post. */
+export interface CommunityReleaseUI {
+  authorized(): boolean;
+  policy(): string;
+  issue(): string;
+}
 
 export function SongStep(props: {
   controller: PostComposerController;
   runtime?: SongFlowRuntime;
-  release?: import("./release-steps.tsx").CommunityReleaseUI;
+  release?: CommunityReleaseUI;
 }) {
   const controller = props.controller;
   const song = () => controller.song.state;
-  const coverPreview = createObjectUrl(() => song().coverUpload);
   const [dragging, setDragging] = createSignal(false);
   const [readingFile, setReadingFile] = createSignal(false);
   const [fileError, setFileError] = createSignal<string | null>(null);
+  // Once a song is saved, its files and words are fixed.
   const audioLocked = () => props.runtime?.retained === true;
-  const coverLocked = () =>
-    props.runtime?.locked === true || props.runtime?.prepared === true;
+  const coverLocked = () => props.runtime?.locked === true;
+  const stemLocked = (slot: "instrumental" | "vocals") =>
+    audioLocked() ||
+    props.runtime?.locked === true ||
+    props.runtime?.stems?.[slot] === true ||
+    props.runtime?.pendingStems?.[slot] === true;
+  const anyEmpty = () =>
+    !audioLocked() &&
+    (!song().primaryAudioUpload ||
+      !song().instrumentalAudioUpload ||
+      !song().vocalAudioUpload);
   let dragCounter = 0;
-  let audioInput: HTMLInputElement | undefined;
-
-  const attachment = () => {
-    const upload = song().primaryAudioUpload;
-    const label = upload?.name ?? song().primaryAudioLabel;
-    return label?.trim()
-      ? ({ kind: "song", label, artworkUrl: coverPreview() } as const)
-      : null;
-  };
 
   let fileSelection = 0;
   let live = true;
@@ -97,6 +100,29 @@ export function SongStep(props: {
       if (selection === fileSelection) setReadingFile(false);
     }
   }
+
+  const chooseStem = (slot: "instrumental" | "vocals", file: File) => {
+    if (stemLocked(slot)) return;
+    const issue = publicSongAudioIssue(file);
+    if (issue !== null) {
+      setFileError(issue);
+      return;
+    }
+    setFileError(null);
+    controller.song.update((current) =>
+      slot === "instrumental"
+        ? { ...current, instrumentalAudioUpload: file, instrumentalAudioLabel: file.name }
+        : { ...current, vocalAudioUpload: file, vocalAudioLabel: file.name },
+    );
+  };
+  const removeStem = (slot: "instrumental" | "vocals") => {
+    if (stemLocked(slot)) return;
+    controller.song.update((current) =>
+      slot === "instrumental"
+        ? { ...current, instrumentalAudioUpload: null, instrumentalAudioLabel: undefined }
+        : { ...current, vocalAudioUpload: null, vocalAudioLabel: undefined },
+    );
+  };
 
   const drop = (event: DragEvent) => {
     event.preventDefault();
@@ -148,227 +174,161 @@ export function SongStep(props: {
         </div>
       </Show>
 
-      <section class="space-y-3">
-        <FieldLabel label="Audio" required />
-        <Show
-          when={attachment()}
-          fallback={
-            <Show
-              when={audioLocked()}
-              fallback={
-                <button
-                  class="grid w-full cursor-pointer place-items-center gap-3 rounded-[var(--radius-lg)] border-2 border-dashed border-border-soft bg-muted/20 px-4 py-10 text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={() => audioInput?.click()}
-                  type="button"
-                >
-                  <IconMusicNote class="size-8" />
-                  <Type as="span" variant="body-strong">
-                    Add audio
-                  </Type>
-                </button>
-              }
-            >
-              <Type as="p" variant="caption" class="text-muted-foreground">
-                {props.runtime?.audioPrepared
-                  ? "Audio is retained by the server; the browser file is unavailable."
-                  : "The browser audio file is unavailable. Cancel this submission to start again."}
-              </Type>
-            </Show>
-          }
-        >
-          <PostComposerAttachmentCard
-            attachment={attachment()!}
-            onChange={() => undefined}
-            onRemove={removeAudio}
-            onReplace={() => audioInput?.click()}
+      <div class="flex items-start gap-3">
+        <Show when={acceptsCover(props.release?.policy() ?? "")}>
+          <CoverField
+            file={song().coverUpload ?? null}
+            locked={coverLocked()}
+            onChange={(file) =>
+              controller.song.update((current) => ({
+                ...current,
+                coverUpload: file,
+                coverLabel: file?.name,
+                coverSource: file ? "upload" : undefined,
+              }))
+            }
           />
         </Show>
-        <Show when={fileError()}>
-          <Type as="p" variant="caption" class="text-destructive-text">
-            {fileError()}
-          </Type>
-        </Show>
-      </section>
-
-      <section class="grid grid-cols-2 gap-3">
-        <StemSlot
-          file={song().instrumentalAudioUpload ?? null}
-          id="song-stem-instrumental"
-          label="Instrumental"
-          attached={props.runtime?.stems?.instrumental === true}
-          locked={
-            props.runtime?.locked === true ||
-            props.runtime?.stems?.instrumental === true ||
-            props.runtime?.pendingStems?.instrumental === true
-          }
-          onChange={(file) =>
-            controller.song.update((current) => ({
-              ...current,
-              instrumentalAudioUpload: file,
-              instrumentalAudioLabel: file?.name,
-            }))
-          }
-          onReject={setFileError}
-        />
-        <StemSlot
-          file={song().vocalAudioUpload ?? null}
-          id="song-stem-vocals"
-          label="Vocals"
-          attached={props.runtime?.stems?.vocals === true}
-          locked={
-            props.runtime?.locked === true ||
-            props.runtime?.stems?.vocals === true ||
-            props.runtime?.pendingStems?.vocals === true
-          }
-          onChange={(file) =>
-            controller.song.update((current) => ({
-              ...current,
-              vocalAudioUpload: file,
-              vocalAudioLabel: file?.name,
-            }))
-          }
-          onReject={setFileError}
-        />
-      </section>
-
-      <Show when={acceptsCover(props.release?.policy() ?? "")}>
-        <CoverField
-          embedded={song().coverSource === "embedded"}
-          file={song().coverUpload ?? null}
-          locked={coverLocked()}
-          onChange={(file) =>
-            controller.song.update((current) => ({
-              ...current,
-              coverUpload: file,
-              coverLabel: file?.name,
-              coverSource: file ? "upload" : undefined,
-            }))
-          }
-        />
-      </Show>
+        <section class="min-w-0 flex-1">
+          <FieldLabel htmlFor="song-track-title" label="Title" required />
+          <Textarea
+            id="song-track-title"
+            class="min-h-[104px] resize-none text-lg font-semibold [field-sizing:content]"
+            disabled={audioLocked()}
+            maxlength={200}
+            onInput={(event) => {
+              const title = event.currentTarget.value.replace(/[\r\n]+/g, " ");
+              controller.song.update((current) => ({ ...current, title }));
+            }}
+            value={song().title ?? ""}
+          />
+        </section>
+      </div>
 
       <section>
-        <FieldLabel htmlFor="song-track-title" label="Song title" required />
-        <Input
-          id="song-track-title"
-          disabled={audioLocked() || readingFile()}
-          maxlength={200}
-          onChange={(event) =>
-            controller.song.update((current) => ({
-              ...current,
-              title: event.currentTarget.value,
-            }))
-          }
-          placeholder="Song title"
-          value={song().title ?? ""}
-        />
+        <div class="flex items-baseline justify-between gap-3">
+          <FieldLabel label="Audio" required />
+          <Show when={anyEmpty()}>
+            <Type as="span" variant="caption" class="mb-2 text-muted-foreground">
+              MP3, up to 25 MB
+            </Type>
+          </Show>
+        </div>
+        <div class="divide-y divide-border-soft rounded-[var(--radius-lg)] border border-border-soft">
+          <AudioRow
+            name="Full song"
+            inputLabel="Upload audio"
+            removeLabel="Remove audio"
+            file={song().primaryAudioUpload ?? null}
+            attached={props.runtime?.audioPrepared === true}
+            locked={audioLocked()}
+            busy={readingFile()}
+            onFile={(file) => void selectFile(file)}
+            onRemove={removeAudio}
+          />
+          <AudioRow
+            id="song-stem-instrumental"
+            name="Instrumental"
+            inputLabel="Upload instrumental"
+            removeLabel="Remove instrumental"
+            file={song().instrumentalAudioUpload ?? null}
+            attached={props.runtime?.stems?.instrumental === true}
+            locked={stemLocked("instrumental")}
+            onFile={(file) => chooseStem("instrumental", file)}
+            onRemove={() => removeStem("instrumental")}
+          />
+          <AudioRow
+            id="song-stem-vocals"
+            name="Vocals"
+            inputLabel="Upload vocals"
+            removeLabel="Remove vocals"
+            file={song().vocalAudioUpload ?? null}
+            attached={props.runtime?.stems?.vocals === true}
+            locked={stemLocked("vocals")}
+            onFile={(file) => chooseStem("vocals", file)}
+            onRemove={() => removeStem("vocals")}
+          />
+        </div>
+        <Show when={fileError()}>
+          <div role="alert">
+            <Type as="p" variant="caption" class="mt-2 text-destructive-text">
+              {fileError()}
+            </Type>
+          </div>
+        </Show>
       </section>
 
       <section>
         <FieldLabel htmlFor="song-lyrics" label="Lyrics" />
         <Textarea
           id="song-lyrics"
-          class="min-h-32 resize-y"
+          class="min-h-48 resize-y [field-sizing:content]"
           disabled={audioLocked()}
           maxlength={PUBLIC_SONG_LYRICS_MAX_CHARACTERS}
-          onChange={(event) =>
+          onInput={(event) =>
             controller.fields.onLyricsValueChange?.(event.currentTarget.value)
           }
           value={controller.fields.lyricsValue}
         />
       </section>
-
-      <input
-        accept=".mp3,audio/mpeg"
-        aria-label="Upload audio"
-        class="sr-only"
-        disabled={audioLocked() || readingFile()}
-        onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          if (file) void selectFile(file);
-          event.currentTarget.value = "";
-        }}
-        ref={audioInput}
-        type="file"
-      />
     </CardContent>
   );
 }
 
-/** Keep an uncertain stem's original file until its attachment is reconciled. */
-function StemSlot(props: {
+/** One of the song's three recordings: its name, its file once there is one,
+ * and Add or remove. A saved song's rows offer neither. */
+function AudioRow(props: {
+  id?: string;
+  name: string;
+  inputLabel: string;
+  removeLabel: string;
   file: File | null;
-  id: string;
-  label: string;
-  locked: boolean;
   attached: boolean;
-  onChange: (file: File | null) => void;
-  onReject: (message: string | null) => void;
+  locked: boolean;
+  busy?: boolean;
+  onFile: (file: File) => void;
+  onRemove: () => void;
 }) {
   let input: HTMLInputElement | undefined;
-  const choose = (file: File | undefined) => {
-    if (!file || props.locked) return;
-    const issue = publicSongAudioIssue(file);
-    if (issue !== null) {
-      props.onReject(issue);
-      return;
-    }
-    props.onReject(null);
-    props.onChange(file);
-  };
   return (
-    <div class="flex min-w-0 flex-col">
-      <FieldLabel htmlFor={props.id} label={props.label} required />
-      <Show
-        when={props.file || props.attached}
-        fallback={
-          <button
-            aria-label={`Add audio for ${props.label.toLowerCase()}`}
-            class="flex h-14 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-input bg-background px-3 text-base text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-            disabled={props.locked}
-            onClick={() => input?.click()}
-            type="button"
-          >
-            <IconPlus class="size-4 shrink-0" />
-            <span class="truncate">Add audio</span>
-          </button>
-        }
-      >
-        <div class="flex h-14 items-center gap-2 rounded-[var(--radius-lg)] border border-border-soft bg-background px-3">
-          <div class="min-w-0 flex-1">
-            <Show when={props.file}>
-              {(file) => (
-                <Type as="p" class="truncate" variant="caption">
-                  {file().name}
-                </Type>
-              )}
-            </Show>
-            <Show when={!props.file && props.attached}>
-              <Type as="p" class="truncate text-muted-foreground" variant="caption">
-                Attached
-              </Type>
-            </Show>
-          </div>
-          <IconButton
-            aria-label={`Remove ${props.label.toLowerCase()}`}
-            disabled={props.locked}
-            onClick={() => {
-              if (!props.locked) props.onChange(null);
-            }}
-            variant="ghost"
-          >
+    <div class="flex min-h-16 items-center gap-3 px-4 py-2" data-audio-row={props.name}>
+      <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
+      <div class="min-w-0 flex-1">
+        <Type as="p" variant="body-strong">{props.name}</Type>
+        <Show when={props.file || props.attached}>
+          <Type as="p" variant="caption" class="truncate text-muted-foreground">
+            {props.file?.name ?? "Attached"}
+          </Type>
+        </Show>
+      </div>
+      <Show when={!props.locked}>
+        <Show
+          when={props.file}
+          fallback={
+            <Button
+              aria-label={`Add ${props.name.toLowerCase()}`}
+              disabled={props.busy}
+              onClick={() => input?.click()}
+              variant="secondary"
+            >
+              Add
+            </Button>
+          }
+        >
+          <IconButton aria-label={props.removeLabel} onClick={() => props.onRemove()} variant="ghost">
             <IconX class="size-4" />
           </IconButton>
-        </div>
+        </Show>
       </Show>
       <input
         accept=".mp3,audio/mpeg"
-        aria-label={`Upload ${props.label.toLowerCase()}`}
+        aria-label={props.inputLabel}
         class="sr-only"
-        disabled={props.locked}
+        disabled={props.locked || props.busy}
         id={props.id}
         onChange={(event) => {
-          choose(event.currentTarget.files?.[0]);
+          const file = event.currentTarget.files?.[0];
+          if (file) props.onFile(file);
           event.currentTarget.value = "";
         }}
         ref={input}
