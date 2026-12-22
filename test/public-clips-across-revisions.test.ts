@@ -300,16 +300,27 @@ test("a removal that failed is finished by the schedule after a new revision, an
         (each) => each instanceof Error && each.message === "dance_private_policy_changed",
       ),
     );
+  const sent = f.chain.effects.broadcasts;
+  // The first run sends the hide, which is not confirmed yet.
   await tick();
-  const hidden = await onChain(clip.videoPost.postId);
-  assert.equal(hidden.revision, 2n);
+  assert.equal(f.chain.effects.broadcasts, sent + 1);
+  const sending = await recordOf(clips, gone),
+    { hide } = sending.videoPost;
+  assert.equal(JSON.parse(hide.request_json).publication.configurationRevision, 2);
+  assert.equal(sending.videoPost.hideHistory, undefined, "exactly one hide is signed");
+  assert.equal(sending.erasePending, true);
+  assert.notEqual(sending.videoPost.removed, true);
+  assert.deepEqual(await feed(clips), [200, [watched]]);
+
+  // The next one confirms it and sends nothing more.
+  await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }, [
+    JSON.parse(hide.prepared_json).replay.transactionHash,
+  ]);
+  await tick();
+  assert.equal(f.chain.effects.broadcasts, sent + 1);
+  assert.equal((await onChain(clip.videoPost.postId)).revision, 2n);
   assert.equal(await media.head(clip.renditionKey), null);
   assert.deepEqual([...new Set(pins)].sort(), ["pin hidden", "remove manifest", "remove video"]);
-  if ((await recordOf(clips, gone)).erasePending) {
-    // The hide was sent but had too few confirmations to be recorded.
-    await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
-    await tick();
-  }
   const finished = await recordOf(clips, gone);
   assert.equal(finished.erasePending, false);
   assert.equal(finished.state, "withdrawn");
@@ -317,6 +328,7 @@ test("a removal that failed is finished by the schedule after a new revision, an
 
   await tick();
   assert.deepEqual(await recordOf(clips, gone), finished, "a finished removal is left alone");
+  assert.equal(f.chain.effects.broadcasts, sent + 1);
   assert.equal((await onChain(clip.videoPost.postId)).revision, 2n);
   assert.deepEqual(await others(), untouched);
   for (const { videoPost } of [untouched[0], untouched[1]])
