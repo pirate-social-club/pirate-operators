@@ -9,13 +9,11 @@
  *      signals Type=notify readiness via systemd-notify --ready when NOTIFY_SOCKET
  *      is set so dependent host services order After= this unit).
  *
- * Restart requirement:
- *   deploy/linux/managed-key-channel.ts (createManagedKeyClient) pins the Unix
- *   socket inode (dev, ino) and fails closed with `key_agent_changed` if the
- *   socket is recreated. Whenever this managed key agent restarts, restart the
- *   dependent Web2 host service so it opens a fresh client on the new socket
- *   inode. Stale sockets are never deleted automatically; remove only after
- *   confirming no prior agent holds the dedicated control lease.
+ * The running host service checks the replacement socket and authenticates
+ * the agent for the same installation and issuer before its next request.
+ * Offline clients stay pinned to the original socket. After a crash the
+ * agent can reclaim its own lease only after proving the prior owner dead.
+ * It removes a matching private socket only if it refuses a connection.
  */
 import assert from "node:assert/strict";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
@@ -25,6 +23,7 @@ import { constants } from "node:fs";
 import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
+import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { installationReference, privateDirectory, privateFile, syncDirectory, type OperationLease } from "./backend-state.ts";
 import {
   canonicalDigest,
@@ -605,8 +604,9 @@ export async function resolveWeb2HostAgentConfig(
 }
 
 /** Start the persistent managed key agent on its dedicated private control
- * lease. Refuses pre-existing sockets without deleting them, signals optional
- * Type=notify readiness once listening, and handles partial failure cleanly. */
+ * lease. Takes over the lock and socket of a killed agent, refuses any other
+ * pre-existing socket without deleting it, signals optional Type=notify
+ * readiness once listening, and handles partial failure cleanly. */
 export async function startWeb2HostAgent(
   configFile: string,
   options: { notifyReady?: () => Promise<void> } = {},
@@ -618,15 +618,11 @@ export async function startWeb2HostAgent(
   close(): Promise<void>;
 }> {
   const resolved = await resolveWeb2HostAgentConfig(configFile);
-  // Refuse pre-existing socket; never delete stale sockets automatically.
-  try {
-    await lstat(resolved.socket);
-    assert.fail("web2_agent_socket_exists");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-
-  const control = await acquireWeb2ServiceControl(resolved.controlDirectory, resolved.cfg.installationId);
+  const control = await acquireWeb2ServiceControl(resolved.controlDirectory, resolved.cfg.installationId, {
+    ownerKind: "web2-host-agent",
+    // An upgrade needs this agent to sign while its maintenance guard is held.
+    reclaimDeadService: { maintenanceDirectory: null },
+  });
   let authBytes: Buffer | undefined;
   let agent: Awaited<ReturnType<typeof startManagedKeyAgent>> | undefined;
   let closed = false;
@@ -650,6 +646,10 @@ export async function startWeb2HostAgent(
   };
 
   try {
+    await reclaimDeadSocket(resolved.socket, () => control.lease.assertHeld()).catch((cause) => {
+      if (!cause?.message?.startsWith("community_socket_not_reclaimable")) throw cause;
+      throw new Error("web2_agent_socket_exists", { cause });
+    });
     const authFh = await privateFile(resolved.keyAuthenticationFile, 32);
     try {
       authBytes = await authFh.readFile();

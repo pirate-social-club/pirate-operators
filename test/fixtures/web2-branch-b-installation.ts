@@ -167,10 +167,16 @@ function realMp3(frames: number) {
 const sha256Hex = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 
-export async function createBranchBInstallation(t: TestContext) {
+export async function createBranchBInstallation(
+  t: TestContext,
+  options: { runtimeDirectory?: string } = {},
+) {
   // The host Dance renderer listens on a Unix socket beside the readback key.
   // A short root keeps that path inside the kernel's 108-byte limit.
-  const host = await createDisposableCommunityHost({ rootPrefix: "pw2-" });
+  const host = await createDisposableCommunityHost({
+    rootPrefix: "pw2-",
+    ...options,
+  });
   const {
     root,
     hosted,

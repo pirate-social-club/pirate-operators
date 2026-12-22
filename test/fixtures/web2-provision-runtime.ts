@@ -7,8 +7,9 @@ import type { TestContext } from "node:test";
 // runner directory can be inaccessible after setuid. Use a fresh private
 // directory in the sticky lock directory in that case.
 export async function provisionRuntime(t: TestContext) {
-  for (const parent of [process.env.PIRATE_TEST_RUN_PARENT, `/run/user/${process.getuid!()}`, "/run/lock"]) {
-    if (!parent?.startsWith("/run/")) continue;
+  // System units cannot use the per-login runtime tree, even if writable.
+  for (const parent of [process.env.PIRATE_TEST_RUN_PARENT, "/run/lock"]) {
+    if (!parent?.startsWith("/run/") || /^\/run\/(?:user|private)(?:\/|$)/.test(parent)) continue;
     try {
       await access(parent, constants.W_OK | constants.X_OK);
     } catch {

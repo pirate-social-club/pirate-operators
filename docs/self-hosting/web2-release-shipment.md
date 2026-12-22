@@ -212,9 +212,17 @@ The receiver preflights `release/` and refuses a top-level
 part of the verified tree. The receiver writes checked members into a new
 private sibling staging directory. It ignores archive ownership, preserves
 `0400` for the backend, `0444` for ordinary files and `0555` for directories and
-executables. It verifies the full tree, promotes with Linux
-`renameat2(RENAME_NOREPLACE)`, syncs and verifies the final tree again. Even
+executables. It verifies the full tree, then makes it durable with one checked
+`syncfs(2)` instead of a sync per file. Only then does it promote with Linux
+`renameat2(RENAME_NOREPLACE)`, sync the parent directory and verify the final
+tree again. Any sync failure refuses the import. Linux 5.8 or newer is required,
+because older kernels do not report writeback errors from `syncfs(2)`. The sync
+covers the whole filesystem, so other heavy writes there can delay it. Even
 an empty existing destination is refused. No code from the release runs.
+
+If the parent directory sync fails, the complete verified release is already at
+its path but no receipt is written, and a power loss could still undo the
+rename. `check` compares bytes and does not repeat that sync.
 
 Capture exit status and the JSON receipt outside the release and inbox.
 A missing receipt leaves completion uncertain. Preserve the original attempt

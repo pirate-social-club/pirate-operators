@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "measurement": "Summed JUnit testcase seconds per file from the eight hosted root shards of PR #342. The mounted three-activity fixture is counted under its test entry point. These estimates are for scheduling only.",
+  "measurement": "Summed JUnit testcase seconds per file from the eight hosted root shards of PR #342. The mounted three-activity fixture is counted under its test entry point. Local test timings supply the initial estimates for socket recovery, service restart, lease takeover, importer durability and pairing renewal. These estimates are for scheduling only.",
   "sourceRuns": [
     50878864012
   ],
@@ -54,6 +54,7 @@
     "test/community-release-history.test.ts": 1.496,
     "test/community-release.test.ts": 0.061,
     "test/community-setup.test.ts": 0.076,
+    "test/community-socket-restart.test.ts": 3.786,
     "test/community-speech-access.test.ts": 0.216,
     "test/community-state.test.ts": 6.155,
     "test/community-stems.test.ts": 1.759,
@@ -591,6 +592,7 @@
     "test/web2-publishing-renewal.test.ts": 9.796,
     "test/web2-recovery-transitions.test.ts": 4.257,
     "test/web2-release-build.test.ts": 3.007,
+    "test/web2-release-importer-durability.test.ts": 3.309,
     "test/web2-release-shipment.test.ts": 4.551,
     "test/web2-release-verification-bounds.test.ts": 11.526,
     "test/web2-renewal-host.test.ts": 1.722,
@@ -605,6 +607,8 @@
     "test/web2-service-home-indication.test.ts": 0.797,
     "test/web2-service-home.test.ts": 21.097,
     "test/web2-service-ingress-stale-wait.test.ts": 4.358,
+    "test/web2-service-kill-restart.test.ts": 80.713,
+    "test/web2-service-lease-takeover.test.ts": 7.483,
     "test/web2-service-origin.test.ts": 0.874,
     "test/web2-service-startup-bounds.test.ts": 27.404,
     "test/web2-stale-safe-recovery.test.ts": 0.444,
@@ -628,6 +632,7 @@
     "test/wizard-operator-pair-unconfirmed.test.ts": 0.386,
     "test/wizard-operator-pair.test.ts": 1.769,
     "test/wizard-pairing-inflight.test.ts": 0.343,
+    "test/wizard-pairing-renewal.test.ts": 5.975,
     "test/wizard-pairing-session.test.ts": 0.3,
     "test/wizard-redeem-uncertain-reply.test.ts": 7.799,
     "test/wizard-registration-recheck.test.ts": 5.099

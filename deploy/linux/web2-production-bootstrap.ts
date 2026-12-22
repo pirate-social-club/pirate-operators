@@ -30,7 +30,7 @@ import { assertIndependentTrustAnchors, canonicalDigest, readPrivateJSON, readPr
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
-import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
+import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { acceptImport, firstImport } from "./web2-attended-import.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
@@ -57,7 +57,7 @@ import { openWeb2ConfigurationPins } from "./web2-configuration-pins.ts";
 import { authenticateWeb2InstallEnrollment, pendingWeb2Activation, pendingWeb2Setup, registrationRecordedOnInclusion, type Web2InstallPlan } from "./web2-profile-authority.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { ManagedOwnerGrantPort, Web2PublishingAttachment } from "./web2-operator-inputs.ts";
-import type { Web2BootstrapInputs, SelectWeb2HostedOrigin } from "./web2-service.ts";
+import type { Web2BootstrapInputs, SelectWeb2HostedOrigin, Web2BootstrapStart } from "./web2-service.ts";
 
 type KeyClient = Awaited<ReturnType<typeof createManagedKeyClient>>;
 interface Configuration {
@@ -304,6 +304,7 @@ export async function createProductionWeb2BootstrapInputs(
   configurationFile: string,
   proofSeam: Web2ProductionProofSeam = {},
   selectHostedOrigin?: SelectWeb2HostedOrigin,
+  start?: Web2BootstrapStart,
 ): Promise<Web2BootstrapInputs> {
   assert(
     selectHostedOrigin === undefined ||
@@ -316,7 +317,9 @@ export async function createProductionWeb2BootstrapInputs(
   const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
   const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin: named } =
     await validateProductionWeb2BootstrapConfiguration(raw, selectHostedOrigin);
-  const control = await acquireWeb2ServiceControl(cfg.controlDirectory, cfg.installationId), lease = control.lease;
+  const control = await acquireWeb2BootstrapControl(
+    cfg.controlDirectory, cfg.installationId, bindingPolicy.target.maintenanceDirectory, start,
+  ), lease = control.lease;
   let authFile: Awaited<ReturnType<typeof privateFile>> | undefined, authentication: Buffer | undefined;
   let key: KeyClient | undefined, closed = false, closing: Promise<void> | undefined;
   const closeCallbacks: Array<() => Promise<void>> = [];
@@ -339,7 +342,8 @@ export async function createProductionWeb2BootstrapInputs(
     authFile = await privateFile(cfg.keyAuthenticationFile, 32);
     authentication = await authFile.readFile(); assert.equal(authentication.length, 32);
     key = await createManagedKeyClient({ socket: cfg.keyAgent.socket, installationId: cfg.installationId, authenticationKey: authentication,
-      lease, web2SigningDirectory: cfg.keyAgent.web2SigningDirectory });
+      lease, web2SigningDirectory: cfg.keyAgent.web2SigningDirectory,
+      ...(start?.serviceStart ? { reattach: { trust: cfg.trust } } : {}) });
     authentication.fill(0); authentication = undefined;
     await authFile.close(); authFile = undefined;
     const channel = key;
@@ -1062,13 +1066,13 @@ export async function createProductionWeb2BootstrapInputs(
   }
 }
 
-export async function createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs> {
+export async function createWeb2BootstrapInputs(backendFile: string, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs> {
   assert(typeof backendFile === "string" && isAbsolute(backendFile), "installed_web2_service_configuration_required");
-  return createProductionWeb2BootstrapInputs(backendFile);
+  return createProductionWeb2BootstrapInputs(backendFile, {}, undefined, start);
 }
 
-export async function createHostedWeb2BootstrapInputs(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs> {
+export async function createHostedWeb2BootstrapInputs(backendFile: string, select: SelectWeb2HostedOrigin, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs> {
   assert(typeof backendFile === "string" && isAbsolute(backendFile), "installed_web2_service_configuration_required");
   assert(typeof select === "function", "web2_hosted_origin_required");
-  return createProductionWeb2BootstrapInputs(backendFile, {}, select);
+  return createProductionWeb2BootstrapInputs(backendFile, {}, select, start);
 }

@@ -358,6 +358,22 @@ def sync_dir(path):
         os.close(fd)
 
 
+def open_sync_target(stage):
+    # Since Linux 5.8 syncfs(2) reports earlier writeback failures, reliably only
+    # on a descriptor opened before them. Open before the first write.
+    release = re.match(r"(\d+)\.(\d+)", os.uname().release)
+    require(release and tuple(map(int, release.groups())) >= (5, 8), "filesystem_sync_unsupported")
+    return os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+
+
+def sync_filesystem(fd, stage):
+    require(os.path.samestat(os.fstat(fd), stage.lstat()), "directory_changed")
+    # A missing symbol raises. Never fall back to an unchecked sync.
+    if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def release_tar(path, files, modes_digest, stage=None):
     # A single parser for preflight and materialization. Never honor owner,
     # links, sparse files, extended attributes or an archive-selected destination.
@@ -394,7 +410,6 @@ def release_tar(path, files, modes_digest, stage=None):
                         actual = transfer(src, dst)
                         dst.flush()
                         os.fchmod(dst.fileno(), entry.mode)
-                        os.fsync(dst.fileno())
                 else:
                     actual = transfer(src)
             require(actual == files[rel], "release_bytes_mismatch")
@@ -405,9 +420,7 @@ def release_tar(path, files, modes_digest, stage=None):
     require("" in dirs and modes.keys() == files.keys() and map_digest(modes) == modes_digest, "release_map_mismatch")
     if stage:
         for rel in sorted(dirs, reverse=True):
-            folder = stage / rel
-            folder.chmod(0o555)
-            sync_dir(folder)
+            (stage / rel).chmod(0o555)
     return dirs, modes
 
 
@@ -525,9 +538,18 @@ def install(action, inbox, m, body, expected, image_meta, args, receipt):
     bee_install(action, inbox, root, receipt, cfg)
     if action == "import":
         stage = Path(tempfile.mkdtemp(prefix=".shipment-", dir=root.parent))
-        sync_dir(root.parent)
-        require(release_tar(*inputs, stage) == layout)
-        walk(stage, body["files"], layout)
+        private_dir(stage)
+        sync_fd = open_sync_target(stage)
+        try:
+            require(release_tar(*inputs, stage) == layout)
+            walk(stage, body["files"], layout)
+            # One checked sync covers every staged file, mode and directory.
+            # Nothing may write to the stage between this and the rename.
+            sync_filesystem(sync_fd, stage)
+        finally:
+            os.close(sync_fd)
+        # The sealed stage is 0555, so its parent is what keeps it private.
+        private_dir(root.parent)
         # Keep the sealed directory under its original parent. Moving it
         # across parents can require write permission to update its .. entry.
         # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). No replace fallback.

@@ -65,7 +65,7 @@ const KNOWN_PHASES = new Set([
   "needs_evidence", "uncertain", "failed",
 ]);
 const KNOWN_OP_STATUS = new Set(["planned", "prepared", "running", "uncertain", "confirmed", "failed"]);
-const KNOWN_OWNER_KINDS = new Set(["web2-upgrade-cli", "web2-service"]);
+const KNOWN_OWNER_KINDS = new Set(["web2-upgrade-cli", "web2-service", "web2-offline-tool", "web2-host-agent"]);
 const KNOWN_REG_STATES = new Set(["planned", "signed", "dispatched", "consumed", "reverted"]);
 const KNOWN_MIGRATION_MODES = new Set(["append_only", "exact"]);
 const KNOWN_WIZARD_PHASES = new Set(["empty", "prepared", "pending", "unknown", "registered", "funded", "running"]);
@@ -556,7 +556,7 @@ async function inspectLeasesAndProcesses(
   if (controlLockRaw && controlHolder?.lifetime === "dead") {
     explanations.push({
       stage: "host_lease", field: "active-web2-service.json", code: "stale_control_lock_holder_dead",
-      explanation: "Foreground control lock holder process is dead; explicit reconciliation is required before starting a new owner.",
+      explanation: "Foreground control lock holder process is dead. A service start or an upgrade may take over a dead lock of its own kind after its own checks; any other dead lock needs explicit reconciliation.",
     });
   }
 

@@ -46,7 +46,7 @@ export class PairedOperatorStartupFailure extends AggregateError {
   }
 }
 const PAIRING_REQUIRED_HTML =
-  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running. Type <code>pair</code> in the server terminal, then open the pairing page.</p><p><a href="/">Open pairing page</a></p></main>';
+  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running.</p><p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
 /** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
 const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
@@ -187,6 +187,13 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     async reissuePairing(){
       await input.assertHeld();
       return sessionState.reissuePairing();
+    },
+    pairingRenewal:()=>sessionState.pairingRenewal(),
+    /** Unlike reissuePairing, this never clears a browser session. It returns
+     * null unless the code expired unused, checked after the lease is confirmed. */
+    async renewExpiredPairing(canIssue:()=>boolean){
+      await input.assertHeld();
+      return sessionState.renewExpiredPairing(canIssue);
     },
     close(beforeRuntimeClose?:()=>Promise<void>){
       if(!closeRequested){closeRequested=true;beforeClose=beforeRuntimeClose;}

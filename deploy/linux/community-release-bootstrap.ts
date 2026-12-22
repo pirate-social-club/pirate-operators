@@ -202,6 +202,7 @@ export async function openInstalledCommunityStorage(
           },
         })(request);
       },
+      () => binding.lease.assertHeld(),
     );
     return {
       vault,

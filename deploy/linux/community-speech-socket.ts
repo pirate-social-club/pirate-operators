@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmod, rm } from "node:fs/promises";
+import { chmod } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { dirname } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
+import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { communitySpeechSocket } from "./community-release-path.ts";
 
 const MAX_SPEECH_BODY_BYTES = 32 * 1024 * 1024;
@@ -16,15 +17,17 @@ const ALLOWED_PATHS = new Set([
 /** Host listener on the private community-speech.sock Unix socket.
  *
  * Only allowlisted ElevenLabs POST paths traverse this socket; the encrypted
- * API key stays inside the host speech vault and is never returned to workerd. */
+ * API key stays inside the host speech vault and is never returned to workerd.
+ * With the foreground lease, takes over from a host that was killed. */
 export async function listenCommunitySpeech(
   readbackKeyFile: string,
   dispatch: (request: Request) => Promise<Response>,
+  assertHeld?: () => Promise<void>,
 ) {
   const file = communitySpeechSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
   assert(Buffer.byteLength(file) < 108, "community_speech_socket_path_too_long");
-  await rm(file, { force: true });
+  if (assertHeld) await reclaimDeadSocket(file, assertHeld);
 
   const server = createServer(
     { requestTimeout: 120_000, headersTimeout: 15_000 },
@@ -90,7 +93,6 @@ export async function listenCommunitySpeech(
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
-      await rm(file, { force: true });
     },
   };
 }

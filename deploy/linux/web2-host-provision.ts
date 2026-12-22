@@ -230,6 +230,9 @@ interface CommitmentRecord {
   /** Group in the committed unit. Absent on hosts provisioned before the unit
    * had one, which keep their original unit bytes. */
   dockerSocketGid?: number;
+  /** The committed unit recreates this directory and starts after Docker.
+   * Absent on hosts provisioned earlier, which keep their original unit. */
+  unitRuntimeDirectory?: string;
 }
 
 function absPath(value: unknown, code = "web2_provision_path_invalid"): string {
@@ -316,8 +319,11 @@ async function readOptionalPrivateJSON<T>(path: string): Promise<T | null> {
 }
 
 /** A lost commitment.json is rebuilt from surviving files. The unit that was
- * already emitted then says which group it was committed with, if any. */
-async function readEmittedUnitGroup(path: string): Promise<{ dockerSocketGid?: number } | null> {
+ * already emitted then says which group and runtime directory it was
+ * committed with, if any. */
+async function readEmittedUnitSelection(
+  path: string,
+): Promise<Pick<CommitmentRecord, "dockerSocketGid" | "unitRuntimeDirectory"> | null> {
   let unit: string;
   try {
     const file = await privateFile(path, 65536);
@@ -331,7 +337,11 @@ async function readEmittedUnitGroup(path: string): Promise<{ dockerSocketGid?: n
     throw error;
   }
   const group = /^SupplementaryGroups=(.*)$/m.exec(unit);
-  return group ? { dockerSocketGid: assertDockerSocketGid(Number(group[1])) } : {};
+  const runtime = /^RuntimeDirectory=(.*)$/m.exec(unit);
+  return {
+    ...(group ? { dockerSocketGid: assertDockerSocketGid(Number(group[1])) } : {}),
+    ...(runtime ? { unitRuntimeDirectory: "/run/" + runtime[1] } : {}),
+  };
 }
 
 function screenProvisionConfig(cfg: Web2HostProvisionConfig): void {
@@ -427,6 +437,20 @@ export function resolveSystemdBootExecStart(
   };
 }
 
+/** Name of the native runtime directory relative to /run, as RuntimeDirectory=
+ * takes it. The allowed characters exclude systemd's separators, specifiers,
+ * escapes and quotes. systemd itself refuses "private". */
+export function systemdRuntimeDirectoryName(directory: string): string {
+  const code = "web2_provision_systemd_runtime_directory_invalid";
+  const clean = absPath(directory, code);
+  assert(clean.startsWith("/run/"), code);
+  const name = clean.slice("/run/".length);
+  const parts = name.split("/");
+  assert(parts.every((part) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(part)) &&
+    parts[0] !== "private" && parts[0] !== "user", code);
+  return name;
+}
+
 export function renderSystemdSystemUnit(input: {
   installationId: string;
   unitName: string;
@@ -436,18 +460,30 @@ export function renderSystemdSystemUnit(input: {
   /** Numeric group that owns the configured Docker socket. Processes the
    * service starts on the host, such as the public ingress, inherit it. */
   dockerSocketGid?: number;
+  /** Native runtime directory under /run that systemd recreates on each start.
+   * Absent renders the unit that earlier releases committed. */
+  runtimeDirectory?: string;
 }): string {
   assertUnitName(input.unitName);
   assertNonRootServiceUser(input.serviceUser);
   const keyAgentUnit = assertUnitName(input.keyAgentUnit ?? "pirate-managed-key-agent.service");
   assert(installationReference(input.installationId), "web2_provision_installation_id_invalid");
+  const runtimeName =
+    input.runtimeDirectory === undefined ? undefined : systemdRuntimeDirectoryName(input.runtimeDirectory);
+  // Ordering uses Wants=, never Requires= or BindsTo=. A Docker or key agent
+  // restart must not stop this service, because a killed stop keeps its lease.
+  const dependencies = [
+    "network-online.target",
+    ...(runtimeName === undefined ? [] : ["docker.socket", "docker.service"]),
+    keyAgentUnit,
+  ].join(" ");
   // web2-service.ts writes a fresh pairing code to stdout; suppress stdout so
   // journald never captures pairing secrets (operator pairs in foreground).
   return [
     "[Unit]",
     `Description=Pirate Web2 Host Service (${input.installationId})`,
-    `After=network-online.target ${keyAgentUnit}`,
-    `Wants=network-online.target ${keyAgentUnit}`,
+    `After=${dependencies}`,
+    `Wants=${dependencies}`,
     "",
     "[Service]",
     "Type=simple",
@@ -455,6 +491,11 @@ export function renderSystemdSystemUnit(input: {
     ...(input.dockerSocketGid === undefined
       ? []
       : [`SupplementaryGroups=${assertDockerSocketGid(input.dockerSocketGid)}`]),
+    // Application containers outlive a service stop and keep this directory
+    // mounted, so only a reboot may remove it.
+    ...(runtimeName === undefined
+      ? []
+      : [`RuntimeDirectory=${runtimeName}`, "RuntimeDirectoryMode=0700", "RuntimeDirectoryPreserve=yes"]),
     `ExecStart=${input.execStart}`,
     "StandardOutput=null",
     "StandardError=journal",
@@ -478,6 +519,7 @@ export function validateSystemdSystemUnit(
     serviceUser: string;
     keyAgentUnit?: string;
     dockerSocketGid?: number;
+    runtimeDirectory?: string;
   },
 ): string {
   assert(
@@ -491,7 +533,13 @@ export function validateSystemdSystemUnit(
 
 export async function verifySystemdSystemUnitEnabled(
   config: Web2SystemdUnitConfig,
-  expected: { installationId: string; execStart: string; emittedUnitPath: string; dockerSocketGid?: number },
+  expected: {
+    installationId: string;
+    execStart: string;
+    emittedUnitPath: string;
+    dockerSocketGid?: number;
+    runtimeDirectory?: string;
+  },
 ): Promise<SystemdUnitEnablementProof> {
   const { path: systemDir, scope } = assertSystemdSystemDirectory(config.systemDirectory);
   const wantsDir = join(systemDir, "multi-user.target.wants");
@@ -515,6 +563,7 @@ export async function verifySystemdSystemUnitEnabled(
     serviceUser: config.serviceUser,
     keyAgentUnit,
     dockerSocketGid: expected.dockerSocketGid,
+    runtimeDirectory: expected.runtimeDirectory,
   });
   const linkStat = await lstat(symlinkPath);
   assert(linkStat.isSymbolicLink(), "web2_provision_systemd_enablement_symlink_required");
@@ -552,6 +601,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
   config: Web2SystemdUnitConfig;
   execStart: string;
   dockerSocketGid?: number;
+  runtimeDirectory?: string;
   writePrivateUnit: boolean;
 }): Promise<SystemdUnitEnablementProof | SystemdUnitPendingStatus> {
   const { path: systemDir, scope } = assertSystemdSystemDirectory(input.config.systemDirectory);
@@ -563,6 +613,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
     keyAgentUnit,
     execStart: input.execStart,
     dockerSocketGid: input.dockerSocketGid,
+    runtimeDirectory: input.runtimeDirectory,
   });
   const unitSha256 = validateSystemdSystemUnit(rendered, {
     installationId: input.installationId,
@@ -571,6 +622,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
     serviceUser: input.config.serviceUser,
     keyAgentUnit,
     dockerSocketGid: input.dockerSocketGid,
+    runtimeDirectory: input.runtimeDirectory,
   });
   const emittedUnitPath = join(absPath(input.provisionStateDirectory), input.config.unitName);
   let emittedStatus: "created" | "reused" | undefined;
@@ -607,6 +659,7 @@ export async function emitAndCheckSystemdSystemUnit(input: {
       execStart: input.execStart,
       emittedUnitPath,
       dockerSocketGid: input.dockerSocketGid,
+      runtimeDirectory: input.runtimeDirectory,
     });
     return { ...proof, ...(emittedStatus ? { emittedStatus } : {}) };
   } catch (error) {
@@ -1159,6 +1212,7 @@ async function preflight(
   const localInstallationPath = join(absPath(d.serviceDirectory), "web2-local-installation.json");
   let systemdSpec: { execStart: string; unitSha256: string } | null = null;
   let dockerSocketGid: number | undefined;
+  let unitRuntimeDirectory: string | undefined;
   if (cfg.systemd) {
     assertSystemdSystemDirectory(cfg.systemd.systemDirectory);
     const { execStart } = resolveSystemdBootExecStart(cfg.bootstrapBody, localInstallationPath);
@@ -1168,14 +1222,23 @@ async function preflight(
       readDockerSocketGid(absPath(targetObj.socket, "web2_provision_docker_socket_invalid"));
     const committed =
       priorDurable ??
-      (await readEmittedUnitGroup(join(d.provisionStateDirectory, assertUnitName(cfg.systemd.unitName))));
+      (await readEmittedUnitSelection(join(d.provisionStateDirectory, assertUnitName(cfg.systemd.unitName))));
     if (committed) {
       dockerSocketGid = committed.dockerSocketGid;
       if (dockerSocketGid !== undefined && createDirs) {
         assert.equal(await readLiveGid(), dockerSocketGid, "web2_provision_docker_socket_group_changed");
       }
-    } else if (targetObj.socket !== undefined) {
-      dockerSocketGid = await readLiveGid();
+      unitRuntimeDirectory = committed.unitRuntimeDirectory;
+      if (unitRuntimeDirectory !== undefined) {
+        assert.equal(
+          unitRuntimeDirectory,
+          absPath(d.nativeRuntimeDirectory),
+          "web2_provision_native_runtime_dir_mismatch",
+        );
+      }
+    } else {
+      if (targetObj.socket !== undefined) dockerSocketGid = await readLiveGid();
+      unitRuntimeDirectory = absPath(d.nativeRuntimeDirectory);
     }
     const rendered = renderSystemdSystemUnit({
       installationId: cfg.installationId,
@@ -1184,6 +1247,7 @@ async function preflight(
       keyAgentUnit: cfg.systemd.keyAgentUnit,
       execStart,
       dockerSocketGid,
+      runtimeDirectory: unitRuntimeDirectory,
     });
     const unitSha256 = validateSystemdSystemUnit(rendered, {
       installationId: cfg.installationId,
@@ -1192,6 +1256,7 @@ async function preflight(
       serviceUser: cfg.systemd.serviceUser,
       keyAgentUnit: cfg.systemd.keyAgentUnit,
       dockerSocketGid,
+      runtimeDirectory: unitRuntimeDirectory,
     });
     systemdSpec = { execStart, unitSha256 };
   }
@@ -1252,6 +1317,7 @@ async function preflight(
     runtimeProfileBody,
     systemdSpec,
     dockerSocketGid,
+    unitRuntimeDirectory,
     backendPath,
     existingBackend,
     serviceSecretsDir,
@@ -1370,6 +1436,7 @@ export async function runWeb2HostProvision(
             config: cfg.systemd,
             execStart: state.systemdSpec.execStart,
             dockerSocketGid: state.dockerSocketGid,
+            runtimeDirectory: state.unitRuntimeDirectory,
             writePrivateUnit: false,
           })
         : null;
@@ -1413,6 +1480,7 @@ export async function runWeb2HostProvision(
       policyExpiresAt: state.ownerWindow.expiresAt,
       recordedAt: now(),
       ...(state.dockerSocketGid === undefined ? {} : { dockerSocketGid: state.dockerSocketGid }),
+      ...(state.unitRuntimeDirectory === undefined ? {} : { unitRuntimeDirectory: state.unitRuntimeDirectory }),
     } satisfies CommitmentRecord);
   }
 
@@ -1699,6 +1767,7 @@ export async function runWeb2HostProvision(
           config: cfg.systemd,
           execStart: state.systemdSpec.execStart,
           dockerSocketGid: state.dockerSocketGid,
+          runtimeDirectory: state.unitRuntimeDirectory,
           writePrivateUnit: true,
         })
       : null;
