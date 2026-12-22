@@ -3,16 +3,19 @@
 No engine, checkout, installed interpreter, archive code or issuer is invoked.
 """
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import sys
 import tarfile
 import tempfile
+import time
 
 MIB = 1024 ** 2
 LIMIT = 16 * MIB
@@ -22,6 +25,8 @@ BOOT = "bootstrap-body.json"
 ARCHIVE = "release-primary.tar"
 IMAGE = "image.tar"
 CLI = "web2-release-shipment-cli.py"
+MARKER, MARKER_SCHEMA = ".pirate-stage-marker.json", "pirate.stage-marker/1"
+STAGE_PREFIX, STAGE_KIND = ".shipment-", "release-shipment"
 NAMES = {MANIFEST, BOOT, ARCHIVE, IMAGE, CLI}
 BEE = "bee-2.8.5-linux-amd64"
 BEE_PIN = "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd"
@@ -40,7 +45,7 @@ SAFE_CODES = frozenset("""
     directory_invalid docker_store_mode_ambiguous file_changed file_invalid file_unexpected
     filesystem_sync_unsupported image_config_mismatch image_id_mismatch image_index_mismatch
     image_layer_digest_mismatch image_layout_invalid image_member_invalid image_rootfs_invalid
-    image_tag_refused inspect_mismatch member_invalid member_order_invalid non_root_required
+    image_tag_refused import_already_running inspect_mismatch member_invalid member_order_invalid non_root_required
     oci_binding_conflict oci_binding_readback_mismatch owner_changed pair_mismatch path_invalid pin_mismatch
     promotion_refused release_bytes_mismatch release_map_mismatch resource_dir_invalid resource_dir_required
     runtime_mount_invalid runtime_mount_missing runtime_path_invalid shipment_incomplete shipment_invalid
@@ -393,6 +398,72 @@ def sync_filesystem(fd, stage):
         raise OSError(code, os.strerror(code))
 
 
+def mark_stage(stage):
+    """Say in the folder itself that this program made it and may remove it."""
+    body = {"schema": MARKER_SCHEMA, "kind": STAGE_KIND, "directory": stage.name, "owner": os.geteuid(),
+            "pid": os.getpid(), "createdAt": int(time.time())}
+    fd = os.open(stage / MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(json.dumps(body).encode() + b"\n")
+
+
+def stage_marked(path):
+    """Anything unexpected means the folder is not ours. No link is followed."""
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fd = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() == os.fstat(folder).st_uid
+                    and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 1024):
+                return False
+            row = parse(f.read(1024))
+    except (OSError, ValueError):
+        return False
+    finally:
+        os.close(folder)
+    return (type(row) is dict and set(row) == {"schema", "kind", "directory", "owner", "pid", "createdAt"}
+            and (row["schema"], row["kind"], row["directory"]) == (MARKER_SCHEMA, STAGE_KIND, path.name)
+            and row["owner"] == os.geteuid() and type(row["pid"]) is int and type(row["createdAt"]) is int)
+
+
+def remove_stage(path):
+    # Sealed folders are read-only. fwalk enters no link.
+    for _, _, _, fd in os.fwalk(path):
+        os.chmod(".", 0o700, dir_fd=fd)
+    # The marker goes last, so an interrupted removal can be finished later.
+    for child in sorted(path.iterdir(), key=lambda p: p.name == MARKER):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    path.rmdir()
+
+
+def clear_stages(parent):
+    """Call only with the import lock, when no stage here can be in use."""
+    for name in sorted(os.listdir(parent)):
+        if name.startswith(STAGE_PREFIX) and stage_marked(parent / name):
+            remove_stage(parent / name)
+
+
+def lock_imports(parent):
+    # On the folder itself, so no lock file appears beside the releases.
+    fd = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = True
+    except BlockingIOError:
+        held = False
+    if not held:
+        os.close(fd)
+    require(held, "import_already_running")
+    return fd
+
+
 def release_tar(path, files, modes_digest, stage=None):
     # A single parser for preflight and materialization. Never honor owner,
     # links, sparse files, extended attributes or an archive-selected destination.
@@ -524,6 +595,43 @@ def bee_install(action, inbox, root, receipt, cfg):
             require(transfer(src) == sha, "bee_install_changed")
 
 
+def publish(root, inputs, layout):
+    stage = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=root.parent))
+    try:
+        private_dir(stage)
+        mark_stage(stage)
+        sync_fd = open_sync_target(stage)
+        try:
+            require(release_tar(*inputs, stage) == layout)
+            # The marker is not part of the release, so it goes before the last
+            # check. A process killed from here to the rename leaves a stage
+            # without one, which no later run removes.
+            stage.chmod(0o700)
+            (stage / MARKER).unlink()
+            stage.chmod(0o555)
+            walk(stage, inputs[1], layout)
+            # One checked sync covers every staged file, mode and directory.
+            # Nothing may write to the stage between this and the rename.
+            sync_filesystem(sync_fd, stage)
+        finally:
+            os.close(sync_fd)
+        # The sealed stage is 0555, so its parent is what keeps it private.
+        private_dir(root.parent)
+        # Keep the sealed directory under its original parent. Moving it
+        # across parents can require write permission to update its .. entry.
+        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). No replace fallback.
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        require(rename(-100, os.fsencode(stage), -100, os.fsencode(root), 1) == 0, "promotion_refused")
+    except BaseException:
+        # Nothing was published, and this run made the stage. Free its space now.
+        try:
+            remove_stage(stage)
+        except OSError:
+            pass  # Report the first failure, not this one.
+        raise
+    sync_dir(root.parent)
+
+
 def install(action, inbox, m, body, expected, image_meta, args, receipt):
     config, config_pin, inspect, inspect_pin = args
     cfg = pinned_json(canonical(config), config_pin)
@@ -556,25 +664,12 @@ def install(action, inbox, m, body, expected, image_meta, args, receipt):
     layout = release_tar(*inputs)
     bee_install(action, inbox, root, receipt, cfg)
     if action == "import":
-        stage = Path(tempfile.mkdtemp(prefix=".shipment-", dir=root.parent))
-        private_dir(stage)
-        sync_fd = open_sync_target(stage)
+        lock = lock_imports(root.parent)
         try:
-            require(release_tar(*inputs, stage) == layout)
-            walk(stage, body["files"], layout)
-            # One checked sync covers every staged file, mode and directory.
-            # Nothing may write to the stage between this and the rename.
-            sync_filesystem(sync_fd, stage)
+            clear_stages(root.parent)
+            publish(root, inputs, layout)
         finally:
-            os.close(sync_fd)
-        # The sealed stage is 0555, so its parent is what keeps it private.
-        private_dir(root.parent)
-        # Keep the sealed directory under its original parent. Moving it
-        # across parents can require write permission to update its .. entry.
-        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). No replace fallback.
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-        require(rename(-100, os.fsencode(stage), -100, os.fsencode(root), 1) == 0, "promotion_refused")
-        sync_dir(root.parent)
+            os.close(lock)
     walk(root, body["files"], layout)
     if store_mode == "containerd-snapshotter":
         binding_file, binding_sha = persist_or_check_binding(

@@ -253,6 +253,10 @@ Nothing automatically prunes backup or preserved-successor archives. Every upgra
 3. One temporary `.trial-restore-*` copy during `backing_up` verification (removed immediately upon completion; stale `.staging-*` and `.trial-restore-*` directories from an interrupted `backing_up` run are automatically cleaned on retry or rollback).
 4. One preserved successor snapshot under `<maintenance>/restore-preserved/<restoreId>/` if `--action restore-backup` is ever executed (roughly the size of post-upgrade `stateRoots.database`).
 
+Before an upgrade writes its journal or stops anything, it prints the free and required space of each filesystem on standard error: the state, database, maintenance, plan, release and Docker folders. Folders on one filesystem are counted together. It asks for twice the size of `stateRoots.database` for the backup and its trial restore, the same size once more for the migration, and 2 GiB to spare on every filesystem. If one is short, it refuses with `web2_upgrade_disk_space_insufficient` and the running generation is not touched. A retry after the stop is never refused for space. The successor's release and image are installed before this command, so leave room for them separately.
+
+Each container that the controller creates keeps at most three log files of 50 MB. A container from an earlier release keeps its old setting until an upgrade replaces it.
+
 After a completed upgrade has soaked and been verified, the operator may archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
 
 ## Owner approval page

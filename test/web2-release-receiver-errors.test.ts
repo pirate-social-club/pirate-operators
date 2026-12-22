@@ -15,14 +15,14 @@ const coded = (code: string) => `{"error":"shipment_refused","code":"${code}"}\n
 const sha = (data: string) => createHash("sha256").update(data).digest("hex");
 const root = process.getuid!() === 0 && "the receiver refuses root";
 
-// Every code raised in the receiver before this file existed, in its own words.
+// Every code that the receiver raises, in its own words.
 const codes = `archive_end_invalid bee_digest_mismatch bee_install_changed bee_inventory bee_policy_mismatch
   bee_promotion_refused bee_shipment_changed bee_shipment_missing bootstrap_mismatch build_unqualified
   checkout_refused checksum_mismatch configuration_mount_missing destination_exists directory_changed
   directory_invalid docker_store_mode_ambiguous file_changed file_invalid file_unexpected
   filesystem_sync_unsupported image_config_mismatch image_id_mismatch image_index_mismatch
   image_layer_digest_mismatch image_layout_invalid image_member_invalid image_rootfs_invalid image_tag_refused
-  inspect_mismatch member_invalid member_order_invalid non_root_required oci_binding_conflict
+  import_already_running inspect_mismatch member_invalid member_order_invalid non_root_required oci_binding_conflict
   oci_binding_readback_mismatch owner_changed pair_mismatch path_invalid pin_mismatch promotion_refused
   release_bytes_mismatch release_map_mismatch resource_dir_invalid resource_dir_required runtime_mount_invalid
   runtime_mount_missing runtime_path_invalid shipment_incomplete shipment_invalid target_image_mismatch

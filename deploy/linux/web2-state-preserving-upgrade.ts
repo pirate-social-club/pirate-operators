@@ -170,6 +170,11 @@ import {
   type Web2UpgradeDanceRendererCustody,
   usesHostDanceRenderer,
 } from "./web2-upgrade-dance-renderer.ts";
+import {
+  dockerFolders,
+  requireUpgradeSpace,
+  type ReadFilesystemSpace,
+} from "./web2-upgrade-space.ts";
 
 /** A started generation may need more than a minute before it serves. */
 const READBACK_TIMEOUT_MS = 120_000;
@@ -346,6 +351,9 @@ export interface Web2StatePreservingUpgradeInputs {
     phase: Web2UpgradePhase,
     journal: Web2UpgradeJournal,
   ) => Promise<void> | void;
+  /** Optional programmatic test hook that stands in for the host's filesystems
+   * (never exposed in CLI configuration). */
+  readSpace?: ReadFilesystemSpace;
   signRelease(body: FullRelease): Promise<SignedRecord<FullRelease>>;
   signApplicationRelease(
     body: Web2NativeOriginal["release"]["body"],
@@ -3577,6 +3585,26 @@ async function runWeb2StatePreservingUpgrade(
     previousUpgradeDigest = verifiedPrior.upgradeDigest;
   }
 
+  // Checked once, while the predecessor still runs. A retry after the stop must
+  // be able to finish, so nothing later refuses for space.
+  let spaceChecked = false;
+  const requireSpace = async (
+    controller: Awaited<ReturnType<typeof createLocalController>>,
+  ) => {
+    if (spaceChecked) return;
+    const { text } = await controller.command(
+      ["info", "--format", "{{json .}}"],
+      signal ?? AbortSignal.timeout(45_000),
+    );
+    await requireUpgradeSpace({
+      prior: priorPolicy,
+      successor: successorPolicy,
+      dockerFolders: dockerFolders(JSON.parse(text)),
+      ...(inputs.readSpace ? { readSpace: inputs.readSpace } : {}),
+    });
+    spaceChecked = true;
+  };
+
   let predecessorBaseline: Web2UpgradePredecessorBaseline;
   let activationPin: Web2UpgradeActivationPin | undefined;
   // This phase precedes the baseline, so its retry repeats the preflight.
@@ -3690,6 +3718,7 @@ async function runWeb2StatePreservingUpgrade(
         host.supported && host.fingerprint === successorPolicy.hostFingerprint,
         "web2_upgrade_host_changed",
       );
+      await requireSpace(preflightController);
       const resolvedWizardDirectory =
         captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
       await assertNoInProgressRenewalOrActivationRestart(
@@ -4065,6 +4094,7 @@ async function runWeb2StatePreservingUpgrade(
       lease,
     );
     try {
+      await requireSpace(preflightSuccessor);
       await preflightSuccessor.preflightSuccessorForUpgrade(
         signal ?? AbortSignal.timeout(60_000),
         checkLive,

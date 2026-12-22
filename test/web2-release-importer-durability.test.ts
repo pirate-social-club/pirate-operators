@@ -7,6 +7,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { plantForeignStages, STAGE_MARKER } from "./fixtures/stage-leftovers.ts";
 
 // Ways the importer could lose or expose a release, each covered below:
 // a reader finds staged files at the release path; tampered bytes get synced and
@@ -126,7 +127,10 @@ function fixture(t: TestContext, tamper = false) {
     { cwd: base, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
   let runs = 0;
   return {
-    parent, root, files, modes,
+    base, parent, root, files, modes,
+    /** An import that starts while another process holds the import lock. */
+    whileLocked: () => spawnSync("/usr/bin/flock", ["-n", parent, "/usr/bin/python3", "-I", "-B", join(inbox, receiver), ...args("import")],
+      { cwd: base, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }),
     /** The unwrapped command an operator runs. */
     cli: (action: string) => spawn([join(inbox, receiver), ...args(action)]),
     importWith(fault: string) {
@@ -264,4 +268,51 @@ test("SIGKILL right after the rename leaves a complete, already synced release",
   assert.deepEqual(calls.slice(-2), ["syncfs", "rename"]);
   assertComplete(f);
   assert.equal(f.cli("check").status, 0);
+});
+
+// Ways the cleanup could fail:
+// 1. An interrupted import leaves its copy for good, so retries fill the disk.
+// 2. A folder that the importer did not make is removed, or a link is followed.
+// 3. The stage of an import that is still running is removed.
+// 4. The marker reaches the published release.
+test("the next import removes the marked stage of a killed one and touches no other folder", (t) => {
+  const f = fixture(t);
+  assert.equal(f.importWith("kill-extract").signal, "SIGKILL");
+  const [left] = readdirSync(f.parent);
+  const marker = join(f.parent, left!, STAGE_MARKER), info = lstatSync(marker);
+  assert.deepEqual([info.isFile(), info.mode & 0o7777, info.nlink], [true, 0o600, 1]);
+  const { pid, createdAt, ...fixed } = JSON.parse(readFileSync(marker, "utf8"));
+  assert.deepEqual(fixed, { schema: "pirate.stage-marker/1", kind: "release-shipment", directory: left, owner: process.getuid!() });
+  assert(Number.isSafeInteger(pid) && Math.abs(Date.now() / 1000 - createdAt) < 600);
+  // Sealed folders inside a stage are read-only.
+  mkdirSync(join(f.parent, left!, "sealed/inner"), { recursive: true });
+  for (const path of ["sealed/inner", "sealed"]) chmodSync(join(f.parent, left!, path), 0o555);
+  const foreign = plantForeignStages(f.parent, join(f.base, "outside"), ".shipment-", "release-shipment");
+
+  const { status, stderr } = f.cli("import");
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(readdirSync(f.parent).sort(), [...foreign.names, "gen1"].sort());
+  foreign.assertIntact();
+  assertComplete(f);
+});
+
+for (const fault of ["corrupt-stage", "syncfs-ENOSPC", "rename-EIO", "old-kernel"]) {
+  test(`an import that fails with ${fault} removes its own stage at once`, (t) => {
+    const f = fixture(t);
+    const foreign = plantForeignStages(f.parent, join(f.base, "outside"), ".shipment-", "release-shipment");
+    assert.equal(f.importWith(fault).status, 1);
+    assert.deepEqual(readdirSync(f.parent).sort(), foreign.names.sort());
+    foreign.assertIntact();
+  });
+}
+
+test("an import that starts during another one is refused and leaves the running stage alone", (t) => {
+  const f = fixture(t);
+  assert.equal(f.importWith("kill-extract").signal, "SIGKILL");
+  const before = readdirSync(f.parent);
+  const { status, stdout, stderr } = f.whileLocked();
+  assert.deepEqual([status, stdout, stderr], [1, "", '{"error":"shipment_refused","code":"import_already_running"}\n']);
+  assert.deepEqual(readdirSync(f.parent), before);
+  assert.equal(f.cli("import").status, 0);
+  assertComplete(f);
 });

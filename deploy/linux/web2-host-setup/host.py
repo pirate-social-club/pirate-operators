@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,6 +23,7 @@ class Host:
     library = Path("/usr/local/lib/pirate-web2")
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"
+    docker_data, containerd_data = "/var/lib/docker", "/var/lib/containerd"
     # Roots of the one certificate authority that the policy selects. The whole
     # system bundle fails the lifetime check on an unrelated expiring root.
     roots = tuple(f"/usr/share/ca-certificates/mozilla/ISRG_Root_{name}.crt" for name in ("X1", "X2"))
@@ -47,6 +49,13 @@ class Host:
             row = pwd.getpwuid(ID)
         # Many images already have an account 1000. Name it in the choices.
         require(row.pw_name == name and row.pw_gid == ID, "service_user_must_be_uid_1000", existing=row.pw_name)
+
+    def space(self, path):
+        """The filesystem that would hold this path, and its free bytes."""
+        path = Path(path)
+        while not path.exists():
+            path = path.parent
+        return path.stat().st_dev, shutil.disk_usage(path).free
 
     def own(self, path):
         os.chown(path, ID, ID, follow_symlinks=False)

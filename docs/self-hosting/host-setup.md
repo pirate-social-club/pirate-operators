@@ -262,6 +262,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | --- | --- |
 | `setup_part_changed` | A file in `web2-host-setup` is missing or changed. Nothing ran. Extract the program and the folder again |
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
+| `disk_space_insufficient` | A filesystem is too small. `filesystems` gives the folders on it, the free and required space, and what is missing. The check runs before Docker, the account or any folder is made, and again when setup continues. Free or add space and run again |
 | `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
 | `unregistered_state_writer` | A running or stopped container, often from an earlier installation, can write to this community's storage. `containers` gives each name, ID and path. Find out what it belongs to. If it is no longer needed, stop and remove it, then run setup again. Setup removes none. The Wizard makes the same check before each approval |
