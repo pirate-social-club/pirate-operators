@@ -344,9 +344,13 @@ test("a provider-quoted native gas cap is forwarded exactly and invalid caps nev
     open: async () => {},
     callContract: async (request) => {
       calls++;
-      assert.equal(request.maxGasAllowance, 500000000000n);
-      assert.equal(request.silent, false);
-      assert.equal(request.sponsor, false);
+      const requests = [request].flat();
+      assert.equal(requests.length, 2);
+      for (const one of requests) {
+        assert.equal(one.maxGasAllowance, 500000000000n);
+        assert.equal(one.silent, false);
+        assert.equal(one.sponsor, false);
+      }
       return { status: "cancelled" };
     },
   };

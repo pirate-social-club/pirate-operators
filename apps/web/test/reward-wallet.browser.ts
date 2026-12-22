@@ -1,5 +1,6 @@
 // Queued accepted-composition cases; simulated ports only, no provider/body acceptance.
 import { test, expect } from "@playwright/test";
+import { PAY_ONCE } from "../../../packages/rewards/pay-once.ts";
 import {
   walletFixture as fixture,
   walletOrigin as origin,
@@ -256,15 +257,33 @@ test("quoted Max reviews exact fee/recipient; reload and explicit retry keep the
     () =>
       JSON.parse(localStorage.getItem("fixture_intent")!).payment.guardNonce,
   );
+  const token = await page.evaluate(
+    () => JSON.parse(localStorage.getItem("fixture_intent")!).payment.token,
+  );
   const request = await page.evaluate(() =>
     JSON.parse(localStorage.getItem("fixture_guard_request")!),
   );
-  expect(request.maxGasAllowance).toBe("500000000000");
-  expect(request.silent).toBe(false);
-  expect(request.sponsor).toBe(false);
-  expect(request.data).toContain(
-    `a9059cbb${recipient.slice(2).padStart(64, "0")}${28000000000000000n.toString(16).padStart(64, "0")}`,
-  );
+  const word = (value: bigint | string) =>
+    BigInt(value).toString(16).padStart(64, "0");
+  const amount = word(28000000000000000n);
+  const terms = {
+    maxGasAllowance: "500000000000",
+    silent: false,
+    silentUIApproveFallback: false,
+    sponsor: false,
+  };
+  expect(request).toEqual([
+    {
+      address: token,
+      data: `0x095ea7b3${word(PAY_ONCE.address)}${amount}`,
+      ...terms,
+    },
+    {
+      address: PAY_ONCE.address,
+      data: `0x76bbf425${word(before)}${word(token)}${word(recipient)}${amount}`,
+      ...terms,
+    },
+  ]);
   await page.reload();
   await page.getByRole("button", { name: "Review same guarded Send" }).click();
   await expect.poll(() => count(page, "fixture_guard_calls")).toBe(2);
