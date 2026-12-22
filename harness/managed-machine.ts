@@ -21,6 +21,9 @@ interface Request {
   /** The reviewed reservation and evidence of a recovery action that changes something. */
   reservation?: string;
   evidence?: string;
+  /** The state folder and receipt digest of a verified script-only Worker update. */
+  workerUpdateState?: string;
+  workerUpdateReceipt?: string;
 }
 
 interface Locator {
@@ -78,6 +81,16 @@ function reviewedValues({ operation, reservation, evidence }: Request) {
 const reviewed = ({ operation, reservation, evidence }: Request) =>
   recovery.get(operation)?.changes ? { reservation, evidence } : {};
 
+/** Both values or neither. They select the receipt that managed-install-cloud.ts
+ * accepts, so they belong to the reviewed target. Without an update the target
+ * digest is the same as before. */
+async function reviewedUpdate({ workerUpdateState: state, workerUpdateReceipt: receipt }: Request) {
+  if (state === undefined && receipt === undefined) return {};
+  insist(state?.startsWith("/") && (await realpath(state)) === state &&
+    receipt && /^[a-f0-9]{64}(?![\s\S])/.test(receipt), changed);
+  return { workerUpdateState: state, workerUpdateReceipt: receipt };
+}
+
 /** The recovery command prints one flat object of codes, digests, times and
  * flags. Only the fields named here, in these forms, are passed on. */
 const word = (value: unknown) => typeof value === "string" && /^[a-z][a-z0-9_]{0,95}(?![\s\S])/.test(value);
@@ -129,8 +142,9 @@ async function targetFor(request: Request) {
     hashJson(loaded.recognition.binding) === bindingDigest, changed);
   // A changing recovery action is approved for one reservation and its evidence.
   // reviewedValues() leaves both absent for every other action.
-  const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation, ...reviewed(request)});
-  return { accountId, cloudTokenId, prefix, targetDigest };
+  const update = await reviewedUpdate(request);
+  const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation, ...reviewed(request), ...update});
+  return { accountId, cloudTokenId, prefix, targetDigest, update };
 }
 
 export async function launchManagedMachine(request: Request, ports: MachinePorts) {
@@ -142,7 +156,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
   } else insist(request.signer === undefined, changed);
   await protectedStep(changed, async () => reviewedValues(request));
   const { siteUrl, environment } = await protectedStep(changed, async () => infisicalTarget(request.siteUrl, request.environment));
-  const { accountId, cloudTokenId, prefix, targetDigest } = await protectedStep(changed, () => targetFor(request));
+  const { accountId, cloudTokenId, prefix, targetDigest, update } = await protectedStep(changed, () => targetFor(request));
   const session = await protectedStep(unavailable, () => ports.login(siteUrl));
   const start = ports.now(), deadline = start + 900_000;
   function check() {
@@ -204,6 +218,10 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     PIRATE_M4_TARGET_DIGEST: targetDigest,
     PIRATE_M4_TOKEN_ID: cloudTokenId,
     PIRATE_M4_DEADLINE_MS: String(deadline),
+    ...(update.workerUpdateState && update.workerUpdateReceipt ? {
+      PIRATE_MANAGED_WORKER_UPDATE_STATE: update.workerUpdateState,
+      PIRATE_MANAGED_WORKER_UPDATE_RECEIPT: update.workerUpdateReceipt,
+    } : {}),
   };
   // Every existing M3b operation runs inspect(): check() reads catalog membership
   // and stack() authenticates encrypted Alchemy state. Neither role is a signer.
@@ -256,7 +274,9 @@ async function main() {
   const credentials = process.env;
   return launchManagedMachine({ operation: action, config, commitment, projectId: project, signer: values.signer,
     siteUrl: values["infisical-url"], environment: values["infisical-environment"],
-    reservation: values.reservation, evidence: values.evidence }, {
+    reservation: values.reservation, evidence: values.evidence,
+    workerUpdateState: credentials.PIRATE_MANAGED_WORKER_UPDATE_STATE,
+    workerUpdateReceipt: credentials.PIRATE_MANAGED_WORKER_UPDATE_RECEIPT }, {
     now: Date.now,
     async login(siteUrl) {
       const sdk = await preflightManagedInfisicalGate({ env: {

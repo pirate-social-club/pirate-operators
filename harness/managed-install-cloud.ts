@@ -3,12 +3,13 @@
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
-import { canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { managedDigest, managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
 import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
 import { recognitionMigrations, type LoadedManagedWeb2Package } from "./managed-web2-operations.ts";
+import { acceptReceipt, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 interface Query { sql: string; params: string[] }
 export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
@@ -94,10 +95,42 @@ async function catalog(loaded: LoadedManagedWeb2Package, empty: boolean) {
 
 type CloudRead = (path: string, body?: unknown) => Promise<any>;
 
-async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Stack, recognition: boolean) {
+interface WorkerUpdate { state: string; receipt: string }
+interface Served { version: string; sha256: string }
+
+/** Set by the launcher after a script-only update. Both values are part of the
+ * reviewed target, so a receipt nobody reviewed cannot be selected here. */
+function workerUpdate(): WorkerUpdate | undefined {
+  const state = process.env.PIRATE_MANAGED_WORKER_UPDATE_STATE, receipt = process.env.PIRATE_MANAGED_WORKER_UPDATE_RECEIPT;
+  if (state === undefined && receipt === undefined) return undefined;
+  insist(state && state.startsWith("/") && receipt && /^[0-9a-f]{64}(?![\s\S])/.test(receipt), "install_worker_update_invalid", 409);
+  return { state, receipt };
+}
+
+/** The verified update that serves instead of the installed versions, or null
+ * when the installed ones serve. Provider errors pass through unchanged. */
+async function updatedWorkers(loaded: LoadedManagedWeb2Package, accountId: string, out: Stack, update: WorkerUpdate,
+  send: CloudRead): Promise<VerifiedWorkerUpdate | null> {
+  const p = loaded.profile;
+  const installed = (recognition: boolean) => {
+    const { workerId, versionId } = one(out.workers.filter(w => w.name === p.prefix + (recognition ? "-recognition" : "")));
+    return { workerId, version: versionId, sha256: p.bundles[Number(recognition)]!.sha256.slice(2) };
+  };
+  try {
+    return await acceptReceipt({ ...update, accountId, prefix: p.prefix, profileHash: loaded.profileHash,
+      workers: { publish: installed(false), recognition: installed(true) } }, send);
+  } catch (cause) {
+    if (cause instanceof CommunityError) throw cause;
+    // The cause names the failed check. It never holds provider text.
+    throw Object.assign(new CommunityError("install_version_changed", 409), { cause });
+  }
+}
+
+async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Stack, recognition: boolean, updated?: Served) {
   const { profile: p } = loaded;
   const name = p.prefix + (recognition ? "-recognition" : "");
-  const { workerId, versionId } = one(out.workers.filter(w => w.name === name));
+  const worker = one(out.workers.filter(w => w.name === name)), workerId = worker.workerId;
+  const versionId = updated?.version ?? worker.versionId;
   const dbId = recognition ? out.recognitionDatabase : out.database;
   const queueId = recognition ? out.recognitionQueue : out.queue;
   insist([workerId, queueId].every(id => /^[0-9a-f]{32}(?![\s\S])/.test(id)) &&
@@ -112,8 +145,9 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
   const live = await current();
   const data = await cf("/workers/workers/" + workerId + "/versions/" + versionId + "?include=modules");
   const module = one<any>(data.modules), bundle = p.bundles[Number(recognition)]!;
+  const bundleSha256: `0x${string}` = updated ? `0x${updated.sha256}` : bundle.sha256;
   insist(data.id === versionId && module.name === data.main_module && "worker/" + module.name === bundle.path &&
-    "0x" + hash(Buffer.from(module.content_base64, "base64")) === bundle.sha256, "install_bundle_changed", 409);
+    "0x" + hash(Buffer.from(module.content_base64, "base64")) === bundleSha256, "install_bundle_changed", 409);
   const bindings = data.bindings;
   const binding = (key: string) => one<any>(bindings.filter((x: any) => x.name === key));
   const dbMatches = (key: string, expected: string) => {
@@ -149,7 +183,7 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
   }
   insist(rows.length === names.length && live === await current(), "install_readback_changed", 409);
   return { db, database: { id: dbId, name: info.name, migrationsApplied: names },
-    worker: { name, versionId, bundleSha256: bundle.sha256, bindings: bindings.map((x: any) => x.name).sort() } };
+    worker: { name, versionId, bundleSha256, bindings: bindings.map((x: any) => x.name).sort() } };
 }
 
 /** Check the live community against the package. Callers outside first setup
@@ -175,12 +209,16 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     recovery = { reservation: managedDigest(reviewed.reservation), evidence: managedDigest(reviewed.evidence) };
   }
   let deadline = 0;
+  let update: WorkerUpdate | undefined;
   const active = () => insist(Date.now() < deadline, "install_authority_expired", 409);
   async function login(loaded: LoadedManagedWeb2Package, planDigest?: string) {
     const create = action === "deploy";
     const accountId = required("CLOUDFLARE_ACCOUNT_ID");
+    update = workerUpdate();
+    insist(!create || !update, "install_worker_update_invalid", 409);
     const target = {accountId, prefix: loaded.profile.prefix, profileHash: loaded.profileHash,
-      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action, ...recovery};
+      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action, ...recovery,
+      ...(update ? {workerUpdateState: update.state, workerUpdateReceipt: update.receipt} : {})};
     const now = Date.now();
     const identity = create ? config.bootstrapTokenId : config.cloudTokenId;
     insist(accountId === config.accountId && [config.cloudTokenId, config.bootstrapTokenId].every(id =>
@@ -229,20 +267,23 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
     async inspect(loaded, confirmation) {
       const auth = bootstrap ?? await login(loaded);
       await check(loaded, confirmation);
-      const cf: CloudRead = async (path, body) => {
+      const account = "/accounts/" + config.accountId;
+      const send: CloudRead = async (path, body) => {
         active();
-        const raw = await request("https://api.cloudflare.com/client/v4/accounts/" + config.accountId + path, auth, body);
-        insist(raw.success === true && (raw.errors?.length === 0 || (path.startsWith("/queues/") && raw.errors === null)),
+        const raw = await request("https://api.cloudflare.com/client/v4" + path, auth, body);
+        insist(raw.success === true && (raw.errors?.length === 0 || (/^\/queues[/?]/.test(path.slice(account.length)) && raw.errors === null)),
           "install_cloud_unconfirmed", 503);
         return raw.result;
       };
+      const cf: CloudRead = (path, body) => send(account + path, body);
       const out = await stack(config, loaded, auth);
-      const pub = await serving(loaded, cf, out, false);
-      const rec = await serving(loaded, cf, out, true);
+      const updated = update && await updatedWorkers(loaded, config.accountId, out, update, send);
+      const pub = await serving(loaded, cf, out, false, updated?.workers.publish.live);
+      const rec = await serving(loaded, cf, out, true, updated?.workers.recognition.live);
       const media = loaded.profile.prefix + "-media", bucket = "/r2/buckets/" + media;
       insist((await cf(bucket)).name === media && (await cf(bucket + "/domains/managed")).enabled === false &&
         (await cf(bucket + "/domains/custom")).domains.length === 0, "install_media_exposed", 409);
-      return { publishingDb: pub.db, recognitionDb: rec.db, readback: {
+      return { publishingDb: pub.db, recognitionDb: rec.db, ...(updated ? { workerUpdate: updated } : {}), readback: {
         publishingWorker: pub.worker, recognitionWorker: rec.worker, publishingDatabase: pub.database, recognitionDatabase: rec.database,
         mediaBucket: {name: media, publicAccess: false}, queues: { publishingQueueName: pub.worker.name + "-jobs",
           recognitionQueueName: rec.worker.name + "-jobs", publishingConsumerWorker: pub.worker.name, recognitionConsumerWorker: rec.worker.name },
