@@ -1,4 +1,7 @@
-import { dancePrivateCommunityApi } from "./dance-private-community-api.ts";
+import {
+  dancePrivateCommunityApi,
+  dancePublicVerdictsApi,
+} from "./dance-private-community-api.ts";
 import type { createDancePrivateCatalogue } from "./dance-private-catalogue.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -17,7 +20,7 @@ import {
   requestOrigin,
   text,
 } from "../packages/community/common.ts";
-import type { DancePorts } from "../packages/dance/contracts.ts";
+import type { DanceFence, DancePorts } from "../packages/dance/contracts.ts";
 import { danceId } from "../packages/dance/validation.ts";
 import { DanceReviewService } from "./dance-review.ts";
 import { DanceStore } from "../packages/dance/store.ts";
@@ -30,6 +33,8 @@ export interface DanceCommunityPorts {
   db: D1Database;
   dance?: DancePorts;
   privateV2?: ReturnType<typeof createDancePrivateCatalogue>;
+  /** Set by the public-only runtime, which has no policy and no private routes. */
+  publicConfigurationFence?: () => Promise<DanceFence>;
   media?: CommunityMedia;
   source3?: DanceSource3Bindings;
   now?: () => number;
@@ -50,6 +55,8 @@ export async function danceCommunityApi(
     url.pathname !== "/api/public/dance/verdicts"
   )
     return null;
+  if (ports.publicConfigurationFence && url.pathname === "/api/public/dance/verdicts")
+    return dancePublicVerdictsApi(request, ports.db, ports.publicConfigurationFence, context, headers);
   if (ports.privateV2)
     return dancePrivateCommunityApi(
       request,

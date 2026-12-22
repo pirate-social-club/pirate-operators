@@ -178,6 +178,55 @@ function parseCatalogueCursor(
   };
 }
 
+/** The current configuration, as this community's database holds it. No Dance
+ * policy is involved. */
+export async function danceConfigurationFence(
+  db: D1Database,
+  config: CommunityConfig,
+): Promise<DanceFence> {
+  const community = config.communityId;
+  const configRow = await db
+    .prepare(
+      "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
+    )
+    .bind(community, config.configurationRevision)
+    .first<{ manifest_json: string; manifest_sha256: string }>();
+  insist(
+    configRow &&
+      canonical(JSON.parse(configRow.manifest_json)) === canonical(config) &&
+      hashText(configRow.manifest_json) === configRow.manifest_sha256,
+    "dance_private_configuration_missing",
+    503,
+  );
+  return {
+    sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
+    values: [
+      community,
+      config.app.origin,
+      community,
+      config.configurationRevision,
+      configRow.manifest_json,
+      configRow.manifest_sha256,
+      community,
+      config.configurationRevision,
+    ],
+  };
+}
+
+/** An account that signed in here with its wallet. No Dance policy is involved. */
+export async function activeCommunityAccount(
+  db: D1Database,
+  actor: { accountId: string },
+) {
+  const row = await db
+    .prepare(
+      "SELECT 1 AS active FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343",
+    )
+    .bind(actor.accountId)
+    .first();
+  return !!row;
+}
+
 export function createDancePrivateCatalogue(input: {
   db: D1Database;
   config: CommunityConfig;
@@ -292,34 +341,7 @@ export function createDancePrivateCatalogue(input: {
       await configurationFence(),
     ];
   }
-  async function configurationFence(): Promise<DanceFence> {
-    const configRow = await db
-      .prepare(
-        "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
-      )
-      .bind(community, config.configurationRevision)
-      .first<{ manifest_json: string; manifest_sha256: string }>();
-    insist(
-      configRow &&
-        canonical(JSON.parse(configRow.manifest_json)) === canonical(config) &&
-        hashText(configRow.manifest_json) === configRow.manifest_sha256,
-      "dance_private_configuration_missing",
-      503,
-    );
-    return {
-      sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
-      values: [
-        community,
-        config.app.origin,
-        community,
-        config.configurationRevision,
-        configRow.manifest_json,
-        configRow.manifest_sha256,
-        community,
-        config.configurationRevision,
-      ],
-    };
-  }
+  const configurationFence = () => danceConfigurationFence(db, config);
   async function account(actor: DancePrivateActor) {
     const row = await db
       .prepare(
@@ -858,15 +880,8 @@ export function createDancePrivateCatalogue(input: {
         config.app.origin + "/api/public/posts/" + mapping.postId + "/audio",
     };
   }
-  async function active(actor: { accountId: string }) {
-    const row = await db
-      .prepare(
-        "SELECT 1 AS active FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343",
-      )
-      .bind(actor.accountId)
-      .first();
-    return !!row;
-  }
+  const active = (actor: { accountId: string }) =>
+    activeCommunityAccount(db, actor);
   async function publishedSong(songKey: string, revision: number) {
     const row = await db
       .prepare(
@@ -1275,6 +1290,7 @@ export function createDancePrivateCatalogue(input: {
     switchSong,
     songExceptions: () => danceSongExceptions(db, community),
     context,
+    configurationFence,
     account,
     operator,
     publicVideoOperator,

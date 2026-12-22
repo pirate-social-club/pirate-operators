@@ -74,6 +74,17 @@ export class MediaRepository {
     this.db = db;
     this.communityId = communityId;
   }
+  /** Whether this clip was published for everyone, by its own record. A private
+   * clip has the same playback address, so the address never decides it. */
+  async isPublicClip(id: string) {
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS found FROM community_media WHERE id=? AND community_id=? AND ${publication}`,
+      )
+      .bind(id, this.communityId)
+      .first();
+    return !!row;
+  }
   async get(id: string): Promise<MediaRecord> {
     const row = await this.db
       .prepare("SELECT body FROM community_media WHERE id=? AND community_id=?")

@@ -2813,7 +2813,9 @@ export class DancePrivateReviewService {
   static async publicVerdicts(input: {
     db: D1Database;
     communityId: string;
-    catalogue: ReturnType<typeof createDancePrivateCatalogue>;
+    /** The current configuration. A published verdict was given under its own
+     * revision, so the present Dance policy has no say in reading it. */
+    configurationFence(): Promise<DanceFence>;
     wallet?: string | null;
     songKey?: string | null;
   }): Promise<DancePublicVerdictsPage> {
@@ -2828,8 +2830,7 @@ export class DancePrivateReviewService {
     if (input.songKey) {
       songFilter = bytes32(input.songKey);
     }
-    // Dance has not started here, so there is nothing to list. A saved policy
-    // that differs from this one is still refused below.
+    // Dance has not started here, so there is nothing to list.
     const started = await input.db
       .prepare("SELECT 1 AS started FROM dance_host_context WHERE community_id=?")
       .bind(communityId)
@@ -2859,7 +2860,7 @@ export class DancePrivateReviewService {
         preimage_json: string;
         evidence_json: string | null;
       }>();
-    await store.assert(await input.catalogue.context());
+    await store.assert([await input.configurationFence()]);
     const items: DancePublicVerdict[] = [];
     for (const row of rows.results) {
       if (!row.evidence_json) continue;

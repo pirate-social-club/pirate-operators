@@ -1,5 +1,10 @@
 import type { Hex } from "viem";
-import { createDancePrivateCatalogue, type DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
+import {
+  activeCommunityAccount,
+  createDancePrivateCatalogue,
+  danceConfigurationFence,
+  type DancePrivatePolicyV2,
+} from "./dance-private-catalogue.ts";
 import { DancePrivateReviewService } from "./dance-private-review.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publisher.ts";
 import type { DancePrivateActor } from "./dance-private-session.ts";
@@ -23,6 +28,7 @@ import { BoundMediaProcessor } from "../packages/community-media/processor-trans
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import {
   DANCE_PRIVATE_MEDIA_POLICY,
+  type DanceFence,
   type DancePorts,
 } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
@@ -74,6 +80,7 @@ export class CommunityPrivateDance {
   readonly source3?: DanceSource3Bindings;
   readonly current?: () => Promise<void>;
   readonly hasPublicPosting: boolean;
+  private readonly publicConfigurationFence?: () => Promise<DanceFence>;
   private readonly now?: () => number;
   private readonly verdictPublisher?: DancePrivateVerdictPublisher;
   constructor(input: {
@@ -84,6 +91,8 @@ export class CommunityPrivateDance {
     renderer: Pick<Fetcher, "fetch">;
     dance?: Omit<DancePorts, "media">;
     privateV2?: ReturnType<typeof createDancePrivateCatalogue>;
+    /** Marks the public-only runtime: public clips and published verdicts. */
+    publicConfigurationFence?: () => Promise<DanceFence>;
     catalogue?: DanceSelectedCatalogue;
     source3?: DanceSource3Bindings;
     current?: () => Promise<void>;
@@ -104,7 +113,11 @@ export class CommunityPrivateDance {
     /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
     allowLocalSimulatedVerdictPublisher?: boolean;
   }) {
-    insist(input.dance || input.privateV2, "dance_runtime_unavailable", 503);
+    insist(
+      input.dance || input.privateV2 || input.publicConfigurationFence,
+      "dance_runtime_unavailable",
+      503,
+    );
     if (input.verdictPublisher) {
       insist(
         input.verdictPublisher.mode === "canonical-chain/1" ||
@@ -114,6 +127,7 @@ export class CommunityPrivateDance {
       );
     }
     this.privateV2 = input.privateV2;
+    this.publicConfigurationFence = input.publicConfigurationFence;
     this.db = input.db;
     this.communityId = input.communityId;
     this.catalogue = input.catalogue;
@@ -225,6 +239,7 @@ export class CommunityPrivateDance {
         dance: this.legacyDance ?? undefined,
         catalogue: this.catalogue,
         privateV2: this.privateV2,
+        publicConfigurationFence: this.publicConfigurationFence,
         media: this.media,
         source3: this.source3,
         now: this.now,
@@ -256,8 +271,10 @@ export class CommunityPrivateDance {
             : await accountSession(r, this.db, context);
           const actor = { accountId: session.account_id };
           guardAccountId = actor.accountId;
+          const expectedAccount = r.headers.get("x-dance-account");
+          if (this.publicConfigurationFence && expectedAccount !== null)
+            insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
           if (this.source3) {
-            const expectedAccount = r.headers.get("x-dance-account");
             if (expectedAccount !== null)
               insist(expectedAccount === actor.accountId, "dance_account_changed", 409);
             const pathname = new URL(r.url).pathname;
@@ -423,6 +440,42 @@ export class CommunityPrivateDance {
     }
     return null;
   }
+}
+
+/** What anyone may see: the public feed, public clips and published verdicts.
+ * They were published under their own configuration revision and are proved
+ * against it, so a later revision without its Dance policy does not hide them.
+ * This runtime holds no policy and refuses everything private or new. */
+export function createPublicDanceReads(input: {
+  db: D1Database;
+  bucket: R2Bucket;
+  config: CommunityConfig;
+  song: CommunityMediaPorts["song"];
+  video: NonNullable<CommunityMediaPorts["video"]>;
+  current: () => Promise<void>;
+  now?: () => number;
+}) {
+  const { db, bucket, song, video, current, now } = input,
+    config = structuredClone(input.config);
+  const refuse = async (): Promise<never> => {
+    throw new CommunityError("dance_runtime_unavailable", 503);
+  };
+  return new CommunityPrivateDance({
+    db,
+    bucket,
+    communityId: config.communityId,
+    publicConfigurationFence: () => danceConfigurationFence(db, config),
+    active: (actor) => activeCommunityAccount(db, actor),
+    song,
+    video,
+    publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
+    current,
+    now,
+    renderer: { fetch: refuse },
+    reservation: refuse,
+    preview: async () => false,
+    enqueue: refuse,
+  });
 }
 
 /** Explicit fresh private profile. Same media service, tables, queue protocol,
