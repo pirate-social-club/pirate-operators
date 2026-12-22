@@ -90,7 +90,7 @@ import { type DanceCapture } from "../packages/dance/contracts.ts";
 function hostSimulation() {
   const db = new MemorySqliteD1();
   db.sqlite.exec("CREATE TABLE setup_schema(version INTEGER)");
-  for (const name of ["0002_first_song.sql", "0013_learning_authorization.sql", "0018_learning_authority.sql"])
+  for (const name of ["0002_first_song.sql", "0013_learning_authorization.sql", "0015_community_media.sql", "0018_learning_authority.sql"])
     db.sqlite.exec(readFileSync(new URL("../apps/community-wizard/infra/migrations/" + name, import.meta.url), "utf8"));
   db.sqlite.exec(readFileSync(new URL("../packages/dance/schema.sql", import.meta.url), "utf8"));
   db.sqlite.exec(DANCE_HOST_INPUTS_SCHEMA_PROPOSAL);
@@ -734,7 +734,6 @@ test("fresh private same-batch resource fence rejects changed context without pa
 test("fresh private capture reserves original media and previews after reload without a public command",async()=>{
   const f=await privateCatalogueFixture();
   try {
-    await f.usedDb.batch(readFileSync(new URL("../packages/community-media/schema.sql",import.meta.url),"utf8").replace(/--[^\n]*/g,"").split(";").filter(s=>s.trim()).map(s=>f.usedDb.prepare(s)));
     await f.usedDb.batch(DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL.split(/;\n/).map(s=>s.trim()).filter(Boolean).map(s=>f.usedDb.prepare(s)));
     const selected=await f.catalogue.select(f.actor,f.target),now=await f.store.now();
     const snapshot={...selected.capture,captureId:dh(931) as Hex,reservedAtMs:now};
@@ -818,7 +817,6 @@ test("normal private Dance HTTP reserves and reloads capture with exact plain se
 test("Dance catalogue and capture HTTP tolerate public feed reads that advance the song index, and still refuse a changed song or index", async () => {
   const routines = [dh(1001), dh(1002)];
   const f = await privateCatalogueFixture((model, selected, key) => {
-    model.db.sqlite.exec(readFileSync(new URL("../packages/community-media/schema.sql", import.meta.url), "utf8"));
     model.db.sqlite.prepare("INSERT INTO host_fixture_reference VALUES('reference-original',1,1)").run();
     for (const id of routines) {
       const routine = { ...structuredClone(selected), reference: { id, revision: 1, epoch: 1,
@@ -941,7 +939,6 @@ test("normal private Dance HTTP uses existing media upload, queued renderer and 
   const f=await privateCatalogueFixture();let http:Awaited<ReturnType<typeof loopback>>|undefined;
   const storage=new Miniflare({modules:true,script:"export default {fetch(){return new Response('R2 fixture')}}",compatibilityDate:"2026-08-06",r2Buckets:["MEDIA"]});
   try {
-    await f.usedDb.batch(readFileSync(new URL("../packages/community-media/schema.sql",import.meta.url),"utf8").replace(/--[^\n]*/g,"").split(";").filter(s=>s.trim()).map(s=>f.usedDb.prepare(s)));
     await f.usedDb.batch(DANCE_SOURCE3_BINDINGS_SCHEMA_PROPOSAL.split(/;\n/).map(s=>s.trim()).filter(Boolean).map(s=>f.usedDb.prepare(s)));
     const token="f2".repeat(32),csrf="private-upload-csrf",context={communityId:f.config.communityId,origin:f.config.app.origin};
     await f.usedDb.prepare("INSERT INTO community_sessions VALUES(?,?,?,?,?,?,?)").bind(hashText(token),context.communityId,context.origin,f.actor.accountId,f.actor.bindingId,csrf,Date.now()+600000).run();

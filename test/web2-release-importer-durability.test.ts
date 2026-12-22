@@ -301,7 +301,7 @@ for (const fault of ["corrupt-stage", "syncfs-ENOSPC", "rename-EIO", "old-kernel
     const f = fixture(t);
     const foreign = plantForeignStages(f.parent, join(f.base, "outside"), ".shipment-", "release-shipment");
     assert.equal(f.importWith(fault).status, 1);
-    assert.deepEqual(readdirSync(f.parent).sort(), foreign.names.sort());
+    assert.deepEqual(readdirSync(f.parent).sort(), [...foreign.names].sort());
     foreign.assertIntact();
   });
 }
