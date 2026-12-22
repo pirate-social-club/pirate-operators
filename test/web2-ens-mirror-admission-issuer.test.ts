@@ -394,13 +394,14 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
 
   // Round-trip through openProductionWeb2EnsMirror (select, publish, renew).
   let nowSeconds = 1_750_000_000;
-  // A legacy media vault must never satisfy missing, invalid or revoked
-  // mirror custody. Rotation must take effect without restarting the service.
+  // The saved storage key publishes only while no token file exists. It never
+  // replaces a damaged one. Both changes apply without restarting the service.
   const credential = join(fx.wizardDir, "ens-mirror", "filebase-ipns.token");
   const first = randomBytes(32).toString("hex");
   const rotated = randomBytes(32).toString("hex");
   let publishCount = 0;
   let republishCount = 0;
+  let renewsWith = rotated;
   const provider: EnsListenerProvider = {
     async publishEnsListener(input) {
       publishCount++;
@@ -412,7 +413,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
     },
     async republishEnsListener(input) {
       republishCount += 1;
-      assert(input.token === rotated);
+      assert(input.token === renewsWith);
       assert.equal(input.expectedIpns, PINNED_IPNS);
       assert.equal(input.rootCid, ROOT_CID);
       return { ipns: PINNED_IPNS, rootCid: ROOT_CID };
@@ -424,17 +425,15 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
 
   const bindingPolicy = makeBindingPolicy(fx.workDir);
   const mediaStorage = makeMediaStorage();
-  let mediaUses = 0;
-  const legacy = {
-    mediaStorage: {
-      async status() {
-        mediaUses++;
-        return mediaStorage.status();
-      },
-      async useToken<T>(action: (token: string) => Promise<T>) {
-        mediaUses++;
-        return mediaStorage.useToken(action);
-      },
+  let connected = false, storageUses = 0;
+  const storage = {
+    async status() {
+      return connected ? mediaStorage.status() : null;
+    },
+    async useToken<T>(action: (token: string) => Promise<T>) {
+      if (!connected) throw new Error("media_storage_credential_missing");
+      storageUses++;
+      return mediaStorage.useToken(action);
     },
   };
   const openMirror = () => openProductionWeb2EnsMirror({
@@ -445,7 +444,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
     bindingPolicy,
     canonicalIngress: { port: 8443, caFile: join(fx.workDir, "ca.pem") },
     lease: fx.lease,
-    ...legacy,
+    mediaStorage: storage,
     provider,
     clientBootstrapTransport: makeAdmittedTransport([
       EXISTING_MIRROR_CID,
@@ -497,6 +496,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   const other = join(fx.wizardDir, "other.token");
   await writeFile(other, first, { mode: 0o600 });
   await symlink(other, credential);
+  connected = true; // From here a usable storage key is always at hand.
   await refused();
   await rm(credential);
   await link(other, credential);
@@ -523,7 +523,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   assert.equal((await setup.read(selection)).storageReady, true);
   assert.equal(publishCount, 0);
   assert.equal(republishCount, 0);
-  assert.equal(mediaUses, 0);
+  assert.equal(storageUses, 0);
   const published = await attempt();
   assert.equal(publishCount, 1);
   if (published.state !== "published") {
@@ -543,6 +543,7 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   assert.equal(republishCount, 1);
 
   await rm(credential);
+  connected = false;
   nowSeconds = renewed.nextCheckAt + 1;
   const missing = await setup.renewIfDue();
   assert(missing.outcome === "failed");
@@ -569,12 +570,22 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   assert.equal(recovered.rootCid, ROOT_CID);
   assert.equal(republishCount, 2);
   assert.equal(publishCount, 1);
+  assert.equal(storageUses, 0);
+  // Without a file, the key from "Connect storage" renews the same name.
+  await rm(credential);
+  connected = true;
+  renewsWith = await mediaStorage.useToken(async (token) => token);
+  nowSeconds = recovered.nextCheckAt + 1;
+  const fromStorage = await reopened.renewIfDue();
+  assert(fromStorage.outcome === "renewed");
+  assert.equal(fromStorage.ipns, PINNED_IPNS);
+  assert.equal(storageUses, 1);
+  assert.equal(republishCount, 3);
   const journal = await readFile(join(fx.wizardDir, "ens-mirror", "web2-ens-mirror-original.json"), "utf8");
   const observations = JSON.stringify([
-    published, renewed, missing, unavailable, stillMissing, recovered, await reopened.read(selection),
+    published, renewed, missing, unavailable, stillMissing, recovered, fromStorage, await reopened.read(selection),
   ]);
-  assert.equal(mediaUses, 0);
-  for (const secret of [first, rotated]) {
+  for (const secret of [first, rotated, renewsWith]) {
     assert(!journal.includes(secret));
     assert(!observations.includes(secret));
   }
